@@ -1,12 +1,15 @@
 {
   "wire.hub_pull.ask.local_edits": "* 表示含有你自己的修改：这些修改会保留或merge，绝不会被覆盖。",
   "wire.hub_pull.ask.more": "{names}，另有{count}项",
-  "wire.hub_pull.ask.new": "{count, plural, other {#项新条目}}：{names}",
+  "wire.hub_pull.ask.new": "{count, plural, other {#项新条目将添加到本机并持续接收更新}}：{names}",
   "wire.hub_pull.ask.option.not_now": "暂不",
   "wire.hub_pull.ask.option.not_now.description": "暂时不做任何更改。",
   "wire.hub_pull.ask.option.update": "立即更新",
   "wire.hub_pull.ask.option.update.description": "添加新条目，并更新已有的条目。你自己的修改会保留。",
   "wire.hub_pull.ask.resubscribe": "{count, plural, other {#项条目将恢复接收更新}}：{names}",
   "wire.hub_pull.ask.title": "要从组织的hub更新你的{org}条目吗？",
-  "wire.hub_pull.ask.updates": "{count, plural, other {#项更新}}：{names}"
+  "wire.hub_pull.ask.updates": "{count, plural, other {#项更新}}：{names}",
+  "wire.hub_pull.team_subscription.ask.title": "{org}：自动添加新团队？",
+  "wire.hub_pull.team_subscription.ask.enable": "开启自动导入",
+  "wire.hub_pull.team_subscription.ask.enable.description": "此组织共享的新团队一旦可用，就会自动添加到此设备。"
 }

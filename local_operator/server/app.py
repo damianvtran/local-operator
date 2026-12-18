@@ -65,6 +65,7 @@ from local_operator.server.routes import (
     desktop_claim,
     desktop_code_requests,
     desktop_community,
+    desktop_computer,
     desktop_credentials,
     desktop_guard,
     desktop_hub,
@@ -335,6 +336,14 @@ async def _boot_warmup_coordinator(
             if cancelled.is_set():
                 return
             await run_background(executors, _start_library_indexer)
+            # Only a managed desktop will open the import picker. Keep this
+            # one-shot, read-only metadata warm off standalone/TUI daemons and
+            # behind first paint. The lifetime event stops it during shutdown.
+            if not cancelled.is_set() and desktop_posture().enabled:
+                await _wait_for_paint_clear(paint_cap)
+                if not cancelled.is_set():
+                    service = desktop_imports.service_for_app(app, config_dir)
+                    await run_background(executors, service.warm_browse, cancelled)
     except asyncio.CancelledError:
         raise
     except Exception:  # noqa: BLE001 — boot warmups are strictly best-effort
@@ -753,6 +762,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # ``never raises`` is the runner's contract, but the START is wrapped anyway:
     # a broken hub module must cost the user auto-update, never the daemon.
     hub_sync_task: asyncio.Task[None] | None = None
+    org_team_check_task: asyncio.Task[None] | None = None
     try:
         from local_operator.hub_sync.runner import HubSyncRunner
 
@@ -769,6 +779,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             env_config=app.state.env_config,
         )
         hub_sync_task = asyncio.create_task(app.state.hub_sync.run_forever())
+        org_team_check_task = asyncio.create_task(app.state.hub_sync.run_org_team_checks())
     except Exception:  # noqa: BLE001 - auto-update is optional; the daemon is not
         logger.warning("hub update runner could not start", exc_info=True)
         app.state.hub_sync = None
@@ -988,6 +999,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 app.state.hub_sync.stop()
             hub_sync_task.cancel()
             await asyncio.gather(hub_sync_task, return_exceptions=True)
+        if org_team_check_task is not None:
+            org_team_check_task.cancel()
+            await asyncio.gather(org_team_check_task, return_exceptions=True)
         app.state.hub_sync = None
         # Remote onboarding keeps SSH workers/target leases across UI close.
         await desktop_approvals.drain(app)
@@ -1079,6 +1093,14 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             await unbind_hub_pool()
         except Exception:  # noqa: BLE001 — teardown of a socket pool must never be the failure
             logger.debug("hub http pool close failed at shutdown", exc_info=True)
+        # Close the shared Radient STT keep-alive transport alongside the hub
+        # pool so no pooled TCP/TLS socket outlives daemon shutdown. Never raises.
+        try:
+            from local_operator.stt.cascade import close_radient_stt_transport
+
+            close_radient_stt_transport()
+        except Exception:  # noqa: BLE001 — teardown of a socket pool must never be the failure
+            logger.debug("radient stt http pool close failed at shutdown", exc_info=True)
         # The org-hub gate refresh writes under the config root too (see where
         # it starts); wait for it before the indexer and before the lifespan
         # returns. Bounded, because its memberships read is a network call:
@@ -1122,6 +1144,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             except Exception:  # noqa: BLE001 — teardown of a derived index never raises
                 logger.debug("library indexer stop failed at shutdown", exc_info=True)
         app.state.library_indexer = None
+        app.state.harness_import_service = None
         # The record outlives nothing: it is removed here, LAST, and under
         # `finally:` so that no exit path can leave a file behind claiming a
         # live daemon at a port nothing listens on. The heartbeat keeps running
@@ -1320,6 +1343,7 @@ _LEGACY_GATED_PREFIXES = (
     "/v1/schedules",
     "/v1/sse/jobs",
     "/v1/sse/messages",
+    "/v1/stt/voice-profiles",
     "/v1/teams",
 )
 
@@ -1927,6 +1951,12 @@ app.include_router(notification_sounds.router)
 # `/utterance` and `/text` children. Literal paths that no template above
 # declares, so declaration order cannot make one swallow them.
 app.include_router(desktop_voice.router)
+# Voice Lock Stage B's `WS /v1/desktop/voice/live`: its own router because the
+# voice router's `require_desktop` dependency cannot bind a WebSocket; the route
+# applies the same Host/Origin/bearer rules itself before accepting.
+app.include_router(desktop_voice.live_router)
+# Native Computer Use companion status, app block list, and live worker peering.
+app.include_router(desktop_computer.router)
 
 # Install the loop-local work fence before lifespan publishes its reload
 # capability. It drains real request bodies, not just endpoint construction;

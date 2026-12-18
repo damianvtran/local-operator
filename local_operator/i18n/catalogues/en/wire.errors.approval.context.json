@@ -1,0 +1,7 @@
+{
+  "wire.errors.approval.review_in_terminal": {
+    "role": "Recoverable attachment command error shown on a still-pending approval card",
+    "tone": "plain, calm and actionable",
+    "note": "A remote Allow opened the full approval details in the terminal that owns the session. It did not approve anything. The person must review those details before a separate Allow. Deny still works without review. No credential name, value, filename or approval content is included. No fixed display width."
+  }
+}

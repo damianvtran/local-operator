@@ -84,6 +84,37 @@ afterEach(async () => {
 	restore("animate", originalAnimate); restore("getAnimations", originalGetAnimations);
 });
 
+it("fades a plan once, then only changed and added rows without restarting unchanged wheels", () => {
+	const epoch = {};
+	const prompt = row("prompt", "Plan it", { kind: "user", final: true });
+	const mutation = (id: string, op: string, items: string[]) => row(id, "", {
+		kind: "tool", tool_call_id: id, tool_name: "todo", details: { args: { op, items } }, final: true,
+	});
+	const initial = [prompt, mutation("init", "init", ["Same", "Same", "Parallel"]), mutation("s", "start", ["Parallel"])];
+	const paint = (entries: TranscriptEntry[]) => <Transcript pid={SID} entries={entries} todos={[]} streaming revealEpoch={epoch} />;
+	const view = render(paint([prompt]));
+	view.rerender(paint(initial));
+	const plan = () => view.container.querySelector("[data-inline-todos]");
+	const fades = () => effects.filter(effect => effect.target.closest("[data-inline-todos]"));
+	expect(fades().map(effect => effect.target)).toEqual([plan()]);
+	const wheel = plan()?.querySelector(".lo-spinner");
+	const second = plan()?.querySelectorAll("li")[1];
+	const update = [...initial, mutation("d", "done", ["Same"]), mutation("a", "add", ["Later"])];
+	view.rerender(paint(update));
+	expect(fades().map(effect => effect.target)).toEqual([plan(), plan()?.querySelector("li"), plan()?.querySelector("li:last-child")]);
+	expect(fades().every(effect => effect.frames.every(frame => Object.keys(frame).join() === "opacity"))).toBe(true);
+	const reading = row("work", "", { kind: "tool", tool_name: "read", tool_call_id: "reading", tool_state: "running" });
+	view.rerender(paint([...update, reading]));
+	view.rerender(paint([...update, { ...reading, tool_state: "done" }, row("answer", "Fresh prose")]));
+	expect(plan()?.querySelector(".lo-spinner") === wheel).toBe(true);
+	expect(plan()?.querySelectorAll("li")[1] === second).toBe(true);
+	expect(fades()).toHaveLength(3);
+	noPreference.matches = false;
+	view.rerender(paint([...update, mutation("quiet", "add", ["Quiet"])]));
+	expect(plan()?.textContent).toContain("Quiet");
+	expect(fades()).toHaveLength(3);
+});
+
 it("reveals only live suffix and tool arrivals, preserving markup and settling hard changes", async () => {
 	render(<Probe />);
 	await settleStream();

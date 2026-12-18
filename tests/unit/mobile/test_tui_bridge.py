@@ -21,6 +21,7 @@ from local_operator.harness.types import (
     MessageUpdateEvent,
     TextContent,
     ToolExecutionEndEvent,
+    ToolExecutionStartEvent,
     ToolResult,
 )
 from local_operator.mobile.tui_handle import (
@@ -582,6 +583,44 @@ async def test_the_attach_seeds_a_live_calls_duration_from_the_owner() -> None:
     assert row.elapsed_s == pytest.approx(
         180.0, abs=2.0
     ), "a call that began before the phone attached must not be measured from the attach"
+
+
+def test_todo_event_refreshes_selection_and_keeps_owner_under_frame_pressure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_operator.mobile.projection import (
+        cap_projection_frame,
+        lazy_tool_details_frame,
+    )
+    from local_operator.tools.builtin import TODO_STORE
+
+    session = FakeSession()
+    session.streaming = True
+    app = SimpleNamespace(_session=session, call_from_thread=lambda callback: callback())
+    handle = TuiSessionHandle(app)  # type: ignore[arg-type]
+    handle.subscribe(lambda: None)
+    title = "Check the production build. " * 16
+    args = {"op": "start", "items": [title]}
+    session.emit(ToolExecutionStartEvent(tool_call_id="s", tool_name="todo", args=args))
+    monkeypatch.setitem(
+        TODO_STORE,
+        session.session_id,
+        [{"name": "Build", "items": [{"text": title, "status": "pending", "active": True}]}],
+    )
+    result = ToolResult(
+        tool_call_id="s", tool_name="todo", content=[TextContent(text="result" * 1000)]
+    )
+    session.emit(ToolExecutionEndEvent(tool_call_id="s", tool_name="todo", result=result))
+    projection = handle.session_projection_seed
+    wire = projection.to_json()
+    assert wire["todos"][0]["items"][0]["active"] is True
+    assert json.loads(wire["transcript"][-1]["details"]["args"]["items"]) == [title]
+    lazy = lazy_tool_details_frame(wire, enabled=True)
+    capped, degraded = cap_projection_frame(projection, cap_bytes=len(json.dumps(wire)) // 2)
+    assert degraded
+    for frame in (lazy, capped):
+        assert frame["transcript"][-1]["details"] == {"args": {"op": "start"}}
+        assert frame["todos"] == wire["todos"]
 
 
 def test_the_phone_formatter_fixture_still_matches_the_tuis_formatter() -> None:

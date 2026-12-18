@@ -12,5 +12,13 @@
   "relay.composer.delivery.steer_hint": "Interrompre un outil en cours",
   "relay.composer.delivery.queue_hint": "Attendre, sans interrompre d’outil",
   "relay.composer.delivery.both_hint": "Attendre, puis orienter si ça tarde",
-  "relay.composer.delivery.both_chip": "file→orient"
+  "relay.composer.delivery.both_chip": "file→orient",
+  "relay.composer.inline_reply.cards": "Cartes de réponse · {count, number}",
+  "relay.composer.inline_reply.replying_to": "Réponse à {label}",
+  "relay.composer.inline_reply.close": "Fermer la réponse",
+  "relay.composer.inline_reply.review": "Relire la réponse",
+  "relay.composer.inline_reply.optional": "Texte (facultatif)",
+  "relay.composer.inline_reply.choose_one": "Choisissez une option",
+  "relay.composer.inline_reply.desktop": "Sur ordinateur uniquement",
+  "relay.composer.inline_reply.sent": "Envoyée"
 }

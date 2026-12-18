@@ -306,3 +306,48 @@ async def test_a_row_without_a_dial_paints_a_standard_speed_frame(tmp_path) -> N
 
     assert state.selected_model is not None
     assert state.selected_model.fast_mode is False
+
+
+def _router_spec() -> ModelSpec:
+    """Radient ``auto`` as ``build_model_spec`` returns it: seeded on the sentinel."""
+    return ModelSpec(
+        provider="radient",
+        model_id="auto",
+        reasoning_efforts=("auto", "minimal", "low", "medium", "high", "xhigh", "max"),
+        reasoning_effort="auto",
+        reasoning_default_effort="auto",
+    )
+
+
+def test_a_router_born_with_no_pick_runs_its_sentinel_not_the_configured_level(tmp_path) -> None:
+    """Operator report 2026-12-09: picking Radient ``auto`` on the desktop draft
+    showed ``xHigh`` (the configured ``model_effort``) instead of Auto. The
+    standing level is a depth preference; the router's sentinel seed outranks it."""
+    ConfigManager(tmp_path).update_config({"model_effort": "xhigh"})
+    assert resolve_birth_effort(_router_spec(), None, tmp_path) == "auto"
+    # An explicit pick is still honoured.
+    assert resolve_birth_effort(_router_spec(), "xhigh", tmp_path) == "xhigh"
+    # A non-sentinel seed keeps the configured level exactly as before: ``xhigh``
+    # clamped onto none/low/high/max, ties breaking down.
+    assert resolve_birth_effort(_seeded_spec(), None, tmp_path) == "high"
+
+
+@pytest.mark.asyncio
+async def test_a_parked_switch_off_the_router_paints_the_standing_level(
+    tmp_path, monkeypatch
+) -> None:
+    """PR #5048 review round 2, MAJOR-2: a parked switch off a default-born
+    Radient ``auto`` conversation stores ``auto`` on the new pair. On a target
+    without ``auto`` the cold frame paints the standing ``model_effort`` (the
+    level the resumed runtime runs), not the target's seed."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    ConfigManager(tmp_path).update_config(
+        {"hosting": "deepseek", "model_name": "deepseek-flash", "model_effort": "max"}
+    )
+    await _seed_selection(tmp_path, DIRECT_SELECTOR, effort="auto")
+
+    state = await _cold_state(tmp_path)
+
+    assert state.selected_model is not None
+    # deepseek-flash seeds ``high``; the standing ``max`` is what runs.
+    assert state.selected_model.reasoning_effort == "max"

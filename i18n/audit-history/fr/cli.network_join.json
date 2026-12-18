@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "locale": "fr",
+  "namespace": "cli.network_join",
+  "history_sha256": "c18ce7280ef117ea9bb0129007e8d2afa7d02a71471a8af3a9a36abed205eac0",
+  "entries": [
+    {
+      "locale": "fr",
+      "namespace": "cli.network_join",
+      "source_sha256": "5e4afaa97586a6bf6446158d4fa47b40869b9dfdd83f7faa09ceb7231858ed38",
+      "target_sha256": "b53059b616487c18497120c3cf79997ad667f9f8c6d72c7f1c50a91d1f5ad8e7",
+      "context_sha256": "700a4eb5d04f8105cd914777e6a790004f672f301ab9f6432036602a9c393841",
+      "translator": {
+        "agent": "coder (i18n Translator cli.network_join; session d1d7a9b1-df9d-4564-ba94-013e97cd0813)",
+        "model": "gemini-4-neon-high",
+        "date": "2026-12-16"
+      },
+      "auditor": {
+        "agent": "reviewer (Independent i18n Auditor cli.network_join; session b1d99cf1-9eab-4289-bc82-c45f5c06bc40)",
+        "model": "gemini-4-neon-high",
+        "date": "2026-12-16",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "2/2 keys audited clean: accurate pool-attestation and no-code semantics, vous imperative, U+202F before ;/: and U+2019 apostrophes, corpus-aligned autorisation/Nécessite, verbatim flags/JSON keys, no trailing period.",
+      "head": "b16d31520d1b959afda738d02b5e76acd3c9d71d",
+      "keys_reviewed": [
+        "cli.network_join.attestation_requires_automated",
+        "cli.network_join.flag_attestation"
+      ]
+    }
+  ]
+}

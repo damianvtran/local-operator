@@ -1,0 +1,64 @@
+[
+  {
+    "id": "paper-fold",
+    "conversation_id": "paper-fold",
+    "title": "Paper shapes",
+    "create_time": 1700000000.125,
+    "update_time": 1700000090.625,
+    "current_node": "hidden-leaf",
+    "mapping": {
+      "other-answer": {
+        "id": "other-answer", "parent": "prompt", "children": [],
+        "message": {"author": {"role": "assistant"}, "content": {"content_type": "text", "parts": ["ALTERNATE MARKER"]}}
+      },
+      "active-answer": {
+        "id": "active-answer", "parent": "prompt", "children": ["hidden-leaf"],
+        "message": {
+          "id": "answer-message", "create_time": 1700000004.25, "author": {"role": "assistant"}, "recipient": "all",
+          "content": {"content_type": "text", "parts": ["<box>RAW WIDGET MARKER</box>"]},
+          "metadata": {"model_dil_v2": {"fallbackMarkdown": "Fold **once** (`a <escape><</escape> b`)."}}
+        }
+      },
+      "prompt": {
+        "id": "prompt", "parent": "root", "children": ["other-answer", "active-answer"],
+        "message": {
+          "id": "prompt-message", "create_time": 1700000003, "author": {"role": "user"},
+          "content": {"content_type": "multimodal_text", "parts": [
+            {"content_type": "text", "text": "How do I fold this?"},
+            {"content_type": "image_asset_pointer", "asset_pointer": "file:///must-not-read.txt"}
+          ]},
+          "metadata": {"attachments": [{"id": "file-test", "name": "ATTACHMENT MARKER"}]}
+        }
+      },
+      "hidden-leaf": {
+        "id": "hidden-leaf", "parent": "active-answer", "children": [],
+        "message": {"author": {"role": "assistant"}, "content": {"content_type": "reasoning_recap", "parts": ["SUMMARY MARKER"]}}
+      },
+      "root": {"id": "root", "children": ["prompt"], "message": null}
+    }
+  },
+  {
+    "conversation_id": "paper-cut",
+    "title": "Paper shapes",
+    "create_time": 1700000020,
+    "update_time": 1700000100,
+    "current_node": "cut-answer",
+    "mapping": {
+      "cut-answer": {
+        "id": "cut-answer", "parent": "cut-prompt",
+        "message": {
+          "author": {"role": "assistant"}, "create_time": 1700000022,
+          "content": {"content_type": "text", "parts": ["Cut **two** circles."]}
+        }
+      },
+      "cut-root": {"id": "cut-root", "parent": null, "message": null},
+      "cut-prompt": {
+        "id": "cut-prompt", "parent": "cut-root",
+        "message": {
+          "author": {"role": "user"}, "create_time": 1700000021,
+          "content": {"content_type": "text", "parts": ["How do I cut this?"]}
+        }
+      }
+    }
+  }
+]

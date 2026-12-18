@@ -87,7 +87,7 @@ def test_create_read_patch_delete_round_trip() -> None:
     )
     assert created.status_code == 200
     summary = created.json()["project"]
-    assert summary["status"] == "active" and summary["progress_stale"] is True
+    assert summary["status"] == "active" and summary["progress_stale"] is False
     assert summary["sessions"] == 0 and summary["milestones_total"] == 0
     project_id = summary["id"]
 

@@ -46,6 +46,7 @@ from local_operator.mobile.projection import (
     _peer_cycle_child_row,
     _summarize_args,
     fold_messages_to_entries,
+    lazy_tool_details_frame,
     monotonic_from_epoch,
 )
 from local_operator.mobile.types import (
@@ -2655,6 +2656,49 @@ def test_mid_run_turn_end_does_not_settle_streaming() -> None:
     assert fold.projection.stop_reason == "completed"
 
 
+@pytest.mark.parametrize(
+    ("name", "path", "args", "expected"),
+    [
+        ("read", "docs/a", {}, "docs/a"),
+        ("write", "b" * 100, {}, "b" * 79 + "…"),
+        (" Edit ", " docs/c ", {}, "docs/c"),
+        ("read", "other", {"path": "original"}, "original"),
+        ("edit", "other", {"path": "edit"}, "edit"),
+        *(
+            (name, "private", {}, None)
+            for name in ("bash", "mcp__fs__read", "grep", "patch", "apply_patch")
+        ),
+        *(("read", path, {}, None) for path in ("", "   ", 123, ["a"], None)),
+    ],
+)
+def test_file_result_path_summary_on_live_and_replayed_rows(
+    name: str, path: object, args: dict[str, Any], expected: str | None
+) -> None:
+    fold = make_fold()
+    if args:
+        fold.fold_event(ToolExecutionStartEvent(tool_call_id="f", tool_name=name, args=args))
+    result = ToolResult(
+        tool_call_id="f",
+        tool_name=name,
+        content=[TextContent(text="output")],
+        details={"path": path, "diff": "+changed"},
+    )
+    fold.fold_event(ToolExecutionEndEvent(tool_call_id="f", tool_name=name, result=result))
+    call = ToolCall(id="f", name=name, arguments=args)
+    history = fold_messages_to_entries(
+        [Message.assistant(tool_calls=[call]), Message.tool_result(result)]
+    )
+    # Empty arguments replay as the bare name; an end-only row starts blank.
+    # Neither should send a second copy of the path or synthesize arguments.
+    for row, fallback in ((fold.projection.transcript[-1], ""), (history[-1], name)):
+        assert row.summary == (expected if expected is not None else fallback)
+        assert "path" not in row.details
+        assert row.details.get("args", {}) == args
+    lazy = lazy_tool_details_frame(fold.projection.to_json(), enabled=True)
+    assert lazy["transcript"][-1]["summary"] == (expected or "")
+    assert "output" not in lazy["transcript"][-1]["details"]
+
+
 def test_working_line_says_thinking_until_text_actually_streams() -> None:
     """``message_start`` is a model call in flight, not prose.
 
@@ -2762,6 +2806,66 @@ def test_todo_refresh_replaces_wholesale() -> None:
     fold.set_todos([{"name": "Todos", "items": [{"text": "a", "status": "done"}]}])
     assert len(fold.projection.todos) == 1
     assert len(fold.projection.todos[0].items) == 1
+
+
+def test_todo_wire_selects_only_explicit_pending_work() -> None:
+    fold = make_fold()
+    fold.set_todos(
+        [
+            {"name": "Design", "items": [{"text": "sketch", "status": "done", "active": True}]},
+            {
+                "name": "Build",
+                "items": [
+                    {"text": "code", "status": "pending", "active": True},
+                    {"text": "test", "status": "pending", "active": True},
+                    {"text": "read", "status": "pending", "active": False},
+                    {"text": "ship", "status": "blocked", "active": True},
+                ],
+            },
+        ]
+    )
+    wire = fold.projection.to_json()["todos"]
+    assert [item.get("active") for phase in wire for item in phase["items"]] == [
+        None,
+        True,
+        True,
+        None,
+        None,
+    ]
+    assert wire[1]["items"][2] == {"text": "read", "status": "pending", "reason": ""}
+
+
+def test_todo_history_keeps_structured_arguments_without_repeating_snapshot() -> None:
+    phases = [{"phase": "Track", "items": ["a  b", 'don\'t break "quotes"', "check 🌀" * 60]}]
+    args = {"op": "init", "phases": phases}
+    result = ToolResult(tool_call_id="plan", tool_name="todo", content=[TextContent(text="ok")])
+    call = ToolCall(id="plan", name="todo", arguments=args)
+    history = fold_messages_to_entries(
+        [Message.assistant(tool_calls=[call]), Message.tool_result(result)]
+    )
+    wire = history[-1].details["args"]
+    assert set(wire) == {"op", "phases"}
+    assert json.loads(wire["phases"]) == phases
+
+
+def test_todo_history_preserves_exact_phase_selector_and_marks_partial_names() -> None:
+    from local_operator.mobile.projection import TOOL_ARGS_CHARS
+
+    for name in ("A  B", " A\tB ", "👌" * TOOL_ARGS_CHARS, "a" * TOOL_ARGS_CHARS + "b"):
+        call = ToolCall(id="phase", name="todo", arguments={"op": "done", "phase": name})
+        result = ToolResult(
+            tool_call_id="phase", tool_name="todo", content=[TextContent(text="ok")]
+        )
+        history = fold_messages_to_entries(
+            [Message.assistant(tool_calls=[call]), Message.tool_result(result)]
+        )
+        details = history[-1].details
+        if len(name) <= TOOL_ARGS_CHARS:
+            assert details["args"]["phase"] == name
+            assert "todo_phase_truncated" not in details
+        else:
+            assert len(details["args"]["phase"]) == TOOL_ARGS_CHARS
+            assert details["todo_phase_truncated"] is True
 
 
 def test_todo_multi_phase_structure_preserved() -> None:
@@ -2958,6 +3062,15 @@ def test_summarize_args_sessions_rows_are_the_shared_decision() -> None:
     assert _summarize_args("sessions", {"op": "park", "pid": 48213}) == "park · pid 48213"
     assert _summarize_args("sessions", {"op": "park", "target": "crew"}) == "park · crew"
     assert _summarize_args("sessions", {"op": "park"}) == "park · self"
+    # A live row describes a request; success belongs to the runtime receipt.
+    assert _summarize_args("sessions", {"op": "goal"}) == "goal · status"
+    assert (
+        _summarize_args("sessions", {"op": "goal", "prompt": "fix\nCSV"}) == "goal · set · fix CSV"
+    )
+    assert _summarize_args("sessions", {"op": "loop"}) == "loop · status"
+    assert _summarize_args("sessions", {"op": "loop", "prompt": "123"}) == "loop · start · 123"
+    assert _summarize_args("sessions", {"op": "loop", "iterations": 3}) == "loop · start · ×3"
+    assert _summarize_args("sessions", {"op": "loop", "stop": True}) == "loop · stop"
     assert _summarize_args("sessions", {"op": "frobnicate"}) == "frobnicate"
     # R2 (round 1): a degenerate call stands on the tool name, exactly as the
     # TUI's row does — `sessions_row_summary` returns "" when even the op is
@@ -3217,6 +3330,44 @@ def test_a_legacy_handle_without_an_id_keeps_the_tail_dedup() -> None:
     added = fold.absorb_user_event(Message.user("no id supplied"))
     assert added is False
     assert len([e for e in fold.projection.transcript if e.text == "no id supplied"]) == 1
+
+
+def test_legacy_echo_is_consumed_once_and_never_anchors_a_pending_steer() -> None:
+    fold = make_fold()
+    fold.absorb_user_event(Message.user("start", id="start"))
+    fold.note_user_message("again", steer=True, message_id="exact")
+    fold.note_user_message("again", steer=True)
+    assert not fold.absorb_user_event(Message.user("again", id="exact"))
+    assert fold.projection.steer_journal_order == {"exact": "start"}
+    legacy = Message.user("again", id="legacy")
+    assert not fold.absorb_user_event(legacy)
+    assert not fold.absorb_user_event(legacy)  # redelivery
+    assert fold.absorb_user_event(Message.user("again", id="fresh"))
+    assert [(row.id, row.kind) for row in fold.projection.transcript] == [
+        ("start", "user"),
+        ("exact", "steer"),
+        ("legacy", "steer"),
+        ("fresh", "user"),
+    ]
+
+
+def test_legacy_echo_retired_on_tail_trim_and_history_rebuild(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("local_operator.mobile.projection.PROJECTION_TRANSCRIPT_LIMIT", 3)
+    fold = make_fold()
+    first = Message.user("inherited")
+    fold.fold_history([first])
+    fold.note_user_message("again", steer=True)
+    fold.absorb_user_event(Message.user("next"))
+    fold.absorb_user_event(Message.user("next again"))
+    assert not fold._pending_user_echoes
+    assert fold.absorb_user_event(Message.user("again"))
+
+    fold.note_user_message("again")
+    fold.fold_history([Message.user("again")])
+    assert not fold._pending_user_echoes
+    assert fold.absorb_user_event(Message.user("again"))
 
 
 # --- a $skill payload paints the typed line on the LIVE fold too ----------------
@@ -4163,6 +4314,111 @@ def _freeze(monkeypatch: pytest.MonkeyPatch) -> _StubClock:
     return clock
 
 
+@pytest.mark.parametrize("tail", ["", "."])
+def test_prose_ended_closes_only_the_current_span(
+    monkeypatch: pytest.MonkeyPatch, tail: str
+) -> None:
+    clock = _freeze(monkeypatch)
+    fold = make_fold()
+    p = fold.projection
+    fold.fold_event(AgentStartEvent(generation=1))
+    message = Message.assistant()
+    fold.fold_event(MessageStartEvent(message=message))
+    fold.fold_event(MessageUpdateEvent(message=message, prose_ended=True))
+    assert not p.transcript[-1].invocation_start
+    fold.fold_event(MessageUpdateEvent(message=message, delta="First"))
+    assert p.transcript[-1].invocation_start
+    assert p.activity == "responding"
+    clock.advance(12)
+    fold.fold_event(MessageUpdateEvent(message=message, delta=tail, prose_ended=True))
+    assert p.transcript[-1].text == "First" + tail
+    assert not p.transcript[-1].final
+    assert (p.activity, p.activity_started_s) == ("thinking", 0.0)
+    clock.advance(5)
+    fold.fold_event(MessageUpdateEvent(message=message, prose_ended=True))
+    # The next relay repaint must still date from the original boundary.
+    fold.redate_from_phase()
+    assert (p.activity, p.activity_started_s) == ("thinking", 5.0)
+    fold.fold_event(MessageUpdateEvent(message=message, delta=" Next"))
+    assert p.transcript[-1].text == "First" + tail + " Next"
+    assert (p.activity, p.activity_started_s) == ("responding", 0.0)
+
+
+def test_prose_ended_rejects_stale_or_non_assistant_edges() -> None:
+    fold = make_fold()
+    fold.fold_event(AgentStartEvent(generation=1))
+    old = Message.assistant()
+    fold.fold_event(MessageStartEvent(message=old))
+    fold.fold_event(MessageEndEvent(message=old))
+    for ended in (True, False):
+        fold.fold_event(MessageUpdateEvent(message=old, delta="late", prose_ended=ended))
+        assert fold.projection.activity == "thinking"
+    current = Message.assistant()
+    fold.fold_event(MessageStartEvent(message=current))
+    fold.fold_event(MessageUpdateEvent(message=current, delta="live"))
+    stale = (
+        old,
+        Message.assistant(),
+        Message.user("not prose", id=current.id),
+        CustomMessage(custom_type="session_state", id=current.id, details={}),
+    )
+    for message in stale:
+        fold.fold_event(MessageUpdateEvent(message=message, delta=".", prose_ended=True))
+        assert fold.projection.activity == "responding"
+    fold.fold_event(MessageUpdateEvent(message=current, prose_ended=True))
+    for message in stale:
+        fold.fold_event(MessageUpdateEvent(message=message, delta="oops"))
+        assert fold.projection.activity == "thinking"
+        assert fold.projection.transcript[-1].text == "live"
+
+
+@pytest.mark.parametrize("intent", ["reading", "thinking", "responding"])
+def test_prose_ended_never_uses_tool_intent_as_a_phase(intent: str) -> None:
+    fold = make_fold()
+    fold.fold_event(AgentStartEvent(generation=1))
+    current = Message.assistant()
+    fold.fold_event(MessageStartEvent(message=current))
+    fold.fold_event(MessageUpdateEvent(message=current, delta="checking"))
+    fold.fold_event(ToolCallComposeEvent(tool_call_id="t", tool_name="read", argument_bytes=1))
+    fold.fold_event(MessageUpdateEvent(message=current, prose_ended=True))
+    assert fold.projection.activity == "dictating read"
+    fold.fold_event(
+        ToolExecutionStartEvent(tool_call_id="t", tool_name="read", args={}, intent=intent)
+    )
+    fold.fold_event(MessageUpdateEvent(message=current, prose_ended=True))
+    assert fold.projection.activity == intent
+    fold.fold_event(MessageUpdateEvent(message=current, delta=" more"))
+    assert fold.projection.activity == intent
+    fold.fold_event(MessageEndEvent(message=current))
+    assert fold.projection.activity == intent
+
+
+def test_prose_ended_at_attach_follows_the_observed_reply_without_a_start() -> None:
+    fold = _attached(_ClockSession(phase=("responding", time.time() - 30)))
+    message = Message.assistant()
+    fold.fold_event(MessageUpdateEvent(message=message, delta="joined"))
+    fold.fold_event(MessageUpdateEvent(message=Message.assistant(), prose_ended=True))
+    assert fold.projection.activity == "responding"
+    fold.fold_event(MessageUpdateEvent(message=message, prose_ended=True))
+    assert fold.projection.activity == "thinking"
+    fold.fold_event(MessageUpdateEvent(message=Message.assistant(), delta="wrong reply"))
+    assert fold.projection.activity == "thinking"
+    fold.fold_event(MessageUpdateEvent(message=message, delta="more"))
+    assert fold.projection.activity == "responding"
+
+
+def test_prose_ended_as_first_attach_event_uses_only_the_live_reply() -> None:
+    fold = _attached(_ClockSession(phase=("responding", time.time() - 30)))
+    closed = Message.assistant(id=fold.projection.transcript[-1].id)
+    fold.fold_event(MessageUpdateEvent(message=closed, delta="stale"))
+    assert fold.projection.activity == ""
+    current = Message.assistant()
+    fold.fold_event(MessageUpdateEvent(message=current, delta=".", prose_ended=True))
+    assert fold.projection.activity == "thinking"
+    fold.fold_event(MessageUpdateEvent(message=current, delta="more"))
+    assert fold.projection.activity == "responding"
+
+
 def test_a_watched_phase_edge_publishes_a_known_zero_that_ticks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4187,7 +4443,8 @@ def test_a_watched_phase_edge_publishes_a_known_zero_that_ticks(
     # re-derived without moving its zero — and the number the phone reads now
     # describes the phase, not the event that repainted it.
     clock.advance(300)
-    fold.fold_event(MessageStartEvent(message=Message.assistant()))
+    message = Message.assistant()
+    fold.fold_event(MessageStartEvent(message=message))
     assert fold.projection.activity_started_s == 300.0
 
     # The prose edge is this fold's own edge, so it zeroes there too — and a
@@ -4196,12 +4453,12 @@ def test_a_watched_phase_edge_publishes_a_known_zero_that_ticks(
     # forward between repaints (the component test pins that half). This is the
     # state the previous head rendered with no digits for the phase's whole
     # life.
-    fold.fold_event(MessageUpdateEvent(message=Message.assistant(), delta="Here "))
+    fold.fold_event(MessageUpdateEvent(message=message, delta="Here "))
     assert fold.projection.activity == "responding"
     assert fold.projection.activity_started_s == 0.0
 
     clock.advance(45)
-    fold.fold_event(MessageUpdateEvent(message=Message.assistant(), delta=" more "))
+    fold.fold_event(MessageUpdateEvent(message=message, delta=" more "))
     assert fold.projection.activity_started_s == 0.0
     assert fold.projection.activity_started_s is not None
 
@@ -4386,8 +4643,9 @@ def test_refreshing_the_band_age_redates_a_frozen_snapshot(
     fold = make_fold()
     fold.reconcile_streaming(True)
     fold.fold_event(AgentStartEvent(generation=1))
-    fold.fold_event(MessageStartEvent(message=Message.assistant()))
-    fold.fold_event(MessageUpdateEvent(message=Message.assistant(), delta="Here "))
+    message = Message.assistant()
+    fold.fold_event(MessageStartEvent(message=message))
+    fold.fold_event(MessageUpdateEvent(message=message, delta="Here "))
     assert fold.projection.activity == "responding"
     assert fold.projection.activity_started_s == 0.0
 
@@ -4988,23 +5246,15 @@ def test_a_held_child_report_and_a_delivered_one_do_not_read_alike_on_the_phone(
         entries = fold_messages_to_entries(
             [row("qa-r2", report, held=True), row("rev-r6", report, held=False)]
         )
-        held, delivered = entries
+        (held,) = entries
 
-        assert held.kind == "notice" and delivered.kind == "notice"
+        assert held.kind == "notice" and held.details["job_held"] is True
         assert (
             held.details.get("severity") == "warning"
         ), f"the held row takes the tier the shared decision gives it (len={length})"
-        # THE MARKER SURVIVES AT EVERY LENGTH — the finding, stated as an assertion
-        # rather than as a threshold table.
-        assert marker in held.text, (
-            f"the arrival sentence was cut away at {length} characters of report: "
-            f"{held.text[-120:]!r}"
-        )
-        # ...and therefore the two rows are never byte-identical.
-        assert (
-            held.text != delivered.text
-        ), f"a held row must never fold identical to a delivered one (len={length})"
-        assert marker not in delivered.text
+        # The marker alone survives at every length, not the raw report or label.
+        assert held.text == marker
+        assert "label" not in held.details
 
 
 def test_set_spend_context_assigns_every_field_and_never_skips_a_none() -> None:
@@ -5521,3 +5771,969 @@ def test_bridge_peer_cycle_child_row_carries_the_same_facts() -> None:
     assert child.details["bridge_copy"] == live.details["bridge_copy"]
     assert child.details["bridge_copy"]["outcome"] == "not posted to a conversation"
     _no_bridge_ids(child.details["bridge_copy"])
+
+
+def test_ephemeral_nested_eval_subcalls_live_visibility_and_retirement_match_replay() -> None:
+    """Desktop #2347 parity: live nested ``eval`` sub-calls stay visible while
+    the outer ``eval`` runs, retire automatically when the outer ``eval``
+    settles, and leave zero live-vs-replay drift against
+    ``fold_messages_to_entries``."""
+    outer_id = "call_eval_1"
+    nested_a = f"{outer_id}:{'a' * 32}"
+    nested_b = f"{outer_id}:{'b' * 32}"
+
+    fold = make_fold()
+    fold.fold_event(AgentStartEvent(generation=1))
+    user_msg = Message.user("Run analysis")
+    fold.fold_event(MessageStartEvent(message=user_msg))
+    fold.fold_event(MessageEndEvent(message=user_msg))
+
+    outer_call = ToolCall(id=outer_id, name="eval", arguments={"code": "tool('read', path='a.py')"})
+    asst_call_msg = Message.assistant(tool_calls=[outer_call])
+    fold.fold_event(MessageStartEvent(message=asst_call_msg))
+    fold.fold_event(MessageEndEvent(message=asst_call_msg))
+
+    fold.fold_event(
+        ToolExecutionStartEvent(tool_call_id=outer_id, tool_name="eval", args=outer_call.arguments)
+    )
+    fold.fold_event(
+        ToolExecutionStartEvent(tool_call_id=nested_a, tool_name="read", args={"path": "a.py"})
+    )
+    fold.fold_event(
+        ToolExecutionEndEvent(
+            tool_call_id=nested_a,
+            tool_name="read",
+            result=ToolResult(
+                tool_call_id=nested_a, tool_name="read", content=[TextContent(text="ok")]
+            ),
+        )
+    )
+    fold.fold_event(
+        ToolExecutionStartEvent(tool_call_id=nested_b, tool_name="bash", args={"command": "ls"})
+    )
+    # While outer eval is running, both nested sub-calls are visible in live projection.
+    live_tool_ids = [r.tool_call_id for r in fold.projection.transcript if r.kind == "tool"]
+    assert live_tool_ids == [outer_id, nested_a, nested_b]
+
+    fold.fold_event(
+        ToolExecutionEndEvent(
+            tool_call_id=nested_b,
+            tool_name="bash",
+            result=ToolResult(
+                tool_call_id=nested_b, tool_name="bash", content=[TextContent(text="a.py")]
+            ),
+        )
+    )
+    outer_result = ToolResult(
+        tool_call_id=outer_id, tool_name="eval", content=[TextContent(text="done")]
+    )
+    fold.fold_event(
+        ToolExecutionEndEvent(tool_call_id=outer_id, tool_name="eval", result=outer_result)
+    )
+    answer_msg = Message.assistant("Analysis complete.")
+    fold.fold_event(MessageStartEvent(message=answer_msg))
+    fold.fold_event(MessageEndEvent(message=answer_msg))
+    fold.fold_event(AgentEndEvent(generation=1))
+
+    # Once outer eval settles, ephemeral nested rows are retired cleanly.
+    settled_live_tools = [r.tool_call_id for r in fold.projection.transcript if r.kind == "tool"]
+    assert settled_live_tools == [outer_id]
+
+    # Durable replay through fold_messages_to_entries matches the exact tool rows.
+    history: list[AgentMessage] = [
+        user_msg,
+        asst_call_msg,
+        Message.tool_result(outer_result),
+        answer_msg,
+    ]
+    replayed = fold_messages_to_entries(history)
+    replayed_tools = [r.tool_call_id for r in replayed if r.kind == "tool"]
+    assert settled_live_tools == replayed_tools
+
+
+def test_ephemeral_nested_eval_subcalls_retire_on_abort_and_preserve_peer_cycle_detection() -> None:
+    """Aborted turns retire orphaned nested eval rows and mark the abandoned
+    outer tool interrupted, while peer-cycle live step_live_result and certified
+    child restoration remain intact."""
+    outer_id = "call_eval_abort"
+    nested_id = f"{outer_id}:{'0123456789abcdef' * 2}"
+
+    fold = make_fold()
+    fold.fold_event(AgentStartEvent(generation=1))
+    fold.fold_event(ToolExecutionStartEvent(tool_call_id=outer_id, tool_name="eval", args={}))
+    fold.fold_event(ToolExecutionStartEvent(tool_call_id=nested_id, tool_name="read", args={}))
+    assert [r.tool_call_id for r in fold.projection.transcript if r.kind == "tool"] == [
+        outer_id,
+        nested_id,
+    ]
+
+    # Cut-off turn ends without ToolExecutionEndEvent for either call.
+    fold.fold_event(AgentEndEvent(generation=1, aborted=True))
+    tools_after_abort = [r for r in fold.projection.transcript if r.kind == "tool"]
+    assert [r.tool_call_id for r in tools_after_abort] == [outer_id]
+    assert tools_after_abort[0].tool_state == "interrupted"
+
+    # Peer-cycle detection with a wrapped nested send + quiet eval root still
+    # steps live results and restores the certified child row cleanly.
+    from local_operator.harness.types import QUIET_TURN_KEY, PeerMessageDeliveredEvent
+    from tests.unit.session.test_peer_cycle_display_archive import make_cycle
+
+    _, history, record = make_cycle(wrapped_send=True)
+    peer_proj = SessionProjection(session_id=record["session_id"], pid=1)
+    peer_fold = ProjectionFold(peer_proj)
+    peer_fold.set_peer_cycle_source(
+        {"records": [record]}, transcript=None, owner_epoch="owner-epoch"
+    )
+    peer_fold.fold_history(history)
+    # Certified peer_cycle child row restored on fold_history survives a subsequent AgentEndEvent.
+    certified_before = [
+        r.tool_call_id for r in peer_proj.transcript if r.kind == "tool" and r.tool_name == "send"
+    ]
+    assert len(certified_before) == 1
+    peer_fold.fold_event(AgentEndEvent(generation=1))
+    certified_after = [
+        r.tool_call_id for r in peer_proj.transcript if r.kind == "tool" and r.tool_name == "send"
+    ]
+    assert certified_after == certified_before
+
+    # Direct live peer-cycle still closes through step_live_result even when
+    # preceded by an ephemeral nested eval call in an unrelated turn.
+    live_proj = SessionProjection(session_id="sess-live-peer", pid=1)
+    live_fold = ProjectionFold(live_proj)
+    live_fold.set_peer_cycle_source(None, transcript=None, owner_epoch="owner-epoch")
+    live_fold.fold_event(AgentStartEvent(generation=1))
+    live_fold.fold_event(
+        PeerMessageDeliveredEvent(message_id="pm-1", body="hello", sender={"pid": 42})
+    )
+    send_call = ToolCall(id="call_send_1", name="send", arguments={"message": "ack"})
+    quiet_call = ToolCall(id="call_quiet_1", name="no_reply", arguments={})
+    live_fold.fold_event(MessageEndEvent(message=Message.assistant(tool_calls=[send_call])))
+    live_fold.fold_event(
+        ToolExecutionStartEvent(
+            tool_call_id="call_send_1", tool_name="send", args={"message": "ack"}
+        )
+    )
+    live_fold.fold_event(
+        ToolExecutionEndEvent(
+            tool_call_id="call_send_1",
+            tool_name="send",
+            result=ToolResult(
+                tool_call_id="call_send_1",
+                tool_name="send",
+                content=[TextContent(text="sent")],
+                details={},
+            ),
+        )
+    )
+    live_fold.fold_event(MessageEndEvent(message=Message.assistant(tool_calls=[quiet_call])))
+    live_fold.fold_event(
+        ToolExecutionStartEvent(tool_call_id="call_quiet_1", tool_name="no_reply", args={})
+    )
+    live_fold.fold_event(
+        ToolExecutionEndEvent(
+            tool_call_id="call_quiet_1",
+            tool_name="no_reply",
+            result=ToolResult(
+                tool_call_id="call_quiet_1",
+                tool_name="no_reply",
+                content=[],
+                details={QUIET_TURN_KEY: True},
+            ),
+        )
+    )
+    assert any("peer_cycle" in row.details for row in live_proj.transcript)
+
+
+def test_user_action_waiting_notice_scoped_to_running_tool_and_retired_cleanly() -> None:
+    """Desktop #2318 parity: ``attention='user_action'`` notices project only
+    while their linked tool call is running, replace prior notices for the same
+    call, and retire on tool end, drop, turn end, and history rebuild."""
+    fold = make_fold()
+    fold.fold_event(AgentStartEvent(generation=1))
+
+    # Stale/unlinked user_action notices before the tool starts are dropped.
+    fold.fold_event(
+        NoticeEvent(text="Too early", kind="info", attention="user_action", tool_call_id="c1")
+    )
+    fold.fold_event(NoticeEvent(text="No call id", kind="info", attention="user_action"))
+    assert [r for r in fold.projection.transcript if r.kind == "notice"] == []
+
+    # Queued (not yet running) tool also refuses a waiting notice.
+    fold.fold_event(
+        ToolCallComposeEvent(
+            tool_call_id="c1", tool_name="bash", argument_bytes=8, dictation_complete=True
+        )
+    )
+    fold.fold_event(
+        NoticeEvent(text="Still queued", kind="info", attention="user_action", tool_call_id="c1")
+    )
+    assert [r for r in fold.projection.transcript if r.kind == "notice"] == []
+
+    # Running tool admits the waiting notice with typed details.
+    fold.fold_event(ToolExecutionStartEvent(tool_call_id="c1", tool_name="bash", args={}))
+    fold.fold_event(
+        NoticeEvent(
+            text="Sign in in your browser (step 1).",
+            kind="info",
+            attention="user_action",
+            tool_call_id="c1",
+        )
+    )
+    notices = [r for r in fold.projection.transcript if r.kind == "notice"]
+    assert len(notices) == 1
+    assert notices[0].text == "Sign in in your browser (step 1)."
+    assert notices[0].details == {
+        "severity": "info",
+        "attention": "user_action",
+        "tool_call_id": "c1",
+    }
+
+    # A second waiting notice for the same running tool replaces the first.
+    fold.fold_event(
+        NoticeEvent(
+            text="Confirm access in your browser (step 2).",
+            kind="info",
+            attention="user_action",
+            tool_call_id="c1",
+        )
+    )
+    notices = [r for r in fold.projection.transcript if r.kind == "notice"]
+    assert [n.text for n in notices] == ["Confirm access in your browser (step 2)."]
+
+    # ToolExecutionEndEvent retires the linked notice immediately.
+    fold.fold_event(
+        ToolExecutionEndEvent(
+            tool_call_id="c1",
+            tool_name="bash",
+            result=ToolResult(
+                tool_call_id="c1", tool_name="bash", content=[TextContent(text="ok")]
+            ),
+        )
+    )
+    assert [r for r in fold.projection.transcript if r.kind == "notice"] == []
+
+    # Late notice after the tool settled is dropped.
+    fold.fold_event(
+        NoticeEvent(text="Late notice", kind="info", attention="user_action", tool_call_id="c1")
+    )
+    assert [r for r in fold.projection.transcript if r.kind == "notice"] == []
+
+    # _drop_tool_row (e.g. ask-gate divert or nested eval retirement) retires it too.
+    fold.fold_event(ToolExecutionStartEvent(tool_call_id="c2", tool_name="bash", args={}))
+    fold.fold_event(
+        NoticeEvent(text="Wait on c2", kind="info", attention="user_action", tool_call_id="c2")
+    )
+    assert len([r for r in fold.projection.transcript if r.kind == "notice"]) == 1
+    fold._drop_tool_row("c2")
+    assert [r for r in fold.projection.transcript if r.kind == "notice"] == []
+
+    # AgentEndEvent retires any remaining waiting notice on an aborted turn.
+    fold.fold_event(ToolExecutionStartEvent(tool_call_id="c3", tool_name="bash", args={}))
+    fold.fold_event(
+        NoticeEvent(text="Wait on c3", kind="info", attention="user_action", tool_call_id="c3")
+    )
+    assert len([r for r in fold.projection.transcript if r.kind == "notice"]) == 1
+    fold.fold_event(AgentEndEvent(generation=1, aborted=True))
+    assert [r for r in fold.projection.transcript if r.kind == "notice"] == []
+
+
+def test_agent_end_retires_abandoned_live_tool_rows_and_accepts_late_end() -> None:
+    """Desktop #2337 parity: ``AgentEndEvent`` settles abandoned composing,
+    queued, and running tool rows to ``interrupted`` (matching replay) while
+    leaving settled rows untouched and still accepting a late real end."""
+    fold = make_fold()
+    fold.fold_event(AgentStartEvent(generation=1))
+    fold.fold_event(ToolExecutionStartEvent(tool_call_id="done_c", tool_name="bash", args={}))
+    fold.fold_event(
+        ToolExecutionEndEvent(
+            tool_call_id="done_c",
+            tool_name="bash",
+            result=ToolResult(
+                tool_call_id="done_c", tool_name="bash", content=[TextContent(text="ok")]
+            ),
+        )
+    )
+    fold.fold_event(
+        ToolCallComposeEvent(tool_call_id="comp_c", tool_name="read", argument_bytes=10)
+    )
+    fold.fold_event(
+        ToolCallComposeEvent(
+            tool_call_id="queue_c", tool_name="write", argument_bytes=12, dictation_complete=True
+        )
+    )
+    fold.fold_event(
+        ToolExecutionStartEvent(tool_call_id="run_c", tool_name="bash", args={"command": "echo hi"})
+    )
+    fold.fold_event(AgentEndEvent(generation=1, aborted=True))
+
+    states = {r.tool_call_id: r.tool_state for r in fold.projection.transcript if r.kind == "tool"}
+    assert states == {
+        "done_c": "done",
+        "comp_c": "interrupted",
+        "queue_c": "interrupted",
+        "run_c": "interrupted",
+    }
+
+    # A late real ToolExecutionEndEvent still settles with its true outcome and stashed args.
+    fold.fold_event(
+        ToolExecutionEndEvent(
+            tool_call_id="run_c",
+            tool_name="bash",
+            result=ToolResult(
+                tool_call_id="run_c", tool_name="bash", content=[TextContent(text="hi")]
+            ),
+            duration_s=1.2,
+        )
+    )
+    run_row = next(r for r in fold.projection.transcript if r.tool_call_id == "run_c")
+    assert run_row.tool_state == "done"
+    assert run_row.elapsed_s == 1.2
+    assert run_row.details.get("args") == {"command": "echo hi"}
+
+
+def test_user_action_notice_advances_version_and_skips_bump_on_reject() -> None:
+    """R1-M1: accepted ``attention='user_action'`` notices (both initial and
+    replacement for a running tool) must fall through to ``_bump()`` so
+    ``MobileDaemon._connect_phone`` pushes a repaint, while rejected notices
+    (non-running tool, missing id, or blank text) leave ``version`` unchanged."""
+    fold = make_fold()
+    fold.fold_event(AgentStartEvent(generation=1))
+
+    # Rejected: tool has not started yet, missing call id, or blank text.
+    v_before = fold.projection.version
+    fold.fold_event(
+        NoticeEvent(text="Too early", kind="info", attention="user_action", tool_call_id="c1")
+    )
+    fold.fold_event(NoticeEvent(text="No call id", kind="info", attention="user_action"))
+    fold.fold_event(
+        NoticeEvent(text="   ", kind="info", attention="user_action", tool_call_id="c1")
+    )
+    assert fold.projection.version == v_before
+
+    # Rejected: tool is queued, not yet running.
+    fold.fold_event(
+        ToolCallComposeEvent(
+            tool_call_id="c1", tool_name="bash", argument_bytes=8, dictation_complete=True
+        )
+    )
+    v_queued = fold.projection.version
+    fold.fold_event(
+        NoticeEvent(text="Still queued", kind="info", attention="user_action", tool_call_id="c1")
+    )
+    assert fold.projection.version == v_queued
+
+    # Accepted initial notice for running tool increments version.
+    fold.fold_event(ToolExecutionStartEvent(tool_call_id="c1", tool_name="bash", args={}))
+    v_running = fold.projection.version
+    fold.fold_event(
+        NoticeEvent(
+            text="Complete OAuth sign-in (step 1).",
+            kind="info",
+            attention="user_action",
+            tool_call_id="c1",
+        )
+    )
+    assert fold.projection.version == v_running + 1
+
+    # Rejected blank-text notice for the running tool does not bump version or drop notice.
+    fold.fold_event(
+        NoticeEvent(text="  \n\t ", kind="info", attention="user_action", tool_call_id="c1")
+    )
+    assert fold.projection.version == v_running + 1
+    assert [r.text for r in fold.projection.transcript if r.kind == "notice"] == [
+        "Complete OAuth sign-in (step 1)."
+    ]
+
+    # Accepted replacement notice for the same running tool increments version again.
+    fold.fold_event(
+        NoticeEvent(
+            text="Approve permissions in your browser (step 2).",
+            kind="warning",
+            attention="user_action",
+            tool_call_id="c1",
+        )
+    )
+    assert fold.projection.version == v_running + 2
+    assert [r.text for r in fold.projection.transcript if r.kind == "notice"] == [
+        "Approve permissions in your browser (step 2)."
+    ]
+
+    # Once the tool settles, a late notice is rejected without bumping version.
+    fold.fold_event(
+        ToolExecutionEndEvent(
+            tool_call_id="c1",
+            tool_name="bash",
+            result=ToolResult(
+                tool_call_id="c1", tool_name="bash", content=[TextContent(text="ok")]
+            ),
+        )
+    )
+    v_settled = fold.projection.version
+    fold.fold_event(
+        NoticeEvent(text="Too late", kind="info", attention="user_action", tool_call_id="c1")
+    )
+    assert fold.projection.version == v_settled
+
+
+def test_agent_start_retires_lingering_transient_rows_when_agent_end_skipped() -> None:
+    """R1-m2: ``AgentStartEvent`` retires lingering ``user_action`` notices and
+    ephemeral nested ``eval`` sub-calls from turn 1 when ``AgentEndEvent`` was
+    skipped before turn 2 starts (matching Desktop #2318)."""
+    outer_id = "call_eval_t1"
+    nested_id = f"{outer_id}:{'0123456789abcdef' * 2}"
+
+    fold = make_fold()
+    fold.fold_event(AgentStartEvent(generation=1))
+    fold.fold_event(ToolExecutionStartEvent(tool_call_id=outer_id, tool_name="eval", args={}))
+    fold.fold_event(ToolExecutionStartEvent(tool_call_id=nested_id, tool_name="read", args={}))
+    fold.fold_event(ToolExecutionStartEvent(tool_call_id="c_auth", tool_name="bash", args={}))
+    fold.fold_event(
+        NoticeEvent(
+            text="Approve login in browser.",
+            kind="info",
+            attention="user_action",
+            tool_call_id="c_auth",
+        )
+    )
+
+    assert [r.tool_call_id for r in fold.projection.transcript if r.kind == "tool"] == [
+        outer_id,
+        nested_id,
+        "c_auth",
+    ]
+    assert [r.id for r in fold.projection.transcript if r.kind == "notice"] == ["nt-action-c_auth"]
+
+    # Skip AgentEndEvent and begin turn 2 directly.
+    fold.fold_event(AgentStartEvent(generation=2))
+
+    assert [r for r in fold.projection.transcript if r.kind == "notice"] == []
+    assert [r.tool_call_id for r in fold.projection.transcript if r.kind == "tool"] == [
+        outer_id,
+        "c_auth",
+    ]
+    assert fold._tool_action_notice_ids == {}
+    assert fold._ephemeral_nested_calls == {}
+
+
+def test_monitor_prompt_alert_details_match_across_live_replay_and_tier3() -> None:
+    """Desktop #2354: producer-typed monitor_prompt alert kind (disabled/stalled/blind)
+    and sanitized name survive live delivery, durable replay, and Tier-3 capping,
+    while routine/unlisted monitor kinds never emit an alert kind."""
+    from local_operator.mobile.projection import (
+        cap_projection_frame,
+        fold_messages_to_entries,
+    )
+    from local_operator.mobile.types import TranscriptEntry
+    from local_operator.monitors.spec import MONITOR_PROMPT_MESSAGE_TYPE
+
+    for kind in ("disabled", "stalled", "blind"):
+        raw_details = {
+            "kind": kind,
+            "name": "CI\x1b[31m watch\nline2",
+            "text": f"Watch {kind}",
+            "notify": True,
+        }
+        msg = CustomMessage(
+            id=f"m-{kind}", custom_type=MONITOR_PROMPT_MESSAGE_TYPE, details=raw_details
+        )
+        (replayed,) = fold_messages_to_entries([msg])
+        live = make_fold()
+        live.note_nonpeer_delivery(
+            raw_details["text"],
+            message_id=msg.id,
+            custom_type=MONITOR_PROMPT_MESSAGE_TYPE,
+            display_details=raw_details,
+        )
+        (live_row,) = live.projection.transcript
+        assert replayed.custom_type == live_row.custom_type == MONITOR_PROMPT_MESSAGE_TYPE
+        assert replayed.details == {"kind": kind, "name": "CI watch line2"}
+        assert live_row.details["kind"] == kind
+        assert live_row.details["name"] == "CI watch line2"
+
+        # Tier-3 frame pressure keeps alert kind + name while shedding unrelated expand payloads.
+        proj = SessionProjection(
+            session_id="s1",
+            pid=1,
+            transcript=[
+                live_row,
+                TranscriptEntry(id="big-tool", kind="tool", details={"output": "x" * 30_000}),
+            ],
+        )
+        frame, degraded = cap_projection_frame(proj, cap_bytes=12_000)
+        assert degraded
+        assert frame["transcript"][0]["details"] == {"kind": kind, "name": "CI watch line2"}
+        assert frame["transcript"][1]["details"] == {}
+
+    # Unlisted/routine kind (e.g. "restored") must NOT emit alert `kind` in live, replay, or Tier 3.
+    routine_details = {"kind": "restored", "name": "CI watch", "text": "Monitor restored"}
+    routine_msg = CustomMessage(
+        id="m-restored", custom_type=MONITOR_PROMPT_MESSAGE_TYPE, details=routine_details
+    )
+    (routine_replayed,) = fold_messages_to_entries([routine_msg])
+    assert routine_replayed.details == {"name": "CI watch"}
+
+    live_routine = make_fold()
+    live_routine.note_nonpeer_delivery(
+        routine_details["text"],
+        message_id=routine_msg.id,
+        custom_type=MONITOR_PROMPT_MESSAGE_TYPE,
+        display_details=routine_details,
+    )
+    (live_routine_row,) = live_routine.projection.transcript
+    assert "kind" not in live_routine_row.details
+    assert live_routine_row.details["name"] == "CI watch"
+
+    # Even if an unlisted kind were injected directly into a projection entry, Tier 3 strips it.
+    poisoned = SessionProjection(
+        session_id="s1",
+        pid=1,
+        transcript=[
+            TranscriptEntry(
+                id="m-poison",
+                kind="notice",
+                text="restored",
+                custom_type=MONITOR_PROMPT_MESSAGE_TYPE,
+                details={"kind": "restored", "name": "CI watch", "extra": "drop-me"},
+            ),
+            TranscriptEntry(id="big", kind="tool", details={"output": "x" * 30_000}),
+        ],
+    )
+    frame, degraded = cap_projection_frame(poisoned, cap_bytes=12_000)
+    assert degraded
+    assert frame["transcript"][0]["details"] == {"name": "CI watch"}
+
+    # Unhashable / non-string details.kind must never raise TypeError across
+    # replay, live delivery, or Tier-3 frame capping, and must not preserve "kind".
+    for idx, bad_kind in enumerate((["disabled"], {"a": 1}, 123, None)):
+        bad_details: dict[str, Any] = {"kind": bad_kind, "name": "CI watch", "text": "x"}
+        bad_msg = CustomMessage(
+            id=f"m-bad-kind-{idx}", custom_type=MONITOR_PROMPT_MESSAGE_TYPE, details=bad_details
+        )
+        (bad_replayed,) = fold_messages_to_entries([bad_msg])
+        assert "kind" not in bad_replayed.details
+        assert bad_replayed.details == {"name": "CI watch"}
+
+        bad_live = make_fold()
+        bad_live.note_nonpeer_delivery(
+            "x",
+            message_id=bad_msg.id,
+            custom_type=MONITOR_PROMPT_MESSAGE_TYPE,
+            display_details=bad_details,
+        )
+        (bad_live_row,) = bad_live.projection.transcript
+        assert "kind" not in bad_live_row.details
+
+        bad_proj = SessionProjection(
+            session_id="s1",
+            pid=1,
+            transcript=[
+                TranscriptEntry(
+                    id=f"m-tier3-bad-{idx}",
+                    kind="notice",
+                    text="x",
+                    custom_type=MONITOR_PROMPT_MESSAGE_TYPE,
+                    details={"kind": bad_kind, "name": "CI watch", "extra": "drop-me"},
+                ),
+                TranscriptEntry(id="big", kind="tool", details={"output": "x" * 30_000}),
+            ],
+        )
+        bad_frame, bad_degraded = cap_projection_frame(bad_proj, cap_bytes=12_000)
+        assert bad_degraded
+        assert bad_frame["transcript"][0]["details"] == {"name": "CI watch"}
+
+    # Legacy entries with empty custom_type and details.custom_kind preserve bounded
+    # monitor alert and video job_result keys AND retain custom_kind across Tier 3.
+    legacy_proj = SessionProjection(
+        session_id="s1",
+        pid=1,
+        transcript=[
+            TranscriptEntry(
+                id="m-legacy-alert",
+                kind="notice",
+                text="Watch disabled",
+                custom_type="",
+                details={
+                    "custom_kind": MONITOR_PROMPT_MESSAGE_TYPE,
+                    "kind": "disabled",
+                    "name": "CI watch",
+                    "extra": "drop-me",
+                },
+            ),
+            TranscriptEntry(
+                id="jr-legacy-vid",
+                kind="notice",
+                text="",
+                custom_type="",
+                details={
+                    "custom_kind": "job_result",
+                    "job": "vid_legacy",
+                    "job_id": "obs_legacy",
+                    "content_type": "video/mp4",
+                    "media_result": True,
+                    "material": "video",
+                    "signed_url": "https://secret.example/drop",
+                },
+            ),
+            TranscriptEntry(
+                id="m-legacy-bad-kind",
+                kind="notice",
+                text="ignored",
+                custom_type="",
+                details={"custom_kind": ["job_result"], "extra": "drop-me"},
+            ),
+            TranscriptEntry(id="big", kind="tool", details={"output": "x" * 30_000}),
+        ],
+    )
+    legacy_frame, legacy_degraded = cap_projection_frame(legacy_proj, cap_bytes=12_000)
+    assert legacy_degraded
+    assert legacy_frame["transcript"][0]["details"] == {
+        "custom_kind": MONITOR_PROMPT_MESSAGE_TYPE,
+        "kind": "disabled",
+        "name": "CI watch",
+    }
+    assert legacy_frame["transcript"][1]["details"] == {
+        "custom_kind": "job_result",
+        "job": "vid_legacy",
+        "job_id": "obs_legacy",
+        "content_type": "video/mp4",
+        "media_result": True,
+        "material": "video",
+    }
+    assert legacy_frame["transcript"][2]["details"] == {}
+
+
+def test_detached_media_tool_details_and_video_status_allowlist_across_live_replay_tier3() -> None:
+    """Desktop #2357: generate_video, generate_music, and video_status preserve
+    bounded job/status facts across live updates/settle, durable replay, and
+    Tier-3 capping while stripping signed URLs, provider payloads, and faults."""
+    from local_operator.mobile.projection import (
+        cap_projection_frame,
+        fold_messages_to_entries,
+    )
+    from local_operator.mobile.types import TranscriptEntry
+
+    digest = "0123456789abcdef0123456789abcdef"
+
+    # 1. generate_video queued registration + estimated_cost_usd + skipped fault
+    gv_call = ToolCall(id="c-gv", name="generate_video", arguments={"prompt": "ocean waves"})
+    gv_details = {
+        "stage": "queued",
+        "job_id": "vid_job_1",
+        "estimated_cost_usd": 0.45,
+        "provider_url": "https://example.invalid/provider",
+    }
+    gv_assistant = Message.assistant(tool_calls=[gv_call])
+    gv_result = Message.tool_result(
+        ToolResult(
+            tool_call_id="c-gv",
+            content=[TextContent(text="Queued video")],
+            details=gv_details,
+        )
+    )
+    replayed_gv = [
+        e for e in fold_messages_to_entries([gv_assistant, gv_result]) if e.kind == "tool"
+    ][0]
+    assert replayed_gv.details["stage"] == "queued"
+    assert replayed_gv.details["job_id"] == "vid_job_1"
+    assert replayed_gv.details["estimated_cost_usd"] == 0.45
+    assert "provider_url" not in replayed_gv.details
+
+    live_gv = make_fold()
+    live_gv.fold_event(
+        ToolExecutionStartEvent(
+            tool_call_id="c-gv", tool_name="generate_video", args={"prompt": "ocean waves"}
+        )
+    )
+    live_gv.fold_event(
+        ToolExecutionUpdateEvent(
+            tool_call_id="c-gv",
+            tool_name="generate_video",
+            partial_result=AgentToolUpdate(
+                content=[TextContent(text="Submitting")],
+                details={"stage": "queued", "job_id": "vid_job_1", "estimated_cost_usd": 0.45},
+            ),
+        )
+    )
+    assert live_gv.projection.transcript[-1].details["job_id"] == "vid_job_1"
+    assert live_gv.projection.transcript[-1].details["estimated_cost_usd"] == 0.45
+    live_gv.fold_event(
+        ToolExecutionEndEvent(
+            tool_call_id="c-gv",
+            tool_name="generate_video",
+            result=ToolResult(
+                tool_call_id="c-gv",
+                content=[TextContent(text="Queued video")],
+                details=gv_details,
+            ),
+        )
+    )
+    assert live_gv.projection.transcript[-1].details == replayed_gv.details
+
+    # Skipped generate_video keeps only __fault="skipped" (never stale queued stage/job_id).
+    gv_skip_call = ToolCall(id="c-gv-skip", name="generate_video", arguments={"prompt": "skip"})
+    gv_skip_res = Message.tool_result(
+        ToolResult(
+            tool_call_id="c-gv-skip",
+            content=[TextContent(text="Skipped")],
+            details={"__fault": "skipped", "stage": "queued", "job_id": "stale"},
+        )
+    )
+    replayed_skip = [
+        e
+        for e in fold_messages_to_entries(
+            [Message.assistant(tool_calls=[gv_skip_call]), gv_skip_res]
+        )
+        if e.kind == "tool"
+    ][0]
+    assert replayed_skip.details["__fault"] == "skipped"
+    assert "stage" not in replayed_skip.details
+    assert "job_id" not in replayed_skip.details
+
+    # Non-"skipped" truthy __fault (aborted, denied, non-string True) on generate_video /
+    # generate_image must never strip __fault while forwarding queued stage/job_id.
+    for tool_nm, fault_val in (
+        ("generate_video", "aborted"),
+        ("generate_video", "denied"),
+        ("generate_video", True),
+        ("generate_image", "gate_failed"),
+    ):
+        f_call = ToolCall(id=f"c-f-{tool_nm}-{fault_val}", name=tool_nm, arguments={})
+        f_res = Message.tool_result(
+            ToolResult(
+                tool_call_id=f_call.id,
+                content=[TextContent(text="Faulted")],
+                details={"__fault": fault_val, "stage": "queued", "job_id": "stale_vid"},
+            )
+        )
+        replayed_fault = [
+            e
+            for e in fold_messages_to_entries([Message.assistant(tool_calls=[f_call]), f_res])
+            if e.kind == "tool"
+        ][0]
+        assert "stage" not in replayed_fault.details
+        assert "job_id" not in replayed_fault.details
+        if isinstance(fault_val, str):
+            assert replayed_fault.details["__fault"] == fault_val
+        else:
+            assert "__fault" not in replayed_fault.details
+
+    # 2. generate_music / modify_music keep material="music" + job_id ONLY when a
+    #    progress-contract discriminator is present (matching Desktop progressDetailsFrom).
+    gm_call = ToolCall(id="c-gm", name="generate_music", arguments={"prompt": "ambient"})
+    gm_res = Message.tool_result(
+        ToolResult(
+            tool_call_id="c-gm",
+            content=[TextContent(text="Queued music")],
+            details={"material": "music", "job_id": "mus_1", "stage": "queued"},
+        )
+    )
+    replayed_gm = [
+        e
+        for e in fold_messages_to_entries([Message.assistant(tool_calls=[gm_call]), gm_res])
+        if e.kind == "tool"
+    ][0]
+    assert replayed_gm.details["material"] == "music"
+    assert replayed_gm.details["job_id"] == "mus_1"
+    assert replayed_gm.details["stage"] == "queued"
+
+    # Numeric non-bool total + item satisfies the discriminator gate too.
+    gm_num_call = ToolCall(id="c-gm-num", name="modify_music", arguments={"prompt": "remix"})
+    gm_num_res = Message.tool_result(
+        ToolResult(
+            tool_call_id="c-gm-num",
+            content=[TextContent(text="Queued remix")],
+            details={"material": "music", "job_id": "mus_num", "total": 2, "item": 1},
+        )
+    )
+    replayed_gm_num = [
+        e
+        for e in fold_messages_to_entries([Message.assistant(tool_calls=[gm_num_call]), gm_num_res])
+        if e.kind == "tool"
+    ][0]
+    assert replayed_gm_num.details["material"] == "music"
+    assert replayed_gm_num.details["job_id"] == "mus_num"
+
+    # Without a progress discriminator (or with bool total/item), music tool drops job_id/material.
+    for idx, bad_music_details in enumerate(
+        (
+            {"material": "music", "job_id": "mus_no_disc"},
+            {"material": "music", "job_id": "mus_bool", "total": True, "item": 1},
+        )
+    ):
+        m_call = ToolCall(id=f"c-gm-bad-{idx}", name="generate_music", arguments={})
+        m_res = Message.tool_result(
+            ToolResult(
+                tool_call_id=m_call.id,
+                content=[TextContent(text="Done")],
+                details=bad_music_details,
+            )
+        )
+        replayed_m_bad = [
+            e
+            for e in fold_messages_to_entries([Message.assistant(tool_calls=[m_call]), m_res])
+            if e.kind == "tool"
+        ][0]
+        assert "material" not in replayed_m_bad.details
+        assert "job_id" not in replayed_m_bad.details
+
+    # 3. video_status allowlist: completed, direct poll, running (with watcher),
+    #    and rejection of signed URLs / arbitrary logs / __fault / non-video material.
+    vs_call = ToolCall(id="c-vs", name="video_status", arguments={"job_id": "vid_job_1"})
+    vs_res = Message.tool_result(
+        ToolResult(
+            tool_call_id="c-vs",
+            content=[TextContent(text="Completed")],
+            details={
+                "job_id": "vid_job_1",
+                "state": "completed",
+                "content_type": "video/mp4",
+                "digest": digest,
+                "duration_s": 6.0,
+                "cost_usd": 0.42,
+                "billing_basis": "billed",
+                "signed_url": "https://example.invalid/clip.mp4",
+                "provider_payload": {"raw": "payload"},
+                "log_lines": ["should-not-leak"],
+            },
+        )
+    )
+    replayed_vs = [
+        e
+        for e in fold_messages_to_entries([Message.assistant(tool_calls=[vs_call]), vs_res])
+        if e.kind == "tool"
+    ][0]
+    assert replayed_vs.details["job_id"] == "vid_job_1"
+    assert replayed_vs.details["state"] == "completed"
+    assert replayed_vs.details["content_type"] == "video/mp4"
+    assert replayed_vs.details["digest"] == digest
+    assert replayed_vs.details["duration_s"] == 6.0
+    assert replayed_vs.details["cost_usd"] == 0.42
+    assert replayed_vs.details["billing_basis"] == "billed"
+    assert "signed_url" not in replayed_vs.details
+    assert "provider_payload" not in replayed_vs.details
+    assert "log_lines" not in replayed_vs.details
+
+    # Direct cold poll (no state/job_id, uses job) normalizes to state="completed" + job_id.
+    vs_direct_call = ToolCall(id="c-vs-d", name="video_status", arguments={})
+    vs_direct_res = Message.tool_result(
+        ToolResult(
+            tool_call_id="c-vs-d",
+            content=[TextContent(text="Done")],
+            details={"job": "vid_direct", "content_type": "video/webm", "digests": [digest]},
+        )
+    )
+    replayed_vs_direct = [
+        e
+        for e in fold_messages_to_entries(
+            [Message.assistant(tool_calls=[vs_direct_call]), vs_direct_res]
+        )
+        if e.kind == "tool"
+    ][0]
+    assert replayed_vs_direct.details["job_id"] == "vid_direct"
+    assert replayed_vs_direct.details["state"] == "completed"
+    assert replayed_vs_direct.details["content_type"] == "video/webm"
+    assert replayed_vs_direct.details["digest"] == digest
+
+    # Running video_status keeps distinct watcher_job_id; faulted/non-video yields none.
+    vs_run_call = ToolCall(id="c-vs-r", name="video_status", arguments={})
+    vs_run_res = Message.tool_result(
+        ToolResult(
+            tool_call_id="c-vs-r",
+            content=[TextContent(text="Running")],
+            details={
+                "job_id": "vid_r",
+                "state": "running",
+                "watcher_job_id": "watch_1",
+                "signed_url": "https://example.invalid/running",
+            },
+        )
+    )
+    replayed_vs_run = [
+        e
+        for e in fold_messages_to_entries([Message.assistant(tool_calls=[vs_run_call]), vs_run_res])
+        if e.kind == "tool"
+    ][0]
+    assert replayed_vs_run.details["job_id"] == "vid_r"
+    assert replayed_vs_run.details["state"] == "running"
+    assert replayed_vs_run.details["watcher_job_id"] == "watch_1"
+    assert "signed_url" not in replayed_vs_run.details
+
+    vs_bad_call = ToolCall(id="c-vs-b", name="video_status", arguments={})
+    vs_bad_res = Message.tool_result(
+        ToolResult(
+            tool_call_id="c-vs-b",
+            content=[TextContent(text="Fault")],
+            details={
+                "job_id": "vid_bad",
+                "state": "completed",
+                "content_type": "video/mp4",
+                "__fault": "aborted",
+            },
+        )
+    )
+    replayed_vs_bad = [
+        e
+        for e in fold_messages_to_entries([Message.assistant(tool_calls=[vs_bad_call]), vs_bad_res])
+        if e.kind == "tool"
+    ][0]
+    assert "job_id" not in replayed_vs_bad.details
+    assert "state" not in replayed_vs_bad.details
+
+    # Explicit material=None on video_status is rejected (matching JS material !== undefined).
+    vs_null_call = ToolCall(id="c-vs-null", name="video_status", arguments={})
+    vs_null_res = Message.tool_result(
+        ToolResult(
+            tool_call_id="c-vs-null",
+            content=[TextContent(text="Done")],
+            details={
+                "job_id": "vid_null",
+                "state": "completed",
+                "content_type": "video/mp4",
+                "material": None,
+            },
+        )
+    )
+    replayed_vs_null = [
+        e
+        for e in fold_messages_to_entries(
+            [Message.assistant(tool_calls=[vs_null_call]), vs_null_res]
+        )
+        if e.kind == "tool"
+    ][0]
+    assert "job_id" not in replayed_vs_null.details
+    assert "state" not in replayed_vs_null.details
+
+    # 4. Tier-3 cap preserves only bounded condense keys on detached media tools and
+    #    still sheds ordinary tools to {}.
+    proj = SessionProjection(
+        session_id="s1",
+        pid=1,
+        transcript=[
+            replayed_gv,
+            replayed_skip,
+            replayed_gm,
+            replayed_vs,
+            TranscriptEntry(
+                id="plain-bash",
+                kind="tool",
+                tool_name="bash",
+                details={"output": "x" * 30_000, "job_id": "ignored"},
+            ),
+        ],
+    )
+    frame, degraded = cap_projection_frame(proj, cap_bytes=12_000)
+    assert degraded
+    by_id = {row["id"]: row for row in frame["transcript"]}
+    assert by_id[replayed_gv.id]["details"] == {"stage": "queued", "job_id": "vid_job_1"}
+    assert by_id[replayed_skip.id]["details"] == {"__fault": "skipped"}
+    assert by_id[replayed_gm.id]["details"] == {
+        "material": "music",
+        "job_id": "mus_1",
+        "stage": "queued",
+    }
+    assert by_id[replayed_vs.id]["details"] == {
+        "job_id": "vid_job_1",
+        "state": "completed",
+        "content_type": "video/mp4",
+    }
+    assert by_id["plain-bash"]["details"] == {}

@@ -20,6 +20,7 @@
   "cli.vault.status_not_connected": "منسلک نہیں: اس کلید کی کوئی فعال منظوری نہیں۔ `lop vault connect` چلائیں۔",
   "cli.vault.disconnected": "{count, plural, one {اس مشین کی ایجنٹ کلید ہٹا دی گئی۔} other {اس مشین سے # ایجنٹ کلیدیں ہٹا دی گئیں۔}} یہ ایجنٹ اب کوئی والٹ نہیں پڑھ سکتا۔",
   "cli.vault.nothing_to_remove": "اس مشین پر ہٹانے کے لیے کوئی ایجنٹ کلید نہیں۔",
+  "cli.vault.disconnect_incomplete": "{result, select, cleanup {{count, plural, =0 {اس مشین پر Vault کی کوئی ایجنٹ کلید نہیں ملی۔} one {اس مشین سے Vault کی # ایجنٹ کلید ہٹا دی گئی۔} other {اس مشین سے Vault کی # ایجنٹ کلیدیں ہٹا دی گئیں۔}} Vault کی مقامی صفائی مکمل نہیں ہو سکی۔} other {اس بات کی تصدیق نہیں ہو سکی کہ اس مشین سے Vault کی ایجنٹ کلیدیں ہٹا دی گئیں۔ Vault کی مقامی صفائی کی کوشش نہیں کی گئی۔}}",
   "cli.vault.revoke_hint": "آپ کی دی ہوئی رسائی منسوخ کرنے کے لیے کنسول میں “Agent access” کا صفحہ کھولیں:",
   "cli.vault.title": "Radient Vault ایجنٹ رسائی · {org}",
   "cli.vault.title_bare": "Radient Vault ایجنٹ رسائی",

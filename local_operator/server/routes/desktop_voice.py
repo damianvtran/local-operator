@@ -9,13 +9,14 @@ The frozen contract, which both repositories build against:
     POST /v1/desktop/voice/utterance   form session_id, request_id (dashed UUID),
                                        EXACTLY ONE of file (a recording) | text,
                                        text_origin? (qwen_s2s; text door only)
-        200 {text, path, admission}; 409 voice_not_enabled | approval_pending |
+        200 {text, path, admission, speaker_isolation?}; 409 voice_not_enabled | approval_pending |
         session_syncing (cannot yet tell whether a card waits; retry) |
         stt_unavailable | voice_provider_unset (a recording, and no
         ``speech.provider`` chosen); 413 voice_upload_too_large; 429
         voice_rate_limited; 402 stt_unavailable (an out-of-credit provider, the
         cascade's own status under this one code); 502 stt_unavailable (every
-        rung failed); 422 invalid_voice_request | empty_transcript
+        rung failed); 422 invalid_voice_request | empty_transcript |
+        voice_lock_filtered | voice_lock_insufficient_audio
     POST /v1/desktop/voice/text        body {session_id, source}
         source {kind: message, message_id} | {kind: gate, request_id}
         200 {text, spoken_chars, truncated, segments, full_text, spoken_source};
@@ -100,11 +101,67 @@ URLs, a cap) and the cleaned text is RETURNED for the rig to speak verbatim. A
 MESSAGE source is first narrowed to the agent's own ``Spoken:`` paragraph when
 it wrote one (``spoken_source``); a gate never is. Selection is a pure function
 of the message text, so ``/text`` and each ``/speech`` segment always agree.
+
+RADIENT VOICE LOCK STAGE B — THE LIVE LOOPBACK (RFC §7 Rev 5 item 2). The
+frozen contract between the desktop app (Electron main) and this daemon; the
+daemon is in turn the client of the hub's Hop 1 (``stt/radient_live.py``). It
+mirrors Hop 1's framing so the bridge forwards frames rather than re-encoding:
+
+    GET  /v1/desktop/voice  adds  voice_lock_live_supported: bool
+        true when this daemon would attempt a live stream: ``LOP_VOICE_LOCK_LIVE``
+        is not 0/false/no/off AND ``stt.voice_lock.mode`` is ``voiceprint``. It
+        does NOT say the hub has live enabled; that is learned from the stream
+        (close 4501). false/absent: use ``POST /v1/desktop/voice/utterance``.
+    WS   /v1/desktop/voice/live?session_id=<slot session id>
+        handshake: ``Authorization: Bearer <desktop token>`` (the same bearer,
+        Origin and Host rules as every desktop route); a refused handshake is
+        closed before accept (HTTP 403) and says nothing more.
+        desktop -> daemon (exactly Hop 1's client frames):
+          binary  [uint64 LE client_sample_offset][16 kHz mono PCM16 LE]
+                  (even length, <= 64 KiB PCM, offsets never decrease)
+          text    {"type":"audio.silence_gap","duration_ms":>0,"pcm_offset_samples":>=last}
+                  {"type":"session.flush"}
+                  {"type":"ping","ts_ms":<int>}   answered HERE with ``pong``
+          a frame that breaks these rules closes 4400 ``protocol_error``
+        daemon -> desktop (text JSON):
+          {"type":"session.ready","session_id","live_session_id","sensitivity",
+           "heartbeat_interval_ms","max_duration_secs","resumed"}
+          {"type":"status","state":listening|speech_detected|verifying|
+           filtered_bystander|insufficient_audio,"episode_id"}   (UI cue, zero words)
+          {"type":"transcript.admitted","segment_seq","episode_id","text","path":
+           "radient_voice_lock_live","admission":{...MessageAdmission},
+           "speaker_isolation":{...}}
+          {"type":"transcript.refused","segment_seq","episode_id","status","code":
+           approval_pending|session_syncing|invalid_voice_request|voice_not_enabled|
+           admission_failed|..., "text": <the refusal sentence, never the words>}
+          {"type":"session.reconnecting","reason","close_code","attempt"}  (info)
+          {"type":"pong","ts_ms"}
+          {"type":"session.closed","reason","close_code","fallback":"stage_a"|null}
+          then the socket closes with ``close_code``:
+            1000 normal | 4400 protocol_error | 4401 live_ticket_invalid |
+            4402 insufficient_credits | 4403 personal_auth_required,
+            profile_deleted, account_deleted | 4404 voice_profile_not_found |
+            4408 heartbeat_timeout | 4409 voice_not_enabled,
+            voice_lock_not_configured, voice_profile_recalibration_required,
+            superseded | 4429 stream_limit_reached | 4501
+            live_transcription_disabled, live_disabled_locally | 4503
+            isolation_unavailable, isolation_unacknowledged, upstream_error
+          4501 is the ONLY code after which the desktop may use Stage A
+          (``/voice/utterance``); every other code fails closed.
+
+Only ``transcript.verified`` text is ever admitted, and through the SAME seam as
+the utterance route: ``require_slot`` (V3), ``_card_pending`` (V7/V13), and
+``_admit`` (receipt journal + ``admit_receipt_request``'s steer rule) with
+``request_id = uuid5(VOICE_LOCK_LIVE_NS, dedupe_key)`` so a re-delivered segment
+replays its receipt instead of being admitted twice. One live stream per
+daemon: a new connection supersedes the old (4409 ``superseded``), so two
+windows can never each admit the same sentence under different hub sessions.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -117,7 +174,17 @@ import uuid
 from pathlib import Path
 from typing import Annotated, Any, Literal, Optional, Sequence
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Request,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.responses import Response
 from fastapi.routing import APIRoute
 from pydantic import TypeAdapter, ValidationError
@@ -162,7 +229,7 @@ from local_operator.server.routes.desktop_sessions import prompt as messages_rou
 from local_operator.server.routes.desktop_sessions import receipts, reply
 from local_operator.server.utils.desktop_receipts import DesktopReceipts
 from local_operator.server.utils.voice_spend import emit_voice_spend
-from local_operator.stt import AudioPath
+from local_operator.stt import AudioPath, SpeakerIsolationResult
 from local_operator.stt import audio as stt_audio
 from local_operator.stt.errors import finite_non_negative
 from local_operator.tts import VoicePath
@@ -213,10 +280,19 @@ router = APIRouter(
 
 _REQUEST_ID = TypeAdapter(RequestID)
 
+#: Words from the Stage B live loopback: a ``transcript.verified`` segment the
+#: hub matched to the enrolled voiceprint.
+LIVE_TEXT_ORIGIN = "radient_voice_lock_live"
+
 #: Where a caller's words came from, when it names that (R3, kept by Q2): the
 #: rig's Parakeet final. Recorded as the message's ``input_path``. CLOSED, so an
 #: origin is a vocabulary the session's history can be read by, not free text.
-TEXT_ORIGINS = frozenset({"qwen_s2s"})
+TEXT_ORIGINS = frozenset({"qwen_s2s", LIVE_TEXT_ORIGIN})
+
+#: Origins only a daemon route may stamp. The text door takes words from the
+#: client as given, so letting it claim ``radient_voice_lock_live`` would label
+#: unverified text as voiceprint-verified in the session's history.
+_ROUTE_ONLY_TEXT_ORIGINS = frozenset({LIVE_TEXT_ORIGIN})
 
 #: The recording door's ceiling. Larger than ``/messages``' audio block because
 #: this is a multipart upload that never reaches the owner: only the transcript does.
@@ -409,6 +485,7 @@ async def voice_status(
             ),
             provider=speech_provider.configured_provider(config_dir),
             providers=VoiceProviders(radient=state("radient"), elevenlabs=state("elevenlabs")),
+            voice_lock_live_supported=_live_supported(config_manager),
         ),
     )
 
@@ -684,8 +761,8 @@ async def _transcribe(
     env_config: EnvConfig,
     store: AuthStore,
     only: AudioPath | None = None,
-) -> tuple[str, str]:
-    """Run the STT cascade over the upload; ``(text, path token)``.
+) -> tuple[str, str, SpeakerIsolationResult | None]:
+    """Run the STT cascade over the upload; ``(text, path token, speaker_isolation)``.
 
     ``only`` pins the walk to one rung (bring-your-own-key voice).
 
@@ -696,9 +773,11 @@ async def _transcribe(
     ``emit_voice_spend`` with the session id.
     """
     from local_operator.stt.cascade import SttUnavailable, transcribe_audio
+    from local_operator.stt.voice_lock import configured_voice_lock
 
     mime, path = await _save_upload(file)
     upload_bytes = path.stat().st_size
+    voice_lock = configured_voice_lock(config_manager)
     try:
         try:
             outcome = await transcribe_audio(
@@ -709,6 +788,11 @@ async def _transcribe(
                 correlation_session_id=session_id,
                 include_groq=True,
                 only=only,
+                voice_lock=voice_lock,
+                # Desktop Voice Mode admits transcripts directly to the agent
+                # without a composer review box, so degraded unfiltered
+                # passthrough is never permitted (RFC §10.1 / B3).
+                attended_composer=False,
             )
         except SttUnavailable as exc:
             # Read only now that something failed: the success path pays nothing.
@@ -735,6 +819,14 @@ async def _transcribe(
             )
             if limited is not None:
                 raise limited from None
+            if exc.code:
+                raise _refuse(
+                    exc.status_code or 502,
+                    exc.code,
+                    _wv.stt_unavailable(
+                        reason=redact_provider_text(exc.detail or str(exc), secrets)
+                    ),
+                ) from None
             if not exc.attempts:
                 # A pinned walk's message IS the pinned rung's own gap ("No
                 # ElevenLabs API key is stored."); ``resolution.reason`` is the
@@ -768,7 +860,7 @@ async def _transcribe(
         # charge away for a BYO rung (no hub ``usage_record_id`` to key on).
         request_id=f"{request_id}-{uuid.uuid4().hex[:12]}",
     )
-    return outcome.text, outcome.path.value
+    return outcome.text, outcome.path.value, outcome.speaker_isolation
 
 
 @router.post("/v1/desktop/voice/utterance", response_model=CRUDResponse[VoiceUtteranceResult])
@@ -804,17 +896,22 @@ async def voice_utterance(
         raise _refuse(422, "invalid_voice_request", _wv.invalid_request_id()) from None
     if (file is None) == (text is None):
         raise _refuse(422, "invalid_voice_request", _wv.invalid_request())
-    if text_origin is not None and (file is not None or text_origin not in TEXT_ORIGINS):
+    if text_origin is not None and (
+        file is not None
+        or text_origin not in TEXT_ORIGINS
+        or text_origin in _ROUTE_ONLY_TEXT_ORIGINS
+    ):
         raise _refuse(422, "invalid_voice_request", _wv.invalid_text_origin())
     require_slot(_config_dir(request), session_id)
     if await _card_pending(request, session_id):
         raise _refuse(409, "approval_pending", _wv.approval_pending())
 
+    speaker_isolation: SpeakerIsolationResult | None = None
     if file is not None:
         # Hearing is the chosen provider's alone. Read before the upload is
         # touched, so a refusal costs nothing; the text door needs no provider.
         chosen = _chosen_provider(request)
-        spoken, path = await _transcribe(
+        spoken, path, speaker_isolation = await _transcribe(
             file,
             session_id=session_id,
             request_id=request_id,
@@ -829,12 +926,30 @@ async def voice_utterance(
         spoken, path = text or "", text_origin
     spoken = spoken.strip()
     if not spoken:
+        # When Voice Lock silently filtered bystander speech or saw too little
+        # audio to verify the speaker, return a distinct machine code + wire
+        # metadata on the existing empty_transcript envelope so continuous
+        # listening clients stay quiet without admitting a message.
+        if speaker_isolation is not None and speaker_isolation.applied:
+            if speaker_isolation.outcome == "no_target_speech":
+                envelope = _wv.empty_transcript().envelope(code="voice_lock_filtered")
+                envelope["speaker_isolation"] = speaker_isolation.to_dict()
+                raise HTTPException(422, envelope)
+            if speaker_isolation.outcome == "insufficient_audio":
+                envelope = _wv.empty_transcript().envelope(code="voice_lock_insufficient_audio")
+                envelope["speaker_isolation"] = speaker_isolation.to_dict()
+                raise HTTPException(422, envelope)
         raise _refuse(422, "empty_transcript", _wv.empty_transcript())
 
     admission = await _admit(request, session_id, request_id, spoken, path)
     return reply(
         VoiceUtteranceResult(
-            text=spoken, path=path, admission=MessageAdmission.model_validate(admission)
+            text=spoken,
+            path=path,
+            admission=MessageAdmission.model_validate(admission),
+            speaker_isolation=(
+                speaker_isolation.to_dict() if speaker_isolation is not None else None
+            ),
         ),
     )
 
@@ -955,6 +1070,409 @@ async def _admit(
     body = await _with_recorded_or_current_mode(request, session_id, body)
     admitted = await messages_route(session_id, body, request)
     return dict(admitted.result or {})
+
+
+# -- WS /v1/desktop/voice/live (Voice Lock Stage B) -----------------------------
+
+#: A SEPARATE router: the module router's ``Depends(require_desktop)`` takes a
+#: ``Request``, which FastAPI cannot inject into a WebSocket route, so the same
+#: bearer/Origin/Host rules are applied by hand in :func:`_socket_admitted`.
+live_router = APIRouter(tags=["Voice"])
+
+#: ``LOP_VOICE_LOCK_LIVE`` values that switch the live path off locally. The same
+#: closed falsy set as ``LOP_ASK_NONBLOCKING``: a typo leaves the default on, and
+#: the hub's own 501 still keeps the feature dark until it is enabled there.
+_LIVE_OFF_VALUES = frozenset({"0", "false", "no", "off"})
+_LIVE_STREAM_ATTR = "voice_live_stream"
+_LIVE_LATEST_ATTR = "voice_live_latest"
+_LIVE_LOCK_ATTR = "voice_live_lock"
+
+
+def _live_lock(app: Any) -> asyncio.Lock:
+    """Per-app, loop-bound lock serializing live stream registration and supersede."""
+    running = asyncio.get_running_loop()
+    pair = getattr(app.state, _LIVE_LOCK_ATTR, None)
+    if isinstance(pair, tuple) and len(pair) == 2 and pair[0] is running:
+        return pair[1]
+    lock = asyncio.Lock()
+    setattr(app.state, _LIVE_LOCK_ATTR, (running, lock))
+    return lock
+
+
+def _live_supported(config_manager: ConfigManager) -> bool:
+    """``voice_lock_live_supported``: local override not off, Voice Lock = voiceprint.
+
+    Read per call (environment and config file), like the rest of this route's
+    settings: the app polls the status read, and a ``lop config`` edit in another
+    process must not wait for a daemon restart.
+    """
+    from local_operator.stt.voice_lock import configured_voice_lock
+
+    if os.environ.get("LOP_VOICE_LOCK_LIVE", "").strip().lower() in _LIVE_OFF_VALUES:
+        return False
+    try:
+        return configured_voice_lock(ConfigManager(config_manager.config_dir)).is_voiceprint
+    except Exception:  # noqa: BLE001 - a hand-broken config reads as "not live"
+        return False
+
+
+def _socket_request(websocket: WebSocket) -> Request:
+    """An HTTP-shaped view of the handshake for the shared helpers.
+
+    ``require_desktop``, ``_card_pending`` and ``_admit`` (and the ``/messages``
+    handler behind it) read only ``.app``, ``.headers`` and ``.path_params``, all
+    of which live in the scope. Built over a COPY with ``type: http`` and no
+    ``receive``: anything that tried to read a request body would fail loudly
+    instead of consuming the socket's frames.
+    """
+    return Request({**websocket.scope, "type": "http", "method": "GET"})
+
+
+def _socket_admitted(websocket: WebSocket) -> bool:
+    """The desktop plane's handshake rules, applied to a WebSocket upgrade.
+
+    ``HostAdmissionMiddleware`` and the router dependency both skip WebSocket
+    scopes, so this repeats them: the DNS-rebinding ``Host`` rule, then
+    :func:`require_desktop` (plane open, Origin/``Sec-Fetch-Site``, bearer).
+    """
+    from local_operator.server import registry as serve_registry
+    from local_operator.server.desktop import require_desktop
+    from local_operator.server.utils.static_roots import host_is_acceptable
+
+    announced = getattr(websocket.app.state, serve_registry.ANNOUNCED_STATE_ATTR, None)
+    if not host_is_acceptable(websocket.headers.get("host"), announced[0] if announced else None):
+        return False
+    try:
+        require_desktop(_socket_request(websocket))
+    except HTTPException:
+        return False
+    return True
+
+
+class _LiveStream:
+    """One accepted loopback socket and the hub client behind it."""
+
+    def __init__(self, websocket: WebSocket, session_id: str) -> None:
+        self.websocket = websocket
+        self.session_id = session_id
+        self.client: Any = None
+        self.closed = False
+        self._send_lock = asyncio.Lock()
+
+    async def send(self, frame: dict[str, Any]) -> None:
+        if self.closed:
+            return
+        async with self._send_lock:
+            if self.closed:
+                return
+            with contextlib.suppress(Exception):
+                await self.websocket.send_text(json.dumps(frame))
+
+    async def end(self, close_code: int, reason: str, *, fallback: bool = False) -> None:
+        """Send ``session.closed`` and close the loopback with ``close_code`` (once)."""
+        if self.closed:
+            return
+        # Flip BEFORE any await so concurrent ``end()`` calls become no-ops and
+        # neither ``send()`` nor ``_admit_live()`` can slip through while the
+        # close frame is on the wire.
+        self.closed = True
+        async with self._send_lock:
+            with contextlib.suppress(Exception):
+                await self.websocket.send_text(
+                    json.dumps(
+                        {
+                            "type": "session.closed",
+                            "reason": reason,
+                            "close_code": close_code,
+                            "fallback": "stage_a" if fallback else None,
+                        }
+                    )
+                )
+            with contextlib.suppress(Exception):
+                await self.websocket.close(code=close_code)
+
+
+@live_router.websocket("/v1/desktop/voice/live")
+async def voice_live(websocket: WebSocket) -> None:
+    """Stream desktop PCM to Radient live Voice Lock; admit only verified text.
+
+    See the module docstring for the loopback contract. Spend is recorded once
+    per HUB session (``LiveSettled``), because the hub bills forwarded seconds
+    per session, not per segment.
+    """
+    from local_operator.stt import radient_live
+    from local_operator.stt.voice_lock import configured_voice_lock
+
+    if not _socket_admitted(websocket):
+        await websocket.close(code=1008)  # before accept: the client sees HTTP 403
+        return
+    app = websocket.app
+    config_manager: ConfigManager = app.state.config_manager
+    config_dir = Path(config_manager.config_dir)
+    session_id = websocket.query_params.get("session_id", "")
+    await websocket.accept()
+    stream = _LiveStream(websocket, session_id)
+
+    if os.environ.get("LOP_VOICE_LOCK_LIVE", "").strip().lower() in _LIVE_OFF_VALUES:
+        await stream.end(radient_live.CLOSE_LIVE_DISABLED, "live_disabled_locally", fallback=True)
+        return
+    slot = _live_slot(config_dir)
+    if slot is None or slot.session_id != session_id:
+        await stream.end(radient_live.CLOSE_CONFLICT, "voice_not_enabled")
+        return
+    voice_lock = configured_voice_lock(ConfigManager(config_dir))
+    if not voice_lock.is_voiceprint:
+        await stream.end(radient_live.CLOSE_CONFLICT, "voice_lock_not_configured")
+        return
+
+    base_url = app.state.env_config.radient_api_base_url
+
+    async def bearer() -> str | None:
+        # Person-scoped ONLY (RFC §5.1 / B1): an API-key login resolves to None
+        # and the stream ends 4403 without a request being sent.
+        from local_operator.providers.radient_credentials import (
+            resolve_radient_oauth_access,
+        )
+
+        access = await resolve_radient_oauth_access(config_dir, base_url)
+        return access.access_token if access is not None else None
+
+    # Announce ourselves BEFORE awaiting the supersede lock: if a third
+    # connection C arrives while B is waiting for A to close, B observes it is
+    # no longer the latest stream and closes 4409 without ever minting a ticket
+    # or starting an orphaned hub stream.
+    setattr(app.state, _LIVE_LATEST_ATTR, stream)
+    async with _live_lock(app):
+        if stream.closed or getattr(app.state, _LIVE_LATEST_ATTR, None) is not stream:
+            await stream.end(radient_live.CLOSE_CONFLICT, "superseded")
+            return
+        previous = getattr(app.state, _LIVE_STREAM_ATTR, None)
+        if isinstance(previous, _LiveStream) and previous is not stream:
+            await previous.end(radient_live.CLOSE_CONFLICT, "superseded")
+            if previous.client is not None:
+                await previous.client.close()
+            if getattr(app.state, _LIVE_STREAM_ATTR, None) is previous:
+                setattr(app.state, _LIVE_STREAM_ATTR, None)
+        # Re-check after awaiting ``previous`` teardown: another connection may
+        # have superseded us while ``previous`` was closing.
+        if stream.closed or getattr(app.state, _LIVE_LATEST_ATTR, None) is not stream:
+            await stream.end(radient_live.CLOSE_CONFLICT, "superseded")
+            return
+        client = radient_live.RadientLiveClient(
+            base_url=base_url,
+            access_resolver=bearer,
+            profile_id=voice_lock.profile_id,
+            sensitivity=voice_lock.sensitivity,
+            correlation_session_id=session_id,
+        )
+        stream.client = client
+        setattr(app.state, _LIVE_STREAM_ATTR, stream)
+        client.start()
+    pump = asyncio.create_task(_pump_desktop(stream, client), name="voice-live-desktop")
+    try:
+        async for event in client.events():
+            await _on_live_event(stream, websocket, config_manager, event)
+            if isinstance(event, radient_live.LiveEnded):
+                break
+    finally:
+        # SYNCHRONOUS FIRST: this block also runs when the handler is cancelled
+        # (daemon shutdown, a server that cancels on disconnect), and a
+        # cancelled task gets no further awaits. Spend and the slot registry
+        # must not depend on one; the socket teardown is handed to a task.
+        pump.cancel()
+        for event in client.stop_nowait():
+            if isinstance(event, radient_live.LiveSettled):
+                _record_live_spend(config_manager, session_id, event)
+        if getattr(app.state, _LIVE_STREAM_ATTR, None) is stream:
+            setattr(app.state, _LIVE_STREAM_ATTR, None)
+        if getattr(app.state, _LIVE_LATEST_ATTR, None) is stream:
+            setattr(app.state, _LIVE_LATEST_ATTR, None)
+        closer = asyncio.get_running_loop().create_task(_close_live(stream, client, pump))
+        _LIVE_CLOSERS.add(closer)
+        closer.add_done_callback(_LIVE_CLOSERS.discard)
+
+
+#: Teardown tasks outliving their handler (strong refs until done).
+_LIVE_CLOSERS: set[asyncio.Task[None]] = set()
+
+
+async def _close_live(stream: _LiveStream, client: Any, pump: asyncio.Task[None]) -> None:
+    with contextlib.suppress(BaseException):
+        await pump
+    await client.close()
+    await stream.end(1000, "normal")
+
+
+async def _pump_desktop(stream: _LiveStream, client: Any) -> None:
+    """Desktop frames -> the hub client, validated as the hub would (4400 locally)."""
+    from local_operator.stt.radient_live import CLOSE_PROTOCOL_ERROR, LiveProtocolError
+
+    websocket = stream.websocket
+    try:
+        while True:
+            message = await websocket.receive()
+            if message.get("type") == "websocket.disconnect":
+                break
+            data = message.get("bytes")
+            try:
+                if data is not None:
+                    client.send_audio_frame(data)
+                    continue
+                frame = json.loads(message.get("text") or "")
+                kind = frame.get("type") if isinstance(frame, dict) else None
+                if kind == "audio.silence_gap":
+                    client.send_silence_gap(
+                        frame.get("duration_ms"), frame.get("pcm_offset_samples")
+                    )
+                elif kind == "session.flush":
+                    client.flush()
+                elif kind == "ping":
+                    await stream.send({"type": "pong", "ts_ms": frame.get("ts_ms")})
+                else:
+                    raise LiveProtocolError("unknown_frame")
+            except (LiveProtocolError, ValueError) as exc:
+                logger.info(
+                    "voice live: desktop frame refused (%s)", getattr(exc, "reason", "json")
+                )
+                await stream.end(CLOSE_PROTOCOL_ERROR, "protocol_error")
+                break
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    finally:
+        # The desktop is gone (or broke the protocol, or the server closed the
+        # socket): stop the hub stream, which ends ``events()`` and with it the
+        # handler.
+        await client.close()
+
+
+async def _on_live_event(
+    stream: _LiveStream, websocket: WebSocket, config_manager: ConfigManager, event: Any
+) -> None:
+    from local_operator.stt import radient_live as rl
+
+    if isinstance(event, rl.LiveReady):
+        await stream.send(
+            {
+                "type": "session.ready",
+                "session_id": stream.session_id,
+                "live_session_id": event.session_id,
+                "sensitivity": event.sensitivity,
+                "heartbeat_interval_ms": event.heartbeat_interval_ms,
+                "max_duration_secs": event.max_duration_secs,
+                "resumed": event.resumed,
+            }
+        )
+    elif isinstance(event, rl.LiveStatus):
+        await stream.send({"type": "status", "state": event.state, "episode_id": event.episode_id})
+    elif isinstance(event, rl.LiveTranscript):
+        await _admit_live(stream, websocket, event)
+    elif isinstance(event, rl.LiveReconnecting):
+        await stream.send(
+            {
+                "type": "session.reconnecting",
+                "reason": event.reason,
+                "close_code": event.close_code,
+                "attempt": event.attempt,
+            }
+        )
+    elif isinstance(event, rl.LiveSettled):
+        _record_live_spend(config_manager, stream.session_id, event)
+    elif isinstance(event, rl.LiveEnded):
+        await stream.end(event.close_code, event.reason, fallback=event.fallback)
+
+
+async def _admit_live(stream: _LiveStream, websocket: WebSocket, event: Any) -> None:
+    """Admit ONE verified segment through the utterance route's own seam.
+
+    V3 (``require_slot``) and V13 (``_card_pending``) are checked right before
+    admission: the words are already transcribed and paid for, so a refusal
+    costs nothing more, and nothing reaches the owner. V7: ``_admit`` reaches
+    only ``prompt``/``steer``, never a gate answer.
+    """
+    if stream.closed:
+        return
+    request = _socket_request(websocket)
+    base = {"segment_seq": event.segment_seq, "episode_id": event.episode_id}
+    config_dir = Path(request.app.state.config_manager.config_dir)
+    try:
+        require_slot(config_dir, stream.session_id)
+        if await _card_pending(request, stream.session_id):
+            raise _refuse(409, "approval_pending", _wv.approval_pending())
+        if stream.closed:
+            return
+        from local_operator.stt.radient_live import live_request_id
+
+        admission = await _admit(
+            request,
+            stream.session_id,
+            live_request_id(event.dedupe_key),
+            event.text.strip(),
+            LIVE_TEXT_ORIGIN,
+        )
+    except HTTPException as refusal:
+        detail = refusal.detail if isinstance(refusal.detail, dict) else {}
+        code = str(detail.get("code") or "admission_failed")
+        logger.info(
+            "voice live: segment seq=%s refused status=%s code=%s",
+            event.segment_seq,
+            refusal.status_code,
+            code,
+        )
+        await stream.send(
+            {
+                "type": "transcript.refused",
+                **base,
+                "status": refusal.status_code,
+                "code": code,
+                "text": detail.get("text"),
+            }
+        )
+        if code == "voice_not_enabled":
+            # The slot moved: this stream's session can take no more words.
+            from local_operator.stt.radient_live import CLOSE_CONFLICT
+
+            await stream.end(CLOSE_CONFLICT, "voice_not_enabled")
+            if stream.client is not None:
+                await stream.client.close()
+        return
+    except Exception as exc:  # noqa: BLE001 - one bad admission must not kill listening
+        logger.warning("voice live: admission failed (%s)", type(exc).__name__)
+        await stream.send(
+            {
+                "type": "transcript.refused",
+                **base,
+                "status": 500,
+                "code": "admission_failed",
+                "text": None,
+            }
+        )
+        return
+    await stream.send(
+        {
+            "type": "transcript.admitted",
+            **base,
+            "text": event.text.strip(),
+            "path": LIVE_TEXT_ORIGIN,
+            "admission": MessageAdmission.model_validate(admission).model_dump(mode="json"),
+            "speaker_isolation": event.speaker_isolation.to_dict(),
+        }
+    )
+
+
+def _record_live_spend(config_manager: ConfigManager, session_id: str, settled: Any) -> None:
+    """One spend record per hub socket, keyed by ``usage_record_id`` or socket id."""
+    seq = getattr(settled, "connection_seq", 1)
+    fallback_id = settled.session_id if seq <= 1 else f"{settled.session_id}:{seq}"
+    emit_voice_spend(
+        config_manager=config_manager,
+        channel="stt",
+        provider="radient",
+        units=settled.forwarded_secs,
+        unit="seconds",
+        cost=settled.cost,
+        session_id=session_id,
+        request_id=fallback_id,
+    )
 
 
 # -- POST /v1/desktop/voice/text ----------------------------------------------

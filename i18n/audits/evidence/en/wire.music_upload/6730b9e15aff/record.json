@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "locale": "en",
+  "namespace": "wire.music_upload",
+  "agent": "reviewer",
+  "session": "6730b9e15aff",
+  "model": "openai/gpt-6.3-astra",
+  "date": "2026-12-12",
+  "fallback": "None observed per reviewer",
+  "provenance": "Independent read-only reviewer session 6730b9e15aff, job 5b318b260492. Session 278fc31a19b6 transcribed the verdict from the manager-relayed report and recomputed its nine-file binding. Locale suffix scopes the receipt, not a new reviewer.",
+  "scope": "English source only. Target-locale findings are counted separately.",
+  "status": "passed",
+  "findings": [
+    {
+      "id": "EN-C1",
+      "key": "wire.music_upload.consent",
+      "severity": "NIT",
+      "current": "{duration} seconds",
+      "replacement": "{duration} s",
+      "disposition": "Deferred source polish: synthetic duration 1 only."
+    },
+    {
+      "id": "EN-C2",
+      "key": "wire.music_upload.consent",
+      "severity": "NIT",
+      "current": "“{source}”",
+      "replacement": "\"{source}\"",
+      "disposition": "Deferred source typography."
+    }
+  ],
+  "sha256_by_path": {
+    "local_operator/i18n/catalogues/en/wire.music_upload.context.json": "3a927d98954c458aeae3fc7b1b0e2526fc4de950464c0d94b6ad2152b7b1e238",
+    "local_operator/i18n/catalogues/en/wire.music_upload.json": "693b9e44f8ad56a7feb1f76e2b86d29647f94abcd3a091168a7823102be86d4d",
+    "local_operator/i18n/catalogues/es/wire.music_upload.json": "3a6e88c1feabf65a62774cda31ce19f075ab29e0e4aa823a62249b27fe6228c5",
+    "local_operator/i18n/catalogues/fr/wire.music_upload.json": "674780ed07ffe34bb3b8c9ab9591780eaa2c87b84a111674a882c5a161573039",
+    "local_operator/i18n/catalogues/hi/wire.music_upload.json": "d88b7f4acdbbd6fd95b54fccfd38a3e6b4e0845376b8ede3996d29ab3b31196a",
+    "local_operator/i18n/catalogues/ru/wire.music_upload.json": "c0150b202f29745566575ef2035ca2c80b3c85f97f0765c986d2379fe7aa6e18",
+    "local_operator/i18n/catalogues/ur/wire.music_upload.json": "247a091f89cc6ca5ed25fc12f60a42e857a25d13894f78e18d13e66f8f078ff6",
+    "local_operator/i18n/catalogues/vi/wire.music_upload.json": "b7c2d4bd20e1991bfa2798dfd23a05df754a93520cd0db5b3955cc16c66fa75c",
+    "local_operator/i18n/catalogues/zh-CN/wire.music_upload.json": "3a2661e03b05b82544e7c40cd9fbea2de42990e1040f8d3ea7a2a8d7ca3b1e65"
+  },
+  "aggregate_sha256": "21ceae2fba92cabe9d0e17013233de91cbe2d489dcb8325a8028e5b4b38bc99c",
+  "artifacts": [
+    {
+      "path": "i18n/audits/evidence/en/wire.music_upload/6730b9e15aff/financial-review.txt",
+      "sha256": "f76629c104f3f1205d93d2fdf19a5fcebbb78dfec03d5f7ffe41498c55c2ad25",
+      "kind": "Verbatim independent second audit report relayed by the manager; not an execution log"
+    }
+  ]
+}

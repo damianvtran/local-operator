@@ -127,8 +127,9 @@ def sanitize_prompt_line(text: str, limit: int = 500, *, keep_isolates: bool = F
     # with a visible escape rather than dropped — a prompt that silently removes
     # characters is the defect this function's own callers were fixed for.
     #
-    # ``keep_isolates`` is the one, opt-in exception, for NOTICE lines (never an
-    # approval prompt): the Urdu sign-in notice wraps each command it tells the
+    # ``keep_isolates`` is an opt-in exception for host-owned text whose
+    # interpolated tokens cannot inject their own controls. The Urdu sign-in
+    # notice wraps each command it tells the
     # user to run in LRI…PDI so an RTL paragraph keeps `/login google-vertex`
     # whole, and escaping those printed `\u2066/login …\u2069` -- a command
     # nobody can copy. Only isolates that PAIR UP survive: an isolate confines

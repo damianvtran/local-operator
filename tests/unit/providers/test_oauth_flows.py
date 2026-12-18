@@ -1652,7 +1652,9 @@ async def test_paste_prompt_gated_to_providers_that_accept_one() -> None:
     assert _callbacks_interactive(openai_def).on_manual_code_input is None
 
 
-async def test_every_paste_key_provider_can_actually_be_logged_into() -> None:
+async def test_every_paste_key_provider_can_actually_be_logged_into(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The class-level regression: `/login <provider>` must never be a flow
     that can only fail.
 
@@ -1667,8 +1669,15 @@ async def test_every_paste_key_provider_can_actually_be_logged_into() -> None:
     ones whose whole login is local. A loopback/device provider is asserted to
     be offered no prompt, which is the other half of the contract.
     """
+    from local_operator.providers import key_check
     from local_operator.providers.auth_cli import _callbacks_interactive
     from local_operator.providers.registry import PROVIDER_REGISTRY
+
+    # Stub the live key probe so synthetic keys do not hit real provider APIs.
+    async def _accept_key(_provider: str, _key: str, **_kwargs: Any) -> key_check.KeyCheck:
+        return key_check.KeyCheck(True, None)
+
+    monkeypatch.setattr(key_check, "check_api_key", _accept_key)
 
     drivable = [
         p
@@ -1962,6 +1971,7 @@ def test_paste_key_providers_declare_that_they_require_a_prompt() -> None:
     assert required == {
         "xai",
         "deepseek",
+        "together",
         "google",
         "mistral",
         "openrouter",

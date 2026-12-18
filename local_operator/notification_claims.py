@@ -41,6 +41,52 @@ class RemoteTeamRestore:
 NoticeClaim = tuple[str, int, str, str, int]
 
 
+@dataclass(frozen=True)
+class ReplyClaim:
+    """An origin-only read target; no transcript text or ambient anchors."""
+
+    published: int
+    acknowledged: int
+    sequence: int = 0
+    token: str = ""
+    anchor: str = ""
+    kind: str = ""
+    at_ms: int = 0
+
+    @classmethod
+    def parse(cls, value: object) -> ReplyClaim | None:
+        if not isinstance(value, dict) or "human_unread" not in value:
+            return None
+        revision = value.get("revision")
+        if not isinstance(revision, list) or len(revision) != 2:
+            return None
+        published, acknowledged = revision
+        if not (
+            type(published) is int and type(acknowledged) is int and 0 <= acknowledged <= published
+        ):
+            return None
+        item = value["human_unread"]
+        if item is None:
+            return cls(published, acknowledged)
+        if not isinstance(item, dict):
+            return None
+        sequence, stamp = item.get("sequence"), item.get("at_ms")
+        token, anchor, kind = item.get("completion_token"), item.get("anchor_id"), item.get("kind")
+        if not (
+            type(sequence) is int
+            and acknowledged < sequence <= published
+            and type(stamp) is int
+            and stamp > 0
+            and isinstance(token, str)
+            and len(token) == 36
+            and isinstance(anchor, str)
+            and 0 < len(anchor) <= len("completion-") + 36
+            and kind in ("complete", "error")
+        ):
+            return None
+        return cls(published, acknowledged, sequence, token, anchor, kind, stamp)
+
+
 def is_team_not_attached_key(key: str) -> bool:
     """The reserved namespace, including what ordinary notify would normalize."""
     return key.strip().startswith(TEAM_NOT_ATTACHED_KEY_PREFIX)

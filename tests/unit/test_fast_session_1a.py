@@ -191,6 +191,13 @@ def test_watch_gated_projections_and_status_meta() -> None:
     assert len(sent) == 2
     assert sent[1]["data"]["conversation_name"] == "Chat B"
 
+    # One wake per count edge even when the pending kind doesn't change (a
+    # partial answer). No queue data is added to the lightweight wire frame.
+    for count in (2, 1, 1, 0):
+        srv._handle.session_projection_seed.asks_open = count
+        asyncio.run(srv._push_unwatched_status_meta())
+    assert sent[2:] == [sent[1]] * 3
+
     # Explicit op="snapshot" bypasses unwatched suppression and pushes a projection
     # directly before returning the ack detail while phone_watchers == 0.
     srv._switch_revision = 0
@@ -200,6 +207,23 @@ def test_watch_gated_projections_and_status_meta() -> None:
     sent.clear()
     assert asyncio.run(srv._dispatch("snapshot", {"op": "snapshot"})) == "snapshot sent"
     assert [f["op"] for f in sent] == ["projection"]
+
+    # A daemon command forces a full repaint between coalesced pushes. Returning
+    # to the pre-command tally is a new edge, not a duplicate, in either direction.
+    for count in (0, 1):
+        sent.clear()
+        srv._handle.session_projection_seed.asks_open = count
+        asyncio.run(srv._push())
+        sent.clear()
+        snap_frame["data"]["asks_open"] = 1 - count
+        srv._handle.session_projection_seed.asks_open = 1 - count
+        asyncio.run(srv._push(force_unwatched=True))
+        asyncio.run(srv._push())
+        assert [f["op"] for f in sent] == ["projection"]
+        srv._handle.session_projection_seed.asks_open = count
+        asyncio.run(srv._push())
+        asyncio.run(srv._push())
+        assert [f["op"] for f in sent] == ["projection", "status_meta"]
 
     # Default _push() (force_unwatched=False) invokes _projection_recipients with
     # zero arguments so zero-arg monkeypatches (e.g. ``lambda: [...]``) succeed.

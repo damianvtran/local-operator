@@ -1023,6 +1023,9 @@ async def test_first_run_login_opens_her_conversation_and_arms_the_greeting(
 
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path))
+    # FakeProviderController simulates `/login deepseek` without writing an
+    # auth.db row; supply the env key so `provider_configured()` sees usable auth.
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-deepseek")
 
     from local_operator import aida as aida_pkg
 

@@ -46,7 +46,9 @@ a recoverable reset into a dead end in the middle of a task.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
+import hashlib
 import json
 import os
 import signal as process_signal
@@ -73,6 +75,9 @@ from local_operator.harness.types import (
     AbortSignal,
     AgentTool,
     AgentToolUpdate,
+    CapturedFrame,
+    Content,
+    ImageContent,
     TextContent,
     ToolContext,
     ToolResult,
@@ -258,6 +263,12 @@ _MAX_RESET_RECEIPTS = 4096
 # Includes JSON's worst-case character escaping across all bounded worker
 # output fields; tool-bridge requests have their smaller own protocol budget.
 _PROTOCOL_FRAME_LIMIT = 32 * 1024 * 1024
+#: Parent-side bounds for inline ``show_image()`` attachments. Explicit
+#: ``max_edge`` clamps to ``[EVAL_IMAGE_MIN_EDGE, min(IMAGE_SCREEN_MAX_EDGE,
+#: IMAGE_MAX_EDGE)]`` (``[256, 1280]``); omitted ``max_edge`` defaults to
+#: ``IMAGE_INGEST_MAX_EDGE`` (``1024``).
+EVAL_IMAGE_MIN_EDGE = 256
+EVAL_IMAGE_MAX_COUNT = 4
 
 
 def _record_reset(key: str, reason: str) -> None:
@@ -458,6 +469,23 @@ def _redact_for_context(text: str, context: ToolContext | None) -> str:
     return redacted if isinstance(redacted, str) else text
 
 
+def _scrub_eval_stream(raw: str, context: ToolContext | None) -> str:
+    """Redact, clean terminal ANSI/CR/repeat noise, and re-redact if altered.
+
+    Mirrors ``builtin.py``'s bash stream scrubber so ANSI escape sequences,
+    ``\\r`` progress spinners (tqdm, rich, pip), and 4+ consecutive identical
+    lines do not bloat eval tool results, while credentials split across ANSI
+    color codes or adjacent to escape bytes cannot reassemble in plaintext.
+    """
+    from local_operator.tools.result_normalize import clean_terminal_output
+
+    redacted = _redact_for_context(raw, context)
+    cleaned = clean_terminal_output(redacted)
+    if cleaned != redacted:
+        cleaned = _redact_for_context(cleaned, context)
+    return cleaned
+
+
 def _session_dir_of(context: ToolContext | None) -> str | None:
     """The session directory a live tool context carries, or ``None``.
 
@@ -491,8 +519,6 @@ def _label_id(session_key: str) -> str:
     hex digest identifies the kernel for an operator reading ``ps`` without
     disclosing anything the key might carry.
     """
-    import hashlib
-
     if not session_key:
         return "00000000"
     return hashlib.sha256(session_key.encode("utf-8", "replace")).hexdigest()[:8]
@@ -1339,8 +1365,8 @@ def _background_summary(response: dict[str, Any], context: ToolContext | None) -
     through the spill handle, which is the same bargain the foreground path
     already makes.
     """
-    stdout = _redact_for_context(str(response.get("stdout") or ""), context)
-    stderr = _redact_for_context(str(response.get("stderr") or ""), context)
+    stdout = _scrub_eval_stream(str(response.get("stdout") or ""), context)
+    stderr = _scrub_eval_stream(str(response.get("stderr") or ""), context)
     raw_error = response.get("error")
     error = _redact_for_context(str(raw_error), context) if raw_error else None
     raw_result = response.get("result")
@@ -1707,8 +1733,11 @@ async def _render(
     without waiting for the spill/truncate work behind it.
     """
     ok = bool(response.get("ok"))
-    stdout = _redact_for_context(str(response.get("stdout") or ""), context)
-    stderr = _redact_for_context(str(response.get("stderr") or ""), context)
+    # ``stdout`` and ``stderr`` are redacted and terminal-cleaned off the event
+    # loop inside ``_build_render_result`` (via ``asyncio.to_thread``) so large
+    # ANSI/progress-bar streams and cold regex/module work never stall Textual.
+    stdout = str(response.get("stdout") or "")
+    stderr = str(response.get("stderr") or "")
     result_repr = response.get("result")
     result_repr = (
         _redact_for_context(str(result_repr), context) if result_repr is not None else None
@@ -1733,6 +1762,8 @@ async def _render(
     failure_count = raw_count if isinstance(raw_count, int) else len(tool_failures)
     raw_printed = response.get("tool_failures_printed")
     printed_count = raw_printed if isinstance(raw_printed, int) else 0
+    raw_images = response.get("images")
+    images = raw_images if isinstance(raw_images, list) else None
 
     if display and on_update is not None:
         on_update(
@@ -1757,6 +1788,7 @@ async def _render(
         tool_failures,
         failure_count,
         printed_count,
+        images,
     )
 
 
@@ -1817,6 +1849,124 @@ def _tool_failures_notice(failures: list[dict[str, Any]], total: int) -> str:
     return "\n".join(lines)
 
 
+def _process_eval_images(
+    raw_images: list[Any] | None,
+    context: ToolContext | None,
+    *,
+    tool_call_id: str = "",
+) -> tuple[list[ImageContent], list[str]]:
+    """Decode, validate, bound, and label inline ``show_image()`` entries off-loop.
+
+    Always called inside :func:`_build_render_result` (via ``asyncio.to_thread``)
+    so base64 decoding, Pillow decode/resize, and SHA-256 hashing never run on
+    the Textual render loop. Corrupt, unrecognized, or undecodable entries emit
+    a compact text error line and NEVER produce a broken :class:`ImageContent`
+    block (which would trigger an unrecoverable provider 400).
+
+    Every emitted :class:`ImageContent` is stamped with a harness-owned
+    :class:`CapturedFrame` (``producer_scope="builtin:eval"``,
+    ``stream_id=f"show_image:{slot_index}"``,
+    ``revision_id=f"{rev_prefix}:{slot_index}"`` for 0-based ``slot_index`` in
+    ``0..3``) so the latest ``show_image()`` renders stay crisp and protected
+    while older superseded renders across long turns participate in wire-budget
+    downscaling and stale-frame pruning rather than triggering compaction wipes.
+    """
+    if not raw_images:
+        return [], []
+
+    # Lazy imports: ordinary eval cells with zero images pay no media/Pillow load.
+    from local_operator.imaging import (
+        IMAGE_INGEST_MAX_EDGE,
+        IMAGE_MAX_EDGE,
+        IMAGE_SCREEN_MAX_EDGE,
+        bound_image_for_model,
+    )
+    from local_operator.media import sniff_image
+
+    max_allowed_edge = min(IMAGE_SCREEN_MAX_EDGE, IMAGE_MAX_EDGE)
+    blocks: list[ImageContent] = []
+    lines: list[str] = []
+
+    # Keep CapturedFrame.revision_id strictly within its 256-char schema bound.
+    rev_prefix = tool_call_id or "eval"
+    if len(rev_prefix) > 250:
+        rev_prefix = hashlib.sha256(rev_prefix.encode("utf-8")).hexdigest()
+
+    for slot_index, entry in enumerate(raw_images[:EVAL_IMAGE_MAX_COUNT]):
+        display_index = slot_index + 1
+        if not isinstance(entry, dict):
+            lines.append(  # i18n: ignore model-facing tool result
+                f"[image {display_index} error: malformed image payload]"
+            )
+            continue
+
+        raw_caption = entry.get("caption")
+        caption = (
+            _redact_for_context(str(raw_caption), context)
+            if isinstance(raw_caption, str) and raw_caption
+            else ""
+        )
+        caption = " ".join(caption.splitlines()).strip()
+        label = f"image {display_index}: {caption}" if caption else f"image {display_index}"
+
+        data_b64 = entry.get("data_b64")
+        if not isinstance(data_b64, str) or not data_b64:
+            lines.append(  # i18n: ignore model-facing tool result
+                f"[{label} error: missing image data]"
+            )
+            continue
+        try:
+            raw = base64.b64decode(data_b64.encode("ascii"), validate=True)
+        except (ValueError, UnicodeEncodeError):
+            lines.append(  # i18n: ignore model-facing tool result
+                f"[{label} error: invalid base64 image data]"
+            )
+            continue
+        if not raw:
+            lines.append(  # i18n: ignore model-facing tool result
+                f"[{label} error: empty image data]"
+            )
+            continue
+
+        info = sniff_image(raw)
+        if info is None:
+            lines.append(  # i18n: ignore model-facing tool result
+                f"[{label} error: unrecognized or corrupt image bytes ({len(raw)} bytes)]"
+            )
+            continue
+
+        raw_edge = entry.get("max_edge")
+        if isinstance(raw_edge, int) and not isinstance(raw_edge, bool) and raw_edge > 0:
+            clamped_edge = max(EVAL_IMAGE_MIN_EDGE, min(raw_edge, max_allowed_edge))
+        else:
+            clamped_edge = IMAGE_INGEST_MAX_EDGE
+
+        try:
+            payload, wire_mime, summary = bound_image_for_model(raw, info, max_edge=clamped_edge)
+        except ValueError as exc:
+            lines.append(  # i18n: ignore model-facing tool result
+                f"[{label} error: cannot decode image ({exc})]"
+            )
+            continue
+
+        source_sha256 = hashlib.sha256(raw).hexdigest()
+        blocks.append(
+            ImageContent(
+                data=base64.b64encode(payload).decode("ascii"),
+                mime_type=wire_mime,
+                source_sha256=source_sha256,
+                captured_frame=CapturedFrame(
+                    producer_scope="builtin:eval",
+                    stream_id=f"show_image:{slot_index}",
+                    revision_id=f"{rev_prefix}:{slot_index}",
+                ),
+            )
+        )
+        lines.append(f"[{label} ({summary})]")
+
+    return blocks, lines
+
+
 def _build_render_result(
     tool_call_id: str,
     ok: bool,
@@ -1831,14 +1981,20 @@ def _build_render_result(
     tool_failures: list[dict[str, Any]] | None = None,
     failure_count: int = 0,
     printed_count: int = 0,
+    images: list[Any] | None = None,
 ) -> ToolResult:
     """Assemble the ToolResult body off the event loop.
 
     Synchronous by design — ``asyncio.to_thread`` is the only caller (see
-    :func:`_render`). Everything here — the ``_bash_output_summary`` join and
-    the ``spill_truncate`` that may sweep and rewrite the spill store — is
-    CPU/disk work that must not run on the render loop.
+    :func:`_render`). Everything here — stream redaction and terminal cleaning
+    (``_scrub_eval_stream``), inline image decode/bounding (``_process_eval_images``),
+    the ``_bash_output_summary`` join, and the ``spill_truncate`` that may sweep
+    and rewrite the spill store — is CPU/disk work that must not run on the
+    render loop.
     """
+    stdout = _scrub_eval_stream(stdout, context)
+    stderr = _scrub_eval_stream(stderr, context)
+    image_blocks, image_lines = _process_eval_images(images, context, tool_call_id=tool_call_id)
     # FIRST line of the body in BOTH renderings: the model must read that
     # earlier state is gone before any output or error text it could otherwise
     # interpret against a namespace it built three calls ago. Leading the body
@@ -1886,10 +2042,12 @@ def _build_render_result(
         return "\n".join(notice + lead)
 
     # The result leads so head-biased truncation keeps it: it is the one line
-    # the call existed to produce.
+    # the call existed to produce. Compact image captions follow immediately so
+    # they also survive head-biased truncation of verbose stdout.
     if ok:
         body = assemble(
             ([f"result: {result_repr}"] if result_repr is not None else [])
+            + image_lines
             + [_bash_output_summary(stdout, stderr)]
         )
         text, spill_details = spill_truncate(body, "eval", context, TOOL_OUTPUT_LIMIT_CHARS)
@@ -1898,13 +2056,36 @@ def _build_render_result(
             details = {**(details or {}), "display": display}
         if failure_count:
             details = {**(details or {}), "tool_failures": failure_count}
+        if image_blocks:
+            details = {**(details or {}), "image_count": len(image_blocks)}
+            content: list[Content] = [TextContent(text=text), *image_blocks]
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="eval",
+                content=content,
+                details=details,
+            )
         return _text(tool_call_id, "eval", text, details=details)
 
     error_text = str(error or "(no error reported)")
-    body = assemble([error_text, _bash_output_summary(stdout, stderr)])
+    # Anthropic `/v1/messages` rejects any non-text block inside a `tool_result`
+    # with `is_error=True` (HTTP 400: "all content must be type 'text' if
+    # 'is_error' is true"). Omit queued ImageContent blocks on cell failure and
+    # leave an actionable note so the agent can re-run `show_image()` cleanly.
+    omitted_note: list[str] = []
+    if image_blocks:
+        count = len(image_blocks)
+        noun = "preview" if count == 1 else "previews"
+        omitted_note.append(
+            f"[Note: {count} queued show_image() {noun} omitted because the cell raised an error; "
+            "re-run show_image() cleanly without the failing code to view.]"
+        )
+    body = assemble([error_text, *image_lines, *omitted_note, _bash_output_summary(stdout, stderr)])
     text, spill_details = spill_truncate(body, "eval", context, TOOL_OUTPUT_LIMIT_CHARS)
     if failure_count:
         spill_details = {**(spill_details or {}), "tool_failures": failure_count}
+    if image_blocks:
+        spill_details = {**(spill_details or {}), "omitted_image_count": len(image_blocks)}
     return ToolResult(
         tool_call_id=tool_call_id,
         tool_name="eval",
@@ -2126,17 +2307,17 @@ def build_eval_tool() -> AgentTool:
         describe_approval=_describe_eval_approval,
         description=(
             "Run Python in a persistent per-session kernel. State (variables, "
-            "imports, functions) survives across calls — build on earlier calls "
-            "instead of recomputing. Compute facts, transform data, verify "
-            "library behaviour: cheaper and safer than bash one-shots. The "
-            "trailing expression's value is returned. display(value) shows "
-            "output to the user only, excluded from your context; use it "
-            "instead of print() when only the human needs to see something. "
-            "In foreground calls, tool(name, **arguments) invokes an available "
-            "tool through its normal validation and approval gate and returns "
-            "a result dictionary — a failed call is also called out in this "
-            "result's own text. Compose reads/filtering locally and print "
-            "only the answer. Background kernels do not support tool()."
+            "imports, functions) survives across calls — build on it instead of "
+            "recomputing. Cheaper and safer than bash one-shots for computation, "
+            "data transforms, and library checks. The trailing expression is "
+            "returned. display(value) shows user-only output, excluded from your "
+            "context. show_image(source, caption='') returns images (path, bytes, "
+            "PIL, or matplotlib, up to 4/call) directly to your context. In "
+            "foreground calls, tool(name, **arguments) invokes an available tool "
+            "through normal validation/approval and returns its result dict "
+            "(failed calls are also noted in text). Compose reads/filtering "
+            "locally and print only the answer. Background kernels omit tool() "
+            "and show_image()."
         ),
         parameters=EvalParams.model_json_schema(),
         approval_tier="exec",

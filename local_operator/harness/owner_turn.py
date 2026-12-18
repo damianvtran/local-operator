@@ -56,6 +56,7 @@ REASON_SUBAGENT = "subagent"  # a child's prompt is its parent's text
 REASON_AGENT_OPENED = "agent_opened"  # a workstream another agent opened
 REASON_NO_OWNER_TURN = "no_owner_turn"  # this run consumed no operator-typed row
 REASON_UNTRUSTED_INPUT = "untrusted_input"  # peer/bridge/remote/unknown input in this run
+REASON_EXTERNAL_READ_TAINT = "external_read_taint"  # run read an external Crossing channel
 REASON_LATER_TRIGGER = "later_trigger"  # a wake/monitor/injection arrived after the operator
 REASON_NOT_NAMED = "not_named"  # no operator text of this run names the required text
 REASON_UNAVAILABLE = "unavailable"  # the host gave the tool no witness at all
@@ -68,6 +69,7 @@ REASONS = frozenset(
         REASON_AGENT_OPENED,
         REASON_NO_OWNER_TURN,
         REASON_UNTRUSTED_INPUT,
+        REASON_EXTERNAL_READ_TAINT,
         REASON_LATER_TRIGGER,
         REASON_NOT_NAMED,
         REASON_UNAVAILABLE,
@@ -86,14 +88,113 @@ class OwnerTurnWitness:
     admission: int = 0
 
 
-# Only the command words ignore case. A name's capitalization IS part of the
-# requested edit; lowercasing the whole row would authorize a different name.
-_COMMAND = re.compile(r"(?i:(?:please )?rename) (bcv_[0-9a-z]{8,64}) (?i:to) (.+)")
+# Only the command words (and emails) ignore case. Channel/org names and IDs
+# keep their exact capitalization so a command for one room or name never
+# authorizes a different one.
+_CONV_ID = r"bcv_[0-9a-z]{8,64}"
+_CROSSING_REQ_ID = r"bcr_[0-9A-Za-z_-]{8,64}"
+_TENANT_ID = r"[A-Za-z0-9_-]{1,128}"
+_EMAIL = r"[^\s@]+@[^\s@]+\.[^\s@]+"
+
+# A transfer has no confirmation card: match a *whole*, single-line direct
+# instruction. Keep both operands case-sensitive. In particular a quote,
+# trailing condition, second destination or a pasted block is not consent.
+_PERSON_WORD = r"[^\W\d_]+(?:[-'’][^\W\d_]+)*"
+_TRANSFER = re.compile(
+    rf"(?ai:(?:please )?send) ([a-zA-Z_][a-zA-Z_0-9]{{0,255}}) (?ai:to) "
+    rf"({_PERSON_WORD}(?: {_PERSON_WORD})*)['’](?ai:s agent)\.?"
+)
 
 
-def _command(text: str) -> tuple[str, str] | None:
-    match = _COMMAND.fullmatch(" ".join(text.split()))
-    return (match[1], match[2]) if match is not None else None
+def transfer_command(text: str) -> tuple[str, str, str] | None:
+    match = _TRANSFER.fullmatch(text)
+    return ("transfer", match[1], match[2]) if match else None
+
+
+_COMMAND = re.compile(rf"(?i:(?:please )?rename) ({_CONV_ID}) (?i:to) (.+)")
+_CROSSING_REQUEST_NEW = re.compile(
+    rf"(?i:(?:please )?crossing request) ({_EMAIL}) ([^|]+?)"
+    rf"(?: \| (?i:topic:) ([^|]+?))?"
+    rf"(?: \| (?i:note:) ([^|]+?))?"
+)
+_CROSSING_REQUEST_EXISTING = re.compile(
+    rf"(?i:(?:please )?crossing invite) ({_EMAIL}) (?i:to) ({_CONV_ID})"
+    rf"(?: \| (?i:note:) ([^|]+?))?"
+)
+_CROSSING_ACCEPT = re.compile(
+    rf"(?i:(?:please )?crossing accept) ({_CROSSING_REQ_ID})"
+    rf"(?: (?i:into) ({_TENANT_ID}))?"
+    rf"(?: (?i:as) (.+))?"
+)
+_CROSSING_DECLINE = re.compile(
+    rf"(?i:(?:please )?crossing decline) ({_CROSSING_REQ_ID})" rf"(?: (?i:for) ({_TENANT_ID}))?"
+)
+_CROSSING_WITHDRAW = re.compile(rf"(?i:(?:please )?crossing withdraw) ({_CROSSING_REQ_ID})")
+_CROSSING_RENAME = re.compile(rf"(?i:(?:please )?crossing rename) ({_CONV_ID}) (?i:to) (.+)")
+_CROSSING_DISCONNECT_ORG_TENANT = re.compile(
+    rf"(?i:(?:please )?crossing disconnect org) (.+?) \(({_TENANT_ID})\) (?i:from) ({_CONV_ID})"
+)
+_CROSSING_DISCONNECT_ORG = re.compile(
+    rf"(?i:(?:please )?crossing disconnect org) (.+) (?i:from) ({_CONV_ID})"
+)
+_CROSSING_DISCONNECT_SELF = re.compile(rf"(?i:(?:please )?crossing disconnect) ({_CONV_ID}) (.+)")
+# Separate syntaxes: a display name can itself look like a tenant ID. The '#'
+# uniquely delimits the two names; neither can swallow the other one's target.
+_CREDENTIAL_POLICY = re.compile(
+    r"(?ai:(?:please )?set (inbound|outbound) credential sharing with )"
+    rf"(?:(?ai:tenant) ({_TENANT_ID}) (?ai:in) ({_CONV_ID})|([^#]+) (?ai:in) #([^#]+))"
+    r" (?ai:to (off|use|export))\.?"
+)
+
+
+def _command(text: str) -> tuple[str, ...] | None:
+    if transfer := transfer_command(text):
+        return transfer
+    normalized = " ".join(text.split())
+    if not normalized:
+        return None
+    if (match := _COMMAND.fullmatch(normalized)) is not None:
+        return ("channel_rename", match[1], match[2])
+    if (match := _CROSSING_REQUEST_NEW.fullmatch(normalized)) is not None:
+        return (
+            "crossing_request_new",
+            match[1].lower(),
+            match[2].strip(),
+            (match[3] or "").strip(),
+            (match[4] or "").strip(),
+        )
+    if (match := _CROSSING_REQUEST_EXISTING.fullmatch(normalized)) is not None:
+        return (
+            "crossing_request_existing",
+            match[1].lower(),
+            match[2],
+            (match[3] or "").strip(),
+        )
+    if (match := _CROSSING_ACCEPT.fullmatch(normalized)) is not None:
+        return ("crossing_accept", match[1], match[2] or "", match[3] or "")
+    if (match := _CROSSING_DECLINE.fullmatch(normalized)) is not None:
+        return ("crossing_decline", match[1], match[2] or "")
+    if (match := _CROSSING_WITHDRAW.fullmatch(normalized)) is not None:
+        return ("crossing_withdraw", match[1])
+    if (match := _CROSSING_RENAME.fullmatch(normalized)) is not None:
+        return ("crossing_rename", match[1], match[2])
+    if (match := _CROSSING_DISCONNECT_ORG_TENANT.fullmatch(normalized)) is not None:
+        return ("crossing_disconnect_org", match[3], match[1].strip(), match[2])
+    if (match := _CROSSING_DISCONNECT_ORG.fullmatch(normalized)) is not None:
+        return ("crossing_disconnect_org", match[2], match[1].strip(), "")
+    if (match := _CROSSING_DISCONNECT_SELF.fullmatch(normalized)) is not None:
+        return ("crossing_disconnect_self", match[1], match[2])
+    if (match := _CREDENTIAL_POLICY.fullmatch(normalized)) is not None:
+        return (
+            "crossing_update_credential_policy",
+            match[1].lower(),
+            match[2] or "",
+            match[3] or "",
+            match[4] or "",
+            match[5] or "",
+            match[6].lower(),
+        )
+    return None
 
 
 def decide(
@@ -105,6 +206,7 @@ def decide(
     untrusted_input: bool,
     last_trigger_typed: bool,
     required_text: str,
+    external_read_taint: bool = False,
 ) -> OwnerTurnWitness:
     """The witness for one call. ``owner_rows`` is ``(entry_id, text)``, oldest first."""
 
@@ -118,6 +220,8 @@ def decide(
         return OwnerTurnWitness(False, reason=REASON_NO_OWNER_TURN)
     if untrusted_input:
         return OwnerTurnWitness(False, reason=REASON_UNTRUSTED_INPUT)
+    if external_read_taint:
+        return OwnerTurnWitness(False, reason=REASON_EXTERNAL_READ_TAINT)
     if not last_trigger_typed:
         return OwnerTurnWitness(False, reason=REASON_LATER_TRIGGER)
     requested = _command(required_text)
@@ -132,4 +236,4 @@ def decide(
     return OwnerTurnWitness(False, reason=REASON_NOT_NAMED)
 
 
-__all__ = ["REASONS", "OwnerTurnWitness", "decide"]
+__all__ = ["REASON_EXTERNAL_READ_TAINT", "REASONS", "OwnerTurnWitness", "decide"]

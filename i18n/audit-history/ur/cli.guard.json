@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "locale": "ur",
+  "namespace": "cli.guard",
+  "history_sha256": "14a9134fc133bbe12eb0f18d3c4738d2c4da70ff9b1885368b705a798b1c710b",
+  "entries": [
+    {
+      "locale": "ur",
+      "namespace": "cli.guard",
+      "source_sha256": "6fe2ad73b17ffa5cd436674746984e45bab40315570c67ea1ed1cb0eec6b9d16",
+      "translator": {
+        "agent": "i18n-translator (session 6c0cf317-e828-41b5-901e-542c131214ed)",
+        "model": "gemini-4-neon-xhigh",
+        "fallback": "none",
+        "date": "2026-12-14 (git: 14cbac1634c5)"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent read-only audit, session 04c7000d-917a-4df5-b9fc-f24a2069a8d4)",
+        "session": "04c7000d-917a-4df5-b9fc-f24a2069a8d4",
+        "model": "gemini-4-neon-xhigh",
+        "fallback": "none",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0
+      },
+      "status": "passed",
+      "note": "Independent Wave-1 audit PASS (22/22 keys at 14cbac1634c5): logical RTL with zero manual bidi controls, Urdu punctuation (،/۔), سیشن/ورک اسپیس glossary compliance, one/other plural and all safety caveats verified; 0 findings. Target ur/cli.guard.json sha256 ae6da146a1bfec606127e416b80d9dfd67960c94dbe8deaab6ceb82c222e0f93."
+    }
+  ]
+}

@@ -5,15 +5,18 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from local_operator import cli
+from local_operator.agent_shell import AGENT_SHELL_ENV
 from local_operator.agents import AgentRegistry
+from local_operator.config import ConfigManager
 from local_operator.hub_sync import provenance as prov
-from local_operator.teams import TeamRegistry
+from local_operator.teams import TeamEditFields, TeamMember, TeamRegistry
 from tests.unit.hub_sync.test_service import BASE, Hub, _make_legacy, _pull_agent
 
 
@@ -208,8 +211,6 @@ def test_teams_link_refuses_a_differing_copy_until_accepted_and_then_never_delet
 ) -> None:
     root, hub, _ = rig
     teams = TeamRegistry(root)
-    from local_operator.teams import TeamEditFields, TeamMember
-
     team = teams.create_team(
         TeamEditFields(
             name="release", manager="m", members=[TeamMember(role="coder")], instructions="mine"
@@ -239,6 +240,110 @@ def test_teams_link_refuses_a_differing_copy_until_accepted_and_then_never_delet
     sync = parser.parse_args(["teams", "sync", "--name", "release"])
     assert cli.teams_sync_command(sync, teams, root) == 0
     assert teams.get_team(team.id).instructions == "mine"
+
+
+def test_agent_shell_can_sync_a_muted_public_team_without_resubscribing(
+    rig, parser, capsys, monkeypatch
+) -> None:
+    root, hub, _ = rig
+    teams = TeamRegistry(root)
+    doc = {
+        "id": "ht",
+        "tenant_id": "publisher",
+        "name": "release",
+        "description": "d",
+        "manager": "manager",
+        "members": [{"kind": "agent", "role": "coder", "count": 1}],
+        "instructions": "Check it. Ship it.",
+        "project": "",
+    }
+    pulled = teams.import_hub_team(doc)
+    assert (
+        cli._finish_team_pull(
+            teams, pulled, doc, source="public", origin=cli._link_origin(hub.base_url, "public")
+        )
+        == 0
+    )
+    team_id = pulled.team.id
+    record = prov.read_baseline(root, "team", team_id)
+    assert record and record.identity
+    link_id = record.identity.link_id
+    assert _set(root, link_id, subscribe=False) == 0
+    capsys.readouterr()
+    mine = "Check it. Ship it.\n\n## Local\nKeep this."
+    teams.update_team(team_id, TeamEditFields(project="My project", instructions=mine))
+    hub.teams["ht"] = {**doc, "instructions": "Check it. Ship it. Verify delivery."}
+    monkeypatch.setenv(AGENT_SHELL_ENV, "1")
+
+    for flags, expected in [
+        (["--check"], "available"),
+        (["--dry-run"], "would-merge"),
+        ([], "merged"),
+    ]:
+        args = parser.parse_args(["teams", "sync", "--name", "release", "--json", *flags])
+        assert cli.teams_sync_command(args, teams, root) == 0
+        (report,) = json.loads(capsys.readouterr().out)["reports"]
+        assert (report["local_id"], report["hub_id"]) == (team_id, "ht")
+        assert report["outcome"] == expected and report["applied"] == (not flags)
+        saved = teams.get_team(team_id)
+        assert saved.project == "My project"
+        assert saved.instructions == (
+            mine if flags else mine.replace("Ship it.", "Ship it. Verify delivery.")
+        )
+        assert _policy_values(root, link_id) == {"subscribe": False, "auto_push": False}
+
+
+def test_agent_shell_cannot_repair_a_legacy_team_link(rig, parser, capsys, monkeypatch) -> None:
+    root, hub, _ = rig
+    teams = TeamRegistry(root)
+    team = teams.create_team(TeamEditFields(name="release", manager="reviewer"))
+    doc = {
+        "id": "ht",
+        "name": team.name,
+        "description": team.description,
+        "manager": team.manager,
+        "members": [],
+        "instructions": team.instructions,
+        "project": team.project,
+    }
+    assert prov.record_team_pull(root, team, doc, tenant_id="", origin=None)
+    path = prov.baseline_path(root, "team", team.id)
+    before = path.read_bytes()
+    hub.teams["ht"] = {**doc, "instructions": "Remote update."}
+    monkeypatch.setattr(prov, "canonical_hub_source", lambda _cm: hub.base_url)
+    monkeypatch.setenv(AGENT_SHELL_ENV, "1")
+    check = parser.parse_args(["teams", "sync", "--check", "--name", "release"])
+    sync = parser.parse_args(["teams", "sync", "--name", "release"])
+    assert cli.teams_sync_command(check, teams, root) == 0
+    assert cli.teams_sync_command(sync, teams, root) == 1
+    assert "Ask the operator to run this command themselves" in capsys.readouterr().out
+    assert path.read_bytes() == before
+    assert teams.get_team(team.id).instructions == team.instructions
+
+    # The same check from the operator can establish the proven public link.
+    monkeypatch.delenv(AGENT_SHELL_ENV)
+    assert cli.teams_sync_command(check, teams, root) == 0
+    record = prov.read_baseline(root, "team", team.id)
+    assert record is not None and record.identity is not None
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [["pull", "ht"], ["pull", "ht", "--org", "org"], ["link", "release", "ht", "--org", "org"]],
+)
+def test_agent_shell_does_not_bootstrap_team_links(rig, tail, monkeypatch, capsys) -> None:
+    root, _, _ = rig
+    teams = TeamRegistry(root)
+    team = teams.create_team(TeamEditFields(name="release", manager="reviewer"))
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+    monkeypatch.setenv(AGENT_SHELL_ENV, "1")
+    monkeypatch.setattr(sys, "argv", ["lop", "teams", *tail])
+
+    assert cli.main() == 1
+    assert "Ask the operator to run this command themselves" in capsys.readouterr().err
+    assert prov.iter_baselines(root) == []
+    assert [row.id for row in TeamRegistry(root).list_teams()] == [team.id]
 
 
 def test_hub_links_and_link_set_parse(parser) -> None:
@@ -319,6 +424,75 @@ def test_hub_link_set_edits_subscribe_and_rejects_a_stale_revision(rig, capsys) 
     )
     assert bad == 1
     assert "error:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("subscribe", ["true", "false"])
+def test_agent_shell_cannot_change_existing_subscription(
+    rig, subscribe, monkeypatch, capsys
+) -> None:
+    root, _, _ = rig
+    link_id = _seed_public_link(root)
+    # Start at the opposite setting, so silently succeeding would be visible.
+    assert _set(root, link_id, subscribe=(subscribe != "true")) == 0
+    capsys.readouterr()
+    before = (root / "config.yml").read_bytes()
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+    monkeypatch.setenv(AGENT_SHELL_ENV, "1")
+    monkeypatch.setattr(
+        sys, "argv", ["lop", "hub", "link", "set", link_id, "--subscribe", subscribe]
+    )
+
+    assert cli.main() == 1
+    assert "Ask the operator to run this command themselves" in capsys.readouterr().err
+    assert (root / "config.yml").read_bytes() == before
+
+
+@pytest.mark.parametrize("verb", ["edit", "set"])
+@pytest.mark.parametrize("kind", ["teams", "agents"])
+def test_agent_shell_cannot_change_subscription_defaults(
+    rig, verb, kind, monkeypatch, capsys
+) -> None:
+    root, _, _ = rig
+    ConfigManager(root).set_config_value("hub", {"auto_update": {kind: False}})
+    before = (root / "config.yml").read_bytes()
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+    monkeypatch.setenv(AGENT_SHELL_ENV, "1")
+    monkeypatch.setattr(sys, "argv", ["lop", "config", verb, f"hub.auto_update.{kind}", "true"])
+    assert cli.main() == 1
+    assert "Ask the operator to run this command themselves" in capsys.readouterr().err
+    assert (root / "config.yml").read_bytes() == before
+
+    monkeypatch.delenv(AGENT_SHELL_ENV)
+    assert cli.main() == 0
+    assert ConfigManager(root).get_config().values["hub"]["auto_update"][kind] is True
+
+
+def test_agent_auto_push_edit_cannot_materialize_an_implicit_team_subscription(
+    rig, monkeypatch, capsys
+) -> None:
+    from local_operator.hub_sync.identity import link_origin
+
+    root, hub, _ = rig
+    team = TeamRegistry(root).create_team(TeamEditFields(name="release", manager="reviewer"))
+    record = prov.record_team_pull(
+        root, team, {"id": "ht"}, tenant_id="", origin=link_origin(hub.base_url, "public")
+    )
+    assert record is not None and record.identity is not None
+    link_id = record.identity.link_id
+    assert _policy_values(root, link_id) == {}
+    monkeypatch.setenv(AGENT_SHELL_ENV, "1")
+    assert _set(root, link_id, auto_push=False) == 1
+    assert "Ask the operator to run this command themselves" in capsys.readouterr().out
+    assert _policy_values(root, link_id) == {}
+
+    # Editing auto-push alone is still independent when a policy already exists.
+    monkeypatch.delenv(AGENT_SHELL_ENV)
+    assert _set(root, link_id, subscribe=False) == 0
+    monkeypatch.setenv(AGENT_SHELL_ENV, "1")
+    assert _set(root, link_id, auto_push=False) == 0
+    assert _policy_values(root, link_id) == {"subscribe": False, "auto_push": False}
 
 
 def _seed_public_link(

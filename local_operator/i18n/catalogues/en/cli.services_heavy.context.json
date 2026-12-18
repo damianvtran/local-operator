@@ -89,6 +89,11 @@
     "tone": "terse, operator-facing, preserves safety and command distinctions",
     "note": "Printed to stderr when `run` could not use a systemd scope. 'uncontained' is the literal state name also written to the audit log; keep it untranslated as the first word. {reason} is a technical identifier such as no-systemd-run or platform-darwin, untranslated. 'process group' is the Unix term."
   },
+  "cli.services_heavy.uncontained_no_slot": {
+    "role": "lop CLI warning",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "Same warning as cli.services_heavy.uncontained, printed when the run holds NO slot (the heavy queue is off), so it must not mention a slot. Keep it word-for-word the first clause of that message. 'uncontained' stays untranslated as the first word; {reason} is a technical identifier such as scope-start-failed, untranslated."
+  },
   "cli.services_heavy.scope_required": {
     "role": "lop CLI refusal",
     "tone": "terse, operator-facing, preserves safety and command distinctions",
@@ -113,5 +118,10 @@
     "role": "lop CLI warning",
     "tone": "terse, operator-facing, preserves safety and command distinctions",
     "note": "Printed to stderr when lop killed the run but could not confirm it ended before freeing the slot. 'teardown unproven:' is the literal state name also written to the audit log; keep it first. 'SIGKILL' stays literal. {wait} is a number of seconds and the trailing 's' is the unit. {code} is the exit status number."
+  },
+  "cli.services_heavy.start_unconfirmed": {
+    "role": "lop CLI warning",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "Printed when starting the command inside its systemd scope timed out and it is unknown whether the command had begun. It MUST keep all three facts: the command may have partly run, it was stopped and NOT run a second time, and the operator should check for side effects before retrying (never an unconditional 'run it again'). 'stopped:' and 'systemd' stay literal; {reason} is a technical identifier such as scope-start-unconfirmed, untranslated."
   }
 }

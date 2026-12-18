@@ -1658,6 +1658,14 @@ DOWNLOADS_DIRNAME = "browser/downloads"
 RECORDINGS_DIRNAME = "browser/recordings"
 AUDIT_FILENAME = "audit.jsonl"
 
+#: Periodic retention bounds for ``browser/downloads/`` and ``browser/recordings/``
+#: enforced by :func:`sweep_browser_artifacts`. Files modified within 24 hours
+#: or referenced by any open project are always preserved.
+ARTIFACT_MAX_AGE_DAYS = 30
+ARTIFACT_MAX_DIR_BYTES = 256 * 1024 * 1024
+ARTIFACT_RECENT_GRACE_S = 24 * 3600.0
+_PROJECT_CLOSED_STATUSES = frozenset({"done", "archived"})
+
 
 def downloads_root(root: Path | None = None) -> Path:
     """``<config_dir>/browser/downloads`` — pure path arithmetic, creates nothing."""
@@ -2255,3 +2263,268 @@ def fixture_mismatches() -> list[str]:
                 f"!= {case.name_is_deny_listed}"
             )
     return problems
+
+
+@dataclass(frozen=True)
+class BrowserSweepResult:
+    """Summary of one :func:`sweep_browser_artifacts` pass."""
+
+    removed_files: int = 0
+    reclaimed_bytes: int = 0
+    skipped_recent: int = 0
+    skipped_project: int = 0
+
+
+def _collect_strings(value: Any, out: list[str]) -> None:
+    if isinstance(value, str):
+        if value:
+            out.append(value)
+    elif isinstance(value, dict):
+        for v in value.values():
+            _collect_strings(v, out)
+    elif isinstance(value, list):
+        for item in value:
+            _collect_strings(item, out)
+
+
+def _open_project_browser_refs(root: Path) -> tuple[set[str], list[str], set[str]] | None:
+    """Return ``(resolved_paths, raw_substrings, session_components)`` for open projects.
+
+    Protects both literal browser artifact paths mentioned anywhere in open
+    project JSON AND every download/recording directory owned by linked
+    ``sessions`` or ``coordination_sessions`` (matched via
+    ``_safe_component(sid[:8])``).
+
+    Fail-closed: returns ``None`` if ``projects/`` exists and any project JSON
+    file cannot be read or parsed so a transient read fault never allows an
+    open project's artifact to be swept.
+    """
+    projects_dir = root / "projects"
+    try:
+        entries = [
+            e
+            for e in os.scandir(projects_dir)
+            if e.name.endswith(".json") and e.is_file(follow_symlinks=False)
+        ]
+    except FileNotFoundError:
+        return set(), [], set()
+    except OSError:
+        return None
+
+    resolved_refs: set[str] = set()
+    substrings: list[str] = []
+    session_components: set[str] = set()
+    for entry in entries:
+        try:
+            payload = json.loads(Path(entry.path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        status = payload.get("status")
+        if isinstance(status, str) and status.strip().lower() in _PROJECT_CLOSED_STATUSES:
+            continue
+        for key in ("sessions", "coordination_sessions"):
+            linked = payload.get(key)
+            if isinstance(linked, list):
+                for sid in linked:
+                    if isinstance(sid, str) and sid:
+                        session_components.add(_safe_component(sid[:8]))
+        texts: list[str] = []
+        _collect_strings(payload, texts)
+        for text in texts:
+            normalized = text.replace("\\", "/")
+            if DOWNLOADS_DIRNAME in normalized or RECORDINGS_DIRNAME in normalized:
+                substrings.append(normalized)
+                try:
+                    resolved_refs.add(str(Path(text).resolve()))
+                except OSError:
+                    pass
+    return resolved_refs, substrings, session_components
+
+
+def _matches_open_project_session_dir(
+    path: Path,
+    root: Path,
+    session_components: set[str],
+) -> bool:
+    """True if ``path`` sits inside an open project session's browser dir prefix."""
+    if not session_components:
+        return False
+    rec_root = recordings_root(root)
+    try:
+        rel_rec = path.relative_to(rec_root)
+    except ValueError:
+        rel_rec = None
+    if rel_rec is not None and len(rel_rec.parts) >= 2:
+        if rel_rec.parts[0] in session_components:
+            return True
+
+    dl_root = downloads_root(root)
+    try:
+        rel_dl = path.relative_to(dl_root)
+    except ValueError:
+        rel_dl = None
+    if rel_dl is not None and len(rel_dl.parts) >= 2:
+        top_dir = rel_dl.parts[0]
+        for component in session_components:
+            suffix = f"-{component}"
+            if top_dir.endswith(suffix) and len(top_dir) > len(suffix):
+                return True
+            mid = f"-{component}-"
+            prefix, sep, tail = top_dir.rpartition(mid)
+            if sep and prefix and tail.isdigit():
+                return True
+    return False
+
+
+def _is_referenced_by_open_project(
+    path: Path,
+    root: Path,
+    resolved_refs: set[str],
+    substrings: list[str],
+    session_components: set[str] | None = None,
+) -> bool:
+    if session_components and _matches_open_project_session_dir(path, root, session_components):
+        return True
+    if not resolved_refs and not substrings:
+        return False
+    try:
+        resolved = str(path.resolve())
+    except OSError:
+        resolved = str(path)
+    if resolved in resolved_refs or str(path) in resolved_refs:
+        return True
+    try:
+        rel = path.relative_to(root).as_posix()
+    except ValueError:
+        rel = path.as_posix()
+    for text in substrings:
+        if resolved in text or rel in text:
+            return True
+    return False
+
+
+def _iter_regular_files_no_symlinks(directory: Path) -> list[tuple[Path, os.stat_result]]:
+    """Walk ``directory`` without following symlinks; collect regular files only."""
+    found: list[tuple[Path, os.stat_result]] = []
+    stack: list[Path] = [directory]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for entry in entries:
+            path = Path(entry.path)
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                stack.append(path)
+            elif stat.S_ISREG(st.st_mode):
+                found.append((path, st))
+    return found
+
+
+def sweep_browser_artifacts(
+    config_root: str | Path | None = None,
+    *,
+    now: float | None = None,
+    max_age_days: int = ARTIFACT_MAX_AGE_DAYS,
+    max_dir_bytes: int = ARTIFACT_MAX_DIR_BYTES,
+    recent_grace_s: float = ARTIFACT_RECENT_GRACE_S,
+    dry_run: bool = False,
+) -> BrowserSweepResult:
+    """Sweep ``browser/downloads/`` and ``browser/recordings/`` by TTL and byte cap.
+
+    Removes regular files older than ``max_age_days`` (default 30d) or pushing
+    either directory over ``max_dir_bytes`` (default 256 MiB, oldest-first).
+    Never removes files modified within ``recent_grace_s`` (default 24h),
+    never removes files referenced by any open project (fail-closed if project
+    files are unreadable), never follows symlinks, and never removes
+    directories (``S_ISREG``-guarded file unlinks only).
+    """
+    root = Path(config_root) if config_root is not None else config_dir()
+    moment = time.time() if now is None else now
+    project_refs = _open_project_browser_refs(root)
+    if project_refs is None:
+        return BrowserSweepResult()
+    resolved_refs, substrings, session_components = project_refs
+
+    age_cutoff = moment - max(0, max_age_days) * 86400.0
+    recent_cutoff = moment - max(0.0, recent_grace_s)
+    cap = max(0, max_dir_bytes)
+
+    removed_files = 0
+    reclaimed_bytes = 0
+    skipped_recent = 0
+    skipped_project = 0
+
+    for artifact_dir in (downloads_root(root), recordings_root(root)):
+        if not artifact_dir.is_dir():
+            continue
+        collected = _iter_regular_files_no_symlinks(artifact_dir)
+        if not collected:
+            continue
+        total_bytes = 0
+        # Eligible files: (mtime_ns, mtime, size, path)
+        eligible: list[tuple[int, float, int, Path]] = []
+        for path, st in collected:
+            if path.parent == artifact_dir and path.name == AUDIT_FILENAME:
+                continue
+            total_bytes += st.st_size
+            if st.st_mtime >= recent_cutoff:
+                skipped_recent += 1
+                continue
+            if _is_referenced_by_open_project(
+                path, root, resolved_refs, substrings, session_components
+            ):
+                skipped_project += 1
+                continue
+            eligible.append((st.st_mtime_ns, st.st_mtime, st.st_size, path))
+
+        # Oldest-first ordering handles both TTL expiration and LRU cap cleanly.
+        eligible.sort(key=lambda item: item[0])
+        to_remove: list[tuple[Path, int]] = []
+        survivors: list[tuple[int, float, int, Path]] = []
+        for item in eligible:
+            _mtime_ns, mtime, size, path = item
+            if mtime < age_cutoff:
+                to_remove.append((path, size))
+                total_bytes -= size
+            else:
+                survivors.append(item)
+
+        if total_bytes > cap:
+            for _mtime_ns, _mtime, size, path in survivors:
+                if total_bytes <= cap:
+                    break
+                to_remove.append((path, size))
+                total_bytes -= size
+
+        for path, size in to_remove:
+            if dry_run:
+                removed_files += 1
+                reclaimed_bytes += size
+                continue
+            try:
+                st = os.lstat(path)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                path.unlink(missing_ok=True)
+            except OSError:
+                continue
+            removed_files += 1
+            reclaimed_bytes += size
+
+    return BrowserSweepResult(
+        removed_files=removed_files,
+        reclaimed_bytes=reclaimed_bytes,
+        skipped_recent=skipped_recent,
+        skipped_project=skipped_project,
+    )

@@ -377,11 +377,22 @@ class GoalDismissed(Message):
     """The user closed the overlay."""
 
 
-class GoalMarkDone(Message):
+class _GoalAction(Message):
+    """A queued keypress targets the displayed record, not the next one."""
+
+    def __init__(self, panel: "GoalPanel") -> None:
+        super().__init__()
+        self.record = panel._owner_record
+        self.token = panel._token
+        self.goal = panel._goal
+        self.status = panel._status
+
+
+class GoalMarkDone(_GoalAction):
     """The user asked for the standing goal to be struck and recorded."""
 
 
-class GoalDelete(Message):
+class GoalDelete(_GoalAction):
     """The user asked for the standing goal to be DELETED (no history entry)."""
 
 
@@ -425,6 +436,8 @@ class GoalPanel(Static):
     def __init__(self) -> None:
         super().__init__(id="goal-panel")
         self._goal = ""
+        self._owner_record: object | None = None
+        self._token = ""
         self._status = ""
         self._judge: dict[str, Any] | None = None
         self._history: list[dict[str, Any]] = []
@@ -453,6 +466,8 @@ class GoalPanel(Static):
         judge: dict[str, Any] | None,
         history: list[dict[str, Any]],
         cap: int,
+        owner_record: object | None = None,
+        token: str = "",
         actions: bool = True,
         history_truncated: bool = False,
     ) -> None:
@@ -462,6 +477,17 @@ class GoalPanel(Static):
         can say how many rows it dropped because it is the one doing the dropping
         (see :func:`build_goal_body`).
         """
+        # A second clear press may only erase the goal the first one armed.
+        # Judge progress and unrelated frames must not cancel that gesture.
+        if owner_record is not self._owner_record or (token, goal, status, actions) != (
+            self._token,
+            self._goal,
+            self._status,
+            self._actions,
+        ):
+            self._armed = False
+        self._owner_record = owner_record
+        self._token = token
         self._goal = goal or ""
         self._status = status or ""
         self._judge = judge
@@ -475,6 +501,7 @@ class GoalPanel(Static):
     def close(self) -> None:
         """Hide the card. The record is untouched — this is a surface, not an act."""
         self.display = False
+        self._owner_record = None
 
     @property
     def is_open(self) -> bool:
@@ -629,7 +656,7 @@ class GoalPanel(Static):
             self._repaint()
         # A `done` card has nothing to settle, and the app's own answer says so;
         # the hint row no longer offers the key in that state (design D8).
-        self.post_message(GoalMarkDone())
+        self.post_message(GoalMarkDone(self))
 
     def action_delete(self) -> None:
         """The erase, in TWO presses — or the done chip's dismissal in one.
@@ -651,7 +678,7 @@ class GoalPanel(Static):
             return
         if self._status == "done":
             self._armed = False
-            self.post_message(GoalDelete())
+            self.post_message(GoalDelete(self))
             return
         if not self._armed:
             self._armed = True
@@ -659,7 +686,7 @@ class GoalPanel(Static):
             return
         self._armed = False
         self._repaint()
-        self.post_message(GoalDelete())
+        self.post_message(GoalDelete(self))
 
     def on_blur(self) -> None:
         """A focus change drops the arm.

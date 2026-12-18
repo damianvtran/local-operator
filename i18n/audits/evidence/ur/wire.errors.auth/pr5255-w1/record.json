@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "audit_id": "pr5255-w1",
+  "audit_kind": "wave1-verified",
+  "pr": "damianvtran/local-operator#5255",
+  "locale": "ur",
+  "namespace": "wire.errors.auth",
+  "date": "2026-12-14",
+  "commit": "a13eab62ed26",
+  "merge_base": "cfa296b55882",
+  "auditor": {
+    "agent": "independent i18n-auditor",
+    "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+    "model": "anthropic/claude-opus-4-6",
+    "date": "2026-12-14",
+    "fallback_used": false,
+    "independent_from_translator": true
+  },
+  "translator": {
+    "agent": "i18n-translator",
+    "session": "44e41d37-fab3-4292-a61c-066a9ab85774",
+    "model": "anthropic/claude-opus-4-6",
+    "date": "2026-12-14",
+    "fallback_used": false
+  },
+  "source_sha256": "b684f0815f239f834041ca8572e96cc643946a1eb7a365f4283e58e5c4771e20",
+  "context_sha256": null,
+  "target_sha256": "d14f54167549094e2333382cc4309428c785483b39fad5c45d65c19f16601f6a",
+  "input_paths": {
+    "en": "local_operator/i18n/catalogues/en/wire.errors.auth.json",
+    "context": null,
+    "target": "local_operator/i18n/catalogues/ur/wire.errors.auth.json"
+  },
+  "keys_audited": 4,
+  "status": "passed",
+  "verdict": "passed",
+  "result": "clean",
+  "unresolved_blocker_major_count": 0,
+  "severity_counts": {
+    "BLOCKER": 0,
+    "MAJOR": 0,
+    "MINOR": 0,
+    "NIT": 0
+  },
+  "finding_ids": [],
+  "findings": [],
+  "checks": {
+    "pytest_i18n_manifest_and_es_pins": true,
+    "check_py_catalogues_only": true,
+    "runtime_render_and_hygiene": true
+  },
+  "note": "Independent audit of ur/wire.errors.auth (1 added, 3 changed keys) at a13eab62ed26 by i18n-auditor (anthropic/claude-opus-4-6): clean pass, 0 findings."
+}

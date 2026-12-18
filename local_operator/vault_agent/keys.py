@@ -27,7 +27,9 @@ row's repair) sees ASCII.
 
 from __future__ import annotations
 
+import contextlib
 import re
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from local_operator.vault_agent import wire
@@ -169,6 +171,56 @@ def store_seed(endpoint_id: str, seed: bytes, base: Path | None = None) -> None:
         close = getattr(store, "close", None)
         if callable(close):
             close()
+
+
+@contextlib.contextmanager
+def _staged_seed(
+    endpoint_id: str,
+    seed: bytes,
+    base: Path,
+    *,
+    reserve_revision: Callable[[], None],
+    retain_on_error: Callable[[], bool],
+) -> Iterator[None]:
+    """Stage a new signer; only a definite nonpublication permits exact erasure.
+
+    A crash between the stores can leave an orphan. Startup reads enrollment
+    from committed access state; it must never infer a device from such a row.
+    """
+    from local_operator.secrets.access import open_store
+    from local_operator.secrets.errors import StaleKeyEpoch
+
+    name = delegation_secret_name(endpoint_id)
+    value = seed.hex().encode("ascii")
+    store = open_store(base, create=True)
+    owned_id: str | None = None
+
+    def own_before_commit(record_id: str) -> None:
+        nonlocal owned_id
+        owned_id = record_id
+        # A collision is refused before this callback. Only an actual stage
+        # consumes a revision, and it must do so before the signer is durable.
+        reserve_revision()
+
+    try:
+        store._insert(
+            name,
+            value,
+            description="Radient Vault agent delegation key (managed by `lop vault`).",
+            role=_ROLE,
+            before_commit=own_before_commit,
+        )
+        yield
+    except BaseException:
+        if owned_id is not None and not retain_on_error():
+            try:
+                store._delete_staged_delegation(name, owned_id, value)
+            except StaleKeyEpoch:
+                # Rotation preserves the record ID and value, but the original
+                # handle no longer has write authority. Reopen the usual way;
+                # the conditional delete still checks the epoch in SQLite.
+                open_store(base)._delete_staged_delegation(name, owned_id, value)
+        raise
 
 
 def delete_seed(endpoint_id: str, base: Path | None = None) -> bool:

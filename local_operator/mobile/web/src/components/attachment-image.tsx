@@ -30,10 +30,12 @@ export function AttachmentImage({
 	pid,
 	entryId,
 	index,
+	name,
 }: {
 	pid: string;
 	entryId: string;
 	index: number;
+	name?: string;
 }) {
 	const [state, setState] = useState<"loading" | "loaded" | "error">("loading");
 	/* Tap-to-enlarge, matching the desktop UI: the thumbnail is a 160px box, so
@@ -57,12 +59,13 @@ export function AttachmentImage({
 	}
 	return (
 		<>
-		{open ? <Viewer pid={pid} entryId={entryId} index={index} onClose={() => setOpen(false)} returnFocusRef={thumbRef} /> : null}
+		{open ? <Viewer pid={pid} entryId={entryId} index={index} name={name} onClose={() => setOpen(false)} returnFocusRef={thumbRef} /> : null}
 		<span
 			ref={thumbRef}
 			role={state === "loaded" ? "button" : undefined}
 			tabIndex={state === "loaded" ? 0 : undefined}
-			aria-label={state === "loaded" ? "open image attachment full screen" : undefined}
+			aria-label={state === "loaded" ? name || "open image attachment full screen" : undefined}
+			aria-haspopup={state === "loaded" ? "dialog" : undefined}
 			onClick={() => state === "loaded" && setOpen(true)}
 			onKeyDown={(e) => {
 				if (state === "loaded" && (e.key === "Enter" || e.key === " ")) {
@@ -86,7 +89,7 @@ export function AttachmentImage({
 			) : null}
 			<img
 				src={imageUrl(pid, entryId, index)}
-				alt="attachment"
+				alt={name || "attachment"}
 				onLoad={() => setState("loaded")}
 				onError={() => setState("error")}
 				className={cn(
@@ -112,7 +115,8 @@ export function AttachmentImage({
    the dialog's ancestors inert (with the portal that is the whole app root),
    moves focus to the ✕, traps Tab, closes on Escape and returns focus to the
    thumbnail. */
-function Viewer({ pid, entryId, index, onClose, returnFocusRef }: {
+function Viewer({ pid, entryId, index, name, onClose, returnFocusRef }: {
+	name?: string;
 	pid: string; entryId: string; index: number; onClose: () => void;
 	returnFocusRef: React.RefObject<HTMLElement | null>;
 }) {
@@ -122,12 +126,12 @@ function Viewer({ pid, entryId, index, onClose, returnFocusRef }: {
 			ref={dialogRef}
 			role="dialog"
 			aria-modal="true"
-			aria-label="Image attachment"
+			aria-label={name || "Image attachment"}
 			data-attachment-viewer
 			onClick={onClose}
 			className="fixed inset-0 z-[100] flex items-center justify-center bg-black/90 p-2"
 		>
-			<img src={imageUrl(pid, entryId, index)} alt="attachment full size" className="max-h-full max-w-full object-contain" />
+			<img src={imageUrl(pid, entryId, index)} alt={name || "attachment full size"} className="max-h-full max-w-full object-contain" />
 			<button
 				ref={closeRef}
 				type="button"

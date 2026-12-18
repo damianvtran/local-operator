@@ -6,15 +6,19 @@ scope expansion from losing old rows behind an already-advanced global vector.
 Skipped sequence numbers disclose neither content nor owner IDs. Tombstone proofs
 travel before redacted historical puts, so forgetting is order independent.
 
-Tombstones are never garbage-collected in v1: the hard owner cap refuses writes
-instead of discarding deletion/conflict history. Hence no unsafe offline GC
-horizon exists; an arbitrarily old active member can still catch up incrementally.
+Deliberate, move, and global/team/agent tombstones are never garbage-collected:
+the hard owner cap refuses writes instead of discarding deletion/conflict history.
+Unreviewed compaction captures and their automatic lifecycle tombstones stay
+local-only (emitted as content-free skips in :func:`batch`), and aged (>30d)
+capture-lifecycle tombstones are reclaimed by journal compaction while expired
+unreviewed captures are dropped on ingress in ``apply_ops`` (zero resurrection).
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -29,7 +33,11 @@ from local_operator.memory import (
     MemoryIdentity,
     MemoryStore,
     _dump,
+    is_eviction_tombstone,
+    is_expiry_tombstone,
+    is_session_deleted_tombstone,
     safe_segment,
+    unreviewed_capture,
     validate_op,
 )
 from local_operator.memory_capture import MEMORY_DEFAULT_ENABLED, policy
@@ -113,6 +121,87 @@ class _LegacyWithheld(MemoryError):
     """An op skipped only because the peer predates ``memory-item-512``."""
 
 
+#: Hard ceiling on per-peer content-guard refused ops persisted in ``meta``.
+#: Past 64 distinct refused ops, the sender fails closed with ``bad_memory`` so
+#: a broken or malicious peer can never silently drop the journal.
+MAX_PEER_REFUSED = 64
+#: Max poison-pill isolations retried inside a single push tick before yielding.
+_MAX_ISOLATE_PER_TICK = 8
+#: Matches ``receive()``'s deterministic per-op content-guard refusal format
+#: only — never move conflicts, quota refusals, auth failures, or sequence gaps.
+_PEER_CONTENT_REFUSAL_RE = re.compile(
+    r"^Memory operation (?P<op_id>[A-Za-z0-9_.-]{1,128}) refused: "
+    r"(?:Sensitive (?:value|path) refused|Memory (?:field|item) )"
+)
+
+
+def _is_capture_lifecycle_tombstone(op: dict[str, Any]) -> bool:
+    """True for automatic capture expiry, eviction, or session-deleted tombstones."""
+    return is_expiry_tombstone(op) or is_eviction_tombstone(op) or is_session_deleted_tombstone(op)
+
+
+def _is_local_only_capture_op(op: dict[str, Any]) -> bool:
+    """Whether ``op`` is an unreviewed capture or capture-lifecycle tombstone kept local-only.
+
+    Unreviewed compaction candidates and their expiry/eviction/session-deleted
+    tombstones are ephemeral local working state (sessions that move carry them in
+    ``memory-session.jsonl``). Deliberate session facts, promoted/edited captures,
+    and deliberate forgets still sync across peers unchanged.
+    """
+    if op.get("kind") == "put":
+        return unreviewed_capture(op.get("fact"), str(op.get("owner_key") or ""))
+    return _is_capture_lifecycle_tombstone(op)
+
+
+def _peer_refused_key(peer: str) -> str:
+    return "memory-peer-refused:" + safe_segment(peer, structural=True)
+
+
+def peer_refused(memory: MemoryStore, peer: str) -> list[str]:
+    """Op IDs ``peer`` deterministically refused on content-guard grounds."""
+    if not memory.path.exists():
+        return []
+    with memory.connection() as db:
+        row = db.execute(
+            "SELECT value FROM meta WHERE key=?", (_peer_refused_key(peer),)
+        ).fetchone()
+        if not row:
+            return []
+        raw = json.loads(row[0])
+        ids = [str(item) for item in raw] if isinstance(raw, list) else []
+        return _still_held(db, ids)
+
+
+def _record_peer_refused(memory: MemoryStore, peer: str, op_id: str) -> bool:
+    """Persist ``op_id`` as refused by ``peer`` if within :data:`MAX_PEER_REFUSED`.
+
+    Returns True when recorded (or already present), False when recording would
+    exceed ``MAX_PEER_REFUSED`` (caller fails closed as ``bad_memory``).
+    """
+    with memory.connection() as db:
+        row = db.execute(
+            "SELECT value FROM meta WHERE key=?", (_peer_refused_key(peer),)
+        ).fetchone()
+        raw = json.loads(row[0]) if row else []
+        ids = _still_held(db, [str(item) for item in raw] if isinstance(raw, list) else [])
+        if op_id in ids:
+            return True
+        if len(ids) >= MAX_PEER_REFUSED:
+            return False
+        ids.append(op_id)
+        db.execute(
+            "INSERT OR REPLACE INTO meta VALUES (?,?)",
+            (_peer_refused_key(peer), _dump(ids)),
+        )
+        db.commit()
+    return True
+
+
+def _note_withheld(withheld: list[str] | None, ref: str) -> None:
+    if withheld is not None and len(withheld) < 20 and ref not in withheld:
+        withheld.append(ref)
+
+
 def batch(
     memory: MemoryStore,
     vector: dict[str, int],
@@ -123,6 +212,7 @@ def batch(
     *,
     legacy_item_cap: bool = False,
     legacy_withheld: list[str] | None = None,
+    peer_refused_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Bounded operations and content-free skipped ranges, never guessed bodies.
 
@@ -168,7 +258,12 @@ def batch(
                     validate_op(op, allow_redacted=True)
                     if op["origin_device"] != origin or op["seq"] != seq or op["op_id"] != row[1]:
                         raise MemoryError("Memory operation/index identity mismatch.")
-                    if (
+                    if _is_local_only_capture_op(op):
+                        result["skips"].append([origin, seq, seq])
+                    elif peer_refused_ids and op["op_id"] in peer_refused_ids:
+                        _note_withheld(withheld, _safe_ref(op["op_id"]))
+                        result["skips"].append([origin, seq, seq])
+                    elif (
                         legacy_item_cap
                         and op["scope"] in scopes
                         and op["fact"] is not None
@@ -177,7 +272,7 @@ def batch(
                         if legacy_withheld is not None:
                             legacy_withheld.append(op["op_id"])
                         raise _LegacyWithheld()
-                    if op["scope"] in scopes:
+                    elif op["scope"] in scopes:
                         if op["kind"] == "put" and op["fact"] is None:
                             proof = db.execute(
                                 "SELECT data FROM ops WHERE entity_id=? "
@@ -188,6 +283,17 @@ def batch(
                                 raise MemoryError("A redacted memory put has no tombstone proof.")
                             tomb = json.loads(proof[0])
                             validate_op(tomb)
+                            if _is_capture_lifecycle_tombstone(tomb):
+                                result["skips"].append([origin, seq, seq])
+                                result["after"][origin] = seq
+                                expected = seq + 1
+                                if (
+                                    len(_dump(result).encode()) > MAX_BATCH_BYTES - 1024
+                                    or sum(len(result[key]) for key in ("ops", "skips", "proofs"))
+                                    > 120
+                                ):
+                                    return before
+                                continue
                             if tomb["origin_device"] not in origins:
                                 raise MemoryError(
                                     "A tombstone origin is no longer an active member."
@@ -200,12 +306,8 @@ def batch(
                 except (MemoryError, ValueError, TypeError) as exc:
                     # A legacy-cap skip is reported through ``legacy_withheld`` (and
                     # redelivered later), not as an unverifiable/unknown-origin row.
-                    if (
-                        withheld is not None
-                        and len(withheld) < 20
-                        and not isinstance(exc, _LegacyWithheld)
-                    ):
-                        withheld.append(_safe_ref(row[1]))
+                    if not isinstance(exc, _LegacyWithheld):
+                        _note_withheld(withheld, _safe_ref(row[1]))
                     result["skips"].append([origin, seq, seq])
                 result["after"][origin] = seq
                 expected = seq + 1
@@ -462,6 +564,26 @@ def _safe_ref(value: Any) -> str:
         return "invalid-operation-id"
 
 
+_LEGACY_QUOTA_MESSAGE = (
+    "This peer runs an older build enforcing legacy wire-token quotas; "
+    "run lop-update on that device."
+)
+
+
+def _is_legacy_token_quota_refusal(link: Any, code: str, message: str) -> bool:
+    """True when a peer lacking ``memory-quota-v2`` refused on legacy wire-token quota.
+
+    Narrowed to ``" tokens "`` so history-op and tombstone cap refusals on an
+    older peer still surface as ``bad_memory`` with their real cause/remedy.
+    """
+    return (
+        wire.MEMORY_QUOTA_V2 not in link.capabilities
+        and code == "bad_memory"
+        and "Memory quota reached:" in message
+        and " tokens " in message
+    )
+
+
 def _peer_code(value: Any, fallback: str) -> str:
     allowed = {
         "policy",
@@ -636,6 +758,17 @@ def _push_to_peer(server: Any, device_id: str) -> dict[str, Any]:
             if isinstance(answer, dict) and (
                 answer.get("op") == "error" or answer.get("ok") is False
             ):
+                code = _peer_code(answer.get("code"), "refused")
+                message = _peer_message(answer.get("message"))
+                if _is_legacy_token_quota_refusal(link, code, message):
+                    _save_legacy_pending(memory, device_id, remaining, False)
+                    return {
+                        "ok": False,
+                        "code": "peer_too_old",
+                        "message": _LEGACY_QUOTA_MESSAGE,
+                        "batches": batches,
+                        "pending": _owed({"ids": remaining, "overflow": False}),
+                    }
                 # The peer REFUSED this redelivery. Whatever the reason, retrying the
                 # same ops would refuse again and block every later push, so this
                 # chunk is dropped from the owed list and the peer is re-baselined
@@ -646,8 +779,8 @@ def _push_to_peer(server: Any, device_id: str) -> dict[str, Any]:
                 _save_legacy_pending(memory, device_id, remaining, True)
                 return {
                     "ok": False,
-                    "code": _peer_code(answer.get("code"), "refused"),
-                    "message": _peer_message(answer.get("message")),
+                    "code": code,
+                    "message": message,
                     "batches": batches,
                     # Same shape as every other receipt from this phase, so the
                     # owed state survives into `lop memory status --json`.
@@ -668,6 +801,8 @@ def _push_to_peer(server: Any, device_id: str) -> dict[str, Any]:
             batches += 1
         _save_legacy_pending(memory, device_id, remaining, False)
         pending = {"ids": remaining, "overflow": False}
+    refused_ids = set(peer_refused(memory, device_id))
+    isolated = 0
     while batches < 8:
         newly: list[str] = []
         payload = batch(
@@ -679,6 +814,7 @@ def _push_to_peer(server: Any, device_id: str) -> dict[str, Any]:
             withheld,
             legacy_item_cap=legacy,
             legacy_withheld=newly,
+            peer_refused_ids=refused_ids,
         )
         if newly:
             # Recorded BEFORE the push that advances the peer's cursor past them:
@@ -707,14 +843,37 @@ def _push_to_peer(server: Any, device_id: str) -> dict[str, Any]:
             }
         answer = request("push", payload=payload)
         if not isinstance(answer, dict) or answer.get("op") == "error" or answer.get("ok") is False:
+            code = (
+                _peer_code(answer.get("code"), "refused")
+                if isinstance(answer, dict)
+                else "push_failed"
+            )
+            message = _peer_message(answer.get("message")) if isinstance(answer, dict) else ""
+            if _is_legacy_token_quota_refusal(link, code, message):
+                return {
+                    "ok": False,
+                    "code": "peer_too_old",
+                    "message": _LEGACY_QUOTA_MESSAGE,
+                    "batches": batches,
+                }
+            if code == "bad_memory":
+                matched = _PEER_CONTENT_REFUSAL_RE.match(message)
+                if matched:
+                    bad_op = matched.group("op_id")
+                    sent_ids = {op["op_id"] for op in payload["ops"]}
+                    if (
+                        bad_op in sent_ids
+                        and bad_op not in refused_ids
+                        and isolated < _MAX_ISOLATE_PER_TICK
+                        and _record_peer_refused(memory, device_id, bad_op)
+                    ):
+                        refused_ids.add(bad_op)
+                        isolated += 1
+                        continue
             return {
                 "ok": False,
-                "code": (
-                    _peer_code(answer.get("code"), "refused")
-                    if isinstance(answer, dict)
-                    else "push_failed"
-                ),
-                "message": _peer_message(answer.get("message")) if isinstance(answer, dict) else "",
+                "code": code,
+                "message": message,
                 "batches": batches,
             }
         reply = answer.get("detail", answer)

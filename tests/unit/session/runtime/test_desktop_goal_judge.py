@@ -16,6 +16,7 @@ assert is WHICH of them fires and not what a turn does.
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 import pytest
@@ -715,3 +716,285 @@ async def test_due_waiting_record_recovers_through_real_owner_and_fork(tmp_path)
         assert session.history_view()[0]["reason"] == "All the work is done"
     finally:
         await handle.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verdict", [JUDGE_ACHIEVED, JUDGE_CONTINUE])
+async def test_goal_edit_retires_held_verdict_without_replacing_or_submitting(tmp_path, verdict):
+    from local_operator.resume import read_goal_record, read_session_attachment
+
+    directory = tmp_path / "syntheticgoal"
+    stream = JudgeStream([verdict])
+    stream.judge_gate = asyncio.Event()
+    session = make_owner_session(directory, stream)
+    assert session.frontend_state.goal_edit_revision is None
+    session.arm_goal("Prior objective")
+    session.arm_goal("Ship it")
+    before = read_goal_record(directory)
+    assert before
+    prior = session.history_view()
+    revision = session.frontend_state.goal_edit_revision
+    assert revision == session.goal_token and revision
+    handle = make_handle(session)
+    try:
+        await handle.prompt("Ship it", command_id="synthetic-user-turn", wait_complete=True)
+        await asyncio.wait_for(stream.judge_started.wait(), 2)
+        old_context = (revision, session.goal_turn_serial)
+        assert handle._goal_prompt_current(old_context)
+        edit = json.dumps({"text": "  Ship it\nafter tests  ", "expected_revision": revision})
+        result = await handle.run_slash_authoritative("goal-edit", edit, None)
+        assert result["data"] == {"type": "goal_edited"}
+        assert session.frontend_state.goal == "Ship it\nafter tests"
+        assert session.frontend_state.goal_edit_revision == session.goal_token != revision
+        assert not handle._goal_prompt_current(old_context)
+        stream.judge_gate.set()
+        driver = handle._goal_judge_driver()
+        assert driver is not None
+        await driver.settle(timeout=2)
+        assert stream.turn_calls == 1 and _user_rows(session) == ["Ship it"]
+        assert session.goal_judge_state.state == "waiting"
+        assert session.goal_judge_state.verdict == ""
+        assert session.history_view() == prior
+        after = read_goal_record(directory)
+        attachment = read_session_attachment(directory)
+        assert after and attachment
+        assert after["created_at"] == before["created_at"]
+        assert after["goal"] == attachment.goal == session.goal
+        assert after["token"] == session.goal_token
+        stale = await handle.run_slash_authoritative("goal-edit", edit, None)
+        assert stale["data"] == {"code": "goal_changed"}
+    finally:
+        stream.judge_gate.set()
+        await handle.dispose()
+        await session.dispose()
+
+    restored = make_owner_session(directory, JudgeStream([]))
+    try:
+        assert restored.goal == "Ship it\nafter tests"
+        assert restored.frontend_state.goal_edit_revision == after["token"]
+        assert restored.history_view() == prior
+        restored.mark_goal_done()
+        assert restored.frontend_state.goal_edit_revision is None
+        assert not restored.edit_goal("overwrite", expected_revision=after["token"])
+    finally:
+        await restored.dispose()
+
+
+@pytest.mark.asyncio
+async def test_goal_edit_rejects_same_text_rearm_invalid_objectives_and_cleared_slots(tmp_path):
+    session = make_owner_session(tmp_path / "syntheticgoal", JudgeStream([]))
+    session.arm_goal("check")
+    revision = session.goal_token
+    session.arm_goal("check")
+    handle = make_handle(session)
+    try:
+        assert not session.edit_goal("overwrite", expected_revision=revision)
+        revision = session.goal_token
+        assert session.edit_goal(" check ", expected_revision=revision)
+        prior = session.history_view()
+        for value in [" ", "--stop", "Delete", "--done", "history", "a" * 2001, 12, "\ud800"]:
+            raw = json.dumps({"text": value, "expected_revision": revision})
+            refusal = await handle.run_slash_authoritative("goal-edit", raw, None)
+            assert refusal["data"] == {"code": "goal_invalid"}
+        for raw in ["not JSON", "null", "{}", "[]"]:
+            refusal = await handle.run_slash_authoritative("goal-edit", raw, None)
+            assert refusal["data"] == {"code": "goal_invalid"}
+        assert session.goal == "check" and session.goal_token == revision
+        assert session.history_view() == prior
+        assert session.edit_goal("--clear the backlog", expected_revision=revision)
+        revision = session.goal_token
+        session.delete_goal()
+        assert not session.edit_goal("resurrect", expected_revision=revision)
+        assert not session.goal and not _user_rows(session)
+    finally:
+        await handle.dispose()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", [False, True])
+async def test_goal_controls_compare_on_owner_after_an_intervening_write(tmp_path, terminal):
+    from local_operator.tui.app import OperatorApp
+
+    session = make_owner_session(tmp_path / "syntheticgoal", JudgeStream([]))
+    handle = make_handle(session)
+
+    async def factory():
+        return session
+
+    if terminal:
+        app = OperatorApp(factory)
+        app._session = session
+        route = app.run_slash_authoritative
+    else:
+        route = handle.run_slash_authoritative
+
+    async def act(verb, revision, **kwargs):
+        args = json.dumps({"expected_revision": revision, **kwargs})
+        reply = await route("goal-" + verb, args, consumers={"goal_set"})
+        return reply["data"]
+
+    try:
+        vacant = session.frontend_state.goal_control_revision
+        assert vacant
+        changed = {"code": "goal_changed"}
+        for text in ["done", "--bad", " ", "x" * 2001]:
+            assert await act("start", vacant, text=text) == {"code": "goal_invalid"}
+        session.arm_goal("First")
+        assert await act("start", vacant, text="Stale") == changed
+        first = session.frontend_state.goal_control_revision
+        assert first and session.edit_goal("Second", expected_revision=first)
+        for verb in ["stop", "finish"]:
+            assert await act(verb, first) == changed
+        assert session.goal == "Second" and session.history_view() == []
+        second = session.frontend_state.goal_control_revision
+        assert await act("dismiss", second) == changed
+        assert await act("finish", second) == {"type": "goal_done"}
+        assert await act("stop", second) == changed  # same token, different status
+        session.arm_goal("Another")
+        session.mark_goal_done()
+        assert await act("dismiss", second) == changed
+        assert session.goal == "Another"
+        assert await act("dismiss", session.goal_token) == {"type": "goal_dismissed"}
+        assert await act("start", vacant, text="Replayed") == changed
+        empty = session.frontend_state.goal_control_revision
+        assert await act("start", empty, text=" New ") == {
+            "type": "goal_set",
+            "stored": "New",
+            "request": "New",
+        }
+        assert await act("start", empty, text="New") == changed
+        assert await act("stop", session.goal_token) == {"type": "goal_cleared"}
+        assert await act("start", empty, text="New") == changed
+        assert not session.goal and not _user_rows(session)
+        assert [r["text"] for r in session.history_view()] == ["Another", "Second"]
+    finally:
+        await handle.dispose()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_goal_edit_migrates_attachment_only_goal_without_settling(tmp_path):
+    from local_operator.resume import read_goal_record, write_session_attachment
+
+    directory = tmp_path / "syntheticgoal"
+    directory.mkdir()
+    write_session_attachment(directory, team="", agent="", goal="Migrate ledger")
+    session = make_owner_session(directory, JudgeStream([]))
+    handle = make_handle(session)
+    try:
+        frame = session.frontend_state
+        assert frame.goal_status == "active" and frame.goal_edit_revision == session.goal_token
+        assert frame.goal_control_revision == frame.goal_edit_revision
+        args = json.dumps({"text": "Review ledger", "expected_revision": frame.goal_edit_revision})
+        receipt = await handle.run_slash_authoritative("goal-edit", args)
+        assert receipt["data"] == {"type": "goal_edited"}
+        record = read_goal_record(directory)
+        assert record and record["status"] == session.goal_status == "active"
+        assert record["goal"] == "Review ledger" and not record["created_at"]
+        assert not session.history_view() and not _user_rows(session)
+    finally:
+        await handle.dispose()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_goal_judge_continuation_stays_silent_while_human_turn_notifies(
+    tmp_path, monkeypatch
+):
+    """End-to-end ServingSessionHandle + GoalJudge CONTINUE: Turn 0 (human)
+    notifies and spawns one rung-4 OS banner; Turn 1 (goal continuation) stamps
+    ``notify=False`` and ``_announce_completion()`` returns ``_ANNOUNCE_SETTLED``
+    with zero OS banner spawns."""
+    from pathlib import Path
+
+    import local_operator.session.runtime.serving as serving_module
+    import local_operator.tui.notify as notify_module
+
+    # Opt in to rung-4 banner delivery under the isolated test HOME so the
+    # positive control on Turn 0 proves banners are live and Turn 1's silence
+    # comes from ``notify=False``, never from a global test-host veto.
+    monkeypatch.delenv("LOCAL_OPERATOR_NO_NOTIFICATIONS", raising=False)
+    monkeypatch.setattr("local_operator.supervisors.real_home", lambda: Path.home().resolve())
+    banners: list[dict[str, Any]] = []
+
+    def fake_detached_notify(title: str, body: str, **kwargs: Any) -> bool:
+        banners.append({"title": title, "body": body, **kwargs})
+        return True
+
+    monkeypatch.setattr(notify_module, "detached_notify", fake_detached_notify)
+
+    stream = JudgeStream([JUDGE_CONTINUE, JUDGE_ACHIEVED])
+    stream.judge_gate = asyncio.Event()
+    session = make_owner_session(tmp_path / "sess", stream)
+    assert session.arm_goal("Review AWS cost increase") == "Review AWS cost increase"
+    handle = make_handle(session)
+    monkeypatch.setattr(handle, "_watching_surfaces", lambda: frozenset())
+
+    ends: list[AgentEndEvent] = []
+
+    def record_end(event: Any) -> None:
+        if isinstance(event, AgentEndEvent):
+            ends.append(event)
+
+    session.subscribe(record_end)
+
+    try:
+        # Turn 0: real human prompt opens the standing goal -> notifies.
+        await handle.prompt("Review AWS cost increase", command_id="c1", wait_complete=True)
+        await asyncio.wait_for(stream.judge_started.wait(), 5)
+        await wait_for(
+            lambda: session._attention_run_settled
+            and bool(session._attention.get("completion_token"))
+        )
+        if handle._completion_task is not None:
+            await asyncio.wait_for(handle._completion_task, 5)
+        await wait_for(lambda: len(banners) == 1)
+
+        turn0_state = await session.refresh_attention()
+        assert len(ends) == 1
+        assert ends[0].notify is True
+        assert session._run_triggers == {"user"}
+        assert turn0_state["kind"] == "complete"
+        assert turn0_state["unseen"] is True
+        assert turn0_state["notify"] is True
+        assert turn0_state["human_unread"] is not None
+        assert len(banners) == 1
+
+        # Release the judge: VERDICT: CONTINUE queues Turn 1 (harness_injected=True),
+        # then Turn 1 completes and VERDICT: ACHIEVED settles the goal.
+        banners.clear()
+        turn0_token = turn0_state["completion_token"]
+        stream.judge_gate.set()
+        await wait_for(lambda: session.goal_status == "done")
+        await wait_for(
+            lambda: session._attention_run_settled
+            and session._attention.get("completion_token") not in (None, turn0_token)
+        )
+        if handle._completion_task is not None:
+            await asyncio.wait_for(handle._completion_task, 5)
+
+        turn1_state = await session.refresh_attention()
+        assert stream.turn_calls == 2
+        assert len(stream.judge_calls) == 2
+        assert len(ends) == 2
+        assert ends[0].notify is True
+        assert ends[1].notify is False
+        assert session._run_triggers == {"injected"}
+        assert turn1_state["kind"] == "complete"
+        assert turn1_state["unseen"] is True
+        assert turn1_state["notify"] is False
+        assert turn1_state["completion_token"] != turn0_token
+        # Turn 0's unread human answer stays intact (nobody viewed it yet), and
+        # Turn 1's injected continuation did not stamp a new human_unread row.
+        assert turn1_state["human_unread"] == turn0_state["human_unread"]
+        assert banners == [], "automatic on_turn_settled announce must spawn zero OS banners"
+
+        # Direct rung-4 check confirms _announce_completion settles silently.
+        outcome = await asyncio.to_thread(handle._announce_completion)
+        assert outcome == serving_module._ANNOUNCE_SETTLED
+        assert banners == []
+    finally:
+        stream.judge_gate.set()
+        await handle.dispose()
+        await session.dispose()

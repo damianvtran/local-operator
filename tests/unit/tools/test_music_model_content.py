@@ -243,7 +243,7 @@ async def test_status_content_lists_tracks_files_costs_and_failed_reason(monkeyp
     assert _text(result) == (
         "Music job 894462259df4: completed (2 tracks, 1 saved).\n"
         '- Track 1 "Rain Piano": completed, saved as rain-piano-1.mp3 (attachment '
-        "sha256-synthetic, 30 s); cost $0.075 billed.\n"
+        "sha256-synthetic, 30 s); cost $0.075 billed. source.request_id=one, 30000 ms.\n"
         "- Track 2: failed (audio_failed); cost $0.00 billed.\n"
         "Total billed: $0.075.\n"
         "Attribution: Powered by ElevenLabs Music"
@@ -279,7 +279,7 @@ def test_pending_quote_is_estimated_not_billed_and_unknown_is_not_zero():
     )
     assert "- Track 1: in progress; cost $0.075 estimated (quote, not yet billed)." in text
     assert "- Track 2: in queue; cost unknown." in text
-    assert "Total billed: $0.00 so far (2 track(s) not yet settled)." in text
+    assert "Total billed: unknown so far (2 track(s) not yet settled)." in text
     assert "running generation may still complete and be charged" in text
 
 

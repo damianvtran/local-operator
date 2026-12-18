@@ -10,40 +10,58 @@ rows whose deterministic ids are missing, but ONLY while the target's byte
 prefix still matches the manifest: if the user edited/compacted the target, the
 service imports a fresh copy with a deterministic suffix instead of appending to
 their work. A rotated source (shorter file or a changed prefix) likewise gets a
-new copy, never a splice.
+new copy, never a splice. A restored external blob does not change an existing
+message: the journal fingerprint ignores blob files, and append-only resume
+leaves committed rows and their missing-blob diagnostic intact.
 """
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import re
 import shutil
 import threading
 import time
-import unicodedata
 import uuid
 from collections.abc import Callable, Iterable, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from local_operator.harness_import import manifest as manifest_store
 from local_operator.harness_import import memory as memory_import
-from local_operator.harness_import import store
+from local_operator.harness_import import store, titles
 from local_operator.harness_import.mapping import MappedSession, build_mapped_session
-from local_operator.harness_import.redact import redact_text
-from local_operator.harness_import.sources.base import SourceAdapter
+from local_operator.harness_import.sources.antigravity import AntigravityAdapter
+from local_operator.harness_import.sources.base import (
+    SnapshotSourceAdapter,
+    SourceAdapter,
+    paginate_sessions,
+)
+from local_operator.harness_import.sources.chatgpt import ChatGPTAdapter
+from local_operator.harness_import.sources.claude import ClaudeAdapter
+from local_operator.harness_import.sources.codex import CodexAdapter
+from local_operator.harness_import.sources.grokbot import GrokBotAdapter, snapshot_label
+from local_operator.harness_import.sources.omp import PiFamilyAdapter
 from local_operator.harness_import.sources.registry import build_adapters
 from local_operator.harness_import.types import (
+    IMAGE_BLOB_MISSING,
+    ImportDiagnostic,
     ImportPreview,
     ImportProgress,
     ImportRequest,
     ImportResult,
     ImportWarning,
+    MemoryRecord,
+    SessionPage,
     SessionResult,
+    SnapshotIdentity,
     SourceInfo,
     SourceSession,
 )
+from local_operator.i18n.keys import wire_harness_import_detail as _import_details
 from local_operator.session.creation import ensure_session_created_at
 from local_operator.session.transcript import ENTRY_COMPACTION, Transcript
 
@@ -51,31 +69,65 @@ from local_operator.session.transcript import ENTRY_COMPACTION, Transcript
 #: anchor that lands later, so replay never sees a dangling ``first_kept_entry_id``.
 BATCH_ROWS = 200
 BATCH_BYTES = 4 * 1024 * 1024
-TITLE_MAX = 120
-#: Source discovery parses every listing once; the Settings page polls it. A
-#: short cache keeps a repeat call cheap without making an import decision on
-#: stale counts for long.
+# Keep the existing service API for tool callers; adapters share the same rules.
+TITLE_MAX = titles.TITLE_MAX
+normalise_title = titles.normalise_title
+#: Only legacy counted discovery uses this cache. Desktop presence probes and
+#: selected-source listings recheck the filesystem on every request.
 SOURCE_CACHE_SECONDS = 30.0
+
+
+class _TeamBindingUnavailable(RuntimeError):
+    """Discard an incomplete new binding before importing the chat unassigned."""
 
 
 class _ImportCancelled(RuntimeError):
     """Raised between write batches when the operator cancelled the job."""
 
 
-def normalise_title(text: str | None) -> str:
-    if not text:
-        return ""
-    # Drop control/format/private-use/surrogate characters: omp titles can
-    # begin with a private-use glyph that renders as tofu in lop's pickers.
-    text = "".join(char for char in str(text) if unicodedata.category(char)[0] != "C")
-    text = " ".join(text.split())
-    text, _ = redact_text(text)
-    return text[:TITLE_MAX].strip()
-
-
 def target_session_id(source: str, source_id: str) -> str:
     payload = f"lop-harness-import/v1\0{source}\0{source_id}"
     return hashlib.sha256(payload.encode()).hexdigest()[:12]
+
+
+def _is_unpatched(adapter: SourceAdapter, method_name: str, base_cls: type) -> bool:
+    return method_name not in adapter.__dict__ and getattr(
+        type(adapter), method_name, None
+    ) is getattr(base_cls, method_name, None)
+
+
+def _source_info_from_sessions(
+    adapter: SourceAdapter,
+    sessions: Sequence[SourceSession],
+    *,
+    has_warnings: bool = False,
+) -> SourceInfo:
+    try:
+        info = adapter.probe()
+    except OSError:
+        info = SourceInfo(
+            source=adapter.source,  # type: ignore[arg-type]
+            label=getattr(adapter, "label", adapter.source),
+            root=None,
+            detected=bool(sessions or has_warnings),
+        )
+    if sessions or has_warnings:
+        info.detected = True
+    info.session_count = len(sessions)
+    found = {row.availability for row in sessions}
+    if "full" in found:
+        info.availability = "full"
+    elif "metadata_only" in found:
+        info.availability = "metadata_only"
+    elif found:
+        info.availability = "unsupported"
+    elif isinstance(adapter, AntigravityAdapter) or (
+        isinstance(adapter, ChatGPTAdapter) and not has_warnings
+    ):
+        info.availability = "full"
+    else:
+        info.availability = "unsupported"
+    return info
 
 
 class HarnessImportService:
@@ -86,45 +138,246 @@ class HarnessImportService:
         self._cancel = threading.Event()
         self._lock = store.ImportLock(self.config)
         self._sources_cache: tuple[float, list[SourceInfo]] | None = None
+        self._sources_lock = threading.Lock()
 
     # -- discovery ----------------------------------------------------------
 
-    async def sources(self) -> list[SourceInfo]:
-        def detect() -> list[SourceInfo]:
-            now = time.monotonic()
-            if (
-                self._sources_cache is not None
-                and now - self._sources_cache[0] < SOURCE_CACHE_SECONDS
-            ):
-                return list(self._sources_cache[1])
-            rows = [adapter.detect() for adapter in self.adapters.values()]
-            self._sources_cache = (now, rows)
-            return list(rows)
+    def warm_browse(self, cancelled: threading.Event) -> None:
+        # The desktop picks the first detected source. Warm just the leading
+        # adapter's bounded metadata index, never staged exports or memory.
+        adapter = self.adapters.get("claude")
+        if isinstance(adapter, ClaudeAdapter):
+            adapter.warm_browse(cancelled)
 
-        return await asyncio.to_thread(detect)
+    async def sources(self, *, presence_only: bool = False) -> list[SourceInfo]:
+        def presence() -> list[SourceInfo]:
+            rows: list[SourceInfo] = []
+            for adapter in self.adapters.values():
+                try:
+                    rows.append(adapter.probe())
+                except Exception as exc:
+                    # One broken store must not hide the rest. A parser error
+                    # can contain private source text, so log only its type.
+                    logging.getLogger(__name__).warning(
+                        "Import discovery failed for %s (%s)", adapter.source, type(exc).__name__
+                    )
+            return rows
+
+        def counted() -> list[SourceInfo]:
+            with self._sources_lock:
+                cached = self._sources_cache
+                if cached is not None and time.monotonic() - cached[0] < SOURCE_CACHE_SECONDS:
+                    return list(cached[1])
+                # Legacy clients treat any omitted source as a deletion. Fail
+                # the request rather than publish or cache a partial inventory.
+                rows = [adapter.detect() for adapter in self.adapters.values()]
+                self._sources_cache = (time.monotonic(), rows)
+                return list(rows)
+
+        # A concurrent counted scan must never delay the Settings selector.
+        return await asyncio.to_thread(presence if presence_only else counted)
+
+    async def browse_sessions(self, source: str) -> tuple[list[SourceSession], list[ImportWarning]]:
+        """Give the terminal archive rows and empty-inventory diagnostics from one scan."""
+        adapter = self.adapters.get(source)
+        if source in ("chatgpt", "grokbot") and isinstance(adapter, SnapshotSourceAdapter):
+            scan = await asyncio.to_thread(adapter.scan, snapshot_ids=set())
+            return scan.sessions, scan.warnings
+        # Preserve the ordinary listing policy for all other adapters.
+        return await self.list_sessions(source), []
+
+    async def browse_page(
+        self,
+        source: str,
+        *,
+        include_subagents: bool = False,
+        limit: int | None = None,
+        cursor: str | None = None,
+        query: str | None = None,
+    ) -> SessionPage:
+        """Return one paginated slice of browse sessions for ``source``."""
+        adapter = self.adapters.get(source)
+        if adapter is None:
+            raise ValueError(f"unknown import source: {source}")
+        status = store.BrowseStatus()
+        browse_fn = getattr(adapter, "browse_page", None)
+        if browse_fn is not None:
+            return await asyncio.to_thread(
+                browse_fn,
+                limit=limit,
+                cursor=cursor,
+                query=query,
+                include_subagents=include_subagents,
+                status=status,
+            )
+        sessions = await self.list_sessions(
+            source, include_subagents=include_subagents, browse=False, status=status
+        )
+        return paginate_sessions(
+            sessions,
+            limit=limit,
+            cursor=cursor,
+            query=query,
+            complete=status.complete,
+            total_if_unfiltered=len(sessions),
+        )
+
+    async def resolve_sessions(
+        self,
+        source: str,
+        session_ids: Sequence[str],
+        *,
+        include_subagents: bool = False,
+        full_validation: bool = False,
+    ) -> tuple[list[SourceSession], bool]:
+        """Resolve an explicit set of session IDs in O(K) where supported."""
+        adapter = self.adapters.get(source)
+        if adapter is None:
+            raise ValueError(f"unknown import source: {source}")
+        status = store.BrowseStatus()
+        resolve_fn = getattr(adapter, "resolve_sessions", None)
+        if resolve_fn is not None:
+            rows = await asyncio.to_thread(
+                resolve_fn,
+                session_ids,
+                include_subagents=include_subagents,
+                status=status,
+                full_validation=full_validation,
+            )
+            return rows, status.complete
+        page = await self.browse_page(source, include_subagents=include_subagents, limit=None)
+        wanted = set(session_ids)
+        return [s for s in page.sessions if s.source_id in wanted], page.complete
 
     async def list_sessions(
-        self, source: str, *, include_subagents: bool = False
+        self,
+        source: str,
+        *,
+        include_subagents: bool = False,
+        browse: bool = False,
+        status: store.BrowseStatus | None = None,
     ) -> list[SourceSession]:
         adapter = self.adapters.get(source)
         if adapter is None:
             raise ValueError(f"unknown import source: {source}")
+        if browse:
+            page = await self.browse_page(source, include_subagents=include_subagents, limit=None)
+            if status is not None and not page.complete:
+                status.complete = False
+            return page.sessions
+        if isinstance(adapter, SnapshotSourceAdapter):
+            scan = await asyncio.to_thread(adapter.scan, snapshot_ids=set())
+            # Only archive-level failures mean records/shards could not be
+            # listed. Adapters may also report diagnostics for listed IDs.
+            if status is not None and any(not w.session_id for w in scan.warnings):
+                status.complete = False
+            # This metadata-only shortcut bypasses the adapter's listing filter.
+            if include_subagents:
+                return scan.sessions
+            return [session for session in scan.sessions if session.kind != "subagent"]
+        if status is not None and isinstance(
+            adapter, (AntigravityAdapter, CodexAdapter, PiFamilyAdapter)
+        ):
+            return await asyncio.to_thread(
+                adapter.list_sessions, include_subagents=include_subagents, status=status
+            )
         return await asyncio.to_thread(adapter.list_sessions, include_subagents=include_subagents)
 
-    def _select(self, request: ImportRequest) -> list[tuple[SourceAdapter, SourceSession]]:
+    def _select(
+        self,
+        request: ImportRequest,
+        *,
+        warnings: list[ImportWarning],
+        discovered: dict[str, SourceInfo] | None = None,
+    ) -> list[tuple[SourceAdapter, SourceSession]]:
         selected: list[tuple[SourceAdapter, SourceSession]] = []
-        names = request.sources or list(self.adapters)
-        for name in names:
+        scoped_warnings: list[ImportWarning] = []
+        names = request.sources or list(self.adapters if request.all else request.session_ids)
+        for name in dict.fromkeys(names):
+            wanted = request.session_ids.get(name, [])
+            if not request.all and not wanted:
+                continue
             adapter = self.adapters.get(name)
             if adapter is None:
                 continue
-            wanted = request.session_ids.get(name, [])
-            sessions = adapter.list_sessions(include_subagents=request.include_subagents)
-            if not request.all and wanted:
+            if isinstance(adapter, SnapshotSourceAdapter):
+                if (
+                    not request.all
+                    and wanted
+                    and isinstance(adapter, (ChatGPTAdapter, GrokBotAdapter))
+                    and _is_unpatched(adapter, "scan", type(adapter))
+                ):
+                    resolve_warnings: list[ImportWarning] = []
+                    sessions = adapter.resolve_sessions(
+                        wanted,
+                        include_subagents=request.include_subagents,
+                        full_validation=True,
+                        warnings_out=resolve_warnings,
+                    )
+                    for warning in resolve_warnings:
+                        if name == "grokbot" and warning.session_id:
+                            scoped_warnings.append(warning)
+                        else:
+                            warnings.append(warning)
+                    if discovered is not None:
+                        discovered[name] = _source_info_from_sessions(
+                            adapter, sessions, has_warnings=bool(resolve_warnings)
+                        )
+                else:
+                    # Previews need identities but not event bodies. A job can ask
+                    # its adapter to prepare only the approved IDs for later reads.
+                    snapshot_ids = (
+                        set() if discovered is not None else (None if request.all else set(wanted))
+                    )
+                    scan = adapter.scan(snapshot_ids=snapshot_ids)
+                    sessions = [
+                        session
+                        for session in scan.sessions
+                        if request.include_subagents or session.kind != "subagent"
+                    ]
+                    # A snapshot scan inventories every row. Only report per-session
+                    # counts for the final selection; retain archive-wide diagnostics.
+                    for warning in scan.warnings:
+                        if name == "grokbot" and warning.session_id:
+                            scoped_warnings.append(warning)
+                        else:
+                            warnings.append(warning)
+                    if discovered is not None:
+                        discovered[name] = scan.info
+            else:
+                base_cls: type = (
+                    PiFamilyAdapter if isinstance(adapter, PiFamilyAdapter) else type(adapter)
+                )
+                resolve_fn = getattr(adapter, "resolve_sessions", None)
+                if (
+                    not request.all
+                    and wanted
+                    and resolve_fn is not None
+                    and _is_unpatched(adapter, "list_sessions", base_cls)
+                ):
+                    sessions = resolve_fn(
+                        wanted,
+                        include_subagents=request.include_subagents,
+                        full_validation=True,
+                    )
+                else:
+                    sessions = adapter.list_sessions(include_subagents=request.include_subagents)
+                if discovered is not None:
+                    discovered[name] = _source_info_from_sessions(adapter, sessions)
+            if not request.all:
+                # An explicit selection may have become stale since preview.
+                # Missing IDs are outcomes to report, never a fallback to all.
                 by_id = {session.source_id: session for session in sessions}
-                sessions = [by_id[sid] for sid in wanted if sid in by_id]
-            elif not request.all:
                 sessions = []
+                for sid in dict.fromkeys(wanted):
+                    if sid in by_id:
+                        sessions.append(by_id[sid])
+                    else:
+                        # Both the structured warning and its diagnostic keep
+                        # the source: two adapters can report the same ID.
+                        code = "session_not_found"
+                        label = snapshot_label(sid) if name == "grokbot" else f"{name}:{sid}"
+                        warnings.append(ImportWarning(name, sid, code, f"{label} ({code})"))
             selected.extend((adapter, session) for session in sessions)
         # Same source session selected twice in one job: one target, one row set.
         deduped: dict[tuple[str, str], tuple[SourceAdapter, SourceSession]] = {}
@@ -135,6 +388,25 @@ class HarnessImportService:
         )
         if request.max_sessions is not None:
             ordered = ordered[: max(0, request.max_sessions)]
+        if scoped_warnings:
+            cohort = {(a.source, s.source_id): s for a, s in ordered}
+            caveat: ImportWarning | None = None
+            for warning in scoped_warnings:
+                session = cohort.get((warning.source, warning.session_id))
+                if session is None:
+                    continue
+                if warning.code == "grokbot_snapshot":
+                    # A standalone listing needs the caveat on each window. Lift
+                    # it only here, after selection: an archive-level warning at
+                    # scan time would signal an incomplete discovery inventory.
+                    session.warnings = [
+                        message for message in session.warnings if message != warning.message
+                    ]
+                    caveat = ImportWarning(warning.source, "", warning.code, warning.message)
+                else:
+                    warnings.append(warning)
+            if caveat:
+                warnings.insert(0, caveat)
         return ordered
 
     # -- preview ------------------------------------------------------------
@@ -144,14 +416,16 @@ class HarnessImportService:
 
     def _preview_sync(self, request: ImportRequest) -> ImportPreview:
         preview = ImportPreview()
-        selected = self._select(request)
+        discovered: dict[str, SourceInfo] = {}
+        selected = self._select(request, warnings=preview.warnings, discovered=discovered)
         preview.warnings.extend(self._option_warnings(request, selected))
         for adapter, session in selected:
+            if session.snapshot_digest is not None:
+                preview.snapshot_identities[adapter.source, session.source_id] = (
+                    session.availability,
+                    session.snapshot_digest,
+                )
             row = session.to_dict()
-            # Titles are a result surface too: credential-shaped text must not
-            # reach the agent from preview while `sessions` redacts it, and
-            # private-use glyphs render as tofu in lop's pickers.
-            row["title"] = normalise_title(session.title)
             row["target_session_id"] = target_session_id(adapter.source, session.source_id)
             manifests = self._existing_manifests(session, adapter.source)
             row["already_imported"] = any(
@@ -199,9 +473,10 @@ class HarnessImportService:
             )
         if request.include_memory:
             for source, sessions in self._sessions_by_source(selected).items():
-                adapter = self.adapters[source]
                 try:
-                    records = adapter.read_memory(sessions)
+                    records = self._read_memory(
+                        request, source, sessions, preview.warnings, preview=preview
+                    )
                 except Exception as exc:  # noqa: BLE001
                     preview.warnings.append(
                         ImportWarning(
@@ -216,11 +491,17 @@ class HarnessImportService:
                 preview.total_memory_records += len(records)
                 preview.projected_memory_tokens += total
                 preview.projected_global_tokens += global_tokens
-                if any(row.scope_hint == "instruction" for row in records):
+                if request.include_instructions and any(
+                    row.scope_hint == "instruction" for row in records
+                ):
                     preview.instruction_review_paths.append(
                         str(memory_import.instruction_path(self.config, source))
                     )
-        preview.sources = [adapter.detect().to_dict() for adapter in self.adapters.values()]
+        # Discovery outside the preview's scope belongs to the sources endpoint;
+        # reading an unrelated staged archive here would repeat work and cross scope.
+        preview.sources = [
+            discovered[name].to_dict() for name in self.adapters if name in discovered
+        ]
         return preview
 
     # -- import -------------------------------------------------------------
@@ -256,11 +537,16 @@ class HarnessImportService:
                 progress(state)
 
         try:
-            selected = await asyncio.to_thread(self._select, request)
+            selected = await asyncio.to_thread(self._select, request, warnings=result.warnings)
+            expected_snapshots = dict(request.snapshot_identities)
+            # Import and memory must agree on the approved inputs. In particular,
+            # an unsupported preview row must never be promoted by re-staging it
+            # with readable text while the approval prompt is up.
+            memory_eligible: list[tuple[SourceAdapter, SourceSession]] = []
             result.warnings.extend(self._option_warnings(request, selected))
             emit("importing", total=len(selected))
-            imported_by_thread: dict[str, str] = {}
-            imported_by_cwd: dict[str, list[str]] = {}
+            imported_by_thread: dict[str, dict[str, str]] = {}
+            imported_by_cwd: dict[str, dict[str, list[str]]] = {}
             session_dirs: dict[str, Path] = {}
             for index, (adapter, session) in enumerate(selected):
                 if self._cancel.is_set():
@@ -275,19 +561,61 @@ class HarnessImportService:
                     completed=index,
                     total=len(selected),
                 )
-                outcome = await asyncio.to_thread(
-                    self._import_one, adapter, session, request, result
-                )
+                if self._matches_approved_snapshot(adapter, session, expected_snapshots):
+                    outcome = await asyncio.to_thread(
+                        self._import_one, adapter, session, request, result
+                    )
+                    # A staged range can also fail its read-time identity check.
+                    # Do not hand that failed snapshot to a memory reader later.
+                    # Legacy journal memory selection is unchanged.
+                    if outcome.outcome != "failed" or session.snapshot_digest is None:
+                        memory_eligible.append((adapter, session))
+                else:
+                    # Only the agent's approval path supplies these identities.
+                    # Full paths, internal digests and staged text stay private.
+                    message = ImportDiagnostic(
+                        "Staged conversation changed since preview; preview it again.",
+                        partial(
+                            _import_details.chatgpt_archive_changed,
+                            file=(
+                                snapshot_label(session.source_id)
+                                if adapter.source == "grokbot"
+                                else session.source_id
+                            ),
+                        ),
+                    )
+                    outcome = SessionResult(
+                        source=adapter.source,
+                        source_id=session.source_id,
+                        outcome="failed",
+                        warnings=[message],
+                    )
+                    result.warnings.append(
+                        ImportWarning(
+                            adapter.source,
+                            session.source_id,
+                            "snapshot_changed_since_preview",
+                            message,
+                        )
+                    )
                 result.sessions.append(outcome)
-                if outcome.target_session_id and outcome.outcome in ("imported", "resumed"):
-                    imported_by_thread[session.source_id] = outcome.target_session_id
+                if outcome.target_session_id and outcome.outcome in (
+                    "imported",
+                    "resumed",
+                    "skipped_already_imported",
+                ):
+                    # Foreign IDs and CWDs are only meaningful within one source.
+                    # A verified existing target is safe to attach memory to on a rerun.
+                    imported_by_thread.setdefault(adapter.source, {})[
+                        session.source_id
+                    ] = outcome.target_session_id
                     session_dirs[outcome.target_session_id] = (
                         self.config / "sessions" / outcome.target_session_id
                     )
                     if session.cwd:
-                        imported_by_cwd.setdefault(session.cwd, []).append(
-                            outcome.target_session_id
-                        )
+                        imported_by_cwd.setdefault(adapter.source, {}).setdefault(
+                            session.cwd, []
+                        ).append(outcome.target_session_id)
                 emit(
                     "session",
                     source=adapter.source,
@@ -311,7 +639,7 @@ class HarnessImportService:
                 await asyncio.to_thread(
                     self._import_memory,
                     request,
-                    selected,
+                    memory_eligible,
                     imported_by_thread,
                     imported_by_cwd,
                     session_dirs,
@@ -350,6 +678,15 @@ class HarnessImportService:
 
     # -- per-session --------------------------------------------------------
 
+    @staticmethod
+    def _matches_approved_snapshot(
+        adapter: SourceAdapter,
+        session: SourceSession,
+        expected: dict[tuple[str, str], SnapshotIdentity],
+    ) -> bool:
+        identity = expected.get((adapter.source, session.source_id))
+        return identity is None or identity == (session.availability, session.snapshot_digest)
+
     def _import_one(
         self,
         adapter: SourceAdapter,
@@ -357,13 +694,26 @@ class HarnessImportService:
         request: ImportRequest,
         result: ImportResult,
     ) -> SessionResult:
-        outcome = SessionResult(source=adapter.source, source_id=session.source_id)
+        outcome = SessionResult(
+            source=adapter.source, source_id=session.source_id, warnings=list(session.warnings)
+        )
         if session.availability != "full":
             outcome.outcome = "metadata_only"
-            outcome.warnings.extend(session.warnings)
             return outcome
         try:
-            fingerprint = store.fingerprint(self._primary_path(session))
+            # Antigravity owns journal revision and append validation; it must
+            # not fall through to either the archive or generic file path.
+            if isinstance(adapter, AntigravityAdapter):
+                return self._import_antigravity(adapter, session, outcome)
+            # A snapshot adapter can fingerprint the selected conversation rather
+            # than its shared container. It owns validation at read time; never
+            # fall back to the container's prefix or append semantics.
+            is_snapshot = isinstance(adapter, SnapshotSourceAdapter)
+            fingerprint = (
+                adapter.snapshot_fingerprint(session)
+                if is_snapshot
+                else store.fingerprint(self._primary_path(session))
+            )
             manifests = self._existing_manifests(session, adapter.source)
             latest = manifests[0] if manifests else None
             if latest is not None:
@@ -376,9 +726,12 @@ class HarnessImportService:
                 if latest.get("status") == "partial":
                     # A crash left the rows we managed to write. Re-enter the
                     # SAME directory when the source is still a superset of
-                    # those rows; a rewritten source needs a fresh copy.
+                    # those rows; a rewritten source needs a fresh copy. A
+                    # changed snapshot is a rewrite even if the IDs stayed the same.
                     mapped = self._map(adapter, session)
-                    if committed - {row.id for row in mapped.rows}:
+                    if (is_snapshot and not same_source) or (
+                        committed - {row.id for row in mapped.rows}
+                    ):
                         return self._create(
                             adapter,
                             session,
@@ -390,6 +743,8 @@ class HarnessImportService:
                             latest,
                             mapped,
                         )
+                    if committed:
+                        self._carry_missing_blob_warning(latest, mapped.warnings)
                     return self._create(
                         adapter,
                         session,
@@ -402,8 +757,9 @@ class HarnessImportService:
                 if prefix_ok and same_source:
                     outcome.outcome = "skipped_already_imported"
                     outcome.target_session_id = str(latest.get("target_session_id") or "")
+                    self._carry_missing_blob_warning(latest, outcome.warnings)
                     return outcome
-                if prefix_ok and self._source_grew(latest, session):
+                if prefix_ok and not is_snapshot and self._source_grew(latest, session):
                     mapped = self._map(adapter, session)
                     # SOURCE-GENERIC rewrite check: a linear append keeps every
                     # already-committed row id in the new mapping. A Claude
@@ -451,13 +807,16 @@ class HarnessImportService:
             return outcome
         except Exception as exc:  # noqa: BLE001 - one bad session cannot kill the job
             outcome.outcome = "failed"
-            outcome.warnings.append(f"{type(exc).__name__}: {exc}")
+            diagnostic = f"{type(exc).__name__}: {exc}"
+            if exc.args and isinstance(exc.args[0], ImportDiagnostic):
+                diagnostic = ImportDiagnostic(diagnostic, exc.args[0].key)
+            outcome.warnings.append(diagnostic)
             result.warnings.append(
                 ImportWarning(
                     source=adapter.source,
                     session_id=session.source_id,
                     code="import_failed",
-                    message=f"{type(exc).__name__}: {exc}",
+                    message=diagnostic,
                 )
             )
             return outcome
@@ -479,15 +838,136 @@ class HarnessImportService:
                 return path
         return session.path
 
+    def _import_antigravity(
+        self, adapter: AntigravityAdapter, session: SourceSession, outcome: SessionResult
+    ) -> SessionResult:
+        manifests = self._existing_manifests(session, adapter.source)
+        latest = manifests[0] if manifests else None
+        previous = latest.get("source_fingerprint") if latest else None
+        old_size = previous.get("size") if isinstance(previous, dict) else None
+        old_sha = previous.get("sha256_full") if isinstance(previous, dict) else None
+        snapshot = adapter.read_journal_snapshot(
+            session,
+            previous_size=old_size if type(old_size) is int and isinstance(old_sha, str) else 0,
+            check_cancel=self._check_read_cancelled,
+        )
+        fingerprint = snapshot.fingerprint
+        directory: Path | None = None
+        # Step IDs survive in-place edits, even beyond a small generic hash.
+        # A legacy manifest without the full hash cannot establish safe reuse.
+        if latest and old_sha and snapshot.previous_prefix_sha256 == old_sha:
+            candidate = Path(str(latest["target_session_dir"]))
+            status = latest.get("status")
+            if status == "partial":
+                directory = candidate
+            elif status == "complete":
+                target_sha = manifest_store.prefix_sha256(candidate)
+                if target_sha is not None and target_sha == latest.get("target_prefix_sha256"):
+                    if fingerprint["size"] == old_size:
+                        outcome.outcome = "skipped_already_imported"
+                        outcome.target_session_id = candidate.name
+                        self._carry_missing_blob_warning(latest, outcome.warnings)
+                        return outcome
+                    directory = candidate
+        events = []
+        for event in snapshot.events:
+            self._check_read_cancelled()
+            events.append(event)
+        mapped = build_mapped_session(
+            events,
+            source=adapter.source,
+            source_session_id=session.source_id,
+            default_created_ts=session.created_ts,
+        )
+        self._check_read_cancelled()
+        if latest and directory is not None:
+            transcript = Transcript(directory, read_only=True)
+            committed = [row.id for row in transcript.iter_entries()]
+            # Even a byte append can backfill a tool result and change the
+            # mapping of earlier steps. A target can only extend its row prefix.
+            if committed == [row.id for row in mapped.rows[: len(committed)]]:
+                return self._resume(
+                    adapter,
+                    session,
+                    latest,
+                    directory,
+                    fingerprint,
+                    outcome,
+                    mapped,
+                    record_partial=True,
+                )
+        return self._create(
+            adapter,
+            session,
+            self._allocate_directory(
+                adapter.source, session.source_id, force_new=latest is not None
+            ),
+            fingerprint,
+            outcome,
+            latest,
+            mapped,
+            team_keys=snapshot.team_keys,
+        )
+
+    def _local_team_identity(self, keys: frozenset[str]) -> tuple[str, str] | None:
+        if not keys or "" in keys:
+            return None
+        from local_operator.teams import TeamRegistry
+        from local_operator.types import TeamRegistryRecoveryError
+
+        try:
+            # Resolve candidates from metadata only. The checked native bind
+            # loads the local definition only for a single unambiguous match.
+            teams = TeamRegistry(self.config).list_teams()
+        except (OSError, ValueError, TeamRegistryRecoveryError):
+            return None
+        # Hand-edited rows may collide even though registry writers refuse
+        # this. Neither a requested alias nor the persisted name may be ambiguous.
+        names: dict[str, tuple[str, str] | None] = {}
+        for team in teams:
+            for key in (team.name, *team.aliases):
+                folded = key.casefold()
+                names[folded] = None if folded in names else (team.name, team.id)
+        matches = {names.get(key) for key in keys}
+        if len(matches) != 1:
+            return None
+        match = matches.pop()
+        return match if match and names.get(match[0].casefold()) == match else None
+
+    def _bind_local_team(self, directory: Path, keys: frozenset[str]) -> None:
+        match = self._local_team_identity(keys)
+        if match is None:
+            return
+        from local_operator.network.move_team import recorded_team_restore_id
+        from local_operator.resume import bind_session_attachment
+        from local_operator.types import TeamRegistryRecoveryError
+
+        # A name-only sidecar is a legacy grant on first open. Bind as a native
+        # create instead, then check the ID actually recorded, not just the name:
+        # a rename can recycle it even between lookup and bind.
+        name, team_id = match
+        try:
+            if (
+                bind_session_attachment(directory, team=name, agent="", root=self.config)
+                and recorded_team_restore_id(directory, name) == team_id
+                and self._local_team_identity(keys) == match
+            ):
+                return
+        except (OSError, ValueError, TeamRegistryRecoveryError) as error:
+            raise _TeamBindingUnavailable from error
+        raise _TeamBindingUnavailable
+
+    def _check_read_cancelled(self) -> None:
+        if self._cancel.is_set():
+            raise _ImportCancelled("import cancelled while reading source")
+
     def _source_grew(self, manifest: dict[str, Any], session: SourceSession) -> bool:
         previous = manifest.get("source_fingerprint") or {}
         previous_size = int(previous.get("size") or 0)
-        current = self._primary_path(session).stat().st_size
-        if current < previous_size:
-            return False
         head_length = min(previous_size, store.FINGERPRINT_PREFIX)
-        return store.sha256_prefix(self._primary_path(session), head_length) == previous.get(
-            "sha256_prefix"
+        path = self._primary_path(session)
+        return path.stat().st_size >= previous_size and (
+            store.sha256_prefix(path, head_length) == previous.get("sha256_prefix")
         )
 
     def _create(
@@ -499,6 +979,8 @@ class HarnessImportService:
         outcome: SessionResult,
         predecessor: dict[str, Any] | None,
         mapped: MappedSession | None = None,
+        *,
+        team_keys: frozenset[str] = frozenset(),
     ) -> SessionResult:
         target_id = directory.name
         outcome.target_session_id = target_id
@@ -510,8 +992,14 @@ class HarnessImportService:
         # created and only while it still has no transcript; a partial import
         # with committed rows keeps its manifest so a resume can continue.
         created_here = not directory.exists()
+        if created_here and team_keys:
+            # Claim the new directory exclusively before binding. A partial
+            # retry must preserve even a deliberate detach.
+            directory.mkdir(mode=0o700)
         try:
-            self._materialise_target(directory, session, mapped, adapter.source)
+            if created_here and team_keys:
+                self._bind_local_team(directory, team_keys)
+            self._materialise_target(directory, session, mapped)
             manifest_store.write_manifest(
                 directory,
                 self._manifest(
@@ -543,7 +1031,7 @@ class HarnessImportService:
                     predecessor=predecessor,
                 ),
             )
-        except Exception:
+        except Exception as error:
             # ``created_here`` is taken BEFORE the materialise and is
             # ``not directory.exists()``, so a pre-existing session — archived or
             # not — can never reach this removal: its directory exists from the
@@ -555,6 +1043,12 @@ class HarnessImportService:
 
             if created_here and not compression.has_transcript(directory):
                 shutil.rmtree(directory, ignore_errors=True)
+                # A refused bind can leave either sidecar behind. Only publish
+                # a plain chat from a clean target, without attempting to rebind.
+                if isinstance(error, _TeamBindingUnavailable) and not directory.exists():
+                    return self._create(
+                        adapter, session, directory, fingerprint, outcome, predecessor, mapped
+                    )
             raise
         self._apply_stats(outcome, mapped)
         outcome.outcome = "imported"
@@ -570,10 +1064,14 @@ class HarnessImportService:
         fingerprint: dict[str, Any],
         outcome: SessionResult,
         mapped: MappedSession,
+        *,
+        record_partial: bool = False,
     ) -> SessionResult:
         target_id = directory.name
         committed = Transcript(directory).entry_ids()
         new_rows = [row for row in mapped.rows if row.id not in committed]
+        if committed:
+            self._carry_missing_blob_warning(existing, mapped.warnings)
         outcome.target_session_id = target_id
         if not new_rows:
             manifest_store.write_manifest(
@@ -591,26 +1089,52 @@ class HarnessImportService:
             )
             self._apply_stats(outcome, mapped)
             outcome.outcome = "skipped_already_imported"
+            if record_partial:
+                # A stopped job may already have committed the final row but
+                # not its completed index entry.
+                self._update_index(adapter.source, session, target_id, fingerprint, outcome)
             return outcome
+        if record_partial:
+            # Like first import, an append may stop after one write batch.
+            # Persist its verified source before any writes so retry can prove
+            # and preserve the prefix already committed to this target.
+            manifest_store.write_manifest(
+                directory,
+                self._manifest(
+                    source=adapter.source,
+                    session=session,
+                    directory=directory,
+                    fingerprint=fingerprint,
+                    mapped=mapped,
+                    status="partial",
+                    counts=self._counts(mapped),
+                    predecessor=self._carried_predecessor(existing),
+                ),
+            )
         transcript = Transcript(directory)
-        self._append(transcript, mapped, outcome, rows=new_rows)
-        self._apply_stats(outcome, mapped)
-        manifest_store.write_manifest(
-            directory,
-            self._manifest(
-                source=adapter.source,
-                session=session,
-                directory=directory,
-                fingerprint=fingerprint,
-                mapped=mapped,
-                status="complete",
-                counts=self._counts(mapped),
-                predecessor=self._carried_predecessor(existing),
-            ),
-        )
-        self._update_index(adapter.source, session, target_id, fingerprint, outcome)
-        outcome.outcome = "resumed"
-        return outcome
+        try:
+            self._append(transcript, mapped, outcome, rows=new_rows)
+            self._apply_stats(outcome, mapped)
+            manifest_store.write_manifest(
+                directory,
+                self._manifest(
+                    source=adapter.source,
+                    session=session,
+                    directory=directory,
+                    fingerprint=fingerprint,
+                    mapped=mapped,
+                    status="complete",
+                    counts=self._counts(mapped),
+                    predecessor=self._carried_predecessor(existing),
+                ),
+            )
+            outcome.outcome = "resumed"
+            self._update_index(adapter.source, session, target_id, fingerprint, outcome)
+            return outcome
+        finally:
+            # A cancelled write can keep the transcript alive on a traceback;
+            # do not leave its writer lock held until GC or the next import.
+            transcript.close()
 
     # -- target construction ------------------------------------------------
 
@@ -636,6 +1160,17 @@ class HarnessImportService:
                 # A directory we did not create is not ours to resume.
                 continue
         raise RuntimeError("could not allocate a target session directory")
+
+    @staticmethod
+    def _carry_missing_blob_warning(existing: dict[str, Any], warnings: list[str]) -> None:
+        # Manifest warnings are session-level. Even if re-reading the source
+        # now finds the blob, we cannot clear the warning when a committed
+        # message may still lack that attachment. A fresh target remaps it.
+        if (
+            IMAGE_BLOB_MISSING in (existing.get("warnings") or ())
+            and IMAGE_BLOB_MISSING not in warnings
+        ):
+            warnings.append(IMAGE_BLOB_MISSING)
 
     @staticmethod
     def _carried_predecessor(existing: dict[str, Any]) -> dict[str, Any] | None:
@@ -710,19 +1245,33 @@ class HarnessImportService:
         directory: Path,
         session: SourceSession,
         mapped: MappedSession,
-        source: str,
     ) -> None:
+        from local_operator.resume import stored_session_title, write_session_title
+
+        # A partial retry can re-enter this directory after a local rename.
+        # Seed a missing title only; preserve both the name and its history.
+        named = directory.exists() and stored_session_title(directory)
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         ensure_session_created_at(directory, session.created_ts or 0.0)
+        if named:
+            return
+        native_title = titles.usable_title(mapped.title, session.source_id)
+        user_set = bool(native_title) and mapped.title_user_set
+        # A full replay can uncover an explicit rename outside the browse sample.
+        # Otherwise prefer the sidebar to an older generated transcript title.
+        sidebar = titles.usable_title(session.sidebar_title, session.source_id)
+        if sidebar and not user_set:
+            native_title = sidebar
+            user_set = session.sidebar_title_user_set
         title = (
-            normalise_title(mapped.title)
-            or normalise_title(session.title)
-            or normalise_title(mapped.first_user_text)
-            or f"{source} {session.source_id}"[:TITLE_MAX]
+            native_title
+            or titles.usable_title(session.title, session.source_id)
+            # A discovery topic is only a hint. Prefer the actual active turn
+            # after replay has resolved forks, rollbacks and alternate files.
+            or titles.topic_title(mapped.first_user_text, session.source_id)
+            or session.display_title
         )
-        from local_operator.resume import write_session_title
-
-        write_session_title(directory, title, user_set=mapped.title_user_set, past_names=[])
+        write_session_title(directory, title, user_set=user_set, past_names=[])
 
     def _manifest(
         self,
@@ -871,25 +1420,51 @@ class HarnessImportService:
             grouped.setdefault(adapter.source, []).append(session)
         return grouped
 
+    def _read_memory(
+        self,
+        request: ImportRequest,
+        source: str,
+        sessions: Sequence[SourceSession],
+        warnings: list[ImportWarning],
+        *,
+        preview: ImportPreview | None = None,
+    ) -> list[MemoryRecord]:
+        adapter = self.adapters[source]
+        if isinstance(adapter, ClaudeAdapter):
+            read = adapter.read_memory_with_project_scope(
+                sessions, approved=request.claude_project_pins
+            )
+            warnings.extend(read.warnings)
+            if preview is not None:
+                preview.claude_project_pins = read.pins
+            return read.records
+        return adapter.read_memory(sessions)
+
     def _import_memory(
         self,
         request: ImportRequest,
         selected: Sequence[tuple[SourceAdapter, SourceSession]],
-        imported_by_thread: dict[str, str],
-        imported_by_cwd: dict[str, list[str]],
+        imported_by_thread: dict[str, dict[str, str]],
+        imported_by_cwd: dict[str, dict[str, list[str]]],
         session_dirs: dict[str, Path],
         result: ImportResult,
     ) -> None:
-        for source, sessions in self._sessions_by_source(selected).items():
-            adapter = self.adapters[source]
+        grouped = self._sessions_by_source(selected)
+        if request.claude_project_pins:
+            # Report a disappeared Claude cohort without importing legacy
+            # memory or touching its ledger when no session remains selected.
+            grouped.setdefault("claude", [])
+        for source, sessions in grouped.items():
             try:
-                records = adapter.read_memory(sessions)
+                records = self._read_memory(request, source, sessions, result.warnings)
+                if not sessions and not records:
+                    continue
                 outcome = memory_import.import_memory(
                     self.config,
                     source,
                     records,
-                    target_by_thread=imported_by_thread,
-                    target_by_cwd=imported_by_cwd,
+                    target_by_thread=imported_by_thread.get(source, {}),
+                    target_by_cwd=imported_by_cwd.get(source, {}),
                     session_dirs=session_dirs,
                     importing_session_id=self.importing_session_id,
                     include_instructions=request.include_instructions,
@@ -909,8 +1484,11 @@ class HarnessImportService:
             result.memory_skipped += outcome.skipped
             if outcome.review_path:
                 result.memory_review_path = outcome.review_path
-            if outcome.instruction_path and not result.instruction_review_path:
-                result.instruction_review_path = outcome.instruction_path
+                result.memory_review_paths[source] = outcome.review_path
+            if outcome.instruction_path:
+                if not result.instruction_review_path:
+                    result.instruction_review_path = outcome.instruction_path
+                result.instruction_review_paths[source] = outcome.instruction_path
             for warning in outcome.warnings:
                 result.warnings.append(
                     ImportWarning(

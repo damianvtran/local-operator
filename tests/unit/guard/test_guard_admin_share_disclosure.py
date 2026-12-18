@@ -577,8 +577,14 @@ async def test_the_admin_share_card_reads_in_full_and_keeps_its_buttons(
                 # test_the_buttons_stay_on_screen_at_every_size does.
                 if locale == "en":
                     assert region.right <= width, (button.id, region)
+            from local_operator.tui.i18n_status import strip_display_controls
+
             _t = i18n_text.tr("tui.guard")
-            painted = [str(w.render()) for w in screen.query(Static) if "guard-line" in w.classes]
+            painted = [
+                strip_display_controls(str(w.render()))
+                for w in screen.query(Static)
+                if "guard-line" in w.classes
+            ]
             expected = _t(guard_view._keys.scope_admin_share(org=ORG))
             assert expected in painted, (locale, painted)
             assert ORG in expected

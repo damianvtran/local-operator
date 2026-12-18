@@ -443,6 +443,7 @@ async def _recheck_refresh(
     if not _idle_for_refresh(handle):
         return None
     newer = await read(_build_changed, boot)
+    _buildwatch.note_session_build(boot, newer, settled=True)
     if newer is _buildwatch.READ_UNKNOWN:
         return None
     return newer
@@ -827,6 +828,7 @@ async def _drain_detail_at_exit(drain: "_Drain", read: _buildwatch.OffLoopBuildR
     if drain.boot is None:
         return _drain_detail(drain.reasons, None, None)
     standing = await read(_handover_build, drain.boot)
+    _buildwatch.note_session_build(drain.boot, standing, settled=False)
     if standing is _buildwatch.READ_UNKNOWN:
         standing = None
     return _drain_detail(drain.reasons, drain.boot, standing)
@@ -1996,6 +1998,13 @@ async def _reaper(handle: object, runtime: object, stop: asyncio.Event) -> bool:
     that cannot tell the two apart skips an exit it owes — see
     :func:`_clean_ordering_already_ran` and issue #1250.
     """
+    try:
+        return await _reap_until_stopped(handle, runtime, stop)
+    finally:
+        _buildwatch.session_upgrade = None
+
+
+async def _reap_until_stopped(handle: object, runtime: object, stop: asyncio.Event) -> bool:
     grace_s = _grace_seconds()
     boot: BuildStamp | None = getattr(runtime, "_boot_build", None)
     watch = _BuildWatch(boot)
@@ -2018,6 +2027,7 @@ async def _reaper(handle: object, runtime: object, stop: asyncio.Event) -> bool:
             return False
         next_build_check = time.monotonic() + BUILD_CHECK_S
         newer = await read_build(_build_changed, watch.boot)
+        _buildwatch.note_session_build(watch.boot, newer, settled=True)
         if newer is _buildwatch.READ_UNKNOWN:
             # The disk did not answer this tick: judge nothing (no decline
             # counted, no refresh, no new drain). A drain ALREADY latched keeps
@@ -5660,6 +5670,9 @@ async def _run_owner_prompt(
         fields["harness_injected"] = bool(getattr(line, "harness_injected", False))
     if "owner_typed" in parameters and (getattr(line, "sender", None) or {}).get("remote_origin"):
         fields["owner_typed"] = False
+    machine_input = (getattr(line, "sender", None) or {}).get("machine_input") is True
+    if machine_input and "machine_input" in parameters:
+        fields["machine_input"] = True
     # The mesh origin stamp the predecessor minted rides back onto the row, on an
     # OWNER row only: a peer row's fields are the sender's to choose (M-2).
     mesh_origin = _spooled_mesh_origin(line)
@@ -5754,6 +5767,8 @@ async def _run_owner_prompt(
             getattr(line, "sender", None) or {}
         ).get("remote_origin"):
             steer_fields["owner_typed"] = False
+        if machine_input and "machine_input" in inspect.signature(steer).parameters:
+            steer_fields["machine_input"] = True
         if "mesh_origin" in inspect.signature(steer).parameters and mesh_origin is not None:
             steer_fields["mesh_origin"] = mesh_origin
         if "input_surface" in inspect.signature(steer).parameters:
@@ -6007,6 +6022,15 @@ async def _watch_live_inbox(handle: object, stop: asyncio.Event) -> None:
             pass
         if getattr(handle, "_updating", "") or getattr(handle, "_retiring_cause", ""):
             continue
+        # The same owner-only cadence drains a second daemon handoff. An
+        # idle, already-attached composer may have no messages or frontend
+        # ticks at all after dictation. Never wake/engage it just to journal.
+        ingest: Callable[[], Awaitable[None]] | None = getattr(session, "ingest_stt_handoffs", None)
+        if ingest is not None:
+            try:
+                await ingest()
+            except Exception:  # noqa: BLE001 — never delay a real inbox on a bad sidecar
+                logger.warning("STT handoff failed; retrying next tick", exc_info=True)
         try:
             info = path.stat()
         except OSError:
@@ -6421,7 +6445,10 @@ async def amain(operator_cap: bytes | None = None) -> int:
     # Deferred for startup cost, not to break a cycle: importing the owned
     # handle pulls the composition root, and `python -m` on this module must
     # not pay for it before the log file is configured in main().
-    from local_operator.session.runtime.server import RuntimeServer
+    from local_operator.session.runtime.server import (
+        RuntimeServer,
+        hold_unreachable_cwd_move_at_boot,
+    )
     from local_operator.session.runtime.serving import (
         ServingSessionHandle,
         spawn_owned_session,
@@ -6550,6 +6577,19 @@ async def amain(operator_cap: bytes | None = None) -> int:
     # able to READ what the boot wrote). Draining after it would race the
     # engaging caller's own prompt and deliver a note written minutes ago after
     # one written just now.
+    # A MOVE THAT DID NOT HAPPEN IS SAID BEFORE ANYTHING IS ADMITTED. The engage
+    # that started this process may have withdrawn a recorded handoff because
+    # its destination is gone (``cwd_move.spawn_cwd_for_session``), which is why
+    # the session is here, in its old directory, under a transcript whose last
+    # word on the subject is "the next start is in the new one". The drain
+    # below is the first thing that can open a turn, so the hold is journalled
+    # into the live context ahead of it — awaited, on this loop — rather than
+    # left to the move watcher's first tick, which nothing ordered before that
+    # turn's first request (agent review round 1, MAJOR-1). No marker, one
+    # failed read; never raises.
+    await hold_unreachable_cwd_move_at_boot(
+        handle, str(getattr(getattr(handle, "_session", None), "session_id", "") or resume or "")
+    )
     # Ordinary boot admissions get first refusal, but a new automatic job
     # turn must not hold the boot socket (or its watchdog) behind a provider.
     # The live inbox watcher inherits the same obligation after publication.
@@ -6736,7 +6776,7 @@ async def amain(operator_cap: bytes | None = None) -> int:
     # before this call would leave CPython's action in place and the sensor
     # discarded. Armed here, the sensor sits on top of whichever one the present
     # platform installed, reads the sender out of the kernel's ``siginfo_t`` on
-    # the first delivery, restores that same action and re-raises — so the
+    # the first delivery and chains to the same C action without taking the GIL — so the
     # `_on_signal` path above runs unchanged, and the ``signal_receipt`` it writes
     # can finally name who sent the signal instead of saying ``unavailable``.
     # That gap is what made the 2026-10-30 21:57 fleet stop unfalsifiable: twelve

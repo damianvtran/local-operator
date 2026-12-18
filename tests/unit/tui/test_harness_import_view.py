@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import shutil
@@ -11,10 +12,16 @@ import pytest
 from rich.cells import cell_len
 from rich.text import Text
 
+from local_operator.harness_import import store
 from local_operator.harness_import.jobs import JOBS
-from local_operator.i18n import catalogues
+from local_operator.i18n import catalogues, resolve
+from local_operator.i18n.keys import wire_harness_import_detail
+from local_operator.i18n.messages import render
+from local_operator.i18n.text import active_locale, set_active_locale
+from local_operator.paths import config_dir
 from local_operator.slash_commands import SLASH_COMMANDS, slash_command_for
 from local_operator.tui.app import OperatorApp
+from local_operator.tui.i18n_status import strip_display_controls
 from local_operator.tui.widgets.harness_import_view import HarnessImportView
 from tests.unit.tui.test_app_pilot import FakeSession, _factory
 from tests.unit.tui.waiting import settle
@@ -88,6 +95,181 @@ async def test_import_command_opens_the_page_and_esc_restores_the_conversation()
         assert not app.screen.has_class("settings")
         assert app._transcript_view().display
         assert app._editor().text == "half-typed prompt"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("locale", "grouped"),
+    [("fr", "1\u202f234\u202f567"), ("ru", "1\u00a0234\u00a0567"), ("ur", "1,234,567")],
+)
+async def test_chatgpt_preview_fits_localized_details_without_splitting_digits(
+    monkeypatch, locale, grouped
+) -> None:
+    root = config_dir() / "imports" / "inbox" / "chatgpt"
+    root.mkdir(parents=True)
+    shutil.copyfile(
+        FIXTURES / "chatgpt" / "conversations-000.json", root / "conversations-000.json"
+    )
+    wide_name = "conversations-" + "1234567890" * 8 + ".json"
+    (root / wide_name).write_text("[", encoding="utf-8")
+    limit = 1_234_567
+    limited_name = "conversations-001.json"
+    with (root / limited_name).open("wb") as handle:
+        handle.truncate(limit + 1)
+    monkeypatch.setattr(store, "MAX_SOURCE_BYTES", limit)
+    monkeypatch.setattr(resolve, "shipped_locales", lambda: ("en", locale))
+    monkeypatch.setenv("LOP_LANG", locale)
+    before = active_locale()
+    try:
+        set_active_locale(locale)
+        app = OperatorApp(lambda: _factory(FakeSession()))
+        async with app.run_test(size=(60, 28)) as pilot:
+            await pilot.pause()
+            app._run_slash_command("/import preview chatgpt all")
+            await pilot.pause()
+            view = app.query_one(HarnessImportView)
+            await settle(
+                pilot,
+                lambda: view._state == "preview",
+                what="ChatGPT preview with details",
+                workers=("harness-import",),
+            )
+            await pilot.pause()
+            plain = _plain(view._body_text)
+            assert view._line_width() <= 54
+            assert grouped in plain
+            assert wide_name in "".join(strip_display_controls(plain).split())
+            rendered = [row.text for row in app.screen._compositor.render_strips()]
+            if locale == "ur":
+                assert "· \u2067" in plain and f"\u2066{limited_name}\u2069" in plain
+                assert any("\u2067" in row for row in rendered)
+                for line in [*plain.splitlines(), *rendered]:
+                    depth = 0
+                    for char in line:
+                        depth += int(char in "\u2066\u2067") - int(char == "\u2069")
+                        assert depth >= 0, repr(line)
+                    assert depth == 0, repr(line)
+            else:
+                assert grouped in "\n".join(rendered)
+            assert not list((config_dir() / "sessions").glob("*/transcript.jsonl"))
+    finally:
+        set_active_locale(before)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("locale", "size"), [("en", (100, 30)), ("es", (60, 24))])
+async def test_chatgpt_empty_inventory_shows_localized_cause_without_import(
+    monkeypatch, locale, size
+) -> None:
+    root = config_dir() / "imports" / "inbox" / "chatgpt"
+    root.mkdir(parents=True)
+    name = "conversations-001.json"
+    (root / name).write_text('[{"title":"PRIVATE PARSER CONTEXT"', encoding="utf-8")
+    locale_before = active_locale()
+    jobs_before = set(JOBS.jobs)
+    monkeypatch.setenv("LOP_LANG", locale)
+    message = wire_harness_import_detail.chatgpt_archive_unreadable(file=name)
+    expected = render(message.code, message.params, locale=locale)
+    if locale != "en":
+        assert expected != render(message.code, message.params, locale="en")
+    try:
+        app = OperatorApp(lambda: _factory(FakeSession()))
+        async with app.run_test(size=size) as pilot:
+            await pilot.pause()
+            set_active_locale(locale)
+            app._run_slash_command("/import run chatgpt all")
+            await pilot.pause()
+            view = app.query_one(HarnessImportView)
+            await settle(
+                pilot,
+                lambda: view._state == "empty",
+                what="ChatGPT empty inventory with the cause",
+                workers=("harness-import",),
+            )
+            await pilot.pause()
+            plain = _plain(view._body_text)
+            rendered = "\n".join(row.text for row in app.screen._compositor.render_strips())
+            assert expected in plain and expected in rendered
+            assert "PRIVATE PARSER CONTEXT" not in rendered and str(root) not in rendered
+            assert not view._hint_enter.display and view._hint_esc.display
+            assert view._request is None and view._preview is None and not view._selected
+            await pilot.press("space", "a", "enter", "enter")
+            assert view._state == "empty" and set(JOBS.jobs) == jobs_before
+            assert not list((config_dir() / "sessions").glob("*/transcript.jsonl"))
+    finally:
+        set_active_locale(locale_before)
+
+
+@pytest.mark.asyncio
+async def test_grokbot_report_keeps_every_selected_window_reachable() -> None:
+    root = config_dir() / "imports" / "inbox" / "grokbot"
+    root.mkdir(parents=True)
+    # Three replayable snapshots (one gap), a future version, an invalid role
+    # and a history-only window. Duplicate titles make identity essential.
+    for index in range(6):
+        key = (
+            "sand.client.slice.account.grok%7Cuser_synthetic.transcript.replicas."
+            f"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee{index}"
+        )
+        name = base64.b32encode(key.encode()).decode().rstrip("=").lower() + ".blob"
+        row = {
+            "id": "m",
+            "kind": "notice" if index == 5 else "message",
+            "timestampMs": 1_700_000_000_000 + index,
+            "seq": 41 if index == 2 else 1,
+            "content": "Same title",
+            "role": "bad" if index == 4 else "user",
+        }
+        doc = {"schemaVersion": 2 if index == 3 else 1, "value": {"entries": [row]}}
+        (root / name).write_text(json.dumps(doc), encoding="utf-8")
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        app._run_slash_command("/import preview grokbot all")
+        await pilot.pause()
+        view = app.query_one(HarnessImportView)
+        await settle(
+            pilot,
+            lambda: view._state == "preview",
+            what="Grok Bot preview",
+            workers=("harness-import",),
+        )
+        picker = view._sessions_rich().plain
+        assert len(view._sessions) == 6
+        assert "unsupported format" in picker and "could not be read" in picker
+        assert "No chat messages" in picker and "index only" not in picker
+        await pilot.press("escape", "a", "space", "enter")
+        await settle(pilot, lambda: view._state == "preview", what="History-only window")
+        inert = " ".join(_plain(view._body_text).split())
+        assert "No conversation will be created" in inert and "Nothing will be imported" in inert
+        assert "source index" not in inert and "Enter imports" not in inert
+        await pilot.press("escape", "a", "enter")
+        await settle(pilot, lambda: view._state == "preview", what="All Grok Bot windows")
+        for state in ("preview", "result"):
+            if state == "result":
+                await pilot.press("enter")
+                await settle(pilot, lambda: view._state == "result", what="Grok Bot result")
+            await pilot.pause()
+            body = " ".join(_plain(view._body_text).split())
+            assert body.count("may not include older messages") == 1
+            assert "source index" not in body and "index only" not in body
+            assert body.count("Messages for replay: 1") == 3
+            for session in view._sessions:
+                handle = session.source_id[:8]
+                assert handle in picker and session.source_id not in picker + body
+                if session.availability == "full":
+                    assert f"{handle}: Messages for replay: 1" in body
+                else:
+                    assert body.count(f"{handle}: {session.warnings[0]}") == 1
+            gap = next(s for s in view._sessions if s.updated_ts == 1_700_000_000.002)
+            assert f"{gap.source_id[:8]}: This snapshot has gaps" in body
+            assert view._body.max_scroll_y > 0
+            await pilot.press("end")
+            assert view._body.scroll_offset.y == view._body.max_scroll_y
+            await pilot.press("home")
+            assert view._body.scroll_offset.y == 0
+        assert view._job.result.messages == 3
+        assert sum(bool(row.target_session_id) for row in view._job.result.sessions) == 3
 
 
 @pytest.mark.asyncio

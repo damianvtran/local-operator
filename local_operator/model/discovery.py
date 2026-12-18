@@ -65,6 +65,7 @@ from local_operator.model.registry import ModelInfo, static_models
 from local_operator.providers.registry import (
     AGGREGATOR_PROVIDERS,
     PROVIDER_REGISTRY,
+    ProviderDefinition,
     WireFormat,
     credential_provider_id,
     get_provider_definition,
@@ -1138,7 +1139,23 @@ def _row_from_openai_entry(
         supports_images = _has_image_input(architecture)
         reasoning_capability = None
 
-    cache_read_price = _per_million(pricing.get("input_cache_read"))
+    if provider_id == "together":
+        # Together AI's /v1/models quotes pricing.input / pricing.output already
+        # denominated in USD per 1M tokens (not per-token like OpenRouter's
+        # pricing.prompt / pricing.completion).
+        input_price = _positive_float(pricing.get("input")) or _per_million(pricing.get("prompt"))
+        output_price = _positive_float(pricing.get("output")) or _per_million(
+            pricing.get("completion")
+        )
+        cache_read_price = (
+            _positive_float(pricing.get("cached_input"))
+            or _positive_float(pricing.get("cache_read"))
+            or _per_million(pricing.get("input_cache_read"))
+        )
+    else:
+        input_price = _per_million(pricing.get("prompt"))
+        output_price = _per_million(pricing.get("completion"))
+        cache_read_price = _per_million(pricing.get("input_cache_read"))
     row = DiscoveredModel(
         id=model_id,
         name=_first_str(entry.get("name"), entry.get("display_name")),
@@ -1159,8 +1176,8 @@ def _row_from_openai_entry(
             entry.get("max_completion_tokens"),
             top_provider.get("max_completion_tokens"),
         ),
-        input_price=_per_million(pricing.get("prompt")),
-        output_price=_per_million(pricing.get("completion")),
+        input_price=input_price,
+        output_price=output_price,
         # BOTH legs, and only when the wire wrote a zero in each. A half-stated
         # row (``prompt: 0`` beside a priced ``completion``) is a model you pay
         # for, and calling it free would understate it by the whole output bill.
@@ -1446,6 +1463,17 @@ def _fetch_openai_compat(ctx: _FetchContext) -> list[DiscoveredModel] | None:
     entries = _entry_list(body, "data", "models")
     if entries is None:
         return None
+    if ctx.provider_id == "together":
+        # Together's /v1/models mixes chat, embedding, image, rerank, audio,
+        # moderation, and raw completion ("language") models in one array. Keep
+        # explicit "chat" entries (and entries that omit or leave "type" blank
+        # for stub safety), while rejecting non-string type fields.
+        entries = [
+            entry
+            for entry in entries
+            if (raw_type := entry.get("type")) is None
+            or (isinstance(raw_type, str) and raw_type.strip().casefold() in ("", "chat"))
+        ]
     # The provider is threaded in because the ROUTER-id fallback in
     # ``_is_meta_route`` is only valid for an aggregator: this same parser
     # serves every ``openai-compat`` provider, and on Ollama the listing is the
@@ -2485,6 +2513,23 @@ def cached_available_models(
     return _with_catalogue_efforts(provider_id, rows, cache_dir), status
 
 
+def _openrouter_custom_endpoint(definition: ProviderDefinition, resolved_base: str) -> str | None:
+    """Return the normalized non-default OpenRouter base URL, or ``None``.
+
+    Shared by :func:`_cached_available_models` and :func:`_available_models` so
+    both read and write the exact same endpoint-scoped cache key whenever
+    ``OPENROUTER_API_BASE`` / ``OPENROUTER_BASE_URL`` (or an explicit
+    ``base_url`` override) redirects OpenRouter away from its public default.
+    """
+    if definition.id != "openrouter":
+        return None
+    normalized = resolved_base.rstrip("/")
+    default_base = (definition.base_url or "").rstrip("/")
+    if not normalized or normalized == default_base:
+        return None
+    return normalized
+
+
 def _cached_available_models(
     provider_id: str,
     *,
@@ -2576,6 +2621,13 @@ def _cached_available_models(
             # endpoint-scoped document name would name a file nothing writes.
             return merge_models(rows, None), "static"
         key = endpoint_cache_key(key, endpoint)
+    elif definition.id == "openrouter":
+        from local_operator.providers.local import endpoint_cache_key, resolve_base_url
+
+        endpoint = resolve_base_url(definition.id, override=base_url, values=values)
+        custom_openrouter = _openrouter_custom_endpoint(definition, endpoint)
+        if custom_openrouter is not None:
+            key = endpoint_cache_key(key, custom_openrouter)
     listing = peek_listing(key, cache_dir=cache_dir)
     capture = listing_capture_version(storage_id)
     live_rows = _rows_from_payload(listing.payload, capture)
@@ -2912,6 +2964,12 @@ def _available_models(
         from local_operator.providers.local import endpoint_cache_key
 
         key = endpoint_cache_key(key, resolved_base)
+    else:
+        custom_openrouter = _openrouter_custom_endpoint(definition, resolved_base)
+        if custom_openrouter is not None:
+            from local_operator.providers.local import endpoint_cache_key
+
+            key = endpoint_cache_key(key, custom_openrouter)
     if definition.wire == "bedrock":
         # Per Region AND per connection: a listing depends on the source
         # Region and on what that identity may list, so one shared document

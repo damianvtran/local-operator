@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ru",
   "namespace": "network.readiness",
-  "history_sha256": "592929aacc50f7c764b4466d11a9b52ed9250d573db24d9c2667de785e88e7dc",
+  "history_sha256": "256083cc6a166f6acd0831618990a30bcacde01bfb46c5acdd25bf0a7f916868",
   "entries": [
     {
       "locale": "ru",
@@ -28,6 +28,101 @@
       },
       "status": "passed",
       "note": "Independent one-key audit: references present only, usability unverified. Synthetic readiness row, false/unknown controls and catalogue check passed."
+    },
+    {
+      "locale": "ru",
+      "namespace": "network.readiness",
+      "source_sha256": "a920250e005cfc70afc6c0d95699df667b379c5d778e32a99f57bd1ea5966ca2",
+      "translation_sha256": "3a3616ea2db3aec98a9f52e1b307537e7b0aed33c696e1031eeba38a795adf3f",
+      "context_sha256": "96e5d48369a95b47b50d833d8ec369bf7d49f0ba3e84db0ed61a540e9fc3e11b",
+      "translator": {
+        "agent": "i18n-translator (lopdev)",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-18",
+        "run_id": "75affa14d9b3"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt (direct LLM reasoning, no MT service) for branch fix/readiness-mcp-ref-evidence @ 24ef2d4767: 8 new per-reference MCP readiness keys (mcp.ref_refused, ref_refused_remedy, ref_refused_stale, ref_refused_undated, ref_retry_remedy, references_accepted, references_accepted_stale, references_accepted_undated); existing references_present unchanged. Placeholders kept in en first-appearance order; `lop network mcp credentials --repair` byte-identical; {when} (English clock/age phrase) left untranslated; 'may be out of date' and 'not verified/not recorded' hedges kept, no claim of current usability. network.readiness must not ship for this locale until an independent i18n-auditor appends a passed receipt against this source hash."
+    },
+    {
+      "locale": "ru",
+      "namespace": "network.readiness",
+      "source_sha256": "a920250e005cfc70afc6c0d95699df667b379c5d778e32a99f57bd1ea5966ca2",
+      "translation_sha256": "3a3616ea2db3aec98a9f52e1b307537e7b0aed33c696e1031eeba38a795adf3f",
+      "context_sha256": "96e5d48369a95b47b50d833d8ec369bf7d49f0ba3e84db0ed61a540e9fc3e11b",
+      "translator": {
+        "agent": "i18n-translator (lopdev)",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-18",
+        "run_id": "75affa14d9b3"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev)",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-18",
+        "run_id": "e1961747a1f9",
+        "independent_from_translator": true,
+        "result": "passed",
+        "unresolved_blocker_major": 0,
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent audit, 8 new keys: PASS 0 findings. Hedges (могут быть устаревшими, не зафиксировано, не проверялось) kept; вы; устройство-prefixed labels avoid case breaks; command/placeholders byte-identical; references_present unchanged."
+    },
+    {
+      "locale": "ru",
+      "namespace": "network.readiness",
+      "source_sha256": "30fb768db0b1c8e75e3df94f3243bf55c5086fe980ebf355c07ecf19c17c6019",
+      "translation_sha256": "cd3ddf10ec6fc638bcb690f7af71ebae4342be9ceb701968b2b044080fc6021a",
+      "context_sha256": "529dcac31a296788d6e8d33e9e3010ce23c9a33da4c1b69dc8e6ad70137048d5",
+      "translator": {
+        "agent": "i18n-translator (lopdev)",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-18",
+        "run_id": "035694b25747"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt (direct LLM reasoning, no MT service) for branch fix/readiness-mcp-ref-evidence @ a34ec2afc0: 3 new mismatched-network MCP readiness keys (mcp.ref_other_network_remedy, ref_refused_other_network, ref_refused_other_network_undated); the 8 earlier per-reference keys unchanged. Placeholders kept in en first-appearance order; `lop network mcp credentials --repair` byte-identical; {when} (English clock/age phrase) left untranslated; 'may be out of date' and 'not recorded' hedges kept; remedy stays definite that neither --repair nor a re-share can retry it in this version and a network-targeted sync is required; no retry advice added. network.readiness must not ship for this locale until an independent i18n-auditor appends a passed receipt against this source hash."
+    },
+    {
+      "locale": "ru",
+      "namespace": "network.readiness",
+      "source_sha256": "30fb768db0b1c8e75e3df94f3243bf55c5086fe980ebf355c07ecf19c17c6019",
+      "translation_sha256": "cd3ddf10ec6fc638bcb690f7af71ebae4342be9ceb701968b2b044080fc6021a",
+      "context_sha256": "529dcac31a296788d6e8d33e9e3010ce23c9a33da4c1b69dc8e6ad70137048d5",
+      "translator": {
+        "agent": "i18n-translator (lopdev)",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-18",
+        "run_id": "035694b25747"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev)",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-18",
+        "run_id": "cf556c8df6e8",
+        "independent_from_translator": true,
+        "result": "passed",
+        "unresolved_blocker_major": 0,
+        "findings": 1,
+        "nit": 1
+      },
+      "status": "passed",
+      "note": "Independent audit, 3 new mismatched-network keys: PASS 0 BLOCKER/MAJOR. Remedy definite (ни --repair, ни повторное предоставление доступа; в этой версии); hedges kept; command/placeholders byte-identical; earlier keys unchanged. 1 NIT: 'записан' vs 'зафиксирован' elsewhere."
     }
   ]
 }

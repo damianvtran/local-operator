@@ -8,11 +8,14 @@ as they remain active.
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import logging
 import os
 import time
 import urllib.parse
 from copy import deepcopy
-from typing import Any, Callable, SupportsIndex
+from typing import TYPE_CHECKING, Any, Callable, SupportsIndex
 
 import httpx
 
@@ -29,18 +32,28 @@ from local_operator.providers.oauth.callback_server import (
 )
 from local_operator.providers.oauth.pkce import create_pkce_pair
 
+if TYPE_CHECKING:
+    from local_operator.vault_agent.transfer_signin import (
+        TransferSignIn,
+        _PendingInstall,
+    )
+
 
 def _env(name: str, default: str) -> str:
     val = os.environ.get(name)
     return val if val else default
 
 
+logger = logging.getLogger(__name__)
+
 CLIENT_ID = _env("RADIENT_OAUTH_CLIENT_ID", "lop")
-AUTHORIZE_URL = _env("RADIENT_OAUTH_AUTHORIZE_URL", "https://console.radienthq.com/oauth/authorize")
+_NATIVE_AUTHORIZE_URL = "https://console.radienthq.com/oauth/authorize"
+AUTHORIZE_URL = _env("RADIENT_OAUTH_AUTHORIZE_URL", _NATIVE_AUTHORIZE_URL)
 TOKEN_URL = _env("RADIENT_OAUTH_TOKEN_URL", "https://api.radienthq.com/v1/auth/oauth/token")
 
 CALLBACK_PORT = 54549
 CALLBACK_PATH = "/callback"
+_IDENTITY_TIMEOUT = 10.0
 EXPIRY_SKEW_MS = 5 * 60 * 1000  # 5 minutes skew
 
 
@@ -119,6 +132,7 @@ class RadientOAuthFlow(OAuthCallbackFlow):
         signal: AbortSignal | None = None,
         manual_input_only: bool = False,
         http_client: httpx.AsyncClient | None = None,
+        transfer_signin: TransferSignIn | None = None,
     ) -> None:
         super().__init__(
             CallbackFlowOptions(
@@ -137,10 +151,48 @@ class RadientOAuthFlow(OAuthCallbackFlow):
         # lookup. Only the published canonical issuer-to-hub contract is known.
         self._token_url = TOKEN_URL
         self._hub = canonical_hub_for_token_url(self._token_url)
+        self._transfer = transfer_signin
+        self._pending: tuple[str, _PendingInstall] | None = None
+        self._attempt = object()
+
+    def _native(self, attempt: object, redirect_uri: str) -> bool:
+        from local_operator.vault_agent.transfer_signin import (
+            NATIVE_CLIENT,
+            NATIVE_REDIRECT,
+        )
+
+        # Existing OAuth overrides and loopback port fallback remain available
+        # for ordinary login, but can never redirect the protected transcript.
+        return (
+            self._attempt is attempt
+            and not (self._signal and self._signal.aborted)
+            and self._hub == DEFAULT_RADIENT_API_BASE_URL
+            and AUTHORIZE_URL == _NATIVE_AUTHORIZE_URL
+            and CLIENT_ID == NATIVE_CLIENT
+            and redirect_uri == NATIVE_REDIRECT
+        )
+
+    async def run(self) -> dict[str, Any]:
+        try:
+            return await super().run()
+        finally:
+            # Includes timeout and cancellation before token exchange.
+            self._pending = None
+            self._verifier = None
+
+    async def _await_code(self) -> tuple[str, str]:
+        code, state = await super()._await_code()
+        if not state:
+            # The ordinary paste fallback substitutes the sent state for an
+            # omitted one. That is not a state-bound protected callback.
+            self._pending = None
+        return code, state
 
     async def generate_auth_url(self, state: str, redirect_uri: str) -> str:
         verifier, challenge = create_pkce_pair()
         self._verifier = verifier
+        self._pending = None
+        self._attempt = attempt = object()
         params = {
             "response_type": "code",
             "client_id": CLIENT_ID,
@@ -150,12 +202,33 @@ class RadientOAuthFlow(OAuthCallbackFlow):
             "code_challenge_method": "S256",
             "scope": "openid profile email offline_access",
         }
+        if self._transfer is not None and state and self._native(attempt, redirect_uri):
+            try:
+                # The proof cannot outlive this callback. Bound each optional
+                # port call like /me, not by the entire interactive window.
+                lifetime = self.options.timeout_seconds
+                async with asyncio.timeout(min(lifetime, _IDENTITY_TIMEOUT)):
+                    pending = await self._transfer._begin(
+                        hashlib.sha256(verifier.encode("ascii")).digest(),
+                        int(time.time() + lifetime),
+                        lambda: self._native(attempt, redirect_uri),
+                    )
+                if pending is not None and self._native(attempt, redirect_uri):
+                    self._pending = (state, pending)
+                    params["inbox_commitment"] = pending.commitment
+            except Exception:  # noqa: BLE001 - never expose private failure details
+                logger.debug("Native transfer registration unavailable")
         return f"{AUTHORIZE_URL}?{urllib.parse.urlencode(params)}"
 
     async def exchange_token(self, code: str, state: str, redirect_uri: str) -> dict[str, Any]:
         if not self._verifier:
             raise LoginError("PKCE verifier is missing from session state")
 
+        # Detach before the first await: failure, concurrent redemption or a
+        # second login must not be able to complete this installation later.
+        verifier, self._verifier = self._verifier, None
+        pending, self._pending = self._pending, None
+        attempt = self._attempt
         if self._signal is not None and self._signal.aborted:
             raise LoginCancelledError(self._signal.reason or "Login cancelled")
         hub = self._hub
@@ -168,7 +241,7 @@ class RadientOAuthFlow(OAuthCallbackFlow):
             "client_id": CLIENT_ID,
             "code": code,
             "redirect_uri": redirect_uri,
-            "code_verifier": self._verifier,
+            "code_verifier": verifier,
         }
 
         async def _call(client: httpx.AsyncClient) -> httpx.Response:
@@ -237,7 +310,34 @@ class RadientOAuthFlow(OAuthCallbackFlow):
             "token_type": data.get("token_type", "Bearer"),
             "scope": data.get("scope", ""),
         }
-        return _VerifiedRadientLogin(credentials, self._signal, _LOGIN_ISSUER)
+        # Construct this before the optional handoff: a slow protected port
+        # cannot extend the existing host admission window.
+        result = _VerifiedRadientLogin(credentials, self._signal, _LOGIN_ISSUER)
+        if (
+            pending is not None
+            and self._transfer is not None
+            and state == pending[0]
+            and code
+            and self._native(attempt, redirect_uri)
+            and pending[1].s256 == hashlib.sha256(verifier.encode("ascii")).digest()
+        ):
+            try:
+                # A lookup only. Neither the code, verifier, token, ID labels
+                # nor any extra token-response fields enter the private port.
+                remaining = min(_IDENTITY_TIMEOUT, pending[1].expires_at - time.time())
+                async with asyncio.timeout(remaining):
+                    await self._transfer._finish(
+                        pending[1],
+                        hashlib.sha256(code.encode("utf-8")).digest(),
+                        account_id,
+                        lambda: self._native(attempt, redirect_uri)
+                        and time.monotonic() < result._deadline,
+                    )
+            except Exception:  # noqa: BLE001 - never retry or expose private failure details
+                logger.debug("Native transfer pairing unavailable")
+            if self._signal is not None and self._signal.aborted:
+                raise LoginCancelledError(self._signal.reason or "Login cancelled")
+        return result
 
 
 def canonical_hub_for_token_url(token_url: str) -> str | None:
@@ -271,7 +371,7 @@ async def verify_canonical_account(
         return await client.get(
             hub + "/me",
             headers={"Authorization": f"Bearer {access_token}"},
-            timeout=10.0,
+            timeout=_IDENTITY_TIMEOUT,
             follow_redirects=False,
         )
 

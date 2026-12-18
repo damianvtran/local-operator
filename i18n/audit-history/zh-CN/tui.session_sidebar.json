@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "tui.session_sidebar",
-  "history_sha256": "e546cc3eeda6187bb97d13512995c1385da90f5fc347df7c9745d9c74d5c5541",
+  "history_sha256": "0c141af81bfe0816512919d0d3c25561442a8902617297c63836eb121282fdbd",
   "entries": [
     {
       "locale": "zh-CN",
@@ -78,6 +78,68 @@
       "note": "Independent full audit (round 2 (delta re-audit after the round-1 fixes)) of the new tui.session_sidebar namespace (21 keys), source commit c8343f3a6087. Auditor ae54742aeda3 (openai/gpt-6.1-sol) verdict clean: 0 blocker, 0 major, 0 minor, 0 nit. Record: i18n/audits/evidence/zh-CN/tui.session_sidebar/sb2/record.json. Native-speaker review and rendered-frame certification not claimed.",
       "evidence": "i18n/audits/evidence/zh-CN/tui.session_sidebar/sb2/record.json",
       "round": "sb2"
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "tui.session_sidebar",
+      "source_sha256": "2b7563e1bc320306e3a072caaf8363a3e6a18c697587b9dad3763135e85c596e",
+      "translator": {
+        "agent": "i18n-translator (lopdev translation pass)",
+        "session": "46c0f52d2299",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none",
+        "date": "2026-12-12"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev)",
+        "session": "7ddc6c79066c",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "fallback": "none",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Round 1: 3 new labels, 24 keys at parity. No translation findings. Evidence: i18n/audits/evidence/zh-CN/tui.session_sidebar/attention-sections-7ddc6c79066c/record.json",
+      "evidence": "i18n/audits/evidence/zh-CN/tui.session_sidebar/attention-sections-7ddc6c79066c/record.json",
+      "target_sha256": "3dbb8527ae58a86b661982c06a6d868e154381cfbac73e3cb876efebd880518f",
+      "context_sha256": "12d8ba4b0e629d737730976c5e72e02636723719be0101991d0916a132daf749"
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "tui.session_sidebar",
+      "source_sha256": "4c84ef00a3fe157c54cae75eeea84b9315f3a275f46da75e665f51f68a80ea01",
+      "context_sha256": "ace128daf2b2228f47538f0c3d2e865d2805e366dedc70d6a555bfd9418a4644",
+      "target_sha256": "73b641a5499548fe5e01668310dd49e38a728fdc4453ae58512d5fa17656cb47",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "google/gemini",
+        "date": "2026-12-14",
+        "commit": "1d8823239e32ad34ff65408d78b8deab75e84988",
+        "provenance_note": "Commit 1d8823239e32 carried no embedded translator session/model; manager to fill actual translator agent/session/model before ledger.py append.",
+        "session": "5203925e-f520-440c-bfb5-8321721b6ca9"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (Antigravity independent translation auditor subagent)",
+        "session": "b8639823-668f-452f-915a-cc61bd82146d",
+        "model": "google/gemini",
+        "date": "2026-12-14",
+        "fallback": "none observed in this session",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "severity_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 0,
+          "nit": 0
+        }
+      },
+      "status": "passed",
+      "note": "R1 independent delta audit (2026-12-14, auditor b8639823-668f-452f-915a-cc61bd82146d): 1 new key(s), 25 at parity; 0 blocker/major/minor/nit. Head 1d8823239e32; max cell_len 8 <= maxCells; check.py & ICU render pass."
     }
   ]
 }

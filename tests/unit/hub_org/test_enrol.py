@@ -1,18 +1,18 @@
 """Auto-enrol: new organization items reach this machine without being asked.
 
 Pins the contract in ``hub_org.enrol``: gated by the Radient Team record,
-single-flight, a 60-minute per-org listing floor, only unseen items handed to
+single-flight, independent minute-scale summary floors, only unseen items handed to
 ``pull_all`` with ``on_conflict="adopt-link"`` and no auto-push, ``failed``
 items retried, the setting's off switch, the adopted report recorded for
 ``lop hub org``, and the sign-in hook firing exactly once per login.
-``list_catalogue``/``pull_all`` are stubbed on the module.
+Stub only the remote summaries, local standing and pull results.
 """
 
 from __future__ import annotations
 
 import json
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -33,12 +33,6 @@ class Item:
     local: str = "absent"
 
 
-@dataclass
-class Report:
-    items: list[Any] = field(default_factory=list)
-    adopted: list[dict[str, Any]] = field(default_factory=list)
-
-
 class Hub:
     """Stub catalogue + pull recording every call."""
 
@@ -49,24 +43,31 @@ class Hub:
         self.failed: set[str] = set()
         self.adopted: list[dict[str, Any]] = []
 
-    def list_catalogue(self, _client, tenant, kinds):
-        assert tenant == ORG.tenant_id and tuple(kinds) == enrol.KINDS
+    def list_catalogue(self, _client, tenant, kind):
+        assert tenant == ORG.tenant_id
         self.lists += 1
-        return list(self.items)
+        return [{"id": i.hub_id, "name": i.name} for i in self.items if i.kind == kind]
 
     def pull_all(self, _cm, tenant, **kwargs):
-        self.pulls.append({"tenant": tenant, **kwargs})
-        outcomes = [
-            {
-                "kind": i.kind,
-                "hub_id": i.hub_id,
-                "name": i.name,
-                "outcome": "failed" if i.hub_id in self.failed else "pulled",
-            }
-            for i in self.items
-            if i.hub_id in kwargs["names"]
-        ]
-        return Report(items=outcomes, adopted=list(self.adopted))
+        from local_operator.hub_org.pull import OrgPullReport, PullOutcome
+
+        wanted = kwargs["discovered_items"]
+        self.pulls.append({"tenant": tenant, "names": [i.hub_id for i in wanted], **kwargs})
+        adopted = tuple(a for a in self.adopted if a["kind"] == wanted[0].kind)
+        outcomes = tuple(
+            PullOutcome(
+                i.kind,
+                i.hub_id,
+                i.name,
+                (
+                    "failed"
+                    if i.hub_id in self.failed
+                    else "adopt-linked" if i.local == "conflict" else "pulled"
+                ),
+            )
+            for i in wanted
+        )
+        return OrgPullReport(items=outcomes, adopted=adopted)
 
 
 @pytest.fixture
@@ -90,8 +91,119 @@ def cfg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def _wire(monkeypatch: pytest.MonkeyPatch, hub: Hub) -> None:
-    monkeypatch.setattr(enrol, "list_catalogue", hub.list_catalogue)
+    from local_operator.hub_org import team_catalogue
+
+    monkeypatch.setattr(team_catalogue, "_remote_rows", hub.list_catalogue)
+    monkeypatch.setattr(
+        team_catalogue,
+        "summary_items",
+        lambda _cfg, _rows, kind: [i for i in hub.items if i.kind == kind],
+    )
     monkeypatch.setattr(enrol, "pull_all", hub.pull_all)
+
+
+def test_fast_pass_isolates_kinds_and_retries_unconfirmed_writes(cfg, monkeypatch):
+    from local_operator.hub_org import pull
+
+    class Client:
+        calls: list[str] = []
+
+        def list_org_agents(self, tenant, **kwargs):
+            self.calls.append("agent")
+            raise OSError("temporarily offline")
+
+        def list_org_teams(self, tenant):
+            self.calls.append("team")
+            return []
+
+        def list_org_skills(self, tenant):
+            self.calls.append("skill")
+            return [{"id": k, "name": k} for k in ("omitted", "ok", "removed")]
+
+    client = Client()
+    attempts = []
+
+    def partial(manager, tenant, **kwargs):
+        attempts.append(tenant)
+        return pull.OrgPullReport(items=(pull.PullOutcome("skill", "ok", "ok", "pulled"),))
+
+    el.update_record(cfg, lambda row: row.update(seen={ORG.tenant_id: {"skill": ["removed"]}}))
+    monkeypatch.setattr(el, "person_client", lambda *_: (client, "acct"))
+    monkeypatch.setattr(enrol, "pull_all", partial)
+    enrol.sync_new_teams(cfg)
+    assert sorted(client.calls) == ["agent", "skill", "team"]
+    assert attempts == [ORG.tenant_id]
+    record = _record(cfg)
+    assert set(record["seen"][ORG.tenant_id]["skill"]) == {"ok", "removed"}
+    assert record["skill_pull_retries"][ORG.tenant_id]["omitted"]["after"] > time.time()
+    assert record["agent_catalogue"][ORG.tenant_id]["failures"] == 1
+    enrol.run_boundary(cfg, "timer")
+    assert attempts == [ORG.tenant_id] and len(client.calls) == 3
+
+
+def test_fast_team_list_failure_is_backed_off_then_retried(cfg: Path, monkeypatch) -> None:
+    class Unavailable:
+        calls = 0
+
+        def list_org_teams(self, tenant):
+            assert tenant == ORG.tenant_id
+            self.calls += 1
+            if self.calls == 1:
+                raise OSError("synthetic transport timeout")
+            return []
+
+    client = Unavailable()
+    monkeypatch.setattr(el, "person_client", lambda *_: (client, "acct"))
+    enrol.sync_new_teams(cfg)
+    state = _record(cfg)["team_catalogue"][ORG.tenant_id]
+    assert state["failures"] == 1 and state["next_check"] > time.time() + 60
+    enrol.sync_new_teams(cfg)
+    assert client.calls == 1 and "rows" not in state
+    el.update_record(cfg, lambda r: r["team_catalogue"][ORG.tenant_id].update(next_check=0))
+    enrol.sync_new_teams(cfg)
+    state = _record(cfg)["team_catalogue"][ORG.tenant_id]
+    assert client.calls == 2 and state["rows"] == [] and "failures" not in state
+
+
+@pytest.mark.parametrize("after_failure", ["off", "account", "base", "denied", "not-member"])
+def test_first_sync_clears_pending_on_definitive_loss(
+    cfg: Path, monkeypatch, after_failure
+) -> None:
+    from local_operator.hub_org.settings import TeamSubscription
+
+    el.update_record(cfg, lambda data: data.update(orgs=[]))
+    pref = TeamSubscription(BASE, "acct", ORG.tenant_id)
+    pref.set_selection(cfg, {"team": True, "agent": False, "skill": False})
+    account = "acct"
+
+    class MembershipError(Exception):
+        def __init__(self, status: int) -> None:
+            self.status_code = status
+
+    class Client:
+        requests = 0
+
+        def list_memberships(self) -> list[Any]:
+            self.requests += 1
+            if self.requests == 1:
+                raise MembershipError(503)
+            if after_failure == "denied":
+                raise MembershipError(403)
+            return []
+
+    client = Client()
+    monkeypatch.setattr(el, "person_client", lambda *_: (client, account))
+    assert not enrol.refresh_team_gate(cfg, pref)
+    assert client.requests == 1 and not el.eligible_orgs(cfg)
+    if after_failure == "off":
+        pref.set_enabled(cfg, False)
+    elif after_failure == "account":
+        account = "another-account"
+    elif after_failure == "base":
+        monkeypatch.setattr(el, "_configured_base_url", lambda _: "https://new.example.test/v1")
+    assert enrol.refresh_team_gate(cfg, pref)
+    assert client.requests == (2 if after_failure in ("denied", "not-member") else 1)
+    assert not el.eligible_orgs(cfg)
 
 
 def test_first_enrol_pulls_everything_with_adopt_link(cfg: Path, monkeypatch) -> None:
@@ -100,64 +212,112 @@ def test_first_enrol_pulls_everything_with_adopt_link(cfg: Path, monkeypatch) ->
         {"name": "deploy", "kind": "skill", "hub_id": "s1", "result": "identical", "backup": "/b"}
     ]
     _wire(monkeypatch, hub)
-    enrol.sync_new_items(cfg)
-    (call,) = hub.pulls
-    assert call["names"] == ["a1", "s1"]
-    assert call["on_conflict"] == "adopt-link"
-    # Unattended: never a model merge (design review U1, agent review R4).
-    assert call["allow_llm"] is False
-    assert call["subscribe"] is True and call["auto_push"] is False
+    enrol.sync_new_teams(cfg)
+    assert [call["names"] for call in hub.pulls] == [["a1"], ["s1"]]
+    for call in hub.pulls:
+        assert call["on_conflict"] == "adopt-link"
+        # Unattended: never a model merge (design review U1, agent review R4).
+        assert call["allow_llm"] is False
+        assert call["subscribe"] is False and call["auto_push"] is False
     record = _record(cfg)
     assert record["seen"]["t-1"] == {"agent": ["a1"], "skill": ["s1"]}
     last = enrol.last_enrol(cfg)["t-1"]
     assert last["adopted"] == hub.adopted and last["pulled"] == 1
 
 
+def test_subscribe_is_not_a_category_and_changes_invalidate_pending_work(cfg, monkeypatch):
+    from local_operator.hub_org.settings import TeamSubscription
+
+    pref = TeamSubscription(BASE, "acct", ORG.tenant_id)
+    off = {"agent": False, "team": False, "skill": False, "subscribe": True}
+    pref.set_selection(cfg, off)
+    hub = Hub([Item("agent", "a1", "coder")])
+    _wire(monkeypatch, hub)
+    with monkeypatch.context() as m:
+        m.setattr(el, "person_client", lambda *_: pytest.fail("unexpected token refresh"))
+        enrol.sync_new_teams(cfg)
+        assert enrol.refresh_team_gate(cfg, pref)
+    assert hub.lists == 0
+    enabled = {**off, "agent": True}
+    pref.set_selection(cfg, enabled)
+    enrol.sync_new_teams(cfg)
+    [pull] = hub.pulls
+    monkeypatch.setattr(
+        "local_operator.hub_org.team_catalogue.subscription_is_current", lambda *a, **kw: True
+    )
+    assert pull["subscribe"] and pull["policy_commit_admit"]()
+    pref.set_selection(cfg, {**enabled, "subscribe": False})
+    assert not pull["policy_commit_admit"]() and not pull["admit"]()
+
+
 def test_linked_items_are_left_to_the_runner(cfg: Path, monkeypatch) -> None:
     hub = Hub([Item("agent", "a1", "coder", local="linked")])
     _wire(monkeypatch, hub)
-    enrol.sync_new_items(cfg)
+    enrol.sync_new_teams(cfg)
     assert hub.pulls == []
     assert _record(cfg)["seen"]["t-1"] == {"agent": ["a1"]}
 
 
-def test_floor_skips_a_second_listing_within_the_hour(cfg: Path, monkeypatch) -> None:
+def test_floor_skips_a_second_listing_within_the_minute(cfg: Path, monkeypatch) -> None:
     hub = Hub([Item("agent", "a1", "coder")])
     _wire(monkeypatch, hub)
-    enrol.sync_new_items(cfg)
-    enrol.sync_new_items(cfg)
+    enrol.sync_new_teams(cfg)
+    enrol.sync_new_teams(cfg)
+    assert hub.lists == 3  # each kind only once
+    due = _record(cfg)["agent_catalogue"]["t-1"]["next_check"]
+    assert time.time() < due <= time.time() + 66
+
+
+def test_enabling_skills_catches_up_even_with_a_recent_healthy_list(cfg, monkeypatch):
+    from local_operator.hub_org.settings import TeamSubscription
+
+    pref = TeamSubscription(BASE, "acct", ORG.tenant_id)
+    enabled = {"skill": True, "team": False, "agent": False}
+    pref.set_selection(cfg, enabled)
+    hub = Hub([])
+    _wire(monkeypatch, hub)
+    enrol.sync_new_teams(cfg)
     assert hub.lists == 1
-    due = _record(cfg)["next_catalogue_at"]["t-1"]
-    assert due >= time.time() + enrol.CATALOGUE_FLOOR_SECONDS - 60
+    pref.set_selection(cfg, {**enabled, "skill": False})
+    hub.items.append(Item("skill", "s9", "delivery"))
+    assert pref.set_selection(cfg, enabled)
+    enrol.sync_new_teams(cfg)
+    assert [p["names"] for p in hub.pulls] == [["s9"]]
+    assert hub.lists == 2
 
 
 def test_new_id_after_the_floor_is_the_only_one_pulled(cfg: Path, monkeypatch) -> None:
     hub = Hub([Item("agent", "a1", "coder")])
     _wire(monkeypatch, hub)
-    enrol.sync_new_items(cfg)
-    hub.items.append(Item("team", "t9", "lopdev"))
+    enrol.sync_new_teams(cfg)
+    hub.items.append(Item("skill", "s9", "delivery"))
 
     def _elapse(data):
-        data["next_catalogue_at"]["t-1"] = time.time() - 1
+        data["skill_catalogue"]["t-1"]["next_check"] = time.time() - 1
 
     el.update_record(cfg, _elapse)
-    enrol.sync_new_items(cfg)
-    assert [p["names"] for p in hub.pulls] == [["a1"], ["t9"]]
+    enrol.sync_new_teams(cfg)
+    assert [p["names"] for p in hub.pulls] == [["a1"], ["s9"]]
 
 
 def test_failed_item_is_retried_next_floor(cfg: Path, monkeypatch) -> None:
     hub = Hub([Item("agent", "a1", "coder"), Item("agent", "a2", "qa")])
     hub.failed = {"a2"}
     _wire(monkeypatch, hub)
-    enrol.sync_new_items(cfg)
+    enrol.sync_new_teams(cfg)
     assert _record(cfg)["seen"]["t-1"] == {"agent": ["a1"]}
+    hub.failed.clear()
+    el.update_record(cfg, lambda data: data["agent_pull_retries"]["t-1"]["a2"].update(after=0))
+    enrol.sync_new_teams(cfg)
+    assert [call["names"] for call in hub.pulls] == [["a1", "a2"], ["a2"]]
+    assert _record(cfg)["seen"]["t-1"] == {"agent": ["a1", "a2"]}
 
 
 def test_lock_loser_skips(cfg: Path, monkeypatch) -> None:
     hub = Hub([Item("agent", "a1", "coder")])
     _wire(monkeypatch, hub)
     with el.refresh_lock(cfg):
-        enrol.sync_new_items(cfg)
+        enrol.sync_new_teams(cfg)
     assert hub.lists == 0 and hub.pulls == []
 
 
@@ -165,7 +325,7 @@ def test_ineligible_does_nothing(tmp_path: Path, monkeypatch) -> None:
     el.reset_memo()
     hub = Hub([Item("agent", "a1", "coder")])
     _wire(monkeypatch, hub)
-    enrol.sync_new_items(tmp_path)
+    enrol.sync_new_teams(tmp_path)
     assert hub.lists == 0
 
 
@@ -198,7 +358,7 @@ def test_team_plan_required_closes_the_gate(cfg: Path, monkeypatch) -> None:
     hub.list_catalogue = refuse  # type: ignore[assignment]
     _wire(monkeypatch, hub)
     monkeypatch.setattr(el, "_fetch_memberships", lambda *_: ("acct", []))
-    enrol.sync_new_items(cfg)
+    enrol.sync_new_teams(cfg)
     assert el.is_eligible(cfg) is False
 
 
@@ -214,6 +374,122 @@ def test_background_boundary_runs_on_a_thread(cfg: Path, monkeypatch) -> None:
     assert thread is not None
     thread.join(5)
     assert seen == ["daemon-start"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "proxy_rotated",
+        "wrong_account",
+        "destination",
+        "queued_switch",
+        "switch",
+        "refused",
+        "outage",
+        "not_member",
+    ],
+)
+def test_activation_hint_cannot_admit_a_team(cfg: Path, monkeypatch, case: str) -> None:
+    from contextlib import nullcontext
+
+    from local_operator.providers.auth_store import AuthStore
+
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
+    store = AuthStore(db_path=cfg / "auth.db")
+    seen = []
+
+    class Client:
+        def list_memberships(self):
+            seen.append("GET")
+            if case == "switch":
+                store.observe_desktop_login("radient", "synthetic-b", "b")
+            if case in {"outage", "refused"}:
+
+                class Unavailable(Exception):
+                    status_code = 503 if case == "outage" else 403
+
+                raise Unavailable()
+            if case == "not_member":
+                return []
+            return [
+                dict(tenant_id="t-1", role="member", status="active", plan={"status": "active"})
+            ]
+
+    monkeypatch.setattr(el, "person_client", lambda *_: (Client(), "a"))
+    monkeypatch.setattr(enrol, "refresh_team_tools", lambda *_, **kw: seen.append("tools"))
+    monkeypatch.setattr(enrol, "sync_new_teams", lambda *_: seen.append("sync"))
+    try:
+        for account in ("a", "b"):
+            store.upsert_credential(
+                "radient",
+                {
+                    "type": "oauth",
+                    "account_id": account,
+                    "access": f"synthetic-{account}",
+                    "expires": int(time.time() * 1000) + 3_600_000,
+                },
+            )
+        store.observe_desktop_login("radient", "synthetic-a", "a")
+        before = el.record_path(cfg).read_bytes()
+        with el.refresh_lock(cfg) if case == "queued_switch" else nullcontext():
+            thread = enrol.on_desktop_team_change(
+                cfg,
+                store,
+                base=BASE + "/other" if case == "destination" else BASE,
+                tenants={ORG.tenant_id},
+                boundary="team-trial",
+                account_id="b" if case == "wrong_account" else "a",
+                bearer="synthetic-b" if case == "proxy_rotated" else "synthetic-a",
+            )
+            if case == "queued_switch":
+                assert thread is not None
+                store.observe_desktop_login("radient", "synthetic-b", "b")
+        if thread is not None:
+            thread.join(5)
+            assert not thread.is_alive()
+        if case in {"proxy_rotated", "wrong_account", "destination", "queued_switch"}:
+            assert seen == []
+        else:
+            assert seen == ["GET"]
+        if case in {"refused", "outage", "not_member"}:
+            # The old person's Team cannot survive a failed switch to A.
+            assert not el.eligible_orgs(cfg)
+            assert _record(cfg)["account_id"] == "a"
+        else:
+            assert el.record_path(cfg).read_bytes() == before
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("change", ["row", "account", "approval", "verdict", "resolver"])
+def test_team_status_admission_is_pinned_across_resolution_and_return(cfg, monkeypatch, change):
+    from types import SimpleNamespace
+
+    row = SimpleNamespace(id=7, created_at=123, data={"account_id": "acct"})
+    store = SimpleNamespace(
+        db_path=cfg / "auth.db", current_local_oauth_credential=lambda *a, **kw: row
+    )
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
+    read = el.TeamRead.capture(el.DesktopLogin.capture(store, BASE))
+    assert read is not None and read.current() and read.client() is not None
+    if change == "row":
+        row.created_at += 1  # same visible account, replacement OAuth row
+    elif change == "account":
+        row.data["account_id"] = "other"
+    elif change == "approval":
+        monkeypatch.delenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE")
+    elif change == "verdict":
+        el.update_record(cfg, lambda d: d.update(checked_at=read.checked_at + 1))
+    else:
+
+        def moved(*_):
+            row.id += 1
+            return object(), "acct"
+
+        monkeypatch.setattr(el, "person_client", moved)
+    with pytest.raises(PermissionError):
+        read.client()
+    assert not read.current()
 
 
 def test_radient_sign_in_fires_the_boundary_once_and_logout_clears(
@@ -275,7 +551,7 @@ def test_cli_login_waits_for_the_gate_refresh_only(tmp_path: Path, monkeypatch) 
     monkeypatch.setattr(el, "refresh", lambda *a, **k: order.append("refresh") or [ORG])
     monkeypatch.setattr(enrol, "auto_enrol_enabled", lambda _c: True)
     monkeypatch.setattr(
-        enrol, "sync_new_items", lambda *_a: (order.append("enrol"), release_enrol.wait(5))
+        enrol, "sync_new_teams", lambda *_a: (order.append("enrol"), release_enrol.wait(5))
     )
     store = AuthStore(db_path=tmp_path / "auth.db")
     try:

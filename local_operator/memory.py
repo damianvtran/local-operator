@@ -17,6 +17,7 @@ import functools
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -115,24 +116,27 @@ def legacy_log_note(count: int) -> str:
     )
 
 
-#: Token caps per scope. One authority: the write gate (``_quota``), the move
-#: destination check, the warning state and inventory/status all read these, so
-#: a reported headroom cannot disagree with the number a write is refused on.
-#: Global is the shared bank everyone reads; every other scope is per-owner.
-#: Deliberately still 16,000. The global bank filled to 99% with MISROUTED work
-#: state (fixed by session-default routing and `lop memory triage`, which takes the
-#: live bank to ~9.5k), not with demand. A raise is deferred, not rejected: the
-#: RECEIVER enforces the sender's quota on apply (``apply_ops`` -> ``_quota``), so a
-#: sender with a bigger cap would make every un-updated peer refuse the batch that
-#: crosses 16,000 and stall its whole stream behind it. Raise it only once receivers
-#: stop enforcing the sender's quota on apply, or once the fleet has updated.
-GLOBAL_TOKENS = 16000
+#: Token caps per scope in CONTENT tokens (``fact_tokens``). One authority:
+#: the write gate (``_quota``), the move destination check, the warning state
+#: and inventory/status all read these, so a reported headroom cannot disagree
+#: with the number a write is refused on. Global is the shared bank everyone
+#: reads; every other scope is per-owner.
+#:
+#: Replicated peer sync (``apply_ops(origins=...)``) no longer enforces token
+#: quotas on ingress (``memory-quota-v2``), preventing dual-95% sync deadlocks
+#: and mixed-cap stalls; local writes still enforce these caps strictly.
+GLOBAL_TOKENS = 24000
 OWNER_TOKENS = 50000
 #: Percent thresholds that warn ONCE on the write that crosses them, highest
 #: first: a write jumping straight past both reports the endangering one.
 WARNING_THRESHOLDS = (90, 80)
-RECALL_TOKENS = 1200
-RECALL_HARD_TOKENS = 2000
+RECALL_TOKENS = 1600
+RECALL_HARD_TOKENS = 3200
+#: Minimum age before an automatic capture-lifecycle tombstone may be garbage-
+#: collected by journal compaction. Strictly greater than ``2 * CAPTURE_TTL_S``
+#: (28d) so any late-arriving capture put from an offline peer is guaranteed
+#: past its deadline and dropped on arrival in ``apply_ops`` (zero resurrection).
+TOMBSTONE_GC_AGE_S = 30 * 86400
 #: Hard cap on the main database file, enforced as ``max_page_count`` in
 #: :meth:`MemoryStore.connection`. Reaching it makes SQLite refuse a write with
 #: SQLITE_FULL instead of growing the file. This is a SEPARATE budget from the
@@ -294,6 +298,32 @@ _PUBLIC_ID_CONTEXT = re.compile(
 # generic status prose must still fail closed. Keep it separate from ID vocabulary,
 # which intentionally accepts other hex lengths (session IDs, checksums, etc.).
 _MERGED_COMMIT_CONTEXT = re.compile(r"\bmerged(?:\s{1,3}as)?\s{1,3}[`\"']?\Z", re.I)
+# Work notes also cite revisions without the word "commit". These are complete
+# phrases, NOT extra public field names ("source", "base", ...). A reference
+# starts a prose token, not a URL segment/query or assignment, and must end as
+# one too. In particular, '-' and '_' delimit _HEX_RUN but can continue a key.
+_REF_START = r"(?<!\S)[(\"'`<\[]*"
+_REF_END = re.compile(r"[\])>\"'`]*[.,;:]?(?=\s|\Z)")
+_REVISION_PREFIX = re.compile(
+    _REF_START
+    + r"(?:head(?: [0-9a-f]{40}, base)?|[#!][0-9]+ (?:merged(?: into origin/main)?|pushed) at) \Z",
+    re.I | re.ASCII,
+)
+# Each of these needs BOTH sides. The MR and its source must share the
+# secret check's bounded clause, and `source` itself must start a word of prose.
+_REVISION_PHRASES = tuple(
+    (re.compile(_REF_START + prefix + r" \Z", re.I | re.ASCII), suffix)
+    for prefix, suffix in (
+        (r"verified #[0-9]+", " patch"),
+        (r"remediation", " pushed"),
+        (r"![0-9]+(?=[ ,]).* source", ", merged"),
+    )
+)
+# Only the observed 32-lowerhex members of the Team Bridge id families
+# (team_bridge/types.py), or an exact Notion page locator. No generic /p/ rule.
+_PAGE_OR_BRIDGE_PREFIX = re.compile(
+    _REF_START + r"(?:bcv_|bcmsg_|Notion |https://app\.notion\.com/p/)\Z"
+)
 _SECRET_NAME_CONTEXT = re.compile(
     r"(?<![A-Za-z0-9])"
     r"(?:secret|token|passw(?:or)?d|pwd|passphrase|api[\s_-]?key|access[\s_-]?key"
@@ -636,6 +666,12 @@ _DATED_WORK_LOG = re.compile(
     + r"[\s\S]{0,200}?\b\d{4}-\d{2}-\d{2}\b",
     re.I,
 )
+# Exact twin of ``_SESSION_SELF_REF`` for ephemeral scratchpad document handles
+# (12-hex id containing at least one a-f letter so plain 12-digit numbers store).
+_SCRATCHPAD_REF = re.compile(r"\bscratchpad\s+(?=[0-9a-f]*[a-f])[0-9a-f]{12}\b", re.I)
+# Numbered execution-lane incident notes ("Lane5 evidence loss #2", "lane 3 blocker");
+# requiring an attached digit keeps street names ("Miikan Lane") and prose ("other lanes") safe.
+_LANE_INCIDENT = re.compile(r"\blane\s*\d+\b[^.\n]{0,40}\b(?:evidence\s+loss|blocker|wip)\b", re.I)
 
 #: The closed vocabulary a refusal reports, one row per SHAPE. Splitting them is what
 #: lets a refusal name the shape that matched (`session-todo`, `hold-branch`) instead
@@ -656,6 +692,8 @@ _WORK_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("session-self-reference", _SESSION_SELF_REF),
     ("goal-statement", _GOAL_STATEMENT),
     ("dated-work-log", _DATED_WORK_LOG),
+    ("scratchpad-ref", _SCRATCHPAD_REF),
+    ("lane-incident", _LANE_INCIDENT),
 )
 
 
@@ -764,8 +802,53 @@ def _mixed_token(chunk: str) -> bool:
     return False
 
 
+def _work_reference(text: str, start: int, end: int, clause_start: int) -> bool:
+    """Only the run adjacent to a known locator, within this same clause."""
+    if end - start not in (32, 40) or not _REF_END.match(text, end):
+        return False
+    if end - start == 32:
+        return (
+            text[start:end] == text[start:end].lower()
+            and _PAGE_OR_BRIDGE_PREFIX.search(text, clause_start, start) is not None
+        )
+    if _REVISION_PREFIX.search(text, clause_start, start):
+        return True
+    # Without the other half of the phrase these labels are ambiguous.
+    return any(
+        text.startswith(suffix, end)
+        and _REF_END.match(text, end + len(suffix))
+        and prefix.search(text, clause_start, start)
+        for prefix, suffix in _REVISION_PHRASES
+    )
+
+
+def _literal_reference_starts(original: str) -> set[int]:
+    """Map literal references to folded offsets, not vice versa.
+
+    Folding may expose a secret name, but must not *mint* a trusted host, bridge
+    prefix or hex run from lookalikes or invisible characters. Fold the gaps once,
+    so unrelated Unicode (including length-changing ellipses) is harmless.
+    """
+    starts: set[int] = set()
+    previous = offset = 0
+    for match in _HEX_RUN.finditer(original):
+        start, end = match.span()
+        if _work_reference(original, start, end, max(0, start - _CLAUSE_LOOKBACK)):
+            offset += len(_fold(original[previous:start]))
+            starts.add(offset)
+            previous = end
+            offset += end - start
+    return starts
+
+
 def _opaque_verdict(
-    text: str, start: int, end: int, field: str | None, *, hex_run: bool = True
+    text: str,
+    start: int,
+    end: int,
+    field: str | None,
+    *,
+    hex_run: bool = True,
+    literal: bool = True,
 ) -> str | None:
     """Classify the opaque run ``text[start:end]``: None = identifier/locator, else a kind.
 
@@ -786,6 +869,8 @@ def _opaque_verdict(
         if end - start in (40, 64) and _MERGED_COMMIT_CONTEXT.search(before):
             # Secret-name priority above and vendor/JWT/PEM/bearer checks in the
             # shared shape table still win, even inside this public syntax.
+            return None
+        if literal and _work_reference(text, start, end, start - len(clause)):
             return None
         if _ATTACHMENT_SUFFIX.match(text, end) and _LOCAL_ATTACHMENT_PREFIX.search(
             text[max(0, start - 512) : start]
@@ -818,7 +903,7 @@ def _opaque_verdict(
 
 
 def _rule_spans(
-    text: str, field: str | None = None, *, opaque: bool = True
+    text: str, field: str | None = None, *, opaque: bool = True, original: str | None = None
 ) -> list[tuple[str, int, int]]:
     """``(kind, start, end)`` for every memory-specific sensitive shape in FOLDED text.
 
@@ -857,13 +942,20 @@ def _rule_spans(
     if not opaque:
         return spans
     view = text
+    literal = _literal_reference_starts(original) if original is not None else None
     for match in _HEX_RUN.finditer(view):
         # A key or digest drawn at random uses most of the 16 hex digits (two or fewer
         # distinct in 32 draws has probability < 1e-30); a run like ``aaaa…`` or
         # ``0101…`` is padding or a placeholder, not a credential.
         if len(set(match.group().lower())) < 3:
             continue
-        verdict = _opaque_verdict(view, match.start(), match.end(), field)
+        verdict = _opaque_verdict(
+            view,
+            match.start(),
+            match.end(),
+            field,
+            literal=literal is None or match.start() in literal,
+        )
         if verdict:
             spans.append(("opaque-hex" if verdict == "opaque" else verdict, *match.span()))
     for match in _B64_RUN.finditer(view):
@@ -912,6 +1004,12 @@ def sensitive_spans(
     headers, ``name=value`` credential assignments...) is the ONE secret detector this
     reuses; its labels are reported verbatim. Memory adds PII and opaque-run rules.
     """
+    return _sensitive_spans(text, field=field, opaque=opaque)
+
+
+def _sensitive_spans(
+    text: str, *, field: str | None, opaque: bool, first_only: bool = False
+) -> list[SensitiveSpan]:
     from local_operator.redaction_shapes import scrub_shapes_with_hits
 
     found: list[SensitiveSpan] = []
@@ -932,17 +1030,23 @@ def sensitive_spans(
             )
         else:
             found.append(SensitiveSpan(field, hit.label, None, None, False))
+        if first_only:
+            return found
     folded = _fold(text)
     if folded != text:
         for label in match_shape_names(folded):
             if label not in seen:
                 found.append(SensitiveSpan(field, label, None, None, False))
+                if first_only:
+                    return found
     exact = folded == text
     shared: list[tuple[int, int]] = []
     for span in found:
         if span.start is not None and span.end is not None:
             shared.append((span.start, span.end))
-    for kind, start, end in _rule_spans(folded, field, opaque=opaque):
+    for kind, start, end in _rule_spans(
+        folded, field, opaque=opaque, original=None if exact else text
+    ):
         if exact and any(a <= start and end <= b for a, b in shared):
             continue  # one span, one report: the first (most specific) label wins
         if exact:
@@ -950,6 +1054,8 @@ def sensitive_spans(
             shared.append((start, end))
         else:
             found.append(SensitiveSpan(field, kind, None, None, False))
+        if first_only:
+            return found
     return found
 
 
@@ -1123,11 +1229,30 @@ def guard_spelling(text: str, field: str | None = None) -> None:
     _guard_string(text, field, opaque=False)
 
 
+def guard_claude_project_passage(body: str) -> None:
+    """Privacy-check a Claude project passage before allocating it to facts.
+
+    The intact source is not a storable field; its eventual chunks must still
+    satisfy normal field and fact validation. Check both spellings here so a
+    quota boundary cannot hide a sensitive shape spanning multiple words.
+    """
+    # An omitted import only reports a count. Don't collect and de-duplicate
+    # every match in a source passage that can be much larger than a field.
+    _guard_string_privacy(body, "body", opaque=True, first_only=True)
+    _guard_string_privacy(_dump(body), "body", opaque=False, first_only=True)
+
+
 def _guard_string(value: str, field: str | None, *, opaque: bool) -> None:
     if len(value.encode("utf-8")) > ITEM_BYTES:
         raise MemoryError("Memory field exceeds the 8192-byte cap; split into atomic facts.")
+    _guard_string_privacy(value, field, opaque=opaque)
+
+
+def _guard_string_privacy(
+    value: str, field: str | None, *, opaque: bool, first_only: bool = False
+) -> None:
     folded = _fold(value)
-    spans = sensitive_spans(value, field=field, opaque=opaque)
+    spans = _sensitive_spans(value, field=field, opaque=opaque, first_only=first_only)
     if spans:
         raise SensitiveValueError(spans)
     # Check path-like tokens, not the complete prose (which can contain a
@@ -1185,7 +1310,19 @@ def _is_attachment_reference(word: str, rule: str) -> bool:
     if not _ATTACHMENT_BLOB.match(path.name):
         return False
     store = attachments_dir()
-    return any(str(path.parent) == str(root) for root in {str(store), os.path.realpath(store)})
+    if any(str(path.parent) == str(root) for root in {str(store), os.path.realpath(store)}):
+        return True
+    # Cross-host attachment reference (e.g. macOS <-> Linux): allow direct children
+    # of ``.../.local-operator/attachments/<digest>.<ext>`` provided no other
+    # sensitive ancestor or nested ``.local-operator`` sits above it.
+    parts = [part.casefold() for part in path.parent.parts if part not in ("/", "\\", "")]
+    if (
+        len(parts) >= 2
+        and tuple(parts[-2:]) == (".local-operator", "attachments")
+        and parts.count(".local-operator") == 1
+    ):
+        return not is_sensitive(path.parent.parent.parent / "x")
+    return False
 
 
 def origin_label(fact: dict[str, Any]) -> str:
@@ -1249,6 +1386,107 @@ def suggestion_block(lines: str) -> str:
     return SUGGESTION_BLOCK_HEADER + lines + SUGGESTION_BLOCK_CLOSING
 
 
+#: Month abbreviations/names recognized inside attribution parentheticals.
+_SUGGESTION_MONTH_RE = (
+    r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+    r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+)
+#: Date or explicit attribution cue required inside ``<Name> (...):`` parentheticals
+#: so genuine topic qualifiers like ``Minerva (prod-2):``, ``Postgres (staging):``,
+#: ``Passport (Canadian):``, or ``Docker (macOS):`` are never stripped.
+_SUGGESTION_PAREN_CUE = (
+    r"(?:\d{4}-\d{2}-\d{2}"
+    rf"|\b{_SUGGESTION_MONTH_RE}\s+\d{{1,2}}\b"
+    rf"|\b\d{{1,2}}\s+{_SUGGESTION_MONTH_RE}\b"
+    r"|\b(?:ask\s+\S|relayed|confirmed|learned|verified|operator|standing|answer)\b)"
+)
+#: Optional date or parenthetical metadata permitted after meta-preamble keywords
+#: (never unconstrained prose like ``User preference on coffee:`` or ``User note about Elara:``).
+_SUGGESTION_META_QUAL = r"(?:\s+(?:on\s+)?\d{4}-\d{2}-\d{2})?(?:\s*\([^)]{1,60}\))?"
+#: Verbose attribution/date/meta preambles that crowd out the actual fact in
+#: ``<memory_suggestions>`` titles (e.g. ``Operator decision (2026-11-15, ...): ``,
+#: ``Damian (2026-11-23, ask a-073d): ``, ``Standing permission (Damian, 2026-11-13): ``,
+#: ``2026-10-24: ``). Genuine topic prefixes stay untouched.
+_SUGGESTION_PREAMBLE_RE = re.compile(
+    r"^(?:"
+    r"\[?\d{4}-\d{2}-\d{2}\]?(?:\s*\([^)]{1,50}\))?"
+    r"|(?:operator|user)\s+(?:standing\s+)?(?:decision|directive|requirement|instruction|"
+    r"rule|preference|policy|note|ruling|permission|feedback)\b"
+    + _SUGGESTION_META_QUAL
+    + r"|standing\s+(?:permission|directive|rule|instruction|policy|decision)\b"
+    + _SUGGESTION_META_QUAL
+    + r"|(?:ruling|lesson(?:\s+learned)?)\b"
+    + _SUGGESTION_META_QUAL
+    + r"|(?-i:[A-Z][a-z]{1,20})\s*\((?=[^)]*"
+    + _SUGGESTION_PAREN_CUE
+    + r")[^)]{2,60}\)"
+    r")\s*:\s*",
+    re.I,
+)
+
+
+def _strip_suggestion_preamble(text: str) -> str | None:
+    """Return post-colon substance if ``text`` opens with a verbose preamble (<90 chars)."""
+    match = _SUGGESTION_PREAMBLE_RE.match(text)
+    if match is not None and match.group(0).rfind(":") < 90:
+        return text[match.end() :].strip()
+    return None
+
+
+def _clip_preview(text: str, limit: int) -> str:
+    """Clip suggestion preview text cleanly on a word boundary within ``limit`` chars."""
+    if len(text) <= limit:
+        return text
+    clipped = text[: limit - 1].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    if len(clipped) < limit // 2:
+        clipped = text[: limit - 1].rstrip()
+    return clipped + "…"
+
+
+def _suggestion_preview(title: str, body: str) -> str:
+    """Render an informative suggestion preview without mutating stored titles.
+
+    Stored titles stay untouched (preserving write-time content-token deduplication
+    when ``body`` starts with ``title`` and improving already-stored facts). Three
+    cases:
+    1. Verbose attribution/date/meta preamble ending in ``:`` within the first 90
+       chars -> surface the substantive post-colon text from ``body`` (<=96 chars).
+    2. Short distinct label (<32 chars, not already a prefix of ``body``) -> pair
+       ``"{title} — {snippet}"`` (<=100 chars, stripping any verbose preamble from
+       ``body`` first) so the agent sees the fact content.
+    3. Otherwise return whitespace-normalized ``clean_title`` (collapsing raw
+       Unicode line separators like ``\\u2028``/``\\u2029`` before ``ensure_ascii=False``).
+    """
+    clean_title = " ".join(title.split()).strip()
+    clean_body = " ".join(body.split()).strip()
+    title_after = _strip_suggestion_preamble(clean_title)
+    if title_after is not None:
+        body_after = _strip_suggestion_preamble(clean_body)
+        if body_after is not None:
+            substantive = body_after
+        elif clean_body:
+            substantive = clean_body
+        else:
+            substantive = title_after
+        if not substantive:
+            substantive = title_after
+        if substantive:
+            return _clip_preview(substantive, 96)
+        return clean_title
+    if (
+        clean_title
+        and len(clean_title) < 32
+        and clean_body
+        and not clean_body.lower().startswith(clean_title.lower())
+    ):
+        body_after = _strip_suggestion_preamble(clean_body)
+        snippet = body_after if body_after else clean_body
+        if not snippet.lower().startswith(clean_title.lower()):
+            return _clip_preview(f"{clean_title} — {snippet}", 100)
+        return _clip_preview(snippet, 100)
+    return clean_title
+
+
 def suggest_line(item: Mapping[str, Any]) -> str:
     """The single rendered line a suggestion actually costs on the wire.
 
@@ -1261,7 +1499,9 @@ def suggest_line(item: Mapping[str, Any]) -> str:
     silently crowded out the third relevant fact in every measured fixture.
     """
     captured = " (captured)" if item["status"] == "candidate" else ""
-    return f"- memory://{item['scope']}/{item['id']}: {json.dumps(item['title'])}{captured}\n"
+    label = item.get("preview") or item["title"]
+    encoded = json.dumps(label, ensure_ascii=False)
+    return f"- memory://{item['scope']}/{item['id']}: {encoded}{captured}\n"
 
 
 def _suggestion_key(fact: Mapping[str, Any]) -> str:
@@ -1330,6 +1570,74 @@ def is_expiry_tombstone(op: dict[str, Any]) -> bool:
         and op.get("op_id")
         == expiry_tombstone_id(op["entity_id"], op["parents"][0], op["origin_device"])
     )
+
+
+def session_deleted_tombstone_id(entity: str, parent: str, origin: str) -> str:
+    """The op id a session-deleted capture tombstone carries (wire-compatible, self-proving)."""
+    return hashlib.sha256(
+        f"capture-session-deleted|{entity}|{parent}|{origin}".encode()
+    ).hexdigest()
+
+
+def is_session_deleted_tombstone(op: dict[str, Any]) -> bool:
+    """Whether ``op`` is a tombstone written for a deleted session's unreviewed captures."""
+    return (
+        op.get("kind") == "tombstone"
+        and len(op.get("parents") or []) == 1
+        and op.get("op_id")
+        == session_deleted_tombstone_id(op["entity_id"], op["parents"][0], op["origin_device"])
+    )
+
+
+_SHA64_RE = re.compile(r"^[0-9a-f]{64}\Z")
+
+
+def is_eviction_tombstone(op: dict[str, Any]) -> bool:
+    """Whether ``op`` is a capture-budget eviction tombstone from ``memory_capture._evict``.
+
+    Deliberate forgets mint a UUIDv7 ``op_id`` (36 chars with hyphens), promoted
+    session tombstones carry >=2 parents, and expiry/session-deleted tombstones
+    carry their own self-proving hashes. A 1-parent session tombstone whose
+    ``entity_id`` and ``op_id`` are both 64-hex and is neither expiry nor
+    session-deleted is an eviction tombstone.
+    """
+    return (
+        op.get("kind") == "tombstone"
+        and op.get("scope") == "session"
+        and len(op.get("parents") or []) == 1
+        and bool(_SHA64_RE.match(str(op.get("entity_id") or "")))
+        and bool(_SHA64_RE.match(str(op.get("op_id") or "")))
+        and not is_expiry_tombstone(op)
+        and not is_session_deleted_tombstone(op)
+    )
+
+
+def _is_gc_eligible_tombstone(op: dict[str, Any], now: float) -> bool:
+    """Whether ``op`` is an aged capture-lifecycle tombstone safe to drop in ``compact()``.
+
+    CRDT safety invariant: ONLY self-proving single-parent session capture-
+    lifecycle tombstones (``is_expiry_tombstone``, ``is_session_deleted_tombstone``,
+    or ``is_eviction_tombstone``) aged at least ``TOMBSTONE_GC_AGE_S``
+    (30d > 2 * CAPTURE_TTL_S). Deliberate UUID forgets (including forgets on
+    edited captures or promoted 64-hex session entities), move tombstones
+    (2 parents), promoted tombstones (>=2 parents), and global/team/agent
+    tombstones are NEVER eligible.
+    """
+    if (
+        op.get("scope") != "session"
+        or op.get("kind") != "tombstone"
+        or len(op.get("parents") or []) != 1
+    ):
+        return False
+    hlc = op.get("hlc")
+    if not isinstance(hlc, list) or not hlc or hlc[0] > (now - TOMBSTONE_GC_AGE_S) * 1000.0:
+        return False
+    return is_expiry_tombstone(op) or is_session_deleted_tombstone(op) or is_eviction_tombstone(op)
+
+
+def _expiry_successor(op: dict[str, Any]) -> str:
+    """Chained re-capture entity id linked from an expiry tombstone (``memory_capture.persist``)."""
+    return hashlib.sha256(f"{op['entity_id']}|{op['op_id']}".encode()).hexdigest()
 
 
 def _id() -> str:
@@ -1476,14 +1784,13 @@ def validate_fact(raw: Any) -> dict[str, Any]:
     # so the envelope (source, timestamps, status keys) is never charged to them;
     # wire BYTES are what storage, the session export and the mesh carry. Each
     # refusal names its bound and the overage — counts only, so it stays value-free.
-    # A title that merely repeats the body's opening (the plain-text tool derives it
-    # from the first line) adds no content, so it is not charged a second time:
-    # otherwise a single-line store paid ~27 tokens for its own first 100 characters.
-    title = "" if fact["body"].lstrip().startswith(fact["title"].strip()) else fact["title"]
-    # Empty parts are dropped before joining: each would add a separator token,
-    # and a text measured at exactly the limit must not be refused at limit + 2.
-    parts = [title, fact["body"], fact["subject"], *fact["tags"], *fact["aliases"]]
-    content = count_text_tokens("\n".join(part for part in parts if part))
+    content = fact_content_tokens(
+        fact["title"],
+        fact["body"],
+        subject=fact["subject"],
+        tags=fact["tags"],
+        aliases=fact["aliases"],
+    )
     if content > ITEM_TOKENS:
         raise MemoryError(
             f"Memory item is {content} content tokens; the limit is {ITEM_TOKENS} "
@@ -1496,6 +1803,34 @@ def validate_fact(raw: Any) -> dict[str, Any]:
             f"({size - ITEM_BYTES} over). Split it into atomic facts or shorten it."
         )
     return fact
+
+
+def fact_content_tokens(
+    title: str,
+    body: str,
+    *,
+    subject: str = "",
+    tags: Iterable[str] = (),
+    aliases: Iterable[str] = (),
+) -> int:
+    """Use the bank's content budget when preparing or validating a fact."""
+    # A title derived from the first line is not additional content. Empty
+    # parts are not charged separator tokens either.
+    title = "" if body.lstrip().startswith(title.strip()) else title
+    return count_text_tokens(
+        "\n".join(part for part in (title, body, subject, *tags, *aliases) if part)
+    )
+
+
+def fact_tokens(fact: Mapping[str, Any]) -> int:
+    """Content-token quota charge for a fact mapping (one authority with ``validate_fact``)."""
+    return fact_content_tokens(
+        str(fact.get("title") or ""),
+        str(fact.get("body") or ""),
+        subject=str(fact.get("subject") or ""),
+        tags=fact.get("tags") or (),
+        aliases=fact.get("aliases") or (),
+    )
 
 
 def validate_op(op: Any, *, allow_redacted: bool = False) -> dict[str, Any]:
@@ -1773,6 +2108,7 @@ class MemoryStore:
             db.execute("PRAGMA wal_autocheckpoint=64")
             db.execute(f"PRAGMA max_page_count={MAX_DB_BYTES // CAP_PAGE_SIZE}")
             db.executescript(_SCHEMA)
+            self._ensure_content_tokens(db)
         except sqlite3.Error as exc:
             db.close()
             if created:
@@ -1796,6 +2132,59 @@ class MemoryStore:
             raise
         finally:
             db.close()
+
+    _TOKEN_ACCOUNTING_KEY = "token_accounting"
+    _TOKEN_ACCOUNTING_VERSION = "content-v1"
+
+    @classmethod
+    def _ensure_content_tokens(cls, db: sqlite3.Connection) -> None:
+        """One-time, idempotent migration of ``current.tokens`` from wire to content tokens.
+
+        Fast path is one PK lookup with zero writes once stamped. On an older
+        store, recomputes ``current.tokens`` inside ``BEGIN IMMEDIATE`` (re-checking
+        after acquiring the write lock), clears stale ``quota-warn:%`` watermarks so
+        80%/90% crossings re-arm accurately after the downward drop, and stamps
+        ``token_accounting='content-v1'``. If the store is already at its byte cap
+        (SQLITE_FULL), rolls back and defers migration until space is reclaimed so
+        recovery commands (``status``, ``compact``, ``forget``) are never blocked.
+        """
+        row = db.execute(
+            "SELECT value FROM meta WHERE key=?", (cls._TOKEN_ACCOUNTING_KEY,)
+        ).fetchone()
+        if row and row[0] == cls._TOKEN_ACCOUNTING_VERSION:
+            return
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT value FROM meta WHERE key=?", (cls._TOKEN_ACCOUNTING_KEY,)
+            ).fetchone()
+            if row and row[0] == cls._TOKEN_ACCOUNTING_VERSION:
+                db.rollback()
+                return
+            updates = [
+                (fact_tokens(json.loads(fact_json)), entity_id)
+                for entity_id, fact_json in db.execute(
+                    "SELECT entity_id, fact FROM current"
+                ).fetchall()
+            ]
+            if updates:
+                db.executemany("UPDATE current SET tokens=? WHERE entity_id=?", updates)
+            db.execute("DELETE FROM meta WHERE key LIKE 'quota-warn:%'")
+            db.execute(
+                "INSERT OR REPLACE INTO meta VALUES (?,?)",
+                (cls._TOKEN_ACCOUNTING_KEY, cls._TOKEN_ACCOUNTING_VERSION),
+            )
+            db.commit()
+        except sqlite3.OperationalError as exc:
+            db.rollback()
+            code = getattr(exc, "sqlite_errorcode", None)
+            if code == sqlite3.SQLITE_FULL or "database or disk is full" in str(exc):
+                logger.debug("memory token migration deferred: store is at byte cap")
+                return
+            raise
+        except BaseException:
+            db.rollback()
+            raise
 
     @contextmanager
     def _reader(self) -> Iterator[sqlite3.Connection]:
@@ -2091,7 +2480,7 @@ class MemoryStore:
                 op["owner_key"],
                 op["op_id"],
                 _dump(fact),
-                count_text_tokens(_dump(fact)),
+                fact_tokens(fact),
             ),
         )
         if fact["status"] in ("active", "candidate", "disputed"):
@@ -2170,10 +2559,13 @@ class MemoryStore:
         *,
         relief: bool = False,
         needed: int | None = None,
+        enforce_tokens: bool = True,
     ) -> None:
         """Refuse growth past the caps. ``relief`` (a forget) skips the OP/TOMBSTONE counts:
         a tombstone is the only way to remove a sensitive body, so refusing it at the cap
-        would make the cap a trap. The token quota still applies, and a forget only shrinks it.
+        would make the cap a trap. ``enforce_tokens=False`` is used only by replicated peer
+        sync (``apply_ops(origins=...)``) so concurrent peer writes or raised caps converge
+        without deadlocking while local writes still enforce token caps strictly.
 
         Runs AFTER the write's rows are inserted, inside the uncommitted transaction,
         so the counts include the refused write; ``needed`` is that write's own token
@@ -2181,7 +2573,7 @@ class MemoryStore:
 
         One message per cause, because the remedies differ: tokens need consolidation
         or a move, history needs `compact`, tombstones need an export (compaction
-        never drops them). Each names the bank, the usage and the remedy from
+        keeps deliberate tombstones). Each names the bank, the usage and the remedy from
         ``quota_relief`` — counts and an 8-character owner prefix only, like
         ``_store_full_message``, so the refusal stays value-free.
         """
@@ -2198,7 +2590,7 @@ class MemoryStore:
         bank = "global bank" if scope == "global" else f"{scope} bank {owner[:8]}"
         tail = " Nothing was stored or evicted."
         cap = GLOBAL_TOKENS if scope == "global" else OWNER_TOKENS
-        if tokens > cap:
+        if enforce_tokens and tokens > cap:
             advice, hint = quota_relief(scope)
             used = tokens - (needed or 0)
             need = f"; this item needs {needed}" if needed is not None else ""
@@ -2551,7 +2943,11 @@ class MemoryStore:
                         "op_id": (
                             expiry_tombstone_id(entity, expected[entity], origin)
                             if capture_reason == "expired"
-                            else _id()
+                            else (
+                                session_deleted_tombstone_id(entity, expected[entity], origin)
+                                if capture_reason == "session-deleted"
+                                else _id()
+                            )
                         ),
                         "entity_id": entity,
                         "origin_device": origin,
@@ -2695,6 +3091,7 @@ class MemoryStore:
             "dropped": {
                 "superseded": 0,
                 "under_forgotten": 0,
+                "tombstones": 0,
                 "payload_bytes": 0,
             },
             "causal_edges": {"rows": 0, "kept": 0, "dropped": 0},
@@ -2806,12 +3203,23 @@ class MemoryStore:
             place_of[op_id] = (scope, owner)
         pinned = self._pins(db)
         keep = set(pinned)
+        now = time.time()
+        # Only aged self-proving capture-lifecycle tombstones are GC-eligible, and an
+        # expiry tombstone whose chained re-capture successor (``sha256(entity|op_id)``)
+        # still exists in ``by_entity`` is kept so ``persist()`` continues following the
+        # chain instead of resurrecting text at the base entity id.
+        gc_eligible = {
+            op_id
+            for op_id, operation in by_op.items()
+            if _is_gc_eligible_tombstone(operation, now)
+            and not (is_expiry_tombstone(operation) and _expiry_successor(operation) in by_entity)
+        }
         # `_heads` is per entity (a cross-entity parent does not make an op a
         # non-head), so the child graph is built per entity too.
         head_ids: set[str] = set()
         children: dict[str, list[str]] = {}
         for ops in by_entity.values():
-            keep |= self._retained(ops)
+            keep |= self._retained(ops) - gc_eligible
             ids = {op["op_id"] for op in ops}
             head_ids.update(op["op_id"] for op in self._heads(ops))
             for operation in ops:
@@ -2837,13 +3245,13 @@ class MemoryStore:
         )
         # A retained NON-head whose children all went is promoted to a head by
         # `_heads`; close the set so a pin (or the newest-op floor above) never
-        # fabricates a conflict.
+        # fabricates a conflict (or strands a redacted put without its tombstone).
         closure_ops = self._close_over_children(keep, by_op, children, head_ids)
         victims = [op_id for op_id in size_of if op_id not in keep]
         superseded = sum(1 for op_id in victims if entity_of[op_id] not in dead)
-        tombstones = sum(
-            1 for entity in dead for op in by_entity[entity] if op["kind"] == "tombstone"
-        )
+        tombstones = sum(1 for op_id in keep if by_op[op_id]["kind"] == "tombstone")
+        dropped_tombstones = sum(1 for op_id in victims if by_op[op_id]["kind"] == "tombstone")
+        under_forgotten = len(victims) - superseded - dropped_tombstones
         edges = db.execute("SELECT op_id, parent FROM causal_edges").fetchall()
         surviving_edges = sum(1 for child, parent in edges if child in keep and parent in keep)
         pages, page_size, free = self._journal_pages(db)
@@ -2878,7 +3286,8 @@ class MemoryStore:
             },
             "dropped": {
                 "superseded": superseded,
-                "under_forgotten": len(victims) - superseded,
+                "under_forgotten": under_forgotten,
+                "tombstones": dropped_tombstones,
                 "payload_bytes": dropped_bytes,
             },
             "causal_edges": {
@@ -3314,7 +3723,7 @@ class MemoryStore:
                         f"{destination}/{duplicate[0]}; a move would silently merge them. "
                         "Resolve one of the two first."
                     )
-                needed += count_text_tokens(_dump(fact))
+                needed += fact_tokens(fact)
                 if count_text_tokens(_dump(fact)) > LEGACY_ITEM_WIRE_TOKENS:
                     legacy_large += 1
                 # Two byte-identical facts in one batch would create two identical
@@ -3414,7 +3823,7 @@ class MemoryStore:
                         "to": f"{destination}/{new_id}",
                         "version": operation["op_id"],
                         "title": fact["title"],
-                        "tokens": count_text_tokens(_dump(fact)),
+                        "tokens": fact_tokens(fact),
                     }
                 )
                 seq += 1
@@ -3665,6 +4074,7 @@ class MemoryStore:
             filled_gap = False
             dropped = 0
             echo_batch = _EchoBatch.of(batch)
+            now = time.time()
             owners: set[tuple[str, str]] = (
                 {("session", self.identity.session_id)} if portable else set()
             )
@@ -3699,14 +4109,16 @@ class MemoryStore:
                     if conflict:
                         raise MemoryError(conflict)
                 echo = self._compacted_echo(db, op, old_ops, echo_batch)
+                expired_drop = not echo and self._expired_capture_echo(db, op, echo_batch, now)
+                skip_op = echo or expired_drop
                 if contiguous:
                     seq = self._seq_high_water(db, op["origin_device"]) + 1
-                    # A dropped echo at or below the floor is a re-send of history
-                    # this store already accounted for: idempotent, like the
-                    # held-op dedup above, never a gap.
-                    if op["seq"] != seq and not (echo and op["seq"] < seq):
+                    # A dropped echo (or already-expired capture) at or below the floor
+                    # is a re-send of history this store already accounted for:
+                    # idempotent, like the held-op dedup above, never a gap.
+                    if op["seq"] != seq and not (skip_op and op["seq"] < seq):
                         raise MemoryError("Memory sequence gap; refresh peer state and retry.")
-                if echo:
+                if skip_op:
                     # Accepted, not stored: the seq is still evidence of the origin's
                     # counter, so the floor moves exactly as for an insert and the next
                     # contiguous arrival from this origin is not refused as a gap. No
@@ -3764,8 +4176,16 @@ class MemoryStore:
                 self._reindex(db, entity)
             for scope, owner in owners:
                 # A batch of only tombstones is a forget replicating from a peer; refusing
-                # it at the op cap would leave the body alive here (see _quota).
-                self._quota(db, scope, owner, relief=(scope, owner) not in growing)
+                # it at the op cap would leave the body alive here (see _quota). Replicated
+                # peer sync (``origins is not None``) skips token-cap enforcement so peers
+                # converge instead of deadlocking when both are near cap.
+                self._quota(
+                    db,
+                    scope,
+                    owner,
+                    relief=(scope, owner) not in growing,
+                    enforce_tokens=origins is None,
+                )
                 if scope == "session":
                     directory = self._session_directory(owner, db)
                     if directory and directory.is_dir():
@@ -3861,6 +4281,48 @@ class MemoryStore:
                 and any(parent not in own and parent != op_id for parent in tomb["parents"])
             ):
                 return False
+        return True
+
+    @staticmethod
+    def _expired_capture_echo(
+        db: sqlite3.Connection,
+        op: dict[str, Any],
+        batch: _EchoBatch,
+        now: float,
+    ) -> bool:
+        """Whether an arriving put is an already-expired unreviewed capture to drop on ingress.
+
+        Zero-resurrection guarantee for 30-day capture-tombstone GC: because
+        ``TOMBSTONE_GC_AGE_S`` (30d) > ``CAPTURE_TTL_S`` (14d), any late-arriving
+        unreviewed capture put from an offline peer whose tombstone was GC'd is
+        guaranteed past its deadline and dropped here while advancing ``_note_seq``.
+        Cross-entity parents (e.g. a move source) stay admitted so edges hold.
+        """
+        if op["kind"] != "put" or op["scope"] != "session" or op["fact"] is None:
+            return False
+        fact = op["fact"]
+        if not unreviewed_capture(fact, op["owner_key"]):
+            return False
+        from local_operator.memory_maintenance import CAPTURE_TTL_S
+
+        deadline = fact.get("expires_at")
+        if deadline is None:
+            base = fact.get("source_time")
+            if base is None:
+                base = fact.get("created_at")
+            if base is not None:
+                deadline = base + CAPTURE_TTL_S
+        if deadline is None or deadline > now:
+            return False
+        entity, op_id = op["entity_id"], op["op_id"]
+        if any(child_entity != entity for child_entity in batch.children.get(op_id, ())):
+            return False
+        if db.execute(
+            "SELECT 1 FROM causal_edges e JOIN ops c ON c.op_id=e.op_id "
+            "WHERE e.parent=? AND c.entity_id<>? LIMIT 1",
+            (op_id, entity),
+        ).fetchone():
+            return False
         return True
 
     def import_session(self) -> None:
@@ -4398,7 +4860,9 @@ class MemoryStore:
             or not 1 <= tokens <= RECALL_HARD_TOKENS
             or not 1 <= limit <= 20
         ):
-            raise MemoryError("Search accepts ≤2048 characters, 1–20 results and 1–2000 tokens.")
+            raise MemoryError(
+                f"Search accepts ≤2048 characters, 1–20 results and 1–{RECALL_HARD_TOKENS} tokens."
+            )
         where, values = self._where(scope)
         words = [t.lower() for t in re.findall(r"[\w]+", query) if len(t) >= 2]
         terms = list(dict.fromkeys(t for t in words if t not in STOP_WORDS))[:24]
@@ -4423,20 +4887,77 @@ class MemoryStore:
                         terms.append(word)
         if not terms:
             return []
+        now = time.time()
+        pool_limit = max(limit * 5, 50)
         with self.connection() as db:
             match = " OR ".join('"' + term + '"' for term in terms)
+            # SQLite FTS5 ``bm25()`` is negative (more negative = better match), so
+            # scaling candidate rows by 0.72 softly demotes them without letting weak
+            # stated hits starve strong candidates out of the bounded rerank pool.
             rows = db.execute(
-                "SELECT c.entity_id,c.scope,c.op_id,c.fact FROM recall JOIN current c "
-                "ON c.entity_id=recall.entity_id WHERE recall MATCH ? AND "
-                f"{where} AND {_NOT_REPLACED_SQL} "
+                "SELECT c.entity_id,c.scope,c.op_id,c.fact,bm25(recall,0,4.0,2.0,1.0) "
+                "FROM recall JOIN current c ON c.entity_id=recall.entity_id "
+                f"WHERE recall MATCH ? AND {where} AND {_NOT_REPLACED_SQL} "
                 "AND (json_extract(c.fact,'$.expires_at') IS NULL "
                 "OR json_extract(c.fact,'$.expires_at')>?) "
                 "AND (?=0 OR json_extract(c.fact,'$.status')<>'disputed') "
-                "ORDER BY (json_extract(c.fact,'$.status')='candidate'), "
-                "bm25(recall,0,4,2,1),json_extract(c.fact,'$.created_at') DESC, "
-                "c.entity_id DESC LIMIT 10",
-                [match, *values, time.time(), int(suggest)],
+                "ORDER BY bm25(recall,0,4.0,2.0,1.0) * "
+                "(CASE WHEN json_extract(c.fact,'$.status')='candidate' THEN 0.72 ELSE 1.0 END), "
+                "json_extract(c.fact,'$.created_at') DESC, "
+                "c.entity_id DESC LIMIT ?",
+                [match, *values, now, int(suggest), pool_limit],
             ).fetchall()
+            # Read ``recall_stats`` ONLY when the side table already exists so a
+            # read-only search never materializes pages before a read is recorded.
+            recall_counts: dict[str, int] = {}
+            if rows:
+                has_stats = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='recall_stats'"
+                ).fetchone()
+                if has_stats:
+                    ids = [row[0] for row in rows]
+                    placeholders = ",".join("?" for _ in ids)
+                    for ent, n_val in db.execute(
+                        f"SELECT entity, n FROM recall_stats WHERE entity IN ({placeholders})",
+                        ids,
+                    ).fetchall():
+                        recall_counts[str(ent)] = max(0, int(n_val or 0))
+            # Deterministic Python rerank over the <=100-row candidate pool combining
+            # lexical relevance, status/pin/verification authority, scope-aware
+            # recency, and a capped (+15%) recall boost so frequently suggested rows
+            # cannot drown out stronger BM25 matches.
+            ranked: list[tuple[float, float, str, Any, dict[str, Any]]] = []
+            for row in rows:
+                fact = json.loads(row[3])
+                if fact["expires_at"] is not None and fact["expires_at"] <= now:
+                    continue
+                if suggest and fact["status"] == "disputed":
+                    continue
+                rel = max(0.0, -float(row[4]))
+                bm25_norm = rel / (rel + 2.0)
+                status = fact.get("status")
+                status_mult = (
+                    1.0 if status == "active" else (0.72 if status == "candidate" else 0.65)
+                )
+                if fact.get("pinned"):
+                    status_mult *= 1.15
+                if fact.get("verified_at") is not None:
+                    status_mult *= 1.08
+                ts = max(
+                    float(fact.get("verified_at") or 0),
+                    float(fact.get("source_time") or 0),
+                    float(fact.get("created_at") or 0),
+                )
+                age_days = max(0.0, (now - ts) / 86400.0) if ts > 0 else 1e6
+                half_life = 30.0 if row[1] == "session" else 180.0
+                recency_boost = 1.0 + 0.20 * (0.5 ** (age_days / half_life))
+                recall_n = recall_counts.get(row[0], 0)
+                recall_boost = 1.0 + min(0.15, 0.05 * math.log1p(recall_n))
+                scope_mult = 1.05 if (scope is None and row[1] == "session") else 1.0
+                score = bm25_norm * status_mult * recency_boost * recall_boost * scope_mult
+                created_at = float(fact.get("created_at") or 0)
+                ranked.append((score, created_at, str(row[0]), row, fact))
+            ranked.sort(key=lambda entry: (entry[0], entry[1], entry[2]), reverse=True)
             result: list[dict[str, Any]] = []
             used = 0
             # The suggestion budget is the WHOLE emitted block, matching
@@ -4452,15 +4973,12 @@ class MemoryStore:
             seen: set[str] = set()
             # Document frequency is indexed, not an O(bank) Python pass. Ask FTS
             # itself for per-term matches so porter stemming cannot disagree.
-            authorized_count = db.execute(
-                f"SELECT count(*) FROM current WHERE {where}", values
-            ).fetchone()[0]
-            for row in rows:
-                fact = json.loads(row[3])
-                if fact["expires_at"] is not None and fact["expires_at"] <= time.time():
-                    continue
-                if suggest and fact["status"] == "disputed":
-                    continue
+            authorized_count = (
+                db.execute(f"SELECT count(*) FROM current WHERE {where}", values).fetchone()[0]
+                if suggest
+                else 0
+            )
+            for _score, _created_at, _entity_id, row, fact in ranked:
                 if suggest:
                     hits = []
                     specific = False
@@ -4494,7 +5012,9 @@ class MemoryStore:
                     "origin": origin_label(fact),
                     "untrusted": True,
                 }
-                if not suggest:
+                if suggest:
+                    item["preview"] = _suggestion_preview(fact["title"], fact["body"])
+                else:
                     item.update(
                         body=fact["body"],
                         source=fact["source"],

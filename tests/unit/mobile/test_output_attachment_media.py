@@ -15,11 +15,14 @@ import base64
 import pytest
 
 from local_operator.harness.types import (
+    AgentEndEvent,
     AgentMessage,
     AttachmentContent,
     Content,
     ImageContent,
     Message,
+    MessageEndEvent,
+    MessageStartEvent,
     TextContent,
     ToolCall,
     ToolExecutionEndEvent,
@@ -76,6 +79,41 @@ def test_refs_count_inline_and_artifact_images_on_one_index():
         {"index": 1, "mime_type": "image/jpeg"},
     ]
     assert _image_refs(Message(role="tool", content=content)) == refs
+    artifact.name = "Blue"
+    assert _image_refs(Message(role="assistant", content=content)) == [
+        {**refs[0], "name": "Blue"},
+        refs[1],
+    ]
+    for role in ("user", "tool"):
+        assert _image_refs(Message(role=role, content=content)) == refs
+
+
+@pytest.mark.parametrize("inline", [False, True])
+def test_answer_photos_only_attach_to_final_prose_live_and_on_replay(inline):
+    photo = cache_media(PNG_1X1, "image/png")
+    assert photo is not None
+    photo.name = "Blue"
+    content: list[Content] = [TextContent(text="Looking"), photo]
+    if inline:
+        content.append(ImageContent(data="AAAA", mime_type="image/jpeg"))
+    call = ToolCall(id="read-1", name="read", arguments={})
+    narration = Message(role="assistant", content=content, tool_calls=[call])
+    answer = Message(role="assistant", content=[TextContent(text="Done"), photo])
+    messages: list[AgentMessage] = [narration, answer]
+    live = _make_fold()
+    for message in messages:
+        live.fold_event(MessageStartEvent(message=message))
+        live.fold_event(MessageEndEvent(message=message))
+    live.fold_event(AgentEndEvent(messages=messages))
+    replay = _make_fold()
+    replay.fold_history(messages)
+    for fold in (live, replay):
+        rows = {row.id: row for row in fold.projection.transcript}
+        # The attachment endpoint counts the skipped photo, too.
+        assert rows[narration.id].images == (
+            [{"index": 1, "mime_type": "image/jpeg"}] if inline else []
+        )
+        assert rows[answer.id].images == [{"index": 0, "mime_type": "image/png", "name": "Blue"}]
 
 
 def test_history_fold_attaches_artifact_refs_to_the_settled_row():
@@ -325,7 +363,8 @@ async def _write_compacted_image_journal(directory):
     return retained, pruned, current, kept.id, png.attachment
 
 
-def test_history_cursor_images_remain_fetchable_after_compaction(tmp_path, monkeypatch):
+@pytest.mark.parametrize("ended", [False, True], ids=["live", "ended"])
+def test_history_cursor_images_remain_fetchable_after_compaction(tmp_path, monkeypatch, ended):
     """A phone can discover an older tool row even when the image fold cannot."""
     from starlette.testclient import TestClient
 
@@ -373,6 +412,7 @@ def test_history_cursor_images_remain_fetchable_after_compaction(tmp_path, monke
                 control_key="k",
             )
         )
+        daemon.table.entries[pid].ended = ended
     client = TestClient(build_app(daemon), follow_redirects=False)
     session_url = f"/api/sessions/{session_id}"
 
@@ -394,7 +434,10 @@ def test_history_cursor_images_remain_fetchable_after_compaction(tmp_path, monke
             assert response.status_code == 200, response.text
             assert response.content == expected
             assert response.headers["content-type"] == ref["mime_type"]
-            assert response.headers["cache-control"] == "public, max-age=31536000, immutable"
+            assert response.headers["cache-control"] == "private, max-age=86400, must-revalidate"
+            assert response.headers["etag"].startswith('"') and response.headers["etag"].endswith(
+                '"'
+            )
             assert response.headers["x-content-type-options"] == "nosniff"
             assert response.headers["content-security-policy"] == "default-src 'none'; sandbox"
 
@@ -419,15 +462,70 @@ def test_history_cursor_images_remain_fetchable_after_compaction(tmp_path, monke
     # and for an already-damaged object on the next fetch.
     with monkeypatch.context() as changed:
         changed.setattr("local_operator.session.media.session_media", change_verified_blob)
-        # A hit on the current row doesn't fall through on an invalid index.
-        assert image(current_row, 1).status_code == 404
+        # A live fold hit doesn't fall through to the journal on an invalid index.
+        if not ended:
+            assert image(current_row, 1).status_code == 404
         assert image(retained_row).status_code == 404
     assert image(retained_row).status_code == 404
     # Loss of the store object must not affect the neighbouring inline image.
     assert image(retained_row, 1).content == base64.b64decode(GIF_1X1_BASE64)
-    # The retained lookup is not a new admission path for dormant sessions.
-    daemon.table.entries[7].ended = True
-    assert image(retained_row, 1).json() == {"error": "unknown session"}
+    assert daemon.table.entries[7].ended is ended
+
+
+def test_ended_history_serves_read_and_user_images_without_a_runtime(tmp_path, monkeypatch):
+    """A fresh relay has never seen a generation for this previous conversation."""
+    from starlette.testclient import TestClient
+
+    from local_operator.mobile.daemon import MobileDaemon, build_app
+    from local_operator.session.attachments import store_for_transcript_dir
+    from local_operator.session.transcript import Transcript
+
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: tmp_path)
+    directory = tmp_path / "sessions" / "ended-images"
+    transcript = Transcript(directory)
+    png = cache_media(PNG_1X1, "image/png")
+    assert png and png.attachment
+    screenshot = ImageContent(digest=png.attachment)
+    gif = ImageContent(data=GIF_1X1_BASE64, mime_type="image/gif")
+    user = Message.user("Compare these", images=[gif, screenshot])
+    call = ToolCall(id="inspect", name="read", arguments={"path": "screen.png"})
+    assistant = Message.assistant("", tool_calls=[call])
+    result = Message.tool_result(
+        ToolResult(tool_call_id=call.id, tool_name=call.name, content=[screenshot])
+    )
+    asyncio.run(transcript.append_messages([user, assistant, result]))
+
+    daemon = MobileDaemon(port=0, password="pw123")
+    client = TestClient(build_app(daemon), follow_redirects=False)
+    url = f"/api/sessions/{directory.name}"
+    assert client.post("/login", data={"password": "pw123"}).status_code == 303
+    page = client.get(f"{url}/history")
+    assert page.status_code == 200, page.text
+    rows = {row["kind"]: row for row in page.json()["entries"]}
+    # A later config lookup must not redirect the relay's image authority.
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: tmp_path / "elsewhere")
+    for kind, expected in (
+        ("tool", [PNG_1X1]),
+        ("user", [base64.b64decode(GIF_1X1_BASE64), PNG_1X1]),
+    ):
+        row = rows[kind]
+        for ref, data in zip(row["images"], expected, strict=True):
+            response = client.get(f"{url}/image", params={"entry": row["id"], "i": ref["index"]})
+            assert response.status_code == 200, response.text
+            assert response.content == data
+            assert response.headers["content-type"] == ref["mime_type"]
+    assert not daemon.table.entries
+
+    assert client.get(f"{url}/image").status_code == 400
+    store_for_transcript_dir(directory).path_for(png.attachment).unlink()
+    missing = client.get(f"{url}/image", params={"entry": rows["tool"]["id"]})
+    assert missing.status_code == 404 and missing.json() == {"error": "no such image"}
+    # The inline GIF still exists; neither a hidden origin nor an unknown id
+    # may use an otherwise valid row id to retrieve it.
+    (directory / "origin.json").write_text('{"origin": "subagent"}')
+    for sid in (directory.name, "unknown-session"):
+        denied = client.get(f"/api/sessions/{sid}/image", params={"entry": user.id})
+        assert denied.status_code == 404 and denied.json() == {"error": "unknown session"}
 
 
 def test_retained_image_mime_fails_closed_for_non_image_label(tmp_path):

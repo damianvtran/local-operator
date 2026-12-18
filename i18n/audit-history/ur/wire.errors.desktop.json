@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "wire.errors.desktop",
-  "history_sha256": "96a6b5784049f22137c21418ba5a64d6dcf2a4b152df1d99e780cf63a4b28282",
+  "history_sha256": "98b80d4c954ec49c6b980ea04c1ee2e345befe589e55726f3a977a60eb7bcb20",
   "entries": [
     {
       "locale": "ur",
@@ -237,6 +237,69 @@
         "base": "5bb7d2454aea"
       },
       "note": "1-key delta audit of wire.errors.desktop.conversation_deleted against en + context, glossary and style guide; the other keys are byte-identical to the 2026-11-13 passed row (base 5bb7d2454aea en and target hashes match it) and were carried, not re-read. Value corrected by this auditor: I2 (Decline = انکار کریں, the button label); that correction is the auditor's own wording, not independently re-audited. Translator and auditor ran the same model (anthropic/claude-opus-5-5): session independence only, single-model audit disclosed. 0 blocker/major."
+    },
+    {
+      "locale": "ur",
+      "namespace": "wire.errors.desktop",
+      "source_sha256": "7e185938f4d0a7dd026e2b8026e2b26cbc7b5e7a0f6146469d04df267d85f852",
+      "context_sha256": "44868c365159ef28320d394387b6b87fb0a139ec2da451b6d63703ad329f3e5c",
+      "target_sha256": "5a6815ea019a71e263dd68f5b9be8a93274b278d5ba32404c68cbe5882aaa043",
+      "changed_keys": [
+        "wire.errors.desktop.side_conversation_unavailable"
+      ],
+      "keys_audited": 1,
+      "round": "r1",
+      "translator": {
+        "agent": "i18n-translator",
+        "job": "b39c91b44fa4",
+        "session": "56c8b5dfb063",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "fallback": "none reported",
+        "provenance": "Job, session and served model per delegating manager; independent sessions, same model."
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "job": "c01c27aad0ff",
+        "session": "ec23afda93cb",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "fallback": "none observed",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "references": {
+        "base": "2739b2828285a3df56281b03a6ecec3f32d60b87",
+        "head": "550fb2c7ff29523a586654a8f04271f2c559f008",
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "7276e96210fe5f23fd82a39ae4cc0c88b2c1009d3a551d914efc3f61516eddc4"
+      },
+      "note": "Only side_conversation_unavailable: calm, session-specific refusal; no arguments or markup. Previous 106 values unchanged; prior en/target/context hashes verified. Catalogue validator and direct ICU render passed. No UI fit or activation claim."
+    },
+    {
+      "locale": "ur",
+      "namespace": "wire.errors.desktop",
+      "source_sha256": "9e60b00a0eeaea52c970a2fe2d83c4259afde633003b07b2d93232b9f72cbe80",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "44e41d37-fab3-4292-a61c-066a9ab85774",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "fallback_used": false
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor",
+        "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "fallback_used": false
+      },
+      "status": "passed",
+      "note": "Independent audit of ur/wire.errors.desktop (2 changed keys) at a13eab62ed26 by i18n-auditor (anthropic/claude-opus-4-6): clean pass, consistent with namespace siblings (پرووائیڈر/استقبالی پیغام), 0 findings."
     }
   ]
 }

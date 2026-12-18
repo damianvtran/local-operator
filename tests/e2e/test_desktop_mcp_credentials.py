@@ -63,7 +63,59 @@ async def test_plugins_shelf_real_http_and_github_key_handoff(
         assert capability.json()["result"]["features"]["plugins"] == 1
         response = await client.get(catalog, params={"cwd": str(workspace)})
         assert response.status_code == 200
-        assert len(response.json()["result"]["data"]["items"]) == 9
+        # Pin the ordered desktop shelf and the setup action each entry promises.
+        assert [
+            (row["id"], row["setup_action"]) for row in response.json()["result"]["data"]["items"]
+        ] == [
+            ("google-workspace", "native_google"),
+            ("microsoft-365", "native_microsoft"),
+            ("slack", "provider_setup"),
+            ("linear", "oauth"),
+            ("github", "token"),
+            ("gitlab", "oauth"),
+            ("posthog", "oauth"),
+            ("hubspot", "provider_setup"),
+            ("minerva", "oauth"),
+            ("pergamon", "oauth"),
+            ("notion", "oauth"),
+            ("atlassian", "oauth"),
+            ("sentry", "oauth"),
+            ("stripe", "oauth"),
+            ("supabase", "provider_setup"),
+            ("vercel", "provider_setup"),
+            ("figma", "provider_setup"),
+            ("google-developer-knowledge", "provider_setup"),
+            ("cloudflare", "oauth"),
+            ("datadog", "oauth"),
+            ("asana", "provider_setup"),
+            ("canva", "oauth"),
+            ("dropbox", "oauth"),
+            ("box", "provider_setup"),
+            ("intercom", "oauth"),
+            ("zapier", "oauth"),
+            ("salesforce", "provider_setup"),
+            ("zoom", "provider_setup"),
+            ("airtable", "oauth"),
+            ("monday", "oauth"),
+            ("clickup", "oauth"),
+            ("trello", "oauth"),
+            ("granola", "oauth"),
+            ("fireflies", "oauth"),
+            ("miro", "oauth"),
+            ("docusign", "provider_setup"),
+            ("paypal", "oauth"),
+            ("square", "oauth"),
+            ("shopify", "provider_setup"),
+            ("plaid", "provider_setup"),
+            ("webflow", "oauth"),
+            ("netlify", "oauth"),
+            ("wix", "oauth"),
+            ("grafana-cloud", "oauth"),
+            ("pagerduty", "provider_setup"),
+            ("snowflake", "provider_setup"),
+            ("databricks", "provider_setup"),
+            ("amplitude", "oauth"),
+        ]
         assert response.headers["cache-control"] == "no-store"
         refused = await client.post(install, json={"id": "minerva"}, headers={"Authorization": ""})
         assert refused.status_code == 401
@@ -80,7 +132,16 @@ async def test_plugins_shelf_real_http_and_github_key_handoff(
         assert refused.status_code == 422 and key not in refused.text
         assert not (root / "mcp.json").exists() and not (root / "plugins.json").exists()
 
-        for plugin_id in ("linear", "github", "gitlab", "posthog", "minerva"):
+        for plugin_id in (
+            "linear",
+            "github",
+            "gitlab",
+            "posthog",
+            "minerva",
+            "pergamon",
+            "cloudflare",
+            "datadog",
+        ):
             response = await client.post(install, json={"id": plugin_id, "cwd": str(workspace)})
             assert response.status_code == 200, response.text
             row = next(
@@ -89,12 +150,31 @@ async def test_plugins_shelf_real_http_and_github_key_handoff(
             assert row["installed"] and row["enabled"] and row["server_name"] == plugin_id
         state = (root / "plugins.json").read_bytes()
         mcp = (root / "mcp.json").read_bytes()
-        assert set(json.loads(mcp)["mcpServers"]) == {
+        mcp_servers = json.loads(mcp)["mcpServers"]
+        assert set(mcp_servers) == {
             "linear",
             "github",
             "gitlab",
             "posthog",
             "minerva",
+            "pergamon",
+            "cloudflare",
+            "datadog",
+        }
+        assert mcp_servers["pergamon"] == {
+            "type": "http",
+            "url": "https://mcp.pergamonhq.com/mcp",
+            "auth": {"type": "oauth"},
+        }
+        assert mcp_servers["cloudflare"] == {
+            "type": "http",
+            "url": "https://mcp.cloudflare.com/mcp",
+            "auth": {"type": "oauth"},
+        }
+        assert mcp_servers["datadog"] == {
+            "type": "http",
+            "url": "https://mcp.datadoghq.com/v1/mcp",
+            "auth": {"type": "oauth"},
         }
         assert (await client.post(install, json={"id": "github"})).status_code == 200
         assert (root / "plugins.json").read_bytes() == state

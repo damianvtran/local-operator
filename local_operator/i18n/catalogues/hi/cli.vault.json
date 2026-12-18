@@ -20,6 +20,7 @@
   "cli.vault.status_not_connected": "कनेक्ट नहीं है: इस कुंजी के लिए कोई सक्रिय स्वीकृति नहीं है। `lop vault connect` चलाएँ।",
   "cli.vault.disconnected": "{count, plural, one {इस मशीन की एजेंट कुंजी हटा दी गई।} other {इस मशीन से # एजेंट कुंजियाँ हटा दी गईं।}} यह एजेंट अब कोई वॉल्ट नहीं पढ़ सकता।",
   "cli.vault.nothing_to_remove": "इस मशीन पर हटाने के लिए कोई एजेंट कुंजी नहीं है।",
+  "cli.vault.disconnect_incomplete": "{result, select, cleanup {{count, plural, =0 {इस मशीन पर Vault की कोई एजेंट कुंजी नहीं मिली।} one {इस मशीन से Vault की # एजेंट कुंजी हटा दी गई।} other {इस मशीन से Vault की # एजेंट कुंजियाँ हटा दी गईं।}} Vault की स्थानीय सफ़ाई पूरी नहीं हुई।} other {इस मशीन से Vault की एजेंट कुंजियाँ हटाए जाने की पुष्टि नहीं हो सकी। Vault की स्थानीय सफ़ाई की कोशिश नहीं की गई।}}",
   "cli.vault.revoke_hint": "आपने जो एक्सेस दिया है उसे रद्द करने के लिए कंसोल में “Agent access” पेज खोलें:",
   "cli.vault.title": "Radient Vault एजेंट एक्सेस · {org}",
   "cli.vault.title_bare": "Radient Vault एजेंट एक्सेस",

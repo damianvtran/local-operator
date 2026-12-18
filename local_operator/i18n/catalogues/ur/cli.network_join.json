@@ -1,0 +1,4 @@
+{
+  "cli.network_join.attestation_requires_automated": "--attestation ایک پول رکن کو قبول کرتا ہے، جس کے لیے انتظار کرنے کو کوئی کوڈ نہیں؛ --automated شامل کریں",
+  "cli.network_join.flag_attestation": "پول اجازت نامے کی توثیق: وہ فائل جو پروویژننگ پلین نے لکھی (JSON جس میں payload_b64، signature اور key_id ہوں)۔ --automated درکار"
+}

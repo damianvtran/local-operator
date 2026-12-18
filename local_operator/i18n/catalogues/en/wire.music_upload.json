@@ -1,0 +1,4 @@
+{
+  "wire.music_upload.consent": "Upload “{source}” ({duration} seconds) through Radient to ElevenLabs? ElevenLabs stores the audio and checks it for copyright. The upload costs {amount}. If ElevenLabs rejects it for copyright, you still pay half ({half}). Generating music costs extra.\n\nBy approving, you confirm that you have the rights to submit this recording.\nSHA-256: {digest}\nPrice version: {version}",
+  "wire.music_upload.not_sent": "This upload needs your approval. No audio was sent or charged for."
+}

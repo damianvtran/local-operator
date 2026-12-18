@@ -1,23 +1,21 @@
 """Auto-enrol: pull an organization's new agents, skills and teams without being asked.
 
-WHY. The operator wants agents to "pull the org's latest teams, agents and
-skills and subscribe automatically to stay up to date". Updates to items this
-machine already links are the existing hub runner's job (its subscription
-policy, ``hub.auto_update.*``); what nothing did before is notice an item the
-organization ADDED. This module is that one missing step, and nothing else —
-there is deliberately no second update path and no new poller.
+WHY. Downloading an addition does not opt the user into later revisions.
+This module discovers new items only. The existing Hub runner handles
+linked updates according to each link's subscription and ``hub.auto_update.*``;
+there is deliberately no second linked-update path.
 
 WHEN. :func:`on_boundary` runs at the boundaries the eligibility gate already
 uses — sign-in, daemon start and the hub runner's tick — and only for a
-Radient Team member (:mod:`.eligibility`). Per organization the catalogue is
-listed at most once per :data:`CATALOGUE_FLOOR_SECONDS` (three list GETs; the
-list routes carry no ETag, so the floor is the cost bound). A machine with zero
+Radient Team member (:mod:`.eligibility`). These boundaries and the daemon's
+minute timer share the same per-kind summary caches and retry deadlines.
+No linked content is checked here. A machine with zero
 links still enrols: the runner calls this BEFORE its ``no-linked-items`` early
 return.
 
 SAFETY. Automatic runs use ``on_conflict="adopt-link"``, ``allow_llm=False``
 and ``auto_push=False``. An unlinked local copy sharing a name with an org
-item is backed up and LINKED (subscribed) with its content byte-unchanged:
+item is backed up and LINKED with its content byte-unchanged:
 identical content reads up-to-date, differing content is
 ``kept-local-linked`` (the hub revision is its baseline, so the drift shows as
 local-only in ``sync --check``). An automatic run never merges, never calls a
@@ -39,22 +37,16 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from local_operator.hub_org import eligibility as el
-from local_operator.hub_org.catalogue import list_catalogue
+from local_operator.hub_org.catalogue import KINDS, CatalogueItem, Kind
 from local_operator.hub_org.pull import pull_all
-from local_operator.hub_org.settings import auto_enrol_enabled
+from local_operator.hub_org.settings import TeamSubscription, auto_enrol_enabled
 
 logger = logging.getLogger(__name__)
-
-#: The per-organization catalogue listing floor.
-CATALOGUE_FLOOR_SECONDS = 60 * 60
-#: Order matters to the pull layer (team rosters name agents); listed as such.
-KINDS: tuple[str, ...] = ("agent", "skill", "team")
-#: Outcomes that must NOT mark an item seen, so the next floor retries it.
-_RETRY_OUTCOMES = frozenset({"failed"})
 
 
 def _field(item: Any, name: str) -> Any:
@@ -137,7 +129,7 @@ def run_boundary(
     force: bool = False,
     refreshed: threading.Event | None = None,
 ) -> None:
-    """The boundary body: gate refresh, then :func:`sync_new_items`. Never raises.
+    """The boundary body: gate refresh, then :func:`sync_new_teams`. Never raises.
 
     ``refreshed`` is set as soon as the gate refresh has finished (or failed),
     before the enrol starts.
@@ -145,29 +137,51 @@ def run_boundary(
 
     try:
         try:
+            store = el._desktop_store.get()
+            login = (
+                el.DesktopLogin.capture(store, el._configured_base_url(config_dir))
+                if store is not None
+                else None
+            )
             orgs = el.refresh(Path(config_dir), boundary=boundary, force=force)
         finally:
             if refreshed is not None:
                 refreshed.set()
         if orgs:
-            # The Radient Vault agent gate rides the same boundaries (sign-in,
-            # daemon start, the 6 h timer): it is meaningful only for a
-            # team-plan account, and its own TTL keeps this a no-op most ticks.
-            _refresh_vault_gate(Path(config_dir), boundary, force=force)
-        # Radient Guard's admission point (Guard RFC v0.9 §5.2.1) rides the same
-        # boundaries. Deliberately OUTSIDE ``if orgs`` (L2a QA Q4): a member who
-        # lapsed after a failed revoke still needs that revoke retried, and
-        # revoke has no membership precondition (§5.4). ``check_point`` re-gates
-        # itself: with no Team org it touches nothing unless a consent store
-        # already exists, so a never-Team install still makes zero calls.
-        _guard_check_point(Path(config_dir), boundary)
-        if orgs and auto_enrol_enabled(Path(config_dir)):
-            sync_new_items(Path(config_dir), orgs)
+            refresh_team_tools(
+                Path(config_dir), boundary, force=force, read=el.TeamRead.capture(login)
+            )
+            sync_new_teams(Path(config_dir))
+        else:
+            # Even a lapsed member may have a pending revoke (§5.4). With no
+            # consent store and no Team org this still makes zero calls.
+            _guard_check_point(Path(config_dir), boundary)
     except Exception:  # noqa: BLE001 - see module docstring
         logger.debug("org hub enrol failed (%s)", boundary, exc_info=True)
 
 
-def _guard_check_point(config_dir: Path, boundary: str) -> None:
+def refresh_team_tools(
+    config_dir: Path,
+    boundary: str,
+    *,
+    force: bool = True,
+    read: el.TeamRead | None = None,
+) -> None:
+    """Recheck even a fresh negative gate. This is not enrollment or consent.
+
+    Do not hold the membership lock across either network call. Carry the
+    original login through both reads, not whichever person is selected later.
+    """
+    if read is None and el._desktop_store.get() is not None:
+        return  # Never fall back to anonymous rotation on a desktop pass.
+    if read is not None and not read.current():
+        return
+    _refresh_vault_gate(config_dir, boundary, force=force, read=read)
+    if read is None or read.current():
+        _guard_check_point(config_dir, boundary, read=read)
+
+
+def _guard_check_point(config_dir: Path, boundary: str, *, read: el.TeamRead | None = None) -> None:
     """Queue any Guard consent prompt the org raised. Never raises, never prompts.
 
     ``guard.consent.check_point`` re-reads the same zero-network gate itself,
@@ -177,122 +191,402 @@ def _guard_check_point(config_dir: Path, boundary: str) -> None:
     try:
         from local_operator.guard import consent as guard_consent
 
-        guard_consent.check_point(config_dir, boundary=boundary)
+        if read is None:
+            guard_consent.check_point(config_dir, boundary=boundary)
+        else:
+            guard_consent.check_point(
+                config_dir, boundary=boundary, transport_factory=read.client, admit=read.current
+            )
     except Exception:  # noqa: BLE001 - a Guard read never fails a boundary
         logger.debug("guard consent check point failed (%s)", boundary, exc_info=True)
 
 
-def _refresh_vault_gate(config_dir: Path, boundary: str, *, force: bool) -> None:
+def _refresh_vault_gate(
+    config_dir: Path, boundary: str, *, force: bool, read: el.TeamRead | None = None
+) -> None:
     """Refresh ``vault_agent.eligibility`` at this boundary. Never raises."""
 
     try:
         from local_operator.vault_agent import eligibility as vault_gate
 
-        vault_gate.refresh(config_dir, boundary=boundary, force=force)
+        if read is None:
+            vault_gate.refresh(config_dir, boundary=boundary, force=force)
+        else:
+            vault_gate.refresh(config_dir, boundary=boundary, force=force, read=read)
     except Exception:  # noqa: BLE001 - a gate refresh never fails a boundary
         logger.debug("vault agent gate refresh failed (%s)", boundary, exc_info=True)
 
 
-def sync_new_items(config_dir: Path, orgs: Iterable[el.OrgRef] | None = None) -> None:
-    """Pull every catalogue item absent from ``seen``, per org past its floor."""
+def sync_new_teams(config_dir: Path) -> float:
+    """One fast pass for all private Team memberships, never a linked update."""
+    from local_operator.hub_org import team_catalogue as cat
 
-    config_dir = Path(config_dir)
-    orgs = list(el.eligible_orgs(config_dir) if orgs is None else orgs)
-    if not orgs:
-        return
-    with el.refresh_lock(config_dir) as held:
-        if not held:
-            return
+    delay = cat.POLL_SECONDS
+    try:
+        orgs = el.eligible_orgs(config_dir)
+        if not orgs:
+            return delay
         record = el.read_record(config_dir) or {}
-        due = record.get("next_catalogue_at") or {}
-        now = time.time()
-        for org in orgs:
-            stamp = due.get(org.tenant_id) if isinstance(due, dict) else None
-            if isinstance(stamp, (int, float)) and stamp > now:
-                continue
-            try:
-                _enrol_org(config_dir, org, record)
-            except Exception as exc:  # noqa: BLE001 - one org never stops the next
-                if getattr(exc, "code", None) == "team_plan_required" or (
-                    getattr(exc, "status_code", None) == 403
-                ):
-                    # The server just said this account lost its team plan:
-                    # close the gate now instead of after the 6 h TTL. Inline
-                    # (not ``refresh``): this thread already holds the lock.
-                    el._refresh_locked(config_dir, boundary="team-plan-required")
-                    return
-                logger.debug("org hub enrol failed for %s", org.tenant_id, exc_info=True)
+        base, account = record.get("base_url"), record.get("account_id")
+        if not isinstance(base, str) or not base or not isinstance(account, str) or not account:
+            return delay
+        default = auto_enrol_enabled(config_dir)
+        with el.refresh_lock(config_dir) as held:
+            if not held:
+                return delay
+            for org in orgs:
+                ref = TeamSubscription(base, account, org.tenant_id)
+                choices = ref.selection(config_dir, default=default)
+                if not any(choices[kind] for kind in KINDS):
+                    continue  # no token refresh for an opted-out member
+                try:
+                    selected = cat.resolve_subscription(config_dir, ref.tenant_id)
+                except Exception:  # noqa: BLE001 - a tenant failure must not starve its neighbours
+                    logger.debug("org enrol unavailable for %s", ref.tenant_id, exc_info=True)
+                    continue
+                if selected is None or selected[0] != ref:
+                    continue
+                summary: dict[str, Any] = {"at": time.time(), "pulled": 0, "adopted": []}
+                for kind in KINDS:
+                    if not choices[kind]:
+                        continue
+                    try:
+                        next_at = _enrol_kind(config_dir, ref, selected[1], kind, summary, choices)
+                        if next_at:
+                            delay = min(delay, max(0.0, next_at - time.time()))
+                    except Exception:  # noqa: BLE001 - isolate each catalogue and tenant
+                        logger.debug(
+                            "org %s enrol failed for %s", kind, ref.tenant_id, exc_info=True
+                        )
+    except Exception:  # noqa: BLE001 - fast checks must never fail a boundary or daemon
+        logger.debug("org team enrol skipped", exc_info=True)
+    return delay
 
 
-def _enrol_org(
+def _enrol_kind(
     config_dir: Path,
-    org: el.OrgRef,
-    record: dict[str, Any],
-) -> None:
-    resolved = el.person_client(config_dir)
-    if resolved is None:
-        return
-    client, _account = resolved
-    items = list(list_catalogue(client, org.tenant_id, KINDS))
-    seen_all = record.get("seen")
-    seen = seen_all.get(org.tenant_id) if isinstance(seen_all, dict) else None
-    seen = seen if isinstance(seen, dict) else {}
+    ref: TeamSubscription,
+    client: Any,
+    kind: Kind,
+    summary: dict[str, Any],
+    choices: dict[str, bool],
+) -> float:
+    from local_operator.config import ConfigManager
+    from local_operator.hub_org import team_catalogue as cat
+    from local_operator.hub_org.team_dependencies import prepare_teams
 
-    def _is_seen(item: Any) -> bool:
-        ids = seen.get(_field(item, "kind"))
-        return isinstance(ids, list) and _field(item, "hub_id") in ids
+    tenant = ref.tenant_id
+    stopped = False
 
-    # Linked items belong to the runner (its subscription keeps them current),
-    # so only ABSENT items and unlinked same-name CONFLICTS are handed to the
-    # pull, the latter to be adopt-linked (see the module docstring). A
-    # ``linked-elsewhere`` row follows another hub item and is never handed over.
-    wanted = [i for i in items if not _is_seen(i) and _field(i, "local") in ("absent", "conflict")]
-    retry: set[tuple[Any, Any]] = set()
-    adopted: list[dict[str, Any]] = []
+    def admitted(*, local_only: bool = False) -> bool:
+        nonlocal stopped
+        if not stopped:
+            stopped = not (
+                cat.subscription_is_current(config_dir, ref, local_only=local_only)
+                # The category and the choice to follow revisions travel
+                # together, including every dependency of an enabled team.
+                and ref.selection(config_dir) == choices
+            )
+        return not stopped
+
+    if not admitted():
+        return 0.0
+    state = cat.rows_locked(config_dir, ref, client, kind)
+    next_at = cat.next_check(state)
+    rows = state.get("rows") or []
+    record = el.read_record(config_dir) or {}
+    seen_all = (record.get("seen") or {}).get(tenant) or {}
+    seen: set[str] = set(seen_all.get(kind) or ())
+    retry_key = f"{kind}_pull_retries"
+    retries = (record.get(retry_key) or {}).get(tenant) or {}
+    now = time.time()
+    due_ids = {
+        row["id"]
+        for row in rows
+        if row["id"] not in seen and now >= (retries.get(row["id"]) or {}).get("after", 0)
+    }
+    # A team's required agent may have become locally present just before
+    # its registration stopped, so the next roster plan won't request it.
+    unfinished: set[str] = set()
+    if kind == "agent" or (kind == "team" and not choices["agent"]):
+        from local_operator.hub_org.pull import recover_agent_stamps
+
+        agent_retries = (record.get("agent_pull_retries") or {}).get(tenant) or {}
+        unfinished = recover_agent_stamps(
+            config_dir,
+            ref,
+            admit=lambda: admitted(local_only=True),
+            deferred={key for key, value in agent_retries.items() if now < value.get("after", 0)},
+        )
+    if not due_ids or not admitted():
+        return next_at
+
+    catalogue = cat.summary_items(config_dir, rows, kind)
+    due = [item for item in catalogue if item.hub_id in due_ids]
+    wanted = [item for item in due if item.local in ("absent", "conflict")]
+    # Linked revisions have their own runner. A previously opted-out link or
+    # a link to a different hub never becomes a candidate to (re)subscribe here.
+    # A missing result (interruption or an individual read error) is NOT
+    # evidence of delivery. Only confirmed outcomes can advance `seen`.
+    outcomes: dict[str, str] = {item.hub_id: item.local for item in due}
+    outcomes.update({item.hub_id: "failed" for item in wanted})
+    if kind == "agent":
+        outcomes.update({hub_id: "failed" for hub_id in unfinished & due_ids})
+    dependencies: set[str] = set()
     if wanted:
-        from local_operator.config import ConfigManager  # lazy: YAML stack
+        prepared = None
+        if kind == "team":
 
+            def agent_catalogue() -> list[CatalogueItem]:
+                # Teams-only still needs exact missing roles. Reuse the agent
+                # list (including its backoff), not a second broad pull.
+                state = cat.rows_locked(config_dir, ref, client, "agent")
+                return cat.summary_items(config_dir, state.get("rows") or [], "agent")
+
+            def dependency_allowed(item: CatalogueItem) -> bool:
+                if item.kind == "team":
+                    return item.hub_id in due_ids
+                retry = (record.get("agent_pull_retries") or {}).get(tenant) or {}
+                return item.hub_id not in (seen_all.get("agent") or ()) and now >= (
+                    retry.get(item.hub_id) or {}
+                ).get("after", 0)
+
+            prepared = prepare_teams(
+                config_dir,
+                tenant,
+                client,
+                wanted,
+                catalogue,
+                admit=admitted,
+                agent_catalogue=agent_catalogue,
+                dependency_allowed=dependency_allowed,
+            )
         report = pull_all(
             ConfigManager(config_dir),
-            org.tenant_id,
-            kinds=KINDS,
-            names=[_field(i, "hub_id") for i in wanted],
-            subscribe=True,
-            auto_push=False,
-            on_conflict="adopt-link",
-            # Unattended: no model call, no tokens spent without consent (R4).
+            tenant,
+            kinds=(kind,),
+            client=client,
             allow_llm=False,
+            on_conflict="adopt-link",
+            automatic=ref,
+            subscribe=choices["subscribe"],
+            auto_push=False,
+            prepared_teams=prepared,
+            discovered_items=wanted if prepared is None else None,
+            admit=admitted,
+            policy_commit_admit=lambda: admitted(local_only=True),
         )
-        for outcome in getattr(report, "items", None) or []:
-            if _field(outcome, "outcome") in _RETRY_OUTCOMES:
-                retry.add((_field(outcome, "kind"), _field(outcome, "hub_id")))
-        adopted = _adopted_rows(report)
-
-    next_seen: dict[str, list[str]] = {k: list(v) for k, v in seen.items() if isinstance(v, list)}
-    for item in items:
-        key = (_field(item, "kind"), _field(item, "hub_id"))
-        if key in retry or not isinstance(key[0], str) or not isinstance(key[1], str):
-            continue
-        bucket = next_seen.setdefault(key[0], [])
-        if key[1] not in bucket:
-            bucket.append(key[1])
-    floor = time.time() + CATALOGUE_FLOOR_SECONDS
-
-    def _write(data: dict[str, Any]) -> None:
-        data.setdefault("seen", {})[org.tenant_id] = next_seen
-        data.setdefault("next_catalogue_at", {})[org.tenant_id] = floor
-        if wanted:
-            # The last automatic run's adoptions, per org, for ``lop hub org``.
-            # Replaced (not appended) each run so the record stays bounded.
-            data.setdefault("last_enrol", {})[org.tenant_id] = {
-                "at": time.time(),
-                "pulled": len(wanted) - len(retry) - len(adopted),
-                "adopted": adopted,
+        for item in report.items:
+            if item.kind == kind:
+                outcomes[item.hub_id] = item.outcome
+            elif item.kind == "agent" and item.outcome != "failed":
+                dependencies.add(item.hub_id)
+        summary["adopted"].extend(_adopted_rows(report))
+        summary["pulled"] += sum(v == "pulled" for v in outcomes.values())
+    for hub_id, outcome in outcomes.items():
+        if outcome == "failed":
+            failures = (retries.get(hub_id) or {}).get("failures", 0) + 1
+            retries[hub_id] = {
+                "after": time.time() + cat.retry_delay(failures),
+                "failures": failures,
             }
+        else:
+            seen.add(hub_id)
+            retries.pop(hub_id, None)
 
-    written = el.update_record(config_dir, _write)
-    record.update(seen=written.get("seen"), next_catalogue_at=written.get("next_catalogue_at"))
-    if wanted:
-        logger.info(
-            "org hub: enrolled %d new item(s) from %s", len(wanted) - len(retry), org.tenant_name
-        )
+    def write(data: dict[str, Any]) -> None:
+        stored = data.setdefault("seen", {}).setdefault(tenant, {})
+        stored[kind] = sorted(seen)
+        if dependencies:
+            stored["agent"] = sorted(dependencies.union(stored.get("agent") or ()))
+        listed = {row["id"] for row in rows}
+        data.setdefault(retry_key, {})[tenant] = {k: v for k, v in retries.items() if k in listed}
+        if wanted:
+            data.setdefault("last_enrol", {})[tenant] = summary
+
+    el.update_record(config_dir, write, guard=admitted)
+    return next_at
+
+
+def refresh_team_gate(config_dir: Path, ref: TeamSubscription) -> bool:
+    """A freshly verified desktop enable may precede the next eligibility refresh.
+
+    True means no further prompt refresh is needed. Keep the prompt pending
+    on lock contention or a transient membership error, never for a different
+    login, changed destination, Off, or a definitive membership verdict.
+    """
+    from local_operator.hub_org.team_catalogue import current_subscription
+
+    store = el._desktop_store.get()
+    login = el.DesktopLogin.capture(store, ref.base_url) if store is not None else None
+
+    def selected() -> tuple[Any, str | None] | None:
+        if store is not None and (login is None or not login.current()):
+            return None
+        base = el._configured_base_url(config_dir)
+        choices = ref.selection(config_dir)
+        if base != ref.base_url or not any(choices[kind] for kind in KINDS):
+            return None
+        person = el.person_client(config_dir, base)
+        if (
+            person is not None
+            and person[1] == ref.account_id
+            and el._configured_base_url(config_dir) == base
+        ):
+            return person
+        return None
+
+    if (
+        not any(ref.selection(config_dir).values())
+        or el._configured_base_url(config_dir) != ref.base_url
+    ):
+        return True
+    with el.refresh_lock(config_dir) as held:
+        if not held:
+            return False
+        person = selected()
+        if person is None or current_subscription(config_dir, ref.tenant_id, ref.account_id) == ref:
+            return True
+        try:
+            complete = el.refresh_memberships_locked(
+                config_dir,
+                boundary="team-subscription",
+                selected=person,
+                admit=lambda: selected() is not None,
+            )
+            read = el.TeamRead.capture(login)
+        except PermissionError:
+            # The login or choice moved while the membership response was in flight.
+            return True
+    if complete and current_subscription(config_dir, ref.tenant_id, ref.account_id) == ref:
+        if selected() is not None:
+            refresh_team_tools(config_dir, "team-subscription", read=read)
+    return complete
+
+
+@dataclass
+class _PendingActivation:
+    boundary: str
+    tenants: set[str]
+
+
+# One waiter per login across all origins. Once the worker takes the lock,
+# a new signal may postdate its GET, so it must be able to queue a successor.
+# Never hold this mutex over file locking, login checks or I/O.
+_activation_waiters: dict[el.DesktopLogin, _PendingActivation] = {}
+_activation_mutex = threading.Lock()
+
+
+def on_desktop_team_change(
+    config_dir: Path,
+    store: Any,
+    *,
+    base: str,
+    boundary: str,
+    tenants: set[str],
+    account_id: str | None = None,
+    bearer: str | None = None,
+) -> threading.Thread | None:
+    """Treat a successful desktop read as a hint, never as a membership grant.
+
+    A trial is a mutation. For external purchases and accepted invitations,
+    only a newly observed Team justifies bypassing the normal six-hour TTL.
+    A rotating proxy bearer must not wake a different displayed person's tools.
+    """
+    from local_operator.hub_org import team_catalogue
+
+    if (
+        not tenants
+        or not (account_id or bearer)
+        or store.db_path != (config_dir / "auth.db").resolve()
+    ):
+        return
+    login = el.DesktopLogin.capture(store, base, bearer=bearer)
+    if login is None or (account_id is not None and account_id != login.account):
+        return None
+    account = login.account
+    current = login.current
+    pending = _PendingActivation(boundary, set(tenants))
+
+    def stop_waiting() -> None:
+        with _activation_mutex:
+            if _activation_waiters.get(login) is pending:
+                del _activation_waiters[login]
+
+    def needed() -> bool:
+        if pending.boundary == "team-trial":
+            return True
+        record = el.read_record(config_dir) or {}
+        if (record.get("base_url"), record.get("account_id")) != (base, account):
+            return True
+        failed = record.get("last_error_at")
+        if isinstance(failed, (int, float)) and time.time() - failed < el.ERROR_BACKOFF_SECONDS:
+            return False
+        return not pending.tenants.issubset(org.tenant_id for org in el.eligible_orgs(config_dir))
+
+    def run() -> None:
+        try:
+            with team_catalogue.desktop_login(store, refresh=False):
+                if not current():
+                    return
+                with el.refresh_lock(config_dir, wait=True) as held:
+                    stop_waiting()
+                    if not held or not current() or not needed():
+                        return
+                    selected = el.person_client(config_dir, base)
+                    if selected is None or selected[1] != account or not current():
+                        return
+                    if not el.refresh_memberships_locked(
+                        config_dir, boundary=pending.boundary, selected=selected, admit=current
+                    ):
+                        return
+                    read = el.TeamRead.capture(login)
+                if current() and pending.tenants.intersection(
+                    o.tenant_id for o in el.eligible_orgs(config_dir)
+                ):
+                    refresh_team_tools(config_dir, pending.boundary, read=read)
+                    if current():
+                        sync_new_teams(config_dir)
+        except Exception:  # noqa: BLE001 - best effort, including a login change at replace
+            logger.debug("desktop Team refresh skipped (%s)", pending.boundary, exc_info=True)
+        finally:
+            stop_waiting()
+
+    if not needed():
+        return None
+    with _activation_mutex:
+        if waiting := _activation_waiters.get(login):
+            waiting.tenants.update(tenants)
+            # A mutation must force verification even if an older read now
+            # reports the same tenant as the invitation/purchase hint.
+            if boundary == "team-trial":
+                waiting.boundary = boundary
+            return None
+        _activation_waiters[login] = pending
+    try:
+        thread = threading.Thread(target=run, name="hub-org-team-change", daemon=True)
+        thread.start()
+    except RuntimeError:
+        stop_waiting()
+        raise
+    return thread
+
+
+def prompt_team_sync(
+    config_dir: Path, refresh: TeamSubscription | None = None, *, desktop_store: Any | None = None
+) -> None:
+    """An agent runtime may be separate from the daemon; queue the same locked pass."""
+
+    def run() -> None:
+        try:
+            from local_operator.hub_org import team_catalogue
+
+            # A raw thread does not inherit the desktop task's login context.
+            with team_catalogue.desktop_login(desktop_store):
+                if refresh is not None:
+                    refresh_team_gate(config_dir, refresh)
+                sync_new_teams(config_dir)
+        except Exception:  # noqa: BLE001 - priming must not fail the subscription
+            logger.debug("could not prime the team enrol gate", exc_info=True)
+
+    threading.Thread(target=run, name="hub-org-team-enabled", daemon=True).start()

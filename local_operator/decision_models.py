@@ -63,6 +63,32 @@ DECISION_MODEL_ALIASES = frozenset(
 #: literal in the pattern: a new generation is a new entry, not a wider regex.
 _DATED_ECHO_RE = re.compile(r"^(?:typesafe/)?jev-1\.13-\d{8}$")
 
+#: Canonical id for the multimodal System 1 decision generation (Jev 1.14,
+#: supporting image ``assets`` and ``box`` / ``noul`` visual grounding).
+CANONICAL_MULTIMODAL_DECISIONS_MODEL = "jev-1.14"
+
+#: Pinned TypeSafe vendor id for the multimodal System 1 generation.
+PINNED_MULTIMODAL_DECISIONS_MODEL = "jev-1.14.0"
+
+#: Preview vendor alias for the multimodal System 1 generation.
+PREVIEW_MULTIMODAL_DECISIONS_MODEL = "jev-preview"
+
+#: OpenRouter catalogue id for the multimodal System 1 generation.
+OPENROUTER_MULTIMODAL_DECISIONS_MODEL = "typesafe/jev-1.14"
+
+#: Undated aliases of :data:`CANONICAL_MULTIMODAL_DECISIONS_MODEL`.
+MULTIMODAL_DECISION_MODEL_ALIASES = frozenset(
+    {
+        CANONICAL_MULTIMODAL_DECISIONS_MODEL,
+        PINNED_MULTIMODAL_DECISIONS_MODEL,
+        PREVIEW_MULTIMODAL_DECISIONS_MODEL,
+        OPENROUTER_MULTIMODAL_DECISIONS_MODEL,
+    }
+)
+
+#: ``jev-1.14-YYYYMMDD`` / ``typesafe/jev-1.14-YYYYMMDD``.
+_DATED_MULTIMODAL_ECHO_RE = re.compile(r"^(?:typesafe/)?jev-1\.14-\d{8}$")
+
 
 def canonical_model_id(model: str | None) -> str:
     """The canonical id for a known spelling; an unknown id is returned unchanged.
@@ -79,6 +105,10 @@ def canonical_model_id(model: str | None) -> str:
     spelling = model.strip()
     if spelling in DECISION_MODEL_ALIASES or _DATED_ECHO_RE.fullmatch(spelling):
         return CANONICAL_DECISIONS_MODEL
+    if spelling in MULTIMODAL_DECISION_MODEL_ALIASES or _DATED_MULTIMODAL_ECHO_RE.fullmatch(
+        spelling
+    ):
+        return CANONICAL_MULTIMODAL_DECISIONS_MODEL
     # Deliberately the ORIGINAL string, not ``spelling``: an unknown id that
     # arrived with incidental whitespace is still not ours to rewrite.
     return model
@@ -86,8 +116,13 @@ def canonical_model_id(model: str | None) -> str:
 
 __all__ = [
     "CANONICAL_DECISIONS_MODEL",
+    "CANONICAL_MULTIMODAL_DECISIONS_MODEL",
     "DECISION_MODEL_ALIASES",
+    "MULTIMODAL_DECISION_MODEL_ALIASES",
     "OPENROUTER_DECISIONS_MODEL",
+    "OPENROUTER_MULTIMODAL_DECISIONS_MODEL",
     "PINNED_DECISIONS_MODEL",
+    "PINNED_MULTIMODAL_DECISIONS_MODEL",
+    "PREVIEW_MULTIMODAL_DECISIONS_MODEL",
     "canonical_model_id",
 ]

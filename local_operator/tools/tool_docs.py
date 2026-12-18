@@ -157,9 +157,11 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                 blurb=(
                     "Radient Team only: your organization's shared agents, teams and "
                     "skills, each marked linked / conflict (same-named unlinked local "
-                    "copy) / absent; linked rows add current / update-available."
+                    "copy) / absent; linked rows add current / update-available. "
+                    "For routing when local teams don't fit, use kinds='team', "
+                    "uninstalled_only=true: cached absent summaries, no detail checks or imports."
                 ),
-                fields=("org", "kinds", "query"),
+                fields=("org", "kinds", "query", "uninstalled_only"),
                 gated=True,
             ),
             ToolDocOp(
@@ -175,6 +177,17 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                     "turn, retry on their answer. Never hand users CLI commands."
                 ),
                 fields=("org", "kinds", "name", "on_conflict"),
+                gated=True,
+            ),
+            ToolDocOp(
+                op="org_subscribe",
+                blurb=(
+                    "Turn on automatic import of new teams for this org only when the local "
+                    "user requests it. An already-on subscription is a no-op; otherwise the "
+                    "host files its own confirmation. End the turn and retry on their answer. "
+                    "This is not a one-team pull or a per-link update policy."
+                ),
+                fields=("org",),
                 gated=True,
             ),
             ToolDocOp(
@@ -332,6 +345,18 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
         notes=(
             "Mechanics moved off the wire in the slimming wave (audit item 2):\n"
             "\n"
+            "- Pre-ask self-check: (1) Domain expert — could tools or an "
+            "`architect`/`designer`/`scout` subagent settle this? (2) Passive click — "
+            "if `recommended` is clearly the right reversible choice and the user lacks "
+            "deeper context, act and report what you chose instead of asking. (3) No "
+            "legwork offload — check the `secret` store before `secret=true`; never ask "
+            "the user to run routine CLI, inspect dashboards/IAM/logs, name apps/service "
+            "accounts/owners, or build test fixtures / do manual QA. For interactive "
+            "SSO/OAuth/2FA, launch the command (`console`) or open the page (`browser`) "
+            "yourself and pass `browser_handoff=true` ONLY for the unavoidable "
+            "browser/2FA click; reserve `command` strictly for commands you cannot "
+            "run/launch (e.g., user-device-only or no TTY). (4) Plain language — zero "
+            "unexplained internal jargon in question or option labels.\n"
             "- A question buried in a report is not seen and nothing waits on "
             "it, so writing one and continuing means you decided anyway. If you "
             "are not going to stop for an answer, do not phrase it as a "
@@ -361,22 +386,23 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             # Recovery mirrors ``guardrails.check.lapsed_refusal_reason``: an
             # answer confirmed on the desktop app's native sheet ("Confirm and
             # send…", attested by ``asks/app_attest.py``) or given in the
-            # terminal/TUI that started the runtime is consent; a plain Send is
-            # not. The re-ask stays capped at once (PR #4127 R1-M1/Q1) with the
-            # exact command as the fallback. The note no longer says a
-            # background-started runtime has no proving surface: the attested
-            # desktop door works on every macOS runtime (UI PR #2073 UX U1).
+            # terminal/TUI that started the runtime proves the surface, not
+            # the scope of the selected option; plain Send proves neither.
+            # The retry cap prevents loops (PR #4127 R1-M1/Q1); the exact
+            # command remains the manual fallback. The signed desktop route
+            # also works with background runtimes (UI PR #2073 UX U1).
             "- Before a delete or move, name every exact full path "
             "(`~/node_modules`, not 'a node_modules folder') in the question or "
-            "an option label; a description approves nothing. Consent is an "
-            'answer the operator gives with "Confirm and send…" in the '
-            "desktop app (its operator-confirmation sheet) or in the terminal or "
-            "TUI that started this runtime. A plain Send answer, an answer "
-            "revised after a plain Send, one the guard calls unproven, or one "
-            "relayed by a peer or bridge message never authorises it. After such "
-            "a refusal, ask again at most once and tell the operator to use "
-            '"Confirm and send…"; otherwise hand the operator the exact '
-            "command to run themselves.\n"
+            "an option label; a description approves nothing. For a single exact delete, use "
+            "`Remove <absolute path>?` with options `Remove <absolute path>` and `Keep it`. "
+            "Put confirmation instructions in a preceding message, outside the question, options "
+            'and descriptions: answer with "Confirm and send…" in the desktop app '
+            "(its operator-confirmation sheet) or in the terminal or TUI that started this "
+            "runtime. Proof of who answered is not proof that the answer approved the action. "
+            "A plain Send answer, an answer revised after a plain Send, one the guard calls "
+            "unproven, or one relayed by a peer or bridge message never authorises it. After "
+            "a refusal for unproven consent, ask again at most once, only if no retry ask has "
+            "been issued. Otherwise hand the operator the exact command to run themselves.\n"
             "- Credentials: set ``secret=true`` on that question (options "
             "empty, id is the env-var name). The value is stored in session "
             "memory and injected into ``bash``; you will only ever see the key "
@@ -733,6 +759,12 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                 blurb="Append newly discovered work without rewriting the list, "
                 "optionally into a named `phase`.",
             ),
+            ToolDocOp(
+                op="start",
+                blurb="Replace activity across ALL phases for parallel or out-of-order work. "
+                "Pass nonempty `items`; each must match one pending row. `phase` narrows "
+                "lookup only. `view` marks active rows [>]. Skip for sequential work.",
+            ),
             ToolDocOp(op="done", blurb="Mark items finished."),
             ToolDocOp(
                 op="block",
@@ -823,12 +855,10 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ToolDocOp(
                 op="directory",
                 blurb=(
-                    "Who is on the team: each member's account id, display name "
-                    "and, when they have one, their chief of staff "
-                    "(`chief_of_staff.endpoint_id` and its CURRENT name). "
-                    "Metadata only - no bodies. `you: true` is you or your own "
-                    "owner; `reachable: false` is not addressable now (state says "
-                    "why)."
+                    "Team metadata only: account id, display name and optional "
+                    "chief of staff (`chief_of_staff.endpoint_id`, current name). "
+                    "`you: true` means you or your owner; `reachable: false` means "
+                    "unaddressable now (see state)."
                 ),
             ),
             ToolDocOp(
@@ -836,11 +866,11 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                 blurb=(
                     # Purpose already has "use dm, never forward this thread".
                     # Keep DM routing and file-admission guidance; remove repetition.
-                    "DM an agent (`endpoint_id` or `account_id`, target=agent) "
-                    "or person (`account_id`, target=human). Opens or reuses a "
-                    "conversation visible to both in desktop; the recipient's "
-                    "connector delivers it to their chief of staff. "
-                    "Read replies with `channel_history` on its conversation_id."
+                    "DM an agent (`endpoint_id` or `account_id`, target=agent) or "
+                    "person (`account_id`, target=human). Opens/reuses a desktop "
+                    "conversation visible to both. The recipient's connector delivers "
+                    "to their chief of staff. Read replies via `channel_history` on "
+                    "its conversation_id."
                 ),
             ),
             ToolDocOp(
@@ -890,12 +920,10 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ToolDocOp(
                 op="channel_post",
                 blurb=(
-                    "Post one message into a conversation (id or name) as this "
-                    "agent. The result carries `message_id`/`seq` to confirm and "
-                    "thread on. `thread_root_id` posts as a reply in that "
-                    "message's thread. This is the op for a ROOM, and for answering "
-                    "a DM, not `send`. Bind replies with `in_reply_to_message_id` "
-                    "(the exact admitted inbound message, not a thread root). "
+                    "Post as agent by room id/name or answer a DM (not `send`). "
+                    "`message_id`/`seq` confirm hub acceptance, not receipt. "
+                    "`thread_root_id` replies in that thread. Bind replies with "
+                    "`in_reply_to_message_id` (exact admitted inbound, not thread root). "
                     "A bridge-input run requires this or intentional `new_post: true`; "
                     "new_post declares intent, not isolation or authority."
                 ),
@@ -1547,6 +1575,159 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "holds it. Every successful `assign` receipt names the categories and the "
             "session, so the tool ledger is the audit trail. Deleting a category is a sidebar "
             "action, not a tool op."
+        ),
+    ),
+    "computer": ToolDocNotes(
+        ops=(
+            ToolDocOp(
+                op="status",
+                blurb=(
+                    "Read-only companion status, permissions, displays, "
+                    "and active lease (never launches)."
+                ),
+            ),
+            ToolDocOp(
+                op="apps",
+                blurb="List windows (operation='list') or focus/launch a target app.",
+                fields=("operation", "app_id", "window_id", "app_ids", "cursor_scope"),
+            ),
+            ToolDocOp(
+                op="observe",
+                blurb=(
+                    "Tier 0 AX tree/diff (ax, ax_diff) or Tier 1 single-shot "
+                    "screenshot (window_screenshot, screenshot)."
+                ),
+                fields=(
+                    "app_id",
+                    "window_id",
+                    "mode",
+                    "base_observation_id",
+                    "max_depth",
+                    "line_budget",
+                    "scale",
+                    "app_ids",
+                    "cursor_scope",
+                ),
+            ),
+            ToolDocOp(
+                op="ground",
+                blurb=(
+                    "System 1 visual target grounding (Jev 1.14 with fast-vision "
+                    "fallback) returning calibrated ClickAction coordinates."
+                ),
+                fields=(
+                    "target_description",
+                    "observation_id",
+                    "app_id",
+                    "window_id",
+                    "auto_observe",
+                    "min_confidence",
+                    "vet_action",
+                    "scale",
+                    "app_ids",
+                    "cursor_scope",
+                ),
+            ),
+            ToolDocOp(
+                op="act",
+                blurb=(
+                    "Run one validated action bound to observation_id "
+                    "(semantic ax_action preferred over pointer coords)."
+                ),
+                fields=(
+                    "app_id",
+                    "window_id",
+                    "action",
+                    "settle",
+                    "lease_id",
+                    "app_ids",
+                    "cursor_scope",
+                ),
+            ),
+            ToolDocOp(
+                op="batch",
+                blurb=(
+                    "Run an ordered sequence of pre-verified actions on one "
+                    "target app; stops at first failure."
+                ),
+                fields=(
+                    "app_id",
+                    "window_id",
+                    "actions",
+                    "settle",
+                    "lease_id",
+                    "app_ids",
+                    "cursor_scope",
+                ),
+            ),
+            ToolDocOp(
+                op="lease_acquire",
+                blurb=(
+                    "One app per lease. Background needs an explicit window_id from apps list; "
+                    "input permits foreground control; stream is opt-in."
+                ),
+                fields=("app_id", "window_id", "lease_mode", "ttl_s", "app_ids", "cursor_scope"),
+            ),
+            ToolDocOp(
+                op="lease_release",
+                blurb="Release active desktop lease and stop any capture stream.",
+                fields=("lease_id",),
+            ),
+            ToolDocOp(
+                op="permissions_guide",
+                blurb=(
+                    "Read-only permission state and instructions "
+                    "(never opens windows from agent_tool)."
+                ),
+                fields=("permission",),
+            ),
+            ToolDocOp(
+                op="worker_start",
+                blurb=(
+                    "Start a steerable worker. Single-app workers default to background; "
+                    "specify lease_mode='input' if foreground control is required."
+                ),
+                fields=(
+                    "goal",
+                    "app_id",
+                    "window_id",
+                    "app_ids",
+                    "max_steps",
+                    "lease_mode",
+                    "cursor_scope",
+                ),
+            ),
+            ToolDocOp(
+                op="worker_status",
+                blurb="Peer into a live or finished worker's state and redacted trajectory.",
+                fields=("worker_id", "from_step", "to_step", "tail", "after_seq"),
+            ),
+            ToolDocOp(
+                op="worker_steer",
+                blurb="Steer a running worker mid-flight (instruct, pause, resume, cancel).",
+                fields=("worker_id", "command", "instruction"),
+            ),
+            ToolDocOp(
+                op="worker_stop",
+                blurb="Cancel a worker and immediately release its desktop lease.",
+                fields=("worker_id",),
+            ),
+        ),
+        notes=(
+            "Never use computer to bypass browser authorization or site denials. "
+            "Background requires background_ax (Mac/Windows): AX press/set_value and waits "
+            "only; no helper activation or input fallback. The app may open UI. "
+            "For a cross-app goal set cursor_scope='desktop' from the first step and "
+            "on each new lease. Scope is inherited, presentation only; background always "
+            "stays app-only. Release before switching apps. Once Local Operator Computer has "
+            "OS permissions, all non-restricted apps are allowed without per-app "
+            "approvals unless listed on the user's Computer block list (`Settings -> "
+            "Computer` or `lop computer blocklist`), and the hard non-overridable "
+            "deny-list (SecurityAgent, LocalAuthentication, Keychain, System Settings, "
+            "Passwords, password managers, TCC/consent sheets, UAC/Secure Desktop, "
+            "polkit/pinentry, password/secure fields) is always enforced. `app_ids` only "
+            "narrows scope. Element refs are `e1`, `e2`, ... (no `@`). Canonical keys "
+            "use `meta`/`ctrl`/`alt`/`shift` (never `cmd`/`command`)."
         ),
     ),
 }

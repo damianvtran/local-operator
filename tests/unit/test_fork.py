@@ -1609,6 +1609,112 @@ def test_a_fork_of_a_temporary_chat_is_retained(tmp_path: Path) -> None:
     assert temporary.is_marked(tmp_path, PARENT_ID)
 
 
+def test_side_snapshot_admission_checks_both_durable_classifiers(tmp_path: Path) -> None:
+    from local_operator.resume import ORIGIN_AGENT_CONFIG, ORIGIN_NAME
+    from local_operator.session.retention import DESKTOP_MARKER_NAME
+    from local_operator.session.side_conversations import can_snapshot
+
+    parent = _seed_parent(tmp_path)
+    assert can_snapshot(parent)
+    marker = parent / DESKTOP_MARKER_NAME
+    for purpose in ("agents-config", "future-editor"):
+        marker.write_text(json.dumps({"purpose": purpose}))
+        assert not can_snapshot(parent)
+    marker.write_text("{}")
+    for origin in (ORIGIN_AGENT_CONFIG, ORIGIN_SUBAGENT, "future-machine-run"):
+        mark_session_origin(parent, origin)
+        assert not can_snapshot(parent)
+    (parent / ORIGIN_NAME).write_text("{")
+    assert not can_snapshot(parent)
+    mark_session_origin(parent, ORIGIN_FORK)
+    assert can_snapshot(parent)
+
+
+def test_side_origin_write_failure_leaves_no_orphan(tmp_path: Path, monkeypatch) -> None:
+    from local_operator.resume import ORIGIN_NAME
+    from local_operator.session.side_conversations import SideSnapshot
+
+    parent = _seed_parent(tmp_path)
+    write = Path.write_text
+
+    def fail_origin(path, *args, **kwargs):
+        if path.name == ORIGIN_NAME:
+            raise OSError("origin unavailable")
+        return write(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", fail_origin)
+    with pytest.raises(ForkError, match="side conversation origin"):
+        fork_session(tmp_path, parent.name, side=SideSnapshot(require_approval=False))
+    assert list(parent.parent.iterdir()) == [parent]
+    # Ordinary forks deliberately keep the longstanding best-effort contract.
+    ordinary = parent.parent / fork_session(tmp_path, parent.name)
+    assert (ordinary / TRANSCRIPT_NAME).read_bytes() == (parent / TRANSCRIPT_NAME).read_bytes()
+
+
+def test_side_promotion_never_moves_a_directory_or_symlink(tmp_path: Path) -> None:
+    from local_operator.session.side_conversations import promote
+
+    parent = _seed_parent(tmp_path)
+    marker = parent / "side-conversation.json"
+    receipt = parent / "promoted-side-conversation.json"
+    marker.mkdir()
+    assert not promote(parent)
+    assert marker.is_dir() and not receipt.exists()
+    marker.rmdir()
+    marker.symlink_to(parent / TRANSCRIPT_NAME)
+    assert not promote(parent)
+    assert marker.is_symlink() and not receipt.exists()
+    marker.unlink()
+    marker.write_text("{}")
+    receipt.mkdir()
+    assert not promote(parent)
+    assert marker.is_file() and receipt.is_dir()
+
+
+def test_nested_side_conversations_keep_team_manager_and_tool_ceiling(tmp_path: Path) -> None:
+    from local_operator.agents import AgentRegistry
+    from local_operator.resume import read_session_attachment
+    from local_operator.session.side_conversations import SideSnapshot, is_side
+    from local_operator.teams import TeamEditFields, TeamRegistry
+    from local_operator.web_search.tool import build_web_search_tool
+    from tests.unit.network.test_mobility import (
+        _agent_fields,
+        _authorize_source,
+        _open_team_session,
+    )
+
+    parent = _seed_parent(tmp_path)
+    AgentRegistry(tmp_path).create_agent(_agent_fields(name="lead", tags=["role"]))
+    team = TeamRegistry(tmp_path).create_team(
+        TeamEditFields(name="bound-team", instructions="original", manager="lead")
+    )
+    _authorize_source(tmp_path, parent, team.name)
+    source = _open_team_session(tmp_path, parent)
+    assert (source.active_team_name, source.active_agent) == (team.name, "lead")
+    side = SideSnapshot(require_approval=True)
+    child = parent.parent / fork_session(tmp_path, parent.name, side=side)
+    nested = parent.parent / fork_session(tmp_path, child.name, side=side)
+    web = build_web_search_tool()
+    assert web is not None
+    task = next(tool for tool in source._tools if tool.name == "task")
+    for directory in (child, nested):
+        assert is_side(directory)
+        assert read_session_attachment(directory) == read_session_attachment(parent)
+        reopened = _open_team_session(tmp_path, directory)
+        assert (reopened.active_team_name, reopened.active_agent) == (team.name, "lead")
+        reopened.set_fallback_tool_resolver(lambda name: task)
+        assert reopened._resolve_tool_outside_inventory("task") is None
+        reopened.refresh_tools([web, task])
+        assert {tool.name for tool in reopened._tools} == {"web_search"}
+        reopened.set_tool_inventory(["web_search"])
+        assert reopened.promote_side_conversation()
+        assert not is_side(directory)
+        assert {tool.name for tool in reopened._tools} == {"web_search"}
+        promoted = _open_team_session(tmp_path, directory)
+        assert (promoted.active_team_name, promoted.active_agent) == (team.name, "lead")
+        assert read_session_attachment(directory) == read_session_attachment(parent)
+
+
 def test_fork_carries_team_identity_without_carrying_mesh_ownership(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -1419,7 +1419,7 @@ async def test_usage_line_is_never_registered_as_typed_evidence() -> None:
     )
     result = await tool.execute("c1", {"command": "ls"}, None, None, ToolContext())
     assert _block_texts(result) == [
-        "Evidence ID: inspection-1",
+        "Evidence ID: inspection-1 (text)",
         "B2 = 42",
         "\n[1 of 2 commands used]",
     ]
@@ -1811,3 +1811,205 @@ async def test_verify_completion_uses_minimal_system_prompt_with_stable_caching_
     if bash_tool is not None:
         assert "background" not in (bash_tool.parameters or {}).get("properties", {})
     await parent_local.dispose()
+
+
+@pytest.mark.asyncio
+async def test_verify_completion_populates_unmet_images_and_supports_dynamic_visual_modality(
+    tmp_path, config_dir
+) -> None:
+    """Gen 11 Critic v4:
+    1. ``Session.verify_completion`` populates ``VerifierVerdict.unmet_images``
+       via ``cited_unmet_images`` (including sibling-group resolution, max 2
+       images, zero leakage from ``MET`` rows).
+    2. ``required_modalities={'image'}`` launches when a visual host tool
+       (exposing ``render_preview``/``browser_inspect``) is present even with
+       empty initial ``typed_evidence.images``, and relaxes gracefully on
+       ``PREVIEW_UNAVAILABLE_DETAIL`` while still refusing when no visual host
+       tool is present.
+    """
+    import base64
+    import io
+
+    from PIL import Image
+
+    from local_operator.harness.types import ImageContent
+    from local_operator.harness.verifier import PREVIEW_UNAVAILABLE_DETAIL
+
+    def _make_img(color: tuple[int, int, int]) -> ImageContent:
+        buf = io.BytesIO()
+        Image.new("RGB", (24, 24), color).save(buf, format="PNG")
+        return ImageContent(data=base64.b64encode(buf.getvalue()).decode())
+
+    img_met = _make_img((10, 200, 10))
+    img_u1 = _make_img((220, 30, 30))
+    img_u2 = _make_img((30, 30, 220))
+    img_u3 = _make_img((220, 220, 30))
+
+    async def preview_exec(tool_call_id, args, signal=None, on_update=None, context=None):
+        del signal, on_update, context
+        target = str(args.get("render_preview") or "")
+        if target == "missing_renderer.pptx":
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="inspect_target",
+                content=[TextContent(text="LibreOffice (soffice) is not installed.")],
+                is_error=True,
+                details={NOT_DISPATCHED_DETAIL: True, PREVIEW_UNAVAILABLE_DETAIL: True},
+            )
+        if target == "slide1.png":
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="inspect_target",
+                content=[TextContent(text="Rendered slide1.png"), img_met],
+            )
+        if target == "slide2.png":
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="inspect_target",
+                content=[TextContent(text="Rendered slide2.png"), img_u1],
+            )
+        if target == "slide3.png":
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="inspect_target",
+                content=[TextContent(text="Rendered slide3.png"), img_u2, img_u3],
+            )
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="inspect_target",
+            content=[TextContent(text="text check ok")],
+        )
+
+    visual_host_tool = AgentTool(
+        name="inspect_target",
+        description="Inspect workspace with visual preview.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "command": {"type": "string"},
+                "render_preview": {"type": "string"},
+                "browser_inspect": {"type": "string"},
+            },
+        },
+        approval_tier="read",
+        execute=preview_exec,
+    )
+
+    # 1) Dynamic visual inspection + unmet_images population (sibling resolution,
+    #    max 2 images, zero leakage of MET img_met).
+    def reply_unmet(request: ChatRequest) -> list[Any]:
+        done = len(tool_results(request))
+        if done == 0:
+            return tool_turns(
+                ("inspect_target", {"render_preview": "slide1.png"}),
+                ("inspect_target", {"render_preview": "slide2.png"}),
+                ("inspect_target", {"render_preview": "slide3.png"}),
+            )
+        # inspection-1 (text), inspection-2 (img_met)
+        # inspection-3 (text), inspection-4 (img_u1)
+        # inspection-5 (text), inspection-6 (img_u2), inspection-7 (img_u3)
+        return text_turn(
+            json.dumps(
+                {
+                    "requirements": [
+                        {
+                            "requirement": "Slide 1 cover matches spec",
+                            "status": "MET",
+                            "modality": "image",
+                            "evidence_ids": ["inspection-2"],
+                            "findings": "Cover looks clean.",
+                        },
+                        {
+                            "requirement": "Slide 2 chart overlaps axis",
+                            "status": "UNMET",
+                            "modality": "image",
+                            # Cite sibling text receipt inspection-3 -> resolves img_u1!
+                            "evidence_ids": ["inspection-3"],
+                            "findings": "Legend overlaps bars.",
+                        },
+                        {
+                            "requirement": "Slide 3 footer clipped",
+                            "status": "UNMET",
+                            "modality": "image",
+                            # Direct citations to both img_u2 and img_u3 -> capped at 2 total!
+                            "evidence_ids": ["inspection-6", "inspection-7"],
+                            "findings": "Footer clipped.",
+                        },
+                    ]
+                }
+            )
+        )
+
+    parent = make_parent(tmp_path / "unmet_imgs", TreeStream(reply_unmet))
+    try:
+        verdict = await parent.verify_completion(
+            request="Build 3 clean slides.",
+            claim="Done.",
+            host_tools=[visual_host_tool],
+            typed_evidence=VerifierEvidence(required_modalities=frozenset({"image"})),
+            limits=VerifierLimits(max_commands=4, local_tool_allowance=0, wall_s=30),
+        )
+        assert verdict.status == "FAIL"
+        assert verdict.ended_by == "verdict"
+        assert len(verdict.unmet_images) == 2
+        assert [img.data for img in verdict.unmet_images] == [img_u1.data, img_u2.data]
+        assert img_met.data not in [img.data for img in verdict.unmet_images]
+    finally:
+        await parent.dispose()
+
+    # 2) PreviewUnavailableError gracefully relaxes required_modalities={"image"} -> PASS.
+    def reply_unavail(request: ChatRequest) -> list[Any]:
+        done = len(tool_results(request))
+        if done == 0:
+            return tool_turns(
+                ("inspect_target", {"render_preview": "missing_renderer.pptx"}),
+                ("inspect_target", {"command": "python3 -c 'print(1)'"}),
+            )
+        return text_turn(
+            json.dumps(
+                {
+                    "requirements": [
+                        {
+                            "requirement": "Deck text and structure verified",
+                            "status": "MET",
+                            "modality": "text",
+                            "evidence_ids": ["inspection-1"],
+                            "findings": "Verified XML and text content.",
+                        }
+                    ]
+                }
+            )
+        )
+
+    parent_unavail = make_parent(tmp_path / "unavail_relax", TreeStream(reply_unavail))
+    try:
+        verdict_unavail = await parent_unavail.verify_completion(
+            request="Create deck.pptx.",
+            claim="Done.",
+            host_tools=[visual_host_tool],
+            typed_evidence=VerifierEvidence(required_modalities=frozenset({"image"})),
+            limits=VerifierLimits(max_commands=4, local_tool_allowance=0, wall_s=30),
+        )
+        assert verdict_unavail.status == "PASS", verdict_unavail
+        assert verdict_unavail.commands == 1  # preview_unavailable call was not charged
+        assert verdict_unavail.unmet_images == ()
+    finally:
+        await parent_unavail.dispose()
+
+    # 3) Control: required_modalities={"image"} with NO initial images AND NO
+    #    visual host tool still refuses before launching the child.
+    refused_stream = TreeStream(lambda _r: text_turn("never"))
+    parent_refuse = make_parent(tmp_path / "refuse_no_vis_tool", refused_stream)
+    try:
+        verdict_refused = await parent_refuse.verify_completion(
+            request="Check visual.",
+            claim="Done.",
+            host_tools=[inspect_tool([])],
+            typed_evidence=VerifierEvidence(required_modalities=frozenset({"image"})),
+        )
+        assert verdict_refused.status == "INCONCLUSIVE"
+        assert verdict_refused.ended_by == "refused"
+        assert "required image evidence is unavailable" in verdict_refused.findings
+        assert refused_stream.requests == []
+    finally:
+        await parent_refuse.dispose()

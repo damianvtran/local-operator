@@ -22,6 +22,7 @@ from local_operator.memory import (
     MEMORY_TOOL_OPS,
     MEMORY_TOOL_REQUIRED,
     MEMORY_TOOL_SCOPES,
+    RECALL_HARD_TOKENS,
     RECALL_TOKENS,
     MemoryError,
     MemoryIdentity,
@@ -173,9 +174,10 @@ def _derived_title(text: str) -> str:
     line = stripped.splitlines()[0].strip()
     if len(line) <= _TITLE_CHARS:
         return line
-    if line[_TITLE_CHARS].isspace():
-        return line[:_TITLE_CHARS].rstrip()
-    head = line[:_TITLE_CHARS]
+    # Even whitespace exactly on the budget can strand a hex run without
+    # the word that identifies it ("remediation <sha> pushed"). Check this
+    # cut with the rest, while keeping the 100-character candidate eligible.
+    head = line[: _TITLE_CHARS + 1]
     # Candidate cuts, longest first: whitespace, then each token separator. A cut at a
     # separator can still split a run (``<digest>.bin`` cut at the ``.``), so the first
     # candidate the store's own guard admits wins; the text it came from already passed.
@@ -225,9 +227,11 @@ def _run(name: str, args: dict[str, Any], context: ToolContext | None) -> str:
     for key in ("version", "cursor"):
         if query.get(key):
             safe_segment(query[key])
-    budget = int(query.get("tokens", 1200))
-    if not 1 <= budget <= 2000:
-        raise MemoryError("Explicit recall accepts 1–2000 tokens; default is 1200.")
+    budget = int(query.get("tokens", RECALL_TOKENS))
+    if not 1 <= budget <= RECALL_HARD_TOKENS:
+        raise MemoryError(
+            f"Explicit recall accepts 1–{RECALL_HARD_TOKENS} tokens; default is {RECALL_TOKENS}."
+        )
     store = store_for(context)
     from local_operator.memory_capture import policy
 
@@ -368,7 +372,8 @@ def _run(name: str, args: dict[str, Any], context: ToolContext | None) -> str:
                 value.pop()
         if count_text_tokens(encoded()) > budget:
             raise MemoryError(
-                "Result exceeds recall budget. Read one revision or increase tokens up to 2000."
+                "Result exceeds recall budget. Read one revision or increase tokens "
+                f"up to {RECALL_HARD_TOKENS}."
             )
     return encoded()
 

@@ -73,7 +73,7 @@ CALLER = "ca11e4000001"
 
 
 @pytest.fixture(autouse=True)
-def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     home = tmp_path / "home"
     home.mkdir()
     store = tmp_path / "store"
@@ -86,10 +86,15 @@ def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     # Every relay listing below must be built, not served from the 2 s cache.
     monkeypatch.setattr(relay, "CATALOG_CACHE_S", 0)
     # The warn-once memo is process-wide; each case starts from an empty one.
-    from local_operator.session import unreadable_rows
+    from local_operator.session import deep_search, unreadable_rows
 
     monkeypatch.setattr(unreadable_rows, "_WARNED", set())
-    return store
+    try:
+        yield store
+    finally:
+        # ``search_store`` schedules ``deep_search``'s background SQLite indexer;
+        # drain it before pytest tears down ``tmp_path`` so no thread/fd lingers.
+        deep_search.drain()
 
 
 def _session(root: Path, session_id: str, name: str) -> Path:
@@ -204,7 +209,9 @@ async def test_tool_list_keeps_every_row_beside_a_nested_sidecar(root: Path, bad
 @pytest.mark.asyncio
 async def test_tool_list_query_survives_a_nested_transcript_line(root: Path) -> None:
     _store(root, "transcript")
-    text, details = await _tool(root, {"op": "list", "query": "needle", "limit": 100})
+    text, details = await _tool(
+        root, {"op": "list", "query": "needle", "scope": "local", "limit": 100}
+    )
     assert set(HEALTHY) <= _listed_ids(text), text
     assert BAD in _listed_ids(text), "the readable first line still matches"
 
@@ -213,7 +220,7 @@ async def test_tool_list_query_survives_a_nested_transcript_line(root: Path) -> 
 @pytest.mark.parametrize("bad", SIDECARS)
 async def test_tool_list_query_survives_a_nested_sidecar(root: Path, bad: str) -> None:
     _store(root, bad)
-    text, _ = await _tool(root, {"op": "list", "query": "needle", "limit": 100})
+    text, _ = await _tool(root, {"op": "list", "query": "needle", "scope": "local", "limit": 100})
     assert _listed_ids(text) == {*HEALTHY, BAD}, text
 
 
@@ -414,6 +421,7 @@ def test_nested_caches_cost_a_rebuild_not_the_listing(root: Path) -> None:
     cache.write_text(NESTED, encoding="utf-8")
     assert search_index._load(cache) == {}
     assert resume._load_origin_cache_file(cache) is None
+    assert resume._read_search_names(cache) is None
 
 
 # -- store-wide files: the archive index and the live registry ----------------
@@ -556,7 +564,9 @@ async def test_tool_list_query_skips_and_names_a_row_that_still_raises(
     """Review round 1, MINOR-3: ``list query=`` used to raise for the whole store."""
     _store(root, None)
     _raise_for_bad(monkeypatch)
-    text, details = await _tool(root, {"op": "list", "query": "needle", "limit": 100})
+    text, details = await _tool(
+        root, {"op": "list", "query": "needle", "scope": "local", "limit": 100}
+    )
     assert _listed_ids(text) == set(HEALTHY), text
     assert f"skipped 1 unreadable session: {BAD}" in text.splitlines(), text
     assert details["skipped"] == [BAD]
@@ -608,3 +618,55 @@ def test_a_nested_run_record_lists_the_row_with_an_unknown_stop(root: Path, reco
     }
     assert set(rows) == {*HEALTHY, BAD} and skipped == []
     assert rows[BAD]["stop_reason"] in ("", None)
+
+
+@pytest.mark.asyncio
+async def test_tool_list_query_survives_a_nested_search_names_cache(root: Path) -> None:
+    """A deeply nested ``session_search_names.v1.json`` costs a rebuild, never the search."""
+    _store(root, None)
+    names_cache = root / "cache" / "session_search_names.v1.json"
+    names_cache.parent.mkdir(parents=True, exist_ok=True)
+    names_cache.write_text(NESTED, encoding="utf-8")
+    resume._SEARCH_NAMES.clear()
+
+    text, details = await _tool(
+        root, {"op": "list", "query": "needle", "scope": "local", "limit": 100}
+    )
+    assert _listed_ids(text) == {*HEALTHY, BAD}, text
+    assert "skipped" not in details
+    rebuilt = json.loads(names_cache.read_text(encoding="utf-8"))
+    assert isinstance(rebuilt, dict) and BAD in rebuilt and HEALTHY[0] in rebuilt
+
+
+@pytest.mark.asyncio
+async def test_tool_list_query_skips_bad_row_even_with_warm_search_names_cache(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A row raising AFTER the warm ``_search_display_name`` hit is still skipped and uncached."""
+    _store(root, None)
+    bad_dir = root / "sessions" / BAD
+    resume.mark_session_origin(bad_dir, resume.ORIGIN_FORK, forked_at=1.0)
+    # Warm ``session_search_names.v1.json`` while every row is readable.
+    warm_text, _ = await _tool(
+        root, {"op": "list", "query": "needle", "scope": "local", "limit": 100}
+    )
+    assert _listed_ids(warm_text) == {*HEALTHY, BAD}
+
+    real = resume.wears_inherited_title
+
+    def raising_fork_check(session_dir: Path) -> bool:
+        if Path(session_dir).name == BAD:
+            raise RecursionError("maximum recursion depth exceeded while decoding")
+        return real(session_dir)
+
+    monkeypatch.setattr(resume, "wears_inherited_title", raising_fork_check)
+    text, details = await _tool(
+        root, {"op": "list", "query": "needle", "scope": "local", "limit": 100}
+    )
+    assert _listed_ids(text) == set(HEALTHY), text
+    assert f"skipped 1 unreadable session: {BAD}" in text.splitlines(), text
+    assert details["skipped"] == [BAD]
+    names_cache = json.loads(
+        (root / "cache" / "session_search_names.v1.json").read_text(encoding="utf-8")
+    )
+    assert BAD not in names_cache and HEALTHY[0] in names_cache

@@ -5,8 +5,8 @@ Three layers under test:
 * ``clients/stt.py`` — the table is the resolver's vocabulary (exact tokens,
   cascade order), the rows that cannot execute say so HONESTLY (SuperWhisper's
   exclusion is a research finding, not a TODO), the BYO executor probe is
-  fail-closed, and the Radient adapter keeps the desktop route's temp-dir
-  discipline.
+  fail-closed, and the Radient adapter hands buffered audio to the client
+  off the event loop.
 * ``mobile/stt.py`` — availability: the resolver's answer is PRESERVED
   (its path, not our priority logic) and only filtered for executability —
   the SETTLED seam reads the cascade's ``AudioPathResolution`` (path-driven;
@@ -20,6 +20,7 @@ Three layers under test:
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -167,7 +168,7 @@ async def test_unknown_and_unservable_tokens_raise_unavailable(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
-async def test_the_radient_adapter_sends_bytes_off_the_loop_and_cleans_up(
+async def test_the_radient_adapter_sends_buffered_audio_off_the_loop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from local_operator.clients import radient as radient_module
@@ -183,8 +184,8 @@ async def test_the_radient_adapter_sends_bytes_off_the_loop_and_cleans_up(
             self, *, file_path: str, model: Any, prompt: Any, language: Any, **kwargs: Any
         ) -> Any:
             seen["file_path"] = file_path
-            seen["bytes"] = Path(file_path).read_bytes()
-            seen["exists_during_call"] = Path(file_path).exists()
+            seen["bytes"] = kwargs["audio_bytes"]
+            seen["worker"] = threading.get_ident()
             return SimpleNamespace(text="hello world", provider="elevenlabs")
 
     async def _key(config: Any, base_url: str, *, store: Any = None) -> Any:
@@ -208,10 +209,8 @@ async def test_the_radient_adapter_sends_bytes_off_the_loop_and_cleans_up(
     )
     assert seen["bytes"] == b"RIFFfake-bytes"
     assert seen["credential_root"] == tmp_path
-    # The desktop route's temp discipline: the file exists WHILE the client
-    # runs and the directory is gone after, on every path.
-    assert seen["exists_during_call"] is True
-    assert not Path(seen["file_path"]).exists()
+    assert seen["file_path"] == "audio.wav"
+    assert seen["worker"] != threading.get_ident()
 
 
 @pytest.mark.asyncio

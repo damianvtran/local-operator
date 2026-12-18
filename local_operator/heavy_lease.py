@@ -38,6 +38,10 @@ Constraints this relies on:
   inherited copy (an nx/turbo daemon) cannot pin the slot. The only residual:
   such a daemon outliving a harness that died outright keeps the slot until it
   exits; ``fuser <config_dir>/run/heavy-jobs/slot-N.lock`` finds it.
+  A call the bash tool STOPPED (timeout, abort) with no scope to kill is the
+  exception: a nested ``heavy run`` payload may still be running there, so
+  the harness first waits, bounded, until no other process holds the lock
+  (:meth:`Lease.wait_unshared`).
 * A command that self-backgrounds (``(build &)``, ``nohup build &``) keeps
   the slot only until its shell exits, because of that same ``LOCK_UN``. The
   sessions guide forbids escaping the queue that way; the lease does not try
@@ -50,8 +54,9 @@ Constraints this relies on:
   every supported install.
 
 Each holder writes ``slot-<i>.json`` beside its lock (session id, harness pid,
-command pgid, command preview, start time) so a waiter can say WHO it is
-queued behind. The record is advisory: a record whose ``pid`` is dead is
+command pgid, command preview, start time, and for a subagent its top-level
+owning session and task label, :func:`session_owner`) so a waiter can say WHO
+it is queued behind. The record is advisory: a record whose ``pid`` is dead is
 stale and ignored, because only the flock can prove a slot is held.
 
 RE-ENTRANT FOR DESCENDANTS
@@ -238,14 +243,36 @@ class Holder:
     #: the record live (a harness SIGKILLed mid-build): the pid alone would
     #: point an operator at a process that no longer exists (PR #4104 QA note).
     harness_alive: bool = True
+    #: The TOP-LEVEL session that (through one or more delegations) owns
+    #: ``session_id``; ``""`` when ``session_id`` is itself top-level or
+    #: unknown. See :func:`session_owner`.
+    owner_session_id: str = ""
+    #: The subagent's task label as its delegator wrote it, when known.
+    agent_label: str = ""
 
     def who(self) -> str:
         """``<session>/<pid>`` when the session is known, else ``pid N``.
 
+        Adds ``(subagent "<label>" of session <owner>)`` when a subagent holds
+        the slot: subagents share their parent's harness pid, so the bare id
+        and pid named nobody an operator could find (subagent b588aa6a379c
+        held the only slot 25 min on 2026-12-10 and its owner was unknown).
         Adds ``(harness gone; command pgid N still running)`` when the
         orphaned command group, not the named harness, holds the slot.
         """
         who = f"{self.session_id}/{self.pid}" if self.session_id else f"pid {self.pid}"
+        if self.owner_session_id:
+            from local_operator.i18n.keys import cli_heavy_runner as copy
+            from local_operator.i18n.text import tr
+
+            line = (
+                copy.holder_subagent_labelled(
+                    who=who, label=self.agent_label, owner=self.owner_session_id
+                )
+                if self.agent_label
+                else copy.holder_subagent(who=who, owner=self.owner_session_id)
+            )
+            who = tr("cli.heavy_runner")(line)
         if not self.harness_alive and self.pgid is not None:
             who += f" (harness gone; command pgid {self.pgid} still running)"
         return who
@@ -1540,6 +1567,162 @@ def _group_alive(pgid: int) -> bool:
     return True
 
 
+#: How often :meth:`Lease.wait_unshared` re-checks who shares the lock.
+_SHARERS_POLL_S = 0.2
+
+
+def _fd_holds_lock(pid: int, fd_name: str) -> bool:
+    """Whether ``/proc/<pid>/fd/<fd_name>`` carries a granted flock (its fdinfo says so).
+
+    The kernel lists a lock in an fd's ``fdinfo`` only for the OPEN FILE
+    DESCRIPTION that holds it, so the slot holder's duplicates (the leased
+    command's, a nested ``heavy run`` payload's) show it, while a waiter's own
+    probe open of the same file (no lock) does not. Unreadable means "assume
+    it holds": this only ever makes a release wait, never frees a held slot.
+    """
+    try:
+        with open(f"/proc/{pid}/fdinfo/{fd_name}", encoding="ascii", errors="replace") as fh:
+            return any(line.startswith("lock:") for line in fh)
+    except OSError:
+        return True
+
+
+def _boot_seconds() -> float | None:
+    """Seconds since boot on ``CLOCK_BOOTTIME`` (the clock ``/proc/<pid>/stat``
+    start times count on); None where there is no such clock (macOS)."""
+    clock = getattr(time, "CLOCK_BOOTTIME", None)
+    if clock is None:
+        return None
+    try:
+        return time.clock_gettime(clock)
+    except OSError:
+        return None
+
+
+def _unseen_may_hold(pid: int, since_boot: float | None) -> bool:
+    """Whether an fd-unreadable ``pid`` must be assumed to hold the lock.
+
+    Only this user's processes (another user's cannot have been passed this
+    user's descriptor), never a zombie (it closed every fd as it exited, and
+    its fd dir reads EACCES too: 282 of them on one host), and, given
+    ``since_boot`` (when the lock was taken, on :func:`_boot_seconds`), never a
+    process started before then: a passed-down descriptor reaches only
+    processes forked after the take, and without this filter a long-lived
+    non-dumpable process of the user's own (systemd's ``(sd-pam)``) would read
+    as a sharer on every release. Unreadable facts answer True (fail closed).
+    """
+    try:
+        # ``os.geteuid`` is POSIX-only; read here, inside the try, so the
+        # cross-platform probe (``static.posix_attributes``) sees it guarded.
+        # Only reached on the /proc branch, i.e. Linux, where it always exists.
+        if os.stat(f"/proc/{pid}").st_uid != os.geteuid():
+            return False
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            fields = fh.read().rsplit(b")", 1)[1].split()
+    except FileNotFoundError:
+        return False  # gone: holds nothing
+    except (OSError, IndexError):
+        return True
+    if fields[:1] in ([b"Z"], [b"X"]):
+        return False
+    if since_boot is None:
+        return True
+    try:
+        started = int(fields[19]) / os.sysconf("SC_CLK_TCK")
+    except (IndexError, ValueError, OSError):
+        return True
+    # A second of slack, on the side of counting it: tick rounding, and the
+    # Lease is built just after the flock it records.
+    return started >= since_boot - 1.0
+
+
+def lock_sharers(
+    fd: int, path: Path, exclude: Iterable[int] = (), since_boot: float | None = None
+) -> set[int] | None:
+    """Pids OTHER than ``exclude`` holding the lock ``fd`` holds on ``path``; None if unknowable.
+
+    Linux: every ``/proc/<pid>/fd`` entry on the same (device, inode) whose
+    fdinfo shows the lock (:func:`_fd_holds_lock`); a name filter on the link
+    target first, so the scan stats only candidate entries, not every fd on
+    the host. Another user's processes are skipped: a descriptor this user's
+    lease passed down stays with this user's processes (a setuid exec is the
+    exception, and is not a heavy payload). A live process of THIS user whose
+    fd directory cannot be read (non-dumpable: ``prctl(PR_SET_DUMPABLE, 0)``
+    or a setgid exec makes it root-owned), started at or after ``since_boot``
+    (the take, see :func:`_unseen_may_hold`), counts as a sharer, unseen: it
+    may hold the lock, so the answer fails closed and a release waits out its
+    bound rather than free the slot under it (PR #5071 S2-2). macOS:
+    ``lsof -t <path>``, which lists any opener (a waiter's brief probe
+    included), so the answer there can only over-count. None when neither is
+    available.
+    """
+    skip = set(exclude)
+    try:
+        mine = os.fstat(fd)
+    except OSError:
+        return None
+    key = (mine.st_dev, mine.st_ino)
+    proc = Path("/proc")
+    if (proc / "self" / "fd").is_dir():
+        found: set[int] = set()
+        try:
+            entries = list(os.scandir(proc))
+        except OSError:
+            return None
+        for entry in entries:
+            if not entry.name.isdigit() or int(entry.name) in skip:
+                continue
+            pid = int(entry.name)
+            base = f"/proc/{pid}/fd"
+            try:
+                names = os.listdir(base)
+            except PermissionError:
+                # Unreadable: ours, alive and new enough means assume it holds.
+                if _unseen_may_hold(pid, since_boot):
+                    found.add(pid)
+                continue
+            except OSError:
+                continue
+            for name in names:
+                try:
+                    if os.path.basename(os.readlink(f"{base}/{name}")) != path.name:
+                        continue
+                    other = os.stat(f"{base}/{name}")
+                except OSError:
+                    continue
+                if (other.st_dev, other.st_ino) == key and _fd_holds_lock(pid, name):
+                    found.add(pid)
+                    break
+        return found
+    import shutil
+    import subprocess
+
+    # /usr/sbin is often off a launchd/agent PATH; the guardian looks there
+    # too. Without lsof the answer is None, which holds the slot to the
+    # bound (fail closed, but every stop then waits it out: PR #5071 S2-5).
+    lsof = shutil.which("lsof") or (
+        "/usr/sbin/lsof" if os.access("/usr/sbin/lsof", os.X_OK) else None
+    )
+    if lsof is None:
+        return None
+    try:
+        done = subprocess.run(
+            [lsof, "-t", str(path)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    pids = {int(word) for word in done.stdout.split() if word.isdigit()}
+    if done.returncode != 0 and not pids:
+        # lsof exits 1 both for "nobody has it open" and for its own errors;
+        # anything on stderr is the latter.
+        return set() if not done.stderr.strip() else None
+    return pids - skip
+
+
 class Lease:
     """One held slot. Release exactly once; closing the fd drops the flock."""
 
@@ -1560,6 +1743,12 @@ class Lease:
         # ``held_s``. None for a Lease built without auditing (tests).
         self._audit = audit
         self._taken = time.monotonic()
+        #: The take on the clock process start times use (:func:`lock_sharers`'
+        #: ``since_boot``). It reaches processes that INHERITED the lock
+        #: descriptor after the take: only one started after it can have. A
+        #: descriptor passed deliberately to an OLDER process (``SCM_RIGHTS``,
+        #: ``pidfd_getfd``) is not covered; that is accepted (PR #5071 S3-2).
+        self.taken_boot = _boot_seconds()
 
     @property
     def held(self) -> bool:
@@ -1584,6 +1773,34 @@ class Lease:
     def marker(self) -> str | None:
         """The :data:`HEAVY_LEASE_INHERITED_ENV` value for a child given :meth:`fileno`."""
         return None if self._fd is None else f"{self.slot}:{self._fd}"
+
+    def wait_unshared(self, timeout: float, *, sleep: Callable[[float], Any] = time.sleep) -> bool:
+        """Block until no OTHER process holds this slot's lock; False if ``timeout`` ran out.
+
+        For a holder that must not :meth:`release` (``LOCK_UN``, which frees
+        the slot for every duplicate) while something it started still runs on
+        the slot: the bash tool's stop of a heavy call with no scope to kill
+        (macOS, ``bash.heavy_jobs.scope=false``, a failed probe) kills only the
+        shell's group, and a nested ``heavy run`` payload in its own session
+        keeps going until that run's guardian stops it (up to
+        :data:`heavy_scope.SIGNAL_GRACE_S` + its SIGKILL). Releasing at the
+        shell's death handed the slot to the next job beside the live payload
+        (PR #5071 S-1: 10.0 s of overlap). When nobody's holders can be read
+        (:func:`lock_sharers` is None) it waits out the whole ``timeout``:
+        the bound is the guardian's own, so the payload is gone by then.
+        """
+        fd = self._fd
+        if fd is None:
+            return True
+        path = self._record_path.with_name(f"slot-{self.slot}.lock")
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            sharers = lock_sharers(fd, path, exclude=(os.getpid(),), since_boot=self.taken_boot)
+            if sharers is not None and not sharers:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            sleep(min(_SHARERS_POLL_S, max(0.0, deadline - time.monotonic())))
 
     def __del__(self) -> None:
         # Safety net only: every caller releases explicitly. A Lease dropped on
@@ -1644,7 +1861,29 @@ class Lease:
             }
             reserved = {*core, "ts", "event"}
             added = {k: v for k, v in (extra or {}).items() if k not in reserved}
-            heavy_audit.record(self._record_path.parent, "release", **core, **added)
+            # `exit` is ALWAYS on the row: null with a reason when the caller
+            # does not know it, never a missing key that reads like success.
+            if core["exit"] is None and not isinstance(added.get("exit_unknown"), str):
+                added["exit_unknown"] = EXIT_NOT_REPORTED
+            if core["exit"] is not None:
+                added.pop("exit_unknown", None)
+            # A raw -N is "killed by signal N": say which, beside 128 + N.
+            if isinstance(exit_code, int) and exit_code < 0 and "signal" not in added:
+                added["signal"] = signal_name(-exit_code)
+            keep_null = ["exit"]
+            if "oom_kills" in added:
+                # Same rule for an UNKNOWN oom count (the cgroup was removed
+                # before memory.events was read): null plus why, not dropped.
+                keep_null.append("oom_kills")
+                if added["oom_kills"] is None and not isinstance(
+                    added.get("oom_kills_unknown"), str
+                ):
+                    added["oom_kills_unknown"] = OOM_KILLS_NOT_READ
+                if added["oom_kills"] is not None:
+                    added.pop("oom_kills_unknown", None)
+            heavy_audit.record(
+                self._record_path.parent, "release", keep_null=keep_null, **core, **added
+            )
 
 
 class InheritedLease:
@@ -1825,6 +2064,99 @@ def nested_line(inherited: InheritedLease) -> str:
     )
 
 
+#: A session id as it may appear in a path component: the harness's ids are
+#: 12 hex digits; anything else (``..``, a slash, a forged value from a
+#: caller's environment) is never joined onto the sessions directory.
+_SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+#: How many delegation hops :func:`session_owner` follows; real chains are 1-3.
+_OWNER_MAX_DEPTH = 8
+#: The longest subagent label kept on a holder row (one status line).
+_AGENT_LABEL_MAX = 60
+
+
+#: The ``origin`` of a delegated session's ``origin.json``. Only this kind of
+#: ``parent`` is a delegation: a fork (``origin: fork``, including a session
+#: the mesh moved, network/mobility.py) also names a ``parent`` but is its own
+#: top-level session (the rule guardrails/evidence.py's subagent tree uses).
+_ORIGIN_SUBAGENT = "subagent"
+
+
+def _origin(config: Path, session_id: str) -> dict[str, Any]:
+    """``<config>/sessions/<id>/origin.json`` as a dict; ``{}`` on any problem.
+
+    Read through :func:`guardrails.provenance.read_origin`: ``O_NOFOLLOW``,
+    ``O_NONBLOCK``, regular files only and size-capped, because a caller
+    waiting for the slot reads it (PR #5071 S-4: ``read_text()`` followed a
+    symlink, blocked forever on a FIFO and had no size cap). Imported lazily:
+    the guardrail module is large and only this best-effort lookup needs it.
+    """
+    if not _SESSION_ID.fullmatch(session_id):
+        return {}
+    from local_operator.guardrails.provenance import read_origin
+
+    try:
+        raw = read_origin(config, session_id)
+    except Exception:  # noqa: BLE001 - the owner is evidence, never a gate
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _delegator(origin: Mapping[str, Any], session_id: str) -> str | None:
+    """The session that DELEGATED ``session_id`` (``origin: subagent`` only), else None."""
+    if origin.get("origin") != _ORIGIN_SUBAGENT:
+        return None
+    parent = origin.get("parent")
+    if not isinstance(parent, str) or not _SESSION_ID.fullmatch(parent) or parent == session_id:
+        return None
+    return parent
+
+
+def session_owner(config: Path, session_id: str) -> tuple[str, str]:
+    """``(top-level session id, subagent label)`` for ``session_id``; ``("", "")`` if top-level.
+
+    Read from the ``origin.json`` each delegated session directory carries
+    (``{"origin": "subagent", "label": ..., "parent": <id>}``, see
+    ``divergence.origin_parent_session_id``), following ``parent`` only while
+    the hop is a delegation (``origin == "subagent"``) and stopping at the
+    first session that is not one: a fork, or a session the mesh moved, names
+    a ``parent`` too but is its own owner, never "subagent of" its source.
+    Best-effort and bounded: an unreadable marker, a cycle or
+    :data:`_OWNER_MAX_DEPTH` hops stops at the last id reached, and every
+    failure means "not known", never an error on the lease path. The label is
+    whitespace-collapsed and cut to :data:`_AGENT_LABEL_MAX` characters; it
+    is the delegator's own short task name, not command text.
+    """
+    if not session_id:
+        return "", ""
+    first = _origin(config, session_id)
+    parent = _delegator(first, session_id)
+    if parent is None:
+        return "", ""
+    label = first.get("label")
+    label = " ".join(label.split())[:_AGENT_LABEL_MAX] if isinstance(label, str) else ""
+    label = "".join(ch for ch in label if ch.isprintable())
+    owner, seen = parent, {session_id, parent}
+    for _ in range(_OWNER_MAX_DEPTH):
+        up = _delegator(_origin(config, owner), owner)
+        if up is None or up in seen:
+            break
+        seen.add(up)
+        owner = up
+    return owner, label
+
+
+def _owner_of(directory: Path, session_id: str) -> tuple[str, str]:
+    """:func:`session_owner` for a lease ``directory``; never raises.
+
+    The lease dir is ``<config>/run/heavy-jobs`` and the sessions it serves
+    live under that same config, so the owner is read from there.
+    """
+    try:
+        return session_owner(directory.parent.parent, session_id)
+    except Exception:  # noqa: BLE001 - the owner is evidence, never a gate
+        return "", ""
+
+
 def _write_record(path: Path, record: dict[str, Any]) -> None:
     try:
         atomic_write_text(path, json.dumps(record))
@@ -1844,6 +2176,7 @@ def try_acquire(
     waited_s: float = 0.0,
     memory_mb: int | None = None,
     label: str | None = None,
+    owner: tuple[str, str] | None = None,
 ) -> Lease | None:
     """Take a free slot without waiting, or return None when all are held.
 
@@ -1851,11 +2184,17 @@ def try_acquire(
     with ``waited_s`` (the caller's time in the queue) and the ``memory_mb``
     ceiling; a slot whose previous holder died without releasing is logged as
     ``stale-reclaim`` first. ``label`` overrides the one derived from
-    ``command`` (see :meth:`HeavyClass.label`).
+    ``command`` (see :meth:`HeavyClass.label`). ``owner`` is ``session_id``'s
+    :func:`session_owner`, looked up here when not given (:func:`acquire`
+    looks it up once for its whole wait).
     """
     if fcntl is None:
         return None
     label = label or heavy_audit.command_label(command)
+    # Looked up BEFORE any slot is locked (PR #5071 S-4): this reads files
+    # under the sessions directory, and no file read may lengthen how long a
+    # slot is held, or hold one while it waits.
+    owner_id, agent_label = owner if owner is not None else _owner_of(directory, session_id)
     directory.mkdir(parents=True, exist_ok=True)
     for slot in range(max(1, slots)):
         lock_path = directory / f"slot-{slot}.lock"
@@ -1880,6 +2219,8 @@ def try_acquire(
             "slot": slot,
             "pid": holder_pid,
             "session_id": session_id,
+            "owner_session_id": owner_id,
+            "agent_label": agent_label,
             # The label, never the command line: this file is readable by the
             # user's other processes and printed by every status surface, and
             # a heavy command line routinely carries a token (PR #4264 Q3).
@@ -1891,12 +2232,30 @@ def try_acquire(
         audit = {
             "pid": holder_pid,
             "session": session_id or None,
+            "owner": owner_id or None,
+            "agent_label": agent_label or None,
             "label": label,
             "memory_mb": memory_mb,
         }
         heavy_audit.record(directory, "take", slot=slot, waited_s=round(waited_s, 3), **audit)
         return Lease(slot, fd, record_path, record, audit)
     return None
+
+
+#: ``exit_unknown`` on a release row whose caller passed no exit code.
+EXIT_NOT_REPORTED = "not-reported"
+#: ``oom_kills_unknown`` when a caller recorded the key with no value and no reason.
+OOM_KILLS_NOT_READ = "not-read"
+
+
+def signal_name(signum: int) -> str:
+    """``SIGKILL`` for 9; ``SIG<N>`` for a number this platform does not name."""
+    import signal
+
+    try:
+        return signal.Signals(signum).name
+    except ValueError:
+        return f"SIG{int(signum)}"
 
 
 def shell_exit_code(returncode: int | None) -> int | None:
@@ -1993,6 +2352,8 @@ def read_holders(directory: Path, slots: int | None = None) -> list[Holder]:
                 started_at=float(raw.get("started_at") or 0.0),
                 pgid=pgid if isinstance(pgid, int) else None,
                 harness_alive=harness_alive,
+                owner_session_id=str(raw.get("owner_session_id") or ""),
+                agent_label=str(raw.get("agent_label") or ""),
             )
         )
     return holders
@@ -2085,6 +2446,8 @@ async def acquire(
         return inherited
     started = time.monotonic()
     last_note = -1.0
+    # Once per wait, not once per 0.25 s poll (see try_acquire's ``owner``).
+    owner = _owner_of(directory, session_id)
     while True:
         lease = try_acquire(
             directory,
@@ -2094,6 +2457,7 @@ async def acquire(
             waited_s=time.monotonic() - started,
             memory_mb=memory_mb,
             label=label,
+            owner=owner,
         )
         if lease is not None:
             return lease

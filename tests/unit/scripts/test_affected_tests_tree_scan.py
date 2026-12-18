@@ -663,7 +663,98 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: 415 -> 416 after main's #5035: tests/unit/network/test_mesh_send_queue.py
 #: `self.root.rglob("audit.jsonl*")` reads the test's own isolated config root
 #: (a tmp dir), not product code -- checked, so re-pinned rather than selected.
-_UNSEEN_WALKS = 416
+#: 416 -> 417 after #5091 (e55b77911b70):
+#: tests/unit/server/test_desktop_vault_onboarding.py's `return scandir(path)`
+#: is the monkeypatch fallback in `test_unreadable_vault_directory_is_not_absent`.
+#: The endpoint only calls the patch for `tmp_path / "vault"`, which raises
+#: `PermissionError` before the fallback; it never scans product files.
+#: 417 -> 418 after #5103 (4f6823c3cb54):
+#: tests/unit/harness/test_guard_artifact_handoff.py:220's `folder.iterdir()`
+#: asserts that only `results.txt` remains in the synthetic child's scratchpad
+#: receipts directory under `tmp_path`; it does not scan product files.
+#: 418 -> 424 after #5108: six `iterdir()` calls in
+#: tests/unit/harness_import/test_antigravity.py use `isolated` from conftest.py.
+#: Lines 84, 168, 497 and 587 walk `tmp_path/config` or its `sessions` directory;
+#: lines 136 and 549 walk synthetic journal directories under `tmp_path/home`.
+#: The seventh call, in tests/unit/tools/test_harness_import_tool.py, resolves
+#: through its same-file `import_home` fixture and is already placed outside the repo.
+#: 424 -> 431 after #5106: tests/unit/harness_import/test_api.py:143,147
+#: glob `tmp_path/config/sessions` before and after preview. In the same test
+#: package, test_chatgpt.py:68,129 iterate the staged archive inbox under
+#: `tmp_path/config/imports/inbox/chatgpt` to check source immutability;
+#: lines 361, 393 and 458 iterate `tmp_path/config/sessions` to check target
+#: creation. All seven calls use the isolated config, not product sources.
+#: 431 -> 435 after #5107: tests/unit/harness_import/test_opencode.py:508,799,
+#: 916,1017 iterate `config / "sessions"` to check imported targets. In each
+#: case `config` comes from `staged(isolated)` and is `tmp_path / "config"`.
+#: 435 -> 437 after #5109: tests/unit/tools/test_harness_import_tool.py:1115,1180
+#: walk `root.rglob("*")` before and after import to check input immutability.
+#: `root` is the synthetic `.claude` under `import_home`'s tmp_path, not product code.
+#: 437 -> 438 after converging with main's #5116 (6d8f419c0579):
+#: tests/unit/test_disk_pressure.py:1903 uses `shape.rglob("*")` to count entries
+#: left after injected removal faults. `shape` is a synthetic `target/` under
+#: `fx.root` (`tmp_path`), not product code.
+#: 438 -> 439 after #5120 (85f7aebcf48d):
+#: tests/unit/vault_agent/test_guided_enrollment.py:335 uses
+#: `guided.hwm.parent.glob(f".{trust.HWM_NAME}.*.tmp")` to check temp-file cleanup.
+#: `guided.hwm.parent` is `tmp_path / "config" / "vault"` via the `config_dir`
+#: fixture, not product code.
+#: 439 -> 441 after #5179 (280c579e8b95): tests/unit/session/test_memory_privacy.py
+#: checks the transcript under `tmp_path/sessions/feedback-session` (433) and
+#: `.local-operator/memory` under `isolate_environment`'s temporary HOME (565).
+#: 441 -> 442 after #5183 (fba71cba4864): tests/unit/harness_import/test_discovery.py:244
+#: calls `os.listdir` in `_denied` to verify directory permissions only on mock
+#: stores under `tmp_path/home` or import inboxes under `tmp_path/config`.
+#: 442 -> 446 after #5185 (4b70c228963e): tests/unit/harness_import/test_grokbot.py
+#: reads imported session files (320,381) or checks for no targets (398,674).
+#: All four walks stay under the `isolated` fixture's `tmp_path/config/sessions`.
+#: 446 -> 448 after #5194 (d7b3289344e8, 2026-12-13):
+#: tests/unit/guardrails/test_delete_review_context.py's
+#: `test_exported_paths_and_pipeline_flags_keep_one_fixed_program` (347) and
+#: `test_second_output_cannot_restore_generic_approval` (518) use `iterdir()`
+#: to check that the scratchpad is empty. The `ctx` fixture sets
+#: `LOCAL_OPERATOR_SCRATCHPAD` to a synthetic directory under `tmp_path/home`,
+#: so neither call scans product files.
+#: 448 -> 449 after #5213 (3f53a397f92b, 2026-12-13):
+#: tests/unit/harness_import/test_pagination.py:337 calls `os.listdir` in
+#: `_denied` to verify directory permissions only on mock harness directories
+#: under `tmp_path/home` (lines 899, 984, 1006), never scanning product code.
+#: 449 -> 452 after #5295 (546f714a1105, 2026-12-14):
+#: tests/unit/harness_import/test_antigravity_titles.py (lines 74, 79) and
+#: tests/unit/harness_import/test_sidebar_titles.py (line 152) call `iterdir()`
+#: only on synthetic `tmp_path` fixture/config directories, never scanning
+#: product code.
+#: 452 -> 453 after #5322 (dcc7297810, 2026-12-15):
+#: tests/unit/session/test_deep_search.py (line 67) calls `iterdir()` only on
+#: a synthetic `tmp_path` directory (`path.parent`), never scanning product code.
+#: 453 -> 454 after #5158 (2026-12-16):
+#: tests/unit/scripts/test_affected_isolated.py (line 665) calls
+#: `os.listdir(rig.iso)` to assert the isolation root holds only `home` and `tmp`.
+#: `rig.iso` is `Rig.iso = str(tmp_path / "iso")`, a synthetic directory the
+#: detector cannot place through the attribute; it never scans product code.
+#: The file's other three walks (846, 968, 1011) are already placed outside the repo.
+#: 454 -> 459 after #5410 (98145ea918, 2026-12-17):
+#: tests/unit/network/test_windows_file_pull.py:107,125,138,152 call `iterdir()`
+#: on `link.part.parent`, the synthetic `tmp_path/viewer/network/staging/files`
+#: from `_Loopback(tmp_path)`. Line 304 checks the held guard in `path.parent`:
+#: the rename callback receives `target` under `tmp_path/cache/store`. None of
+#: these five walks scans product code.
+#: 459 -> 460 after #5423 (bc04dc9a66, 2026-12-17):
+#: tests/unit/secrets/test_transfer_inbox.py:257 calls
+#: `store.path.parent.glob(store.path.name + "*")` to check for secret spills
+#: in the SQLite database and its sidecars. The `store` fixture in conftest.py
+#: puts `store.db` under `tmp_path/config/secrets`, never in product code.
+#: 460 -> 470 after #5417 (2026-12-17):
+#: tests/unit/session/test_delegated_retention.py:4279,4342,4393,4411,4449,
+#: 4788,4824,4865,4871,4872 call `rglob("*")` or `iterdir()` on synthetic
+#: scratchpad directories (`pad`, `dirty_pad`, `pad35`, `pad_dirty`, `pad26`,
+#: `pad8`) created under `tmp_path` to backdate mtimes or assert emptiness.
+#: None of these ten walks scans product code.
+#: 470 -> 471 after #5424 (2026-12-17):
+#: tests/unit/secrets/test_audit.py:495 calls
+#: `secrets_dir.glob("audit-archive-*.jsonl.*")` on `tmp_path/secrets` to
+#: verify rotated audit archive naming, never scanning product code.
+_UNSEEN_WALKS = 471
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:

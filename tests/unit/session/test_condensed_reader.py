@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -3133,6 +3136,476 @@ def test_backward_pagination_inside_unsettled_run_sqlite_resident_and_streaming(
     assert res_segs == sql_segs
 
 
+_REPLAY_PEER_ID = "peer-replay"
+
+
+def _peer_card_payload(body: str = "Check staging") -> dict[str, Any]:
+    return {
+        "kind": "custom",
+        "custom_type": "peer_message",
+        "details": {
+            "body": body,
+            "text": body,
+            "sender": {"conversation_name": "Scout", "pid": "4210"},
+        },
+    }
+
+
+def _replay_hole_lines(
+    variant: str,
+    *,
+    num_tool_pairs: int = 60,
+    rows_after: int = 30,
+) -> tuple[list[bytes], int, list[str]]:
+    """Unfinished turn with a peer card (and a ``variant`` re-append) ``rows_after`` before EOF.
+
+    Returns ``(lines, first_copy_seq, unsettled_ids_in_journal_order)``; the
+    unsettled ids list each durable id ONCE (the canonical row) for ``adj``.
+    """
+    base, unsettled = _build_unsettled_giant_lines(
+        num_tool_pairs=num_tool_pairs, payload_chars=200, older_settled_turns=2
+    )
+    pos = len(base) - rows_after
+    prev_ts = float(json.loads(base[pos - 1])["ts"])
+    ts = prev_ts + 0.25
+    first = _entry_line(_REPLAY_PEER_ID, ts, "message", _peer_card_payload())
+    twin = _entry_line(_REPLAY_PEER_ID, ts + 0.5, "message", _peer_card_payload())
+    inserted: list[bytes]
+    if variant == "adj":
+        inserted = [first, twin]
+    elif variant == "adj_ts_len":
+        # Only ``ts`` differs but with a different float precision, so the two
+        # serialized lines differ in BYTE LENGTH; equality is on parsed objects.
+        inserted = [
+            _entry_line(_REPLAY_PEER_ID, ts + 0.123456, "message", _peer_card_payload()),
+            twin,
+        ]
+        assert len(inserted[0]) != len(inserted[1])
+    elif variant == "same_len_distinct":
+        # Equal byte lengths, different content: length is never a witness.
+        inserted = [
+            first,
+            _entry_line(_REPLAY_PEER_ID, ts + 0.5, "message", _peer_card_payload("Check stagINg")),
+        ]
+        assert len(inserted[0]) == len(inserted[1])
+    elif variant == "control":
+        inserted = [
+            first,
+            _entry_line(f"{_REPLAY_PEER_ID}-r", ts + 0.5, "message", _peer_card_payload()),
+        ]
+    elif variant == "distinct":
+        inserted = [
+            first,
+            _entry_line(_REPLAY_PEER_ID, ts + 0.5, "message", _peer_card_payload("Changed")),
+        ]
+    elif variant == "int_vs_float":
+        # Strict type-safe equality: ``1`` vs ``1.0`` in a non-ts field never merges.
+        p1, p2 = _peer_card_payload(), _peer_card_payload()
+        p1["details"]["seq"] = 1
+        p2["details"]["seq"] = 1.0
+        inserted = [
+            _entry_line(_REPLAY_PEER_ID, ts, "message", p1),
+            _entry_line(_REPLAY_PEER_ID, ts + 0.5, "message", p2),
+        ]
+    elif variant == "triple":
+        inserted = [
+            first,
+            twin,
+            _entry_line(_REPLAY_PEER_ID, ts + 1.0, "message", _peer_card_payload()),
+        ]
+    elif variant == "nonadjacent":
+        filler = _entry_line(
+            "mid-filler",
+            ts + 0.3,
+            "message",
+            {"role": "assistant", "content": [{"type": "text", "text": "Thinking"}]},
+        )
+        inserted = [first, filler, twin]
+    elif variant == "custom_type_row":
+        # Same card shape but a top-level ``type:"custom"`` row: not a message.
+        inserted = [
+            _entry_line(_REPLAY_PEER_ID, ts, "custom", _peer_card_payload()),
+            _entry_line(_REPLAY_PEER_ID, ts + 0.5, "custom", _peer_card_payload()),
+        ]
+    elif variant == "hub_message":
+        p = _peer_card_payload()
+        p["custom_type"] = "hub_message"
+        inserted = [
+            _entry_line(_REPLAY_PEER_ID, ts, "message", p),
+            _entry_line(_REPLAY_PEER_ID, ts + 0.5, "message", p),
+        ]
+    elif variant == "tool_row":
+        # A ts-only replay of a real tool result row (type message, role tool).
+        tool = json.loads(base[pos - 1])
+        assert tool["payload"].get("role") == "tool"
+        inserted = [
+            _entry_line(tool["id"], float(tool["ts"]) + 0.5, "message", tool["payload"]),
+        ]
+        lines = base[:pos] + inserted + base[pos:]
+        return lines, pos - 1, unsettled
+    elif variant.startswith(("ct_", "ts_")):
+        # Malformed shapes written as raw JSON (``TranscriptEntry`` would
+        # normalise them): an unhashable ``custom_type`` must fail closed, never
+        # raise, and an absent/non-numeric ``ts`` is outside "only ts differs".
+        hole_obj, twin_obj = json.loads(first), json.loads(twin)
+        if variant in ("ct_list_both", "ct_dict_both", "ct_list_hole_only"):
+            bad_ct: Any = ["peer_message"] if "list" in variant else {"t": "peer_message"}
+            hole_obj["payload"]["custom_type"] = bad_ct
+            if variant != "ct_list_hole_only":
+                twin_obj["payload"]["custom_type"] = bad_ct
+        elif variant in ("ts_absent_hole", "ts_absent_both"):
+            del hole_obj["ts"]
+            if variant == "ts_absent_both":
+                del twin_obj["ts"]
+        else:
+            bad_ts: dict[str, Any] = {
+                "ts_null_hole": None,
+                "ts_str_hole": "1765.5",
+                "ts_bool_hole": True,
+                "ts_nested_hole": {"t": 1.0},
+            }
+            hole_obj["ts"] = bad_ts[variant]
+        inserted = [_raw_json_line(hole_obj), _raw_json_line(twin_obj)]
+    else:  # pragma: no cover - test helper misuse
+        raise AssertionError(variant)
+    lines = base[:pos] + inserted + base[pos:]
+    # ``unsettled`` follows journal order; splice the (canonical) peer card in.
+    anchor_idx = unsettled.index(json.loads(base[pos - 1])["id"]) + 1
+    expected = list(unsettled)
+    if variant in ("adj", "adj_ts_len", "control"):
+        extra = [_REPLAY_PEER_ID] + ([f"{_REPLAY_PEER_ID}-r"] if variant == "control" else [])
+        expected[anchor_idx:anchor_idx] = extra
+    return lines, pos, expected
+
+
+def _raw_json_line(obj: dict[str, Any]) -> bytes:
+    return (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _node_seqs(root: Path, sid: str) -> dict[int, str]:
+    hdr = index_read_model.header(root, sid)
+    assert hdr.state == "ready" and hdr.value is not None
+    with closing(sqlite3.connect(hdr.value.path)) as conn:
+        return {int(s): str(i) for s, i in conn.execute("SELECT seq, id FROM nodes")}
+
+
+def _build_replay_companion(root: Path, sid: str, lines: list[bytes], *, build: str, hole: int):
+    """Publish a companion by a FULL scan, or a prefix build + appended SUFFIX refresh."""
+    if build == "full":
+        sdir = _write_session_journal(root, sid, lines)
+        _build_index_and_companion(root, sid)
+    else:
+        # Index rows ..hole first, then append the twin and the rest and refresh
+        # (``_try_incremental_build`` DELETEs the earlier occurrence).
+        sdir = _write_session_journal(root, sid, lines[: hole + 1])
+        _build_index_and_companion(root, sid)
+        with (sdir / TRANSCRIPT_FILENAME).open("ab") as fh:
+            fh.write(b"".join(lines[hole + 1 :]))
+        _build_index_and_companion(root, sid)
+    ti._reset_for_tests()
+    return sdir
+
+
+def _no_streaming(*_a: Any, **_kw: Any) -> Any:
+    raise AssertionError("indexed page must not fall back to cold streaming")
+
+
+@pytest.mark.parametrize("variant", ["adj", "adj_ts_len"])
+@pytest.mark.parametrize("build", ["full", "suffix"])
+def test_adjacent_ts_only_replay_hole_stays_on_indexed_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, build: str, variant: str
+) -> None:
+    """A peer card persisted twice back-to-back (only ``ts`` differs) leaves a ``nodes``
+    hole; the raw unsettled loader witnesses it and serves ONE canonical row at h+1."""
+    from local_operator.session.row_clip import wire_size
+
+    lines, hole, expected_ids = _replay_hole_lines(variant)
+    sid = f"sess-replay-{build}-{variant}"
+    sdir = _build_replay_companion(tmp_path, sid, lines, build=build, hole=hole)
+    nodes = _node_seqs(tmp_path, sid)
+    assert hole not in nodes and nodes[hole + 1] == _REPLAY_PEER_ID
+    assert sorted(set(range(len(lines))) - set(nodes)) == [hole]
+
+    witnessed: list[tuple[int, bool]] = []
+    orig_witness = condensed_reader._witness_adjacent_replay_hole
+
+    def _spy(journal: Path, s: int, **kw: Any) -> bool:
+        out = orig_witness(journal, s, **kw)
+        witnessed.append((s, out))
+        return out
+
+    monkeypatch.setattr(condensed_reader, "_witness_adjacent_replay_hole", _spy)
+    monkeypatch.setattr(condensed_reader, "read_condensed_tail_streaming", _no_streaming)
+
+    # Typed (journal_order, order_ids) pairs rather than a ``**kwargs`` dict, so
+    # pyright checks each argument against ``read_condensed_page``'s signature.
+    order_modes: tuple[tuple[bool, list[str] | None], ...] = (
+        (False, None),
+        (True, None),
+        (True, [_REPLAY_PEER_ID]),
+    )
+    for hide in (False, True):
+        for journal_order, order_ids in order_modes:
+            tail = condensed_reader.read_condensed_page(
+                sdir,
+                limit_turns=12,
+                live=True,
+                session_id=sid,
+                hide_cross_session=hide,
+                journal_order=journal_order,
+                order_ids=order_ids,
+            )
+            assert tail.condensed_state == "indexed"
+            assert tail.needs_index_refresh is False
+            ids = [e["id"] for e in tail.entries]
+            if hide:
+                # ``peer_message`` is the cross-session hidden set: absent, not duplicated.
+                assert _REPLAY_PEER_ID not in ids
+            else:
+                assert ids.count(_REPLAY_PEER_ID) == 1
+                row = tail.entries[ids.index(_REPLAY_PEER_ID)]
+                if journal_order:
+                    assert tail.journal_order_state == "ready"
+                    assert row["journal_seq"] == hole + 1
+                else:
+                    assert "journal_seq" not in row
+                assert ids[ids.index(_REPLAY_PEER_ID) - 1] == json.loads(lines[hole - 1])["id"]
+            if order_ids is not None:
+                assert tail.journal_ordinals is not None
+                assert tail.journal_ordinals[_REPLAY_PEER_ID] == hole + 1
+            assert len(ids) == len(set(ids))
+    assert witnessed and all(s == hole and ok for s, ok in witnessed)
+
+    # Cursor ON the surviving canonical row: strictly older rows, never X again.
+    below = condensed_reader.read_condensed_page(
+        sdir, before_id=_REPLAY_PEER_ID, limit_turns=12, session_id=sid, journal_order=True
+    )
+    assert below.condensed_state == "indexed"
+    assert _REPLAY_PEER_ID not in [e["id"] for e in below.entries]
+    assert all(e["journal_seq"] < hole for e in below.entries)
+
+    # Truncation landing AT the hole: a tiny budget from the row after X yields
+    # just X, then the walk continues below it without re-emitting X.
+    after_id = json.loads(lines[hole + 2])["id"]
+    tiny = condensed_reader.read_condensed_page(
+        sdir,
+        before_id=after_id,
+        limit_turns=12,
+        session_id=sid,
+        journal_order=True,
+        max_wire_bytes=1,
+    )
+    assert [e["id"] for e in tiny.entries] == [_REPLAY_PEER_ID]
+    assert tiny.next_before_id == _REPLAY_PEER_ID and tiny.has_more is True
+
+    # Full cursor walks from the tail (two budgets, both hide modes, SQLite and
+    # resident): terminate, never repeat a cursor, no duplicates, no misses.
+    def _walk(budget: int, hide: bool) -> list[str]:
+        collected: list[str] = []
+        before: str | None = None
+        seen: set[str] = set()
+        for _ in range(400):
+            res = condensed_reader.read_condensed_page(
+                sdir,
+                before_id=before,
+                limit_turns=12,
+                live=True,
+                session_id=sid,
+                journal_order=True,
+                max_wire_bytes=budget,
+                hide_cross_session=hide,
+            )
+            assert res.condensed_state == "indexed" and res.needs_index_refresh is False
+            if len(res.entries) + len(res.collapsed_segments) > 1:
+                assert wire_size(_wire_history_page_dict(res, journal_order=True)) <= budget
+            collected = [e["id"] for e in res.entries] + collected
+            if not res.has_more:
+                return collected
+            assert res.next_before_id is not None and res.next_before_id not in seen
+            seen.add(res.next_before_id)
+            before = res.next_before_id
+        raise AssertionError("pagination did not terminate")
+
+    def _check_walks() -> list[list[str]]:
+        walks = []
+        for budget in (6_000, 40_000):
+            for hide in (False, True):
+                got = _walk(budget, hide)
+                assert len(got) == len(set(got)), "duplicate ids across pages"
+                unsettled = [
+                    e for e in got if e == "u-giant" or e.startswith(("gac-", "gtr-", "peer"))
+                ]
+                want = [e for e in expected_ids if not (hide and e == _REPLAY_PEER_ID)]
+                assert unsettled == want
+                walks.append(got)
+        return walks
+
+    sql_walks = _check_walks()
+    # Resident in-memory index path (SQLite window bypassed), same output.
+    idx = ti.refresh_index(tmp_path, sid)
+    assert idx is not None and idx.journal_rows[_REPLAY_PEER_ID] == hole + 1
+    ti._remember(ti._key(tmp_path, sid), idx, None)
+    monkeypatch.setattr(
+        index_read_model, "condensed_window", lambda *_a, **_kw: index_read_model.Result("missing")
+    )
+    assert _check_walks() == sql_walks
+
+
+def test_adjacent_replay_hole_on_raw_batch_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The hole is the TOP seq of the second 256-row batch; its canonical twin sits at the
+    bottom of the first (newer) batch and is not re-emitted or skipped."""
+    batch = condensed_reader._RAW_RUN_BATCH_ROWS
+    # Canonical X = last_seq - (batch - 1): first batch is [last-255, last].
+    lines, hole, expected_ids = _replay_hole_lines("adj", num_tool_pairs=300, rows_after=batch - 1)
+    last_seq = len(lines) - 1
+    assert hole + 1 == last_seq - (batch - 1)
+    sid = "sess-replay-boundary"
+    sdir = _build_replay_companion(tmp_path, sid, lines, build="full", hole=hole)
+    pread_batches: list[tuple[int, int]] = []
+    orig_pread = condensed_reader._pread_entries_by_seq
+
+    def _pread_spy(*a: Any, **kw: Any) -> dict[int, TranscriptEntry]:
+        pread_batches.append((min(a[1]), max(a[1])))
+        return orig_pread(*a, **kw)
+
+    monkeypatch.setattr(condensed_reader, "_pread_entries_by_seq", _pread_spy)
+    monkeypatch.setattr(condensed_reader, "read_condensed_tail_streaming", _no_streaming)
+    page = condensed_reader.read_condensed_page(
+        sdir, limit_turns=12, live=True, session_id=sid, journal_order=True
+    )
+    assert page.condensed_state == "indexed" and page.needs_index_refresh is False
+    # Newest batch ends exactly at X; the next batch tops out just BELOW the hole.
+    assert pread_batches[:2] == [(hole + 1, last_seq), (hole - batch + 1, hole - 1)]
+    ids = [e["id"] for e in page.entries]
+    assert ids.count(_REPLAY_PEER_ID) == 1
+    assert page.entries[ids.index(_REPLAY_PEER_ID)]["journal_seq"] == hole + 1
+    unsettled = [e for e in ids if e == "u-giant" or e.startswith(("gac-", "gtr-", "peer"))]
+    assert unsettled == expected_ids[-len(unsettled) :]
+    assert len(unsettled) > batch
+    assert len(ids) == len(set(ids))
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "distinct",
+        "same_len_distinct",
+        "int_vs_float",
+        "triple",
+        "nonadjacent",
+        "custom_type_row",
+        "hub_message",
+        "tool_row",
+        "corrupt_line",
+        "truncated_line",
+        "blank_line",
+        "boundary_shift",
+        # Review round 1: malformed custom_type (unhashable) and ts shapes.
+        "ct_list_both",
+        "ct_dict_both",
+        "ct_list_hole_only",
+        "ts_absent_hole",
+        "ts_absent_both",
+        "ts_null_hole",
+        "ts_str_hole",
+        "ts_bool_hole",
+        "ts_nested_hole",
+    ],
+)
+def test_unwitnessed_replay_hole_still_falls_back_to_streaming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variant: str
+) -> None:
+    """Every case outside the witnessed ts-only adjacent replay keeps the existing
+    ``_CompanionMismatch`` -> cold streaming route."""
+    base_variant = (
+        "adj"
+        if variant in ("corrupt_line", "truncated_line", "blank_line", "boundary_shift")
+        else variant
+    )
+    lines, hole, _ = _replay_hole_lines(base_variant)
+    sid = f"sess-replay-neg-{variant}"
+    sdir = _build_replay_companion(tmp_path, sid, lines, build="full", hole=hole)
+    journal = sdir / TRANSCRIPT_FILENAME
+    nodes = _node_seqs(tmp_path, sid)
+    assert hole not in nodes, "fixture must leave the interior hole"
+
+    if variant in ("corrupt_line", "truncated_line", "blank_line"):
+        # Same-length in-place rewrite (inode, size and mtime preserved), so the
+        # companion stays current and only the witness can reject the hole.
+        data = journal.read_bytes()
+        start = sum(len(ln) for ln in lines[:hole])
+        old = lines[hole]
+        if variant == "corrupt_line":
+            new = old.replace(b"Check staging", b"Check stagINg", 1)
+        elif variant == "truncated_line":
+            new = old[: len(old) // 2] + b" " * (len(old) - len(old) // 2 - 1) + b"\n"
+        else:
+            new = b" " * (len(old) - 1) + b"\n"
+        assert len(new) == len(old) and new != old
+        st = journal.stat()
+        with journal.open("r+b") as fh:
+            fh.seek(start)
+            fh.write(new)
+        os.utime(journal, ns=(st.st_atime_ns, st.st_mtime_ns))
+        assert journal.stat().st_ino == st.st_ino and journal.read_bytes() != data
+    elif variant == "boundary_shift":
+        # Companion claims h-1 ends 8 bytes early: [e0, s1) is no longer one line.
+        hdr = index_read_model.header(tmp_path, sid)
+        assert hdr.value is not None
+        with closing(sqlite3.connect(hdr.value.path)) as conn:
+            conn.execute("UPDATE nodes SET byte_end = byte_end - 8 WHERE seq = ?", (hole - 1,))
+            conn.commit()
+
+    witnessed: list[tuple[int, bool]] = []
+    orig_witness = condensed_reader._witness_adjacent_replay_hole
+
+    def _spy(journal_: Path, s: int, **kw: Any) -> bool:
+        out = orig_witness(journal_, s, **kw)
+        witnessed.append((s, out))
+        return out
+
+    streamed: list[bool] = []
+    orig_stream = condensed_reader.read_condensed_tail_streaming
+
+    def _stream_spy(*a: Any, **kw: Any) -> Any:
+        streamed.append(True)
+        return orig_stream(*a, **kw)
+
+    monkeypatch.setattr(condensed_reader, "_witness_adjacent_replay_hole", _spy)
+    monkeypatch.setattr(condensed_reader, "read_condensed_tail_streaming", _stream_spy)
+    page = condensed_reader.read_condensed_page(
+        sdir, limit_turns=12, live=True, session_id=sid, journal_order=True
+    )
+    assert page.condensed_state == "streaming" and streamed == [True]
+    assert page.needs_index_refresh is True
+    assert witnessed and witnessed[0] == (hole, False)
+
+
+def test_distinct_id_neighbour_control_never_consults_witness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CONTROL: distinct neighbour ids leave no hole; both rows render, witness unused."""
+    lines, hole, expected_ids = _replay_hole_lines("control")
+    sid = "sess-replay-control"
+    sdir = _build_replay_companion(tmp_path, sid, lines, build="full", hole=hole)
+    assert sorted(set(range(len(lines))) - set(_node_seqs(tmp_path, sid))) == []
+
+    def _boom(*_a: Any, **_kw: Any) -> bool:
+        raise AssertionError("witness must not run without a hole")
+
+    monkeypatch.setattr(condensed_reader, "_witness_adjacent_replay_hole", _boom)
+    monkeypatch.setattr(condensed_reader, "read_condensed_tail_streaming", _no_streaming)
+    page = condensed_reader.read_condensed_page(
+        sdir, limit_turns=12, live=True, session_id=sid, journal_order=True
+    )
+    assert page.condensed_state == "indexed"
+    ids = [e["id"] for e in page.entries]
+    assert ids[ids.index(_REPLAY_PEER_ID) + 1] == f"{_REPLAY_PEER_ID}-r"
+    assert page.entries[ids.index(_REPLAY_PEER_ID)]["journal_seq"] == hole
+
+
 def test_around_id_bounded_in_unsettled_run_and_large_collapsed_segment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3301,6 +3774,97 @@ def test_around_id_bounded_in_unsettled_run_and_large_collapsed_segment(
     assert "u-bigseg" not in [e["id"] for e in seg_mid.entries]
     assert "ans-bigseg" not in [e["id"] for e in seg_mid.entries]
     assert sum(pread_counts) <= 300
+
+
+def test_payload_sizing_tracks_copied_row_mutations() -> None:
+    from local_operator.session.open_frame import StripMemo
+    from local_operator.session.row_clip import clip_row, wire_size
+
+    memo = StripMemo()
+    stripped = {
+        "id": 'id-"雪',
+        "type": "message",
+        "payload": {"role": "tool", "content": [{"type": "text", "text": "🌊\n" * 500}]},
+    }
+    assert condensed_reader._entry_wire_size(stripped, memo) == wire_size(stripped)
+    row = dict(stripped)
+    for changes in ({"journal_seq": 99}, {"journal_seq": 100}, {"invocation_start": True}):
+        row.update(changes)
+        assert condensed_reader._entry_wire_size(row, memo) == wire_size(row)
+
+    clipped = clip_row(stripped, session_id=None, reason="open_frame_cap", budget=512)
+    assert "truncated" in clipped
+    row.update(clipped)
+    assert condensed_reader._entry_wire_size(row, memo) == wire_size(row)
+    assert condensed_reader._entry_wire_size(stripped, memo) == wire_size(stripped)
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_page_sizes_payload_once_and_counts_late_stamps_at_exact_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, indexed: bool
+) -> None:
+    from local_operator.session import row_clip
+
+    lines, _ = _build_unsettled_giant_lines(num_tool_pairs=2, payload_chars=7, fill_char="🌊")
+    # One-row batches put both the forward and the retroactive invocation
+    # marker in a different batch from the row they decorate.
+    lines[4:4] = [
+        _entry_line(
+            "job",
+            1_700_101_003.0,
+            "message",
+            {"kind": "custom", "custom_type": "job_result", "details": {"text": "done"}},
+        ),
+        _entry_line(
+            "marker",
+            1_700_101_003.5,
+            "custom",
+            {"custom_type": "attention_started", "details": {"opener": "job_result"}},
+        ),
+    ]
+    sid = "sess-wire-reuse"
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    if indexed:
+        _build_index_and_companion(tmp_path, sid)
+        ti._reset_for_tests()
+    monkeypatch.setattr(condensed_reader, "_RAW_RUN_BATCH_ROWS", 1)
+    encode = row_clip.wire_json
+    encodings = 0
+
+    def count_payload(value: Any) -> str:
+        nonlocal encodings
+        encoded = encode(value)
+        if "out-0:" in encoded:
+            encodings += 1
+        return encoded
+
+    with monkeypatch.context() as spy:
+        spy.setattr(row_clip, "wire_json", count_payload)
+        page = condensed_reader.read_condensed_page(sdir, live=True, journal_order=True)
+    assert encodings == 1
+    assert page.condensed_state == ("indexed" if indexed else "streaming")
+    assert [e["id"] for e in page.entries if e.get("invocation_start")] == ["gac-0", "job"]
+
+    # Price the actual final rows independently, including both stamps and the
+    # ordinal map. One fewer byte must move the cursor by exactly one entry.
+    budget = condensed_reader._condensed_page_base_wire_bytes(
+        condensed_state=page.condensed_state,
+        journal_order=True,
+        include_ordinals=indexed,
+        journal_generation=page.journal_generation,
+        requested_ordinals=None,
+        missing_ids=None,
+        max_id_wire_len=0,
+    )
+    budget += sum(len(encode(row)) + 1 for row in page.entries)
+    budget += sum(len(encode({k: v})) - 1 for k, v in (page.journal_ordinals or {}).items())
+    for delta in (-1, 0, 1):
+        result = condensed_reader.read_condensed_page(
+            sdir, live=True, journal_order=True, max_wire_bytes=budget + delta
+        )
+        assert result.entries == (page.entries[1:] if delta < 0 else page.entries)
+        assert result.has_more == (delta < 0)
+        assert result.next_before_id == ("gac-0" if delta < 0 else "u-giant")
 
 
 def test_wire_budget_measures_escaped_ascii_not_utf8_bytes(tmp_path: Path) -> None:
@@ -4792,8 +5356,8 @@ def test_v16_periodic_wake_grouping_sparse_invocation_start_and_v15_upgrade(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A painted model switch splits the initial wake from the quiet group; agent-only
-    MCP guidance does not paint. The grouped wake pages emit sparse
+    """A visible incident splits the initial wake from the quiet group. Agent-only
+    guidance does not paint. The grouped wake pages emit sparse
     ``invocation_start`` on split/wake wire ``CollapsedSegment``s while omitting it on
     ordinary user turns, and cleanly rebuilds v15 caches preserving ``naming``."""
     from local_operator.server.models.desktop_sessions import CollapsedSegment
@@ -4935,6 +5499,16 @@ def test_v16_periodic_wake_grouping_sparse_invocation_start_and_v15_upgrade(
                 "kind": "custom",
                 "custom_type": "session_model_switch",
                 "details": {"text": "Model switched"},
+            },
+        ),
+        _entry_line(
+            "incident",
+            t0 + 112.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "session_incident",
+                "details": {"text": "The previous turn was interrupted"},
             },
         ),
     ]
@@ -5093,7 +5667,8 @@ def test_v16_periodic_wake_grouping_sparse_invocation_start_and_v15_upgrade(
     def _assert_wire_shape(page: Any) -> None:
         entry_ids = [e["id"] for e in page.entries]
         assert "mcp-unavail" not in entry_ids
-        assert "model-switch" in entry_ids
+        assert "model-switch" not in entry_ids
+        assert "incident" in entry_ids
         assert "ans-7" in entry_ids
         # Exactly 4 collapsed segments total:
         # 1 plain turn + 1 initial wake + 1 QuietGroup(6 wakes) after pinned notice + 1 answer wake
@@ -5162,3 +5737,858 @@ def test_v16_periodic_wake_grouping_sparse_invocation_start_and_v15_upgrade(
     assert indexed.condensed_state == "indexed"
     assert indexed.needs_index_refresh is False
     _assert_wire_shape(indexed)
+
+
+# ---------------------------------------------------------------------------
+# Deferred older runs (``condensed_window(defer_older_runs=True)``): a page
+# whose newest raw run fills the budget never decodes or fetches older runs;
+# every other page is byte-identical to the eager selector.
+# ---------------------------------------------------------------------------
+
+
+def _defer_settled_turn(t: int, *, groups: int, base_ts: float) -> list[bytes]:
+    """A settled turn whose tool pairs are split by narration, so segments form."""
+    ts = base_ts + t * 1000.0
+    lines = [
+        _entry_line(
+            f"du-{t}",
+            ts,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": f"Task {t}"}]},
+        ),
+        _entry_line(
+            f"dua-{t}", ts + 0.1, "custom", {"custom_type": "attention_started", "details": {}}
+        ),
+    ]
+    k = 0
+    for g in range(groups):
+        lines.append(
+            _entry_line(
+                f"dn-{t}-{g}",
+                ts + 1 + k,
+                "message",
+                {"role": "assistant", "content": [{"type": "text", "text": f"Next {t}.{g}"}]},
+            )
+        )
+        for p in range(2):
+            cid = f"dc-{t}-{g}-{p}"
+            content: list[dict[str, Any]] = [{"type": "text", "text": f"out {cid} " + "o" * 300}]
+            if g == 0 and p == 0:
+                content.append(
+                    {
+                        "type": "image",
+                        "attachment": f"dig-{t}",
+                        "mime_type": "image/png",
+                        "width": 4,
+                        "height": 4,
+                    }
+                )
+            lines.append(
+                _entry_line(
+                    f"dac-{t}-{g}-{p}",
+                    ts + 1.1 + k,
+                    "message",
+                    {
+                        "role": "assistant",
+                        "content": [],
+                        "tool_calls": [{"id": cid, "name": "bash", "arguments": {"cmd": "x"}}],
+                    },
+                )
+            )
+            lines.append(
+                _entry_line(
+                    f"dtr-{t}-{g}-{p}",
+                    ts + 1.2 + k,
+                    "message",
+                    {
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "tool_name": "bash",
+                        "content": content,
+                        "is_error": False,
+                    },
+                )
+            )
+            lines.append(
+                _entry_line(
+                    f"dsp-{t}-{g}-{p}",
+                    ts + 1.3 + k,
+                    "custom",
+                    {
+                        "custom_type": SESSION_SPEND_CUSTOM_TYPE,
+                        "details": {"version": 1, "micro": 10 + k, "calls": 1, "priced_calls": 1},
+                    },
+                )
+            )
+            k += 1
+    lines.append(
+        _entry_line(
+            f"dans-{t}",
+            ts + 900,
+            "message",
+            {"role": "assistant", "content": [{"type": "text", "text": f"Done {t}"}]},
+        )
+    )
+    lines.append(
+        _entry_line(
+            f"dend-{t}",
+            ts + 901,
+            "custom",
+            {
+                "custom_type": "completion_attention",
+                "details": {"anchor": f"dans-{t}", "kind": "closed"},
+            },
+        )
+    )
+    return lines
+
+
+def _defer_lines(*, settled_turns: int, tail_pairs: int, payload_chars: int = 600) -> list[bytes]:
+    lines: list[bytes] = []
+    for t in range(settled_turns):
+        lines.extend(_defer_settled_turn(t, groups=3, base_ts=1_700_000_000.0))
+    if tail_pairs:
+        tail, _ids = _build_unsettled_giant_lines(
+            num_tool_pairs=tail_pairs,
+            payload_chars=payload_chars,
+            base_ts=1_700_000_000.0 + (settled_turns + 1) * 1000.0,
+        )
+        lines.extend(tail)
+    return lines
+
+
+#: name -> (settled turns, tail pairs, wire budget). MAIN: 14 settled turns (more
+#: than the 12-run window, so ``has_more`` comes from positions too) plus a raw tail
+#: that saturates the reduced budget for many pages. C2K: same turns, a tail that
+#: NEVER saturates (every page materializes). C0S: no settled runs at all.
+_DEFER_SHAPES: dict[str, tuple[int, int, int]] = {
+    "main": (14, 300, 40_000),
+    "c2k": (14, 20, 4 * 1024 * 1024),
+    "c0s": (0, 300, 40_000),
+}
+
+
+def _defer_fixture(root: Path, shape: str) -> tuple[Path, str]:
+    settled_turns, tail_pairs, _budget = _DEFER_SHAPES[shape]
+    sid = f"sess-defer-{shape}"
+    sdir = _write_session_journal(
+        root, sid, _defer_lines(settled_turns=settled_turns, tail_pairs=tail_pairs)
+    )
+    _build_index_and_companion(root, sid)
+    return sdir, sid
+
+
+def _page_json(res: condensed_reader.CondensedPageResult) -> str:
+    from dataclasses import asdict
+
+    data = asdict(res)
+    data["journal_generation"] = None
+    return json.dumps(data, sort_keys=True, default=repr)
+
+
+def _force_eager(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Disable both deferrals, retaining the same oracle on pre-optimization bases."""
+    orig = index_read_model.condensed_window
+
+    def _eager(*a: Any, **kw: Any) -> index_read_model.Result:
+        kw.pop("defer_older_runs", None)
+        kw.pop("raw_batch_rows", None)
+        return orig(*a, **kw)
+
+    monkeypatch.setattr(index_read_model, "condensed_window", _eager)
+
+
+def _cold_reset() -> None:
+    ti._reset_for_tests()
+    index_read_model.reset_for_tests()
+    page_cache.reset_page_cache()
+    replay_cache.replay_cache().clear()
+
+
+def _defer_walk(
+    sdir: Path,
+    sid: str,
+    *,
+    budget: int,
+    display_mode: Any = "by-turn",
+    hide: bool = False,
+    order: str = "none",
+    cold: bool = False,
+    newest_id: str = "",
+) -> list[str]:
+    """Snapshot plus every ``before_id`` page until exhausted, serialized."""
+    pages: list[str] = []
+    loaded: list[str] = []
+    before: str | None = None
+    for _ in range(400):
+        if cold:
+            _cold_reset()
+        order_ids: list[str] | None = None
+        if before is not None and order == "batch":
+            # Client-shaped: already-loaded ids, newest page first, capped.
+            order_ids = list(reversed(loaded))[:127]
+        elif before is not None and order == "single":
+            order_ids = [newest_id]
+        res = condensed_reader.read_condensed_page(
+            sdir,
+            before_id=before,
+            limit_turns=12,
+            display_mode=display_mode,
+            hide_cross_session=hide,
+            session_id=sid,
+            journal_order=order != "none",
+            order_ids=order_ids,
+            max_wire_bytes=budget,
+        )
+        pages.append(_page_json(res))
+        loaded.extend(str(e["id"]) for e in res.entries)
+        if not res.has_more or res.next_before_id is None:
+            return pages
+        assert res.next_before_id != before
+        before = res.next_before_id
+    raise AssertionError("pagination did not terminate")
+
+
+@pytest.mark.parametrize("cold", [False, True])
+@pytest.mark.parametrize("shape", ["main", "c2k", "c0s"])
+def test_defer_older_runs_full_walks_byte_identical_to_eager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str, cold: bool
+) -> None:
+    """Every page of every walk (modes x hide x order) serializes identically."""
+    sdir, sid = _defer_fixture(tmp_path, shape)
+    budget = _DEFER_SHAPES[shape][2]
+    newest_id = json.loads((sdir / TRANSCRIPT_FILENAME).read_bytes().splitlines()[-1])["id"]
+    monkeypatch.setattr(condensed_reader, "read_condensed_tail_streaming", _no_streaming)
+    combos = [
+        (mode, hide, order)
+        for mode in ("by-turn", "by-response")
+        for hide in (False, True)
+        for order in ("none", "batch", "single")
+    ]
+    deferred_walks = {
+        c: _defer_walk(
+            sdir,
+            sid,
+            budget=budget,
+            display_mode=c[0],
+            hide=c[1],
+            order=c[2],
+            cold=cold,
+            newest_id=newest_id,
+        )
+        for c in combos
+    }
+    with monkeypatch.context() as m:
+        _force_eager(m)
+        _cold_reset()
+        for c in combos:
+            eager = _defer_walk(
+                sdir,
+                sid,
+                budget=budget,
+                display_mode=c[0],
+                hide=c[1],
+                order=c[2],
+                cold=cold,
+                newest_id=newest_id,
+            )
+            assert eager == deferred_walks[c], c
+    if shape != "c2k":
+        assert len(deferred_walks[("by-turn", False, "none")]) > 3, "tail must span pages"
+
+
+class _DeferCounters:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.decodes = 0
+        self.statements: list[str] = []
+        self.handles: list[sqlite3.Connection] = []
+        self.loads: list[tuple[int, int, str, int]] = []
+        self.materialized = 0
+        orig_run = index_read_model._condensed_run
+        orig_connect = sqlite3.connect
+        orig_load = condensed_reader._load_and_strip_span_bounded
+        orig_mat = index_read_model.materialize_deferred_runs
+
+        def _run(payload: Any) -> Any:
+            self.decodes += 1
+            return orig_run(payload)
+
+        def _connect(*a: Any, **kw: Any) -> sqlite3.Connection:
+            conn = orig_connect(*a, **kw)
+            self.handles.append(conn)
+            conn.set_trace_callback(self.statements.append)
+            return conn
+
+        def _load(journal: Path, **kw: Any) -> Any:
+            self.loads.append((kw["span_lo"], kw["span_hi"], kw["direction"], kw["budget_bytes"]))
+            return orig_load(journal, **kw)
+
+        def _mat(deferred: Any) -> Any:
+            self.materialized += 1
+            return orig_mat(deferred)
+
+        monkeypatch.setattr(index_read_model, "_condensed_run", _run)
+        monkeypatch.setattr(sqlite3, "connect", _connect)
+        monkeypatch.setattr(condensed_reader, "_load_and_strip_span_bounded", _load)
+        monkeypatch.setattr(index_read_model, "materialize_deferred_runs", _mat)
+
+    def reset(self) -> None:
+        self.decodes = 0
+        self.statements.clear()
+        self.handles.clear()
+        self.loads.clear()
+        self.materialized = 0
+
+    @property
+    def in_selects(self) -> int:
+        return sum(1 for s in self.statements if "WHERE seq IN (" in s and "FROM nodes" in s)
+
+    @property
+    def node_selects(self) -> list[str]:
+        return sorted(s for s in self.statements if "FROM nodes" in s)
+
+
+@pytest.mark.parametrize("before", [None, "gtr-280"])
+@pytest.mark.parametrize(
+    "shape,budget", [("main", 40_000), ("c0s", 40_000), ("c0s", 200_000), ("c0s", None)]
+)
+def test_raw_range_sql_tracks_consumed_batches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    before: str | None,
+    shape: str,
+    budget: int | None,
+) -> None:
+    """The only contiguous node reads are the batches actually pread, not the turn."""
+    sdir, sid = _defer_fixture(tmp_path, shape)
+    direct = index_read_model.condensed_window(tmp_path, sid, before_id=before).value
+    run = direct.runs[-1]
+    hi = run.last_seq if before is None else direct.cursor_seq - 1
+    assert not run.settled and set(range(run.first_seq, hi + 1)) <= direct.node_ranges.keys()
+    assert hi - run.first_seq + 1 > 2 * condensed_reader._RAW_RUN_BATCH_ROWS
+    counters = _DeferCounters(monkeypatch)
+    preads: list[tuple[int, int]] = []
+    orig_pread = condensed_reader._pread_entries_by_seq
+
+    def _pread(journal: Path, ranges: Any, **kw: Any) -> Any:
+        preads.append((min(ranges), max(ranges)))
+        return orig_pread(journal, ranges, **kw)
+
+    monkeypatch.setattr(condensed_reader, "_pread_entries_by_seq", _pread)
+    monkeypatch.setattr(condensed_reader, "read_condensed_tail_streaming", _no_streaming)
+
+    def _read() -> condensed_reader.CondensedPageResult:
+        return condensed_reader.read_condensed_page(
+            sdir, before_id=before, session_id=sid, max_wire_bytes=budget, journal_order=True
+        )
+
+    got = _read()
+    assert got.condensed_state == "indexed"
+    batch = condensed_reader._RAW_RUN_BATCH_ROWS
+    if budget is None:
+        assert not got.has_more
+        assert preads == [
+            (max(run.first_seq, end - batch + 1), end)
+            for end in range(hi, run.first_seq - 1, -batch)
+        ]
+    else:
+        assert got.has_more and got.next_before_id
+        # Exercise both budget exits: before opening a reader, and after
+        # consuming one additional batch with a third batch still available.
+        expected_batches = 1 if budget == 40_000 else 2
+        assert preads == [
+            (hi - (i + 1) * batch + 1, hi - i * batch) for i in range(expected_batches)
+        ]
+    assert counters.materialized == 0 and counters.in_selects == 0
+    assert len(counters.handles) == (1 if len(preads) == 1 else 2)
+    for db in counters.handles:
+        with pytest.raises(sqlite3.ProgrammingError):
+            db.execute("SELECT 1")
+    selects = [s for s in counters.statements if "SELECT id, seq, byte_start, byte_end" in s]
+    assert len(selects) == len(preads)
+    for (lo, end), sql in zip(preads, selects, strict=True):
+        assert f"WHERE seq BETWEEN {lo} AND {end} " in sql
+    checks = [s for s in counters.node_selects if "SELECT 1 FROM nodes" in s]
+    assert len(checks) == 1
+    assert f"WHERE seq BETWEEN {run.first_seq} AND {preads[0][0] - 1} " in checks[0]
+    with monkeypatch.context() as m:
+        _force_eager(m)
+        counters.reset()
+        assert _read() == got
+        assert any(
+            f"WHERE seq BETWEEN {run.first_seq} AND {hi} " in s for s in counters.node_selects
+        )
+
+
+@pytest.mark.parametrize("race", ["initial_open", "batch_open", "generation", "generation_close"])
+def test_raw_range_replacement_never_combines_publications(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, race: str
+) -> None:
+    sdir, sid = _defer_fixture(tmp_path, "c0s")
+    path = index_read_model.header(tmp_path, sid).value.path
+    opens: list[sqlite3.Connection] = []
+    selections: list[Any] = []
+    connect = sqlite3.connect
+    window = index_read_model.condensed_window
+
+    def _connect(*a: Any, **kw: Any) -> sqlite3.Connection:
+        db = connect(*a, **kw)
+        if str(a[0]).startswith(path.as_uri()):
+            opens.append(db)
+            if len(opens) == {"initial_open": 1, "batch_open": 2}.get(race):
+                # Same token and bytes, different inode, AFTER SQLite opened it.
+                copy = path.with_suffix(".copy")
+                copy.write_bytes(path.read_bytes())
+                os.replace(copy, path)
+        return db
+
+    def _window(*a: Any, **kw: Any) -> index_read_model.Result:
+        result = window(*a, **kw)
+        selections.append(result.value.raw_ranges)
+        return result
+
+    with monkeypatch.context() as m:
+        m.setattr(sqlite3, "connect", _connect)
+        m.setattr(index_read_model, "condensed_window", _window)
+        if race in ("generation", "generation_close"):
+            meta = index_read_model._witnessed_meta
+            checks = 0
+
+            def _meta(db: sqlite3.Connection) -> Any:
+                nonlocal checks
+                checks += 1
+                signature, generation = meta(db)
+                if race == "generation" or checks > 1:
+                    generation = "moved"
+                return signature, generation
+
+            m.setattr(index_read_model, "_witnessed_meta", _meta)
+        got = condensed_reader.read_condensed_page(sdir, session_id=sid, journal_order=True)
+    assert got.condensed_state == "indexed" and selections[0] is not None
+    if race == "initial_open":
+        # Initial select + retry, then one scoped handle for both remaining batches.
+        assert len(opens) == 3 and len(selections) == 1
+    else:
+        assert selections[1:] == [None], "one fresh eager selection, not a partial retry"
+    for db in opens:
+        with pytest.raises(sqlite3.ProgrammingError):
+            db.execute("SELECT 1")
+    _force_eager(monkeypatch)
+    assert got == condensed_reader.read_condensed_page(sdir, session_id=sid, journal_order=True)
+
+
+def test_raw_range_cancellation_closes_batch_handle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sdir, sid = _defer_fixture(tmp_path, "c0s")
+    counters = _DeferCounters(monkeypatch)
+    pread = condensed_reader._pread_entries_by_seq
+
+    def cancel(*a: Any, **kw: Any) -> Any:
+        if len(counters.handles) == 2:
+            raise asyncio.CancelledError
+        return pread(*a, **kw)
+
+    monkeypatch.setattr(condensed_reader, "_pread_entries_by_seq", cancel)
+    with pytest.raises(asyncio.CancelledError):
+        condensed_reader.read_condensed_page(sdir, session_id=sid)
+    assert len(counters.handles) == 2
+    for db in counters.handles:
+        with pytest.raises(sqlite3.ProgrammingError):
+            db.execute("SELECT 1")
+
+
+@pytest.mark.parametrize(
+    "mutation,budget",
+    [
+        ("DELETE FROM nodes WHERE seq=300", None),  # hole in the second batch
+        ("UPDATE nodes SET id=CAST(X'80' AS TEXT) WHERE seq=0", 40_000),
+        ("UPDATE nodes SET id=CAST(X'610080' AS TEXT) WHERE seq=0", 40_000),
+        ("UPDATE nodes SET byte_start=-1 WHERE seq=0", 40_000),  # never consumed
+        ("UPDATE nodes SET byte_end=byte_start WHERE seq=600", 40_000),
+    ],
+)
+def test_raw_range_hole_or_bad_coordinates_keep_eager_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str, budget: int | None
+) -> None:
+    sdir, sid = _defer_fixture(tmp_path, "c0s")
+    path = index_read_model.header(tmp_path, sid).value.path
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute(mutation).rowcount == 1
+        db.commit()
+    ti._reset_for_tests()
+    got = condensed_reader.read_condensed_page(sdir, session_id=sid, max_wire_bytes=budget)
+    assert got.condensed_state == "streaming"
+    _force_eager(monkeypatch)
+    assert got == condensed_reader.read_condensed_page(sdir, session_id=sid, max_wire_bytes=budget)
+
+
+def test_raw_range_resident_recovers_unproven_hole_like_eager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = "sess-resident-hole"
+    lines, _ = _build_unsettled_giant_lines(num_tool_pairs=300, payload_chars=200)
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    idx = _build_index_and_companion(tmp_path, sid)
+    ti._remember(ti._key(tmp_path, sid), idx, None)
+    assert ti.resident(tmp_path, sid) is not None
+    with closing(sqlite3.connect(index_read_model.header(tmp_path, sid).value.path)) as db:
+        assert db.execute("DELETE FROM nodes WHERE seq=300").rowcount == 1
+        db.commit()
+    with monkeypatch.context() as m:
+        _force_eager(m)
+        expected = condensed_reader.read_condensed_page(sdir, session_id=sid, journal_order=True)
+    assert expected.condensed_state == "indexed"
+    assert any(row["journal_seq"] == 300 for row in expected.entries)
+    got = condensed_reader.read_condensed_page(sdir, session_id=sid, journal_order=True)
+    assert got == expected
+
+
+def _second_page(sdir: Path, sid: str, budget: int) -> tuple[str, str]:
+    """``(snapshot next_before_id, newest raw run's first id)`` for an earlier page."""
+    snap = condensed_reader.read_condensed_page(
+        sdir, limit_turns=12, session_id=sid, max_wire_bytes=budget
+    )
+    assert snap.has_more and snap.next_before_id is not None
+    return snap.next_before_id, "u-giant"
+
+
+def test_defer_older_runs_saturated_page_decodes_once_and_skips_older_fetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sdir, sid = _defer_fixture(tmp_path, "main")
+    budget = _DEFER_SHAPES["main"][2]
+    before, _ = _second_page(sdir, sid, budget)
+    counters = _DeferCounters(monkeypatch)
+    for cold in (True, False):
+        if cold:
+            _cold_reset()
+        counters.reset()
+        page = condensed_reader.read_condensed_page(
+            sdir, before_id=before, limit_turns=12, session_id=sid, max_wire_bytes=budget
+        )
+        assert page.condensed_state == "indexed" and page.has_more
+        assert counters.decodes == 1, "only the newest selected run is decoded"
+        assert counters.in_selects == 0, "older runs' visible/media seqs never selected"
+        assert counters.materialized == 0
+    # Eager control on the same page: all 12 selected runs decoded, IN-fetched.
+    with monkeypatch.context() as m:
+        _force_eager(m)
+        counters.reset()
+        eager = condensed_reader.read_condensed_page(
+            sdir, before_id=before, limit_turns=12, session_id=sid, max_wire_bytes=budget
+        )
+        assert counters.decodes == 12 and counters.in_selects > 0
+    assert _page_json(eager) == _page_json(page)
+
+
+def test_defer_older_runs_unsaturated_page_matches_eager_work_and_loads_newest_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sdir, sid = _defer_fixture(tmp_path, "c2k")
+    counters = _DeferCounters(monkeypatch)
+
+    def _read() -> str:
+        return _page_json(
+            condensed_reader.read_condensed_page(sdir, limit_turns=12, session_id=sid)
+        )
+
+    counters.reset()
+    got = _read()
+    deferred = (counters.decodes, counters.node_selects, list(counters.loads))
+    assert counters.materialized == 1
+    with monkeypatch.context() as m:
+        _force_eager(m)
+        counters.reset()
+        want = _read()
+        eager = (counters.decodes, counters.node_selects, list(counters.loads))
+    assert got == want
+    assert deferred == eager, "same decodes, same node SQL, same raw loads"
+    newest_loads = [ld for ld in deferred[2] if ld[2] == "backward"]
+    assert len(newest_loads) == 1, "the newest raw run is loaded once, never reloaded"
+
+
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_defer_older_runs_exact_saturation_uses_logical_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delta: int
+) -> None:
+    """The newest raw run's stripped bytes EXACTLY at, one under and one over the
+    budget: flags, ``has_more``, ``next_before_id`` and omitted flags match eager."""
+    sid = "sess-defer-exact"
+    sdir = _write_session_journal(
+        tmp_path, sid, _defer_lines(settled_turns=3, tail_pairs=20, payload_chars=200)
+    )
+    _build_index_and_companion(tmp_path, sid)
+    observed: list[tuple[int, int, bool]] = []
+    orig_load = condensed_reader._load_and_strip_span_bounded
+
+    def _load(journal: Path, **kw: Any) -> Any:
+        out = orig_load(journal, **kw)
+        observed.append((kw["budget_bytes"], out[3], out[4]))
+        return out
+
+    monkeypatch.setattr(condensed_reader, "_load_and_strip_span_bounded", _load)
+    # Same options as the budgeted reads below: ``journal_order`` changes wire bytes.
+    condensed_reader.read_condensed_page(sdir, limit_turns=12, session_id=sid, journal_order=True)
+    raw_bytes = observed[0][1]
+    assert observed[0][2] is False, "whole newest run fits the default budget"
+    budget = raw_bytes + delta
+
+    observed.clear()
+    mats: list[int] = []
+    orig_mat = index_read_model.materialize_deferred_runs
+    monkeypatch.setattr(
+        index_read_model,
+        "materialize_deferred_runs",
+        lambda d: (mats.append(1), orig_mat(d))[1],
+    )
+    got = condensed_reader.read_condensed_page(
+        sdir, limit_turns=12, session_id=sid, max_wire_bytes=budget, journal_order=True
+    )
+    if delta == 0:
+        # The edge itself: the run fits exactly (no omitted rows), so only the
+        # logical ``idx > 0`` test can (and must) saturate, as eager does.
+        assert observed[0] == (budget, budget, False)
+        assert mats == [] and got.has_more
+    elif delta == 1:
+        assert mats == [1]
+    with monkeypatch.context() as m:
+        _force_eager(m)
+        want = condensed_reader.read_condensed_page(
+            sdir, limit_turns=12, session_id=sid, max_wire_bytes=budget, journal_order=True
+        )
+    assert (got.has_more, got.next_before_id, got.has_newer) == (
+        want.has_more,
+        want.next_before_id,
+        want.has_newer,
+    )
+    assert _page_json(got) == _page_json(want)
+
+
+@pytest.mark.parametrize("race", ["delete", "replace", "generation"])
+def test_defer_older_runs_witness_race_redoes_once_eagerly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, race: str
+) -> None:
+    sdir, sid = _defer_fixture(tmp_path, "c2k")
+    calls: list[tuple[bool, Any]] = []
+    orig_window = index_read_model.condensed_window
+    orig_mat = index_read_model.materialize_deferred_runs
+
+    def _window(*a: Any, **kw: Any) -> index_read_model.Result:
+        res = orig_window(*a, **kw)
+        calls.append((bool(kw.get("defer_older_runs")), res.value))
+        return res
+
+    def _mat(deferred: Any) -> Any:
+        path = deferred.witness.path
+        if race == "delete":
+            os.unlink(path)
+        elif race == "replace":
+            copy = path.with_name(path.name + ".copy")
+            copy.write_bytes(path.read_bytes())
+            os.replace(copy, path)
+        else:
+            deferred = replace(
+                deferred, witness=replace(deferred.witness, journal_generation="moved")
+            )
+        return orig_mat(deferred)
+
+    monkeypatch.setattr(index_read_model, "condensed_window", _window)
+    monkeypatch.setattr(index_read_model, "materialize_deferred_runs", _mat)
+    streamed: list[int] = []
+    orig_stream = condensed_reader.read_condensed_tail_streaming
+
+    def _stream(*a: Any, **kw: Any) -> Any:
+        streamed.append(1)
+        return orig_stream(*a, **kw)
+
+    monkeypatch.setattr(condensed_reader, "read_condensed_tail_streaming", _stream)
+    got = condensed_reader.read_condensed_page(
+        sdir, limit_turns=12, session_id=sid, journal_order=True
+    )
+    assert [c[0] for c in calls] == [True, False], "exactly one eager redo"
+    if race != "delete":
+        redo = calls[1][1]
+        assert isinstance(redo, index_read_model.CondensedWindowSelection)
+        assert redo.deferred_older is None
+        assert streamed == [], "a lost witness alone never falls to cold streaming"
+        assert got.condensed_state == "indexed"
+        assert got.journal_generation == redo.journal_generation
+        assert got.source_signature == redo.source
+    # Identical to a clean eager read of the same (post-race) state.
+    with monkeypatch.context() as m:
+        m.setattr(index_read_model, "materialize_deferred_runs", orig_mat)
+        _force_eager(m)
+        want = condensed_reader.read_condensed_page(
+            sdir, limit_turns=12, session_id=sid, journal_order=True
+        )
+    assert _page_json(got) == _page_json(want)
+
+
+@pytest.mark.parametrize("resident", [True, False])
+@pytest.mark.parametrize("exc", [ValueError, sqlite3.OperationalError])
+def test_defer_older_runs_materialize_error_takes_eager_select_error_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exc: type[Exception], resident: bool
+) -> None:
+    """An error decoding/fetching the older runs lands where the same error inside the
+    eager selector lands (``Result("corrupt")`` -> resident index, else streaming)."""
+    sdir, sid = _defer_fixture(tmp_path, "c2k")
+    ti._reset_for_tests()
+    if resident:
+        idx = ti.refresh_index(tmp_path, sid)
+        assert idx is not None
+        ti._remember(ti._key(tmp_path, sid), idx, None)
+        assert ti.resident(tmp_path, sid) is not None
+    orig_fetch = index_read_model._fetch_run_ranges
+
+    def _fetch(db: Any, runs: Any, **kw: Any) -> Any:
+        runs = list(runs)
+        if any(r.settled for r in runs):
+            raise exc("synthetic older-run failure")
+        return orig_fetch(db, runs, **kw)
+
+    monkeypatch.setattr(index_read_model, "_fetch_run_ranges", _fetch)
+    routes: list[str] = []
+    orig_stream = condensed_reader.read_condensed_tail_streaming
+
+    def _stream(*a: Any, **kw: Any) -> Any:
+        routes.append("streaming")
+        return orig_stream(*a, **kw)
+
+    monkeypatch.setattr(condensed_reader, "read_condensed_tail_streaming", _stream)
+    got = condensed_reader.read_condensed_page(sdir, limit_turns=12, session_id=sid)
+    got_routes = list(routes)
+    routes.clear()
+    with monkeypatch.context() as m:
+        _force_eager(m)
+        want = condensed_reader.read_condensed_page(sdir, limit_turns=12, session_id=sid)
+    assert got_routes == routes == ([] if resident else ["streaming"])
+    assert got.condensed_state == want.condensed_state
+    assert _page_json(got) == _page_json(want)
+
+
+def test_defer_older_runs_unchanged_paths_never_defer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """around_id, append-prefix and a settled newest run keep today's eager selection."""
+    selections: list[Any] = []
+    orig_window = index_read_model.condensed_window
+
+    def _window(*a: Any, **kw: Any) -> index_read_model.Result:
+        res = orig_window(*a, **kw)
+        selections.append(res.value)
+        return res
+
+    monkeypatch.setattr(index_read_model, "condensed_window", _window)
+
+    def _both(sdir: Path, sid: str, **kw: Any) -> None:
+        selections.clear()
+        got = condensed_reader.read_condensed_page(sdir, limit_turns=12, session_id=sid, **kw)
+        assert selections and all(
+            getattr(s, "deferred_older", None) is None and getattr(s, "raw_ranges", None) is None
+            for s in selections
+        ), kw
+        with monkeypatch.context() as m:
+            _force_eager(m)
+            want = condensed_reader.read_condensed_page(sdir, limit_turns=12, session_id=sid, **kw)
+        assert _page_json(got) == _page_json(want)
+
+    sdir, sid = _defer_fixture(tmp_path, "main")
+    _both(sdir, sid, around_id="gtr-150", max_wire_bytes=40_000)
+    _both(sdir, sid, around_id="dtr-3-1-0")
+    # Append-prefix: rows appended after the publication (same inode).
+    with (sdir / TRANSCRIPT_FILENAME).open("ab") as fh:
+        fh.write(
+            _entry_line(
+                "appended-1",
+                1_800_000_000.0,
+                "message",
+                {"role": "assistant", "content": [{"type": "text", "text": "late"}]},
+            )
+        )
+    _both(sdir, sid, max_wire_bytes=40_000)
+    _both(sdir, sid, live=True, max_wire_bytes=40_000)
+    assert selections[0].is_prefix
+    # A settled newest run (with and without ``force_tail_raw``).
+    sid2 = "sess-defer-settled"
+    sdir2 = _write_session_journal(tmp_path, sid2, _defer_lines(settled_turns=14, tail_pairs=0))
+    _build_index_and_companion(tmp_path, sid2)
+    _both(sdir2, sid2)
+    _both(sdir2, sid2, live=True)
+
+
+def test_defer_older_runs_settled_newest_decodes_exactly_like_eager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 1 (#5270): a settled newest run must not be decoded twice.
+
+    Asking to defer decodes the newest run to test ``settled``; when it IS settled
+    (every ordinary settled-tail open, and every page past a raw tail) that decode
+    must be reused, so the read costs exactly the eager path's decodes (N, not N+1).
+    """
+    sid = "sess-defer-settled-count"
+    sdir = _write_session_journal(tmp_path, sid, _defer_lines(settled_turns=14, tail_pairs=0))
+    _build_index_and_companion(tmp_path, sid)
+    counters = _DeferCounters(monkeypatch)
+
+    def _decodes(**kw: Any) -> tuple[int, str]:
+        counters.reset()
+        page = condensed_reader.read_condensed_page(sdir, limit_turns=12, session_id=sid, **kw)
+        return counters.decodes, _page_json(page)
+
+    for kw in ({}, {"live": True}):
+        deferred_n, deferred_json = _decodes(**kw)
+        with monkeypatch.context() as m:
+            _force_eager(m)
+            eager_n, eager_json = _decodes(**kw)
+        assert deferred_json == eager_json
+        assert eager_n == 12 and deferred_n == eager_n, (kw, deferred_n, eager_n)
+
+    snap = condensed_reader.read_condensed_page(sdir, limit_turns=2, session_id=sid)
+    assert snap.next_before_id is not None
+    deferred_n, deferred_json = _decodes(before_id=snap.next_before_id)
+    with monkeypatch.context() as m:
+        _force_eager(m)
+        eager_n, eager_json = _decodes(before_id=snap.next_before_id)
+    assert deferred_json == eager_json
+    assert deferred_n == eager_n, (deferred_n, eager_n)
+
+
+@pytest.mark.parametrize("variant", ["adj", "corrupt_line"])
+def test_defer_older_runs_replay_and_corrupt_holes_match_eager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variant: str
+) -> None:
+    """A #5268 witnessed replay hole stays indexed; a corrupt hole keeps streaming."""
+    lines, hole, _ = _replay_hole_lines("adj")
+    sid = f"sess-defer-hole-{variant}"
+    sdir = _build_replay_companion(tmp_path, sid, lines, build="full", hole=hole)
+    journal = sdir / TRANSCRIPT_FILENAME
+    if variant == "corrupt_line":
+        start = sum(len(ln) for ln in lines[:hole])
+        old = lines[hole]
+        new = old.replace(b"Check staging", b"Check stagINg", 1)
+        assert len(new) == len(old) and new != old
+        st = journal.stat()
+        with journal.open("r+b") as fh:
+            fh.seek(start)
+            fh.write(new)
+        os.utime(journal, ns=(st.st_atime_ns, st.st_mtime_ns))
+    else:
+        monkeypatch.setattr(condensed_reader, "read_condensed_tail_streaming", _no_streaming)
+    for budget in (6_000, 40_000):
+        for hide in (False, True):
+            got = _defer_walk(
+                sdir, sid, budget=budget, hide=hide, order="single", newest_id=_REPLAY_PEER_ID
+            )
+            with monkeypatch.context() as m:
+                _force_eager(m)
+                want = _defer_walk(
+                    sdir, sid, budget=budget, hide=hide, order="single", newest_id=_REPLAY_PEER_ID
+                )
+            assert got == want, (budget, hide)
+            states = {json.loads(p)["condensed_state"] for p in got}
+            if variant == "corrupt_line":
+                # Pages reaching the corrupt hole keep the cold-streaming route.
+                assert "streaming" in states
+            else:
+                assert states == {"indexed"}

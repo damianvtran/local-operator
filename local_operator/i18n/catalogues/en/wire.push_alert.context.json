@@ -4,5 +4,59 @@
     "tone": "plain, short, addressed to the operator; no full stop",
     "maxCells": 36,
     "note": "EN-only context sidecar. {total} is the integer used ONLY to select the plural form; {count} is the same number already formatted as a plain digit string and must be printed exactly once, unchanged (it is deliberately not an ICU number slot, so no thousands grouping appears). 'conversation' is the product's word for a session. Must read correctly for 1, 2, 5 and 21 in the target language's CLDR plural categories. A lock-screen body: keep it short, and keep the sense that these conversations are waiting on the operator. English source is 24 cells at most."
+  },
+  "wire.push_alert.body_approval_detail": {
+    "role": "High-priority mobile push notification body when an agent is blocked waiting for approval and previews are allowed",
+    "tone": "clear, urgent, actionable; prefix followed by detail",
+    "maxCells": 64,
+    "note": "EN-only context sidecar. {detail} is the scrubbed action or tool summary being approved (inserted verbatim). Keep the prefix short before {detail} so the action survives lock-screen truncation."
+  },
+  "wire.push_alert.body_approval_empty": {
+    "role": "High-priority mobile push notification body when an agent is blocked waiting for approval, previews are allowed, and no detail text is present",
+    "tone": "clear, urgent, actionable",
+    "maxCells": 64,
+    "note": "EN-only context sidecar. Lock-screen body telling the operator an approval is waiting and to open the app to review and allow it. No ICU arguments."
+  },
+  "wire.push_alert.body_ask_detail": {
+    "role": "High-priority mobile push notification body when an agent is waiting on the operator's answer and previews are allowed",
+    "tone": "clear, urgent, actionable; prefix followed by detail",
+    "maxCells": 64,
+    "note": "EN-only context sidecar. {detail} is the scrubbed question or snippet (inserted verbatim). Keep the prefix short before {detail} so the question survives lock-screen truncation."
+  },
+  "wire.push_alert.body_ask_empty": {
+    "role": "High-priority mobile push notification body when an agent is waiting on the operator's answer, previews are allowed, and no question text is present",
+    "tone": "clear, urgent, actionable",
+    "maxCells": 64,
+    "note": "EN-only context sidecar. Lock-screen body telling the operator a question is waiting and to open the app to answer it. No ICU arguments."
+  },
+  "wire.push_alert.body_error_detail": {
+    "role": "High-priority mobile push notification body when a turn stopped with an error and previews are allowed",
+    "tone": "clear, urgent, factual; prefix followed by failure summary",
+    "maxCells": 64,
+    "note": "EN-only context sidecar. {detail} is the scrubbed failure summary (inserted verbatim). Keep the prefix short before {detail} so the reason survives lock-screen truncation."
+  },
+  "wire.push_alert.body_error_empty": {
+    "role": "High-priority mobile push notification body when a turn stopped with an error, previews are allowed, and no failure text is available",
+    "tone": "clear, urgent, actionable",
+    "maxCells": 64,
+    "note": "EN-only context sidecar. Lock-screen body telling the operator the turn stopped with an error and to open the app to inspect or retry. No ICU arguments."
+  },
+  "wire.push_alert.body_urgent_detail": {
+    "role": "High-priority mobile push notification body for an urgent agent notify item when previews are allowed",
+    "tone": "clear, urgent, factual; prefix followed by detail",
+    "maxCells": 64,
+    "note": "EN-only context sidecar. {detail} is the scrubbed title/excerpt of the high-priority agent notification (inserted verbatim). Keep the prefix short before {detail} so the message survives lock-screen truncation."
+  },
+  "wire.push_alert.body_urgent_empty": {
+    "role": "High-priority mobile push notification body for an urgent agent notify item when previews are allowed and no detail text is available",
+    "tone": "clear, urgent, actionable",
+    "maxCells": 64,
+    "note": "EN-only context sidecar. Lock-screen body telling the operator an urgent update is waiting and to open the app to review. No ICU arguments."
+  },
+  "wire.push_alert.body_urgent_private": {
+    "role": "High-priority mobile push notification body for an urgent agent notify item when previews or session names are disabled",
+    "tone": "plain declarative fragment; no full stop; reveals no conversation content",
+    "maxCells": 36,
+    "note": "EN-only context sidecar. Privacy-safe lock-screen body replacing conversation content when either previews or notification session names are off. Must not contain the word 'need' in English (matches house-constant push tests). No ICU arguments."
   }
 }

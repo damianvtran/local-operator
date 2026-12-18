@@ -35,6 +35,7 @@ from __future__ import annotations
 import os
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from local_operator.secrets.crypto import key_fingerprint
 from local_operator.secrets.errors import BrokerUnavailable, SecretStoreError
@@ -49,6 +50,10 @@ from local_operator.secrets.store import (
     install_master_key_if_current,
     recorded_key_fingerprint,
 )
+
+if TYPE_CHECKING:
+    from local_operator.secrets.session import SessionRegistration
+    from local_operator.variables import VariableStore
 
 #: How many times :func:`resolve_master_key` re-reads the key state before
 #: giving up. Each attempt loses only to a rotation completing concurrently,
@@ -329,6 +334,40 @@ def open_store(
     if deadline is None:
         return SecretStore(master_key_for(base, create=create), base=base)
     return SecretStore(master_key_for(base, create=create, deadline=deadline), base=base)
+
+
+def _inbox_store(
+    base: Path, registration: SessionRegistration | None
+) -> tuple[SecretStore, VariableStore]:
+    """Only the runtime that owns a live broker redaction channel can receive.
+
+    A successful key request alone could be a terminal grant or a descendant.
+    Require this process's registration *as well*, never spawn a broker here,
+    and never fall back to the disk key, even in the keyfile tier.
+    """
+    from local_operator.secrets import client
+
+    if registration is None:
+        raise BrokerUnavailable("waiting_for_store")
+    status = client.request("status", base)
+    pid = status.get("pid")
+    if (
+        type(pid) is not int
+        or status.get("locked") is not False
+        or os.getpid() not in status.get("sessions", ())
+    ):
+        raise BrokerUnavailable("waiting_for_store")
+    sink = registration._inbox_sink(base, pid)
+    if sink is None:
+        raise BrokerUnavailable("waiting_for_store")
+    key = client.fetch_master_key(base)
+    # No legacy initialization or epoch repair on an unattended receive.
+    if (
+        recorded_key_fingerprint(base) != key_fingerprint(key)
+        or registration._inbox_sink(base, pid) is not sink
+    ):
+        raise BrokerUnavailable("waiting_for_store")
+    return SecretStore(key, base=base), sink
 
 
 def retrieve_secret(name: str, base: Path | None = None, *, role: str = "agent") -> bytes:

@@ -140,6 +140,11 @@ def _target_for(
     return None
 
 
+def fact_tags(source: str, tags: Iterable[str]) -> list[str]:
+    """Include provenance tags in both chunk budgeting and stored facts."""
+    return [tag[:64] for tag in ("imported", f"source:{source}", *tags) if tag][:12]
+
+
 def _fact(
     source: str,
     record: MemoryRecord,
@@ -149,8 +154,7 @@ def _fact(
 ) -> dict[str, Any]:
     clean_title, _ = redact_text(title[:160].strip())
     clean_body, _ = redact_text(body.strip())
-    tags = ["imported", f"source:{source}", *record.tags]
-    tags = [tag[:64] for tag in tags if tag][:12]
+    tags = fact_tags(source, record.tags)
     return {
         "title": clean_title or clean_body[:160],
         "body": clean_body,

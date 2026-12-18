@@ -40,16 +40,19 @@ import os
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from local_operator.session.channel_spend import (
     BASIS_BILLED,
     BASIS_NOT_TRACKED,
     BASIS_SUBSCRIPTION,
+    BILLED_SOURCES,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from local_operator.session.frontend_state import CostKnowledge
+    from local_operator.session.transcript import TranscriptEntry
 
 logger = logging.getLogger(__name__)
 
@@ -328,7 +331,7 @@ class SessionSpend:
     #: The billing basis each accrued call was labelled with, so a correction
     #: moves the entry's ``bases`` split by the same delta it moves ``micro``
     #: by. In-memory only, like its neighbours.
-    _identity_bases: dict[int, str] = field(default_factory=dict, repr=False)
+    _identity_bases: dict[int, tuple[str, str | None]] = field(default_factory=dict, repr=False)
     _next_index: int = field(default=0, repr=False)
 
     # -- properties -------------------------------------------------------
@@ -350,6 +353,7 @@ class SessionSpend:
         identity: Mapping[str, Any] | None = None,
         *,
         basis: str | None = None,
+        funding: str | None = None,
     ) -> int:
         """Add one provider call. Returns a token for a later correction.
 
@@ -382,7 +386,9 @@ class SessionSpend:
                     **({"provider": provider} if provider else {}),
                     **({"model_id": model_id} if model_id else {}),
                 }
-            key = self._bump_identity(provider, model_id, value, basis)
+            if basis != BASIS_BILLED or funding not in BILLED_SOURCES:
+                funding = None
+            key = self._bump_identity(provider, model_id, value, basis, funding)
             if key is not None:
                 self._identity_keys[index] = key
                 if basis:
@@ -391,11 +397,16 @@ class SessionSpend:
                     # prices the call must book the value into the bucket the
                     # call always belonged to rather than dropping it into
                     # not_tracked.
-                    self._identity_bases[index] = basis
+                    self._identity_bases[index] = (basis, funding)
         return index
 
     def _bump_identity(
-        self, provider: str, model_id: str, value: int | None, basis: str | None = None
+        self,
+        provider: str,
+        model_id: str,
+        value: int | None,
+        basis: str | None,
+        funding: str | None,
     ) -> str | None:
         """Fold ONE call into the by-identity split. Returns its bucket key.
 
@@ -426,17 +437,7 @@ class SessionSpend:
             entry["unpriced"] += 1
         else:
             entry["micro"] += value
-            if basis:
-                # ``bases: {basis: micro}`` is ADDITIVE on the entry: an old
-                # record has no key and its row reads ``not_tracked``, which
-                # is exactly what a basis nobody recorded deserves. Created
-                # lazily so an entry whose calls never stated a basis gains no
-                # empty dict that a reader could mistake for data.
-                bases = entry.get("bases")
-                if not isinstance(bases, dict):
-                    bases = {}
-                    entry["bases"] = bases
-                bases[basis] = int(bases.get(basis, 0)) + value
+            self._move_splits(entry, basis, funding, value)
         return key
 
     def correct(self, index: int, micro: int | None) -> int:
@@ -474,6 +475,17 @@ class SessionSpend:
         self.micro += value - previous
         return value - previous
 
+    @staticmethod
+    def _move_splits(
+        entry: dict[str, Any], basis: str | None, funding: str | None, delta: int
+    ) -> None:
+        # Add both splits lazily, including when a correction is the first
+        # price we learn. An unstamped call never acquires a source on replay.
+        for field_name, label in (("bases", basis), ("funding", funding)):
+            if label:
+                split = entry.setdefault(field_name, {})
+                split[label] = int(split.get(label, 0)) + delta
+
     def _correct_identity(self, index: int, previous: int | None, value: int | None) -> None:
         """Move the by-identity split with the total, for ONE correction.
 
@@ -484,42 +496,17 @@ class SessionSpend:
         or the call was unattributed.
         """
         key = self._identity_keys.pop(index, None)
-        basis = self._identity_bases.pop(index, None)
+        basis, funding = self._identity_bases.pop(index, (None, None))
         if key is None or previous == value:
             return
         entry = self.by_identity.get(key)
         if entry is None:
             return
 
-        def _move_basis(delta: int) -> None:
-            """Move the entry's ``bases`` split by the same delta, when stated.
-
-            A call with no recorded basis moves nothing here: its money still
-            shows in ``micro`` and stays OUT of every basis bucket, which is
-            the same honest reading the wire gives a legacy entry. The dict is
-            CREATED on the first booking — an unpriced call accrues with its
-            basis held but no money, and the correction that prices it is what
-            gives the bucket its first value.
-            """
-            if not basis:
-                return
-            bases = entry.get("bases")
-            if not isinstance(bases, dict):
-                bases = {}
-                entry["bases"] = bases
-            bases[basis] = int(bases.get(basis, 0)) + delta
-
-        if previous is None and value is not None:
-            entry["unpriced"] -= 1
-            entry["micro"] += value
-            _move_basis(value)
-        elif previous is not None and value is None:
-            entry["unpriced"] += 1
-            entry["micro"] -= previous
-            _move_basis(-previous)
-        elif previous is not None and value is not None:
-            entry["micro"] += value - previous
-            _move_basis(value - previous)
+        entry["unpriced"] += int(value is None) - int(previous is None)
+        delta = (value or 0) - (previous or 0)
+        entry["micro"] += delta
+        self._move_splits(entry, basis, funding, delta)
 
     def adjust(self, delta_micro: int) -> bool:
         """Apply a turn-level remainder, which is not a call.
@@ -635,21 +622,11 @@ class SessionSpend:
                     "micro": int(entry.get("micro", 0) or 0),
                     "calls": int(entry.get("calls", 0) or 0),
                     "unpriced": int(entry.get("unpriced", 0) or 0),
-                    # ADDITIVE (PR-3): the basis split rides each entry only
-                    # when the calls actually recorded one, so a record from
-                    # before the key reads exactly as it was written — the
-                    # wire then says the basis is not tracked rather than
-                    # reconstructing one it never observed.
-                    **(
-                        {
-                            "bases": {
-                                str(name): int(amount or 0)
-                                for name, amount in entry["bases"].items()
-                            }
-                        }
-                        if isinstance(entry.get("bases"), dict) and entry["bases"]
-                        else {}
-                    ),
+                    **{
+                        split: dict(entry[split])
+                        for split in ("bases", "funding")
+                        if isinstance(entry.get(split), dict) and entry[split]
+                    },
                 }
                 for key, entry in self.by_identity.items()
             }
@@ -735,7 +712,63 @@ def _parse_identity_split(raw: Any) -> dict[str, dict[str, Any]]:
             }
             if parsed:
                 out[str(key)]["bases"] = parsed
+                funding = entry.get("funding")
+                if isinstance(funding, Mapping):
+                    amounts = {k: funding[k] for k in BILLED_SOURCES if k in funding}
+                    if (
+                        amounts
+                        and all(type(v) is int and v >= 0 for v in amounts.values())
+                        and sum(amounts.values()) <= parsed.get(BASIS_BILLED, 0)
+                    ):
+                        out[str(key)]["funding"] = amounts
     return out
+
+
+@dataclass(frozen=True)
+class SpendBoundary:
+    """A branch owns its writes, never a range on a wall clock.
+
+    Only forks created before writer stamps existed need a time approximation
+    for unmarked rows. New writes on those old branches are stamped too.
+    """
+
+    session_id: str
+    legacy_cut: float | None = None
+
+    def owns(self, ts: float | None, writer: object) -> bool:
+        if writer is not None:
+            return writer == self.session_id
+        return self.legacy_cut is not None and ts is not None and ts > self.legacy_cut
+
+    def owns_entry(self, entry: TranscriptEntry) -> bool:
+        return self.owns(entry.ts, entry.payload.get("spend_session_id"))
+
+
+def spend_boundary(directory: Path) -> SpendBoundary | None:
+    """Only real branches have a cut. A replica or move can also say 'fork'."""
+    from local_operator.fork import _origin_payload, fork_instant
+
+    origin = _origin_payload(directory)
+    if origin is None:
+        return None
+    if origin.get("spend_session_id") == directory.name:
+        return SpendBoundary(directory.name)
+    # Only the legacy path needs the validated epoch. In particular, a JSON
+    # boolean or an arbitrarily large integer is not proof of a real cut.
+    cut = fork_instant(directory)
+    return SpendBoundary(directory.name, cut) if cut is not None else None
+
+
+def owns_total(details: Any, session_id: str, boundary: SpendBoundary | None) -> bool:
+    """A legacy fork's *own* later snapshots still included the parent's money.
+
+    Only trust aggregates written under the new rule. Rebuild older forks from
+    their local call receipts instead of subtracting an unknown parent total.
+    No stamp is needed on an ordinary session or a move of the same history.
+    """
+    return boundary is None or (
+        isinstance(details, dict) and details.get("spend_session_id") == session_id
+    )
 
 
 def recall(transcript: Any) -> SessionSpend | None:
@@ -750,6 +783,10 @@ def recall(transcript: Any) -> SessionSpend | None:
         return None
     try:
         details = transcript.latest_custom(SESSION_SPEND_CUSTOM_TYPE)
+        if getattr(transcript, "spend_boundary", None) is not None and not owns_total(
+            details, transcript.directory.name, transcript.spend_boundary
+        ):
+            return None
     except Exception:  # noqa: BLE001 — a missing index is "no record", not an error
         return None
     return SessionSpend.from_details(details)

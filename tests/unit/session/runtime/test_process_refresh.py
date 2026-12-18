@@ -14,12 +14,15 @@ import asyncio
 import json
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import create_model
 
+from local_operator import buildwatch
 from local_operator import update as update_mod
 from local_operator.session.runtime import process as child_mod
 from local_operator.session.runtime.process import (
@@ -28,6 +31,7 @@ from local_operator.session.runtime.process import (
     _should_exit,
     _should_refresh,
 )
+from local_operator.tools import builtin
 from local_operator.update import BuildStamp
 
 OLD = BuildStamp(version="0.49.8", source_ref="46a4e9b1234567")
@@ -215,6 +219,93 @@ async def _run_until(stop: asyncio.Event, timeout: float = 3.0) -> None:
     deadline = loop.time() + timeout
     while loop.time() < deadline and not stop.is_set():
         await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_busy_session_explains_unknown_arguments_only_on_a_newer_build(
+    disk, monkeypatch
+) -> None:
+    # Today's schema already accepts the cursor. Recreate the caller's older
+    # schema, leaving the actual validation, guidance and build watch intact.
+    fields: dict[str, Any] = {
+        name: (field.annotation, field)
+        for name, field in builtin.SessionsParams.model_fields.items()
+        if name != "scan_before"
+    }
+    old_params = create_model(
+        "OldSessionsParams", __config__=builtin.SessionsParams.model_config, **fields
+    )
+    monkeypatch.setattr(builtin, "SessionsParams", old_params)
+    args = dict(op="peek", session="example", query="text", scan_before="cursor")
+    original = (
+        "`scan_before` is not a sessions parameter. `peek` takes: session|target|pid, peer, "
+        "query, steps, head, before_id, around_id, regex, digest. "
+        "Call op='help' for the full per-op reference."
+    )
+    reads: list[int] = []
+
+    def read(_prefix):
+        reads.append(threading.get_ident())
+        return disk["build"]
+
+    monkeypatch.setattr(update_mod, "disk_build", read)
+    monkeypatch.setattr(child_mod, "BUILD_CHECK_S", 0)
+    monkeypatch.setattr(child_mod, "REAP_CHECK_S", 0)
+    handle = FakeHandle(busy=True)
+    reg = FakeRegistrant(boot=BuildStamp("0.127.0", "aaaaaaa"))
+    judged, stop = asyncio.Event(), asyncio.Event()
+    handle.on_probe = lambda _: judged.set()
+    task = asyncio.create_task(_reaper(handle, reg, stop))
+    try:
+        # Observe a flip, then a same-version rebuild and an unreadable pointer.
+        # Each must withdraw the stale hint, even after a positive observation.
+        for version in ("0.127.1", "0.127.0", "0.127.1", None, "0.126.9", "unknown"):
+            disk["build"] = BuildStamp(version, "bbbbbbb") if version else None
+            judged.clear()
+            async with asyncio.timeout(3):
+                await judged.wait()
+            before = len(reads)
+            assert before and threading.get_ident() not in reads
+            result = await builtin.execute_sessions("t", args)
+            generic = await builtin.execute_glob(
+                "t", {"pattern": "x", "bogus": 1}, None, None, None
+            )
+            wrong_type = await builtin.execute_sessions("t", {"op": "peek", "steps": "bad"})
+            assert result.is_error and generic.is_error and wrong_type.is_error
+            assert "0.127" not in wrong_type.text
+            assert len(reads) == before, "a refusal must not probe the install"
+            if version == "0.127.1":
+                assert "`scan_before`" in result.text
+                for text in (result.text, generic.text):
+                    assert "running 0.127.0" in text and "installed 0.127.1" in text
+                    assert "after this turn finishes" in text and "start a new session" in text
+            else:
+                assert result.text == original
+                assert generic.text == "invalid arguments:\n- bogus: Extra inputs are not permitted"
+    finally:
+        stop.set()
+        await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "busy, observed", [(False, OLD), (False, BuildStamp("0.50.1")), (True, OLD)]
+)
+async def test_hint_after_the_soft_refresh_stagger(disk, monkeypatch, busy, observed) -> None:
+    # The poll saw NEW. A busy probe skips the read entirely; an idle one
+    # sees the rollback or a further settled upgrade before the next poll.
+    monkeypatch.setattr(buildwatch, "session_upgrade", (OLD.version, NEW.version))
+    monkeypatch.setattr(child_mod.random, "uniform", lambda *_: 0.0)
+    monkeypatch.setattr(child_mod, "_another_move_in_flight", lambda: 123)
+    disk["build"] = observed
+    handle = FakeHandle(busy=busy)
+    assert not await child_mod._refresh_for(NEW, handle, FakeRegistrant(), asyncio.Event())
+    result = await builtin.execute_glob("t", {"pattern": "x", "bogus": 1}, None, None, None)
+    expected = NEW if busy else observed
+    if expected == OLD:
+        assert result.text == "invalid arguments:\n- bogus: Extra inputs are not permitted"
+    else:
+        assert f"installed {expected.version}" in result.text
 
 
 @pytest.mark.asyncio

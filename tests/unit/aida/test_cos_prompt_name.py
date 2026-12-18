@@ -424,6 +424,13 @@ def test_identity_section_round_trips_through_the_splitter() -> None:
         renamed_to="Jian-Yang",
     )
     sections = split_tail_sections(blocks[3])
-    assert list(sections) == ["knowledge", "goal", "agent", "identity", "interactivity"]
+    assert list(sections) == [
+        "knowledge",
+        "goal",
+        "agent",
+        "coordination",
+        "identity",
+        "interactivity",
+    ]
     assert "Jian-Yang" in sections["identity"]
     assert "\n\n".join(sections.values()) == blocks[3]

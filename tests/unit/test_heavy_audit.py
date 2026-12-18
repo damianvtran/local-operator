@@ -655,3 +655,203 @@ def test_older_raw_preview_record_is_relabelled_on_read(
     assert "old1/" in heavy_lease.status_line(directory, 1)
     monkeypatch.setattr(heavy_lease, "_holder_label", lambda command: str(command or ""))
     assert _leaking_surfaces(FAKE_TOKEN) == ["slot record", "heavy status", "services status"]
+
+
+# -- runner clean-up slice 1: an honest release row and a named owner -------------------
+
+
+def test_record_keeps_named_nulls_and_describe_says_null(tmp_path: Path) -> None:
+    """keep_null writes an unknown as JSON null; every other None still drops out."""
+    heavy_audit.record(tmp_path, "release", keep_null=("exit",), exit=None, other=None, slot=0)
+    (row,) = _events(tmp_path)
+    assert "exit" in row and row["exit"] is None
+    assert "other" not in row
+    assert "exit=null" in heavy_audit.describe(row)
+
+
+def test_release_without_an_exit_code_says_unknown_instead_of_dropping_it(
+    tmp_path: Path,
+) -> None:
+    # On fd7fe2e51 the None exit vanished from the row: read back it looked like
+    # a run whose exit was simply never recorded, or (to a skim) a clean one.
+    lease = heavy_lease.try_acquire(tmp_path, 1, command="make test")
+    assert lease is not None
+    lease.release(exit_code=None)
+    release = _events(tmp_path)[-1]
+    assert "exit" in release and release["exit"] is None
+    assert release["exit_unknown"] == heavy_lease.EXIT_NOT_REPORTED
+
+
+def test_release_of_a_signalled_holder_names_the_signal(tmp_path: Path) -> None:
+    lease = heavy_lease.try_acquire(tmp_path, 1, command="make test")
+    assert lease is not None
+    lease.release(exit_code=-9, extra={"killed": "timeout"})
+    release = _events(tmp_path)[-1]
+    assert release["exit"] == 137 and release["signal"] == "SIGKILL"
+    assert release["killed"] == "timeout"
+    assert "exit_unknown" not in release
+
+
+def test_unknown_oom_kills_stay_on_the_row_with_a_reason(tmp_path: Path) -> None:
+    # The scope's cgroup was collected before memory.events was read: the count
+    # is unknown, which a dropped key would have hidden (read as "no OOM kill").
+    lease = heavy_lease.try_acquire(tmp_path, 1, command="make test")
+    assert lease is not None
+    lease.release(
+        exit_code=0,
+        extra={"oom_kills": None, "oom_kills_unknown": "cgroup-collected-before-read"},
+    )
+    release = _events(tmp_path)[-1]
+    assert "oom_kills" in release and release["oom_kills"] is None
+    assert release["oom_kills_unknown"] == "cgroup-collected-before-read"
+    # A known count carries no reason, and a reason-less None gets a default.
+    second = heavy_lease.try_acquire(tmp_path, 1, command="make test")
+    assert second is not None
+    second.release(exit_code=0, extra={"oom_kills": 0, "oom_kills_unknown": "stale"})
+    third = heavy_lease.try_acquire(tmp_path, 1, command="make test")
+    assert third is not None
+    third.release(exit_code=0, extra={"oom_kills": None})
+    known, defaulted = _events(tmp_path)[-3], _events(tmp_path)[-1]
+    assert known["oom_kills"] == 0 and "oom_kills_unknown" not in known
+    assert defaulted["oom_kills"] is None
+    assert defaulted["oom_kills_unknown"] == heavy_lease.OOM_KILLS_NOT_READ
+
+
+def _origin(config: Path, session: str, **origin: str) -> None:
+    directory = config / "sessions" / session
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "origin.json").write_text(json.dumps(origin))
+
+
+def test_a_subagent_holder_names_its_top_level_owner_everywhere(
+    env: dict[str, str],
+) -> None:
+    """Live case: subagent b588aa6a379c held the only slot 25 min and nobody
+    could tell whose it was; every surface showed only its id and the shared pid."""
+    config = Path(os.environ["LOCAL_OPERATOR_CONFIG_DIR"])
+    _origin(config, "b588aa6a379c", origin="subagent", label="L1 coder peek", parent="a6c634d70658")
+    _origin(config, "a6c634d70658", origin="subagent", label="lead", parent="0123456789ab")
+    directory = heavy_lease.lease_dir()
+    lease = heavy_lease.try_acquire(directory, 1, session_id="b588aa6a379c", command="make test")
+    assert lease is not None
+    try:
+        (holder,) = heavy_lease.read_holders(directory)
+        assert holder.owner_session_id == "0123456789ab"
+        assert holder.agent_label == "L1 coder peek"
+        named = f"b588aa6a379c/{os.getpid()} (subagent “L1 coder peek” of session 0123456789ab)"
+        assert holder.who() == named
+        assert named in heavy_lease.status_line(directory, 1)
+        refusal = heavy_lease.refusal_message([holder], 900, "pytest", 900)
+        assert f"Held by: {named} (make test)." in refusal
+        status = io.StringIO()
+        heavy_cli.status_command(out=status)
+        assert f"slot 0: {named}, running" in status.getvalue()
+        take = _events(directory)[0]
+        assert take["owner"] == "0123456789ab" and take["agent_label"] == "L1 coder peek"
+    finally:
+        lease.release(exit_code=0)
+
+
+def test_owner_lookup_refuses_unsafe_ids_and_stops_on_a_cycle(tmp_path: Path) -> None:
+    config = tmp_path
+    _origin(config, "child", origin="subagent", label="x", parent="../../etc")
+    assert heavy_lease.session_owner(config, "child") == ("", "")
+    assert heavy_lease.session_owner(config, "../child") == ("", "")
+    _origin(config, "a", origin="subagent", label="  two\n words ", parent="b")
+    _origin(config, "b", origin="subagent", label="y", parent="a")  # a cycle
+    assert heavy_lease.session_owner(config, "a") == ("b", "two words")
+    # A top-level session (no origin.json) is its own owner: nothing to add.
+    assert heavy_lease.session_owner(config, "nobody") == ("", "")
+
+
+# -- PR #5071 review round 1 -------------------------------------------------------------
+
+
+def test_a_fork_is_its_own_owner_and_a_subagent_of_a_fork_is_credited_to_it(
+    tmp_path: Path,
+) -> None:
+    """S-3: every ``parent`` read as a delegation, so a fork (``origin: fork``,
+    which a session the mesh moved also is) showed as "subagent of" its source."""
+    config = tmp_path
+    _origin(config, "f0f0f0f0f0f0", origin="fork", label="moved", parent="0123456789ab")
+    assert heavy_lease.session_owner(config, "f0f0f0f0f0f0") == ("", "")
+    _origin(config, "5ab5ab5ab5ab", origin="subagent", label="coder", parent="f0f0f0f0f0f0")
+    assert heavy_lease.session_owner(config, "5ab5ab5ab5ab") == ("f0f0f0f0f0f0", "coder")
+    # Deeper: subagent -> subagent -> fork stops at the fork, not its source.
+    _origin(config, "deeeeeeeeeee", origin="subagent", label="qa", parent="5ab5ab5ab5ab")
+    assert heavy_lease.session_owner(config, "deeeeeeeeeee") == ("f0f0f0f0f0f0", "qa")
+    # A marker with a parent but no origin is not a delegation either.
+    _origin(config, "0000000000aa", label="?", parent="0123456789ab")
+    assert heavy_lease.session_owner(config, "0000000000aa") == ("", "")
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs are POSIX-only")
+def test_a_fifo_origin_never_blocks_a_take(tmp_path: Path) -> None:
+    """S-4: ``read_text()`` blocked forever opening a FIFO planted as
+    ``origin.json``, with the slot's lock held, on the caller's event loop."""
+    directory = tmp_path / "run" / "heavy-jobs"
+    session = tmp_path / "sessions" / "f1f0f1f0f1f0"
+    session.mkdir(parents=True)
+    fifo = session / "origin.json"
+    os.mkfifo(fifo)
+    taken: list[heavy_lease.Lease | None] = []
+    worker = threading.Thread(
+        target=lambda: taken.append(
+            heavy_lease.try_acquire(directory, 1, session_id="f1f0f1f0f1f0", command="make test")
+        ),
+        daemon=True,
+    )
+    worker.start()
+    worker.join(timeout=10)
+    if worker.is_alive():
+        # Unblock the old code's open so the thread ends, then fail.
+        fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+        os.close(fd)
+        worker.join(timeout=10)
+        pytest.fail("try_acquire blocked on a FIFO origin.json")
+    (lease,) = taken
+    assert lease is not None
+    lease.release(exit_code=0)
+    assert _events(directory)[0].get("owner") is None
+
+
+def test_origin_reads_refuse_symlinks_and_oversized_markers(tmp_path: Path) -> None:
+    config = tmp_path
+    real = tmp_path / "elsewhere.json"
+    real.write_text(json.dumps({"origin": "subagent", "label": "x", "parent": "0123456789ab"}))
+    linked = config / "sessions" / "111111111111"
+    linked.mkdir(parents=True)
+    (linked / "origin.json").symlink_to(real)
+    assert heavy_lease.session_owner(config, "111111111111") == ("", "")
+    _origin(config, "222222222222", origin="subagent", label="x" * 70_000, parent="0123456789ab")
+    assert heavy_lease.session_owner(config, "222222222222") == ("", "")
+
+
+def test_the_owner_is_looked_up_before_the_slot_is_locked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-4: the lookup ran with the flock held, so a slow read held the slot."""
+    import fcntl
+
+    directory = tmp_path / "run" / "heavy-jobs"
+    directory.mkdir(parents=True)
+    locked_during_lookup: list[bool] = []
+
+    def spy(config: Path, session_id: str) -> tuple[str, str]:
+        fd = os.open(directory / "slot-0.lock", os.O_RDONLY | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked_during_lookup.append(False)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            locked_during_lookup.append(True)
+        finally:
+            os.close(fd)
+        return "0123456789ab", "spy"
+
+    monkeypatch.setattr(heavy_lease, "session_owner", spy)
+    lease = heavy_lease.try_acquire(directory, 1, session_id="abcabcabcabc", command="make test")
+    assert lease is not None
+    lease.release(exit_code=0)
+    assert locked_during_lookup == [False]
+    assert _events(directory)[0]["owner"] == "0123456789ab"

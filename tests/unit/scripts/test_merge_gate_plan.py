@@ -89,7 +89,7 @@ def _make_repo(tmp_path: Path) -> Path:
 
 
 def test_core_smoke_and_e2e_packs_exist_in_real_repo() -> None:
-    """Every curated smoke target and global reader nodeid must exist in the real repo."""
+    """Every curated smoke target and static reader target must exist in the real repo."""
     import ast
     import re
 
@@ -98,15 +98,19 @@ def test_core_smoke_and_e2e_packs_exist_in_real_repo() -> None:
     assert not missing_unit, f"missing CORE_SMOKE_PACK files: {missing_unit}"
     assert not missing_e2e, f"missing CORE_E2E_SMOKE files: {missing_e2e}"
 
+    for source in merge_gate_plan.STATIC_SOURCE_READERS:
+        assert (REPO / source).is_file(), f"missing static reader source: {source}"
+
     target_re = re.compile(r"tests/unit/[\w./\-]+\.py(?:::[\w.\[\]\-]+)?")
     for entry in (
         *merge_gate_plan.GLOBAL_TEST_READERS,
         *merge_gate_plan.GLOBAL_LONG_LIVED_PY_READERS,
+        *merge_gate_plan.STATIC_SOURCE_READERS.values(),
     ):
-        assert target_re.fullmatch(entry), f"invalid global reader target: {entry}"
+        assert target_re.fullmatch(entry), f"invalid static reader target: {entry}"
         file_part, *rest = entry.split("::", 1)
         path = REPO / file_part
-        assert path.is_file(), f"missing global reader file: {file_part}"
+        assert path.is_file(), f"missing static reader file: {file_part}"
         if rest:
             tree = ast.parse(path.read_text(encoding="utf-8"))
             fn_names = {
@@ -114,7 +118,7 @@ def test_core_smoke_and_e2e_packs_exist_in_real_repo() -> None:
                 for node in ast.walk(tree)
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
             }
-            assert rest[0] in fn_names, f"missing global reader test function: {entry}"
+            assert rest[0] in fn_names, f"missing static reader test function: {entry}"
 
 
 @pytest.mark.parametrize("event", ["push", "schedule", "workflow_dispatch"])
@@ -778,6 +782,41 @@ def test_select_select_guard_covers_allowlisted_files_and_skips_non_target_paths
     )
     assert p_bump.tier == "2" and p_bump.shards == (0, 1)
     assert p_bump.projected_unit_seconds == 2408.0
+
+
+def test_static_slash_audit_follows_exact_source_changes(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    producer = "local_operator/session/runtime/serving.py"
+    renderer = "local_operator/tui/app.py"
+    neighbor = "local_operator/session/runtime/control.py"
+    audit = "tests/unit/tui/test_noop_consumers.py"
+    for source in (producer, neighbor):
+        _write(repo, source, "value = 1\n")
+        _write(
+            repo,
+            f"tests/unit/session/runtime/test_{Path(source).stem}.py",
+            "def test_value():\n    pass\n",
+        )
+    # Model the audit's source reads, without imports that would make the planner find it anyway.
+    _write(
+        repo,
+        audit,
+        "from pathlib import Path\n\ndef test_audit():\n"
+        f"    assert Path({producer!r}).read_text()\n"
+        f"    assert Path({renderer!r}).read_text()\n",
+    )
+
+    for changed, tier, expected in (
+        ([producer], "2", [audit]),
+        ([renderer], "3a", [audit]),
+        ([neighbor], "2", []),
+        ([producer, "local_operator/session/session.py"], "3a", [audit]),
+        ([producer, renderer, audit], "3a", [audit]),
+    ):
+        p = merge_gate_plan.plan(repo, event="pull_request", base="HEAD^", changed_paths=changed)
+        assert p.tier == tier, (changed, p.reason)
+        hits = [t for s in p.unit_shards for t in s if t.split("::", 1)[0] == audit]
+        assert hits == expected, (changed, hits)
 
 
 def test_deleted_test_importers_empty_i18n_and_global_reader_dedup(tmp_path: Path) -> None:

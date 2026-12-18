@@ -149,6 +149,14 @@ def stt_unavailable(*, reason: str) -> Msg:
     return Msg("wire.voice.stt_unavailable", {"reason": reason})
 
 
+def summary_always_help() -> Msg:
+    return Msg("wire.voice.summary_always.help", {})
+
+
+def summary_always_label() -> Msg:
+    return Msg("wire.voice.summary_always.label", {})
+
+
 def title() -> Msg:
     return Msg("wire.voice.title", {})
 

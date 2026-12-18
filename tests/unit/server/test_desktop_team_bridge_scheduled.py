@@ -37,6 +37,7 @@ CREATE = {
     "send_at": "2030-04-05T12:30:00Z",
     "mentions": [{"kind": "human", "account_id": "acc-2"}],
 }
+REPLY = CREATE | {"thread_root_id": "bcmsg_root0001", "expected_account_id": "acc_1"}
 
 
 @pytest.fixture
@@ -196,10 +197,16 @@ def test_real_http_create_list_edit_cancel(proxy):
         {"mentions": [{"kind": "human", "account_id": "x", "extra": "bad"}]},
         # A thread root is held to the canonical message-id grammar: a
         # malformed id must be refused HERE, not by the hub's 400.
-        {"thread_root_id": "not-a-message-id"},
-        {"thread_root_id": "bcmsg_ABC12345"},
-        {"thread_root_id": ""},
-        {"thread_root_id": 7},
+        {"thread_root_id": "not-a-message-id", "expected_account_id": "acc_1"},
+        {"thread_root_id": "bcmsg_ABC12345", "expected_account_id": "acc_1"},
+        {"thread_root_id": "", "expected_account_id": "acc_1"},
+        {"thread_root_id": 7, "expected_account_id": "acc_1"},
+        # A reply needs the captured author and tenant, even for an older caller.
+        {"thread_root_id": REPLY["thread_root_id"]},
+        REPLY | {"expected_account_id": None},
+        REPLY | {"expected_account_id": ""},
+        REPLY | {"expected_account_id": "  "},
+        REPLY | {"tenant_id": "  "},
     ],
 )
 def test_invalid_create_never_reaches_hub(proxy, change):
@@ -288,25 +295,41 @@ def test_invalid_upstream_success_is_bad_gateway(proxy, resource, malformed):
     assert response.status_code == 502, response.text
 
 
-def test_a_scheduled_reply_forwards_its_thread_root(proxy):
-    """A scheduled message can be a thread reply, on the SAME wire field name.
-
-    Before this, ``ScheduledCreateIn`` was ``_Strict`` and had no root field, so
-    a scheduled reply was not expressible through the desktop route at all —
-    the client could carry ``thread_root_id`` but nothing upstream of it ever
-    set one.
-    """
-
-    client, calls, _state, _ = proxy
-    root = "bcmsg_root0001"
-    payload = CREATE | {"thread_root_id": root}
-
-    created = client.post(PREFIX, json=payload)
+def test_scheduled_reply_forwards_root_and_transaction_but_not_owner_receipt(proxy):
+    client, calls, state, _ = proxy
+    images = ["batt_0f8fad5b-d9cb-469f-a165-70867728950e"]
+    created = client.post(PREFIX, json=REPLY | {"attachment_ids": images})
 
     assert created.status_code == 200, created.text
-    assert calls[-1][:3] == ("POST", "/v1/messaging/scheduled", payload)
-    # The wire body carries the root, under the same name ``channel_post`` uses.
-    assert calls[-1][2]["thread_root_id"] == root
+    assert created.json()["result"] == state["row"]
+    wire = CREATE | {"thread_root_id": REPLY["thread_root_id"], "attachment_ids": images}
+    assert calls == [("POST", "/v1/messaging/scheduled", wire, "Bearer token-1")]
+
+
+def test_scheduled_reply_refuses_switched_account_before_dispatch(proxy):
+    client, calls, state, store = proxy
+    # The desktop composed REPLY as acc_1, but the selected row now belongs to acc_2.
+    store.rows[0].data.update(account_id="acc_2", access="token-2")
+    response = client.post(PREFIX, json=REPLY)
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "account_mismatch"
+    assert calls == []
+    assert state["row"] is None
+
+
+def test_scheduled_reply_never_replays_as_another_account_on_refresh(proxy):
+    client, calls, state, store = proxy
+    state["error"] = 401, "unauthorized"
+    store._refresh = {"account_id": "acc_2", "access": "token-2"}
+    response = client.post(PREFIX, json=REPLY)
+
+    assert response.status_code == 401, response.text
+    assert response.json()["detail"]["code"] == "bridge_signin_required"
+    assert (1, True) in store.refresh_calls
+    wire = CREATE | {"thread_root_id": REPLY["thread_root_id"]}
+    assert calls == [("POST", "/v1/messaging/scheduled", wire, "Bearer token-1")]
+    assert state["row"] is None
 
 
 def test_a_schedule_without_a_thread_root_sends_no_such_field(proxy):
@@ -318,7 +341,7 @@ def test_a_schedule_without_a_thread_root_sends_no_such_field(proxy):
     created = client.post(PREFIX, json=CREATE)
 
     assert created.status_code == 200, created.text
-    assert "thread_root_id" not in calls[-1][2]
+    assert calls == [("POST", "/v1/messaging/scheduled", CREATE, "Bearer token-1")]
 
 
 def test_schedule_version_survives_every_response(proxy):

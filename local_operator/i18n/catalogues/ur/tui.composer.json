@@ -1,4 +1,11 @@
 {
   "tui.composer.placeholder_default": "Local Operator کو پیغام لکھیں…",
-  "tui.composer.temporary_placeholder": "پیغام (عارضی چیٹ — محفوظ نہیں رہے گی)…"
+  "tui.composer.temporary_placeholder": "پیغام (عارضی چیٹ — محفوظ نہیں رہے گی)…",
+  "tui.composer.inline_reply.open": "F3 · جوابات ({count, number})",
+  "tui.composer.inline_reply.choose": "↑↓ اوپر نیچے · Space چنیں · Tab آگے · Esc واپس",
+  "tui.composer.inline_reply.edit": "Tab آگے · Esc واپس",
+  "tui.composer.inline_reply.send": "Enter بھیجیں · Esc واپس",
+  "tui.composer.inline_reply.review": "جواب دیکھ لیں",
+  "tui.composer.inline_reply.multi": "جتنے چاہیں چنیں",
+  "tui.composer.inline_reply.single": "ایک چنیں"
 }

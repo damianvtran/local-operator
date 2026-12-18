@@ -1,3 +1,14 @@
 {
+  "network.readiness.mcp.ref_other_network_remedy": "{peer} syncs {refs} through a different network than the one where {owner} refused it, so neither `lop network mcp credentials --repair` on {peer} nor a re-share on {owner} can retry it in this version; a network-targeted sync is required",
+  "network.readiness.mcp.ref_refused": "{peer} cannot use the shared {refs} for {server}: {owner} refused its last sync (refusal observed {when})",
+  "network.readiness.mcp.ref_refused_other_network": "{peer}'s last sync of the shared {refs} for {server} from {owner} was refused at {when}, which may be out of date; that refusal was recorded in a network other than the one {peer} syncs through",
+  "network.readiness.mcp.ref_refused_other_network_undated": "{peer}'s last sync of the shared {refs} for {server} from {owner} was refused at a time that was not recorded, which may be out of date; that refusal was recorded in a network other than the one {peer} syncs through",
+  "network.readiness.mcp.ref_refused_remedy": "on {owner}, check that {refs} is still set and shared with {peer}, then run `lop network mcp credentials --repair` there",
+  "network.readiness.mcp.ref_refused_stale": "{peer}'s last sync of the shared {refs} for {server} from {owner} was refused at {when}, which may be out of date; try the sync again before changing anything on {owner}",
+  "network.readiness.mcp.ref_refused_undated": "{peer}'s last sync of the shared {refs} for {server} from {owner} was refused at a time that was not recorded, which may be out of date; try the sync again before changing anything on {owner}",
+  "network.readiness.mcp.ref_retry_remedy": "on {peer}, run `lop network mcp credentials --repair` to try again",
+  "network.readiness.mcp.references_accepted": "Credential references for {server} are present on {peer}; its copy of {refs} from {owner} was last accepted at {when}; use by the MCP server was not verified",
+  "network.readiness.mcp.references_accepted_stale": "Credential references for {server} are present on {peer}; its copy of {refs} from {owner} was last accepted at {when}, which may be out of date; use by the MCP server was not verified",
+  "network.readiness.mcp.references_accepted_undated": "Credential references for {server} are present on {peer}; its copy of {refs} from {owner} was last accepted at a time that was not recorded, which may be out of date; use by the MCP server was not verified",
   "network.readiness.mcp.references_present": "Credential references for {server} are present on {peer}; usability was not verified"
 }

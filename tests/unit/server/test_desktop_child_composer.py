@@ -21,9 +21,12 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from local_operator.config import ConfigManager
+from local_operator.model.configure import build_model_spec
+from local_operator.model.registry import get_model_info
 from local_operator.server.routes import capabilities, desktop_sessions
 from local_operator.server.utils.desktop_sessions import DesktopSessions
 from local_operator.session.errors import AttachmentMissing, ChildInputRefused
+from tests.unit.harness.test_operator_input import wire as wire_composer_child
 
 TOKEN = "child-composer-token"
 REQ = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -300,6 +303,39 @@ async def test_model_recall_pause_and_status_routes(desktop) -> None:
     result = status.json()["result"]
     assert result["effort_choices"] == ["low", "medium", "high"]
     assert result["model"]["label"] == "anthropic/fable-5.2" and result["queued_steers"] == 1
+    assert "display_name" not in result["model"]  # older-runtime payloads still pass through
+
+
+@pytest.mark.asyncio
+async def test_status_reads_the_resolved_child_model_through_the_desktop_route(
+    desktop, tmp_path, monkeypatch
+) -> None:
+    client, sid, remote = desktop
+    comms, jobs, child, _parent = wire_composer_child(tmp_path)
+    jobs.add("bashjob")  # known to the ledger, but not a child of this composer
+    provider, model_id = "google-vertex", "gemini-4-neon"
+    child.model = build_model_spec(provider, model_id, get_model_info(provider, model_id))
+
+    async def read_status(job_id: str) -> dict[str, Any]:
+        return comms.child_status(job_id)
+
+    # Stand in only for the remote transport: keep both the producer and the
+    # HTTP route's response-model serialization on this path.
+    monkeypatch.setattr(remote, "child_status", read_status)
+    response = await client.get(_url(sid, "j1", "status"))
+    assert response.status_code == 200, response.text
+    assert response.json()["result"]["model"] == {
+        "provider": provider,
+        "model_id": model_id,
+        "label": "google-vertex/gemini-4-neon",
+        "requested_label": "",
+        "display_name": "Gemini 4 Neon",
+    }
+
+    for wrong_id, code in (("bashjob", "foreign_job"), ("nope", "unknown_job")):
+        refused = await client.get(_url(sid, wrong_id, "status"))
+        assert refused.status_code == 404, refused.text
+        assert refused.json()["detail"]["code"] == code
 
 
 @pytest.mark.asyncio

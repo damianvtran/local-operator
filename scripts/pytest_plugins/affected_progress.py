@@ -159,7 +159,80 @@ class Recorder:
         self._fh.close()
 
 
+# --- isolated child-path proof (scripts/affected_isolated.py, E5) -------------
+# WHY: `make test-affected ISOLATED=` must prove EVERY pytest process of its
+# launch ran in the iso paths, and one row must not approve `-n 2`. With
+# PROOF_ENV set (by the shim, to a file it created, with a per-launch nonce):
+# the controller appends `open` (its paths, its record) and, at unconfigure,
+# `close` listing every xdist gateway it started (a replacement worker gets a
+# new id); each worker appends `worker` with the controller pid handed down
+# through workerinput. One os.write per row on O_APPEND: rows never interleave.
+# No O_CREAT: a missing file fails loudly instead of proving nothing.
+
+PROOF_ENV = "LOP_AFFECTED_ISOLATED_PROOF"
+NONCE_ENV = "LOP_AFFECTED_ISOLATED_NONCE"
+CONTROLLER_PID_KEY = "lop_affected_controller_pid"
+PROOF_PATH_VARS = (
+    "HOME",
+    "LOCAL_OPERATOR_CONFIG_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+)
+
+
+def _append_proof(path: str, kind: str, nonce: str, **fields: Any) -> None:
+    import sys
+
+    row = {"kind": kind, "nonce": nonce, "pid": os.getpid()}
+    row.update(ppid=os.getppid(), executable=sys.executable, **fields)
+    row["paths"] = {name: os.environ.get(name) for name in PROOF_PATH_VARS}
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND)
+    try:
+        os.write(fd, (json.dumps(row, sort_keys=True) + "\n").encode())
+    finally:
+        os.close(fd)
+
+
+class ProofRecorder:
+    """Controller side: hand its pid down, list every gateway, close the proof."""
+
+    def __init__(self, path: str, nonce: str) -> None:
+        # Captured now: an in-process run scrubs the variables at collection.
+        self._path, self._nonce = path, nonce
+        self._gateways: list[str] = []
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_xdist_newgateway(self, gateway: Any) -> None:
+        self._gateways.append(str(gateway.id))
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_configure_node(self, node: Any) -> None:
+        # Before workerinput is sent, so the worker can name its controller.
+        node.workerinput[CONTROLLER_PID_KEY] = os.getpid()
+
+    def pytest_unconfigure(self) -> None:
+        _append_proof(self._path, "close", self._nonce, gateways=list(self._gateways))
+
+
 def pytest_configure(config: pytest.Config) -> None:
+    proof, nonce = os.environ.get(PROOF_ENV, ""), os.environ.get(NONCE_ENV, "")
+    workerinput = getattr(config, "workerinput", None)
+    if proof and workerinput is not None:
+        _append_proof(
+            proof,
+            "worker",
+            nonce,
+            workerid=workerinput.get("workerid"),
+            controller_pid=workerinput.get(CONTROLLER_PID_KEY),
+        )
+    elif proof:
+        _append_proof(proof, "open", nonce, record=os.environ.get(RECORD_ENV))
+        config.pluginmanager.register(ProofRecorder(proof, nonce), "affected-progress-proof")
     path = os.environ.get(RECORD_ENV, "")
     if path and not _is_worker(config):
         config.pluginmanager.register(Recorder(path), "affected-progress-recorder")
@@ -178,6 +251,9 @@ def _scrub_environment() -> None:
     """
     os.environ.pop(RECORD_ENV, None)
     os.environ.pop(DONE_ENV, None)
+    # A nested pytest a test spawns must not append to the launch's proof.
+    os.environ.pop(PROOF_ENV, None)
+    os.environ.pop(NONCE_ENV, None)
     plugins = [p for p in os.environ.get("PYTEST_PLUGINS", "").split(",") if p.strip()]
     kept = [p for p in plugins if p.strip() != PLUGIN_NAME]
     if kept != plugins:

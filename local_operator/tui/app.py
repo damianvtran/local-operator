@@ -46,6 +46,7 @@ from typing import (
     Protocol,
     TypeGuard,
     cast,
+    runtime_checkable,
 )
 from weakref import ReferenceType, ref
 
@@ -102,6 +103,7 @@ from local_operator.harness.approval import (
     AUTO_MODE_EFFECT,
     LOOSENING_KEPT_BY_ASK_NOTICE,
     LOOSENING_REFUSED_NOTICE,
+    MUSIC_UPLOAD_GATE,
     REARM_KEPT_BY_AUTO_NOTICE,
     loosening_is_authorised,
 )
@@ -181,6 +183,7 @@ from local_operator.mcp.verbs import _home_relative
 from local_operator.model.effort import (
     configured_effort,
     next_effort,
+    resolve_configured_effort_in,
     resolve_effort_in,
 )
 from local_operator.monitors.spec import MONITOR_PROMPT_MESSAGE_TYPE
@@ -208,6 +211,7 @@ from local_operator.session.goal_loop import (
     _BOTCHED_COUNT_RE,
     DEFAULT_LOOP_ITERATIONS,
     LOOP_CLEAR_ARGS,
+    LOOP_GOAL_CHARS,
     LOOP_GOAL_PROMPT,
     LOOP_JUDGE_PROMPT,
     LOOP_PROMPT,
@@ -490,6 +494,7 @@ from local_operator.tui.widgets.harness_import_view import (
 )
 from local_operator.tui.widgets.hub_links_panel import HubLinksPanel
 from local_operator.tui.widgets.image_block import ImageBlock
+from local_operator.tui.widgets.inline_replies import InlineReplies, ReplySheet
 from local_operator.tui.widgets.keys_legend import KeysLegend, KeysLegendDismissed
 from local_operator.tui.widgets.library_view import (
     LibraryView,
@@ -4156,6 +4161,34 @@ class NoticeFn(Protocol):
     def __call__(self, body: str, kind: NoticeKind = "info") -> None: ...
 
 
+@runtime_checkable
+class _SessionControlOwner(Protocol):
+    """Optional even on local owners: older hosts can run loops without agent controls."""
+
+    def set_session_control(
+        self,
+        *,
+        available: Callable[[], bool],
+        loop_revision: Callable[[], object],
+        loop: Callable[
+            [str, str | None, int | None, Callable[[], Awaitable[bool]]], dict[str, Any]
+        ],
+        notify: Callable[[], None],
+    ) -> None: ...
+
+
+@dataclass(kw_only=True)
+class _ReplyDraft(SessionDraft):
+    """Local return address for a literal reply, never an Editor document.
+
+    Keep it with the accepted send, not keyed by its text: a typed steer
+    with identical words can be waiting on the same turn.
+    """
+
+    sheet: ReplySheet
+    cursor: int
+
+
 class _QueuedPrompt(NamedTuple):
     """One message this surface sent into a draining runtime's spool.
 
@@ -4167,6 +4200,7 @@ class _QueuedPrompt(NamedTuple):
 
     command_id: str
     text: str
+    reply: _ReplyDraft | None = None
 
 
 class _PendingUserEcho(NamedTuple):
@@ -5151,6 +5185,9 @@ class OperatorApp(App[None]):
         # consumes Esc (and stops the event) only while it has a list open, and
         # every other time the key arrives here.
         Binding("escape", "stop", "Stop", show=False),
+        # Tab completes a draft and Shift+Tab changes effort. A bubbling
+        # non-printable key reaches tasks without taking either editor gesture.
+        Binding("alt+l", "focus_checklist", "○ → ✓", show=False),
         # Cycle reasoning effort, the gesture omp uses for the same setting.
         #
         # `priority=True` is REQUIRED here, and for the opposite reason Esc must
@@ -5293,6 +5330,7 @@ class OperatorApp(App[None]):
         on_config_changed: Callable[[], None] | None = None,
         warm_session_imports: bool = True,
         start_temporary: bool = False,
+        explicit_target: bool = False,
     ) -> None:
         # Dark is the product's island night and the fallback: `theme_name`
         # arrives from config.yml, and a saved name a build no longer ships
@@ -5329,6 +5367,12 @@ class OperatorApp(App[None]):
         # is the 30 s window ``/temporary on`` waits for its repeat, and
         # ``_temporary_flag`` is the bound chat's state for the band/composer.
         self._temporary_pending: tuple[str] | None = ("",) if start_temporary else None
+        self._explicit_target = bool(explicit_target)
+        self._aida_waking_greeting = False
+        self._aida_waking_timer: Any = None
+        self._aida_waking_deadline = 0.0
+        self._aida_first_run_outcome: tuple[str, str] | None = None
+        self._aida_last_first_run_outcome: str | None = None
         self._temporary_confirm_at = 0.0
         self._temporary_flag = False
         self._interaction = SessionInteraction(None)
@@ -5972,7 +6016,14 @@ class OperatorApp(App[None]):
         #: notice they share. Cleared wherever the blocks are removed (session
         #: swap, `/clear`) for the same reason `_queued_steer_notices` is.
         self._held_steer_blocks: list[
-            tuple[Message, UserBlock, list[ImageBlock], NoticeBlock, dict[int, Marked]]
+            tuple[
+                Message,
+                UserBlock,
+                list[ImageBlock],
+                NoticeBlock,
+                dict[int, Marked],
+                _ReplyDraft | None,
+            ]
         ] = []
         #: The subagent the composer ADDRESSES while its page is open, or
         #: ``None`` for the conversation itself (docs/SUBAGENT_COMPOSER.md §4).
@@ -6492,6 +6543,7 @@ class OperatorApp(App[None]):
         # The bar is built HERE rather than in `compose` so the dock can yield
         # it by name; it paints nothing until `set_state` is given a count.
         self._ask_bar = AskBar()
+        self._inline_replies = InlineReplies(self._send_inline_reply, self._handoff_inline_reply)
         #: Whether the answer surface is EXPANDED. The ONE bit the composer's
         #: routing, the placeholder and the bar all read, so they cannot
         #: disagree about which channel Enter is aimed at.
@@ -6501,6 +6553,7 @@ class OperatorApp(App[None]):
         #: sidebar mark (`_fleet_marks`) count ANSWERABLE rows only, so neither a
         #: settled nor a timed-out row inflates a count of what is still owed.
         self._ask_rows: list[AskRow] = []
+        self._ask_open_count: int | None = None
         #: ``{ask_id: status}`` of THIS conversation's asks, handed to every
         #: assistant block so a cited id in the agent's prose can be painted as a
         #: link with its state (``tui/ask_ink.py``). A copy of the statuses rather
@@ -6518,7 +6571,7 @@ class OperatorApp(App[None]):
         #: the wire's snapshot is about the CURRENT session and must not replace
         #: another scope's rows under the reader.
         self._ask_fleet_rows: list[AskRow] = []
-        #: ``session_id -> outstanding count`` from the index, for the sidebar's
+        #: ``session_id -> outstanding count`` from the index and live session, for the sidebar's
         #: marks (amendment A3: the OUTSTANDING set, over every session). The
         #: fleet TOTAL is derived from this map at paint time rather than stored
         #: beside it (A4): two fields for one number is how a footer and the
@@ -6987,6 +7040,8 @@ class OperatorApp(App[None]):
         self._startup_cleanup_timer: Timer | None = None
         self._sidebar_refresh_generation = 0
         self._sidebar_refresh_pending = False
+        self._sidebar_pin_writes = 0
+        self._sidebar_pin_epoch = 0
         #: `/tags on` state, read by `_apply_sidebar_settings` from the TUI-local
         #: store and handed to the sidebar. Off is the shipped flat list.
         self._tag_groups = False
@@ -8055,6 +8110,10 @@ class OperatorApp(App[None]):
         if not any(held is record for held in source.turn.failed_sends):
             return
         unknown = record.unknown_delivery
+        if isinstance(record.accepted, _ReplyDraft):
+            self._return_inline_reply(source, record.accepted, focus=focus)
+            self._resolve_send_failure(source, record, returned=not unknown)
+            return
         self._restore_unsent_for(
             source, record.text, record.images, accepted=record.accepted, seam=True
         )
@@ -8441,6 +8500,7 @@ class OperatorApp(App[None]):
     def _apply_sidebar_presentation(self, presentation: SessionPresentation) -> None:
         replay = presentation.replay
         self._transcript = replay.view
+        self._sync_inline_replies()
         self._resume_results = replay._resume_results
         self._resume_pending_head = replay._resume_pending_head
         self._resume_pending_tail = replay._resume_pending_tail
@@ -12225,12 +12285,15 @@ class OperatorApp(App[None]):
         def collect() -> tuple[
             list[CatalogEntry],
             tuple[bool, tuple[tuple[str, str], ...], dict[str, str]],
+            list[str],
+            tuple[dict[str, int], dict[str, int], dict[str, int], dict[str, int]] | None,
         ]:
             from local_operator.paths import config_dir
             from local_operator.tui.session_catalog import load_catalog
             from local_operator.tui.sidebar_pins import read_pins
 
             root = config_dir()
+            pins = read_pins(root)
             # Sectioning needs both, so a closed-list switch traverses the
             # same ranking an open one shows. The population count does NOT
             # belong here: this runs with the list closed, so there is no
@@ -12241,7 +12304,8 @@ class OperatorApp(App[None]):
                 # Temporary chats live in the sidebar's own `Temporary · N`
                 # group (``_unpinned_rank`` files them at rank -1).
                 include_temporary=True,
-                pinned_hidden_ids=tuple(read_pins(root)),
+                pinned_hidden_ids=tuple(pins),
+                pinned_off_page=pins,
             )
             # `/tags on` is persisted, so a shortcut pressed while the drawer
             # is shut must still traverse the grouped order the next open will
@@ -12258,10 +12322,11 @@ class OperatorApp(App[None]):
             else:
                 categories, primaries = (), {}
             tag_groups = (enabled, categories, primaries)
-            return entries, tag_groups
+            attention, _ = self._sidebar_attention(root)
+            return entries, tag_groups, pins, attention
 
         try:
-            entries, tag_groups = await asyncio.to_thread(collect)
+            entries, tag_groups, pins, attention = await asyncio.to_thread(collect)
         except Exception:
             logger.debug("sidebar switch catalog load failed", exc_info=True)
             return
@@ -12276,14 +12341,19 @@ class OperatorApp(App[None]):
         # shows the order the switch just traversed rather than the stale one.
         self._session_sidebar.set_current(str(getattr(self._session, "session_id", "")))
         self._session_sidebar.set_tag_groups(*tag_groups)
+        self._session_sidebar.set_pins(pins)
+        if attention is not None:
+            self._adopt_sidebar_attention(attention)
         self._session_sidebar.set_entries(entries)
         self._switch_session_from(self._session_sidebar.entries, delta)
 
     def action_toggle_pin(self) -> None:
         """Pin or unpin the row under the pointer, else the sidebar's cursor.
 
-        Hover WINS over the cursor: hover exists only while the pointer is
-        physically resting on a row, which is an unambiguous statement of
+        On the first press hover WINS over the cursor. A repeated chord stays
+        on that session across its own reorder (see `pin_chord_target`).
+        Hover exists only while the pointer is physically resting on a row,
+        which is an unambiguous statement of
         which session is meant. The cursor persists invisibly when the sidebar
         is unfocused, so honouring it under a pointer that is elsewhere would
         pin a row the user is not looking at.
@@ -12299,7 +12369,7 @@ class OperatorApp(App[None]):
             # here if nothing focused claimed it, and the composer's draft and
             # caret are untouched.
             return
-        target = sidebar.hovered_id or (sidebar.cursor_id if sidebar.has_focus else "")
+        target = sidebar.pin_chord_target()
         if not target:
             return
         self._toggle_pin(target)
@@ -12317,6 +12387,9 @@ class OperatorApp(App[None]):
         sidebar = self._session_sidebar
 
         async def pin() -> None:
+            # Repeats can overlap. Count only workers that actually start, so
+            # cancelling a queued worker can't leave pin polling disabled.
+            self._sidebar_pin_writes += 1
             try:
                 from local_operator.paths import config_dir
                 from local_operator.tui.sidebar_pins import read_pins, toggle_pin
@@ -12335,7 +12408,7 @@ class OperatorApp(App[None]):
                 # not do I/O.
                 await asyncio.to_thread(toggle_pin, root, target)
                 pins = await asyncio.to_thread(read_pins, root)
-                sidebar.set_pins(pins)
+                sidebar.set_pins(pins, toggled_id=target)
             except Exception as error:  # noqa: BLE001 — reported, not swallowed
                 # A refused write used to vanish into a debug log, which read
                 # as a missed click once pinning became a pointer action: the
@@ -12345,6 +12418,9 @@ class OperatorApp(App[None]):
                 # catalogue loads.
                 logger.debug("sidebar pin toggle failed", exc_info=True)
                 self._system_notice(f"Could not save the pin: {error}", "warning")
+            finally:
+                self._sidebar_pin_writes -= 1
+                self._sidebar_pin_epoch += 1
 
         self.run_worker(pin(), group="sidebar-pin")
 
@@ -12553,6 +12629,7 @@ class OperatorApp(App[None]):
             return
         self._sidebar_refresh_generation += 1
         generation = self._sidebar_refresh_generation
+        pin_epoch = self._sidebar_pin_epoch
         self._sidebar_refresh_pending = True
 
         def collect() -> tuple[
@@ -12561,7 +12638,7 @@ class OperatorApp(App[None]):
             int | None,
             tuple[SessionRow, ...],
             tuple[UnansweredPeer, ...],
-            dict[str, int],
+            tuple[dict[str, int], dict[str, int], dict[str, int], dict[str, int]] | None,
             tuple[bool, tuple[tuple[str, str], ...], dict[str, str]],
             dict[str, int] | None,
         ]:
@@ -12582,6 +12659,7 @@ class OperatorApp(App[None]):
                 # group (``_unpinned_rank`` files them at rank -1).
                 include_temporary=True,
                 pinned_hidden_ids=tuple(pins),
+                pinned_off_page=pins,
             )
             # THE PEER TIER (``mesh-ui.md`` §1.3, review round 4 MINOR 3): the
             # sessions other devices hold, appended to this device's own
@@ -12627,8 +12705,7 @@ class OperatorApp(App[None]):
             # all — `index_asks` has no cross-session cap and its own comment
             # says a cap belongs before it "ever feeds a frame"; the fleet list
             # fetches them once, off-thread, when that scope is opened (D2).
-            ask_marks: dict[str, int] = {}
-            from local_operator.asks import policy
+            attention = None
 
             # THE INBOX FIGURE rides the same slow cadence and the same worker
             # hop (notifications design §11): an indexed COUNT plus the open
@@ -12636,9 +12713,7 @@ class OperatorApp(App[None]):
             # tick", which is not zero.
             inbox_counts: dict[str, int] | None = None
             if self._ask_index_poll % ASK_INDEX_POLL_EVERY == 0:
-                if policy.enabled():
-                    ask_marks, _ask_total = self._read_fleet_asks()
-                inbox_counts = self._read_inbox_counts(root)
+                attention, inbox_counts = self._sidebar_attention(root)
             self._ask_index_poll += 1
             # The tally is NOT carried out of here: A4 derives the total by
             # SUMMING the marks at paint time, and the current session's live
@@ -12667,7 +12742,7 @@ class OperatorApp(App[None]):
                 total,
                 peer_rows,
                 unanswered,
-                ask_marks,
+                attention,
                 tag_groups,
                 inbox_counts,
             )
@@ -12680,7 +12755,7 @@ class OperatorApp(App[None]):
                     total,
                     peer_rows,
                     unanswered,
-                    ask_marks,
+                    attention,
                     tag_groups,
                     inbox_counts,
                 ) = await asyncio.to_thread(collect)
@@ -12697,16 +12772,19 @@ class OperatorApp(App[None]):
                 # reorder under the pointer on the next tick. The mode is the
                 # one this collect ran under, never a later flip.
                 self._session_sidebar.set_tag_groups(*tag_groups)
+                # Only the pin worker knows which chord caused a reorder. A poll
+                # can see its write before UI delivery, or deliver an older read
+                # after it. Skip just the pins if a write is active or finished
+                # during this poll; the next uncontested poll owns external edits.
+                if not self._sidebar_pin_writes and pin_epoch == self._sidebar_pin_epoch:
+                    self._session_sidebar.set_pins(pins)
+                if attention is not None:
+                    self._adopt_sidebar_attention(attention)
                 self._session_sidebar.set_entries(entries)
-                self._session_sidebar.set_pins(pins)
                 if total is not None:
                     self._session_sidebar.set_subagent_total(total)
-                # THE FLEET ASK TALLY, from the same throttled read that fed the
-                # subagent population above. The marks go through the app's own
-                # painter so the CURRENT session's live wire count is unioned in
-                # (A3) rather than being overwritten by an index that lags it.
-                self._ask_marks = dict(ask_marks)
-                self._paint_sidebar_asks()
+                # A skipped index tick is NOT a zero: keep marks until the next
+                # successful read, rather than moving asks out every other poll.
                 if inbox_counts is not None:
                     self._paint_notifications_total(inbox_counts)
                 self._prewarm_sidebar(list(self._session_sidebar.visible_entries))
@@ -12996,11 +13074,13 @@ class OperatorApp(App[None]):
                         # living there would disappear exactly when it is the only
                         # thing to show. Here it is a normal-flow row the shell
                         # collapses to zero when there is no queue.
+                        yield self._inline_replies
                         yield self._ask_bar
                         editor = Editor(commands=self._offered_commands())
                         with Horizontal(id="input-row"):
                             yield Chrome(PROMPT_CHEVRON, id="prompt-chevron")
                             yield editor
+                            yield self._inline_replies.buffer
                         # The picker is the editor's, but it cannot be the editor's
                         # CHILD: it has to draw across the full panel width, outside the
                         # chevron row. Mounted here it lands between the input row and
@@ -13349,6 +13429,8 @@ class OperatorApp(App[None]):
             # (team-bridge-egress.md: "Grants"). A conversation record read below re-scopes it.
             source.draft.approve_scope = "global"
             source.draft.approve_implicit_local = self._approvals_default_implicit
+        if self._interaction is not source:
+            self._inline_replies.close(focus=False)
         self._interaction = source
         # Load THIS conversation's recorded approval choice (or its absence)
         # on every adoption. Doing it here rather than at boot is what stops
@@ -13621,6 +13703,9 @@ class OperatorApp(App[None]):
             partial(self._request_tool_approval_on_app_loop, source=source)
         )
         self._watch_bridge_latch(session, source)
+        # Reselecting a parked conversation must not revoke its live turn.
+        if first_adoption:
+            self._bind_session_control(source, session)
         # Installing this hook is what makes the ask tool exist for a UI host.
         session.set_ask_handler(partial(self._request_user_choice_on_app_loop, source=source))
         # A gate reply the OWNER refuses (issue #1310) is not a race and must not
@@ -13687,6 +13772,8 @@ class OperatorApp(App[None]):
         self._wire_mcp_status(session)
         if replay_history:
             self._render_resumed_history(session)
+        # Also covers a sidebar's already prepared, offscreen replay.
+        self._refresh_fork_point()
         # AFTER the replay, for the SAME load-bearing reason
         # ``_report_attachment_restore`` documents four lines below: a durable
         # failure row is a fact about THIS conversation's last runtime, so it
@@ -13746,6 +13833,10 @@ class OperatorApp(App[None]):
         # than being scrolled away by it, the same ordering constraint
         # ``_report_attachment_restore`` documents above.
         self._check_build_skew(reason="adopt")
+        # When landing in Aida's fresh conversation with a pending first-run
+        # greeting, mount a live waking indicator immediately so the user sees
+        # she is active during the brief window before TurnStarted arrives.
+        self._maybe_start_aida_waking_indicator(session)
 
     def _invalidate_pending_frontend_state(self) -> None:
         """Retire queued paints before another session becomes authoritative."""
@@ -13990,10 +14081,11 @@ class OperatorApp(App[None]):
             # A new canonical result may paint before the one-second receipt
             # poll. Let its first real input witness B rather than stale A;
             # on_event still checks committed geometry before granting evidence.
+            observed = attention.get("human_unread") or attention
             self._attention_rendered_receipt = (
                 self._session,
-                str(attention["completion_token"]),
-                str(attention.get("anchor_id") or ""),
+                str(observed.get("completion_token") or ""),
+                str(observed.get("anchor_id") or ""),
             )
         cost = getattr(state, "cumulative_cost", None)
         knowledge = getattr(
@@ -14112,6 +14204,7 @@ class OperatorApp(App[None]):
                 ),
             ),
         )
+        self._refresh_goal_panel()
         # Refresh data, not the interaction. The picker may have opened against
         # a cold facade with no catalogue; set_rows retains its query, highlight
         # and dismissal while leaving composer text/selection/focus untouched.
@@ -14263,6 +14356,7 @@ class OperatorApp(App[None]):
         source.gate_view_generation += 1
         self._interactions[id(session)] = source
         self._sidebar_sources[session.session_id] = source
+        self._bind_session_control(source, session)
         session.set_approval_handler(
             partial(self._request_tool_approval_on_app_loop, source=source)
         )
@@ -16693,6 +16787,7 @@ class OperatorApp(App[None]):
             # entries) — the §2.11 lazy read is the replay mechanism, so it is
             # asked once per projection for the anchors that have no answer yet.
             self._request_supplement_reads()
+            self._sync_inline_replies()
             return projected
         finally:
             self._projection_message_id = ""
@@ -16957,6 +17052,7 @@ class OperatorApp(App[None]):
         # New live output may already follow the gap. Insert older missing
         # rows BEFORE its marker, never after that newer output.
         view.insert_blocks(index, blocks, on_settled=settled)
+        self._sync_inline_replies()
         if not self._resume_pending_tail and notice is not None:
             view.remove_block(notice)
             self._resume_tail_notice = None
@@ -17586,6 +17682,7 @@ class OperatorApp(App[None]):
             # that widget can still deliver it (`_PagingLease.can_settle`).
             lease.mounted_view = transcript
             transcript.insert_blocks(index, blocks, on_settled=release_gate)
+            self._sync_inline_replies()
         else:
             # Hidden-only pages still yield; otherwise initial fill projects
             # several raw pages synchronously without letting input run.
@@ -17953,32 +18050,29 @@ class OperatorApp(App[None]):
         # setup UI — no separate wizard. Imported lazily beside every other
         # session_factory reference in this module.
         from local_operator.session_factory import (
+            HostingNotChatError,
             HostingNotConfiguredError,
             HostingUnknownError,
             ModelNotConfiguredError,
         )
 
         if isinstance(error, HostingNotConfiguredError):
-            # HostingUnknownError is a SUBCLASS, so a config naming a provider
-            # the registry does not own lands here too, and deliberately: its
-            # remedy is the same `/login` / `/provider` the unconfigured case
-            # uses, and treating it as a crash instead left the user unable to
-            # switch away from the bad value from inside the app (`_session`
-            # stayed None, so every provider command answered "session is still
-            # starting..."). The bad value is carried into the setup state so
-            # the guidance can name what is actually wrong.
-            #
-            # ModelNotConfiguredError is the THIRD member of the family and is
-            # routed here for the same reason, but it is passed separately: the
-            # provider is correct and the MODEL is missing, so reusing the
-            # unknown-provider wording would send the user to fix the one part
-            # of their config that is right. It has no `source` -- `/model`
-            # writes config whatever the empty model came from.
+            # HostingUnknownError, HostingNotChatError, and
+            # ModelNotConfiguredError are all SUBCLASSES of
+            # HostingNotConfiguredError so every recoverable config-boot defect
+            # enters setup instead of stranding the user on a dead screen.
+            # HostingNotChatError is checked explicitly before generic
+            # HostingNotConfiguredError so non-chat providers (e.g. typesafe,
+            # elevenlabs, fal) name the real mismatch and exact fix command.
+            not_chat = isinstance(error, HostingNotChatError)
             unknown = isinstance(error, HostingUnknownError)
             no_model = isinstance(error, ModelNotConfiguredError)
             self._enter_setup_state(
                 unknown_hosting=getattr(error, "hosting", None) if unknown else None,
-                hosting_source=getattr(error, "source", "config") if unknown else "config",
+                not_chat_hosting=getattr(error, "hosting", None) if not_chat else None,
+                hosting_source=(
+                    getattr(error, "source", "config") if (unknown or not_chat) else "config"
+                ),
                 model_missing_for=getattr(error, "hosting", None) if no_model else None,
             )
             return
@@ -17987,7 +18081,7 @@ class OperatorApp(App[None]):
         # (U7-1); the picker is refreshed below so the change is visible
         # without waiting for the next keystroke.
         self._boot_failed = True
-        self._system_notice(f"session failed to start: {error}", "error")
+        self._system_notice(_t(_x.setup_boot_failed_cta(error=str(error))), "error")
         self._retire_name_list_reserve()
         assert self._status is not None
         # `model_name` goes with the label it belongs to. Leaving it set is not
@@ -18001,6 +18095,7 @@ class OperatorApp(App[None]):
         self,
         *,
         unknown_hosting: str | None = None,
+        not_chat_hosting: str | None = None,
         hosting_source: str = "config",
         model_missing_for: str | None = None,
     ) -> None:
@@ -18056,7 +18151,7 @@ class OperatorApp(App[None]):
         # it is wrong -- so a successful `/login` would write nothing, the
         # rebuild would resolve the same bad hosting, and the app would drop
         # straight back into this state having told the user it was starting.
-        self._invalid_hosting = unknown_hosting
+        self._invalid_hosting = unknown_hosting or not_chat_hosting
         # A notice, not a red error: the splash paints this in the warning voice
         # beside its `/login` hint, which is exactly the affordance the user
         # needs. Toast headline included so it is noticed on a busy first frame.
@@ -18096,6 +18191,27 @@ class OperatorApp(App[None]):
                 f"/model to pick one — '{model_missing_for}' has no default model.",
                 "warning",
                 headline=f"No model set for '{model_missing_for}'",
+            )
+        elif not_chat_hosting and hosting_source != "config":
+            origin = (
+                "--hosting"
+                if hosting_source == "flag"
+                else ("the environment" if hosting_source == "env" else "the agent")
+            )
+            self._announce_on_splash(
+                _t(_x.setup_not_chat_source(hosting=not_chat_hosting, origin=origin)),
+                "warning",
+                headline=_t(_x.setup_not_chat_headline(hosting=not_chat_hosting)),
+            )
+        elif not_chat_hosting:
+            self._announce_on_splash(
+                _t(
+                    _x.setup_not_chat_config(
+                        command=RECOMMENDED_LOGIN_COMMAND, hosting=not_chat_hosting
+                    )
+                ),
+                "warning",
+                headline=_t(_x.setup_not_chat_headline(hosting=not_chat_hosting)),
             )
         elif unknown_hosting and hosting_source != "config":
             # `/login` writes config, and config is NOT what produced this
@@ -18412,7 +18528,12 @@ class OperatorApp(App[None]):
         # with the whole view (design round 3, D15).
         self._interaction.compaction.held_blocks = None
         self._interaction.compaction.held_notice = None
-        if held:
+        accepted = self._interaction.compaction.accepted_draft
+        if held and isinstance(accepted, _ReplyDraft):
+            # A replacement session must not inherit a command-capable copy
+            # of a card answer held by the outgoing conversation.
+            accepted.sheet.sent = False
+        elif held:
             # The TYPED line goes back, not the payload: handing a user the
             # expanded body of a `$skill` they invoked would make them delete a
             # whole SKILL.md by hand to recover the one line they wrote.
@@ -26546,8 +26667,7 @@ class OperatorApp(App[None]):
             return False
         name = entry.name
         if name in {"credential", "loop"}:
-            # The credential store and each locally scheduled loop iteration
-            # belong to the owner, even though their invoking UI is local.
+            # Credential storage and loop scheduling both belong to the owner.
             return True
         if name in _FRONTEND_LOCAL_SLASHES:
             return False
@@ -26948,6 +27068,92 @@ class OperatorApp(App[None]):
         del message
         self._warm_runtime_for_draft()
 
+    def _sync_inline_replies(self) -> None:
+        # Use the displayed transcript, not a process-wide queue: prepared
+        # sidebar views and older pages can be built for a different session.
+        sheets = [
+            sheet
+            for block in reversed(self._transcript_view().blocks())
+            if isinstance(block, AssistantBlock)
+            for sheet in block.replies
+            if not sheet.sent
+        ]
+        self._inline_replies.set_sheets(sheets)
+        self._sync_inline_reply_priority()
+
+    def _handoff_inline_reply(self) -> None:
+        # Only an explicit Tab while a real question is present may engage it.
+        prompt = self._live_prompt() or self._ask_list
+        if prompt is not None:
+            prompt.engage()
+        else:
+            self._inline_replies.close()
+
+    def _sync_inline_reply_priority(self) -> None:
+        # A real question owns this space, even if its card is passive or
+        # minimized. Never turn a choice into a gate answer.
+        if not self._inline_replies.sheets:
+            return
+        self._inline_replies.block(
+            bool(self._open_ask_rows()) or self._prompt_is_live() or self._live_prompt() is not None
+        )
+
+    def _can_reply_inline(self) -> bool:
+        editor = self._editor()
+        return (
+            self._session is not None
+            and not self._focus_is_claimed()
+            and not self._open_ask_rows()
+            and self._live_prompt() is None
+            and not self._prompt_is_live()
+            and not self._prompt_held_for_compaction
+            and not self.composer_submission_blocked("", shell=False)
+            and not editor.read_only
+            and not editor.shell_mode
+            and not editor.credential_typing()
+            and not editor.credential_armed()
+            and not editor.picker.is_open()
+            and not editor.model_picker.is_open()
+        )
+
+    def action_inline_reply(self) -> None:
+        if self._can_reply_inline():
+            self._sync_inline_replies()
+            self._inline_replies.open(self._editor())
+
+    def _send_inline_reply(self, sheet: ReplySheet, text: str) -> bool:
+        # Re-check ownership on the explicit send. Go straight to the normal
+        # chat transport, *after* command, credential and skill interpretation.
+        if not self._inline_replies.buffer.has_focus or not self._can_reply_inline():
+            return False
+        if not any(
+            isinstance(block, AssistantBlock) and sheet in block.replies
+            for block in self._transcript_view().blocks()
+        ):
+            return False
+        turn = self._interaction.turn
+        previous = turn.submitted_draft
+        turn.submitted_draft = _ReplyDraft(
+            text=text, sheet=sheet, cursor=self._inline_replies.cursor
+        )
+        try:
+            return self._submit_prompt(text)
+        finally:
+            turn.submitted_draft = previous
+
+    def _return_inline_reply(
+        self, source: SessionInteraction, draft: _ReplyDraft, *, focus: bool
+    ) -> None:
+        # A remote refusal can arrive mid-keystroke. Make the draft available
+        # again, but only an explicit recall/edit may take the keyboard.
+        draft.sheet.sent = False
+        if not self._is_current(source):
+            return
+        self._sync_inline_replies()
+        bar = self._inline_replies
+        if focus and draft.sheet in bar.sheets and self._can_reply_inline():
+            bar.open(self._editor(), recall=draft.sheet, cursor=draft.cursor)
+
     async def on_editor_submitted(self, message: EditorSubmitted) -> None:
         """Slash commands run synchronously BEFORE any prompt is sent.
 
@@ -27309,6 +27515,7 @@ class OperatorApp(App[None]):
         and something lost it, and only the pair covers "the composer went dark
         because the usage panel lit up".
         """
+        self._session_sidebar.reset_pin_chord()
         if (
             not self._swapping_session
             and bool(self.screen_stack)
@@ -27326,6 +27533,7 @@ class OperatorApp(App[None]):
         self._sync_composer_focus()
 
     def on_descendant_blur(self, event: DescendantBlur) -> None:
+        self._session_sidebar.reset_pin_chord()
         self._sync_composer_focus()
 
     def route_key_to_live_prompt(self, event) -> bool:  # type: ignore[no-untyped-def]
@@ -27370,6 +27578,13 @@ class OperatorApp(App[None]):
         """
         prompt = self._live_prompt()
         if prompt is None:
+            # Editor calls this only with both completion menus closed. An
+            # unconditional Editor binding would swallow a user-remapped F3
+            # even when there was nothing to answer.
+            replies = self._inline_replies
+            if replies.display and event.key == replies.shortcut and self._editor().has_focus:
+                self.action_inline_reply()
+                return replies.editor is not None
             return self._hand_caret_to_passive_ask_list(event)
         try:
             editor = self._editor()
@@ -27709,7 +27924,9 @@ class OperatorApp(App[None]):
         the press really would be silent, and silence in the ledger is the
         defect this method exists to fix.
         """
-        if self._focus_is_claimed():
+        # Esc may have just restored a queued reply into its own composer.
+        # Refocusing the hidden Editor here would immediately blur that draft.
+        if self._focus_is_claimed() or self._inline_replies.editor is not None:
             return
         try:
             editor = self._editor()
@@ -27738,7 +27955,7 @@ class OperatorApp(App[None]):
         """
         try:
             dock = self.query_one("#input-dock")
-            focused = self._editor().has_focus
+            focused = self._editor().has_focus or self._inline_replies.buffer.has_focus
         except NoMatches:
             return
         dock.set_class(focused, COMPOSER_FOCUSED_CLASS)
@@ -28330,7 +28547,7 @@ class OperatorApp(App[None]):
             self._abort_shell_command()
             return
         if self._loop_running:
-            self._loop_cancelled = True
+            self._stop_loop(self._interaction)
         # A turn parked on an approval cannot see the abort signal until the
         # callback returns, so the prompt is denied first: aborting alone would
         # leave the engine waiting on a future nobody is going to answer.
@@ -28998,12 +29215,22 @@ class OperatorApp(App[None]):
         # the CARD (fail-closed), so a card whose raiser passed no flag is
         # still person-only.
         latched = bool(bridge_latched) or self._source_bridge_latched(source)
-        if session_grant_covers(
-            self._draft_grant(source, local_foreground=_local_foreground),
-            title=tool_name,
-            sensitive_reference=sensitive_reference,
-        ):
-            return True
+
+        def inline_decision() -> bool | None:
+            if session_grant_covers(
+                self._draft_grant(source, local_foreground=_local_foreground),
+                title=tool_name,
+                sensitive_reference=sensitive_reference,
+            ):
+                return True
+            # Auto without foreground authority is not Ask. Do not substitute
+            # a card (or a mobile notification) for a missing grant.
+            if tool_name == MUSIC_UPLOAD_GATE and _draft_auto_applies(source):
+                return False
+            return None
+
+        if (decision := inline_decision()) is not None:
+            return decision
         # ADOPT THE CARD THE REVEAL ALREADY MOUNTED FOR THIS GATE, if there is
         # one. It is not a competing prompt — it IS this gate's card, built by
         # the same constructor with the same binding and the same question
@@ -29044,12 +29271,8 @@ class OperatorApp(App[None]):
             # The queued asker's waking re-check: the same grant rule as the
             # front of this method, so an approve-all set while it waited
             # answers it exactly as it would answer a fresh call.
-            if session_grant_covers(
-                self._draft_grant(source, local_foreground=_local_foreground),
-                title=tool_name,
-                sensitive_reference=sensitive_reference,
-            ):
-                return True
+            if (decision := inline_decision()) is not None:
+                return decision
         # The prompt is a transcript block, and the subagent page hides the
         # transcript — mounted behind it the question was invisible while
         # still taking focus, so the page's own ↑↓ stopped working and the
@@ -29130,6 +29353,7 @@ class OperatorApp(App[None]):
             # after every answered approval.
             if self._approval is prompt:
                 self._approval = None
+            prompt.dismiss_detail_view()
             self._unmount_prompt(prompt)
             self._refresh_tool_fold()
             if self._is_current(source):
@@ -29154,9 +29378,9 @@ class OperatorApp(App[None]):
             # `#transcript`), and a receipt is a nice-to-have on that path while
             # the future underneath it is not: raising here would propagate out
             # of the approval gate and fail the tool call itself.
-            if self._is_current(source) and prompt.answered:
+            if self._is_current(source) and prompt.answer is not None:
                 try:
-                    block = ApprovalBlock.receipt(tool_name, description, prompt.answer or "n")
+                    block = ApprovalBlock.receipt(tool_name, description, prompt.answer)
                     self._append_block(block)
                     # RETAINED AFTER IT SETTLES, WITH THE GATE IT SPEAKS FOR. An
                     # approval receipt is appended on the KEYPRESS, and whether
@@ -29467,6 +29691,7 @@ class OperatorApp(App[None]):
             self._ask_truncated = False
             self._ask_scope = SCOPE_SESSION
             self._ask_bar.set_state(count=0, expanded=False, present=False)
+            self._sync_inline_reply_priority()
             self._sync_ask_tick()
             self._paint_sidebar_asks()
             return
@@ -29804,6 +30029,10 @@ class OperatorApp(App[None]):
         # the raw index instead would leave the footer one short of the marks on
         # screen, which is two surfaces disagreeing about one queue.
         marks = self._fleet_marks()
+        if self._ask_open_count is not None:
+            # Keep the corrected count between polls. A subsequent frame without
+            # queue support must not resurrect an already answered question.
+            self._ask_marks = marks
         try:
             sidebar.set_asking(marks)
             sidebar.set_asks_total(sum(marks.values()))
@@ -29811,22 +30040,33 @@ class OperatorApp(App[None]):
             logger.debug("could not paint the sidebar ask mark", exc_info=True)
 
     def _fleet_marks(self, index: dict[str, int] | None = None) -> dict[str, int]:
-        """``session_id -> outstanding count`` over the fleet, unioned with the wire.
-
-        Amendment A3's mark predicate: the OUTSTANDING set, every session. The
-        index supplies what other conversations hold; the CURRENT session's live
-        wire count is unioned in so a just-queued ask marks (and counts) before
-        any index write lands — ``max``, never replace, because the index lags.
-        """
+        """Overlay the current local queue on the slower fleet index, including zero."""
         marks = dict(self._ask_marks if index is None else index)
-        session_id = str(getattr(getattr(self, "_session", None), "session_id", "") or "")
-        # ANSWERABLE rows only (#2481 design D3 / UX U2), the same predicate
-        # `_read_fleet_asks` applies to the index and the desktop's marks apply
-        # (local-operator-ui #1116): the `?` mark says "you owe an answer here",
-        # and a timed-out ask owes nothing. The session's own bar still opens it.
+        session = self._session
+        session_id = self._conversation_id()
+        # The snapshot can lag a session swap. A peer's bare id can also name a
+        # different local queue; only its own catalogue row speaks for a peer.
+        if (
+            not session_id
+            or session is not self._ask_session
+            or getattr(session, "runtime_locality", "") == "another-machine"
+        ):
+            return marks
         live = sum(1 for row in self._ask_rows if row.answerable)
-        if session_id and live:
-            marks[session_id] = max(live, int(marks.get(session_id, 0)))
+        tally = self._ask_open_count
+        if tally is None:
+            # An older runtime can add evidence, but cannot attest to a clear.
+            live = max(live, marks.get(session_id, 0))
+        elif not tally or not names_every_outstanding(
+            tally=tally, named_outstanding=live + sum(row.lapsed for row in self._ask_rows)
+        ):
+            # Trust an explicit zero even before the next poll. A bounded frame
+            # can also drop open rows; pre-#2388 tallies included lapsed ones.
+            live = tally
+        if live:
+            marks[session_id] = live
+        else:
+            marks.pop(session_id, None)
         return marks
 
     def _fleet_ask_total_cached(self) -> int:
@@ -29864,24 +30104,58 @@ class OperatorApp(App[None]):
         except Exception:  # noqa: BLE001 — the picker may already be gone
             logger.debug("could not set the picker ask total", exc_info=True)
 
-    @staticmethod
-    def _read_inbox_counts(root: Any) -> dict[str, int] | None:
-        """The inbox's badge figures, or None when the store cannot be read.
+    def _sidebar_attention(
+        self,
+        root: Any,
+    ) -> tuple[
+        tuple[dict[str, int], dict[str, int], dict[str, int], dict[str, int]] | None,
+        dict[str, int] | None,
+    ]:
+        """One ask index read for heading membership, row clocks and badge."""
+        from local_operator.asks import policy
+        from local_operator.notifications import items as inbox
 
-        ``notifications.items.counts`` is the ONE reader every surface badges
-        from, so the footer, the desktop pill and the relay block always agree.
-        A store that has never been written is not created by this read: an
-        absent ``notifications.db`` is zero updates, and the open-ask half
-        still counts. A failure answers None so a broken store paints nothing
-        rather than a ``0`` the footer cannot substantiate.
-        """
         try:
-            from local_operator.notifications import items as inbox
+            unreadable: set[str] = set()
+            asks = inbox.open_asks(root, unreadable=unreadable)
+            counts = inbox.counts(root, asks=asks)
+        except Exception:  # noqa: BLE001 — a missing store is not a cleared badge
+            logger.debug("could not load sidebar inbox", exc_info=True)
+            return None, None
+        try:
+            enabled = policy.enabled()
+            marks, opened, notified, urgent = inbox.session_attention_with_urgent(
+                root, asks if enabled else ()
+            )
+            if enabled and unreadable:
+                # Each poll replaces these maps. Preserve only the unreadable
+                # sessions; a healthy neighbour may have settled or expired.
+                # _paint_sidebar_asks still overlays the latest live count.
+                prior, clocks = self._ask_marks, self._session_sidebar._ask_times
+                for sid in unreadable:
+                    if sid in prior:
+                        marks[sid] = prior[sid]
+                        if sid in clocks:
+                            opened[sid] = clocks[sid]
+            return (marks, opened, notified, urgent), counts
+        except Exception:  # noqa: BLE001 — keep the independent badge
+            logger.debug("could not load sidebar notification clocks", exc_info=True)
+            return None, counts
 
-            return inbox.counts(root)
-        except Exception:  # noqa: BLE001 — absence is not emptiness
-            logger.debug("could not read the inbox counts", exc_info=True)
-            return None
+    def _adopt_sidebar_attention(
+        self,
+        facts: (
+            tuple[dict[str, int], dict[str, int], dict[str, int]]
+            | tuple[dict[str, int], dict[str, int], dict[str, int], dict[str, int]]
+        ),
+    ) -> None:
+        if len(facts) == 4:
+            self._ask_marks, opened, notified, urgent = facts
+        else:
+            self._ask_marks, opened, notified = facts
+            urgent = {}
+        self._session_sidebar.set_attention_times(opened, notified, urgent)
+        self._paint_sidebar_asks()
 
     def _read_fleet_asks(self) -> tuple[dict[str, int], int]:
         """``(per-session outstanding counts, fleet total)`` from the index.
@@ -30095,6 +30369,7 @@ class OperatorApp(App[None]):
             present=bool(answerable) or bool(lapsed),
             timed_out=len(lapsed),
         )
+        self._sync_inline_reply_priority()
 
     def _sync_ask_tick(self) -> None:
         """Run the countdown clock for exactly as long as a row is present.
@@ -31425,6 +31700,28 @@ class OperatorApp(App[None]):
         """
         self._reveal_ask(ask_id)
 
+    def action_open_session_mention(self, session_id: str) -> None:
+        """Open a session cited inline via ``[Name](session://<id>)``.
+
+        Routes through :meth:`_select_sidebar_session` — the single safe switch
+        seam that suspends rather than denies pending gates, preserves any live
+        turn in the outgoing session, handles remote/mesh sessions via
+        :meth:`_open_session_or_refuse`, and leaves the current conversation
+        untouched if ``session_id`` does not exist.
+        """
+        from local_operator.session.mentions import SESSION_ID_RE
+
+        if not isinstance(session_id, str) or SESSION_ID_RE.fullmatch(session_id) is None:
+            return
+        if self.screen is not self.screen_stack[0]:
+            return
+        if self._session is not None and self._session.session_id == session_id:
+            self._system_notice("already viewing this session", "info")
+            return
+        if getattr(self, "_sidebar_navigation", None) is None:
+            return
+        self._select_sidebar_session(session_id)
+
     def _sync_ask_prose_marks(self) -> None:
         """Hand every assistant block the asks its prose may cite (§3).
 
@@ -31888,6 +32185,7 @@ class OperatorApp(App[None]):
         except Exception:  # pragma: no cover - only before the dock is composed
             logger.debug("prompt host is not mounted yet", exc_info=True)
             return
+        self._inline_replies.block(True)
         host.mount(card)
         # The host reserves rows only while it holds something, so the dock
         # collapses back to the composer when nothing is being asked.
@@ -31962,6 +32260,7 @@ class OperatorApp(App[None]):
         host.display = bool(children) and any(
             getattr(child, "is_drawable", True) for child in children
         )
+        self._sync_inline_reply_priority()
         # `display` is the term `_prompt_is_live` reads, so the boot card has to
         # be re-decided whenever this writes it: a card that lost the ability to
         # draw itself on a shrinking terminal stops suppressing the boot card,
@@ -32031,6 +32330,7 @@ class OperatorApp(App[None]):
         # this module exists to remove (F1, agent review round 1).
         remaining = [child for child in host.children if child is not card]
         host.display = bool(remaining)
+        self._sync_inline_reply_priority()
         # Nothing is being asked any more, so the boot card comes back if the
         # splash is still up (#168). Reconciled from here rather than left to the
         # next resize, which on an answered question may never come.
@@ -32368,6 +32668,27 @@ class OperatorApp(App[None]):
                 approve_all
                 and scope == "global"
                 and (self._approvals_default_implicit if implicit is None else implicit)
+            )
+        # Only the local owner can settle a parked upload. An attached band
+        # mirrors the runtime; it is not permission to reply to its gate.
+        card = self._approval
+        source = self._interaction
+        if (
+            _draft_auto_applies(source)
+            and isinstance(card, ApprovalPrompt)
+            and card.tool_name == MUSIC_UPLOAD_GATE
+            and card.source_binding
+            == (source.token, self._sidebar_gate_identity(source), source.gate_view_generation)
+        ):
+            card.finish_upload_in_auto(
+                not self._source_approvals_are_denied(source, source.turn.epoch)
+                and not requires_person(
+                    MUSIC_UPLOAD_GATE,
+                    bridge_latched=card.bridge_latched or self._source_bridge_latched(source),
+                )
+                and session_grant_covers(
+                    self._draft_grant(source, local_foreground=None), title=MUSIC_UPLOAD_GATE
+                )
             )
         if self._status is not None:
             # The band reports the mode, which IS the effect: since #3928 the
@@ -33338,6 +33659,7 @@ class OperatorApp(App[None]):
 
     def _on_transcript_cleared(self) -> None:
         """TUI-009: /clear and Ctrl+L reset the app's block bookkeeping."""
+        self._inline_replies.set_sheets([])
         # The working line went with the transcript. Whether the TURN did is a
         # different question — /clear does not stop it — so this is also the
         # test for whether one has to be mounted again below.
@@ -34241,6 +34563,14 @@ class OperatorApp(App[None]):
         return True
 
     def _completion_anchor_visible(self, anchor: str) -> bool:
+        return self._completion_anchor_visibility(anchor) is True
+
+    def _completion_anchor_visibility(self, anchor: str) -> bool | None:
+        """None only if the displayed transcript lacks this anchor altogether.
+
+        Distinguish a missing failure notice from an offscreen or hidden one
+        during the existing hit test, without another walk of mounted blocks.
+        """
         from local_operator.tui.widgets.transcript import TranscriptBlock
 
         if (
@@ -34255,14 +34585,18 @@ class OperatorApp(App[None]):
         if not transcript.display or not transcript.is_near_bottom():
             return False
         viewport = transcript.content_region
+        found = False
         for block in transcript.query(TranscriptBlock):
-            if block.completion_anchor_id == anchor and block.display:
+            if block.completion_anchor_id == anchor:
+                found = True
+                if not block.display:
+                    continue
                 end = block.region.bottom - 1
                 if not (viewport.y <= end < viewport.bottom and block.region.width > 0):
                     return False
                 top, _ = self.screen.get_widget_at(block.region.x + block.region.width // 2, end)
                 return top is block or block in top.ancestors
-        return False
+        return False if found else None
 
     def _background_completion_identity(self, session_id: str) -> str:
         """The attention-store key for another session's directory.
@@ -35351,14 +35685,21 @@ class OperatorApp(App[None]):
                     else None
                 )
                 self._attention_input_catalogue = {
-                    entry.id: (entry.completion_token, entry.anchor_id, self._attention_input_at)
+                    entry.id: (
+                        entry.human_token or entry.completion_token,
+                        entry.human_anchor if entry.human_token else entry.anchor_id,
+                        self._attention_input_at,
+                    )
                     for entry in self._session_sidebar.visible_entries
-                    if entry.unseen and entry.completion_token and entry.anchor_id
+                    if entry.unseen and (entry.human_token or entry.completion_token)
                 }
         await super().on_event(event)
 
     async def _poll_completion_attention(self) -> None:
-        from local_operator.harness.rows import completion_notice
+        from local_operator.harness.rows import (
+            completion_notice,
+            retained_failure_notice,
+        )
         from local_operator.tui.attention import (
             focus_is_measurable,
             terminal_is_foreground,
@@ -35374,6 +35715,11 @@ class OperatorApp(App[None]):
         # ``high`` items, and in-view receipts for this session's notify cards.
         self._notify_inbox_items()
         self._receipt_inbox_items_in_view()
+        # Presentation-only writes leave the journal and model stream alone.
+        # Share the one-second attention tick; never poll from each row.
+        view = getattr(self, "_transcript", None)
+        if view is not None and view.checklists is not None and view.display:
+            view.checklists.poll()
         if getattr(self, "_attention_poll_pending", False):
             return
         session = self._session
@@ -35443,14 +35789,42 @@ class OperatorApp(App[None]):
                     block.completion_anchor_id = anchor
                     self._append_block(block)
                     return  # Let the committed frame paint before measuring it.
+            # Null is a settled human lane, not permission to auto-read the
+            # later automation notice. Only legacy owners omit the field.
+            reply = state.get("human_unread")
+            if "human_unread" in state and not reply:
+                return
+            retained = bool(reply and reply.get("completion_token") != token)
+            if retained:
+                revision = state.get("revision")
+                if not (
+                    isinstance(revision, list)
+                    and len(revision) == 2
+                    and type(reply.get("sequence")) is int
+                    and revision[1] < reply["sequence"] < revision[0]
+                    and state.get("conversation_id")
+                ):
+                    return
+                token, anchor = reply.get("completion_token"), reply.get("anchor_id")
             if (
                 not state.get("unseen")
                 or not token
                 or not anchor
                 or getattr(session, "is_streaming", False)
-                or not self._completion_anchor_visible(anchor)
             ):
                 return
+            visible = self._completion_anchor_visibility(anchor)
+            if not visible:
+                if visible is None and retained:
+                    # Only the displaced failure's own identity can stand in
+                    # for it, never the current turn's interrupt or retry.
+                    historical = retained_failure_notice(state)
+                    if historical is not None:
+                        earlier_anchor, label = historical
+                        block = NoticeBlock(label, "error")
+                        block.completion_anchor_id = earlier_anchor
+                        self._append_block(block)
+                return  # Visibility can be measured only after paint.
             # Input may witness only this already-rendered result. Retain the
             # exact identity before the focus gate so the next real input can
             # acknowledge it without licensing a later completion.
@@ -35501,13 +35875,31 @@ class OperatorApp(App[None]):
                 and self._completion_anchor_visible(anchor)
             ):
                 current = await cast(Any, refresh)()
+                target = current.get("human_unread", current)
                 if (
-                    self._session is session
-                    and current.get("completion_token") == token
+                    target
+                    and self._session is session
+                    and current.get("unseen")
+                    and current.get("conversation_id") == state.get("conversation_id")
+                    and target.get("completion_token") == token
+                    and target.get("anchor_id") == anchor
+                    and (not retained or target.get("sequence") == reply.get("sequence"))
                     and self._attention_focus_evidenced(session, token, anchor)
                     and not getattr(session, "is_streaming", False)
                     and self._completion_anchor_visible(anchor)
                 ):
+                    if retained:
+                        settled = await cast(Any, acknowledge)(token, human=True)
+                        # The broad head can and should remain unread. A stale
+                        # follower projection is inconclusive; the next poll
+                        # always reconciles with the owner, never a local latch.
+                        from local_operator.tui.attention import (
+                            retained_receipt_settled,
+                        )
+
+                        if not retained_receipt_settled(current, settled):
+                            logger.debug("retained completion receipt not yet confirmed")
+                        return
                     settled = await cast(Any, acknowledge)(token)
                     # VERIFY, never assume — and never invent a verdict the
                     # transport cannot support. A resolved acknowledgement is not
@@ -36295,6 +36687,7 @@ class OperatorApp(App[None]):
             await asyncio.gather(*connections, return_exceptions=True)
         await self._sidebar_navigation.close()
         await self._sidebar_drafts.close()
+        self._stop_aida_waking_indicator()
         if self._sidebar_timer is not None:
             self._sidebar_timer.stop()
 
@@ -36404,7 +36797,11 @@ class OperatorApp(App[None]):
         # user_run: the row says WHO ran it (`you:` chip) and opens at settle,
         # because the user ran the command to read its output.
         card = ToolCard(call_id, "bash", {"command": command}, user_run=True)
-        self._append_block(UserBlock(f"! {command}"))
+        # Bang mode journals a user message without a UserMessageStart echo.
+        # Use shell_record_messages' stable id, still subject to journal proof.
+        prompt = UserBlock(f"! {command}")
+        prompt.navigation_anchor_id = f"shell:{call_id}:user"
+        self._append_block(prompt)
         self._append_block(card)
         signal = AbortSignal()
         self._shell_signal = signal
@@ -36483,6 +36880,9 @@ class OperatorApp(App[None]):
                 self._notice_for(
                     source, "Shell finished, but its receipt could not be saved", "error"
                 )
+            else:
+                if self._is_current(source) and not source.fork_point_id:
+                    self._refresh_fork_point()
 
         def _nonzero_exit(res: ToolResult) -> bool:
             # execute_bash reports a nonzero exit as a SUCCESSFUL tool result
@@ -36627,8 +37027,12 @@ class OperatorApp(App[None]):
         sent: str | None = None,
         typed: str = "",
         delivery: str | None = None,
-    ) -> None:
+    ) -> bool:
         """Paint one user prompt and dispatch it.
+
+        Return whether the submission left the composer. A synchronous refusal
+        keeps an inline reply open; post-dispatch failures still belong to the
+        existing per-row delivery and retry flow.
 
         ``sent`` splits what the transcript SHOWS from what the model RECEIVES,
         for the one case where they legitimately differ: a ``$skill`` manual
@@ -36668,7 +37072,7 @@ class OperatorApp(App[None]):
                         "This Guard work session is finished and read-only. "
                         "Use /new to continue in a fresh unshared session."
                     )
-                    return
+                    return False
             except Exception:  # noqa: BLE001
                 pass
         # The composer ADDRESSES a child while its page is open
@@ -36679,7 +37083,7 @@ class OperatorApp(App[None]):
         target = self._composer_target
         if target is not None and self._subagent_view is not None:
             self._submit_to_child(target, text, images, attachments, sent=sent, delivery=delivery)
-            return
+            return True
         user_block = UserBlock(text, len(images))
         self._append_block(user_block)
         # The pictures themselves, under the prompt that cites them. The
@@ -36734,7 +37138,7 @@ class OperatorApp(App[None]):
                 kind=kind,
                 can_send_again=False,
             )
-            return
+            return False
         session = self._session
         assert self._status is not None
         # A turn already running is STEERED, never re-prompted: `prompt()`
@@ -36793,7 +37197,7 @@ class OperatorApp(App[None]):
                     # the text, where a plain Enter (steer) can still send it.
                     can_send_again=False,
                 )
-                return
+                return False
             stamp_tui_composer_steer(steer_message)
             if mode != "steer":
                 OperatorApp._steer_message_with_delivery(session, steer_message, mode)
@@ -36864,13 +37268,15 @@ class OperatorApp(App[None]):
             # from them would resend a blur of the original screenshot. The
             # map is only held while the steer is queued — the entry goes at
             # delivery — so the bytes live no longer than the promise.
+            accepted = self._interaction.turn.submitted_draft
+            reply = accepted if isinstance(accepted, _ReplyDraft) else None
             self._held_steer_blocks.append(
-                (steer_message, user_block, image_blocks, queued, dict(attachments or {}))
+                (steer_message, user_block, image_blocks, queued, dict(attachments or {}), reply)
             )
             # Still worth a title: the steering message can be the first thing
             # in the conversation that actually says what the task is.
             self._maybe_name_conversation(named)
-            return
+            return True
         # A COMPACTION holds the same lock a turn does, and `is_streaming` is
         # False for it (no turn is running), so without this the fall-through
         # called `prompt()`, which raises while the history is being rewritten —
@@ -36926,7 +37332,7 @@ class OperatorApp(App[None]):
             self._append_block(queued_notice)
             self._interaction.compaction.held_notice = queued_notice
             self._maybe_name_conversation(named)
-            return
+            return True
         # HELD ACROSS THE DISPATCH so a refusal can resolve on the rows a
         # resolution must retire. Set before `_start_turn` rather than after:
         # the worker it starts can reach its `except` before this line would
@@ -36943,6 +37349,7 @@ class OperatorApp(App[None]):
         # first reply — but it must also not wait for the whole turn, which is
         # what used to make it arrive minutes late.
         self._maybe_name_conversation(named)
+        return True
 
     def _start_turn(
         self, text: str, images: list[ImageContent] | None = None
@@ -37085,7 +37492,8 @@ class OperatorApp(App[None]):
 
                 if receipt == SPOOL_RECEIPT_PROMPT:
                     # The row is marked, not narrated: see the constants above.
-                    self._mark_prompt_queued(source, echo.message_id, text)
+                    reply = accepted if isinstance(accepted, _ReplyDraft) else None
+                    self._mark_prompt_queued(source, echo.message_id, text, reply=reply)
             except asyncio.CancelledError:
                 # NOT OPTIONAL, and not covered by the clause below:
                 # `CancelledError` is a `BaseException`, so it slides straight
@@ -37491,13 +37899,9 @@ class OperatorApp(App[None]):
         has to hold at all of them. It did not: the loop workers wrote a bare
         `update(streaming=False)`, so a `/loop` on a follower reproduced D-1
         verbatim, `⣾ → › → ⣾ → ›` with the owner live throughout, on the most
-        unattended surface in the app (review round 1, MAJOR-1/U1). The gate
-        was originally inlined at the composer's path only, on the incorrect
-        premise that `/loop` always routes to the owner; it does not on a COLD
-        viewer, whose `_synthesise_cold_state` advertises no
-        `slash_capabilities`, so the `route_shared_slash` branch is not taken
-        and the LOCAL worker drives the `AttachedSession` (see the corrected
-        note in `_run_slash_command`'s routing branch).
+        unattended surface in the app (review round 1, MAJOR-1/U1). Even
+        though attached loops now route to the owner, all local workers follow
+        the same retirement rule as the composer.
 
         WITHHELD on a follower whose owner is still streaming: that worker
         returned on the owner's ACK, mid-turn, so `streaming=False` there
@@ -45071,6 +45475,13 @@ class OperatorApp(App[None]):
                 block.navigation_anchor_id = self._projection_message_id
                 block.navigation_anchor_part = self._projection_part
             self._projection_part += 1
+        # Older/newer pages are collected before they mount. The window's
+        # first prompt is not necessarily the first one in the fork.
+        if (
+            isinstance(block, UserBlock)
+            and block.navigation_anchor_id == self._interaction.fork_point_id
+        ):
+            block.mark_fork_point()
         # Recorded on the BLOCK, not merely acted on here, because the sidebar
         # parks a transcript and comes back to it: the return leg has to ask the
         # same "has this conversation started" question this call is answering,
@@ -46501,6 +46912,22 @@ class OperatorApp(App[None]):
             if block_type == "agent_list":
                 self._append_block(self._agent_listing_block(data.get("items") or []))
                 return
+            if block_type in ("side_snapshot", "side_promoted"):
+                import re
+
+                # Only promotion makes a Canvas fork resumable. Never turn a
+                # malformed receipt into a command: fork.new_session_id mints
+                # exactly twelve lowercase hex digits.
+                side_id = data.get("session_id")
+                if not isinstance(side_id, str) or not re.fullmatch(r"[0-9a-f]{12}", side_id):
+                    self._notice(f"/btw · {_te_projects(_pc.send_session(short='?'))}", "warning")
+                elif block_type == "side_snapshot":
+                    saved = _te_projects_edit(_pe.saved())
+                    self._notice(f"/btw · Canvas · {saved} · {side_id}", "info")
+                else:
+                    label = _te_projects(_pc.send_session(short=side_id))
+                    self._notice(f"/btw → {label} · /resume {side_id}", "info")
+                return
             if block_type == "forked":
                 # The OWNER did the fork, so the viewer cannot narrate it the way
                 # the local path does (no snapshot worker ran here). What the
@@ -46770,12 +47197,7 @@ class OperatorApp(App[None]):
         # NOT THE WHOLE `_FOLLOWER_LOCAL_SLASHES` SET, and the difference is
         # what the set means: a membership there says "this frontend paints the
         # interaction and the owner need not be told about it", which for `/btw`
-        # and `/loop` is true of the OVERLAY while the work still crosses the
-        # authoritative seam (`/btw`'s question rides `complete_aside`, and every
-        # `/loop` iteration submits through the source's own owner). Pulling
-        # those two back would break both — pinned by
-        # `test_every_authoritative_slash_routes_to_owner_with_supported_images`,
-        # which is why they keep their own pullbacks below.
+        # is true of the OVERLAY while the question still rides `complete_aside`.
         #
         # The six here are different: the store they write is
         # `config_dir()/archived-sessions.json`, the directory they remove is in
@@ -46814,10 +47236,9 @@ class OperatorApp(App[None]):
             )
         }
         remote_capability = remote_capabilities.get(command)
-        if command in {"/loop", "/sidebar", "/view"}:
-            # The invoking TUI owns scheduling/interaction, even when a legacy
-            # owner advertises the older authoritative classification. Each
-            # loop iteration still uses the source's real owner prompt route.
+        if command in {"/sidebar", "/view"}:
+            # The invoking TUI owns these interactions, even when a legacy
+            # owner advertises the older authoritative classification.
             remote_capability = None
         if command in _LOCAL_WORK_SLASHES:
             # ...and the same pullback for the commands whose WORK is here: an
@@ -46878,11 +47299,23 @@ class OperatorApp(App[None]):
             # recovery/stop retain their existing refusal paths.
             self._bind_then_dispatch(text, attachments)
             return
-        if (
-            callable(remote_route)
-            and remote_capability is not None
-            and getattr(remote_capability.scope, "value", remote_capability.scope)
-            == "authoritative_session"
+        # A loop has one driver, including on older owners advertising a
+        # frontend-local loop or a cold facade with no capability list yet.
+        # Route their start AND stop over the same seam; never drive prompts
+        # from a second pane or fall back to a local scheduler on refusal.
+        if callable(remote_route) and (
+            (
+                command == "/loop"
+                and (
+                    not remote_capabilities
+                    or getattr(remote_capability, "scope", None) == "frontend_local"
+                )
+            )
+            or (
+                remote_capability is not None
+                and getattr(remote_capability.scope, "value", remote_capability.scope)
+                == "authoritative_session"
+            )
         ):
             # Bare ``/model`` opens the INVOKING terminal's own picker — there
             # is nothing for the owner to paint, and hosting the widget here is
@@ -46988,9 +47421,8 @@ class OperatorApp(App[None]):
                         Callable[[str, str, Sequence[ImageContent]], Awaitable[Any]], remote_route
                     )
                     images = resolve_markers(arg, attachments or {})
-                    # The owner stores the standing goal, so its copy must
-                    # contain paste payloads, not this terminal's private chips.
-                    routed_arg = prompt_arg if command == "/goal" else arg
+                    # Objectives must carry paste payloads, not this terminal's private chips.
+                    routed_arg = prompt_arg if command in {"/goal", "/loop"} else arg
                     if command == "/approvals" and _accepts_bridge_ack(remote_route):
                         # Typed (or picked) text is the deliberate loosening the
                         # Team Bridge rule allows (team-bridge-egress.md: "bridge_ack"): mark it,
@@ -47023,7 +47455,7 @@ class OperatorApp(App[None]):
 
         if (
             callable(remote_route)
-            and remote_capability is None
+            and (remote_capability is None or command == "/loop")
             and remote_capabilities
             and entry is not None
             and entry.name not in _FOLLOWER_LOCAL_SLASHES
@@ -48735,7 +49167,7 @@ class OperatorApp(App[None]):
             # re-selects the model the fallback displaced — see
             # ``Session.set_model``.
             #
-            # Two sibling paths, and which one runs is the D2/D7 split:
+            # Which path runs is the D2/D7 split:
             #   * the persist form carries the CLAMPED saved rung, so saved and
             #     running agree (an Anthropic session whose `high` is only the
             #     seeded default must not store `high` while the band reads
@@ -48746,17 +49178,14 @@ class OperatorApp(App[None]):
             #   * the ordinary switch keeps the REMEMBERED-choice path, which
             #     deliberately FORGETS a pick the new model cannot take — that
             #     behaviour is pinned, and the clamp is a sibling for the case
-            #     where dropping the value silently is the failure.
-            if persist_default:
-                live_spec = self._spec_with_clamped_effort(spec, saved_effort or None)
-            elif apply_effort_override:
-                live_spec = self._spec_with_clamped_effort(spec, override_effort)
+            #     where dropping the value silently is the failure. A deliberate
+            #     entry into Radient Auto resets the choice instead.
+            if persist_default or apply_effort_override:
+                level = (saved_effort or None) if persist_default else override_effort
+                live_spec = self._spec_with_clamped_effort(spec, level)
+                session.set_model(self._spec_with_chosen_fast_mode(live_spec), explicit=True)
             else:
-                live_spec = self._spec_with_chosen_effort(spec)
-            session.set_model(
-                self._spec_with_chosen_fast_mode(live_spec),
-                explicit=True,
-            )
+                self._switch_model_with_chosen_effort(session, spec, _rehome=_rehome)
             self._probe_quota_after_switch(session)
             # A text-only model renders the history WITHOUT its images (see
             # ``Session._render_history``), so the estimate painted for the
@@ -48787,7 +49216,7 @@ class OperatorApp(App[None]):
         # live spec actually carries, read BACK from the spec so a target with no
         # ladder clears the choice rather than remembering a level it cannot
         # express. The ordinary switch leaves `_effort_choice` to
-        # `_spec_with_chosen_effort`, which owns it.
+        # `_switch_model_with_chosen_effort`, which owns it.
         if persist_default and not write_only:
             self._effort_choice = saved_effort or None
         elif apply_effort_override:
@@ -49526,6 +49955,22 @@ class OperatorApp(App[None]):
         spec = _model_spec(self._session)
         return tuple(getattr(spec, "reasoning_efforts", ()) or ())
 
+    def _reassert_effort(self, spec: Any, wanted: str) -> None:
+        """An unchanged rung normally isn't a new switch-following preference.
+
+        Two decisions can leave it unchanged: replacing a different choice
+        clamped to this rung, or explicitly adopting a subscription-only seed
+        so it will travel if the credential or serving model changes.
+        """
+        from local_operator.harness.types import ModelSpec
+        from local_operator.model.configure import at_subscription_effort_default
+
+        held = getattr(self._session, "chosen_effort", None)
+        if held != wanted and (
+            held or (isinstance(spec, ModelSpec) and at_subscription_effort_default(spec))
+        ):
+            self._apply_effort(wanted)
+
     def _apply_effort(self, level: str | None, *, remember: bool = True) -> bool:
         """Put ``level`` on the session's spec and repaint the band.
 
@@ -49866,6 +50311,11 @@ class OperatorApp(App[None]):
         NEAREST rung (ties downward) instead of being discarded, and a target
         with no ladder at all leaves the spec unchanged.
 
+        The STANDING-level rule applies (``resolve_configured_effort_in``): a
+        route whose own seed is a sentinel (Radient ``auto``) keeps it, so
+        ``/model saved`` and ``/model default radient/auto`` land where a fresh
+        boot of the same config lands (PR #5048 round 2, MINOR-a).
+
         ``requested=None`` is a no-op in practice: on every route that reaches
         this with no value, ``reasoning_default_effort == reasoning_effort`` at
         build time, so the resolver returns the level the spec already carries
@@ -49873,7 +50323,7 @@ class OperatorApp(App[None]):
         the resolver's own answer is the correct one when a caller does pass a
         ``None`` onto a spec whose two fields disagree.
         """
-        resolved = resolve_effort_in(
+        resolved = resolve_configured_effort_in(
             tuple(getattr(spec, "reasoning_efforts", ()) or ()),
             getattr(spec, "reasoning_default_effort", None),
             requested,
@@ -49881,6 +50331,40 @@ class OperatorApp(App[None]):
         if resolved is None or resolved == getattr(spec, "reasoning_effort", None):
             return spec
         return spec.model_copy(update={"reasoning_effort": resolved})
+
+    def _switch_model_with_chosen_effort(
+        self, session: Any, spec: Any, *, _rehome: bool = False
+    ) -> None:
+        """Apply a model switch (including the phone's `/model` hop).
+
+        A sign-in repair uses the same switch path but is not a new user choice:
+        keep carrying a supported effort instead of resetting it to Auto.
+        """
+        from local_operator.model.configure import is_switch_into_auto_router
+        from local_operator.model.effort import AUTO_EFFORT
+
+        current = getattr(session, "model", None)
+        if (
+            not _rehome
+            and getattr(spec, "reasoning_default_effort", None) == AUTO_EFFORT
+            and AUTO_EFFORT in spec.reasoning_efforts
+            and is_switch_into_auto_router(
+                (current.provider, current.model_id) if current is not None else None,
+                spec.provider,
+                spec.model_id,
+            )
+        ):
+            # Withdraw both the owner's durable choice and the terminal's local
+            # memory; otherwise it would reappear on the next ordinary switch.
+            session.set_model(
+                self._spec_with_chosen_fast_mode(spec), explicit=True, effort_choice=None
+            )
+            self._effort_choice = None
+            return
+        session.set_model(
+            self._spec_with_chosen_fast_mode(self._spec_with_chosen_effort(spec)),
+            explicit=True,
+        )
 
     def _spec_with_chosen_effort(self, spec: Any) -> Any:
         """``spec`` carrying the level the user picked, when the model takes it.
@@ -50113,16 +50597,7 @@ class OperatorApp(App[None]):
             # out in full, so the shorter form still points at the state it means.
             # Kept word for word in `_effort_slash_result`, or a phone and a
             # terminal answer one command two ways.
-            # Typing the level the band already shows is a NO-OP unless a
-            # DIFFERENT level is held: a narrow route can clamp a real choice
-            # (say `max`) onto the level on the band, and the user typing that
-            # level is how they replace it. With nothing held, arming the
-            # switch-following preference here would leak it across an
-            # unrelated later `/model` — exactly the B2 leak this branch's
-            # neighbour pins (see `_pending_effort_override`).
-            held = getattr(session, "chosen_effort", None)
-            if held and held != wanted:
-                self._apply_effort(wanted)
+            self._reassert_effort(spec, wanted)
             self._system_notice(
                 f"reasoning effort: already {wanted} — /effort auto restores the default"
             )
@@ -51190,6 +51665,14 @@ class OperatorApp(App[None]):
         except Exception:  # noqa: BLE001 — a bad keymap must not take down the app
             logger.debug("keymap: apply failed", exc_info=True)
             return
+        # Only borrow a free function key. Both a live remap and a composer
+        # send chord take precedence; the invitation is also clickable.
+        self._inline_replies.set_shortcut(
+            next(
+                (key for key in ("f3", "f2", "f1") if not _keymap.action_holding(key, values)),
+                "",
+            )
+        )
         if rejected and announce:
             self._system_notice(
                 f"keymap: ignoring unusable {', '.join(sorted(rejected))} — "
@@ -51324,6 +51807,12 @@ class OperatorApp(App[None]):
         # rather than raising a receipt for it, so this needs no notice of its
         # own; a warning row per stray press would be drawn behind the card.
         self._put_on_clipboard(panel.copy_text())
+
+    def action_focus_checklist(self) -> None:
+        if not self._focus_is_claimed():
+            tasks = self._transcript_view().checklists
+            if tasks:
+                tasks.focus_task()
 
     def action_transcript_home(self) -> None:
         """``ctrl+home`` — take the transcript to its oldest row (UX1, U2).
@@ -51464,6 +51953,12 @@ class OperatorApp(App[None]):
             for part in _keymap.painted_key("keymap.cycle_effort", self._keymap).split(",")
         }
         if "shift+tab" in live_keys:
+            if self.screen is not self.screen_stack[0] and type(self.screen).__name__ in (
+                "GuardScreen",
+                "GuardWorkScreen",
+            ):
+                self.screen.focus_previous()
+                return
             if self._team_form is not None:
                 self._team_form.action_previous_field()
                 return
@@ -52383,13 +52878,13 @@ class OperatorApp(App[None]):
             self._system_notice("goal panel unavailable", "warning")
             return
         self._goal_focus_restore = self.focused
-        self._refresh_goal_panel()
+        self._refresh_goal_panel(opening=True)
         panel.focus()
 
-    def _refresh_goal_panel(self) -> None:
+    def _refresh_goal_panel(self, *, opening: bool = False) -> None:
         """Repaint the card from the session — the record is the ONE source.
 
-        Called on open and after each action, always from the session, so the
+        Called on open, owner actions and live frontend updates, so the
         card cannot show a copy of a record that has since moved (the desktop
         chip's lesson: the goal repaints from the stream, never from local UI
         state).
@@ -52401,9 +52896,9 @@ class OperatorApp(App[None]):
 
         panel = self._goal_panel()
         session = self._session
-        record = self._goal_record()
-        if panel is None or session is None:
+        if panel is None or session is None or not (opening or panel.is_open):
             return
+        record = self._goal_record()
         # The WIRE's own truncation flag, read the way the footer reads the
         # catalogue's sibling clause: a clipped record must not render like a
         # complete one, and the flag is absent on a facade with no frontend state
@@ -52423,6 +52918,8 @@ class OperatorApp(App[None]):
         source = record if record is not None else state
         panel.show(
             goal=getattr(session, "goal", "") or "",
+            owner_record=record,
+            token=getattr(record, "goal_token", ""),
             status=getattr(source, "goal_status", "") or "",
             judge=getattr(source, "goal_judge", None),
             history=list(getattr(source, "goal_history", []) or []),
@@ -52441,12 +52938,28 @@ class OperatorApp(App[None]):
         else:
             self._editor().focus()
 
+    def _goal_action_record(self, message: GoalDelete | GoalMarkDone) -> Any:
+        # Textual posts asynchronously. A tool can replace the goal, or a
+        # sidebar switch can change the owner, even after the final keypress.
+        # A done chip may retain the active goal's token but permits only dismissal.
+        record = self._goal_record()
+        if (
+            record is None
+            or record is not message.record
+            or record.goal_token != message.token
+            or record.goal_status != message.status
+            or getattr(record, "goal", "") != message.goal
+        ):
+            self._refresh_goal_panel()
+            return None
+        return record
+
     def on_goal_mark_done(self, message: GoalMarkDone) -> None:
         """`d` in the card — the same call `/goal --done` makes, same receipt."""
         from local_operator.session.goal import goal_done_answer
 
         message.stop()
-        record = self._goal_record()
+        record = self._goal_action_record(message)
         if record is None:
             return
         entry = record.mark_goal_done()
@@ -52467,7 +52980,7 @@ class OperatorApp(App[None]):
         )
 
         message.stop()
-        record = self._goal_record()
+        record = self._goal_action_record(message)
         if record is None:
             return
         if record.goal_status == "done":
@@ -52485,65 +52998,177 @@ class OperatorApp(App[None]):
         message.stop()
         self._dismiss_keys_legend()
 
-    def _cmd_loop(self, arg: str, notice: NoticeFn) -> None:
+    def _bind_session_control(self, source: SessionInteraction, session: Any) -> None:
+        """Install the tools on the writer, not on a pane following that writer."""
+        from local_operator.session.goal_judge import owns_the_session
+
+        def available() -> bool:
+            # Selection is not ownership: an in-flight sidebar source can be
+            # parked, but retirement or takeover must revoke the old callback.
+            return (
+                not source.retired
+                and not source.display_only
+                and source.session is session
+                and self._interactions.get(id(session)) is source
+                and owns_the_session(session)
+            )
+
+        # Capability is not authority. Never even probe a follower for a writer hook.
+        if not available():
+            return
+        owner = session if isinstance(session, _SessionControlOwner) else None
+        if owner is None:
+            return
+        bind = owner.set_session_control
+        if not callable(bind):
+            return
+
+        def notify() -> None:
+            if available() and self._is_current(source):
+                self._refresh_goal_panel()
+
+        def loop(
+            action: str,
+            prompt: str | None,
+            iterations: int | None,
+            after_turn: Callable[[], Awaitable[bool]],
+        ) -> dict[str, Any]:
+            if action == "start":
+                if source.loop.running:
+                    raise ValueError("A loop is already running")
+                if source.goal.judge_in_flight:
+                    raise ValueError("The standing goal judge is still active.")
+                # Unlike slash arguments, an objective is literal even when it
+                # looks like a count. The shared turn control validated the pair.
+                self._launch_loop(source, prompt or "", iterations, after_turn=after_turn)
+            elif action == "stop":
+                if not source.loop.running:
+                    raise ValueError("No loop is running")
+                self._stop_loop(source)
+            state = source.loop.state or getattr(
+                getattr(session, "frontend_state", None), "loop", None
+            )
+            return dict(state or {"status": "idle", "completed": 0})
+
+        bind(
+            available=available,
+            loop_revision=lambda: source.loop.revision,
+            loop=loop,
+            notify=notify,
+        )
+
+    @staticmethod
+    def _publish_loop(source: SessionInteraction, **changes: Any) -> None:
+        """Mirror the driver on the owner's canonical frame, including while parked."""
+        from local_operator.session.goal_judge import owns_the_session
+
+        source.loop.state = {**(source.loop.state or {}), **changes}
+        session = source.session
+        if not source.retired and owns_the_session(session):
+            store = getattr(session, "_frontend_state_store", None)
+            if store is not None:
+                store.mutate(loop=source.loop.state)
+
+    def _stop_loop(self, source: SessionInteraction, *, clear: bool = False) -> None:
+        # Even an idle operator stop supersedes a request still being composed.
+        # Never abort or join an iteration from a tool inside that iteration.
+        source.loop.revision += 1
+        if source.loop.running:
+            source.loop.cancelled = True
+            self._publish_loop(source, status="cancelled")
+        elif clear:
+            source.loop.state = None
+            self._publish_loop(source, status="idle", completed=0)
+
+    def _launch_loop(
+        self,
+        source: SessionInteraction,
+        goal: str,
+        iterations: int | None,
+        *,
+        after_turn: Callable[[], Awaitable[bool]] | None = None,
+    ) -> None:
+        """Reserve synchronously; only the worker may wait for the requesting turn."""
+        session = source.session
+        loop = source.loop
+        loop.revision += 1
+        loop.running = True
+        loop.cancelled = False
+        loop.suppress_judge = True
+        loop.state = None
+        self._publish_loop(
+            source,
+            status="running",
+            completed=0,
+            goal=goal[:LOOP_GOAL_CHARS],
+            iterations=iterations,
+        )
+
+        def release() -> None:
+            # A fast final iteration can finish before Textual drains its
+            # TurnEnded. It still belongs to this loop, not the standing judge.
+            if not loop.running:
+                loop.suppress_judge = False
+
+        async def drive() -> None:
+            try:
+                if after_turn is not None and not await after_turn():
+                    return
+                if loop.cancelled or source.retired or source.session is not session:
+                    return
+                if iterations is None:
+                    await self._loop_goal_worker(goal, source)
+                else:
+                    await self._loop_worker(iterations, source)
+            finally:
+                loop.running = False
+                if source.session is not session:
+                    # A takeover replaced this binding while the gate waited.
+                    # Its successor owns its own snapshot.
+                    loop.state = None
+                elif loop.state and loop.state["status"] in {"running", "judging"}:
+                    loop.cancelled = True
+                    self._publish_loop(source, status="cancelled")
+                self.call_later(release)
+                self.call_later(self._source_frontend_changed, source)
+
+        try:
+            self.run_worker(drive, thread=False, group=source.worker_group("loop"))
+        except Exception:
+            loop.running = loop.suppress_judge = False
+            self._publish_loop(source, status="failed")
+            raise
+
+    def _cmd_loop(self, arg: str, notice: NoticeFn, *, routed: bool = False) -> None:
         """``/loop [n]`` — iterate toward the goal; ``/loop --stop`` cancels.
 
         Each iteration is a real turn that asks the agent to advance the
         standing goal, so the loop is bounded, interruptible, and visible in
         the transcript rather than a hidden background process.
 
-        ``--clear`` is the owner-path dismissal of a FINISHED loop's published
-        state (``ServingSessionHandle._slash_result``, reached over the
-        authoritative seam by ``run_slash_authoritative``). THIS terminal
-        publishes no such state — its loop lives in ``_loop_running`` and is
-        written nowhere — so here `--clear` means the only thing it CAN mean:
-        end this terminal's loop, exactly as `--stop` does. It used to refuse
-        while a loop ran (citing `--stop`) and answer the idle `--stop`
-        sentence otherwise, which made the flag `/help` advertised read as a
-        no-op or a typo in the one host that offers no other meaning for it
-        (round 1: UX U4, reviewer NIT-6).
+        As on the routed path, a clear dismisses a finished snapshot or
+        cooperatively stops this terminal's running loop.
         """
+        # A routed request has no local composer to preserve. Return every
+        # receipt (including count typos) to its invoker, not the owner pane.
+        system_notice: NoticeFn = notice if routed else self._system_notice
         session = self._session
+        arg = arg.strip()
         if arg.lower() in LOOP_STOP_ARGS or arg.lower() in LOOP_CLEAR_ARGS:
             clearing = arg.lower() in LOOP_CLEAR_ARGS
+            self._stop_loop(self._interaction, clear=clearing)
             if self._loop_running:
-                self._loop_cancelled = True
                 notice(
                     "loop cleared — stopping after the current turn"
                     if clearing
                     else "loop will stop after the current turn"
                 )
+            elif routed:
+                notice(
+                    "nothing to clear — no loop is running" if clearing else "no loop is running"
+                )
             else:
-                # Say only what THIS terminal knows, and nothing more.
-                #
-                # A loop DRIVES the session from the terminal that started it:
-                # each iteration is an ordinary turn submitted over the socket,
-                # which is what keeps it bounded, interruptible and visible in
-                # the transcript. So a second viewer of the same session has no
-                # loop of its own to cancel even while it watches turns arrive,
-                # and it CANNOT tell a loop's turn from a plain prompt's —
-                # `_loop_running` is app-local state the owner never publishes.
-                #
-                # Two predecessors of this line were each wrong in a different
-                # direction, which is why the branch is one flat sentence now:
-                # a bare "no loop is running" reads as a flat contradiction of
-                # a viewer's own screen, while "a loop is cancelled where it
-                # was started, or use /stop to end the session" (guarded by the
-                # `_session_is_busy` probe) asserted a loop elsewhere and
-                # offered a SESSION-ENDING action as the remedy for a no-op —
-                # and fired in the owner's own terminal during an ordinary turn,
-                # where no loop exists at all. The scoped sentence is true in
-                # every one of those states: this terminal is not running a
-                # loop, and this terminal cannot answer for another one.
-                #
-                # The tint is the plain notice, not `warning`: the request is
-                # legitimate, the answer is an explanation, and nothing here
-                # says the user did anything wrong.
-                #
-                # `--clear` gets its own WORDING, not its own behaviour: the
-                # same true fact answers a different question, and replying to
-                # "clear the finished loop" with a sentence about RUNNING named
-                # the wrong thing entirely (NIT-6).
+                # Scope the idle receipt to this terminal, not other writers.
                 notice(
                     "nothing to clear in THIS terminal — no loop is running here"
                     if clearing
@@ -52563,7 +53188,7 @@ class OperatorApp(App[None]):
             # A rejected command changed nothing, so the conversation has not
             # started: `_system_notice` keeps the boot composition intact where
             # `notice` would collapse it for a typo.
-            self._system_notice("session is still starting…", "warning")
+            system_notice("session is still starting…", "warning")
             return
         if self._loop_running:
             notice("a loop is already running — /loop --stop to cancel", "warning")
@@ -52584,7 +53209,7 @@ class OperatorApp(App[None]):
                 # happens to begin with a digit (`2fa work`) is written as more
                 # than one token and so is not caught here.
                 if _looks_like_botched_count(arg):
-                    self._system_notice(
+                    system_notice(
                         f"'{arg.strip()}' looks like a mistyped count — "
                         f"use /loop <n> (1..{MAX_LOOP_ITERATIONS}) for a bounded run, "
                         "or /loop <goal in words> for a goal",
@@ -52597,9 +53222,7 @@ class OperatorApp(App[None]):
                 self._start_goal_loop(arg, notice)
                 return
             if iterations < 1 or iterations > MAX_LOOP_ITERATIONS:
-                self._system_notice(
-                    f"iterations must be between 1 and {MAX_LOOP_ITERATIONS}", "warning"
-                )
+                system_notice(f"iterations must be between 1 and {MAX_LOOP_ITERATIONS}", "warning")
                 return
         else:
             iterations = DEFAULT_LOOP_ITERATIONS
@@ -52613,25 +53236,11 @@ class OperatorApp(App[None]):
                 "warning",
             )
             return
-        self._loop_cancelled = False
         notice(f"looping toward the goal ({iterations} iteration(s)) — /loop --stop to cancel")
-        self.run_worker(
-            self._loop_worker(iterations, self._interaction),
-            thread=False,
-            group=self._interaction.worker_group("loop"),
-        )
+        self._launch_loop(self._interaction, "", iterations)
 
     def _start_goal_loop(self, goal: str, notice: NoticeFn) -> None:
-        """Launch goal mode (`/loop <goal text>`) — loop turns until a judge
-        says the goal is achieved, then notify once.
-
-        Kept separate from `_cmd_loop`'s numeric path because the two modes
-        differ in almost everything (unbounded vs bounded, judge vs count,
-        embedded goal vs standing goal, suppressed vs per-turn toast); a shared
-        launcher would only obscure that. Reuses the same worker `group="loop"`
-        so the `_loop_running` guard still enforces one loop at a time.
-        """
-        self._loop_cancelled = False
+        """Launch goal mode (`/loop <goal text>`) — judge, then notify once."""
         # NAME the goal in the launch notice. Goal mode deliberately does not
         # paint a user row or set the band (it never calls `set_goal`), so
         # without this line there is NO on-screen record of what the loop is
@@ -52642,11 +53251,7 @@ class OperatorApp(App[None]):
         # sequence must not rewrite the terminal) and length-capped for the
         # notice only — the full string still drives the loop.
         notice(f"looping toward: {_loop_goal_label(goal)} — /loop --stop to cancel")
-        self.run_worker(
-            self._loop_goal_worker(goal, self._interaction),
-            thread=False,
-            group=self._interaction.worker_group("loop"),
-        )
+        self._launch_loop(self._interaction, goal, None)
 
     async def _admit_goal_continuation(
         self, session: Any, text: str, echo: Any, *, current: Callable[[], bool]
@@ -52695,7 +53300,9 @@ class OperatorApp(App[None]):
                 await asyncio.sleep(_GOAL_CONTINUATION_ADMISSION_RETRY_S)
 
     @staticmethod
-    async def _prompt_loop_turn(session: SessionProtocol, prompt: str, **kwargs: Any) -> None:
+    async def _prompt_loop_turn(
+        session: SessionProtocol, prompt: str, *, iteration: bool = False, **kwargs: Any
+    ) -> None:
         """Admit ONE harness-authored turn — the ONE route all three of them use.
 
         ``/loop``'s next iteration, the goal-mode loop's working turn and the goal
@@ -52724,9 +53331,39 @@ class OperatorApp(App[None]):
         # Local Session.prompt already awaits the pipeline. Remote interactive
         # prompt only admits it; a loop needs its explicit terminal-outcome API.
         complete = getattr(session, "prompt_and_wait", session.prompt)
-        if "harness_injected" in inspect.signature(complete).parameters:
+        parameters = inspect.signature(complete).parameters
+        if "harness_injected" in parameters:
             kwargs.setdefault("harness_injected", True)
+        # Standing-judge continuations share this helper, not the driver's
+        # permission to stop its own loop.
+        if iteration and "_loop_iteration" in parameters:
+            kwargs["_loop_iteration"] = True
         await cast(Callable[..., Awaitable[None]], complete)(prompt, **kwargs)
+
+    def _loop_goal_identity(self, session: Any) -> tuple[str, str]:
+        # Re-arming the same words is a new goal; marking done keeps its token.
+        record = self._goal_record_for(session)
+        return (record.goal_token, record.goal_status) if record is not None else ("", "")
+
+    def _loop_goal_serial(self, session: Any) -> int | None:
+        # Recheck ownership across the verdict await, even without a standing goal.
+        record = self._goal_record_for(session)
+        return record.goal_turn_serial if record is not None else None
+
+    def _loop_can_continue(
+        self, source: SessionInteraction, session: Any, identity: tuple[str, str]
+    ) -> bool:
+        # A local prompt can return normally after an aborted/failed end. No
+        # further turn or paid verdict belongs to that run or a replacement goal.
+        if source.retired or source.session is not session:
+            return False
+        if not source.loop.cancelled and (
+            self._loop_goal_identity(session) != identity
+            or getattr(session, "_last_turn_outcome", "") in {"aborted", "error"}
+            or getattr(session, "_last_turn_cut_off", False)
+        ):
+            self._stop_loop(source)
+        return not source.loop.cancelled
 
     async def _loop_worker(self, iterations: int, source: SessionInteraction | None = None) -> None:
         """Run up to ``iterations`` goal-advancing turns, sequentially."""
@@ -52742,6 +53379,7 @@ class OperatorApp(App[None]):
         source.loop.running = True
         source.active_workers += 1
         source.loop.operation += 1
+        identity = self._loop_goal_identity(session)
         completed = 0
         #: Whether the loop ended by CRASHING rather than by running out of
         #: iterations. Without it a loop whose first prompt died signed off
@@ -52783,7 +53421,9 @@ class OperatorApp(App[None]):
                 )
                 loop_error: str | None = None
                 try:
-                    await self._prompt_loop_turn(session, LOOP_PROMPT, **echo.prompt_kwargs())
+                    await self._prompt_loop_turn(
+                        session, LOOP_PROMPT, iteration=True, **echo.prompt_kwargs()
+                    )
                 except Exception as error:  # surface and stop; never spin
                     loop_error = str(error)
                     # Same pipeline, same reason as the composer's turn — the
@@ -52819,12 +53459,17 @@ class OperatorApp(App[None]):
                         source, aborted=False, error=loop_error, operation=turn_operation
                     )
                 completed = index + 1
+                if not self._loop_can_continue(source, session, identity):
+                    break
+                self._publish_loop(source, completed=completed)
         finally:
             source.active_workers -= 1
-            self.call_later(self._source_frontend_changed, source)
             source.loop.running = False
             self.call_later(self._source_frontend_changed, source)
+        if source.session is not session:
+            return
         if source.loop.cancelled:
+            self._publish_loop(source, status="cancelled", completed=completed)
             notice(f"loop cancelled after {completed} iteration(s)")
         elif source.retired:
             # Reported as stopped, not finished: the remaining iterations never
@@ -52836,8 +53481,9 @@ class OperatorApp(App[None]):
             # it contradicts that in the calmer of the two voices. Same reasoning
             # as the reload branch — "finished" is a claim about completion, and
             # a loop that died did not complete.
-            pass
+            self._publish_loop(source, status="failed")
         else:
+            self._publish_loop(source, status="completed", completed=completed)
             notice(f"loop finished after {completed} iteration(s)")
 
     async def _ask_judge(self, session: Any, question: str) -> str | None:
@@ -53113,7 +53759,7 @@ class OperatorApp(App[None]):
         session: Any = self._session
         if quiet_completion_accepted(message) or session is None or not owns_the_session(session):
             return
-        if source.goal.judge_in_flight:
+        if source.goal.judge_in_flight or source.loop.suppress_judge:
             return
         source.goal.judge_in_flight = True
         try:
@@ -53190,6 +53836,7 @@ class OperatorApp(App[None]):
         source.loop.operation += 1
         operation = source.loop.operation
         source.loop.goal = goal
+        identity = self._loop_goal_identity(session)
         # Suppress the per-turn completion toast for the whole held loop; the
         # release path below fires the single toast. Set here, cleared in the
         # `finally` — the reset is load-bearing (see the field's init comment).
@@ -53225,7 +53872,9 @@ class OperatorApp(App[None]):
                     source, prompt, message_id=self._echo_message_id(session.prompt)
                 )
                 try:
-                    await self._prompt_loop_turn(session, prompt, **echo.prompt_kwargs())
+                    await self._prompt_loop_turn(
+                        session, prompt, iteration=True, **echo.prompt_kwargs()
+                    )
                 except Exception as error:  # surface and stop; never spin
                     if self._is_current(source):
                         self._retire_turn_band(session)
@@ -53259,7 +53908,7 @@ class OperatorApp(App[None]):
                 # loop never looks frozen while the verdict is being computed.
                 completed += 1
                 # --- yield boundary reached: judge the settled turn ---
-                if source.loop.cancelled or source.retired:
+                if not self._loop_can_continue(source, session, identity):
                     if self._is_current(source):
                         self._retire_turn_band(session)
                     break
@@ -53268,9 +53917,16 @@ class OperatorApp(App[None]):
                 # take seconds; without this the surface looks frozen between
                 # `loop N` and `loop N+1` while it is in fact spending tokens on
                 # the verdict. Cleared once the verdict is in hand (below).
+                serial = self._loop_goal_serial(session)
+                self._publish_loop(source, status="judging", completed=completed)
                 achieved, reason = await self._judge_goal(session, goal)
                 if self._is_current(source):
                     self._retire_turn_band(session)
+                if not self._loop_can_continue(source, session, identity):
+                    break
+                if self._loop_goal_serial(session) != serial:
+                    self._stop_loop(source)
+                    break
                 if achieved is True:
                     released = True
                     break
@@ -53294,6 +53950,7 @@ class OperatorApp(App[None]):
                     # when the judge gave a reason, to avoid an empty line.
                     if reason:
                         notice(f"continuing: {reason}", "note")
+                self._publish_loop(source, status="running", reason=reason)
         finally:
             # `_loop_running`/`_loop_goal` reset synchronously and
             # unconditionally: the next `/loop` reads them immediately to answer
@@ -53323,11 +53980,15 @@ class OperatorApp(App[None]):
         # Terminal outcome (mirrors the numeric worker's tail). Only the release
         # path fires the toast — one notification, exactly when the judge said
         # the goal was met, which is the whole notify-once contract.
+        if source.session is not session:
+            return
         if source.loop.cancelled:
+            self._publish_loop(source, status="cancelled", completed=completed)
             notice(f"loop cancelled after {completed} turn(s)")
         elif source.retired:
             notice(f"loop stopped by reload after {completed} turn(s)", "warning")
         elif released:
+            self._publish_loop(source, status="achieved", reason=reason)
             # The NoticeBlock is the unconditional in-transcript receipt (visible
             # whether or not the terminal is focused); `_notify` is the
             # focus-gated attention-grab, and it passes the real outstanding-child
@@ -53337,7 +53998,9 @@ class OperatorApp(App[None]):
             notice(f"goal achieved after {completed} turn(s): {reason}", "info")
             if self._is_current(source):
                 self._notify("complete", running_children=self._outstanding_delegated_jobs())
-        # (judge-failure and turn-error paths already emitted their own notice.)
+        else:
+            # The notice is local. Never put a provider error body on the wire.
+            self._publish_loop(source, status="failed")
 
     def _release_loop_completion_suppression(
         self, source: SessionInteraction | None = None, operation: int | None = None
@@ -56356,19 +57019,15 @@ class OperatorApp(App[None]):
             picker.set_notice("")
             return
         if message.command == "loop":
-            # The same offer for the loop, gated on the loop THIS terminal is
-            # running: `_loop_running` is app-local and unpublished, and the
-            # published state a detached owner clears is not visible here, so
-            # `--clear` would name something no surface can show. While a loop is
-            # running `--stop` is the flag that does something, and it is the word
-            # the launch and busy notices name.
+            # An attached pane controls the owner's loop, never a local driver.
+            state = getattr(getattr(self._session, "frontend_state", None), "loop", None) or {}
             # `alert=True` for the goal row's reason: one Enter on a
             # pre-selected single match would otherwise stop a running loop,
             # where the same keystroke on the base tree only refused with
             # "a loop is already running" (round 1, UX U2).
             picker.set_choices(
                 [ArgumentChoice("--stop", "Stop the running loop", alert=True)]
-                if self._loop_running
+                if self._loop_running or state.get("status") in {"running", "judging"}
                 else []
             )
             picker.set_notice("")
@@ -57312,8 +57971,7 @@ class OperatorApp(App[None]):
             from local_operator.aida import naming as aida_naming
 
             self._system_notice(
-                f"opening {aida_naming.display_name()} requires a session-capable "
-                "launcher — see the CLI",
+                _t(_x.aida_no_launcher(name=aida_naming.display_name())),
                 "warning",
             )
             return
@@ -57332,6 +57990,7 @@ class OperatorApp(App[None]):
         """
         from local_operator.aida import ensure_session
         from local_operator.aida import naming as aida_naming
+        from local_operator.aida import state as aida_state
 
         # The configured display name, read ONCE for every sentence below.
         # Never raises: the default stands in when the key is unset or the
@@ -57341,15 +58000,21 @@ class OperatorApp(App[None]):
             session_id = await ensure_session()
         except Exception as error:  # noqa: BLE001 — a boot path never raises
             logger.warning("aida: ensure failed", exc_info=True)
-            self._system_notice(f"{AIDA_MARKER} could not reach {name}: {error}", "warning")
+            self._system_notice(
+                _t(_x.aida_ensure_failed(marker=AIDA_MARKER, name=name, error=str(error))),
+                "warning",
+            )
             return
         if session_id is None:
-            notice(f"{AIDA_MARKER} {name} is disabled on this install (aida.enabled is false).")
+            if aida_state.env_disabled():
+                notice(_t(_x.aida_disabled_env(marker=AIDA_MARKER, name=name)), "warning")
+            else:
+                notice(_t(_x.aida_disabled_config(marker=AIDA_MARKER, name=name)), "warning")
             return
         if self._conversation_id() == session_id:
             if text:
                 self._submit_command_prompt(text, attachments)
-            else:
+            elif not await self._aida_retry_greeting_in_place(session_id, name):
                 notice(f"{AIDA_MARKER} This conversation is {name}'s — already open.")
             return
         if text:
@@ -57410,8 +58075,12 @@ class OperatorApp(App[None]):
         run (a sessions scan plus hosting resolution), off the loop; an install
         with conversations is marked ``skipped`` by that scan's caller
         (``cadence_allowed``) so it never pays this again. Best-effort: every
-        failure boots exactly as before.
+        failure boots exactly as before. Explicit launch targets
+        (``--temporary``, ``--agent``, ``--team``, ``--resume``) are never
+        hijacked.
         """
+        if self._temporary_pending is not None or self._explicit_target:
+            return False
         # ORDER, NOT RACE — and this is what removes the park. Two attended
         # armers exist at boot: the launch hook's task (`tui/__init__.py`'s
         # `_aida_boot_ensure`, scheduled as a task at launch) and this route.
@@ -57453,6 +58122,87 @@ class OperatorApp(App[None]):
         # return value is how it tells this route's rebind from a `/resume`'s.
         return await self._open_aida_first_run(self._notice)
 
+    def _announce_aida_waking_outcome(self, outcome: str, name: str) -> None:
+        """Paint the single-line waking status/warning splash with a state-carrying toast."""
+        if outcome == "paused":
+            self._announce_on_splash(
+                _t(_x.aida_waking_paused(name=name)),
+                "warning",
+                headline=_t(_x.aida_waking_paused_headline(name=name)),
+            )
+        elif outcome == "no-provider":
+            self._announce_on_splash(
+                _t(_x.aida_waking_no_provider(name=name)),
+                "warning",
+                headline=_t(_x.aida_waking_no_provider_headline(name=name)),
+            )
+        elif outcome in ("failed", "busy"):
+            self._announce_on_splash(
+                _t(_x.aida_waking_retry(name=name)),
+                "warning",
+                headline=_t(_x.aida_waking_failed_headline(name=name)),
+            )
+        else:
+            self._announce_on_splash(
+                _t(_x.aida_waking_splash(name=name)),
+                "info",
+                headline=_t(_x.aida_waking_headline(name=name)),
+            )
+
+    async def _aida_retry_greeting_in_place(self, session_id: str, name: str) -> bool:
+        """Retry an unsettled or failed greeting when ``/aida`` runs in her open session.
+
+        Returns ``True`` when the command acted on a pending/failed greeting
+        (so the caller should not print the generic "already open" receipt).
+        """
+        if self._turn_open:
+            return False
+        try:
+            from local_operator.aida import onboarding
+            from local_operator.paths import config_dir
+
+            root = config_dir()
+            record = onboarding.greeting_record(root)
+            state = record.get("state")
+            failed = record.get("failed_at") is not None
+            if not failed and state not in (
+                onboarding.GREETING_OWED,
+                onboarding.GREETING_REQUESTED,
+                onboarding.GREETING_ARMED,
+            ):
+                return False
+            try:
+                outcome = await onboarding.greet(root, session_id, surface=onboarding.SURFACE_TUI)
+            except Exception:  # noqa: BLE001
+                logger.warning("aida: in-place greeting retry failed", exc_info=True)
+                outcome = "failed"
+            if outcome in ("skipped", "disabled"):
+                return False
+            if outcome in ("paused", "no-provider", "failed", "busy"):
+                self._announce_aida_waking_outcome(outcome, name)
+                return True
+            session = self._session
+            if session is not None:
+                # Reconcile immediately when this TUI owns the live Session in-process.
+                # Attached viewers have no local Session (nor an ``aida_attended`` hook);
+                # ``onboarding.greet`` already updated ``onboarding.json``, which the
+                # owning runtime's ``ServingSessionHandle.tick_aida_triggers`` picks up.
+                reconcile: Any = getattr(session, "_aida_reconcile_now", None)
+                if callable(reconcile):
+                    try:
+                        result = reconcile()
+                        if isinstance(result, Awaitable):
+                            await result
+                    except Exception:  # noqa: BLE001
+                        logger.debug("aida: in-place reconcile failed", exc_info=True)
+                self._maybe_start_aida_waking_indicator(session)
+            else:
+                self._announce_aida_waking_outcome(outcome, name)
+            return True
+        except Exception:  # noqa: BLE001 — never fail /aida open
+            logger.debug("aida: in-place greeting retry check failed", exc_info=True)
+            return False
+
     async def _open_aida_first_run(self, notice: NoticeFn) -> bool:
         """R26: on a fresh install, bind the post-setup rebuild to her session.
 
@@ -57472,6 +58222,8 @@ class OperatorApp(App[None]):
         from local_operator.aida import onboarding
         from local_operator.paths import config_dir
 
+        if self._temporary_pending is not None or self._explicit_target:
+            return False
         if self._resume_factory is None:
             return False
         try:
@@ -57489,20 +58241,152 @@ class OperatorApp(App[None]):
         if not session_id:
             return False
         try:
-            # Best-effort: "paused"/"owner"/"no-provider" leave the greeting
-            # owed (it re-arms on the next resume/reconcile), and a failed arm
-            # must not cost the first conversation itself.
-            # ``surface`` is what makes this an ATTENDED request: the TUI is
-            # the person's own window, so this is one of the two places the
-            # ledger may leave ``owed`` (audit A1).
-            await onboarding.greet(root, session_id, surface=onboarding.SURFACE_TUI)
+            # Best-effort: "paused"/"owner"/"no-provider"/"busy" leave the
+            # greeting retryable, and a failed arm must not cost the first
+            # conversation itself. ``surface`` marks this an ATTENDED request.
+            outcome = await onboarding.greet(root, session_id, surface=onboarding.SURFACE_TUI)
         except Exception:  # noqa: BLE001
             logger.warning("aida: first-run greet failed", exc_info=True)
+            outcome = "failed"
+        self._aida_first_run_outcome = (session_id, outcome)
+        self._aida_last_first_run_outcome = outcome
         self._session_factory = lambda: self._resume_factory(session_id)  # type: ignore[misc]
         from local_operator.aida import naming as aida_naming
 
-        notice(f"{AIDA_MARKER} opening {aida_naming.display_name()}, your chief of staff…")
+        name = aida_naming.display_name()
+        # Do not collapse the splash with an ordinary transcript notice before
+        # adoption: `_maybe_start_aida_waking_indicator` paints the waking
+        # status and animated working line once her session adopts.
+        self._announce_aida_waking_outcome(outcome, name)
         return True
+
+    def _stop_aida_waking_indicator(self) -> None:
+        """Clear the pre-turn Aida waking indicator state and stop its watchdog."""
+        self._aida_waking_greeting = False
+        self._aida_waking_deadline = 0.0
+        timer = self._aida_waking_timer
+        self._aida_waking_timer = None
+        if timer is not None:
+            try:
+                timer.stop()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _maybe_start_aida_waking_indicator(self, session: Any) -> None:
+        """Show live waking activity when landing in Aida's pending first-run chat.
+
+        Bridges the brief gap between adopting Aida's fresh conversation and the
+        first ``TurnStarted`` event emitted by the hidden ``aida-greeting`` wake,
+        so the user immediately sees she is working rather than staring at an
+        apparently idle screen.
+        """
+        self._stop_aida_waking_indicator()
+        sid = str(getattr(session, "session_id", "") or "")
+        if not sid:
+            return
+        try:
+            from local_operator.aida import naming as aida_naming
+            from local_operator.aida import onboarding
+            from local_operator.aida import proactive as aida_proactive
+            from local_operator.aida import state as aida_state
+            from local_operator.paths import config_dir
+
+            root = config_dir()
+            if not aida_state.is_aida_session(root, sid):
+                return
+            name = aida_naming.display_name()
+            prior = self._aida_first_run_outcome
+            outcome: str | None = None
+            if prior is not None and prior[0] == sid:
+                outcome = prior[1]
+                self._aida_first_run_outcome = None
+            if outcome in ("paused", "no-provider", "failed", "busy"):
+                self._announce_aida_waking_outcome(outcome, name)
+                return
+            if self._turn_open or aida_proactive.policy(root).paused:
+                return
+            history_fn: Any = getattr(session, "history", None)
+            if callable(history_fn):
+                try:
+                    # Only skip when the operator already sent a user turn; a
+                    # failed greeting attempt can leave an error/empty assistant
+                    # row that must not suppress retrying the waking indicator.
+                    rows: Any = history_fn() or ()
+                    if any(getattr(msg, "role", None) == "user" for msg in rows):
+                        return
+                except Exception:  # noqa: BLE001
+                    pass
+            record = onboarding.greeting_record(root)
+            state = record.get("state")
+            if state not in (onboarding.GREETING_REQUESTED, onboarding.GREETING_ARMED):
+                return
+            if record.get("failed_at") is not None:
+                reason = str(record.get("last_error") or "provider error")
+                self._system_notice(
+                    _t(_x.aida_waking_failed_notice(name=name, reason=reason)), "warning"
+                )
+                self._announce_aida_waking_outcome("failed", name)
+                return
+            self._aida_waking_greeting = True
+            self._aida_waking_deadline = time.monotonic() + 30.0
+            self._working_fallback = _t(_x.aida_waking_activity(name=name))
+            self._start_working_block(ends_empty_state=False)
+            if self._status is not None:
+                self._status.update(streaming=True)
+            self._announce_aida_waking_outcome("greeted", name)
+            self._aida_waking_timer = self.set_interval(1.0, self._poll_aida_waking_state)
+        except Exception:  # noqa: BLE001 — indicator is best-effort
+            logger.debug("aida: could not start waking indicator", exc_info=True)
+
+    def _poll_aida_waking_state(self) -> None:
+        """Bounded watchdog so the waking spinner never hangs on silent failure."""
+        if not self._aida_waking_greeting:
+            self._stop_aida_waking_indicator()
+            return
+        if self._turn_open:
+            self._stop_aida_waking_indicator()
+            return
+        try:
+            from local_operator.aida import naming as aida_naming
+            from local_operator.aida import onboarding
+            from local_operator.aida import proactive as aida_proactive
+            from local_operator.paths import config_dir
+
+            root = config_dir()
+            name = aida_naming.display_name()
+            record = onboarding.greeting_record(root)
+            state = record.get("state")
+            failed_at = record.get("failed_at")
+            if failed_at is not None:
+                reason = str(record.get("last_error") or "provider error")
+                self._stop_aida_waking_indicator()
+                self._dismiss_working_block()
+                if self._status is not None:
+                    self._status.update(streaming=False)
+                # Emit the unbounded failure detail ONCE in a wrapped transcript
+                # NoticeBlock and keep the single-line splash concise (<=74 cells).
+                self._system_notice(
+                    _t(_x.aida_waking_failed_notice(name=name, reason=reason)), "warning"
+                )
+                self._announce_aida_waking_outcome("failed", name)
+                return
+            if aida_proactive.policy(root).paused or state in (
+                onboarding.GREETING_DELIVERED,
+                onboarding.GREETING_SKIPPED,
+            ):
+                self._stop_aida_waking_indicator()
+                self._dismiss_working_block()
+                if self._status is not None:
+                    self._status.update(streaming=False)
+                return
+            if self._aida_waking_deadline and time.monotonic() >= self._aida_waking_deadline:
+                self._stop_aida_waking_indicator()
+                self._dismiss_working_block()
+                if self._status is not None:
+                    self._status.update(streaming=False)
+                self._announce_aida_waking_outcome("failed", name)
+        except Exception:  # noqa: BLE001
+            logger.debug("aida: waking watchdog check failed", exc_info=True)
 
     def _aida_resume_targets_her(self, resume_id: str) -> bool:
         """Whether ``resume_id`` is her conversation (best-effort, False on doubt).
@@ -59059,7 +59943,7 @@ class OperatorApp(App[None]):
             # appended a blank block that retired the splash and rendered
             # nothing at all.
             if not groups:
-                self._system_notice("no providers support interactive login", "warning")
+                self._system_notice(_t(_x.login_none_available()), "warning")
                 return
             for caption, items in groups:
                 self._append_block(RichBlock(_tree_listing(items, caption)))
@@ -59071,13 +59955,13 @@ class OperatorApp(App[None]):
             self._login_status_block()
             return
         if self._providers.provider(provider) is None:
-            self._system_notice(f"unknown provider: {provider}", "warning")
+            self._system_notice(_t(_x.login_unknown_provider(provider=provider)), "warning")
             return
         definition = self._providers.provider(provider)
         if getattr(definition, "login", None) is None and not getattr(
             definition, "local_setup", False
         ):
-            self._system_notice(f"provider '{provider}' has no interactive login.", "warning")
+            self._system_notice(_t(_x.login_no_interactive(provider=provider)), "warning")
             return
         notice(
             f"configuring {definition.name}…"
@@ -59144,7 +60028,7 @@ class OperatorApp(App[None]):
         try:
             lines = format_logins(self._providers.auth_store, self._providers.config_dir)
         except Exception as error:  # noqa: BLE001 - a status read must not take the app down
-            self._system_notice(f"login status unavailable: {error}", "error")
+            self._system_notice(_t(_x.login_status_unavailable(error=str(error))), "error")
             return
         text = Text()
         for line in lines:
@@ -60758,7 +61642,9 @@ class OperatorApp(App[None]):
         except Exception:  # noqa: BLE001 — an unreadable state is assumed busy
             return False
 
-    async def _offer_phone_access(self, notice: Callable[..., Awaitable[None]]) -> None:
+    async def _offer_phone_access(
+        self, notice: Callable[..., Awaitable[None]], *, ends_empty_state: bool = True
+    ) -> None:
         """One line after a Radient sign-in on a machine with NO phone access.
 
         WHY: teammates signed in and never learned the phone app needed one more
@@ -60784,7 +61670,8 @@ class OperatorApp(App[None]):
             self._append_block(
                 NoticeBlock(
                     tr("mobile.setup")(_ms_keys.login_offer()), "note", accent="/mobile enable"
-                )
+                ),
+                ends_empty_state=ends_empty_state,
             )
         except Exception:  # noqa: BLE001 — an offer must not fail a completed sign-in
             logger.debug("phone access offer skipped", exc_info=True)
@@ -60845,7 +61732,12 @@ class OperatorApp(App[None]):
             self._providers.set_login_callbacks(self._login_callbacks)
             message = await self._providers.login(provider, signal=signal)
             await notice(message, "success")
-            if provider == "radient":
+            # When exiting setup state, `_boot_after_setup()` -> `_reload_session()`
+            # clears the transcript; defer the one-time phone access offer until
+            # after the reload so it isn't wiped immediately and its latch isn't
+            # spent unseen.
+            defer_phone_offer = provider == "radient" and self._setup_state
+            if provider == "radient" and not defer_phone_offer:
                 await self._offer_phone_access(notice)
             # Make the fresh login usable as the boot default when nothing is
             # configured yet: set hosting to this provider and model_name to its
@@ -60905,21 +61797,29 @@ class OperatorApp(App[None]):
                 if self._on_config_changed is not None:
                     self._on_config_changed()
                 receipt = self._connected_receipt(provider)
+                self._aida_last_first_run_outcome = None
                 # R26: a fresh install's first conversation is hers; every
                 # other install rebuilds exactly as before.
                 await self._boot_after_setup()
                 # THE RECEIPT GOES ON THE SPLASH, AFTER THE REBUILD (design round
-                # 1, D8). Appended to the transcript BEFORE it, the line was
-                # replaced before it could be read: the rebuild swaps the
-                # session and the transcript is a projection of the new one, so
-                # the receipt described a conversation that no longer existed on
-                # screen — measured, and a splash row set before the rebuild did
-                # not survive it either. It cannot go in the NEW transcript now:
-                # her greeting must be the first row a person sees. The splash
-                # is the empty-state surface, so the receipt stays there —
-                # naming who is connected and what opens next — until her
-                # message retires it.
-                self._announce_on_splash(receipt, "success", headline="Connected")
+                # 1, D8). If first-run greeting failed/paused, keep the warning
+                # splash intact so the actionable CTA isn't overwritten; when
+                # Aida is actively waking, keep the waking headline alongside
+                # the connected receipt and animated working line.
+                if self._aida_last_first_run_outcome not in (
+                    "paused",
+                    "no-provider",
+                    "failed",
+                    "busy",
+                ):
+                    headline = "Connected"
+                    if self._aida_waking_greeting:
+                        from local_operator.aida import naming as aida_naming
+
+                        headline = _t(_x.aida_waking_headline(name=aida_naming.display_name()))
+                    self._announce_on_splash(receipt, "success", headline=headline)
+                if defer_phone_offer:
+                    await self._offer_phone_access(notice, ends_empty_state=False)
             elif getattr(self._providers.provider(provider), "local_setup", False):
                 if self._on_config_changed is not None:
                     self._on_config_changed()
@@ -60984,8 +61884,17 @@ class OperatorApp(App[None]):
                 "warning",
             )
         except Exception as error:
-            local = getattr(self._providers.provider(provider), "local_setup", False)
-            await notice(f"{'setup' if local else 'login'} failed: {error}", "error")
+            if getattr(error, "has_cta", False):
+                msg = str(error)
+            else:
+                local = getattr(self._providers.provider(provider), "local_setup", False)
+                err_text = str(error).rstrip(".")
+                msg = (
+                    _t(_x.login_local_setup_failed_cta(error=err_text, provider=provider))
+                    if local
+                    else _t(_x.login_failed_cta(error=err_text, provider=provider))
+                )
+            await notice(msg, "error")
         finally:
             self._login_lock.release()
             # Cleared unconditionally and alongside the lock: a stale signal
@@ -61005,7 +61914,7 @@ class OperatorApp(App[None]):
             )
             return
         if not arg:
-            self._system_notice("usage: /logout <provider>", "warning")
+            self._system_notice(_t(_x.logout_usage()), "warning")
             return
         provider = arg.lower()
         self.run_worker(self._logout_worker(provider), thread=False, group="login")
@@ -61019,7 +61928,7 @@ class OperatorApp(App[None]):
             message = await self._providers.logout(provider)
             notice(message)
         except Exception as error:
-            notice(f"logout failed: {error}", "error")
+            notice(_t(_x.logout_failed(error=str(error))), "error")
 
     def _help_block(self) -> RichBlock:
         """Two-column help with a gutter wider than every command name."""
@@ -61991,6 +62900,12 @@ class OperatorApp(App[None]):
         command = primary_slash_name(command)
         if command == "context":
             return self._context_slash_result(SlashResult)
+        if command.startswith("goal-"):
+            # Desktop can be attached to a terminal-owned session, too. Never
+            # mutate a viewer facade or offer these verbs in the slash picker.
+            from local_operator.session.goal import goal_control_result
+
+            return goal_control_result(self._goal_record(), command, args)
         if command == "goal":
             return self._goal_slash_result(args, SlashResult)
         if command == "rename":
@@ -62575,12 +63490,7 @@ class OperatorApp(App[None]):
         if wanted == current:
             # Word for word the sibling site above, including its cell budget: the
             # two surfaces exist so one command gets one answer whatever renders it.
-            # Same conditional as the sibling: only a DIFFERENT held choice is
-            # replaced; with nothing held this is a true no-op and must not arm
-            # a switch-following preference (review round 1, M3 / B2).
-            held = getattr(session, "chosen_effort", None)
-            if held and held != wanted:
-                self._apply_effort(wanted)
+            self._reassert_effort(spec, wanted)
             return SlashResult(
                 kind="notice",
                 text=f"reasoning effort: already {wanted} — /effort auto restores the default",
@@ -63029,10 +63939,7 @@ class OperatorApp(App[None]):
         # label — same reason as in ``_cmd_model``: a ``AttachedSession`` applies
         # ``set_model`` asynchronously and its label follows the owner's sync.
         new_label = f"{spec.provider}/{spec.model_id}"
-        session.set_model(
-            self._spec_with_chosen_fast_mode(self._spec_with_chosen_effort(spec)),
-            explicit=True,
-        )
+        self._switch_model_with_chosen_effort(session, spec)
         self._probe_quota_after_switch(session)
         self._effort_refusal_shown = None
         self._warm_usage_background()
@@ -63055,93 +63962,16 @@ class OperatorApp(App[None]):
         return SlashResult(kind="notice", text=text, style="info")
 
     def _loop_slash_result(self, arg: str, SlashResult: Any) -> Any:
-        """The routed ``/loop``: start/stop the owner's goal loop for real.
+        """Run the same parser and single owner worker as a local submission."""
+        receipt = None
 
-        The loop drives provider turns through the session, which lives here;
-        a follower-local loop would either drive nothing (its own facade has
-        no loop worker worth running — each iteration's prompt must cross the
-        socket anyway) or double-drive the session. The stop and validation
-        branches mirror ``_cmd_loop`` in SUBSTANCE but not word for word: this
-        handler runs on the AUTHORITATIVE host
-        (``OperatorApp.run_slash_authoritative``), so its ``_loop_running`` IS
-        the loop's own terminal-local state — nothing about it crosses a
-        process boundary, so the receipt may name what the loop is doing. The
-        local path cannot: there the flag belongs to whichever terminal asked
-        (see ``_cmd_loop``'s stop branch). Only the transport of the receipt
-        differs for the branches that DO agree — the launch and validation
-        notices.
-        """
-        session = self._session
-        # Strip ONCE, as `_goal_slash_result` does: the flags below are matched as
-        # the WHOLE argument, and a routed control frame carries the CLIENT's
-        # string verbatim — so `/loop --stop ` with a trailing space used to fall
-        # through to the count parser and report a bad count while the loop kept
-        # running (round 1, reviewer MAJOR-2; the same fix in `serving.py`).
-        arg = arg.strip()
-        if arg.lower() in LOOP_STOP_ARGS or arg.lower() in LOOP_CLEAR_ARGS:
-            clearing = arg.lower() in LOOP_CLEAR_ARGS
-            if self._loop_running:
-                # `--clear` here means what it means in the local handler: this
-                # host IS the loop's own terminal whenever it is the one running
-                # it, so there is no published snapshot to distinguish a clear
-                # from a stop — and no reason to teach a flag that only refuses.
-                self._loop_cancelled = True
-                return SlashResult(
-                    kind="notice",
-                    text=(
-                        "loop cleared — stopping after the current turn"
-                        if clearing
-                        else "loop will stop after the current turn"
-                    ),
-                    style="info",
-                )
-            return SlashResult(
-                kind="notice",
-                text="nothing to clear — no loop is running" if clearing else "no loop is running",
-                style="info",
-            )
-        refusal = unknown_flag_refusal("loop", arg)
-        if refusal is not None:
-            return SlashResult(kind="notice", text=refusal, style="warning")
-        if session is None:
-            return SlashResult(kind="notice", text="session is still starting…", style="warning")
-        if self._loop_running:
-            return SlashResult(
-                kind="notice",
-                text="a loop is already running — /loop --stop to cancel",
-                style="warning",
-            )
-        if not getattr(session, "goal", ""):
-            return SlashResult(
-                kind="notice", text="set a goal first: /goal <text>", style="warning"
-            )
-        iterations = DEFAULT_LOOP_ITERATIONS
-        if arg:
-            try:
-                iterations = int(arg)
-            except ValueError:
-                return SlashResult(
-                    kind="notice",
-                    text=f"usage: /loop [n] (1..{MAX_LOOP_ITERATIONS})",
-                    style="warning",
-                )
-        if iterations < 1 or iterations > MAX_LOOP_ITERATIONS:
-            return SlashResult(
-                kind="notice",
-                text=f"iterations must be between 1 and {MAX_LOOP_ITERATIONS}",
-                style="warning",
-            )
-        self._loop_cancelled = False
-        self.run_worker(
-            self._loop_worker(iterations, self._interaction),
-            thread=False,
-            group=self._interaction.worker_group("loop"),
-        )
-        return SlashResult(
-            kind="notice",
-            text=f"looping toward the goal ({iterations} iteration(s)) — /loop --stop to cancel",
-            style="info",
-        )
+        def capture(body: str, kind: NoticeKind = "info") -> None:
+            nonlocal receipt
+            receipt = SlashResult(kind="notice", text=body, style=kind)
+
+        self._cmd_loop(arg, capture, routed=True)
+        assert receipt is not None
+        return receipt
 
     def _compact_slash_result(self, SlashResult: Any) -> Any:
         """The routed ``/compact``: kick the owner's real pass, honestly.
@@ -64142,9 +64972,18 @@ class OperatorApp(App[None]):
         # change and was silently never announced. A turn boundary is the one
         # point at which no question can still be outstanding.
         self._waiting_kind = None
-        # D25: the ONE aggregate working line appears for the turn.
+        # D25: the ONE aggregate working line appears for the turn. If Aida's
+        # pre-turn waking indicator is already mounted, retire the empty-state
+        # splash and transition that line seamlessly into "thinking".
+        was_waking = self._aida_waking_greeting
+        if was_waking:
+            self._stop_aida_waking_indicator()
         self._working_fallback = DEFAULT_ACTIVITY
-        self._start_working_block()
+        if was_waking and self._working_block is not None:
+            self._set_welcome_visible(False)
+            self._refresh_working_activity()
+        else:
+            self._start_working_block()
 
     def on_turn_ended(self, message: TurnEnded) -> None:
         assert self._status is not None
@@ -64965,6 +65804,7 @@ class OperatorApp(App[None]):
         The one exit for every way a turn can finish — completed, failed, or
         aborted — because they all arrive as the same ``agent_end``.
         """
+        self._stop_aida_waking_indicator()
         if self._working_block is not None:
             self._working_block.stop()
             self._transcript_view().remove_block(self._working_block)
@@ -65642,6 +66482,8 @@ class OperatorApp(App[None]):
             # announcement is the successor running the message, which is the
             # end of the state the marker asserted (design round 1, D2).
             self._settle_queued_prompt(message.message_id)
+            # Only the durable echo can confirm the eagerly painted prompt.
+            self._refresh_fork_point(message.message_id)
             return  # our own echo — the row is already painted
         # HARNESS CHROME — the harness minted this row, no person typed it, and
         # the transcript records it while NO surface paints it. Placed after the
@@ -65665,6 +66507,7 @@ class OperatorApp(App[None]):
         block.navigation_anchor_id = message.message_id
         self._append_block(block)
         self._append_image_blocks(list(message.images))
+        self._refresh_fork_point(message.message_id)
 
     @staticmethod
     def _echo_message_id(prompt: Callable[..., Any]) -> str:
@@ -65967,6 +66810,9 @@ class OperatorApp(App[None]):
         # gap on whatever fell into the removed block's place.
         if self._narration_hidden() and narration:
             self._transcript_view().remove_block(block)
+        elif message.replies and not narration:
+            block.replies = tuple(ReplySheet(payload) for payload in message.replies)
+            self._sync_inline_replies()
         # The prose is settled, so "responding…" is over: whatever the turn does
         # next — another model call, a tool batch — the line must stop claiming
         # text is still arriving.
@@ -66020,6 +66866,8 @@ class OperatorApp(App[None]):
             # newest message every time the owner socket reconnected.
             following = self._transcript_view().is_following_tail
             self._project_settled_rows(message.messages, follow=following)
+        if not self._interaction.fork_point_id:
+            self._refresh_fork_point()
 
     def on_context_usage_reported(self, message: ContextUsageReported) -> None:
         """Move the context reading AND the cost DURING a turn, not only at its end.
@@ -66669,7 +67517,14 @@ class OperatorApp(App[None]):
             _splash_toast_headline(text, headline), duration_ms=duration, owner=SPLASH_NOTICE
         )
 
-    def _mark_prompt_queued(self, source: SessionInteraction, message_id: str, text: str) -> None:
+    def _mark_prompt_queued(
+        self,
+        source: SessionInteraction,
+        message_id: str,
+        text: str,
+        *,
+        reply: _ReplyDraft | None = None,
+    ) -> None:
         """Record a prompt the runtime QUEUED for its successor, and mark its row.
 
         The third outcome beside "admitted" and "refused", and the one the
@@ -66691,7 +67546,9 @@ class OperatorApp(App[None]):
         """
         if not message_id:
             return
-        source.turn.queued_prompts[message_id] = _QueuedPrompt(command_id=message_id, text=text)
+        source.turn.queued_prompts[message_id] = _QueuedPrompt(
+            command_id=message_id, text=text, reply=reply
+        )
         self._refresh_queued_offers(source)
 
     def _settle_queued_prompt(self, message_id: str) -> None:
@@ -66843,6 +67700,35 @@ class OperatorApp(App[None]):
         mine = set(source.turn.queued_prompts)
         return [row for row in rows if str(getattr(row, "command_id", "") or "") not in mine]
 
+    def _refresh_fork_point(self, message_id: str = "") -> None:
+        """Resolve a journal-backed divider without blocking paint or changing history."""
+        source = self._interaction
+        if getattr(source.session, "runtime_locality", "") == "another-machine":
+            return  # A local directory with the same id would not be this journal.
+        directory = self._session_directory(source)
+        if directory is None:
+            return
+
+        def mark(anchor: str) -> None:
+            block = self._user_block_for_message(anchor)
+            if block is not None:
+                block.mark_fork_point()
+
+        if source.fork_point_id:
+            if not message_id or message_id == source.fork_point_id:
+                mark(source.fork_point_id)
+            return
+
+        async def resolve() -> None:
+            from local_operator.session.fork_point import fork_point_id
+
+            anchor = await asyncio.to_thread(fork_point_id, directory)
+            if anchor and self._is_current(source):
+                source.fork_point_id = anchor
+                mark(anchor)
+
+        self.run_worker(resolve(), group="fork-point", exit_on_error=False)
+
     def _user_block_for_message(self, message_id: str) -> UserBlock | None:
         """The user row this surface painted for ``message_id``, if it is up.
 
@@ -66945,7 +67831,10 @@ class OperatorApp(App[None]):
             or self._aside_is_open()
         ):
             del source.turn.queued_prompts[message_id]
-            self._restore_unsent_for(source, queued.text, None)
+            if queued.reply is not None:
+                self._return_inline_reply(source, queued.reply, focus=False)
+            else:
+                self._restore_unsent_for(source, queued.text, None)
             return "withdrawn"
         if not withdrawn:
             self._replace_stop_notice(QUEUED_PROMPT_MISSED_NOTICE, "warning")
@@ -66961,9 +67850,12 @@ class OperatorApp(App[None]):
         # same reasoning as the steer recall's `_consume_user_echo` call, by the
         # same id.
         self._consume_user_echo(queued.text, message_id=queued.command_id)
-        self._load_editor_draft(SessionDraft(text=queued.text))
+        if queued.reply is not None:
+            self._return_inline_reply(source, queued.reply, focus=True)
+        else:
+            self._load_editor_draft(SessionDraft(text=queued.text))
+            self._editor().focus()
         self._replace_stop_notice(QUEUED_PROMPT_TAKEN_BACK_NOTICE, "note")
-        self._editor().focus()
         return "withdrawn"
 
     def _recall_queued_steers(self) -> None:
@@ -67103,7 +67995,7 @@ class OperatorApp(App[None]):
             return
         if entry is None:
             return
-        message, user_block, image_blocks, notice, attachments = entry
+        message, user_block, image_blocks, notice, attachments, reply = entry
         editor = self._editor()
         if self._aside_is_open():
             # The composer is the aside's while the card is up; Enter would
@@ -67150,19 +68042,22 @@ class OperatorApp(App[None]):
         # SENT text, and taking the wrong one for either leaves a stale entry
         # that swallows the resend.
         sent_text = message.text
-        # The steer recorded itself in prompt history on submit; the recall
-        # UNSENT it, so Up-arrow must not offer the line the composer already
-        # holds as a past prompt.
-        editor.forget_prompt(text)
-        editor.load_text(text)
-        # AFTER `load_text`: adoption re-keys onto the markers now in the
-        # buffer, so the text has to be there first (same order `_close_aside`
-        # restores a stashed draft in).
-        editor.adopt_attachments(attachments)
-        # The cursor lands at the END, not the start: the resend gesture is
-        # "edit, then Enter", and the end is where an edit appends. History
-        # navigation uses the same landing (`_navigate_history`).
-        editor.move_cursor(editor._end_of_buffer())
+        if reply is not None:
+            # Never let an intervening gate, detached card or session change
+            # turn a literal reply into an ordinary (executable) draft.
+            if not self._can_reply_inline() or not any(
+                isinstance(block, AssistantBlock) and reply.sheet in block.replies
+                for block in self._transcript_view().blocks()
+            ):
+                return
+            self._return_inline_reply(self._interaction, reply, focus=True)
+        else:
+            # Only a typed steer was recorded in Editor history. Restore the
+            # text before its markers; the caret lands at the end for editing.
+            editor.forget_prompt(text)
+            editor.load_text(text)
+            editor.adopt_attachments(attachments)
+            editor.move_cursor(editor._end_of_buffer())
         # Only now is the recall irreversible: the composer holds the text.
         if not session.recall_steering(message):
             # REACHABLE, and no longer merely defensive. That claim held while
@@ -67231,7 +68126,8 @@ class OperatorApp(App[None]):
         # their text: the fact that made them joined has just been removed from
         # the queue. Derived, so the revert cannot be forgotten here.
         self._refresh_busy_receipts()
-        editor.focus()
+        if reply is None:
+            editor.focus()
 
     def _on_recall_rejected(self, session: Any, command_id: str) -> None:
         """The owner did not honour a recall this app already committed.
@@ -67359,7 +68255,7 @@ class OperatorApp(App[None]):
             # the composer has the text. Nothing to correct.
             logger.debug("no held steer row for undeliverable message %s", command_id)
             return
-        message, user_block, image_blocks, notice, attachments = entry
+        message, user_block, image_blocks, notice, attachments, reply = entry
         self._held_steer_blocks.remove(entry)
         transcript = self._transcript_view()
         # ORDER MATTERS: the echo entry goes first, exactly as in
@@ -67389,12 +68285,15 @@ class OperatorApp(App[None]):
         # the transcript's image blocks, which are a downscaled copy: a resent
         # picture must be the one the user attached.
         text = user_block.text()
-        self._restore_unsent_for(
-            source,
-            text,
-            None,
-            accepted=SessionDraft(text=text, attachments=dict(attachments)),
-        )
+        if reply is not None:
+            self._return_inline_reply(source, reply, focus=False)
+        else:
+            self._restore_unsent_for(
+                source,
+                text,
+                None,
+                accepted=SessionDraft(text=text, attachments=dict(attachments)),
+            )
         self._notice_unsent_runtime(source)
 
     def _settle_queued_steer_notices_unsent(self) -> None:
@@ -68869,8 +69768,8 @@ def _read_stored_frontend_state(directory: Path, session_id: str) -> Any | None:
 
     THE FORK RULE IS THE RUNTIME'S, applied verbatim: a forked transcript
     carries the PARENT's rows, and the runtime's own restore keeps their
-    durable facts (model, cost, title, cwd …) while re-stamping identity and
-    dropping the parent's children (``_inherited_identity_fixups``). The bound
+    durable facts (model, title, cwd …) while re-stamping identity and
+    dropping the parent's children and charges (``_inherited_identity_fixups``). The bound
     frame therefore paints those same facts, so the last-known frame must too —
     rejecting the row would make the bind a reflow for unchanged data. Never
     raises: this is a first-frame nicety and must not be able to fail an open.
@@ -68881,16 +69780,21 @@ def _read_stored_frontend_state(directory: Path, session_id: str) -> Any | None:
             FrontendSessionState,
             _inherited_identity_fixups,
         )
+        from local_operator.session.spend import owns_total, spend_boundary
         from local_operator.session.transcript import find_row_for_custom_type
 
         located = find_row_for_custom_type(directory, FRONTEND_CHECKPOINT_CUSTOM_TYPE)
         if located is None:
             return None
-        payload = (located[1].payload.get("details") or {}).get("state")
+        details = located[1].payload.get("details") or {}
+        payload = details.get("state")
         if not isinstance(payload, dict):
             return None
         state = FrontendSessionState.model_validate(payload)
-        return state.model_copy(update=_inherited_identity_fixups(state, session_id))
+        reset = not owns_total(details, session_id, spend_boundary(directory))
+        return state.model_copy(
+            update=_inherited_identity_fixups(state, session_id, reset_usage=reset)
+        )
     except Exception:  # noqa: BLE001 — a cosmetic read must never fail an open
         logger.debug("stored frontend state unreadable for %s", session_id, exc_info=True)
         return None

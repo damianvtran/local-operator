@@ -11,6 +11,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -175,10 +176,20 @@ class _BrowserSimulator:
         self._threads.clear()
 
 
+@pytest.mark.parametrize("schema", [1, 2])
 def test_loopback_pkce_enroll_end_to_end_google_and_authority_verification(
-    config_dir: Path, monkeypatch: pytest.MonkeyPatch
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch, schema: int
 ) -> None:
     """Real local loopback OIDC + PKCE S256 + HPKE enrol_submit + device-signed enrol_status."""
+
+    directory = config_dir / "vault"
+    hwm_path = directory / trust.HWM_NAME
+    sidecar = directory / eligibility.ENROLLMENT_NAME
+    if schema == 2:
+        # Test-only installation of a committed, forgotten Gen 2 device.
+        trust.check_and_advance_hwm(config_dir, generation=2, krl_epoch=1, floor_serial=1)
+        state = json.loads(hwm_path.read_text(encoding="utf-8"))
+        hwm_path.write_text(json.dumps(dict(state, schema=2, enrollment=None)), encoding="utf-8")
 
     auth = FixtureAuthority()
     bootstrap = auth.make_bootstrap()
@@ -335,6 +346,18 @@ def test_loopback_pkce_enroll_end_to_end_google_and_authority_verification(
         assert enr.ae == 1
         assert enr.row_rev == 1
         assert enr.claimed_bridge_hint == "bep_Hint_99"
+        hwm = json.loads(hwm_path.read_bytes())
+        assert hwm["schema"] == schema
+        assert hwm["endpoint_row_revs"] == {EID_V2: 1}
+        assert hwm["endpoint_ae"] == {EID_V2: 1}
+        if schema == 1:
+            assert "enrollment" not in hwm
+            # This is the old writer's wire format, including its serialization.
+            expected = json.dumps(dict(asdict(enr), schema=1), indent=1, sort_keys=True)
+            assert sidecar.read_bytes() == expected.encode("utf-8")
+        else:
+            assert hwm["enrollment"] == asdict(enr)
+            assert not sidecar.exists()
         assert keys.load_seed(EID_V2, config_dir) is not None
         # Pending vei_ seed was cleaned up after activation and stale eligibility.json cleared.
         assert keys.load_seed(VEI_V2, config_dir) is None

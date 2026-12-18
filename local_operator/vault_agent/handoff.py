@@ -24,7 +24,7 @@ from cryptography.hazmat.primitives.hashes import SHA256
 from local_operator.i18n.keys import cli_vault as _v
 from local_operator.i18n.resolve import locale_direction
 from local_operator.i18n.text import active_locale, tr
-from local_operator.vault_agent import crypto, eligibility, keys
+from local_operator.vault_agent import _handoff_brand, crypto, eligibility, keys
 from local_operator.vault_agent.enroll import _LoopbackHTTPServer
 
 DOMAIN = "radient-vault-agent-handoff-v1"
@@ -68,10 +68,34 @@ _CALLBACK_JS = f"""(async () => {{
   }} catch {{ show('sync-failed'); }}
 }})();"""
 _SCRIPT_HASH = base64.b64encode(hashlib.sha256(_CALLBACK_JS.encode()).digest()).decode("ascii")
+# Only these stylesheet bytes and the embedded image need permission; keep the
+# rest of the receipt page isolated from both remote and local asset requests.
+_STYLE_HASH = base64.b64encode(hashlib.sha256(_handoff_brand.CSS.encode()).digest()).decode("ascii")
 _CSP = (
     f"default-src 'none'; script-src 'sha256-{_SCRIPT_HASH}'; connect-src 'self'; "
+    f"style-src 'sha256-{_STYLE_HASH}'; img-src data:; "
     "base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
 )
+
+_STATUS_PATHS = {
+    "pending": "M12 7v5l3 2",
+    "success": "m8 12 2.5 2.5 5.5-5.5",
+    "empty": "M8 12h8",
+    "error": "M12 8v4m0 4h.01",
+}
+
+
+def _readout(state: Literal["pending", "success", "empty", "error"], message_html: str) -> str:
+    # Shapes reinforce the state without relying on colour; only the already
+    # escaped locale message is announced when the script swaps the readout.
+    return (
+        f'<span class="readout readout--{state}">'
+        '<svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false" '
+        'fill="none" stroke="currentColor" stroke-width="2" '
+        'stroke-linecap="round" stroke-linejoin="round">'
+        f'<circle cx="12" cy="12" r="9"/><path d="{_STATUS_PATHS[state]}"/></svg>'
+        f"<span>{message_html}</span></span>"
+    )
 
 
 def _page() -> bytes:
@@ -94,11 +118,14 @@ def _page() -> bytes:
         f'<!doctype html><html lang="{html.escape(locale)}" dir="{locale_direction(locale)}">'
         '<head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
-        f"<title>{title}</title></head><body><main><h1>{title}</h1>"
-        f'<output id="receipt-status" role="status">{waiting}</output>'
-        f'<template id="sync-received">{received}</template>'
-        f'<template id="sync-empty">{empty}</template>'
-        f'<template id="sync-failed">{failed}</template>'
+        f"<title>{title}</title><style>{_handoff_brand.CSS}</style></head><body><main>"
+        f'<img src="{_handoff_brand.MARK_URI}" alt="" width="24" height="24">'
+        f"<h1>{title}</h1>"
+        '<output id="receipt-status" role="status" aria-atomic="true">'
+        f'{_readout("pending", waiting)}</output>'
+        f'<template id="sync-received">{_readout("success", received)}</template>'
+        f'<template id="sync-empty">{_readout("empty", empty)}</template>'
+        f'<template id="sync-failed">{_readout("error", failed)}</template>'
         f"</main><script>{_CALLBACK_JS}</script></body></html>"
     ).encode("utf-8")
 

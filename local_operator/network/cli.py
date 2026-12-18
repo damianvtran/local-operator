@@ -54,6 +54,7 @@ from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 from local_operator.i18n.cli_help import help_text
 from local_operator.i18n.keys import cli_group_help as _gg
+from local_operator.i18n.keys import cli_network_join as _network_join
 from local_operator.i18n.keys import cli_network_send as _network_send
 from local_operator.i18n.keys import cli_network_sessions as _network_sessions
 from local_operator.i18n.keys import wire_github as _github_strings
@@ -270,6 +271,18 @@ def add_parser(
             "No human at this device: send this device's own derived code for the "
             "inviter to compare (a person on the inviting device must still confirm)"
         ),
+    )
+    # A8.1: A POOL GRANT'S JOIN CARRIES THE PROVISIONING PLANE'S STATEMENT. The
+    # inviter admits on that statement INSTEAD of a confirmation card, so a pool
+    # joiner has no code to wait for — which is why this flag requires
+    # ``--automated``. A PATH rather than the statement itself: an argument lands in
+    # every transcript that later replays the command, the rule the invite token
+    # already follows.
+    join.add_argument(
+        "--attestation",
+        metavar="PATH",
+        default="",
+        help=help_text(_network_join.flag_attestation(), help_locale),
     )
     # THE ONE-ATTEMPT DIAGNOSTIC (F4, drill 2026-10-04). ``--explain`` runs the
     # OFFLINE preflight — token, expiry, endpoints, and (when this device holds
@@ -769,6 +782,14 @@ def add_parser(
     )
     net_sessions.add_argument(
         "--digest", action="store_true", default=None, help="with --peek: a <=10-line fold"
+    )
+    # A bounded search's continuation (#5064 review F3): the cursor a previous
+    # ``--query`` returned as ``next_scan_before`` scans the next window back.
+    net_sessions.add_argument(
+        "--scan-before",
+        default=None,
+        metavar="CURSOR",
+        help="with --peek --query: continue that search older, from its next_scan_before",
     )
     # REMAINDER, so the payload is what the user typed rather than what the
     # parser makes of it: with ``nargs="*"`` every word matching a declared
@@ -5546,6 +5567,17 @@ def _cmd_join(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
+    if str(getattr(args, "attestation", "") or "") and not bool(getattr(args, "automated", False)):
+        # THE INVITER SHOWS NO CARD TO A POOL GRANT, so a joiner waiting for one would
+        # sit until the invite expired. Requiring the automated seat keeps a
+        # mis-typed command from looking like a hang.
+        from local_operator.i18n.text import tr
+
+        print(
+            tr("cli.network_join")(_network_join.attestation_requires_automated()),
+            file=sys.stderr,
+        )
+        return 2
     if bool(getattr(args, "park", False)):
         # USAGE errors, not refusals (the guide's rc 2): each names a flag pair that
         # cannot mean one thing at the same time, and silently dropping one of the two
@@ -6313,6 +6345,53 @@ def _explain_refusal(
     )
 
 
+#: The three fields a provider's attestation statement is read into (A8.1).
+_ATTESTATION_FIELDS = ("payload_b64", "signature", "key_id")
+
+
+def _read_pool_attestation(path: str) -> dict[str, str]:
+    """The statement a pool grant's join carries, read from the file the provider wrote.
+
+    FAIL CLOSED, ALWAYS: a file that cannot be read, is not JSON, or is missing one
+    of the three fields is a refusal HERE. Omitting the block instead would reach the
+    inviter as "this joiner sent no attestation" — the same sentence an operator
+    gets for a forgotten flag — and would point the diagnosis at the wrong machine.
+
+    Only the three fields are copied: the plane's response may carry more (an
+    expiry, an account label), and everything this side does with it belongs to
+    ``remote_compute.attestation``, which reads the signed payload itself.
+    """
+    from local_operator.network.types import MeshRefusal
+
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise MeshRefusal(
+            "attestation_unreadable",
+            f"the attestation file {path} could not be read ({exc.__class__.__name__})",
+        ) from exc
+    try:
+        body = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise MeshRefusal(
+            "attestation_malformed", f"the attestation file {path} is not JSON"
+        ) from exc
+    if not isinstance(body, dict):
+        raise MeshRefusal(
+            "attestation_malformed", f"the attestation file {path} is not a JSON object"
+        )
+    frame: dict[str, str] = {}
+    for name in _ATTESTATION_FIELDS:
+        value = body.get(name)
+        if not isinstance(value, str) or not value:
+            raise MeshRefusal(
+                "attestation_malformed",
+                f"the attestation file {path} has no non-empty {name!r}",
+            )
+        frame[name] = value
+    return frame
+
+
 def _join_one(
     *,
     host: str,
@@ -6426,6 +6505,13 @@ def _join_one(
             from local_operator.network.invite import OFFER_POLICY_KEY
 
             handshake.join_block[OFFER_POLICY_KEY] = policy
+        attestation_path = str(getattr(args, "attestation", "") or "")
+        if attestation_path:
+            # A8.1: the provisioning plane's statement for THIS device's key. The
+            # inviter admits on it instead of its confirmation card, so it rides the
+            # hello — and it is bound to this handshake, because the hello is part of
+            # the transcript the auth frame signs.
+            handshake.join_block["attestation"] = _read_pool_attestation(attestation_path)
         handshake.send_hello(sock)
         reader = wire.FrameReader(sock)
         attempt.stage = "challenge"
@@ -8473,7 +8559,15 @@ def _pilot_busy_sentence(
 
 #: The ``--peek`` flags that only the owner's journal read can serve, in the
 #: tool's field names (``sessions`` op='peek').
-_PEEK_JOURNAL_FIELDS = ("head", "before_id", "around_id", "query", "regex", "digest")
+_PEEK_JOURNAL_FIELDS = (
+    "head",
+    "before_id",
+    "around_id",
+    "query",
+    "regex",
+    "digest",
+    "scan_before",
+)
 
 
 def _peek_journal_fields(args: argparse.Namespace) -> dict[str, Any]:
@@ -8510,6 +8604,7 @@ def _peek_journal_refusal(journal: dict[str, Any], steps: int | None) -> str:
         query=journal.get("query"),
         regex=bool(journal.get("regex")),
         digest=bool(journal.get("digest")),
+        scan_before=journal.get("scan_before"),
         given=frozenset(given),
     )
     refusal = peek_validation_error(request, given)
@@ -8561,6 +8656,22 @@ def _peek_journal_call(
         if not answer.get("reason"):
             return None, "that device cannot serve a journal peek"
         return None, peer_reason_words(str(answer.get("reason") or ""))
+    cursor = request.get("scan_before")
+    if isinstance(cursor, str) and cursor:
+        # A relay too old to know ``scan_before`` drops it before the owner
+        # sees it, and the owner answers the NEWEST window — the walk's first
+        # call again. A continued window always ends exactly at the cursor's
+        # offset, so any other span (or none) is that degradation; say so
+        # rather than hand back a repeat as "the next older bytes".
+        window = answer.get("window")
+        end = window.get("scan_end") if isinstance(window, dict) else None
+        if type(end) is not int or str(end) != cursor.partition(":")[0]:
+            raise MeshRefusal(
+                "peer_too_old",
+                "a relay or the owner on this route is too old to continue the "
+                "search with `scan_before` (it answered the newest window instead); "
+                "update it, or search without `scan_before`.",
+            )
     return answer, ""
 
 
@@ -15374,6 +15485,7 @@ def _cmd_mcp_credentials(args: argparse.Namespace, root: Path) -> int:
             row["note"] = ""
         rows.append(row)
         lines.append(_render_mcp_credential_row(row))
+        lines.extend(_render_other_network_pulls(row, records))
     if error:
         lines.append(f"adoption did not complete: {error}")
     if not rows:
@@ -15486,6 +15598,10 @@ def _member_repair_receipt(
     # Read the merged documents back LOCALLY: the pull wrote files, and the CLI is
     # a different process from the relay that wrote them.
     entries: dict[str, tuple[str, Any]] = {}
+    # Per network as well as first-wins: a refused PRESENT ref must be checked
+    # against the placement of the network its refusal was recorded in, not
+    # whichever network lists the key first (review round 2, R2-M1).
+    entries_by_network: dict[str, dict[str, Any]] = {}
     try:
         from local_operator.network import identity as identity_mod
         from local_operator.network import store as network_store
@@ -15495,14 +15611,42 @@ def _member_repair_receipt(
             document = PlacementDocument.load(
                 record.network_id, root, self_device=str(record.self_device_id or "")
             )
+            entries_by_network[str(record.network_id)] = dict(document.entries)
             for key, entry in document.entries.items():
                 entries.setdefault(key, (record.network_id, entry))
         self_device = str(getattr(identity, "device_id", "") or "")
     except Exception:  # noqa: BLE001 — no placement means "nothing to pull"
         self_device = ""
 
-    def _held_by_peer(key: str) -> tuple[str, Any] | None:
-        found = entries.get(key)
+    # THE NETWORK A PULL WILL ACT IN. ``credential_sync_pull`` carries only the
+    # key, and the relay's ``SyncEngine.pull_now`` (like the old-relay fallback's
+    # ``placement_for_store``) resolves ONE document with
+    # ``PlacementDocument.resolve`` and no network id — so this same call, on the
+    # same files, names the network (and so the owner) the pull dials and records
+    # into. Reused rather than re-derived so the two cannot drift.
+    pull_network = ""
+    try:
+        resolved = PlacementDocument.resolve(root, self_device=self_device)
+        pull_network = str(getattr(resolved, "network_id", "") or "") if resolved else ""
+    except Exception:  # noqa: BLE001 — unreadable placement: no refused-ref pull
+        pull_network = ""
+
+    # ONE evidence reader for the whole call (R2-n1): one network list, one
+    # ``mcp_state`` read per network, however many refs and servers.
+    evidence_reader: Any = None
+    try:
+        from local_operator.network.readiness import ref_evidence_reader
+
+        evidence_reader = ref_evidence_reader(root)
+    except Exception:  # noqa: BLE001 — no reader is no refusal to retry
+        evidence_reader = None
+
+    def _held_by_peer(key: str, network_id: str | None = None) -> tuple[str, Any] | None:
+        if network_id is None:
+            found = entries.get(key)
+        else:
+            scoped = entries_by_network.get(network_id, {}).get(key)
+            found = (network_id, scoped) if scoped is not None else None
         if found is None:
             return None
         _network_id, entry = found
@@ -15516,6 +15660,24 @@ def _member_repair_receipt(
             return None
         return found
 
+    def _ref_refused_here(ref_id: str) -> dict[str, Any] | None:
+        # The readiness reading, not a second one: same guards (placement entry,
+        # this device a holder, a peer owner, evidence naming that owner), same
+        # every-network selection and the same refusal predicate. Answers the
+        # refusal reading itself (with its LOCAL ``network_id``), or ``None``.
+        if evidence_reader is None:
+            return None
+        from local_operator.network.readiness import (
+            latest_ref_evidence,
+            ref_evidence_refused,
+        )
+
+        try:
+            evidence = latest_ref_evidence(root, ref_id, reader=evidence_reader)
+        except Exception:  # noqa: BLE001 — unreadable evidence is no refusal to retry
+            return None
+        return dict(evidence) if evidence and ref_evidence_refused(evidence) else None
+
     for server in servers:
         name = str(server.get("name") or "")
         if not name:
@@ -15526,18 +15688,62 @@ def _member_repair_receipt(
         # A server this device OWNS has nothing to pull; the owner path above
         # already handled it. The entry check below is what decides that.
 
-        # 2. REFERENCE COPIES, only for a key the local store does NOT hold and a
-        #    PEER owns. ``credential_source`` is the same read-only answer the
-        #    status rows use.
+        # 2. REFERENCE COPIES, for a key a PEER owns that the local store does NOT
+        #    hold — or holds, but whose last sync the owner REFUSED. ``credential_
+        #    source`` is the same read-only answer the status rows use.
+        #
+        #    WHY THE REFUSED-BUT-PRESENT ARM (review round 1, R1-M1): readiness
+        #    reads a present ref with a recorded owner refusal as red and names
+        #    this repair as the retry. Skipping every present ref made that remedy
+        #    a no-op, so the row could never clear. The pull is ``pull_now``,
+        #    which records ``synced`` on ``applied``/``in_sync`` — the record that
+        #    clears the refusal. ONLY a refusal triggers it, by readiness's own
+        #    predicate and evidence selection: a present ref with no, synced,
+        #    held or owner-absent evidence is still left alone (no new dial).
         for ref in server.get("refs") or []:
             if not isinstance(ref, Mapping):
                 continue
             ref_id = str(ref.get("id") or "")
-            if not ref_id or credential_source(ref_id, root) == "encrypted":
+            if not ref_id:
                 continue
+            present = credential_source(ref_id, root) == "encrypted"
             key = credential_key_for_secret(ref_id)
-            if _held_by_peer(key) is None:
+            if present:
+                refusal = _ref_refused_here(ref_id)
+                if refusal is None:
+                    continue
+                # ONE NETWORK OR NO PULL (review round 2, R2-M1 / D6). The refusal
+                # was recorded in ``refused_in``; the pull acts in ``pull_network``
+                # (its owner, its placement, its ``synced`` record). Pulling
+                # anywhere else either no-ops or writes ``synced`` into a network
+                # the refusal is not in — "synced" on the receipt, red on the row
+                # — or dials a different owner than the one that refused. So the
+                # holder check, the evidence and the pull must all be the same
+                # network; otherwise no dial, and an honest row saying why.
+                refused_in = str(refusal.get("network_id") or "")
+                if not refused_in or _held_by_peer(key, refused_in) is None:
+                    continue
+                if refused_in != pull_network:
+                    receipt["pulled"].append(
+                        {
+                            "key": key,
+                            "ok": False,
+                            "state": str(refusal.get("state") or ""),
+                            "code": "other_network",
+                            # Local receipt only (this device's own networks);
+                            # never published to a peer.
+                            "network_id": refused_in,
+                            "pull_network_id": pull_network,
+                        }
+                    )
+                    continue
+            elif _held_by_peer(key) is None:
+                # A MISSING ref is unchanged: first network that lists the key.
                 continue
+            if evidence_reader is not None:
+                # The pull rewrites ``mcp_state``: a later server referencing the
+                # same secret must read the new row, not this cached refusal.
+                evidence_reader.forget()
             try:
                 detail = _relay_answer("credential_sync_pull", timeout=30.0, credential_key=key)
             except MeshRefusal as exc:
@@ -15715,6 +15921,49 @@ def _validation_state(receipt: Mapping[str, Any]) -> tuple[str, str] | None:
     # AN UNCLASSIFIED FAILURE IS NEVER "synced". It is also not a verdict about
     # the credential: say the share has not been proved to work, with the code.
     return ("not_yet_synced", f"not yet synced ({code})" if code else "not yet synced")
+
+
+def _render_other_network_pulls(row: Mapping[str, Any], records: list[Any]) -> list[str]:
+    """One honest human line per refused ref the member repair could NOT retry.
+
+    WHY (review round 3, R3-M1/D7): ``credential_sync_pull`` carries only the
+    key, and the relay pulls through ONE placement document, so a refusal
+    recorded in any other network is left alone (``other_network`` in
+    ``--json``). Before this line the human output of that no-op was
+    byte-identical to a run whose pull worked, so a person re-ran the same
+    remedy forever. Saying "not retried" and why is the honest answer until a
+    network-targeted pull exists. Local network NAMES only (this output never
+    leaves the device); an id stands in when a record has no name.
+
+    Exit status is unchanged: like a failed pull (``pulled[].ok`` false), an
+    unretried member item does not fail the command — ``ok`` reports the
+    adoption/repair pass, and readiness keeps the row red.
+    """
+    member = row.get("member")
+    if not isinstance(member, Mapping):
+        return []
+    names = {
+        str(getattr(record, "network_id", "") or ""): str(getattr(record, "name", "") or "")
+        for record in records
+    }
+
+    def label(network_id: str) -> str:
+        return names.get(network_id) or network_id or "an unknown network"
+
+    server = str(row.get("server") or "")
+    lines: list[str] = []
+    for pulled in member.get("pulled") or []:
+        if not isinstance(pulled, Mapping) or pulled.get("code") != "other_network":
+            continue
+        key = str(pulled.get("key") or "")
+        ref = key.removeprefix("secret:")
+        lines.append(
+            f"{server}: {ref} not retried — its refusal was recorded in network "
+            f"{label(str(pulled.get('network_id') or ''))} but this device syncs through "
+            f"{label(str(pulled.get('pull_network_id') or ''))}; a network-targeted pull "
+            "is required (not supported in this version)"
+        )
+    return lines
 
 
 def _render_mcp_credential_row(row: Mapping[str, Any]) -> str:

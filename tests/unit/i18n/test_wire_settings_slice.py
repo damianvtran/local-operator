@@ -122,10 +122,20 @@ def test_registry_copy_is_byte_identical_to_the_extraction_time_golden() -> None
     heavy = json.loads(
         (FIXTURES / "wire_settings_heavy_jobs_scope_en_golden.json").read_text(encoding="utf-8")
     )
+    guard_work_safety = json.loads(
+        (FIXTURES / "wire_settings_guard_work_safety_en_golden.json").read_text(encoding="utf-8")
+    )
+    voice_lock = json.loads(
+        (FIXTURES / "wire_settings_voice_lock_en_golden.json").read_text(encoding="utf-8")
+    )
     assert not (golden.keys() & child.keys())
     assert not (golden.keys() & heavy.keys())
+    assert not (golden.keys() & guard_work_safety.keys())
+    assert not (golden.keys() & voice_lock.keys())
     golden.update(child)
     golden.update(heavy)
+    golden.update(guard_work_safety)
+    golden.update(voice_lock)
     current = _live_slots()
     missing = sorted(set(golden) - set(current))
     added = sorted(set(current) - set(golden))

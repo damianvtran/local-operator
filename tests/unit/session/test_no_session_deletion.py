@@ -122,6 +122,67 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "Removes only 32-hex digest blobs/sidecars relative to a held cache/remote-files "
         "directory fd, opened no-follow from the config root; never sessions or attachments.",
     ),
+    # -- Tiered attachment lifecycle & project attachment optimization --------
+    # Every path below is verified non-symlink S_ISREG and containment-checked
+    # strictly inside ``<config_dir>/attachments/``, ``<config_dir>/projects/attachments/``,
+    # or the fixed config-root ``.attachment-gc-state.json`` sidecar; none can
+    # ever target a directory or anything under ``sessions/``.
+    (
+        "local_operator/session/attachment_gc.py::_unlink_regular_within",
+        "<path>.unlink",
+        "Unlinks only an lstat-verified S_ISREG non-symlink file strictly inside "
+        "allowed_root (<config_dir>/attachments/ or its O_EXCL state temp file); "
+        "never touches directories or sessions/.",
+    ),
+    (
+        "local_operator/session/attachment_gc.py::_write_gc_state",
+        "os.replace",
+        "Atomically replaces only the fixed config-root .attachment-gc-state.json "
+        "regular FILE from its O_EXCL sibling temp; os.replace rejects directories "
+        "and never touches sessions/.",
+    ),
+    (
+        "local_operator/session/attachment_gc.py::_atomic_publish_blob",
+        "os.replace",
+        "Atomically swaps O_EXCL sibling .tmp regular files onto existing <digest>.bin "
+        "and <digest>.json files strictly inside <config_dir>/attachments/; never "
+        "touches directories or sessions/.",
+        2,
+    ),
+    (
+        "local_operator/session/attachment_gc.py::_atomic_stamp_skip_tier1",
+        "os.replace",
+        "Atomically replaces only an existing <digest>.json regular sidecar inside "
+        "<config_dir>/attachments/ from its O_EXCL sibling temp; never touches "
+        "directories or sessions/.",
+    ),
+    (
+        "local_operator/session/attachments.py::_atomic_write_bytes",
+        "os.replace",
+        "Atomically replaces a content-addressed <digest>.bin or <digest>.json "
+        "regular file inside <config_dir>/attachments/ from its O_EXCL sibling temp; "
+        "never touches directories or sessions/.",
+    ),
+    (
+        "local_operator/session/attachments.py::_atomic_write_bytes",
+        "<path>.unlink",
+        "Cleans up only the O_EXCL sibling .tmp regular file it just created inside "
+        "<config_dir>/attachments/ on write/replace failure; never touches directories "
+        "or sessions/.",
+    ),
+    (
+        "local_operator/projects.py::_unlink_project_attachment_regular",
+        "<path>.unlink",
+        "Unlinks only an lstat-verified S_ISREG non-symlink file proven under "
+        "<config_dir>/projects/attachments/; never touches directories or sessions/.",
+    ),
+    (
+        "local_operator/projects.py::_write_project_attachment_atomic",
+        "os.replace",
+        "Atomically replaces an O_EXCL sibling temp regular file onto a compressed "
+        "project attachment (.webp/.zst) strictly under <config_dir>/projects/attachments/; "
+        "never touches directories or sessions/.",
+    ),
     (
         "local_operator/server/utils/remote_session_files.py::land",
         "<path>.unlink",
@@ -139,6 +200,12 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "<path>.replace",
         "dataclasses.replace copies an in-memory held-grant dataclass; "
         "no filesystem path is involved.",
+    ),
+    (
+        "local_operator/team_bridge/connector/loop.py::_record_crossing_refresh_hint",
+        "os.replace",
+        "Atomically replaces the fixed regular file <config_dir>/team_bridge/crossing_hint.json "
+        "from its sibling temp file under team_bridge/; never touches a session directory.",
     ),
     (
         "local_operator/definition_transaction.py::_durable_json",
@@ -1283,6 +1350,12 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "<path>.unlink",
         "Removes only its own named temporary file after a failed atomic replacement",
     ),
+    (
+        "local_operator/session/side_conversations.py::promote",
+        "<path>.replace",
+        "lstat-confirmed regular side-conversation.json FILE -> promoted-side-conversation.json "
+        "FILE in that same session; a file cannot replace a directory",
+    ),
     # -- the temporary-chat mark: one FILE inside the session's own directory ---
     # The receiver is ``<sessions>/<id>/temporary.json`` and the source is this
     # call's own mkstemp FILE in the same directory; neither can be a directory.
@@ -1879,6 +1952,14 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
     # directory still exists is never touched. The spool lock is unlinked only
     # while held; a busy or unopenable lock remains in place.
     (
+        "local_operator/session/cleanup.py::_unlink_cache_file",
+        "os.unlink",
+        "Unlinks ONLY an lstat-confirmed regular file (S_ISREG, never symlink or "
+        "directory) verified to resolve strictly inside <config>/cache/, called only "
+        "from _drop_session_sidecars for per-session derived caches after the session "
+        "directory has already been removed",
+    ),
+    (
         "local_operator/session/cleanup.py::_drop_session_sidecars",
         "<path>.unlink",
         "Unlinks the removed session's own file-scan cache entry, prewarm settlement "
@@ -1908,7 +1989,8 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
     (
         "local_operator/session/compression.py::_publish",
         "os.replace",
-        "os.replace(tmp FILE, destination FILE): transcript archive, cache meta or "
+        "os.replace(tmp FILE, destination FILE): transcript archive, cache meta, "
+        "compacted subagent-roster.v1.json, .compression-cooldown, sweep state, or "
         "sessions/last-compression.json; a session directory is never a destination.",
     ),
     (
@@ -1922,9 +2004,13 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
     (
         "local_operator/session/compression.py::_unlink_file",
         "os.unlink",
-        "Single os.unlink, lstat-guarded to regular files only: the pass's own .tmp, "
-        "the original transcript only after a verified archive exists, that archive on "
-        "rollback, and an archive after a verified restore. Never a session directory.",
+        "Single os.unlink, lstat-guarded to regular files (S_ISREG) only: the pass's "
+        "own .tmp, the original transcript only after a verified archive exists, that "
+        "archive on rollback, an archive after a verified restore, invalidated plain-inode "
+        "derived caches (transcript_prefix, transcript_index, read-models, cold_replay, "
+        "tail-anchor, .compression-cooldown), and offset-invalidated <32hex>.json proof "
+        "files inside .file-provenance/ on folded archives (preserving meta.json and "
+        ".file-provenance.initialized.json). Never a session directory.",
     ),
     (
         "local_operator/session/cleanup.py::_write_record",
@@ -2910,14 +2996,16 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "removes its own fold-on-open temp FILE (transcript.jsonl.fold), never a directory",
     ),
     (
-        "local_operator/session_lease.py::acquire_session_lease",
+        "local_operator/session_lease.py::_publish_claim",
         "os.replace",
-        "stale lease FILE -> tombstone FILE inside the same session directory",
+        "synced .execution-lease.<generation>.tmp FILE -> .execution-lease FILE in the same "
+        "session directory, only under the recovery lock after rechecking the exact dead claim",
     ),
     (
-        "local_operator/session_lease.py::acquire_session_lease",
+        "local_operator/session_lease.py::_stage_claim",
         "<path>.unlink",
-        "stale lease FILE -> tombstone FILE inside the same session directory",
+        "unlinks only its O_EXCL-created .execution-lease.<generation>.tmp FILE, never the "
+        "session directory or the lease pathname; not called after rename consumes the stage",
     ),
     # -- in-memory .replace(), not the filesystem ---------------------------
     (
@@ -4939,6 +5027,20 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "<path>.unlink",
         "Removes the fixed <config>/hub/org_catalogue.json record on sign-out",
     ),
+    (
+        "local_operator/hub_org/pull.py::_initial_link",
+        "<path>.unlink",
+        "After verifying the agent tag, removes only its own <config>/hub/pending-agent-stamps/"
+        "<binding SHA256>-<link SHA256>.json proof. _refuse_links checks the file and parent.",
+    ),
+    (
+        "local_operator/hub_org/pull.py::recover_agent_stamps",
+        "<path>.unlink",
+        "Both paths unlink the globbed <config>/hub/pending-agent-stamps/<binding SHA256>-*.json "
+        "proof, never a path from its contents. _refuse_links checks file and parent before "
+        "discarding an orphan with no baseline or retiring a link-ID-checked proof.",
+        2,
+    ),
     # -- Radient Vault agent grant cache --------------------------------------
     # ``vault_agent/eligibility.py`` writes through the hub record's writer above.
     # Every Vault unlink names a fixed file under ``<config>/vault/`` (``vault_dir``
@@ -4950,16 +5052,14 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "Removes the fixed <config>/vault/agent_access.json grant cache (disconnect, revoke)",
     ),
     (
-        "local_operator/vault_agent/eligibility.py::clear_enrollment",
+        "local_operator/vault_agent/eligibility.py::_clear_enrollment_unlocked",
         "<path>.unlink",
-        "Removes the fixed <config>/vault/enrollment.json record on disconnect/re-enrol",
+        "Removes the fixed <config>/vault/enrollment.json sidecar only in a known legacy layout",
     ),
     (
         "local_operator/vault_agent/eligibility.py::clear_device_access",
         "<path>.unlink",
-        "Removes only <config>/vault/agent_access.json and <config>/vault/enrollment.json "
-        "under one grant lock on disconnect",
-        2,
+        "Removes only the fixed <config>/vault/agent_access.json cache under its grant lock",
     ),
     (
         "local_operator/vault_agent/eligibility.py::clear_eligibility",
@@ -5052,17 +5152,6 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "local_operator/hub_sync/service.py::_delete_publication_preview",
         "<path>.unlink",
         "Removes ONE reconciled receipt in <config_dir>/hub/publication-previews/",
-    ),
-    # -- speech-to-text temp scratch (mobile STT) ---------------------------
-    # The Radient leg writes the uploaded clip into a directory THIS call
-    # minted one line above via ``tempfile.mkdtemp(prefix="lop-stt-")`` — a
-    # fresh path under the SYSTEM temp root, never a session id, a config dir,
-    # or caller input — and the ``finally`` clears that same local. It
-    # provably cannot name a directory under ``sessions/``.
-    (
-        "local_operator/clients/stt.py::_transcribe_radient_sync",
-        "shutil.rmtree",
-        "Removes this call's own mkdtemp under the system temp root; no session path",
     ),
     # -- stt: the media-upload spool (cascade phase 0) -----------------------
     # Both calls remove the SAME ``tempfile.mkdtemp()`` spool this endpoint
@@ -5494,6 +5583,120 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "MARKETPLACE_ID_RE validation, parent == marketplaces_dir, non-symlink, and is_file() "
         "checks; never deletes directories or touches sessions/.",
     ),
+    # -- Local Operator Computer companion state, policy store, and trajectory artifacts --
+    (
+        "local_operator/computer_use/cli.py::_cmd_stop",
+        "<path>.remove",
+        "Calls state_store.remove(), unlinking only the machine-local "
+        "<config_dir>/run/computer-use/host.json FILE; never touches sessions/.",
+        2,
+    ),
+    (
+        "local_operator/computer_use/state.py::remove",
+        "<path>.remove",
+        "Delegates to browser_bridge.state.remove(..., dirname='run/computer-use', "
+        "filename='host.json'), unlinking only that machine-local discovery FILE; "
+        "never touches sessions/.",
+    ),
+    (
+        "local_operator/computer_use/policy.py::_atomic_write_0600",
+        "os.replace",
+        "Atomically publishes this call's sibling mkstemp .*.tmp FILE onto "
+        "<config_dir>/computer-use-policy.json; never touches sessions/.",
+    ),
+    (
+        "local_operator/computer_use/policy.py::_atomic_write_0600",
+        "<path>.unlink",
+        "Removes only this call's own failed mkstemp .*.tmp FILE under <config_dir>; "
+        "unlink refuses directories and never touches sessions/.",
+    ),
+    (
+        "local_operator/computer_use/trajectory.py::TrajectoryStore.save_screenshot_artifact",
+        "<path>.unlink",
+        "Removes only this call's own failed screenshot FILE under "
+        "<session_dir>/computer-use/artifacts/<worker_id>/; unlink refuses directories "
+        "and never removes a session directory.",
+    ),
+    (
+        "local_operator/harness/artifact_ledger.py::cleanup_pre_mutation_backups",
+        "shutil.rmtree",
+        "Removes only the dedicated per-turn .pre_mutation_backups subdirectory under "
+        "scratchpad after asserting target.name == PRE_MUTATION_BACKUP_DIRNAME; never "
+        "removes scratchpad itself or any session directory.",
+    ),
+    # -- Auxiliary storage bounds (PR 4): caches, browser artifacts, logs, backups, audit --
+    (
+        "local_operator/browser_files.py::sweep_browser_artifacts",
+        "<path>.unlink",
+        "Unlinks only S_ISREG-verified regular artifact files under browser/downloads/ "
+        "or browser/recordings/ past TTL or byte cap; never touches sessions/ or dirs.",
+    ),
+    (
+        "local_operator/code_requests/cache.py::_enforce_byte_cap",
+        "<path>.unlink",
+        "Unlinks only S_ISREG-verified regular cache files under cache/code_requests/<host>/ "
+        "when over CACHE_MAX_BYTES; never touches sessions/ or directories.",
+    ),
+    (
+        "local_operator/secrets/audit.py::_unlink_regular_file",
+        "os.unlink",
+        "Unlinks only S_ISREG-verified regular files under secrets/ (this call's O_EXCL "
+        "audit-archive temp file or aged audit-archive-*.jsonl.{zst,gz}); never sessions/.",
+    ),
+    (
+        "local_operator/secrets/audit.py::rotate_checkpoint",
+        "os.replace",
+        "Atomically publishes this call's O_EXCL 0600 audit-archive temp FILE onto "
+        "<secrets_dir>/audit-archive-<YYYYMM>*.jsonl.{zst,gz}; never touches sessions/.",
+    ),
+    (
+        "local_operator/session/cold_metadata.py::evict_cold_metadata_cache",
+        "<path>.unlink",
+        "Unlinks only S_ISREG-verified *.json files directly under cache/cold_replay/ "
+        "when over COLD_REPLAY_MAX_BYTES; never follows symlinks or touches sessions/.",
+    ),
+    (
+        "local_operator/session/open_trace.py::sweep_open_traces",
+        "os.replace",
+        "Rotates an S_ISREG-verified *.jsonl FILE directly under <config_dir>/open-trace/ "
+        "onto <name>.1 once > 16 MiB; never renames directories or touches sessions/.",
+    ),
+    (
+        "local_operator/session/open_trace.py::sweep_open_traces",
+        "os.unlink",
+        "Removes only an S_ISREG-verified *.jsonl.1 backup FILE directly under "
+        "<config_dir>/open-trace/ older than 7 days; never touches sessions/ or dirs.",
+    ),
+    (
+        "local_operator/session/prefix_cache.py::evict_prefix_cache",
+        "<path>.unlink",
+        "Unlinks only S_ISREG-verified *.prefix.v1.bin files directly under "
+        "cache/transcript_prefix/ when over PREFIX_CACHE_MAX_BYTES; never touches sessions/.",
+    ),
+    (
+        "local_operator/session/transcript_index.py::evict_transcript_index_cache",
+        "<path>.unlink",
+        "Unlinks only S_ISREG-verified derived index/read-model files under "
+        "cache/transcript_index/ when over TRANSCRIPT_INDEX_MAX_BYTES; never touches sessions/.",
+    ),
+    (
+        "local_operator/storage_hygiene.py::_unlink_regular",
+        "os.unlink",
+        "Unlinks only S_ISREG-verified regular files (aged logs/exec-*.log, aged backups/*, "
+        "or this call's failed O_EXCL temp files); never removes directories or session dirs.",
+    ),
+    (
+        "local_operator/storage_hygiene.py::_atomic_write_compressed",
+        "os.replace",
+        "Atomically publishes an O_EXCL 0600 compressed archive temp FILE (.1.zst/.1.gz) "
+        "beside rotated launchd/session maintenance logs; replace refuses directory targets.",
+    ),
+    (
+        "local_operator/storage_hygiene.py::_atomic_write_bytes_durable",
+        "os.replace",
+        "Atomically publishes an O_EXCL 0600 temp FILE onto sessions/.cleanup-log.jsonl, "
+        "sessions/.compression-log.jsonl, or run/storage-hygiene.json; never a session dir.",
+    ),
 )
 
 
@@ -5766,6 +5969,8 @@ _NEAR_DISPLACERS: frozenset[str] = frozenset(
         "local_operator/session/transcript_index.py::write_index",  # tmp -> index FILE
         "local_operator/session/transcript_index.py::_publish_store",  # tmp -> snapshot FILE
         "local_operator/session/archived.py::_write_archived",  # tmp -> archive index FILE
+        # side-conversation.json regular FILE -> promoted-side-conversation.json FILE
+        "local_operator/session/side_conversations.py::promote",
         "local_operator/session/temporary.py::_write_mark_file",  # tmp -> temporary.json FILE
         "local_operator/session/session.py::_replace_roster_sidecar",  # tmp -> roster FILE
         # tmp -> runtime-stall-<pid>.deadline FILE. Both paths are log_dir() + an int
@@ -5781,7 +5986,9 @@ _NEAR_DISPLACERS: frozenset[str] = frozenset(
         "local_operator/session/transcript.py::Transcript._replace_file",  # tmp -> transcript
         # fold-on-open tmp FILE -> transcript.jsonl in the same session directory
         "local_operator/session/transcript.py::Transcript._rewrite_without_lines",
-        "local_operator/session_lease.py::acquire_session_lease",  # tmp -> lease FILE
+        # Same-directory .execution-lease.<generation>.tmp FILE -> .execution-lease FILE;
+        # destination must still contain the rechecked dead claim under the recovery lock.
+        "local_operator/session_lease.py::_publish_claim",
         # The handoff journal: a tmp FILE -> ``<config>/network/pending-move.json``.
         # Its receiver is that file, and the move's own reader turns a missing one
         # into "no handoff in flight".
@@ -5793,6 +6000,16 @@ _NEAR_DISPLACERS: frozenset[str] = frozenset(
         "local_operator/session/attachments.py::AttachmentStore.adopt_file",
         # regular JSONL trace FILE (LOP_OPEN_TRACE) -> <path>.1 once > 16 MiB (S_ISREG-guarded)
         "local_operator/session/open_trace.py::_maybe_rotate_locked",
+        # regular JSONL trace FILE under <config_dir>/open-trace/ -> <path>.1 once > 16 MiB
+        "local_operator/session/open_trace.py::sweep_open_traces",
+        # config-root .attachment-gc-state.json tmp FILE -> .attachment-gc-state.json FILE
+        "local_operator/session/attachment_gc.py::_write_gc_state",
+        # attachments/<digest>.{bin,json}.tmp FILE -> attachments/<digest>.{bin,json} FILE
+        "local_operator/session/attachment_gc.py::_atomic_publish_blob",
+        # attachments/<digest>.json.tmp FILE -> attachments/<digest>.json FILE (skip_tier1 stamp)
+        "local_operator/session/attachment_gc.py::_atomic_stamp_skip_tier1",
+        # attachments/<digest>.{bin,json}.tmp FILE -> attachments/<digest>.{bin,json} FILE
+        "local_operator/session/attachments.py::_atomic_write_bytes",
     }
 )
 

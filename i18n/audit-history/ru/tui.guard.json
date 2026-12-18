@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ru",
   "namespace": "tui.guard",
-  "history_sha256": "917cc197833b71b632913271f202ff8136c3235eec0f62601078c82598b08b57",
+  "history_sha256": "03d087f290c2034f2baf2cf7a36dc14405e4f69f098df2ffa071d0d867f726c0",
   "entries": [
     {
       "locale": "ru",
@@ -393,6 +393,31 @@
       "rendered_evidence_executed": true,
       "note": "Fresh semantic reading of 8/94 keys at 026e1520bdf. Checked who sees what, report sender vs contents, event timestamps, thresholds and retention against English; 86 untouched keys byte-identical to origin/main. Independent clocked GuardScreen top/end captures (width,height,scroll,button overrun): [(80, 24, 35, 0), (60, 20, 55, 0)]; all buttons fit vertically. 166 named tests passed; catalogue check 0 problems. Not native-speaker or live terminal shaping certification.",
       "second_independent_audit_completed": true
+    },
+    {
+      "locale": "ru",
+      "namespace": "tui.guard",
+      "source_sha256": "746321313a040002656f415af8ecc7d8d92b1a058c03d289043f0ec728b84203",
+      "translator": {
+        "agent": "i18n-translator (session d167a5ec-850e-45a8-b301-fbf84519cd8a)",
+        "model": "gemini-4-neon-xhigh",
+        "fallback": "none",
+        "date": "2026-12-15 (git: 6ccb71586d)"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent read-only audit, session 767adda6-c97b-4856-9728-62aeb200fcde)",
+        "session": "767adda6-c97b-4856-9728-62aeb200fcde",
+        "model": "gemini-4-neon-xhigh",
+        "fallback": "none",
+        "date": "2026-12-15",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0
+      },
+      "status": "passed",
+      "note": "Independent audit of 20 new safety-signals keys + byte-identity check of 94 pre-existing keys vs 6a35abaf1b passed: idiomatic вы register, accurate consent/privacy disclosures, ё/guillemets/одобрения/учётные данные/сессий compliant, check.py clean. Target ru/tui.guard.json sha256 72c1ffab000acb7df4263f0cb51227724c7c5d6864827454fc59ac59cd52f155."
     }
   ]
 }

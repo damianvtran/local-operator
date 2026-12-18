@@ -62,6 +62,7 @@ from local_operator.harness.types import (
     StreamEndEvent,
     StreamEvent,
     StreamModelEvent,
+    StreamProseEndEvent,
     StreamReasoningDelta,
     StreamTextDelta,
     StreamToolCallDelta,
@@ -465,6 +466,44 @@ async def test_a_reasoning_delta_reaches_the_front_end_and_no_message() -> None:
     assert [
         event.type for event in with_reasoning if not isinstance(event, ReasoningDeltaEvent)
     ] == [event.type for event in without]
+
+
+@pytest.mark.asyncio
+async def test_return_to_reasoning_pauses_prose_without_ending_the_message() -> None:
+    stream = ScriptedStream(
+        [
+            [
+                StreamReasoningDelta(delta="before"),
+                StreamTextDelta(delta="Checking."),
+                StreamProseEndEvent(),
+                StreamReasoningDelta(delta="still thinking"),
+                StreamTextDelta(delta=" Almost."),
+                StreamReasoningDelta(delta="again"),
+                StreamReasoningDelta(delta="still"),
+                StreamTextDelta(delta=" Done."),
+                StreamEndEvent(stop_reason="stop"),
+            ]
+        ]
+    )
+    context = LoopContext(system_blocks=[], tools=[])
+    events = [
+        event
+        async for event in AgentLoop().run([Message.user("go")], context, make_config(stream), None)
+    ]
+    updates = [e for e in events if isinstance(e, MessageUpdateEvent)]
+    assert [(e.delta, e.model_dump().get("prose_ended")) for e in updates] == [
+        ("Checking.", None),
+        ("", True),
+        (" Almost.", None),
+        ("", True),
+        (" Done.", None),
+    ]
+    assert [e.type for e in events].count("message_end") == 1
+    assert len(context.messages) == 2
+    answer = context.messages[-1]
+    assert isinstance(answer, Message) and answer.text == "Checking. Almost. Done."
+    assert {e.message.id for e in updates} == {answer.id}
+    assert "prose_ended" not in answer.model_dump()
 
 
 @pytest.mark.asyncio

@@ -96,6 +96,18 @@ def test_browser_cleanup_and_no_engine_install(queued: str) -> None:
     assert "Never install or script a browser engine" in queued
 
 
+def test_browser_handoff_guidance_renders_for_the_enabled_tools() -> None:
+    queued_browser = _flat({**_FULL, "has_ask": True, "ask_queued": True})
+    assert "act in your exact tab, set `browser_handoff=true` on `ask`" in queued_browser
+    assert "use `browser action=retain` with a reason" in queued_browser
+    assert "Skip routine `close` on a handoff still needed by the user" in queued_browser
+    assert "name the host (desktop Browser Canvas or paired extension)" in queued_browser
+    for flags in ({"has_ask": False}, {"has_ask": True, "ask_inline": True}):
+        rendered = _flat({**_FULL, **flags})
+        assert "browser_handoff=true" not in rendered
+        assert "use `browser action=retain` with a reason" in rendered
+
+
 def test_a_browserless_session_still_may_not_install_an_engine() -> None:
     text = _flat({"has_browser": False, "no_browser": True})
     assert "Never install or script a browser engine" in text
@@ -264,3 +276,61 @@ def test_condensed_wording_keeps_the_rules_it_leaned_on(queued: str) -> None:
 def test_hand_written_app_files_point_at_their_guide(queued: str) -> None:
     # Bold lead-in like every neighbouring Working-principles bullet.
     assert "- **Hand-writing an app's file format?** Read `guide://app-files` first." in queued
+
+
+def test_inline_session_mention_syntax_pinned_in_sessions_arm(queued: str) -> None:
+    """Models need the inline mention schema before citing another session."""
+    assert "cite [Name](session://<id>)." in queued
+    without_sessions = _flat({**_FULL, "has_sessions": False})
+    assert "session://<id>" not in without_sessions
+
+
+def test_inline_bridge_citations_follow_bridge_not_sessions() -> None:
+    for sessions in (False, True):
+        flags = {**_FULL, "has_sessions": sessions}
+        bridged = _flat({**flags, "has_bridge": True})
+        assert "[Name](bridge://bcv_…)" in bridged
+        assert "/bcmsg_…" in bridged
+        assert "bridge://" not in _flat({**flags, "has_bridge": False})
+
+
+def test_gen11_verify_results_optional_todo_and_no_workspace_byte_identity(queued: str) -> None:
+    """Gen 16: optional 6+-item ``todo`` activation and workspace-gated
+    multi-step self-check stay pinned while
+    ``no_workspace=True, has_todo=False`` (``automation_pipeline``) stays
+    100% byte-identical."""
+    import hashlib
+
+    assert "use `todo` only for 6+ items or multi-stage work" in queued
+    assert "always batch `todo` calls in the same turn as real tool work" in queued
+    assert "(never a solo `todo` turn)" in queued
+    assert "for requests with 3+ distinct requirements" not in queued
+    assert (
+        "Claim success only when observable; otherwise state the uncertainty. "
+        "Before finishing multi-step work, diff every requirement (including "
+        "updates in messages/files) against the final saved deliverables, "
+        "reconcile derived report/table values with the final artifact, and "
+        "fix any visual or constraint flaw you spot."
+    ) in queued
+    assert "On selection/optimization, compare all viable candidates" not in queued
+
+    no_ws = render_template(
+        "system.md",
+        {
+            "has_workspace": False,
+            "no_workspace": True,
+            "has_todo": False,
+            "has_ask": False,
+            "no_ask": True,
+        },
+    )
+    assert "Inspect rendered visuals." not in no_ws
+    assert "End multi-step tasks with one fast check" not in no_ws
+    assert "Before finishing multi-step work" not in no_ws
+    assert "compare all viable candidates" not in no_ws
+    assert "fully diff saved deliverables" not in no_ws
+    assert "6+ items or long multi-stage work" not in no_ws
+    assert (
+        hashlib.sha256(no_ws.encode("utf-8")).hexdigest()
+        == "9f8846281022463ff33af96ca5361fd9a58b4be6b3f6d2b6168ea48ab2c88197"
+    )

@@ -50,14 +50,17 @@ def test_packaged_catalog_is_small_and_descriptions_are_prompt_sized() -> None:
         "browser",
         "classification",
         "code-requests",
+        "computer",
         "configuration",
         "console",
+        "credential-sharing",
         "credentials",
         "delivery",
         "design",
         "extensions",
         "failover",
         "first-run",
+        "gcloud-setup",
         "google-vertex",
         "guard",
         "guardrails",
@@ -153,6 +156,8 @@ def test_guide_listing_never_contains_guide_body() -> None:
         ("image to image edit of a product photo", "image-generation"),
         ("what are the highlights under my answer and how do I turn them off", "highlights"),
         ("create a Radient personal tunnel with OpenCode routes and billing", "tunnel"),
+        ("Ada, can you take a look and see if you can improve our teams?", "teams"),
+        ("check the latest public Hub updates for our teams", "teams"),
         ("why is my usage blank", "qwencloud"),
         ("my google vertex sign-in keeps expiring", "google-vertex"),
         (
@@ -532,6 +537,23 @@ def test_system_tools_guide_agrees_with_the_console_guide_on_approval() -> None:
     console = resolver("guide://console")
     assert console is not None
     assert "ask first, then relay the password by `secret_ref`" in console
+
+
+def test_system_tools_guide_allows_ephemeral_checksum_verified_scratchpad_binaries() -> None:
+    """Ephemeral, checksum-verified standalone CLI binaries unpacked into
+    ``$LOCAL_OPERATOR_SCRATCHPAD`` make zero persistent machine change and need
+    no ``ask``, while persistent installs still require explicit approval and
+    separate browser engines stay banned."""
+    resolver = make_guide_resolver({guide.name: guide for guide in discover_guides()})
+    body = resolver("guide://system-tools")
+    assert body is not None
+    flat = " ".join(body.split())
+    assert "Never install anything silently" in flat
+    assert "$LOCAL_OPERATOR_SCRATCHPAD" in flat
+    assert "shasum -a 256 --check" in flat
+    assert "sha256sum -c" in flat
+    assert "no browser engine (never Playwright/Chromium)" in flat
+    assert "makes zero persistent change to the machine and does not need approval" in flat
 
 
 def test_installing_a_missing_tool_is_reachable_from_the_console_surfaces() -> None:
@@ -1279,14 +1301,8 @@ def test_credentials_guide_keeps_local_first_and_names_vault_only_for_teammates(
     Operator requirement (Radient Vault programme): ``lop secret`` stays the
     local encrypted store, and Vault is advertised only to a user with access
     through a Radient Team plan (including active 30-day free trials). The
-    agent has no plan signal in a session, and **Vaults** is visible in the
-    console sidebar for every signed-in user, so the pointer must be
-    CONDITIONAL on what the user confirms about their plan with an explicit
-    default for the unknown case: do not pitch it. An unconditional "goes in
-    Radient Vault" was review round 1's M1 / C2 and is pinned out here. The
-    section also has to say plainly that Vault reads and blind shares are only
-    possible when the agent's tools offer them, so a model reading it does not
-    invent a call to an API that refuses.
+    sidebar alone isn't an eligibility signal. Use the actual tools and status,
+    not another human attestation; keep gated verbs in the gated guide.
     """
     from local_operator.redaction_shapes import scrub_shapes_with_hits
 
@@ -1308,8 +1324,12 @@ def test_credentials_guide_keeps_local_first_and_names_vault_only_for_teammates(
     # the default when the plan is not confirmed.
     assert "Vaults is visible in the Radient console sidebar" in prose
     assert "Radient Team plan (including active 30-day free trials)" in prose
-    assert "only after the user confirms their organization is on a Team plan" in prose
-    assert "when you do not know, do not pitch it" in prose
+    assert "Don't infer eligibility or pitch it when unknown" in prose
+    assert "only after the user confirms" not in prose
+    assert "explicit operator request" in prose and "`radient-vault` guide" in prose
+    assert "lop vault status --json" in prose and "not the full output" in prose
+    assert "fresh session" in prose and "unsupported build" in prose
+    assert "`connected` doesn't prove write access" in prose
     assert "goes in Radient Vault" not in prose
     assert "https://console.radienthq.com/dashboard/vaults" in prose
     # Reading and blind sharing are conditional on the gated verbs; never raw values.
@@ -1382,6 +1402,7 @@ def test_org_hub_guide_is_gated_on_the_radient_team_predicate(tmp_path) -> None:
         # Radient Guard (RFC v0.9 L2b): Team membership AND an org-raised Guard
         # prompt on this computer; the same gate builds the `guard` tool.
         "guard": "radient-guard",
+        "credential-sharing": "radient-team",
         "org-hub": "radient-team",
         "radient-vault": "radient-vault",
         # The bridge guide advertises a Radient-organization feature, so it
@@ -1397,6 +1418,23 @@ def test_org_hub_guide_is_gated_on_the_radient_team_predicate(tmp_path) -> None:
         assert name not in {g.name for g in guides_available(guides, None)}
     typo = [guides[0].model_copy(update={"requires": "radient-teem"})]
     assert guides_available(typo, tmp_path) == []
+
+
+def test_credential_sharing_routes_without_loading_instructions(monkeypatch, tmp_path) -> None:
+    from local_operator.guides.discovery import guides_available
+    from local_operator.hub_org import eligibility
+
+    monkeypatch.setattr(eligibility, "is_eligible", lambda _root: True)
+    guides = {g.name: g for g in guides_available(discover_guides(), tmp_path)}
+    guide = guides["credential-sharing"]
+    listing = render_block([guide])
+    assert "Vault credentials" in listing and "Team Bridge" in listing
+    assert "crossing_update_credential_policy" not in listing
+    body = make_guide_resolver(guides)("guide://credential-sharing")
+    assert body is not None and "bridge_crossing_get_credential_policy" in body
+    assert "bridge_crossing_update_credential_policy" in body
+    assert "Privately DM one verified admin/owner" in body
+    assert "Ordinary external `vault_items` are refused" in body
 
 
 def test_team_bridge_guide_is_gated_on_team_membership_and_routes_by_coordination(
@@ -1468,6 +1506,17 @@ def test_team_bridge_guide_is_gated_on_team_membership_and_routes_by_coordinatio
     assert "Do not duplicate the content into Slack" in prose
 
 
+def test_bridge_guide_distinguishes_internal_references_from_external_policy() -> None:
+    (guide,) = [g for g in discover_guides() if g.name == "team-bridge"]
+    prose = " ".join(guide.file_path.read_text(encoding="utf-8").split())
+    assert "ordinary `vault_items` are always refused on external channels" in prose
+    assert "off by default in each direction" in prose
+    assert "your own organization's admin or owner" in prose
+    assert "Omit personal and secret details" in prose
+    assert "Chat approval grants no authority" in prose
+    assert "Recheck live capabilities" in prose
+
+
 def test_radient_vault_guide_is_gated_concise_and_keeps_local_first(monkeypatch, tmp_path) -> None:
     """Advertised only with access; recommended only for teammate/remote use.
 
@@ -1494,6 +1543,10 @@ def test_radient_vault_guide_is_gated_concise_and_keeps_local_first(monkeypatch,
     assert "lop vault connect" in prose
     assert "session credential" in prose and "never shown to you" in prose
     assert "vault_share" in prose and "never pass a raw `value`" in prose
+    assert "vault_items=[" in prose and "`dm` or internal `channel_post`" in prose
+    assert "does not send a message or grant access" in prose
+    assert "independently authorized" in prose and "does not prove receipt" in prose
+    assert "`can_share: false` does not rule out a write grant" in prose
     assert len(body.splitlines()) <= 40
 
 

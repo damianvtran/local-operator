@@ -146,7 +146,9 @@ async def _answer_nothing(questions: list[Any]) -> Any:
 
 
 @pytest.mark.asyncio
-async def test_a_change_inside_one_tail_section_ships_only_that_section(tmp_path) -> None:
+async def test_a_team_attach_ships_only_the_brief_and_coordination_then_brief_alone(
+    tmp_path,
+) -> None:
     state = _initial_state()
     tools: list[Any] = []
     stream = RecordingStream()
@@ -158,16 +160,50 @@ async def test_a_change_inside_one_tail_section_ships_only_that_section(tmp_path
 
     records = _state_records(session)
     assert len(records) == 1
-    assert records[-1].details["blocks"] == {
-        "3": {"team": "<team>\ncollaborate on the release\n</team>"}
-    }
+    sections = records[-1].details["blocks"]["3"]
+    assert set(sections) == {"team", "coordination"}
+    assert sections["team"] == "<team>\ncollaborate on the release\n</team>"
+    assert sections["coordination"].startswith("<coordination>\n")
     text = str(records[-1].details["text"])
     assert text.startswith("[session-state]\n## Team\n")
     # The sections that did not move did not ride: neither the knowledge piece
     # nor the (unchanged) goal, which the whole-block protocol re-shipped.
     assert SKILLS not in text
     assert "<goal>" not in text
+    state["team"] = "updated brief"
+    await session.prompt("update only the team")
+    assert _state_records(session)[-1].details["blocks"] == {
+        "3": {"team": "<team>\nupdated brief\n</team>"}
+    }
     await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_old_team_prefix_gets_only_the_runtime_rule_once(tmp_path) -> None:
+    # A session from before this rule already paid for its team in the prefix.
+    # It must not re-send that brief or pretend its stored authority changed.
+    state = dict(_initial_state(), team="Pinned team. Hold release.")
+    # Start with a real reconciled inventory (the session adds delegation tools).
+    baseline = _make_session(tmp_path / "baseline", RecordingStream(), state, [])
+    try:
+        original = list(await baseline._prepare_system_blocks())
+    finally:
+        await baseline.dispose()
+    before, section = original[3].split("\n\n<coordination>\n")
+    policy, after = section.split("</coordination>")
+    original[3] = before + after
+    await Transcript(tmp_path).append_custom("system_prefix", {"blocks": original})
+    session = _make_session(tmp_path, RecordingStream(), state, [])
+    try:
+        await session.prompt("resume")
+        await session.prompt("no change")
+        assert session._frozen_system_blocks == original
+        (record,) = _state_records(session)
+        assert record.details["blocks"] == {
+            "3": {"coordination": f"<coordination>\n{policy}</coordination>"}
+        }
+    finally:
+        await session.dispose()
 
 
 @pytest.mark.asyncio
@@ -184,7 +220,7 @@ async def test_a_cleared_section_ships_as_an_explicit_empty_section(tmp_path) ->
 
     records = _state_records(session)
     assert len(records) == 1
-    assert records[-1].details["blocks"] == {"3": {"team": ""}}
+    assert records[-1].details["blocks"] == {"3": {"team": "", "coordination": ""}}
     # Silence would read as "unchanged", not as "gone"; the record says empty.
     assert "## Team\n(empty)" in str(records[-1].details["text"])
     await session.dispose()

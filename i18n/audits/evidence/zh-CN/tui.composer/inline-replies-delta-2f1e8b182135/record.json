@@ -1,0 +1,98 @@
+{
+  "locale": "zh-CN",
+  "namespace": "tui.composer",
+  "source_sha256": "8fdd3852b59134eccbe79367d26edbd9f69456e1e93ef5fc74483b14694f2bf6",
+  "target_sha256": "e84bc753850accd0cee7958d262b709fc14aea6e38cd104337461961897b388e",
+  "context_sha256": "94f6c7a4ac699c59e5626be2170b877f48a056da2bde34807a65c1248b34b8f1",
+  "base": "3a16d19807a8e8e469c53a31e9657bc5950f2a55",
+  "base_source_sha256": "6dbbde7eac7f07e43a8b9ae069593ffa281b4a366eabb0db8511bde8b44b754d",
+  "base_target_sha256": "7824f989b4c5c49468480e9c5617060a54f8255ac80e83ecc625295a188a54fd",
+  "base_keys_byte_identical": 9,
+  "keys": [
+    "tui.composer.inline_reply.open",
+    "tui.composer.inline_reply.choose",
+    "tui.composer.inline_reply.edit",
+    "tui.composer.inline_reply.send",
+    "tui.composer.inline_reply.review",
+    "tui.composer.inline_reply.multi",
+    "tui.composer.inline_reply.single"
+  ],
+  "rich_cells": {
+    "open": 15,
+    "choose": 40,
+    "edit": 19,
+    "send": 19,
+    "review": 8,
+    "multi": 12,
+    "single": 10
+  },
+  "render_samples": {
+    "open": "F3 · 回复（21）",
+    "choose": "↑↓浏览 · Space选择 · Tab下一步 · Esc返回",
+    "edit": "Tab下一步 · Esc返回",
+    "send": "Enter发送 · Esc返回",
+    "review": "预览回复",
+    "multi": "可多选或不选",
+    "single": "请选择一项"
+  },
+  "parameter_samples": {
+    "open": [
+      "F3 · 回复（0）",
+      "F3 · 回复（1）",
+      "F3 · 回复（2）",
+      "F3 · 回复（21）",
+      "F3 · 回复（10,000）",
+      "F3 · 回复（1,234,567）"
+    ]
+  },
+  "rich_wrap_choose": {
+    "32": [
+      "↑↓浏览 · Space选择 · Tab下一步 ·",
+      "Esc返回"
+    ],
+    "40": [
+      "↑↓浏览 · Space选择 · Tab下一步 · Esc返回"
+    ],
+    "60": [
+      "↑↓浏览 · Space选择 · Tab下一步 · Esc返回"
+    ]
+  },
+  "composed_header": {
+    "review_cells": 29,
+    "at_40_cells": "Enter发送 · Esc返回  预览回复"
+  },
+  "translator": {
+    "agent": "i18n-translator",
+    "session": "31097182a148",
+    "job": "f5be15a76739",
+    "model": "openai/gpt-6.3-astra",
+    "fallback": "none",
+    "date": "2026-12-16"
+  },
+  "auditor": {
+    "agent": "i18n-auditor",
+    "session": "2f1e8b182135",
+    "model": "openai/gpt-6.3-astra",
+    "fallback": "none",
+    "date": "2026-12-16",
+    "result": "passed",
+    "findings": 0,
+    "independent_from_translator": true
+  },
+  "provenance": "Translator identity per manager brief; independent auditor self-reported. No MT.",
+  "status": "passed",
+  "round": 2,
+  "findings": [],
+  "scope": "D1 removal only: no added or modified translations. Seven inline reply strings and two earlier entries retained.",
+  "terminology": "简体中文; 浏览 moves the highlight, 选择 picks, 预览回复 previews. 请选择一项 is a field instruction. Full-width parentheses/colon and no terminal stop on labels.",
+  "style_sha256": "6d9b370681d5d7fa19659240c4286a0617b303c44965b5804f4a763a2df17b52",
+  "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+  "checks": [
+    "Committed English, target and context SHA-256 each match the prior independent PASS.",
+    "Removing only the one serialized Other member line in each catalogue and its five-line English context block from HEAD reproduces the current files byte for byte. All nine remaining entries and their order match; no other catalogue changes.",
+    "Retained round 1 meaning, ICU, width and RTL evidence for unchanged values, not a new render or full audit."
+  ],
+  "base_context_sha256": "ee7aaf7416b72de1b8121827323b66dd9bfec9d7deba0a5ec3a2e8020dd6f96a",
+  "prior_evidence": "i18n/audits/evidence/zh-CN/tui.composer/inline-replies-2f1e8b182135/record.json",
+  "removed_key": "tui.composer.inline_reply.other"
+}

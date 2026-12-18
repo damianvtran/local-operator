@@ -13,7 +13,7 @@ without exposing its raw value, and what the store does and does not protect aga
 
 | Where | Lifetime | You can read the value | Reach it with |
 |---|---|---|---|
-| **Session credential** — `/credential`, `ask secret=true`, `vault_resolve` | this session | no, never | `$NAME` in `bash`, `secrets["NAME"]` in `eval` |
+| **Session credential** — `/credential`, `ask secret=true`, or an authorized remote read | this session | no, never | `$NAME` in `bash`, `secrets["NAME"]` in `eval` |
 | **Long-term store** — `lop secret`, the `secret` tool | forever, encrypted | only through the paths below | `$(lop secret get NAME)`, `secrets["NAME"]` |
 | Provider API keys | forever, plaintext | not yours to touch | the harness reads them itself |
 
@@ -153,6 +153,63 @@ original — still works and is still the right tool when you have a plaintext
 copy to compare with. The fingerprint is for when you do not: it answers the
 same question with no value-bearing pipeline to get wrong.
 
+### Inspecting a secret's structure (`lop secret inspect`)
+
+When you need to check a credential's *shape* — DSN scheme, host/port, database
+name, JSON top-level keys, `.env` variable names, or PEM block types — without
+ever printing raw credential bytes, use `lop secret inspect` instead of ad-hoc
+`sed`, `awk`, `cut`, or shell parameter slicing:
+
+```bash
+# Inspect an external secret piped on stdin (runs offline, no store needed)
+kubectl get secret app-creds -o jsonpath='{.data.MONGO_DSN}' | base64 -d | lop secret inspect
+aws secretsmanager get-secret-value --secret-id prod/db --query SecretString --output text | lop secret inspect --json
+
+# Inspect a stored secret directly (audited as `inspect`, never bumps `last_used_at`)
+lop secret inspect DB_DSN
+lop secret inspect DB_DSN --json --fingerprint
+```
+
+`lop secret inspect` is **fail-closed** and value-free across all five formats
+(`pem`, `json`, `dsn`, `env`, `opaque`, auto-detected in that order or pinned
+with `--format`):
+
+- **`dsn`**: prints scheme, userinfo booleans (`has_username` / `has_password`,
+  never username text), validated host(s)/port, `path_segments` count (plus
+  `database` only for allowlisted database schemes with a single non-token
+  segment — never webhook URL paths), and allowlisted query key names. Fails
+  closed with `parse_warning: unencoded-delimiter-in-userinfo` if an unencoded
+  `/`, `?`, or `#` appears inside userinfo before `@host`.
+- **`json`**: prints object keys and field types up to depth 2 (or array item
+  count and element types), masking non-identifier or token-like keys as
+  `<opaque-key>` and emitting zero scalar values.
+- **`pem`**: prints block count, allowlisted `BEGIN`/`END` block types, and
+  whether encrypted headers are present — zero base64 body lines.
+- **`env`**: prints sorted variable names, comment count, and blank-line count
+  (zero values). In `auto` mode, requires multiple uppercase `KEY=...` lines or
+  an explicit `export KEY=...` line so a single-line password containing `=`
+  degrades to `opaque`.
+- **`opaque`**: emits base metadata only (`kind`, `length_bytes`, `line_count`,
+  `has_trailing_newline`, `is_utf8`). Any parse error degrades cleanly to
+  `opaque`, and `--fingerprint` is reserved for stored secrets (keyed HMAC) and
+  refused on stdin.
+
+## Removing a named credential
+
+Use `secret(op="delete", name="NAME")` when the user asks you to remove a
+credential. The tool shows a one-time approval through the normal approvals
+mechanism, even if routine approvals are set to Auto. Do not ask the user to
+run `/credential` or send a separate `ask` for consent. Nothing is removed if
+the approval is declined or no one can answer it; don't retry that deletion via
+a shell command.
+
+A session credential (including one entered with `/credential`) and a saved
+credential are separate copies. Use `scope="session"` to remove the current
+session's copy only, or `scope="stored"` for the encrypted local store. If the
+name exists in both and the user's request does not identify which, clarify the
+scope before requesting approval. This does not revoke the credential with its
+provider or remove provider-managed sign-ins.
+
 ## When a human has to see the bytes
 
 The path set aside for that is `--reveal`, at a terminal:
@@ -268,24 +325,24 @@ to be byte-exact.
 
 ## Sharing a credential with teammates
 
-The long-term store (`secret` tool, `lop secret`, `/credential --persist`) is
-**this machine only** and the default for every credential you keep. It cannot
-share a value with a teammate; only a device the user pairs themselves can
-receive a copy (`guide://network`).
+The long-term store (`secret` tool, `lop secret`, `/credential --persist`) is **this machine only**
+and stays the default. It cannot share a value with a teammate by itself. Pairing your own devices
+(`guide://network`) is different. Radient Vault sharing requires a Radient Team plan (including
+active 30-day free trials). **Vaults** is visible in the Radient console sidebar even without access:
+`https://console.radienthq.com/dashboard/vaults`. Don't infer eligibility or pitch it when unknown.
 
-Radient Vault shares a value with teammates. **Vaults** is visible in the Radient
-console sidebar for every signed-in user, and shared vaults are available on a
-Radient Team plan (including active 30-day free trials). You cannot check the
-plan yourself, so recommend Vault only after the user confirms their organization
-is on a Team plan (or active free trial). Otherwise, or when you do not know, do
-not pitch it: say plainly that this store cannot share with teammates, and ask
-how their team shares secrets. Manage Vault at
-`https://console.radienthq.com/dashboard/vaults`. Vault reads and blind shares
-of existing credentials are only possible when your tools offer them (with user
-approval — never via a raw value); never claim or attempt either otherwise.
+On an explicit operator request, check the current tools. Vault reads and blind shares of existing
+credentials are only possible when your tools offer them. Follow the listed `radient-vault` guide
+if available. Share by name with required approvals, never via a raw value. Send only the structured
+reference via Team Bridge; it neither grants access nor proves receipt or use.
 
-Never share a secret by pasting it into a chat message, a Team Bridge message, a
-PR or a shared or committed file: that is a leak, not a share.
+For readiness, inspect only `lop vault status --json | jq '{state,available,connected,can_share,generation}'`.
+Report the state, not the full output. If signed out, ineligible, unavailable or locally stopped,
+stop and name that condition. If available but tools are absent, check a fresh session on the
+current runtime. Unknown command? Check `lop --version` for an unsupported build. Never call
+hidden operations. A missing grant is different: `connected` doesn't prove write access and native
+`can_share` is not authoritative. Report the blocker; never bypass it or ask for re-entry.
+Never paste the value into a chat, Team Bridge message, PR or shared or committed file.
 
 ## Published copies and secret names
 
@@ -384,6 +441,21 @@ history, not as a signal about this session.
   warning is steering, not a command to halt or ask permission. Masking is a
   backstop, not a guarantee for unknown or short values or every transformed
   spelling; avoid exposing raw values and prefer the safer consumer forms.
+- **Never use fail-open text transforms to "redact" or inspect secrets.** Never
+  pipe secret material through `sed`, `awk`, `cut`, `tr`, `rev`, `head`,
+  `tail`, `grep`, `xxd`, inline `python -c`/`node -e`, or shell parameter
+  slicing (`${raw:0:8}`, `${raw#*@}`) to extract a host, prefix, or scheme.
+  When a pattern does not match, text transforms fail OPEN and emit raw or
+  mutated credential fragments into the transcript where output redaction
+  cannot recognize them. Use `lop secret inspect` (stdin or stored name) or
+  key-only `jq 'keys'` / `env | cut -d= -f1` instead; pre-execution guardrails
+  block secret-to-transform pipelines outright.
+- **Never decode external secrets into shell variables that are echoed,
+  printed, or transformed.** Keep decoded credentials (`kubectl get secret … |
+  base64 -d`, `aws secretsmanager get-secret-value`, `gcloud secrets versions
+  access`, `vault kv get`, `op read`) flowing straight into the consuming tool
+  (`psql`, `mongosh`, `curl`, `lop secret set`) or into `lop secret inspect` —
+  never `raw="$(…)"; echo "$raw"` or `printf '%s' "$raw" | sed …`.
 - **Never move a secret between stores** without being asked. Reading one out of
   the long-term store to put it somewhere more convenient defeats the store.
 

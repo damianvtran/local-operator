@@ -1768,8 +1768,9 @@ def test_receipt_on_owner_speaks_the_session_receipt_op(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("human", [False, True])
 async def test_a_peers_read_receipt_is_cleared_on_the_owner(
-    mesh_api, monkeypatch: pytest.MonkeyPatch
+    mesh_api, monkeypatch: pytest.MonkeyPatch, human: bool
 ) -> None:
     """A peer-owned id forwards to the owner and answers the local success shape.
 
@@ -1793,17 +1794,20 @@ async def test_a_peers_read_receipt_is_cleared_on_the_owner(
         lambda root_arg, sid: (PEER, "build-box"),
     )
 
-    def fake_receipt(root_arg: Any, session_id: str, *, token: str, peer: str) -> dict[str, Any]:
-        calls.append({"session_id": session_id, "token": token, "peer": peer})
+    def fake_receipt(
+        root_arg: Any, session_id: str, *, token: str, peer: str, human: bool = False
+    ) -> dict[str, Any]:
+        calls.append({"session_id": session_id, "token": token, "peer": peer, "human": human})
         return {"ok": True, "session_id": session_id, "state": state}
 
     monkeypatch.setattr("local_operator.server.utils.desktop_mesh.receipt_on_owner", fake_receipt)
-    response = await client.post(
-        f"/v1/desktop/sessions/{OTHER}/seen", json={"completion_token": REQUEST_ID}
-    )
+    body: dict[str, Any] = {"completion_token": REQUEST_ID}
+    if human:
+        body["human"] = True
+    response = await client.post(f"/v1/desktop/sessions/{OTHER}/seen", json=body)
     assert response.status_code == 200, response.text
-    assert response.json()["result"] == {**state, "supported": None}, response.text
-    assert calls == [{"session_id": OTHER, "token": REQUEST_ID, "peer": PEER}]
+    assert response.json()["result"] == {**state, "supported": None, "human_unread": None}
+    assert calls == [{"session_id": OTHER, "token": REQUEST_ID, "peer": PEER, "human": human}]
     # NOTHING WAS WRITTEN HERE: the row is not this device's to clear.
     assert not (root / "sessions" / OTHER).is_dir()
 
@@ -1842,6 +1846,7 @@ async def test_a_local_read_receipt_still_runs_here(
             "kind": state["kind"],
             "unseen": False,
             "revision": state["revision"],
+            "human_unread": None,
             "supported": None,
         },
     }, response.text

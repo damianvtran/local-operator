@@ -374,6 +374,25 @@ class IntegrationsClient:
     async def get_app(self, tenant_id: str, app_id: str) -> dict[str, Any]:
         return await self._call("GET", f"/tenants/{tenant_id}/integrations/apps/{app_id}")
 
+    async def update_app(
+        self,
+        tenant_id: str,
+        app_id: str,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+    ) -> dict[str, Any]:
+        # Metadata edits use the REST PATCH without a widening commitment. Keep
+        # empty descriptions on the wire so the owner can clear the field.
+        body: dict[str, str] = {}
+        if name is not None:
+            body["name"] = name
+        if description is not None:
+            body["description"] = description
+        if not body:
+            raise IntegrationRefusal("invalid", "update_app needs name or description.")
+        return await self._call("PATCH", f"/tenants/{tenant_id}/integrations/apps/{app_id}", body)
+
     async def create_draft(self, tenant_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
         return await self._call("POST", f"/tenants/{tenant_id}/integrations/apps", body)
 

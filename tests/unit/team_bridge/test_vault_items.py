@@ -33,6 +33,7 @@ from local_operator.team_bridge.types import (
     parse_vault_item_pills,
     validate_vault_items,
 )
+from local_operator.tools.tool_docs import render_tool_doc
 from local_operator.vault_agent import eligibility
 
 VLT_1 = "vlt_" + "a" * 24
@@ -174,11 +175,45 @@ def test_bridge_tool_schema_hides_vault_items_when_vault_gate_is_closed(
     closed = build_bridge_tool(ctx)
     assert closed is not None
     assert "vault_items" not in closed.parameters["properties"]
+    assert "vault_share" not in render_tool_doc(closed)
 
     monkeypatch.setattr(eligibility, "is_open", lambda _root: True)
     opened = build_bridge_tool(ctx)
     assert opened is not None
     assert "vault_items" in opened.parameters["properties"]
+    assert "from vault_share, not grants" in render_tool_doc(opened)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending", [False, True])
+async def test_model_receipt_does_not_claim_access_or_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pending: bool
+) -> None:
+    class Client(StubBridgeClient):
+        async def conversation_send(self, conversation_id: str, **kwargs: Any) -> dict[str, Any]:
+            result = await super().conversation_send(conversation_id, **kwargs)
+            if pending:
+                return {"status": "pending_approval", "approval_id": "boa_test"}
+            return result
+
+    monkeypatch.setattr(eligibility, "is_open", lambda _root: True)
+    client = Client()
+    ctx = ToolContext(bridge_runtime=_runtime(tmp_path, client))
+    tool = build_bridge_tool(ctx)
+    assert tool is not None
+    refs = [{"vault_id": VLT_1, "item_id": VIT_1}]
+    receipt = await tool.execute(
+        "post",
+        {"op": "channel_post", "channel_id": "bcv_room1234", "vault_items": refs},
+        None,
+        None,
+        ctx,
+    )
+    assert not receipt.is_error and receipt.details is not None
+    assert receipt.details["vault_items"] == refs
+    assert ("Not delivered yet" in receipt.text) is pending
+    assert ("no access grant or proof of receipt" in receipt.text) is not pending
+    assert "Vault reference only" not in repr(client.calls)
 
 
 @pytest.mark.asyncio
@@ -293,6 +328,8 @@ async def test_incoming_reads_and_wake_cards_surface_sanitized_vault_item_hints(
         ToolContext(bridge_runtime=runtime),
     )
     assert not hist.is_error, hist.text
+    assert "references only, not authorization" in hist.text
+    assert "If independently authorized and the tool offers it" in hist.text
     assert f'secret(op="vault_resolve", vault_id="{VLT_1}", item_id="{VIT_1}")' in hist.text
     assert f'secret(op="vault_resolve", vault_id="{VLT_2}", item_id="{VIT_2}")' in hist.text
     assert "NEVER_SHOW_THIS" not in hist.text

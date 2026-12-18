@@ -47,3 +47,15 @@ def ask_title(*, org: str) -> Msg:
 
 def ask_updates(*, count: int | float, names: str) -> Msg:
     return Msg("wire.hub_pull.ask.updates", {"count": count, "names": names})
+
+
+def team_subscription_ask_enable() -> Msg:
+    return Msg("wire.hub_pull.team_subscription.ask.enable", {})
+
+
+def team_subscription_ask_enable_description() -> Msg:
+    return Msg("wire.hub_pull.team_subscription.ask.enable.description", {})
+
+
+def team_subscription_ask_title(*, org: str) -> Msg:
+    return Msg("wire.hub_pull.team_subscription.ask.title", {"org": org})

@@ -45,7 +45,9 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
+import weakref
 from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
@@ -699,6 +701,102 @@ def settle_spawned_broker(
     return SpawnedBrokerStop("stopped", live)
 
 
+def _broker_cwd() -> str:
+    """Return a neutral working directory for the detached secret broker.
+
+    ``"/"`` on POSIX and the current drive root (e.g. ``"C:\\\\"``) on Windows.
+    Because the detached broker outlives its starter for up to
+    ``IDLE_SHUTDOWN_S``, inheriting the caller's ``cwd`` would pin temporary
+    directories or Git worktrees open and make Guard's ``cwd_holders`` check
+    see a live foreign process inside an otherwise-clean worktree.
+    """
+    return os.path.abspath(os.sep)
+
+
+def _normalize_extra_args(extra_args: tuple[str, ...]) -> tuple[str, ...]:
+    """Anchor relative ``--bind`` socket paths before spawning from a neutral ``cwd``.
+
+    Uses :func:`os.path.abspath` rather than :meth:`Path.resolve` so already-
+    absolute macOS symlinked paths (e.g. ``/var/folders/...``) are never
+    rewritten into ``/private/var/folders/...``, keeping
+    ``_runtime_fallback_dir``'s SHA-256 socket-path digest identical between
+    parent and child.
+    """
+    normalized: list[str] = []
+    index = 0
+    total = len(extra_args)
+    while index < total:
+        arg = extra_args[index]
+        if arg == "--bind" and index + 1 < total:
+            value = extra_args[index + 1]
+            normalized.append(arg)
+            normalized.append(
+                os.path.abspath(value) if value and not os.path.isabs(value) else value
+            )
+            index += 2
+            continue
+        if arg.startswith("--bind="):
+            value = arg[len("--bind=") :]
+            anchored = os.path.abspath(value) if value and not os.path.isabs(value) else value
+            normalized.append(f"--bind={anchored}")
+            index += 1
+            continue
+        normalized.append(arg)
+        index += 1
+    return tuple(normalized)
+
+
+def _prepare_broker_env(base: Path | None) -> dict[str, str]:
+    """Build the broker subprocess environment with cwd-independent paths.
+
+    Anchors relative config, temp and ``PYTHONPATH`` entries with
+    :func:`os.path.abspath` (never :meth:`Path.resolve`, which would rewrite
+    macOS ``/var/folders`` symlinks and break ``_runtime_fallback_dir``'s
+    socket-path digest). Preserves implicit-``cwd`` package import only when
+    ``local_operator`` was imported strictly via ``""`` in an uninstalled
+    checkout.
+    """
+    from local_operator.paths import CONFIG_DIR_ENV
+
+    environment = os.environ.copy()
+    if base is not None:
+        environment[CONFIG_DIR_ENV] = os.path.abspath(base)
+    else:
+        raw_cfg = environment.get(CONFIG_DIR_ENV)
+        if raw_cfg and not os.path.isabs(raw_cfg):
+            environment[CONFIG_DIR_ENV] = os.path.abspath(raw_cfg)
+
+    for temp_var in ("TMPDIR", "TEMP", "TMP"):
+        raw_temp = environment.get(temp_var)
+        if raw_temp and not os.path.isabs(raw_temp):
+            environment[temp_var] = os.path.abspath(raw_temp)
+
+    raw_pythonpath = environment.get("PYTHONPATH")
+    if raw_pythonpath:
+        entries = [os.path.abspath(part or ".") for part in raw_pythonpath.split(os.pathsep)]
+        environment["PYTHONPATH"] = os.pathsep.join(entries)
+
+    pkg_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    try:
+        cwd_real = os.path.realpath(os.getcwd())
+    except OSError:
+        cwd_real = None
+    pkg_real = os.path.realpath(pkg_root)
+    if cwd_real is not None and pkg_real == cwd_real:
+        reachable_sys_paths = {os.path.realpath(p) for p in sys.path[1:] if p and os.path.isdir(p)}
+        has_editable_hook = any(
+            "editable" in repr(item).lower() and "local_operator" in repr(item).lower()
+            for item in (*sys.path, *sys.meta_path)
+        )
+        if pkg_real not in reachable_sys_paths and not has_editable_hook:
+            existing = [p for p in environment.get("PYTHONPATH", "").split(os.pathsep) if p]
+            if pkg_real not in {os.path.realpath(p) for p in existing}:
+                existing.append(pkg_root)
+                environment["PYTHONPATH"] = os.pathsep.join(existing)
+
+    return environment
+
+
 def _spawn_broker(base: Path | None, extra_args: tuple[str, ...] = ()) -> subprocess.Popen[bytes]:
     """Launch a detached broker process.
 
@@ -742,12 +840,10 @@ def _spawn_broker(base: Path | None, extra_args: tuple[str, ...] = ()) -> subpro
       module. What it loses is the digest, and that cost is the measured one in
       :func:`_broker_identity`.
     """
-    environment = os.environ.copy()
-    if base is not None:
-        from local_operator.paths import CONFIG_DIR_ENV
-
-        environment[CONFIG_DIR_ENV] = str(base)
-    argv0, executable = _broker_identity(base)
+    environment = _prepare_broker_env(base)
+    normalized_args = _normalize_extra_args(extra_args)
+    identity_base = Path(os.path.abspath(base)) if base is not None else None
+    argv0, executable = _broker_identity(identity_base)
     with open(os.devnull, "rb") as devnull_in, open(os.devnull, "wb") as devnull_out:
         process = subprocess.Popen(
             # ``argv0``/``executable`` are the two independent name axes of
@@ -757,10 +853,16 @@ def _spawn_broker(base: Path | None, extra_args: tuple[str, ...] = ()) -> subpro
             # with costs the child its ``sys.executable`` on Linux (the #1162
             # blocker, measured — see ``_broker_identity``), and ``executable=``
             # is the only thing that lets ``argv[0]`` stop being a path at all.
-            # ``extra_args`` is the roller's successor switches (``secrets.roll``);
-            # empty for every ordinary lazy start.
-            [argv0, "-m", "local_operator.secrets.brokerd", *extra_args],
+            # ``normalized_args`` is the roller's successor switches
+            # (``secrets.roll``), with relative ``--bind`` values anchored before
+            # spawning under the neutral ``cwd``; empty for ordinary lazy starts.
+            [argv0, "-m", "local_operator.secrets.brokerd", *normalized_args],
             executable=executable,
+            # Neutral root cwd: the detached broker lives up to ``IDLE_SHUTDOWN_S``
+            # after its starter exits and must never pin a caller's Git worktree or
+            # temp dir open. Relative config/temp/bind/PYTHONPATH paths were already
+            # anchored via ``os.path.abspath`` (preserving macOS symlinked digests).
+            cwd=_broker_cwd(),
             stdin=devnull_in,
             stdout=devnull_out,
             stderr=devnull_out,
@@ -976,6 +1078,21 @@ def register_session(
     return registered[0] if registered is not None else None
 
 
+# A broker keeps just one registration per PID. Track the actual socket (not
+# a session ID, which can be absent or reused) at the common handshake, so
+# even a channel-only caller immediately supersedes the previous redactor.
+# Never keep a channel alive here: dropping it must still deregister the PID.
+_registration_lock = threading.RLock()
+_registered_channels = weakref.WeakValueDictionary[Path, socket.socket]()
+
+
+def _current_registration(base: Path | None, channel: socket.socket) -> bool:
+    from local_operator.secrets.keys import store_path
+
+    with _registration_lock:
+        return _registered_channels.get(store_path(base).resolve()) is channel
+
+
 def register_session_channel(
     base: Path | None = None,
     *,
@@ -1006,8 +1123,23 @@ def register_session_channel(
     ``lop secret broker stop`` still means stop — a session whose broker was
     stopped on purpose must not resurrect one.
     """
+    from local_operator.secrets.keys import store_path
+
     if ensure and not ensure_broker(base):
         return None
+    # Serialize the handshake, not just the assignment: concurrent responses
+    # need not otherwise arrive in the broker's replacement order.
+    path = store_path(base).resolve()
+    with _registration_lock:
+        registered = _register_channel(base, session_id, caps)
+        if registered is not None:
+            _registered_channels[path] = registered[0]
+        return registered
+
+
+def _register_channel(
+    base: Path | None, session_id: str | None, caps: tuple[str, ...]
+) -> tuple[socket.socket, int | None] | None:
     try:
         from local_operator.secrets.keys import registration_ticket
 

@@ -21,10 +21,9 @@ CONSTRAINTS this module keeps:
   the chain skips this leg without a round trip until a top-up can have landed.
 * **401 is not cached.** A refused bearer usually means a rotated login; the next
   search after ``local-operator login radient`` must reach the server at once.
-* **Cost comes from the server.** A successful response carries a ``cost``
-  object (``amount_usd``, ``basis: "billed"``, ``usage_record_id``); that is the
-  bill, so it is recorded verbatim. Only when it is missing is the published
-  $0.01 rate used, labelled as a list price rather than a bill.
+* **Cost comes from the server.** Keep the server's ``cost`` amount even if
+  it is a quote, but only ``basis: "billed"`` proves a bill. Fall back to the
+  published $0.01 rate only when the amount is missing.
 
 The base URL is never hard-coded: ``configured_radient_base_url`` resolves the
 configured hub (staging, legacy gateway or canonical) exactly as the rest of the
@@ -191,38 +190,35 @@ async def _radient_token(config_dir: Path | None, base: str) -> str:
 
 
 def _search_cost(payload: dict[str, Any]) -> tuple[SearchCost, SearchUsage]:
-    """The bill from the server's ``cost`` object, or the list-price fallback."""
-    from local_operator.clients.radient_cost import micro_from_amount
+    """The server's stated amount and basis, or the list-price fallback."""
+    from local_operator.clients.radient_cost import cost_from_payload
+    from local_operator.session.channel_spend import BASIS_BILLED as BILLED
     from local_operator.web_search.cost import (
         BASIS_BILLED,
         BASIS_PER_SEARCH,
         PROVIDER_USD_PER_SEARCH,
     )
 
-    cost = payload.get("cost")
-    if isinstance(cost, dict):
-        # The Radient cost contract allows a decimal STRING amount (the shape that
-        # survives JSON without rounding); the shared parser reads both, so a
-        # "0.0025" bill is recorded as billed rather than replaced by the list
-        # price (PR #4553 review round 1, R1-4).
-        micro = micro_from_amount(cost.get("amount_usd"))
-        units = cost.get("units")
-        if micro is not None and micro >= 0:
-            vendor = str(cost.get("provider") or RADIENT_SEARCH_PROVIDER)
-            return (
-                SearchCost(
-                    usd=micro / 1_000_000,
-                    basis=f"{BASIS_BILLED} Radient ({vendor})",
-                    priced_from_usage=True,
-                ),
-                SearchUsage(
-                    credits=(
-                        float(units)
-                        if isinstance(units, (int, float)) and not isinstance(units, bool)
-                        else None
-                    )
-                ),
-            )
+    # A decimal amount is not evidence of settlement. The shared parser also
+    # handles decimal strings and maps quotes/unknowns like the media tools.
+    cost = cost_from_payload(payload)
+    if cost is not None and cost.amount_micro is not None and cost.amount_micro >= 0:
+        vendor = cost.provider or RADIENT_SEARCH_PROVIDER
+        source = f"Radient ({vendor})"
+        label = (
+            f"{BASIS_BILLED} {source}"
+            if cost.basis == BILLED
+            else f"{source}; {cost.basis.replace('_', ' ')}"
+        )
+        return (
+            SearchCost(
+                usd=cost.amount_micro / 1_000_000,
+                basis=label,
+                server_basis=cost.basis,
+                priced_from_usage=True,
+            ),
+            SearchUsage(credits=cost.units),
+        )
     return (
         SearchCost(
             usd=PROVIDER_USD_PER_SEARCH["radient"],

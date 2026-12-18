@@ -1208,3 +1208,402 @@ async def test_torn_newest_todo_and_wake_rows_never_supersede_the_last_valid_cop
     on_disk = _journal_lines(path)
     assert valid_todo in on_disk and valid_wake in on_disk, "the last VALID rows must survive"
     reopened.close()
+
+
+def test_collapsible_custom_types_include_system_prefix_and_active_route_and_exclude_protected():
+    """Pin new collapsible members and strictly excluded accumulating/per-key types."""
+    from local_operator.session.file_provenance import (
+        RECEIPT as FILE_PROVENANCE_RECEIPT,
+    )
+    from local_operator.session.session import ACTIVE_ROUTE_CUSTOM_TYPE
+    from local_operator.session.transcript import (
+        _COLLAPSIBLE_CUSTOM_TYPES,
+        SESSION_BINDING_CUSTOM_TYPE,
+    )
+
+    assert "system_prefix" in _COLLAPSIBLE_CUSTOM_TYPES
+    assert ACTIVE_ROUTE_CUSTOM_TYPE in _COLLAPSIBLE_CUSTOM_TYPES
+    assert SESSION_BINDING_CUSTOM_TYPE not in _COLLAPSIBLE_CUSTOM_TYPES
+    assert "hub_communication" not in _COLLAPSIBLE_CUSTOM_TYPES
+    assert FILE_PROVENANCE_RECEIPT not in _COLLAPSIBLE_CUSTOM_TYPES
+
+
+@pytest.mark.asyncio
+async def test_resolve_attachments_does_not_mutate_resident_entries_before_compact_file(tmp_path):
+    """Regression: build_llm_history() followed by compact_file() must NEVER inline base64
+    or empty data back into transcript.jsonl on disk."""
+    import base64
+
+    from local_operator.harness.types import ImageContent
+
+    directory = tmp_path / "sess"
+    transcript = Transcript(directory)
+    raw_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"A" * 4096).decode("ascii")
+    img_msg = Message(
+        role="user",
+        content=[
+            TextContent(text="look at this"),
+            ImageContent(data=raw_b64, mime_type="image/png"),
+        ],
+    )
+    await transcript.append_message(img_msg)
+    # Also add a foldable prune so compact_file() actually rewrites the file.
+    big_tool = Message(
+        role="tool",
+        content=[TextContent(text="x" * 2048)],
+        tool_call_id="call-1",
+        tool_name="bash",
+    )
+    await transcript.append_message(big_tool)
+    await transcript.append_prune(big_tool.id, "[pruned]")
+
+    # Replay calls _resolve_attachments on every message.
+    history = transcript.build_llm_history()
+    resolved_img = next(
+        b
+        for m in history
+        if isinstance(m, Message) and m.id == img_msg.id
+        for b in m.content
+        if getattr(b, "type", None) == "image"
+    )
+    assert isinstance(resolved_img, ImageContent)
+    assert resolved_img.data == raw_b64
+
+    # Resident entry payload must still hold the attachment digest, NEVER inline data.
+    resident = next(e for e in transcript.entries() if e.id == img_msg.id)
+    img_block = resident.payload["content"][1]
+    assert "attachment" in img_block and "data" not in img_block
+
+    # compact_file() rewrites transcript.jsonl: disk must still carry the ref, not base64!
+    reclaimed = await transcript.compact_file(min_reclaim_bytes=1)
+    assert reclaimed > 0
+    on_disk = (directory / "transcript.jsonl").read_text(encoding="utf-8")
+    assert raw_b64 not in on_disk
+    assert f'"attachment":"{img_block["attachment"]}"' in on_disk
+    transcript.close()
+
+
+@pytest.mark.asyncio
+async def test_compact_file_folds_structural_bloat_and_skips_when_held(tmp_path):
+    """Live compact_file() folds superseded compactions (>2), pre-cut native_replay,
+    and oversized non-allowlisted tool details with exact reclaimable_bytes() parity,
+    and skips structural folding when the session has an operator hold."""
+    from local_operator.session import cleanup
+
+    sessions = tmp_path / "sessions"
+    unheld_dir = sessions / "liveunheld01"
+    held_dir = sessions / "liveheld0001"
+    held_dir.mkdir(parents=True)
+    assert cleanup.set_hold(sessions, "liveheld0001", reason="evidence", by="tests")
+
+    async def _populate(directory: Path) -> Transcript:
+        t = Transcript(directory)
+        m1 = Message.user("first")
+        await t.append_message(m1)
+        a1 = Message(
+            role="assistant",
+            content=[TextContent(text="reply 1")],
+            provider_payload={"native_replay": {"opaque": "R" * 12_000}},
+        )
+        await t.append_message(a1)
+        tool1 = Message(
+            role="tool",
+            content=[TextContent(text="ok")],
+            tool_call_id="tc1",
+            tool_name="bash",
+            provider_payload={
+                "context_shrunk_here": True,
+                "details": {
+                    "cost_usd": 0.02,
+                    "artifacts": [{"digest": "a" * 32, "blob": "K" * 6000}],
+                    "exit_code": 0,
+                    "small_note": "keep",
+                    "huge_stdout": "S" * 10_000,
+                },
+            },
+        )
+        await t.append_message(tool1)
+        m2 = Message.user("second")
+        await t.append_message(m2)
+        await t.append_compaction(
+            "sum-0",
+            m2.id,
+            100,
+            preserved_user_turns=[{"id": m1.id, "text": "first" * 1000}],
+            preserve_data={"snapcompact": {"blob": "X" * 10_000}, "attachments": [{"id": "a0"}]},
+        )
+        m3 = Message.user("third")
+        await t.append_message(m3)
+        await t.append_compaction(
+            "sum-1",
+            m3.id,
+            200,
+            preserved_user_turns=[{"id": m2.id, "text": "second"}],
+            preserve_data={"snapcompact": {"blob": "Y" * 5000}},
+        )
+        m4 = Message.user("fourth")
+        await t.append_message(m4)
+        a_kept = Message(
+            role="assistant",
+            content=[TextContent(text="kept reply")],
+            provider_payload={"native_replay": {"opaque": "KEEP_ME"}},
+        )
+        await t.append_message(a_kept)
+        await t.append_compaction(
+            "sum-2",
+            m4.id,
+            300,
+            preserved_user_turns=[{"id": m3.id, "text": "third"}],
+            preserve_data={"snapcompact": {"blob": "Z" * 5000}},
+        )
+        return t
+
+    unheld = await _populate(unheld_dir)
+    expected = unheld.reclaimable_bytes()
+    assert expected > 25_000
+    reclaimed = await unheld.compact_file(min_reclaim_bytes=1)
+    assert reclaimed == expected
+    assert unheld.reclaimable_bytes() == 0
+
+    reopened = Transcript(unheld_dir)
+    compactions = [e for e in reopened.entries() if e.type == "compaction"]
+    assert len(compactions) == 3
+    # Oldest compaction stripped of snapcompact + preserved_user_turns, keeps attachments + summary.
+    assert compactions[0].payload["summary"] == "sum-0"
+    assert "preserved_user_turns" not in compactions[0].payload
+    assert compactions[0].payload.get("preserve_data") == {"attachments": [{"id": "a0"}]}
+    # Newest 2 compactions kept 100% intact.
+    assert "snapcompact" in compactions[1].payload.get("preserve_data", {})
+    assert "snapcompact" in compactions[2].payload.get("preserve_data", {})
+    # Pre-cut assistant native_replay dropped; post-cut assistant native_replay kept.
+    assistants = [
+        e
+        for e in reopened.entries()
+        if e.type == "message" and e.payload.get("role") == "assistant"
+    ]
+    assert "provider_payload" not in assistants[0].payload
+    assert assistants[1].payload["provider_payload"]["native_replay"] == {"opaque": "KEEP_ME"}
+    # Pre-cut tool dropped huge_stdout, kept allowlisted keys + small_note + sibling key.
+    tool_entry = next(
+        e for e in reopened.entries() if e.type == "message" and e.payload.get("role") == "tool"
+    )
+    assert tool_entry.payload["provider_payload"]["context_shrunk_here"] is True
+    details = tool_entry.payload["provider_payload"]["details"]
+    assert "huge_stdout" not in details
+    assert details["cost_usd"] == 0.02
+    assert details["exit_code"] == 0
+    assert details["small_note"] == "keep"
+    assert len(details["artifacts"]) == 1
+    reopened.close()
+    unheld.close()
+
+    # Held session skips structural folding completely in compact_file().
+    held = await _populate(held_dir)
+    assert held.reclaimable_bytes() == 0
+    assert await held.compact_file(min_reclaim_bytes=1) == 0
+    held.close()
+
+
+@pytest.mark.asyncio
+async def test_folding_preserves_bridge_tool_details_and_taint_invariance(tmp_path):
+    """B1 regression: pre-cut folding must NOT strip details keys on ``bridge`` tool
+    messages, keeping ``bridge_result_is_inbound`` invariant in BOTH directions across
+    ``fold_transcript_file_lines()`` and ``Transcript.compact_file()``."""
+    from local_operator.harness.bridge_egress import (
+        bridge_result_is_inbound,
+        entry_is_taint_source,
+    )
+    from local_operator.session.transcript import (
+        TranscriptEntry,
+        fold_transcript_file_lines,
+    )
+
+    large_members = [{"id": f"m-{i:04d}", "name": "member-" + ("x" * 60)} for i in range(80)]
+    large_body = "B" * 6000
+
+    async def _seed_session(directory: Path) -> tuple[Transcript, dict[str, str]]:
+        t = Transcript(directory)
+        u0 = Message.user("before compaction")
+        await t.append_message(u0)
+
+        # 1. Clean bridge directory listing (>4 KiB ``members``):
+        #    dropping ``members`` would flip bridge_result_is_inbound False -> True.
+        clean_dir = Message(
+            role="tool",
+            content=[TextContent(text="directory ok")],
+            tool_call_id="b-clean",
+            tool_name="bridge",
+            provider_payload={"details": {"ok": True, "members": large_members}},
+        )
+        # 2. Tainted bridge failure carrying >4 KiB ``content`` (_BODY_KEYS):
+        #    dropping ``content`` would flip bridge_result_is_inbound True -> False.
+        tainted_err = Message(
+            role="tool",
+            content=[TextContent(text="error with body")],
+            tool_call_id="b-err",
+            tool_name="bridge",
+            provider_payload={"details": {"ok": False, "content": large_body}},
+        )
+        # 3. Tainted bridge ``state="working"`` with >4 KiB ``text`` (_BODY_KEYS):
+        #    dropping ``text`` would flip bridge_result_is_inbound True -> False.
+        tainted_working = Message(
+            role="tool",
+            content=[TextContent(text="working with body")],
+            tool_call_id="b-work",
+            tool_name="bridge",
+            provider_payload={"details": {"ok": True, "state": "working", "text": large_body}},
+        )
+        # 4. Tainted bridge ``state="done"`` with >4 KiB ``content`` (_BODY_KEYS):
+        #    dropping ``content`` would flip bridge_result_is_inbound True -> False.
+        tainted_done = Message(
+            role="tool",
+            content=[TextContent(text="done with body")],
+            tool_call_id="b-done",
+            tool_name="bridge",
+            provider_payload={"details": {"ok": True, "state": "done", "content": large_body}},
+        )
+        # 5. Control: non-bridge tool with >4 KiB ``huge_stdout`` MUST still fold.
+        control_bash = Message(
+            role="tool",
+            content=[TextContent(text="bash ok")],
+            tool_call_id="bash-1",
+            tool_name="bash",
+            provider_payload={"details": {"exit_code": 0, "huge_stdout": "S" * 8000}},
+        )
+        for msg in (clean_dir, tainted_err, tainted_working, tainted_done, control_bash):
+            await t.append_message(msg)
+
+        u1 = Message.user("after compaction")
+        await t.append_message(u1)
+        await t.append_compaction("summary", u1.id, 100)
+        return t, {
+            "clean_dir": clean_dir.id,
+            "tainted_err": tainted_err.id,
+            "tainted_working": tainted_working.id,
+            "tainted_done": tainted_done.id,
+            "control_bash": control_bash.id,
+        }
+
+    def _assert_taint_invariants(
+        entries_by_id: dict[str, TranscriptEntry], ids: dict[str, str]
+    ) -> None:
+        clean_e = entries_by_id[ids["clean_dir"]]
+        assert bridge_result_is_inbound(clean_e.payload.get("provider_payload")) is False
+        assert entry_is_taint_source(clean_e.type, clean_e.payload) is False
+        assert len(clean_e.payload["provider_payload"]["details"]["members"]) == len(large_members)
+
+        for key in ("tainted_err", "tainted_working", "tainted_done"):
+            e = entries_by_id[ids[key]]
+            assert bridge_result_is_inbound(e.payload.get("provider_payload")) is True, key
+            assert entry_is_taint_source(e.type, e.payload) is True, key
+
+        # Control non-bridge tool WAS folded so we know folding actually executed.
+        bash_details = entries_by_id[ids["control_bash"]].payload["provider_payload"]["details"]
+        assert "huge_stdout" not in bash_details
+        assert bash_details["exit_code"] == 0
+
+    # Path A: streaming pre-compression folder ``fold_transcript_file_lines()``
+    t_stream, ids_stream = await _seed_session(tmp_path / "stream_sess")
+    t_stream.close()
+    changed, line_iter = fold_transcript_file_lines(tmp_path / "stream_sess" / "transcript.jsonl")
+    assert changed is True and line_iter is not None
+    folded_entries = [
+        entry
+        for raw in line_iter
+        if raw.strip()
+        and (entry := TranscriptEntry.from_json(raw.decode("utf-8"), warn_malformed=False))
+        is not None
+    ]
+    _assert_taint_invariants({e.id: e for e in folded_entries}, ids_stream)
+
+    # Path B: live ``Transcript.compact_file()``
+    t_live, ids_live = await _seed_session(tmp_path / "live_sess")
+    expected_reclaim = t_live.reclaimable_bytes()
+    assert expected_reclaim > 7000
+    reclaimed = await t_live.compact_file(min_reclaim_bytes=1)
+    assert reclaimed == expected_reclaim
+    assert t_live.reclaimable_bytes() == 0
+    t_live.close()
+    reopened = Transcript(tmp_path / "live_sess")
+    try:
+        _assert_taint_invariants({e.id: e for e in reopened.entries()}, ids_live)
+    finally:
+        reopened.close()
+
+
+def test_fold_transcript_file_lines_malformed_first_kept_entry_id_fails_closed(tmp_path):
+    """m2 regression: malformed non-string ``first_kept_entry_id`` yields cut=0
+    (matching ``context_cut_index``), whereas explicit ``None`` cuts after compaction."""
+    from local_operator.session.transcript import (
+        TranscriptEntry,
+        context_cut_index,
+        fold_transcript_entries,
+        fold_transcript_file_lines,
+    )
+
+    msg_entry = {
+        "id": "m1",
+        "ts": 1.0,
+        "type": "message",
+        "payload": {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "hello"}],
+            "provider_payload": {"native_replay": {"opaque": "R" * 4000}},
+        },
+    }
+
+    # Case 1: malformed non-string ``first_kept_entry_id`` (e.g. int 123) -> cut = 0.
+    bad_path = tmp_path / "malformed_fk.jsonl"
+    bad_rows = [
+        msg_entry,
+        {
+            "id": "c1",
+            "ts": 2.0,
+            "type": "compaction",
+            "payload": {"summary": "sum", "first_kept_entry_id": 123, "tokens_before": 50},
+        },
+    ]
+    bad_path.write_text(
+        "\n".join(json.dumps(r, separators=(",", ":")) for r in bad_rows) + "\n",
+        encoding="utf-8",
+    )
+    parsed_bad = [
+        e
+        for line in bad_path.read_text(encoding="utf-8").splitlines()
+        if (e := TranscriptEntry.from_json(line, warn_malformed=False)) is not None
+    ]
+    assert context_cut_index(parsed_bad, quiet=True) == 0
+    assert fold_transcript_entries(parsed_bad)[1] is False
+    changed_bad, iter_bad = fold_transcript_file_lines(bad_path)
+    assert changed_bad is False and iter_bad is None
+
+    # Case 2: explicit ``first_kept_entry_id: None`` -> cut = compaction_line + 1.
+    none_path = tmp_path / "none_fk.jsonl"
+    none_rows = [
+        msg_entry,
+        {
+            "id": "c1",
+            "ts": 2.0,
+            "type": "compaction",
+            "payload": {"summary": "sum", "first_kept_entry_id": None, "tokens_before": 50},
+        },
+    ]
+    none_path.write_text(
+        "\n".join(json.dumps(r, separators=(",", ":")) for r in none_rows) + "\n",
+        encoding="utf-8",
+    )
+    parsed_none = [
+        e
+        for line in none_path.read_text(encoding="utf-8").splitlines()
+        if (e := TranscriptEntry.from_json(line, warn_malformed=False)) is not None
+    ]
+    assert context_cut_index(parsed_none, quiet=True) == 2
+    assert fold_transcript_entries(parsed_none)[1] is True
+    changed_none, iter_none = fold_transcript_file_lines(none_path)
+    assert changed_none is True and iter_none is not None
+    folded_none = [
+        e
+        for raw in iter_none
+        if (e := TranscriptEntry.from_json(raw.decode("utf-8"), warn_malformed=False)) is not None
+    ]
+    assert "provider_payload" not in folded_none[0].payload

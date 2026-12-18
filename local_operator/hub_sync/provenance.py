@@ -489,6 +489,13 @@ def write_baseline(
     ) != (record.kind, record.local_id, record.hub_id, record.tenant_id):
         raise LinkError("origin-conflict", "baseline identity does not match the local origin")
     current = read_baseline(config_dir, record.kind, record.local_id)
+    if record.kind == "team":
+        from local_operator.hub_sync import apply_origin
+
+        if apply_origin.is_agent_cli() and (current is None or current.identity is None):
+            # An identified team link can subscribe by default. Guard the
+            # committed predecessor so a stale CLI read cannot recreate one.
+            raise BaselineError(apply_origin.AGENT_SUBSCRIPTION_REFUSAL)
     if proven_public_rescope and current is None:
         # A rescope REPAIRS an existing row; it never creates one (review round
         # 1, R3). Falling through to an ordinary write here would let the

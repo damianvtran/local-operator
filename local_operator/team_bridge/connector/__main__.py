@@ -46,7 +46,10 @@ import sys
 import time
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from local_operator.vault_agent.transfer_receiver import TransferHost
 
 logger = logging.getLogger("local_operator.team_bridge.connector")
 
@@ -297,7 +300,12 @@ def _configure_logging(config_dir: Path) -> logging.Handler | None:
     return handler
 
 
-async def _main_async(args: argparse.Namespace, stop: asyncio.Event | None = None) -> int:
+async def _main_async(
+    args: argparse.Namespace,
+    stop: asyncio.Event | None = None,
+    *,
+    transfer_host: TransferHost | None = None,
+) -> int:
     from local_operator.providers.auth_store import AuthStore
     from local_operator.team_bridge.client import (
         DEFAULT_RADIENT_API_BASE_URL,
@@ -435,6 +443,7 @@ async def _main_async(args: argparse.Namespace, stop: asyncio.Event | None = Non
                 auth_store=auth_store,
                 access_provider=access_provider,
                 owner_source=owner_source,
+                transfer_host=transfer_host,
                 # Set by a stop signal: no NEW iteration starts, and every
                 # pause/idle wakes at once. Returns ``None``, ending this loop.
                 stop=stop,

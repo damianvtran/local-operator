@@ -1,0 +1,5 @@
+{
+  "cli.heavy_runner.leftovers_stopped": "बचे हुए प्रोसेस रोके गए: कमांड खत्म होने के {grace} सेकंड बाद भी उसके छोड़े हुए प्रोसेस चल रहे थे, इसलिए उन्हें SIGTERM (फिर SIGKILL) भेजा गया और उनके खत्म होने पर स्लॉट छोड़ दिया गया",
+  "cli.heavy_runner.holder_subagent": "{who} (सत्र {owner} का उप-एजेंट)",
+  "cli.heavy_runner.holder_subagent_labelled": "{who} (उप-एजेंट “{label}”, सत्र {owner} का)"
+}

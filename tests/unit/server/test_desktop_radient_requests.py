@@ -128,6 +128,21 @@ def test_endpoint_maps_the_org_family() -> None:
     ) == ("GET", "/tenants/org-1/skills/sk-1")
 
 
+@pytest.mark.parametrize("operation", ["org_team_subscription.get", "org_team_subscription.set"])
+def test_org_team_subscription_requires_account_and_tenant_identifiers(operation: str) -> None:
+    is_set = operation.endswith(".set")
+    mutation = {"request_id": RID, "payload": {"enabled": True}} if is_set else {}
+    body = {"operation": operation, "account_id": "account-1", "tenant_id": "org-1", **mutation}
+    assert endpoint(RadientRequest.model_validate(body)) == ("POST" if is_set else "GET", "")
+
+    for key in ("account_id", "tenant_id"):
+        with pytest.raises(ValueError):
+            RadientRequest.model_validate({k: v for k, v in body.items() if k != key})
+        for invalid in (None, "", "../other", 17):
+            with pytest.raises(ValueError):
+                RadientRequest.model_validate({**body, key: invalid})
+
+
 @pytest.mark.parametrize(
     ("operation", "envelope", "expected"),
     [

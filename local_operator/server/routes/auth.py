@@ -206,7 +206,6 @@ async def providers(host: DesktopAuth = Depends(get_desktop_auth)):
             )
         from local_operator.providers.login_catalog import picker_description
 
-        vertex = stored_route_suggestion("google-vertex", host.store)
         rows = []
         for view_row in view:
             provider = view_row.definition
@@ -267,6 +266,15 @@ async def providers(host: DesktopAuth = Depends(get_desktop_auth)):
                         "suggested_model": _suggestion(storage_id),
                     }
                 )
+            # The featured OpenAI card leads with ChatGPT before sign-in.
+            # Once connected, Make default must follow the actual route, not
+            # offer a subscription model to a key-only account.
+            if storage_id == "openai" and not view_row.has_credential:
+                suggestion = suggested_model_for(storage_id, oauth=True)
+            elif storage_id in ("openai", "google-vertex"):
+                suggestion = stored_route_suggestion(storage_id, host.store)
+            else:
+                suggestion = suggested_model_for(storage_id)
             rows.append(
                 {
                     "id": provider.id,
@@ -315,13 +323,10 @@ async def providers(host: DesktopAuth = Depends(get_desktop_auth)):
                     "has_credential": view_row.has_credential,
                     "stored_credentials": view_row.stored_credentials,
                     "base_url": provider.base_url,
-                    # The provider row also drives Make default. Vertex Cloud
-                    # users should see their inference route's model, not the
-                    # Express recommendation still shown on the key method.
                     "suggested_model": (
-                        {"id": vertex.id, "name": vertex.name}
-                        if storage_id == "google-vertex" and vertex is not None
-                        else _suggestion(storage_id)
+                        {"id": suggestion.id, "name": suggestion.name}
+                        if suggestion is not None
+                        else None
                     ),
                 }
             )
@@ -631,10 +636,13 @@ async def probe_provider(provider_id: str, host: DesktopAuth = Depends(get_deskt
             response = await client.get(base_url.rstrip("/") + "/models")
     except httpx.HTTPError:
         # The exception text can carry the resolved endpoint and proxy details.
-        # The user needs the verdict and the address they configured, which the
-        # grid already shows, not a transport dump.
+        # The user needs the verdict and an actionable local-server CTA, not a
+        # transport dump.
         return _reply(
-            {"reachable": False, "detail": "No server answered at this address."},
+            {
+                "reachable": False,
+                "detail": w.local_probe_unreachable().envelope()["text"],
+            },
             "Provider not reachable.",
         )
     # Any HTTP answer proves something is listening and speaking HTTP, which is

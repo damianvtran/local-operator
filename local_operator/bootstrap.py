@@ -180,6 +180,7 @@ def resolve_model_configuration(
             # see ``server/routes/speech.py``, which calls ``configure_model``
             # directly and leaves the parameter at its ``None`` default.
             reasoning_effort=configured_effort(config_manager),
+            reasoning_effort_is_default=True,
             **chat_args,
         )
     except Exception as exc:

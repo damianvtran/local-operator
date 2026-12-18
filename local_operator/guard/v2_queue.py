@@ -426,6 +426,75 @@ class GuardV2Queue:
         finally:
             conn.close()
 
+    def strip_work_safety_for_tenant(self, tenant_id: str) -> int:
+        """Remove ``work_safety_v1`` from pending trace rows for ``tenant_id``."""
+
+        if not self.exists() or not tenant_id:
+            return 0
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                "SELECT id, body FROM queued_records"
+                " WHERE tenant_id = ? AND family = ? AND state = 'pending'",
+                (tenant_id, FAMILY_TRACES),
+            ).fetchall()
+            stripped = 0
+            for row in rows:
+                try:
+                    parsed = json.loads(row["body"])
+                except ValueError:
+                    continue
+                if isinstance(parsed, dict) and "work_safety_v1" in parsed:
+                    parsed.pop("work_safety_v1", None)
+                    conn.execute(
+                        "UPDATE queued_records SET body = ? WHERE id = ?",
+                        (json.dumps(parsed, sort_keys=True, separators=(",", ":")), int(row["id"])),
+                    )
+                    stripped += 1
+            conn.execute("COMMIT")
+            return stripped
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def strip_all_work_safety(self) -> int:
+        """Remove ``work_safety_v1`` from every pending trace row across all tenants."""
+
+        if not self.exists():
+            return 0
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                "SELECT id, body FROM queued_records WHERE family = ? AND state = 'pending'",
+                (FAMILY_TRACES,),
+            ).fetchall()
+            stripped = 0
+            for row in rows:
+                try:
+                    parsed = json.loads(row["body"])
+                except ValueError:
+                    continue
+                if isinstance(parsed, dict) and "work_safety_v1" in parsed:
+                    parsed.pop("work_safety_v1", None)
+                    conn.execute(
+                        "UPDATE queued_records SET body = ? WHERE id = ?",
+                        (json.dumps(parsed, sort_keys=True, separators=(",", ":")), int(row["id"])),
+                    )
+                    stripped += 1
+            conn.execute("COMMIT")
+            return stripped
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
     def purge_session(self, session_id: str) -> int:
         """Delete pending rows belonging to ``session_id`` (private veto)."""
 

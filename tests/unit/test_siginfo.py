@@ -171,6 +171,7 @@ def _fake_supported_platform(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     lookups: list[str] = []
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(siginfo, "_struct_type", lambda: object())
+    monkeypatch.setattr(siginfo, "_native", lambda: lookups.append("native") or object())
     monkeypatch.setattr(siginfo, "_libc", lambda: lookups.append("libc") or object())
     return lookups
 
@@ -209,6 +210,35 @@ def test_the_env_switch_is_read_at_call_time(
     assert siginfo.supported() is False
     monkeypatch.setenv(siginfo.SENSOR_ENV, "on")
     assert siginfo.supported() is True
+
+
+def test_missing_native_library_does_not_touch_signal_disposition(
+    monkeypatch: pytest.MonkeyPatch, _fake_supported_platform: list[str]
+) -> None:
+    """A pure wheel or a failed optional build must never fall back to a Python callback."""
+    monkeypatch.delenv(siginfo.SENSOR_ENV, raising=False)
+    monkeypatch.setattr(siginfo, "_native", lambda: None)
+    assert not siginfo.supported()
+    assert not siginfo.arm(signal.SIGTERM)
+    assert not _fake_supported_platform
+
+
+@_DARWIN_ONLY
+def test_disarm_does_not_replace_a_newer_handler() -> None:
+    """CPython or asyncio can replace the sensor before teardown."""
+    sig = signal.SIGUSR2
+    calls: list[int] = []
+    original = signal.signal(sig, lambda *_: None)
+    try:
+        assert siginfo.arm(sig)
+        signal.signal(sig, lambda number, _: calls.append(number))
+        assert siginfo.disarm(sig)
+        os.kill(os.getpid(), sig)
+        assert calls == [sig]
+        assert siginfo.take(sig) is None
+    finally:
+        siginfo.disarm(sig)
+        signal.signal(sig, original)
 
 
 def test_an_unarmed_signal_captures_nothing() -> None:

@@ -723,10 +723,18 @@ jobs:
       - name: Build the macOS wheel
         run: |
           set -euo pipefail
+          # The signal frame must not enter Python. No Python ABI, no runtime
+          # compiler: ship both architectures beside the pure Python loader.
+          SENSOR="$RUNNER_TEMP/_siginfo_native.so"
+          clang -std=c11 -O2 -Wall -Wextra -Werror -arch arm64 -arch x86_64 \
+            -mmacosx-version-min=11 -bundle -o "$SENSOR" packaging/macos/siginfo.c
+          codesign --force --options runtime --timestamp --sign "$IDENTITY_SHA" "$SENSOR"
+          codesign -dv --verbose=4 "$SENSOR" 2>&1 | grep '^Timestamp='
           python3 packaging/macos/make_macos_wheel.py \
             --wheel "$(ls dist/local_operator-*-py3-none-any.whl)" \
             --app "$RUNNER_TEMP/lop-keyagent.app" \
             --launcher "$RUNNER_TEMP/Local Operator.lopruntime" \
+            --sensor "$SENSOR" \
             --out-dir dist/ | tee "$RUNNER_TEMP/macos-wheel.txt"
           MACOS_WHEEL="$(cat "$RUNNER_TEMP/macos-wheel.txt")"
           # Two properties of the SHIPPING artefact, checked on the real wheel
@@ -761,6 +769,12 @@ jobs:
               # single-arch helper under a universal2 tag installs cleanly and then cannot
               # execute — the silent downgrade this job exists to prevent.
               with tempfile.TemporaryDirectory() as scratch:
+                  sensor = Path(scratch) / "_siginfo_native.so"
+                  sensor.write_bytes(zf.read("local_operator/_siginfo_native.so"))
+                  sensor_archs = subprocess.check_output(["lipo", "-archs", str(sensor)], text=True).split()
+                  if not {"arm64", "x86_64"}.issubset(sensor_archs):
+                      raise SystemExit(f"the signal sensor in {path} is not universal2: {sensor_archs}")
+                  subprocess.run(["codesign", "--verify", "--strict", str(sensor)], check=True)
                   landed = Path(scratch) / "lop-keyagent"
                   landed.write_bytes(zf.read(helper))
                   landed.chmod(0o755)

@@ -28,9 +28,15 @@ import os
 import re
 import threading
 import time
-import urllib.parse
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Mapping,
+    Sequence,
+)
 from contextlib import AsyncExitStack
 from contextvars import ContextVar
 from copy import deepcopy
@@ -40,6 +46,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 from pydantic import BaseModel, SecretStr
 
+from local_operator.env import normalize_http_base_url
 from local_operator.harness.request_admission import RequestAdmission
 from local_operator.harness.types import (
     AbortSignal,
@@ -60,16 +67,22 @@ from local_operator.model.catalogue import (
 )
 from local_operator.model.defaults import DEFAULT_MODEL_NAMES as _DEFAULT_MODEL_NAMES
 from local_operator.model.defaults import (
+    OAUTH_SUGGESTED_MODELS,
     RouteDefaultModel,
     default_model_for,
+    local_route_suggestion,
     suggested_model_for,
 )
 from local_operator.model.effort import (
+    AUTO_EFFORT,
     default_effort,
+    is_effort_sentinel,
+    resolve_configured_effort_in,
     resolve_effort_in,
     supported_efforts,
 )
 from local_operator.model.ids import (
+    id_spellings,
     is_gemini_3_or_later,
     is_gemini_4_or_later,
     is_gemini_model,
@@ -85,6 +98,8 @@ from local_operator.model.registry import (
     get_model_info,
     meta_model_api_family_model_info,
     meta_muse_family_model_info,
+    openrouter_default_model_info,
+    radient_default_model_info,
     unknown_model_info,
 )
 from local_operator.model.speed import supports_fast_mode
@@ -115,6 +130,7 @@ if TYPE_CHECKING:
     from local_operator.model.discovery import DiscoveredModel
     from local_operator.providers.auth_store import AuthStore, OAuthAccess
     from local_operator.providers.clients import WireClient
+    from local_operator.providers.codex_funding import CreditHistory
     from local_operator.providers.usage import UsageReport
     from local_operator.providers.usage_cache import UsageCacheStore
 
@@ -693,6 +709,43 @@ def aggregator_router_effort_ladder(provider: str, model_id: str) -> tuple[str, 
     return ()
 
 
+def with_router_sentinels(provider: str, model_id: str, levels: Sequence[str]) -> tuple[str, ...]:
+    """A LISTING's effort ladder with the router's sentinels re-prefixed.
+
+    Radient's listing publishes an ``auto`` row whose ``reasoning_efforts`` are
+    the ROUTED model's depths (``none/low/high/xhigh/max``, later
+    ``minimal..max``, once ``auto`` began routing to Muse Ember) -- a true
+    statement about which depths reach upstream, so it still narrows the depth
+    rungs. It never lists the ``auto`` sentinel, because the sentinel is not a
+    depth: it is the instruction agent-server resolves itself
+    (``resolveEffortForBinding``: the binding's ``DefaultAutoEffort``, else
+    ``max``). Taking the listing wholesale dropped it, which unseeded the
+    router (every born-at-default session OMITTED the field and ran the
+    vendor's own default instead of the server's ``max``), clamped an explicit
+    ``auto`` to the same omission, and made the desktop validators refuse an
+    Auto the picker offered (operator report 2026-12-09).
+
+    THE ONE OWNER of the rule, because every reader of a cached listing ladder
+    must apply it: ``build_model_spec`` and the desktop settings-intent
+    validators (``server.utils.settings_intents`` cold path and
+    ``server.routes.desktop_settings_intents._validate_model``) read the same
+    row, and a rule spelled in one of them is the split brain this fixes.
+
+    An EMPTY listing ladder is a stated "no effort knob" and is left empty: a
+    sentinel is only re-prefixed onto rungs the listing actually offers.
+    Non-router routes, and routers whose ladder carries no sentinel
+    (OpenRouter), are returned unchanged.
+    """
+    ladder = tuple(levels)
+    router = aggregator_router_effort_ladder(provider, model_id)
+    if not ladder or not router:
+        return ladder
+    sentinels = tuple(
+        level for level in router if is_effort_sentinel(level) and level not in ladder
+    )
+    return (*sentinels, *ladder)
+
+
 def aggregator_router_effort_default(provider: str, model_id: str) -> str | None:
     """The level an aggregator ROUTER route seeds, or ``None`` when not a router.
 
@@ -708,6 +761,22 @@ def aggregator_router_effort_default(provider: str, model_id: str) -> str | None
     if provider in AGGREGATOR_PROVIDERS and model_id in AGGREGATOR_ROUTER_MODEL_IDS:
         return ROUTER_EFFORT_DEFAULTS.get(provider, ROUTER_EFFORT_FALLBACK_DEFAULT)
     return None
+
+
+def is_switch_into_auto_router(
+    current: tuple[str, str] | None, provider: str, model_id: str
+) -> bool:
+    """A genuine selection change to a router that defaults to server-managed effort.
+
+    A re-pick is not a new choice: it keeps the user's explicit depth for this
+    router. Callers must check that the resolved ladder actually offers Auto and
+    give any explicitly requested effort precedence.
+    """
+    return (
+        current is not None
+        and current != (provider, model_id)
+        and aggregator_router_effort_default(provider, model_id) == AUTO_EFFORT
+    )
 
 
 def reasoning_echo_required(provider: str, model_id: str) -> bool:
@@ -1048,9 +1117,10 @@ def build_model_spec(hosting: str, model_name: str, info: ModelInfo | None = Non
     direct_deepseek = bool(direct_levels)
     # An aggregator ROUTER route owns its own ladder, and it is checked BEFORE
     # the listing and the table for the same reason the deepseek arm is: the
-    # route is the only thing that knows the router's capability, and no
-    # listing row exists for a route neither aggregator publishes (``auto`` is
-    # absent from both cached listings) and no ``model.effort`` row can exist
+    # route is the only thing that knows the router's capability (Radient's
+    # listing does publish an ``auto`` row, but its ladder names the routed
+    # model's depths and never the sentinel -- see the re-prefix just below the
+    # ladder choice) and no ``model.effort`` row can exist
     # for a word that is a model on another provider. See
     # ``aggregator_router_effort_ladder`` for why the vocabulary is the
     # aggregator's and why this route seeds a default where every other
@@ -1069,6 +1139,9 @@ def build_model_spec(hosting: str, model_name: str, info: ModelInfo | None = Non
     # measurements, including why the earlier route-keyed form was wrong.
     requires_reasoning_echo = reasoning_echo_required(canonical, model_name)
     effort_levels = listing_levels if listing_levels is not None else fallback_levels
+    # THE ROUTER'S SENTINEL SURVIVES A LISTING: see ``with_router_sentinels``.
+    if listing_levels is not None:
+        effort_levels = with_router_sentinels(canonical, model_name, listing_levels)
     # THE LADDER and THE SEED are two separate questions with two different
     # answers, and conflating them is what made two earlier revisions wrong.
     #
@@ -1331,7 +1404,7 @@ def build_model_spec(hosting: str, model_name: str, info: ModelInfo | None = Non
         # comparison in the file that has to agree with that matcher.
         resolved_name = ""
 
-    return ModelSpec(
+    spec = ModelSpec(
         provider=canonical,
         model_id=str(model_name),
         auth_route_default=auth_route_default,
@@ -1387,6 +1460,9 @@ def build_model_spec(hosting: str, model_name: str, info: ModelInfo | None = Non
         supports_fast_mode=supports_fast_mode(canonical, model_name),
         display_name=resolved_name,
     )
+    # Only the omitted subscription ID carries route evidence without a
+    # credential. A bare model name might instead be an API or gateway pick.
+    return _openai_subscription_effort(spec, oauth=True) if auth_route_default else spec
 
 
 # ---------------------------------------------------------------------------
@@ -1536,6 +1612,7 @@ class ValidationDescriptor:
 
 VALIDATION_ENDPOINTS: dict[str, ValidationDescriptor] = {
     "deepseek": ValidationDescriptor("https://api.deepseek.com/v1/models"),
+    "together": ValidationDescriptor("https://api.together.xyz/v1/models"),
     "openai": ValidationDescriptor("https://api.openai.com/v1/models"),
     "openrouter": ValidationDescriptor(
         "https://openrouter.ai/api/v1/models",
@@ -1572,22 +1649,27 @@ VALIDATION_ENDPOINTS: dict[str, ValidationDescriptor] = {
 }
 
 
-def _check_model_exists_payload(hosting: str, model: str, response_data: dict[str, Any]) -> bool:
+def _check_model_exists_payload(
+    hosting: str, model: str, response_data: dict[str, Any] | list[Any]
+) -> bool:
     """Check if a model exists in the provider's response data.
 
     Payload shapes differ per provider (Google nests under ``models`` with
-    ``models/`` prefixes; Ollama uses ``name``; the rest use ``data`` with
-    ``id`` or ``name``). Anthropic ``-latest`` aliases match by prefix.
+    ``models/`` prefixes; Ollama uses ``name``; Together returns a top-level
+    JSON array; the rest use ``data`` with ``id`` or ``name``). Anthropic
+    ``-latest`` aliases match by prefix.
     """
-    if hosting == "google":
+    if isinstance(response_data, list):
+        models = [m for m in response_data if isinstance(m, Mapping)]
+    elif hosting == "google":
         models = response_data.get("models", [])
         return any(m.get("name", "").replace("models/", "") == model for m in models)
-
-    if hosting == "ollama":
+    elif hosting == "ollama":
         models = response_data.get("models", [])
         return any(m.get("name", "") == model for m in models)
+    else:
+        models = response_data.get("data", [])
 
-    models = response_data.get("data", [])
     if not models:
         return False
 
@@ -1648,11 +1730,17 @@ def validate_model(hosting: str, model: str, api_key: SecretStr | str) -> bool:
     elif descriptor.header_style == "x-goog-api-key":
         headers["x-goog-api-key"] = key
 
+    url = descriptor.url
+    if hosting == "openrouter":
+        # Honor OPENROUTER_API_BASE / OPENROUTER_BASE_URL for model validation too
+        # so sandboxed or proxied runs never leak validation probes to openrouter.ai.
+        from local_operator.env import resolve_openrouter_api_base
+
+        url = f"{resolve_openrouter_api_base()}/models"
+
     # Byte-compatible call shape: omit the headers kwarg entirely when empty
     # (legacy tests assert the exact call arguments, e.g. ollama).
-    response = (
-        requests.get(descriptor.url, headers=headers) if headers else requests.get(descriptor.url)
-    )
+    response = requests.get(url, headers=headers) if headers else requests.get(url)
     if response.status_code == 200:
         return _check_model_exists_payload(hosting, model, response.json())
     return False
@@ -2582,17 +2670,128 @@ def _from_aggregator_catalogue(
     return _fill_from_row(info, row)
 
 
+#: Aggregator ``vendor/model`` namespace -> shipped direct registry hosting id.
+#: Mirrors ``prices.OPENROUTER_NAMESPACE`` in reverse so offline/clock-shifted
+#: hosts (where live OpenRouter HTTPS discovery fails TLS verification) can
+#: still resolve shipped pricing, cache discounts, and context windows for
+#: known vendor models instead of degrading to ``cost_unknown=True`` and 128k /
+#: legacy 24-frame cache wipes. Aggregator-owned namespaces (``openrouter/*``,
+#: ``radient/*``) are deliberately absent so router ids keep their own rows.
+_AGGREGATOR_VENDOR_TO_HOSTING: dict[str, str] = {
+    "anthropic": "anthropic",
+    "openai": "openai",
+    "google": "google",
+    "deepseek": "deepseek",
+    "mistralai": "mistral",
+    "mistral": "mistral",
+    "x-ai": "xai",
+    "xai": "xai",
+    "qwen": "alibaba",
+    "alibaba": "alibaba",
+    "moonshotai": "kimi",
+    "kimi": "kimi",
+    "z-ai": "zai",
+    "zai": "zai",
+    "meta": "meta",
+}
+
+#: Dotted version separator (``5.5`` -> ``5-5``) — inverse of
+#: ``ids._DOTTED_VERSION_RE`` so OpenRouter's dotted Anthropic ids
+#: (``anthropic/claude-sonnet-5.5``) match hyphenated registry rows
+#: (``claude-sonnet-5-5``).
+_HYPHENATED_VERSION_RE = re.compile(r"(?<=\d)\.(?=\d)")
+
+
+def _aggregator_vendor_registry_fallback(model_id: str) -> ModelInfo | None:
+    """Resolve an aggregator ``vendor/model`` id against the shipped vendor row.
+
+    Returns a copy preserving ``id=model_id`` with ``limits_from_listing=True``
+    (so online live aggregator discovery STILL runs and overrides pricing,
+    window, capabilities, and effort ladders) and ``supports_responses_api=False``
+    (aggregators own their wire dialect). Returns ``None`` for non-namespaced
+    ids, aggregator-owned routers, ``:free`` variants (never assign paid vendor
+    rates to a zero-dollar free tier), or unshipped vendor ids.
+    """
+    if "/" not in model_id:
+        return None
+    vendor, rest = model_id.split("/", 1)
+    hosting = _AGGREGATOR_VENDOR_TO_HOSTING.get(vendor.strip().casefold())
+    if hosting is None or not rest:
+        return None
+
+    base_model, sep, variant = rest.partition(":")
+    base_model = base_model.strip()
+    if not base_model:
+        return None
+    # Reject empty trailing ":" (malformed id) and never stamp paid
+    # direct-vendor pricing onto a ``:free`` aggregator route.
+    if sep:
+        variant_norm = variant.strip().casefold()
+        if not variant_norm or variant_norm == "free":
+            return None
+
+    candidates: list[str] = []
+    for candidate in (
+        base_model,
+        base_model.casefold(),
+        _HYPHENATED_VERSION_RE.sub("-", base_model),
+        _HYPHENATED_VERSION_RE.sub("-", base_model.casefold()),
+        *id_spellings(base_model),
+        *id_spellings(base_model.casefold()),
+    ):
+        if candidate and candidate not in candidates:
+            candidates.append(candidate)
+
+    matched: ModelInfo | None = None
+    for candidate in candidates:
+        try:
+            row = get_model_info(hosting, candidate)
+        except (ValueError, KeyError):
+            row = None
+        if row is not None and row is not unknown_model_info:
+            matched = row
+            break
+
+    if matched is None:
+        resolver = _FAMILY_MODEL_RESOLVERS.get(hosting)
+        if resolver is not None:
+            for candidate in candidates:
+                family = resolver(candidate)
+                if family is not None:
+                    matched = family
+                    break
+
+    if matched is None:
+        return None
+
+    return matched.model_copy(
+        deep=True,
+        update={
+            "id": model_id,
+            "limits_from_listing": True,
+            "supports_responses_api": False,
+            "recommended": False,
+        },
+    )
+
+
 def _registry_fallback(provider: str, model_id: str) -> ModelInfo:
     """What the registry can say about ``model_id``, or the best stand-in for it.
 
-    Three answers in descending order of confidence:
+    Four answers in descending order of confidence:
 
     1. The shipped row for exactly this id.
-    2. The model's FAMILY, where the provider has one that can be read out of the
+    2. For aggregator providers (``openrouter``, ``radient``, ``radient-key``),
+       the shipped vendor row behind ``vendor/model`` when the aggregator's own
+       dispatch only returned its blank placeholder — marked
+       ``limits_from_listing=True`` so live discovery still wins online, while
+       keeping pricing/context/cache-discount ratios accurate on offline or
+       clock-shifted hosts.
+    3. The model's FAMILY, where the provider has one that can be read out of the
        id — see :func:`anthropic_family_model_info`. This is what keeps a dated
        snapshot of a shipped model (``claude-opus-5-20260112``) on its family's
        real 1M window instead of a family-blind floor.
-    3. A per-provider template.
+    4. A per-provider template.
 
     The global ``unknown_model_info`` is the right answer only for a provider we
     know nothing structural about. For Anthropic it is actively wrong: an unshipped
@@ -2619,8 +2818,18 @@ def _registry_fallback(provider: str, model_id: str) -> ModelInfo:
         info = get_model_info(provider, model_id)
     except (ValueError, KeyError):
         info = None
-    if info is not None and info is not unknown_model_info:
+    is_aggregator_placeholder = (
+        info is openrouter_default_model_info or info is radient_default_model_info
+    )
+    if info is not None and info is not unknown_model_info and not is_aggregator_placeholder:
         return info
+
+    if is_aggregator_placeholder or provider == "radient-key":
+        vendor_fallback = _aggregator_vendor_registry_fallback(model_id)
+        if vendor_fallback is not None:
+            return vendor_fallback
+        if info is not None:
+            return info
 
     resolver = _FAMILY_MODEL_RESOLVERS.get(provider)
     family = resolver(model_id) if resolver is not None else None
@@ -3596,6 +3805,7 @@ def configure_model(
     stop: Optional[list[str]] = None,
     seed: Optional[int] = None,
     reasoning_effort: str | None = None,
+    reasoning_effort_is_default: bool = False,
 ) -> ModelConfiguration:
     """Configure a model for ``hosting``.
 
@@ -3653,7 +3863,9 @@ def configure_model(
         # disk-cached catalogue: one HTTP call a day, and never a blocked start.
         model_info = resolve_model_info(canonical, model_name, base=config_dir)
 
-    spec = build_model_spec(canonical, model_name, model_info)
+    spec = with_local_subscription_effort(
+        build_model_spec(canonical, model_name, model_info), config_dir
+    )
     if definition.local_setup:
         from local_operator.providers.local import local_model_info
 
@@ -3708,20 +3920,36 @@ def configure_model(
     # leaves the spec builder's own seeding (Anthropic's ``high``) alone. The
     # guard also skips a needless ``model_copy`` when the resolved value equals
     # what the spec already carries.
+    #
+    # ``reasoning_effort_is_default`` says the level is the STANDING
+    # ``model_effort`` rather than a per-launch pick, and routes it through
+    # ``resolve_configured_effort_in``: a route whose own seed is a sentinel
+    # (Radient ``auto``) keeps that seed instead of the configured depth.
     if reasoning_effort:
-        clamped = resolve_effort_in(
-            spec.reasoning_efforts, spec.reasoning_default_effort, reasoning_effort
-        )
-        if clamped is not None and clamped != spec.reasoning_effort:
-            spec = spec.model_copy(update={"reasoning_effort": clamped})
-    # Radient base URL is env-overridable (legacy EnvConfig behaviour).
-    # Anthropic / OpenAI SDK base-URL env overrides (ANTHROPIC_BASE_URL /
-    # OPENAI_BASE_URL) are already resolved inside build_model_spec() via
+        clamp = resolve_configured_effort_in if reasoning_effort_is_default else resolve_effort_in
+        clamped = clamp(spec.reasoning_efforts, spec.reasoning_default_effort, reasoning_effort)
+        if clamped is not None and (
+            clamped != spec.reasoning_effort or spec.reasoning_effort_model_only
+        ):
+            # A choice (even High itself) travels across credential changes.
+            spec = spec.model_copy(
+                update={"reasoning_effort": clamped, "reasoning_effort_model_only": False}
+            )
+    # Radient and OpenRouter base URLs are env-overridable via EnvConfig.
+    # Anthropic / OpenAI / OpenRouter SDK base-URL env overrides
+    # (ANTHROPIC_BASE_URL / OPENAI_BASE_URL / OPENROUTER_API_BASE /
+    # OPENROUTER_BASE_URL) are already resolved inside build_model_spec() via
     # credential_provider_id(canonical) so direct calls, configure_model(),
     # auth_route_spec(), and login flavours (anthropic-key, openai-api-key,
-    # openai-device) all stay consistent.
+    # openai-device) all stay consistent. Applying env_config.openrouter_api_base
+    # here preserves explicit EnvConfig dependency injection when callers pass a
+    # synthetic EnvConfig without mutating os.environ.
     if canonical == "radient" and env_config is not None:
         base_url = env_config.radient_api_base_url
+        if base_url:
+            spec = spec.model_copy(update={"base_url": base_url})
+    elif canonical == "openrouter" and env_config is not None:
+        base_url = normalize_http_base_url(getattr(env_config, "openrouter_api_base", None))
         if base_url:
             spec = spec.model_copy(update={"base_url": base_url})
 
@@ -3766,7 +3994,8 @@ def configure_model(
 
 
 def _resolve_env_base_url(canonical: str) -> str | None:
-    """Resolve validated ``ANTHROPIC_BASE_URL`` / ``OPENAI_BASE_URL`` / ``OPENROUTER_BASE_URL``.
+    """Resolve validated ``ANTHROPIC_BASE_URL`` / ``OPENAI_BASE_URL`` /
+    ``OPENROUTER_API_BASE`` / ``OPENROUTER_BASE_URL``.
 
     Keyed through :func:`credential_provider_id` so login flavours
     (``anthropic-key``, ``openai-api-key``, ``openai-device``) honour the same
@@ -3778,47 +4007,14 @@ def _resolve_env_base_url(canonical: str) -> str | None:
 
     cred_provider = credential_provider_id(canonical)
     if cred_provider == "anthropic":
-        return _validated_http_base_url(os.environ.get("ANTHROPIC_BASE_URL"))
+        return normalize_http_base_url(os.environ.get("ANTHROPIC_BASE_URL"))
     if cred_provider == "openai":
-        return _validated_http_base_url(os.environ.get("OPENAI_BASE_URL"))
+        return normalize_http_base_url(os.environ.get("OPENAI_BASE_URL"))
     if cred_provider == "openrouter":
-        return _validated_http_base_url(os.environ.get("OPENROUTER_BASE_URL"))
+        return normalize_http_base_url(
+            os.environ.get("OPENROUTER_API_BASE")
+        ) or normalize_http_base_url(os.environ.get("OPENROUTER_BASE_URL"))
     return None
-
-
-def _validated_http_base_url(raw: str | None) -> str | None:
-    """Return a stripped ``http(s)`` base URL without trailing slash, or ``None``.
-
-    Used for ``ANTHROPIC_BASE_URL`` / ``OPENAI_BASE_URL`` SDK overrides so
-    malformed, unroutable, or non-HTTP(S) env values (missing host, invalid
-    port, userinfo, query, or fragment) are ignored rather than corrupting
-    default :class:`ModelSpec` endpoints.
-    """
-    if not raw:
-        return None
-    stripped = raw.strip()
-    if not stripped or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stripped):
-        return None
-    if "?" in stripped or "#" in stripped:
-        return None
-    try:
-        parsed = urllib.parse.urlsplit(stripped)
-        port = parsed.port
-    except ValueError:
-        return None
-    if parsed.scheme.lower() not in {"http", "https"}:
-        return None
-    if not parsed.hostname:
-        return None
-    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
-        return None
-    if parsed.netloc.endswith(":"):
-        return None
-    if port is not None and not (1 <= port <= 65535):
-        return None
-    if parsed.query or parsed.fragment:
-        return None
-    return stripped.rstrip("/")
 
 
 OPENAI_USE_MAX_CONTEXT_WINDOW = True
@@ -3831,6 +4027,45 @@ def _openai_use_max_context_window(settings: Mapping[str, Any] | None) -> bool:
     if isinstance(openai, Mapping) and openai.get("use_max_context_window") is False:
         return False
     return OPENAI_USE_MAX_CONTEXT_WINDOW
+
+
+def _openai_subscription_model(spec: ModelSpec) -> bool:
+    return spec.provider == "openai" and spec.model_id == OAUTH_SUGGESTED_MODELS["openai"].id
+
+
+def at_subscription_effort_default(spec: ModelSpec) -> bool:
+    """A dial at this level can be either a portable choice or a route-only seed."""
+    return (
+        _openai_subscription_model(spec)
+        and spec.reasoning_default_effort is not None
+        and spec.reasoning_effort == spec.reasoning_default_effort
+    )
+
+
+def with_local_subscription_effort(spec: ModelSpec, config_dir: Path | None) -> ModelSpec:
+    """Let startup and drafts share local route evidence without unpinning a literal ID."""
+    if config_dir is None or spec.auth_route_default or not _openai_subscription_model(spec):
+        return spec
+    return _openai_subscription_effort(
+        spec,
+        oauth=local_route_suggestion(spec.provider, config_dir) == OAUTH_SUGGESTED_MODELS["openai"],
+    )
+
+
+def _openai_subscription_effort(spec: ModelSpec, *, oauth: bool) -> ModelSpec:
+    """High belongs to this Codex recommendation, not GPT-6 or the API key."""
+    if not _openai_subscription_model(spec):
+        return spec
+    seed = "high" if oauth and "high" in spec.reasoning_efforts else None
+    if seed == spec.reasoning_default_effort:
+        return spec
+    # Discard only our own seed when the account changes; keep a user dial.
+    update: dict[str, Any] = {"reasoning_default_effort": seed}
+    if spec.reasoning_effort is None or (
+        spec.reasoning_effort_model_only and spec.reasoning_effort == spec.reasoning_default_effort
+    ):
+        update.update(reasoning_effort=seed, reasoning_effort_model_only=seed is not None)
+    return spec.model_copy(update=update)
 
 
 def auth_route_spec(spec: ModelSpec, access: OAuthAccess | None) -> ModelSpec:
@@ -3846,16 +4081,23 @@ def auth_route_spec(spec: ModelSpec, access: OAuthAccess | None) -> ModelSpec:
     # The curated rows describe the model actually served; don't carry Neon's
     # limits to Express Flash. Keep the user's sampling/effort intent.
     resolved = build_model_spec(
-        spec.provider, suggestion.id, get_model_info(spec.provider, suggestion.id)
+        spec.provider,
+        RouteDefaultModel(suggestion.id),
+        get_model_info(spec.provider, suggestion.id),
     )
     effort = spec.reasoning_effort
+    if spec.reasoning_effort_model_only and effort == spec.reasoning_default_effort:
+        effort = None
     if effort is not None:
         effort = resolve_effort_in(
             resolved.reasoning_efforts, resolved.reasoning_default_effort, effort
         )
     return resolved.model_copy(
         update={
-            "auth_route_default": True,
+            "reasoning_effort_model_only": resolved.reasoning_effort_model_only and effort is None,
+            # Carry this attempt's dial, not the original request: a refused
+            # priority tier may already have been downgraded for the retry.
+            "fast_mode": spec.fast_mode and resolved.supports_fast_mode,
             "temperature": spec.temperature,
             "top_p": spec.top_p,
             "reasoning_effort": effort if effort is not None else resolved.reasoning_effort,
@@ -3869,7 +4111,7 @@ def context_spec_for_access(
     """Resolve limits for the credential actually selected by the dispatch path.
 
     No wire override exists: Codex's maximum is a local budgeting ceiling.
-    Sampling, effort and public API routing stay on the caller's original spec.
+    Sampling, chosen effort and public API routing stay on the caller's original spec.
     """
     if spec.provider not in ("openai", "meta-muse"):
         return spec
@@ -3939,6 +4181,8 @@ def context_spec_for_access(
             # The account's own statement replaces whatever the spec defaulted.
             update["supports_images_stated"] = True
         return spec.model_copy(update=update)
+    # Even a pinned model can move between a ChatGPT grant and an API key.
+    spec = _openai_subscription_effort(spec, oauth=access.kind == "oauth")
     return spec.model_copy(
         update={
             "context_window": window,
@@ -4164,6 +4408,9 @@ class _SessionTransport:
 
     http: Any
     owners: int = 1
+    # A wire adapter is rebuilt per attempt. Keep consecutive Codex limit
+    # observations with the transport, never in global or persisted state.
+    codex_credits: CreditHistory = dataclasses.field(default_factory=dict, repr=False)
 
 
 class _ChildModelRequestCounter:
@@ -4810,6 +5057,7 @@ class SessionStreamFn:
             spec,
             http_client=self._http,
             openai_api=_openai_api_mode(self._settings),
+            codex_credits=self._transport.codex_credits,
             openrouter_api=_openrouter_api_mode(self._settings),
             anthropic_cache_ttl_1h_min_context_tokens=_anthropic_cache_ttl_1h_min_context_tokens(
                 self._settings
@@ -9568,7 +9816,7 @@ def _is_warm_keepalive_cache_hit(usage: Usage, provider: str) -> bool:
 # OpenAI-compatible wire formats. Restrict inference to documented exact IDs and
 # dated snapshots; future and aggregator models must not inherit these prices.
 _OPENAI_LONG_CONTEXT_MODELS = re.compile(
-    r"^(?:gpt-6\.2-sol|gpt-6-astra|gpt-6\.1-sol|gpt-6\.1-terra|gpt-6-luna|gpt-6-sol|"
+    r"^(?:gpt-6\.3-astra|gpt-6\.2-sol|gpt-6-astra|gpt-6\.1-sol|gpt-6\.1-terra|gpt-6-luna|gpt-6-sol|"
     r"gpt-5\.6-sol|gpt-5\.6-terra|gpt-5\.6-luna|gpt-5\.5|gpt-5\.5-pro|"
     r"gpt-5\.4|gpt-5\.4-pro)(?:-\d{4}-\d{2}-\d{2})?$"
 )
@@ -9578,7 +9826,7 @@ _OPENAI_LONG_CONTEXT_MODELS = re.compile(
 # twice Standard for these families, including their long-context rates. Other
 # tiers cannot inherit this rule: some have a different premium or no quote.
 _OPENAI_FAST_DOUBLE_MODELS = re.compile(
-    r"^(?:gpt-6\.2-sol|gpt-6-astra|gpt-6\.1-sol|gpt-6\.1-terra|gpt-6-luna|gpt-6-sol|"
+    r"^(?:gpt-6\.3-astra|gpt-6\.2-sol|gpt-6-astra|gpt-6\.1-sol|gpt-6\.1-terra|gpt-6-luna|gpt-6-sol|"
     r"gpt-5\.6-sol|gpt-5\.6-terra|gpt-5\.6-luna)(?:-\d{4}-\d{2}-\d{2})?$"
 )
 # These two older Fast rows have only a short-context quote and one is 2.5x,

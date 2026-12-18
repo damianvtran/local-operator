@@ -66,6 +66,7 @@ from lop_osworld_v2_adapter import (
     scoring,
 )
 from lop_osworld_v2_adapter.cleanup import (
+    ATTEMPT_PREFIX,
     EVIDENCE_INSTANCE_ABSENT,
     EVIDENCE_INSTANCE_TERMINATED,
     EVIDENCE_SCHEDULE_ABSENT,
@@ -105,6 +106,7 @@ logger = logging.getLogger(__name__)
 ADAPTER_TAG_KEY = "lop:adapter"
 ADAPTER_TAG_VALUE = "osworld-v2"
 EPISODE_TAG_KEY = "lop:episode"
+LEASE_TAG_KEY = "lop:lease"
 
 # States in which an instance still exists and can be terminated. ``terminated``
 # is deliberately absent: an instance already there is ``instance-absent`` for
@@ -1855,6 +1857,11 @@ class AwsProvider:
             )
 
     def _run_instance(self, plan: ProvisioningPlan) -> str:
+        policy = plan.fleet_policy
+        if policy is None or not self._lease_ref.startswith(ATTEMPT_PREFIX):
+            raise AllocationError("AWS requires a fleet budget and a prepared per-attempt lease")
+        if not plan.scheduler_role_arn.strip():
+            raise AllocationError("AWS requires AWS_SCHEDULER_ROLE_ARN")
         ec2 = self._clients.ec2
         volume_gb = plan.volume_gb
         if volume_gb is None:
@@ -1873,6 +1880,10 @@ class AwsProvider:
             # it run before anything is allocated.
             self._refuse_volume_smaller_than_ami(plan.ami_id, volume_gb)
         tags = [{"Key": key, "Value": value} for key, value in plan.tags]
+        tags.append({"Key": LEASE_TAG_KEY, "Value": self._lease_ref})
+        # All read-only AMI checks passed. From here even a lost response
+        # costs a full lease; only SDK retries reuse the same ClientToken.
+        policy.reserve(plan.tag_dict()[EPISODE_TAG_KEY], self._ttl_seconds)
         response = ec2.run_instances(
             MaxCount=1,
             MinCount=1,
@@ -1895,7 +1906,7 @@ class AwsProvider:
                     "Ebs": {
                         "VolumeSize": volume_gb,
                         "VolumeType": "gp3",
-                        "Throughput": 1000,
+                        "Throughput": policy.throughput,
                         "Iops": 4000,
                         "DeleteOnTermination": True,
                     },
@@ -2860,7 +2871,19 @@ class AwsProvider:
         episode_id = _episode_id_from_ref(instance_ref)
         ec2 = self._clients.ec2
         try:
-            live = _instances(ec2.describe_instances(Filters=_tag_filters(episode_id)))
+            filters = _tag_filters(episode_id)
+            guarded = self._lease_ref.startswith(ATTEMPT_PREFIX)
+            if guarded:
+                filters.append({"Name": f"tag:{LEASE_TAG_KEY}", "Values": [self._lease_ref]})
+            live = _instances(ec2.describe_instances(Filters=filters))
+            if not guarded:
+                # A legacy rescue has no attempt ref. Never let its broader
+                # episode lookup claim a guest from a new guarded descriptor.
+                live = [
+                    row
+                    for row in live
+                    if not any(t["Key"] == LEASE_TAG_KEY for t in row.get("Tags", []))
+                ]
             if not live:
                 return EVIDENCE_INSTANCE_ABSENT
             ids = [str(instance["InstanceId"]) for instance in live]
@@ -2920,9 +2943,12 @@ class AwsProvider:
         """
 
         found: list[dict[str, Any]] = []
+        leases: dict[str, str] = {}
         ec2 = clients.ec2
         for instance in _instances(ec2.describe_instances(Filters=_tag_filters(None))):
             tags = {t["Key"]: t["Value"] for t in instance.get("Tags", [])}
+            if LEASE_TAG_KEY in tags and EPISODE_TAG_KEY in tags:
+                leases[tags[LEASE_TAG_KEY]] = tags[EPISODE_TAG_KEY]
             found.append(
                 {
                     "kind": "instance",
@@ -2951,12 +2977,18 @@ class AwsProvider:
             )
         schedules = clients.scheduler.list_schedules(NamePrefix="lop-ttl-")
         for schedule in schedules.get("Schedules", []):
+            # A schedule outliving its guest is still a leak; without the
+            # guest's tags the attempt UUID is NOT an episode ID.
+            name = str(schedule.get("Name", ""))
+            episode = (
+                leases.get(name) if name.startswith(ATTEMPT_PREFIX) else name[len("lop-ttl-") :]
+            )
             found.append(
                 {
                     "kind": "schedule",
                     "id": schedule.get("Name"),
                     "state": schedule.get("State"),
-                    "episode": str(schedule.get("Name", ""))[len("lop-ttl-") :] or None,
+                    "episode": episode or None,
                 }
             )
         return found

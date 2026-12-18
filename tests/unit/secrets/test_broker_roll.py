@@ -28,6 +28,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 from collections.abc import Iterator
@@ -318,6 +319,44 @@ def test_roll_swaps_the_broker_and_the_session_is_notified_again(
             for path in directory.iterdir():
                 if path.is_file() and path.name != key_path(config_root).name:
                     assert SECRET_VALUE.encode() not in path.read_bytes(), path
+    finally:
+        registration.close()
+
+
+def test_inbox_redaction_is_unavailable_until_the_successor_takes_over(
+    config_root: Path, keyfile_store: bytes, reaper: Reaper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from local_operator.secrets import access
+    from local_operator.secrets.roll import roll_broker
+    from local_operator.variables import VariableStore
+
+    old_pid = _start_old_broker(config_root, reaper)
+    variables = VariableStore(env={})
+    registration = session_module.register_variable_store_session(
+        SimpleNamespace(variables=variables), session_id="fixture", base=config_root
+    )
+    assert registration is not None
+    try:
+        assert access._inbox_store(config_root, registration)[1] is variables
+        reconnect = registration._reregister
+        disconnected = []
+
+        def observe_disconnect() -> bool:
+            # The thread and old PID alone must not authenticate a dead socket.
+            disconnected.append(registration._inbox_sink(config_root, old_pid) is None)
+            return reconnect()
+
+        monkeypatch.setattr(registration, "_reregister", observe_disconnect)
+        result = roll_broker(config_root, force=True)
+        reaper.add(result.new_pid)
+        assert result.status == "rolled" and result.new_pid is not None
+        successor = result.new_pid
+        assert _await(lambda: registration._inbox_sink(config_root, successor) is variables)
+        assert disconnected == [True]
+        assert registration._inbox_sink(config_root, old_pid) is None
+        assert access._inbox_store(config_root, registration)[1] is variables
     finally:
         registration.close()
 
@@ -795,7 +834,7 @@ def test_reconcile_keeps_the_deferral_reason() -> None:
 
 
 def test_the_successor_socket_fits_wherever_the_canonical_one_does(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Regression: ``broker.sock.next`` overflowed sun_path beside a 103-byte socket.
 
@@ -806,15 +845,21 @@ def test_the_successor_socket_fits_wherever_the_canonical_one_does(
     from local_operator.paths import CONFIG_DIR_ENV
     from local_operator.secrets.protocol import MAX_SOCKET_PATH
 
-    # config/secrets/broker.sock: pad the config dir so the canonical is 103 bytes.
-    suffix = len("/secrets/broker.sock")
-    stem = str(tmp_path / "c")
-    root = Path(stem + "x" * (MAX_SOCKET_PATH - suffix - len(stem)))
-    monkeypatch.setenv(CONFIG_DIR_ENV, str(root))
-    canonical = socket_path(root)
-    assert canonical.parent == root / "secrets" and len(str(canonical)) == MAX_SOCKET_PATH
-    assert len(str(successor_socket_path(root))) <= MAX_SOCKET_PATH
-    assert successor_socket_path(root).parent == canonical.parent
+    # xdist's per-test tmp_path can exceed the limit before we add any padding.
+    # Use a unique private anchor directly under TMPDIR and count sun_path bytes.
+    with tempfile.TemporaryDirectory(prefix="lop-roll-") as anchor:
+        stem = Path(anchor) / "c"
+        padding = MAX_SOCKET_PATH - len(os.fsencode(stem / "secrets" / "broker.sock"))
+        assert padding >= 0, "the temporary anchor is too deep for a boundary-length socket"
+        root = stem.with_name(stem.name + "x" * padding)
+        monkeypatch.setenv(CONFIG_DIR_ENV, str(root))
+        canonical = socket_path(root)
+        successor = successor_socket_path(root)
+        assert (
+            canonical.parent == root / "secrets" and len(os.fsencode(canonical)) == MAX_SOCKET_PATH
+        )
+        assert len(os.fsencode(successor)) <= MAX_SOCKET_PATH
+        assert successor.parent == canonical.parent
 
 
 # --- round-1 remediation (ledger 4389-r1) ---------------------------------------
@@ -1553,3 +1598,64 @@ def test_a_real_roll_keeps_the_lineage_marker_through_reregistration(
         f"{roll_module.OLD_EXIT_TIMEOUT_S}s exit wait"
     )
     assert signalled[-1] == ROLL_GRACE_S, "not re-armed for the hold after the exit"
+
+
+def test_hand_off_anchors_relative_bind_path_and_preserves_symlinks(
+    config_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``roll._hand_off`` passes ``os.path.abspath(temp)`` without resolving symlinks."""
+    from local_operator.secrets import roll as roll_module
+
+    work = tmp_path / "roll_work"
+    work.mkdir()
+    real_dir = tmp_path / "real_sock_dir"
+    real_dir.mkdir()
+    sym_dir = tmp_path / "sym_sock_dir"
+    sym_dir.symlink_to(real_dir)
+    monkeypatch.chdir(work)
+
+    seen_args: list[tuple[str, ...]] = []
+
+    def abort_spawn(_base: Path | None, extra: tuple[str, ...]) -> int:
+        seen_args.append(extra)
+        raise RuntimeError("stop after recording")
+
+    rel_temp = Path("sub/broker.next")
+    res_rel = roll_module._hand_off(
+        config_root,
+        canonical=config_root / "broker.sock",
+        canonical_inode=0,
+        sentinel=config_root / "broker.rolling",
+        temp=rel_temp,
+        protocol=PROTOCOL_VERSION,
+        old_pid=12345,
+        old_identity=object(),
+        locked=False,
+        version="0.0.0",
+        spawn=abort_spawn,
+        ready_timeout=0.1,
+        before_switch=None,
+        store_error=RuntimeError,
+    )
+    assert res_rel.status == "failed" and res_rel.code == "spawn"
+    assert seen_args[-1] == ("--bind", os.path.abspath(rel_temp), "--successor-of", "12345")
+
+    sym_temp = sym_dir / "broker.next"
+    res_sym = roll_module._hand_off(
+        config_root,
+        canonical=config_root / "broker.sock",
+        canonical_inode=0,
+        sentinel=config_root / "broker.rolling",
+        temp=sym_temp,
+        protocol=PROTOCOL_VERSION,
+        old_pid=12345,
+        old_identity=object(),
+        locked=False,
+        version="0.0.0",
+        spawn=abort_spawn,
+        ready_timeout=0.1,
+        before_switch=None,
+        store_error=RuntimeError,
+    )
+    assert res_sym.status == "failed" and res_sym.code == "spawn"
+    assert seen_args[-1] == ("--bind", str(sym_temp), "--successor-of", "12345")

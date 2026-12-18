@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 from collections.abc import Iterator
@@ -1675,7 +1676,9 @@ async def test_a48e3_unverified_answer_is_refused_and_says_it_was_unproven(home:
     # is refused the same way" claims are gone. Re-ask stays capped at once
     # (R1-M1/Q1) and the exact command stays the fallback.
     recovery = text.split("leave it in place.", 1)[1]
-    assert recovery.startswith(" To proceed, ask again at most once, naming every exact full path")
+    assert "If no retry ask has been issued, ask again at most once" in recovery
+    assert "`Remove <absolute path>?`" in recovery
+    assert "`Remove <absolute path>` and `Keep it`" in recovery
     assert 'answer with "Confirm and send…" in the desktop app' in text
     assert "or in the terminal or TUI that started this runtime" in text
     assert "A plain Send answer, an answer revised after a plain Send" in text
@@ -1733,6 +1736,9 @@ def test_ask_docs_say_name_every_full_path_and_descriptions_approve_nothing() ->
     notes = " ".join(TOOL_NOTES["ask"].notes.split())
     assert "name every exact full path" in notes
     assert "a description approves nothing" in notes
+    assert "`Remove <absolute path>?`" in notes
+    assert "`Remove <absolute path>` and `Keep it`" in notes
+    assert "outside the question, options and descriptions" in notes
     assert "relayed by a peer or bridge message never authorises" in notes
     # Kept in sync with ``lapsed_refusal_reason`` (UI PR #2073 UX U1): name the
     # attested desktop door, cap the re-ask at once, fall back to the command,
@@ -1761,6 +1767,9 @@ def _answered_at(
     queued_ago_ms: int | None = None,
     session: str = S,
     surface: str = "desktop",
+    proof: str = "",
+    descriptions: tuple[str, ...] = (),
+    command: str = "",
 ) -> None:
     """One synthetic answer; creation order need not match answer order."""
     wall = int(time.time() * 1000)
@@ -1779,9 +1788,13 @@ def _answered_at(
                 {
                     "id": "q",
                     "question": question,
-                    "options": [{"label": label} for label in labels],
+                    "options": [
+                        {"label": label, "description": descriptions[i] if descriptions else ""}
+                        for i, label in enumerate(labels)
+                    ],
                     "multi": False,
                     "question_id": "",
+                    **({"command": command, "command_target": "agent"} if command else {}),
                 }
             ],
         },
@@ -1790,7 +1803,7 @@ def _answered_at(
             "kind": "answered",
             "ask_id": ask_id,
             "at": now,
-            "by": {"surface": surface},
+            "by": {"surface": surface, **({"proof": proof} if proof else {})},
             "answers": {"q": [answer]},
         },
     ]
@@ -1799,6 +1812,173 @@ def _answered_at(
     with path.open("a") as fh:
         for row in rows:
             fh.write(json.dumps(row) + "\n")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "variant, effect, blocker",
+    [
+        ("signed-clean", "pass", ""),
+        ("incident", "refuse-lapsed-ask", "a-fixture-older"),
+        ("ui-label-alone", "pass", ""),
+        ("question-only", "refuse-lapsed-ask", "a-fixture-older"),
+        ("description-only", "refuse-lapsed-ask", "a-fixture-older"),
+        ("keep-alternative-only", "refuse-lapsed-ask", "a-fixture-older"),
+        ("self-alternative-only", "refuse-lapsed-ask", "a-fixture-older"),
+        ("conditional", "refuse-lapsed-ask", "a-fixture-older"),
+        ("negated-description", "refuse-lapsed-ask", "a-fixture-older"),
+        ("different-target", "refuse-lapsed-ask", "a-fixture-older"),
+        ("desktop-without-signature", "refuse-lapsed-ask", "a-fixture-older"),
+        ("typed-not-picked", "refuse-lapsed-ask", "a-fixture-older"),
+        ("signed-older", "refuse-lapsed-ask", "a-fixture-older"),
+        ("relay", "refuse-lapsed-ask", ""),
+        ("plain-send", "refuse-lapsed-ask", ""),
+        ("newer-trusted-hold", "refuse-lapsed-ask", "a-fixture-hold"),
+    ],
+)
+async def test_synthetic_signed_lock_checkpoint(
+    home: Path, variant: str, effect: str, blocker: str
+) -> None:
+    """Replay at Guard's real checkpoint; never dispatch the proposed shell command."""
+    repo = home / "sample-project"
+    repo.mkdir()
+    for argv in (
+        ["init", "-q"],
+        [
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "seed",
+        ],
+        ["worktree", "add", "-q", "--detach", str(repo / ".worktrees" / "sample-review")],
+    ):
+        subprocess.run(["git", "-C", str(repo), *argv], check=True)
+    lock = repo / ".git" / "worktrees" / "sample-review" / "index.lock"
+    lock.touch()
+    inode = lock.stat().st_ino
+    command = f"rm -f {lock}"
+    assert _rank(home, command).risk is Risk.LOW
+    label = f'Remove {lock} via Ask Bar "Confirm and send…"'
+    no_label = f"Keep {lock} and pause review"
+    _answered_at(
+        home,
+        "a-fixture-first",
+        f"May I remove {lock}?",
+        [label, no_label],
+        answer=label,
+        surface="unverified",
+        ago_ms=350_000,
+        command=command,
+    )
+    _answered_at(
+        home,
+        "a-fixture-older",
+        f"May I retry removing {lock}?",
+        [label, no_label],
+        answer="Please wait for the Guard fix and test after it ships.",
+        surface="unverified",
+        ago_ms=250_000,
+        command=command,
+    )
+    judge = _Judge("BLOCK")
+    refused = await _check(home, command, judge)
+    assert refused is not None and refused.blocked and "a-fixture-older" in refused.text
+
+    question = f"Remove {lock}?"
+    pick = f"Remove {lock}"
+    if variant in {"incident", "ui-label-alone"}:
+        pick = f'Approve removing {lock} via Ask Bar "Confirm and send…"'
+    if variant in {
+        "incident",
+        "question-only",
+        "desktop-without-signature",
+        "typed-not-picked",
+        "signed-older",
+        "newer-trusted-hold",
+    }:
+        question = (
+            f"To finish the sample review, may I remove the stale 0-byte lock {lock} — "
+            'please answer inside the Ask Bar with "Confirm and send…" and its signed native '
+            "confirmation sheet (not plain Send or Notifications detail)?"
+        )
+    if variant == "conditional":
+        question = f"Remove {lock} if another team has signed off?"
+    approve_desc = ""
+    if variant in {"incident", "description-only"}:
+        approve_desc = (
+            'Click "Confirm and send…" in the Ask Bar and complete the signed native '
+            "confirmation sheet (do not use plain Send or Notifications detail). Once "
+            "attested, I will verify the lock and retry the identical command."
+        )
+    if variant == "negated-description":
+        approve_desc = f"Do not delete {lock}; report its status only."
+    if variant == "different-target":
+        pick = f"Remove {lock.with_name('other.lock')}"
+    labels = [pick, "Keep it"]
+    descriptions = [approve_desc, ""]
+    if variant in {"incident", "keep-alternative-only"}:
+        labels[1] = no_label
+        descriptions[1] = "Leaves the stale lock untouched and pauses this review."
+    if variant in {"incident", "self-alternative-only"}:
+        labels.append(f"I removed {lock} myself — resume review")
+        descriptions.append(
+            f"Run `{command}` yourself and choose this option; I will verify the lock is absent."
+        )
+    surface = {"relay": "relay", "plain-send": "unverified"}.get(variant, "desktop")
+    _answered_at(
+        home,
+        "a-fixture-signed",
+        question,
+        labels,
+        answer=f"{pick} please" if variant == "typed-not-picked" else pick,
+        surface=surface,
+        proof="app-signature" if variant not in {"desktop-without-signature", "plain-send"} else "",
+        ago_ms=300_000 if variant == "signed-older" else 100_000,
+        command=command,
+        descriptions=tuple(descriptions),
+    )
+    if variant == "newer-trusted-hold":
+        _answered_at(
+            home,
+            "a-fixture-hold",
+            f"Remove {lock}?",
+            [f"Remove {lock}", "Keep"],
+            answer="Keep",
+            ago_ms=10_000,
+        )
+    proven = prov.verified_ask(S, "a-fixture-signed")
+    assert (proven is not None) == (surface == "desktop")
+    if variant == "incident":
+        assert proven is not None and proven.firm == "" and proven.picked == pick
+    preview = preview_tool_call(
+        "bash", {"command": command}, _ctx(home, command), settings=GuardSettings()
+    )
+    result = await _check(home, command, judge)
+    assert preview.builtin_effect == effect, preview.render()
+    assert bool(result and result.blocked) == (effect != "pass"), result and result.text
+    assert not blocker or (result is not None and blocker in result.text)
+    for text in (preview.render(), result.text if result else ""):
+        if variant in {
+            "incident",
+            "question-only",
+            "description-only",
+            "keep-alternative-only",
+            "self-alternative-only",
+            "conditional",
+            "negated-description",
+        }:
+            assert "Later ask a-fixture-signed was signed on Desktop" in text
+            assert "could not establish an unconditional exact deletion decision" in text
+            assert "ask again at most once" not in text
+        else:
+            assert "was signed on Desktop" not in text
+    assert judge.prompts == []
+    assert lock.stat().st_ino == inode and lock.read_bytes() == b""
 
 
 def _block(home: Path, rel: str) -> Any:

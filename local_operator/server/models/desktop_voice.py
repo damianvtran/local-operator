@@ -7,7 +7,7 @@ them, so a change is a change to the design record first.
 
 from __future__ import annotations
 
-from typing import Annotated, Literal, Union
+from typing import Annotated, Any, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -71,6 +71,10 @@ class VoiceStatus(BaseModel):
     byok: VoiceByok | None = None
     provider: Literal["radient", "elevenlabs"] | None = None
     providers: VoiceProviders | None = None
+    #: Stage B: whether this daemon would open ``WS /v1/desktop/voice/live``
+    #: (local override not off, Voice Lock in ``voiceprint`` mode). Additive; an
+    #: older app ignores it and keeps the utterance route.
+    voice_lock_live_supported: bool = False
 
 
 class VoiceControl(BaseModel):
@@ -96,11 +100,15 @@ class VoiceUtteranceResult(BaseModel):
     the rig's Parakeet final), or ``None`` for the plain text door. For a
     recording it is the STT rung's token (``provider_stt_groq``, ...), recorded
     as the message's ``input_path``.
+
+    ``speaker_isolation`` is additive and optional (``None`` when Voice Lock is
+    off), carrying :meth:`SpeakerIsolationResult.to_dict` when Voice Lock ran.
     """
 
     text: str
     path: str | None
     admission: MessageAdmission
+    speaker_isolation: Optional[dict[str, Any]] = None
 
 
 class MessageSource(BaseModel):

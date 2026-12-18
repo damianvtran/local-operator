@@ -15,6 +15,9 @@ see them (QA Q7).
 
 from __future__ import annotations
 
+import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -62,6 +65,35 @@ def config_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv(CONFIG_DIR_ENV, str(root))
     (tmp_path / "home").mkdir()
     return root
+
+
+@contextmanager
+def owned_broker_children() -> Iterator[list[subprocess.Popen[bytes]]]:
+    """Reap the exact children created by the test before its roots disappear.
+
+    Keep Popen handles, not pids reported by a socket: the broker may not have
+    bound yet, and another process answering is not ours. The suite-wide sweep
+    stays a backstop, not the owner of these children.
+    """
+    children: list[subprocess.Popen[bytes]] = []
+    forced = []
+    try:
+        yield children
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.terminate()
+        for child in children:
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                forced.append(child.pid)
+                child.kill()
+                child.wait(timeout=5)
+            finally:
+                if child.stdin is not None:
+                    child.stdin.close()
+        assert not forced, f"test-owned brokers did not stop on SIGTERM: {forced}"
 
 
 @pytest.fixture

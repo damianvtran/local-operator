@@ -170,7 +170,12 @@ def _house_strings() -> set[str]:
     return (
         set(BODIES.values())
         | set(CONTEXTS.values())
-        | {CONTEXT_MIXED, BACKGROUND_FALLBACK_TITLE, APP_NAME}
+        | {
+            CONTEXT_MIXED,
+            BACKGROUND_FALLBACK_TITLE,
+            APP_NAME,
+            push_payload._private_body("urgent"),
+        }
     )
 
 
@@ -413,7 +418,12 @@ def test_the_attention_payload_equals_the_filed_literals_with_and_without_exclud
     # above, so a later edit that "tidy-ups" an alert onto it fails here.
     # ``sound_custom`` rides the visible forms only (ADR amendment 2026-11-04),
     # so the silent form declares it absent alongside ``sound``.
-    assert fixture["absent_fields"] == [ALERT_FIELD, SOUND_FIELD, "sound_custom"]
+    assert fixture["absent_fields"] == [
+        ALERT_FIELD,
+        SOUND_FIELD,
+        "sound_custom",
+        push_payload.URGENCY_FIELD,
+    ]
     for key in ("payload", "exclude_absent_payload", "body"):
         for absent in fixture["absent_fields"]:
             assert absent not in fixture[key], f"the attention form must not carry {key}.{absent}"
@@ -572,7 +582,7 @@ def _assert_generic(payload: dict[str, Any], raw: bytes, kind: str) -> None:
     """
     assert payload[ALERT_FIELD] == {
         ALERT_TITLE_FIELD: APP_NAME,
-        ALERT_BODY_FIELD: BODIES.get(kind, BODY_COMPLETE),
+        ALERT_BODY_FIELD: push_payload._private_body(kind),
     }
     leaks = (_LEAK_NAME, _LEAK_REPLY, "rotate the keys", _LEAK_FAILURE, "acct-7731", "abcdef123456")
     for leaked in leaks:
@@ -603,11 +613,17 @@ def test_with_names_off_no_session_text_reaches_the_emit_bytes(tmp_path: Path, k
     session = _leaky_session(tmp_path)
     payload, raw = _emit_bytes(session, kind, previews=True)
     _assert_generic(payload, raw, kind)
-    composed = compose(kind, session_dir=session)  # type: ignore[arg-type]
-    assert payload[ALERT_FIELD] == {
-        ALERT_TITLE_FIELD: composed.title,
-        ALERT_BODY_FIELD: composed.body,
-    }
+    if kind != "urgent":
+        composed = compose(kind, session_dir=session)  # type: ignore[arg-type]
+        assert payload[ALERT_FIELD] == {
+            ALERT_TITLE_FIELD: composed.title,
+            ALERT_BODY_FIELD: composed.body,
+        }
+    else:
+        assert payload[ALERT_FIELD] == {
+            ALERT_TITLE_FIELD: APP_NAME,
+            ALERT_BODY_FIELD: "Urgent update from an agent",
+        }
     if kind == "complete":
         assert _fixture("emit-completion.json")["alert_private"] == payload[ALERT_FIELD]
 
@@ -649,7 +665,7 @@ def test_the_generic_alert_is_the_house_text_and_nothing_else() -> None:
         alert = completion_alert(kind)
         assert alert == {
             ALERT_TITLE_FIELD: APP_NAME,
-            ALERT_BODY_FIELD: BODIES.get(kind, BODY_COMPLETE),
+            ALERT_BODY_FIELD: push_payload._private_body(kind),
         }
         assert set(alert.values()) <= _house_strings()
         assert "need" not in alert[ALERT_BODY_FIELD]
@@ -1025,10 +1041,10 @@ def test_a_compose_failure_degrades_to_the_house_alert(monkeypatch: pytest.Monke
 def test_other_kinds_take_whatever_compose_produces(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """error / interrupted / closed / retired: compose's own text, unedited."""
+    """Baseline outcomes keep compose's text unedited; error uses actionable copy."""
     _names_on(monkeypatch)
     session = _session(tmp_path, assistant="All 412 tests pass.", title="CI fix")
-    for kind in PUSH_KINDS:
+    for kind in ("complete", "interrupted", "closed", "retired"):
         composed = compose(kind, session_dir=session)  # type: ignore[arg-type]
         alert = completion_alert(kind, session_dir=session, previews=True)
         assert alert == {ALERT_TITLE_FIELD: composed.title, ALERT_BODY_FIELD: composed.body}
@@ -1036,6 +1052,12 @@ def test_other_kinds_take_whatever_compose_produces(
             # Snippet is complete-only (compose's rule): an errored turn's last
             # line must not read as a success on a lock screen.
             assert "412" not in alert[ALERT_BODY_FIELD]
+    error_alert = completion_alert("error", session_dir=session, previews=True)
+    assert error_alert == {
+        ALERT_TITLE_FIELD: "CI fix",
+        ALERT_BODY_FIELD: "Stopped with an error. Open to inspect or retry.",
+    }
+    assert "412" not in error_alert[ALERT_BODY_FIELD]
     # An unknown kind takes the composer's own default rather than inventing one.
     assert completion_alert("not-a-kind", previews=True)[ALERT_BODY_FIELD] == BODY_COMPLETE
 
@@ -1270,7 +1292,7 @@ def test_the_kind_vocabulary_is_the_stores_and_refuses_the_composers_gaps() -> N
     }
     for kind in PUSH_KINDS:
         assert completion_payload(kind=kind, **kwargs)["kind"] == kind
-    for unknown in ("ask", "approval", "queued", "Complete"):
+    for unknown in ("queued", "Complete", "warning", "high"):
         with pytest.raises(ValueError, match="unknown completion kind"):
             completion_payload(kind=unknown, **kwargs)
 
@@ -1564,3 +1586,253 @@ def test_no_filed_push_shape_carries_a_hyphenated_ios_file_name() -> None:
         text = path.read_text(encoding="utf-8")
         assert '"<id>.wav' not in text and "soft-pulse.wav" not in text, path.name
         assert "c-<sha256" not in text, path.name
+
+
+def test_notification_emit_key_is_sha256_and_disjoint_per_item_and_revision() -> None:
+    k1 = push_payload.notification_emit_key("n_abcd1234efgh5678", 1)
+    k2 = push_payload.notification_emit_key("n_abcd1234efgh5678", 2)
+    other = push_payload.notification_emit_key("n_zzzz1234efgh5678", 1)
+    assert re.fullmatch(r"[0-9a-f]{64}", k1)
+    assert k1 == hashlib.sha256(b"lo-push-v1:notification:n_abcd1234efgh5678:1").hexdigest()
+    assert len({k1, k2, other}) == 3
+    assert k1 != completion_emit_key("notif:n_abcd1234efgh5678:r1", "", "urgent")
+    assert not k1.startswith(push_payload.ATTENTION_KEY_PREFIX)
+
+
+def test_ask_emit_key_is_sha256_disjoint_and_per_session_and_ask() -> None:
+    key = push_payload.ask_emit_key("s-1", "a-3f07")
+    assert re.fullmatch(r"[0-9a-f]{64}", key)
+    assert key == hashlib.sha256(b"lo-push-v1:ask:s-1:a-3f07").hexdigest()
+    # Ask ids are minted per session, so the session is part of the identity.
+    assert push_payload.ask_emit_key("s-2", "a-3f07") != key
+    assert push_payload.ask_emit_key("s-1", "a-9a2c") != key
+    assert key != push_payload.notification_emit_key("a-3f07", 1)
+    assert not key.startswith(push_payload.ATTENTION_KEY_PREFIX)
+
+
+def test_ask_payload_is_the_completion_shape_with_no_new_field() -> None:
+    """Version skew: the cloud validates ``extra="forbid"``, so the ask rides
+    ``completion_token`` rather than a field of its own."""
+    ask = push_payload.ask_payload(
+        computer="c" * 22,
+        conversation="h" * 22,
+        ask_id="a-3f07",
+        emit_id="e" * 32,
+        count=1,
+        sound="soft-pulse",
+    )
+    baseline = completion_payload(**COMPLETION_INPUT)
+    assert set(ask) - {push_payload.URGENCY_FIELD} == set(baseline)
+    assert ask["type"] == TYPE_COMPLETION
+    assert ask["kind"] == "ask"
+    assert ask["completion_token"] == "ask:a-3f07"
+    assert ask[push_payload.URGENCY_FIELD] == push_payload.URGENCY_HIGH
+
+
+def test_needs_you_alert_copy_previews_on_and_off_with_prefix_dedupe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Needs-you pushes carry distinct previews-ON and privacy-safe previews-OFF copy."""
+    _names_on(monkeypatch)
+    named = _session(tmp_path / "named", assistant="Should I run the migration?", title="Deploy DB")
+    _incident(named, "quota exhausted")
+    untitled = _session(tmp_path / "untitled", assistant="", title="")
+
+    # Previews ON with detail
+    assert completion_alert(
+        "approval", session_dir=named, previews=True, detail="bash: rm -rf dist"
+    ) == {
+        ALERT_TITLE_FIELD: "Deploy DB",
+        ALERT_BODY_FIELD: "Approval needed: bash: rm -rf dist",
+    }
+    assert completion_alert(
+        "ask", session_dir=named, previews=True, detail="Pick target region"
+    ) == {
+        ALERT_TITLE_FIELD: "Deploy DB",
+        ALERT_BODY_FIELD: "Question waiting: Pick target region",
+    }
+    # needs_user=True completion falls back to the assistant snippet for ask
+    assert completion_alert("ask", session_dir=named, previews=True) == {
+        ALERT_TITLE_FIELD: "Deploy DB",
+        ALERT_BODY_FIELD: "Question waiting: Should I run the migration?",
+    }
+    assert completion_alert(
+        "urgent", session_dir=named, previews=True, detail="Prod latency spiked"
+    ) == {
+        ALERT_TITLE_FIELD: "Deploy DB",
+        ALERT_BODY_FIELD: "Urgent: Prod latency spiked",
+    }
+    assert completion_alert("error", session_dir=named, previews=True) == {
+        ALERT_TITLE_FIELD: "Deploy DB",
+        ALERT_BODY_FIELD: "Error: quota exhausted",
+    }
+
+    # Prefix deduplication: never double-prefix when detail already leads with it
+    assert (
+        completion_alert(
+            "approval", session_dir=named, previews=True, detail="Approval needed: write /etc/hosts"
+        )[ALERT_BODY_FIELD]
+        == "Approval needed: write /etc/hosts"
+    )
+    assert (
+        completion_alert("urgent", session_dir=named, previews=True, detail="Urgent: disk full")[
+            ALERT_BODY_FIELD
+        ]
+        == "Urgent: disk full"
+    )
+    assert (
+        completion_alert("error", session_dir=named, previews=True, detail="Error: HTTP 500")[
+            ALERT_BODY_FIELD
+        ]
+        == "Error: HTTP 500"
+    )
+    # Spaced dashes/colons after the prefix stem never double-prefix either.
+    assert (
+        completion_alert("urgent", session_dir=named, previews=True, detail="Urgent — disk full")[
+            ALERT_BODY_FIELD
+        ]
+        == "Urgent — disk full"
+    )
+    assert (
+        completion_alert("error", session_dir=named, previews=True, detail="Error — HTTP 500")[
+            ALERT_BODY_FIELD
+        ]
+        == "Error — HTTP 500"
+    )
+    assert (
+        completion_alert(
+            "approval", session_dir=named, previews=True, detail="Approval needed - rm -rf dist"
+        )[ALERT_BODY_FIELD]
+        == "Approval needed - rm -rf dist"
+    )
+    assert (
+        completion_alert(
+            "urgent", session_dir=named, previews=True, detail="Urgent deployment failed"
+        )[ALERT_BODY_FIELD]
+        == "Urgent: Urgent deployment failed"
+    )
+
+    # Empty detail fallbacks + untitled title fallback ("Local Operator")
+    assert completion_alert("approval", session_dir=untitled, previews=True) == {
+        ALERT_TITLE_FIELD: APP_NAME,
+        ALERT_BODY_FIELD: "Approval needed. Open to review and allow.",
+    }
+    assert completion_alert("ask", session_dir=untitled, previews=True) == {
+        ALERT_TITLE_FIELD: APP_NAME,
+        ALERT_BODY_FIELD: "Question waiting. Open to answer.",
+    }
+    assert completion_alert("urgent", session_dir=untitled, previews=True) == {
+        ALERT_TITLE_FIELD: APP_NAME,
+        ALERT_BODY_FIELD: "Urgent update. Open to review.",
+    }
+    assert completion_alert("error", session_dir=untitled, previews=True) == {
+        ALERT_TITLE_FIELD: APP_NAME,
+        ALERT_BODY_FIELD: "Stopped with an error. Open to inspect or retry.",
+    }
+
+    # Previews OFF: privacy-safe house sentences
+    assert completion_alert("approval", session_dir=named, previews=False, detail="secret") == {
+        ALERT_TITLE_FIELD: APP_NAME,
+        ALERT_BODY_FIELD: "Waiting for approval",
+    }
+    assert completion_alert("ask", session_dir=named, previews=False, detail="secret") == {
+        ALERT_TITLE_FIELD: APP_NAME,
+        ALERT_BODY_FIELD: "Waiting for your answer",
+    }
+    assert completion_alert("urgent", session_dir=named, previews=False, detail="secret") == {
+        ALERT_TITLE_FIELD: APP_NAME,
+        ALERT_BODY_FIELD: "Urgent update from an agent",
+    }
+    assert completion_alert("error", session_dir=named, previews=False, detail="secret") == {
+        ALERT_TITLE_FIELD: APP_NAME,
+        ALERT_BODY_FIELD: "Stopped with an error",
+    }
+
+
+def test_notification_payload_sets_urgency_high_and_validates_kind_and_urgency() -> None:
+    payload = push_payload.notification_payload(
+        computer="c" * 22,
+        conversation="h" * 22,
+        item_id="n_0123456789abcdef",
+        revision=3,
+        kind="urgent",
+        emit_id="e" * 32,
+        count=2,
+        sound="soft-pulse",
+    )
+    assert payload["type"] == TYPE_COMPLETION
+    assert payload["completion_token"] == "notif:n_0123456789abcdef:r3"
+    assert payload["kind"] == "urgent"
+    assert payload[push_payload.URGENCY_FIELD] == push_payload.URGENCY_HIGH
+    assert payload[ALERT_FIELD] == {
+        ALERT_TITLE_FIELD: APP_NAME,
+        ALERT_BODY_FIELD: "Urgent update from an agent",
+    }
+    # Baseline completion omits urgency completely
+    baseline = completion_payload(**COMPLETION_INPUT)
+    assert push_payload.URGENCY_FIELD not in baseline
+
+    with pytest.raises(ValueError, match="unknown notification push kind"):
+        push_payload.notification_payload(
+            computer="c" * 22,
+            conversation="h" * 22,
+            item_id="n_0123456789abcdef",
+            revision=1,
+            kind="complete",
+            emit_id="e" * 32,
+            count=1,
+            sound="soft-pulse",
+        )
+    with pytest.raises(ValueError, match="unknown push urgency"):
+        completion_payload(**COMPLETION_INPUT, urgency="critical")
+
+
+def test_notification_payload_ask_empty_detail_never_reads_transcript_snippet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``notification_payload`` with ``kind='ask'`` and empty ``detail`` (e.g.
+    a redacted secret gate) must emit the clean empty-detail copy and NEVER
+    pull assistant prose out of ``transcript.jsonl`` even with previews on."""
+    _names_on(monkeypatch)
+    named = _session(
+        tmp_path / "secret",
+        assistant="Private assistant prose from an earlier turn",
+        title="Deploy DB",
+    )
+
+    payload = push_payload.notification_payload(
+        computer="c" * 22,
+        conversation="h" * 22,
+        item_id="n_0123456789abcdef",
+        revision=1,
+        kind="ask",
+        emit_id="e" * 32,
+        count=1,
+        sound="soft-pulse",
+        session_dir=named,
+        detail="",
+        previews=True,
+    )
+    assert payload[ALERT_FIELD] == {
+        ALERT_TITLE_FIELD: "Deploy DB",
+        ALERT_BODY_FIELD: "Question waiting. Open to answer.",
+    }
+    assert "Private assistant prose" not in payload[ALERT_FIELD][ALERT_BODY_FIELD]
+
+    # Contrast: turn-end completion with needs_user=True keeps snippet fallback.
+    turn_end = completion_payload(
+        computer="c" * 22,
+        conversation="h" * 22,
+        completion_token="tok-1",
+        kind="ask",
+        emit_id="f" * 32,
+        count=1,
+        sound="soft-pulse",
+        session_dir=named,
+        previews=True,
+        urgency=push_payload.URGENCY_HIGH,
+    )
+    assert turn_end[ALERT_FIELD] == {
+        ALERT_TITLE_FIELD: "Deploy DB",
+        ALERT_BODY_FIELD: "Question waiting: Private assistant prose from an earlier turn",
+    }

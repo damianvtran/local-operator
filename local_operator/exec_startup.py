@@ -238,6 +238,38 @@ def add_startup_arguments(parser: argparse.ArgumentParser, *, help_locale: str =
         metavar="N",
         help=_eh.output_retries().envelope(locale=help_locale)["text"],
     )
+    add_verification_arguments(parser)
+
+
+def add_verification_arguments(parser: argparse.ArgumentParser) -> None:
+    """Register ``--verify`` / ``--no-verify`` completion-verification overrides.
+
+    Defaults to ``None`` (unset) so :func:`apply_startup` respects an explicit
+    config mode. Without either override, workspace runs default to ``"auto"``
+    and no-workspace runs to ``"off"``.
+    """
+    verify_group = parser.add_mutually_exclusive_group()
+    verify_group.add_argument(
+        "--verify",
+        dest="completion_verification",
+        action="store_const",
+        const="on",
+        default=None,
+        help=(  # i18n: ignore exec completion-verification CLI flag help (pending i18n slice)
+            "Always run fresh-context completion verification at turn end "
+            "(overrides default auto mode)"
+        ),
+    )
+    verify_group.add_argument(
+        "--no-verify",
+        dest="completion_verification",
+        action="store_const",
+        const="off",
+        default=None,
+        help=(  # i18n: ignore exec completion-verification CLI flag help (pending i18n slice)
+            "Disable fresh-context completion verification for this run"
+        ),
+    )
 
 
 def resolve_output_contract(args: Any) -> Any:
@@ -604,6 +636,23 @@ def apply_startup(session: Any, args: Any, team: Any) -> None:
         session.set_goal(args.goal)
     if getattr(args, "name", None) is not None:
         session.set_conversation_name(args.name)
+    # Configure core completion verification AFTER set_tool_inventory so
+    # ``has_workspace_tools()`` reflects the run's final tool reach. That default
+    # is only for runs without either a CLI override or an explicit config mode.
+    # Omit ``effort`` and ``strategy`` so any ``completion_verification_effort``
+    # or ``completion_verification_strategy`` (default ``"deterministic"``)
+    # loaded from ``config.yml`` by ``session_factory.create_session`` is preserved.
+    set_cv = getattr(session, "set_completion_verification", None)
+    if callable(set_cv):
+        explicit_cv = getattr(args, "completion_verification", None)
+        if explicit_cv not in ("off", "auto", "on"):
+            explicit_cv = getattr(session, "_configured_completion_verification", None)
+        if explicit_cv in ("off", "auto", "on"):
+            set_cv(explicit_cv)
+        else:
+            has_workspace_fn = getattr(session, "has_workspace_tools", None)
+            has_workspace = bool(has_workspace_fn()) if callable(has_workspace_fn) else False
+            set_cv("auto" if has_workspace else "off")
     # The second half of the check resolve_startup starts: only here, with the
     # session built, can a RESUMED standing goal be consulted. resolve_startup
     # already rejected the decidable case (no --goal and no --resume) before

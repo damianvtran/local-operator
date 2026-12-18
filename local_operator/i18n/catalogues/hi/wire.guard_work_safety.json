@@ -1,0 +1,13 @@
+{
+  "wire.guard_work_safety.choice.no": "नहीं (स्वीकृति ज़रूरी; बाहर रखें)",
+  "wire.guard_work_safety.choice.unknown": "अज्ञात (ठहराव न गिनें)",
+  "wire.guard_work_safety.choice.yes": "हाँ (बिना पूछे अधिकृत)",
+  "wire.guard_work_safety.continue_in_scope.help": "क्या अधिकृत बहु-चरणीय काम चरणों के बीच पूछे बिना आगे बढ़ सकता है। सिर्फ़ स्थानीय; किसी असली रोक को कभी नहीं हटाता।",
+  "wire.guard_work_safety.continue_in_scope.label": "दायरे में काम जारी रखें",
+  "wire.guard_work_safety.deploy_autonomous.help": "क्या अधिकृत डिप्लॉय और रिलीज़ पूछे बिना आगे बढ़ सकते हैं। सिर्फ़ स्थानीय; किसी असली रोक को कभी नहीं हटाता।",
+  "wire.guard_work_safety.deploy_autonomous.label": "स्वचालित डिप्लॉय",
+  "wire.guard_work_safety.merge_autonomous.help": "क्या रिव्यू और CI पास होने के बाद नियमित PR/MR merge पूछे बिना आगे बढ़ सकते हैं। सिर्फ़ स्थानीय; किसी असली रोक को कभी नहीं हटाता।",
+  "wire.guard_work_safety.merge_autonomous.label": "स्वचालित PR/MR merge",
+  "wire.guard_work_safety.section.description": "सिर्फ़ स्थानीय स्थायी डिफ़ॉल्ट, जिनका उपयोग Radient Guard स्वीकृति के लिए अनावश्यक ठहरावों का पता लगाने में करता है। ये कभी अपलोड नहीं होते और न ही रिपॉज़िटरी फ़ाइलें इन्हें हटा सकती हैं।",
+  "wire.guard_work_safety.section.title": "Guard कार्य सुरक्षा नीति"
+}

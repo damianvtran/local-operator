@@ -39,6 +39,7 @@ from anyio import CancelScope
 from fastapi import HTTPException
 
 from local_operator.agent_avatar import session_row_fields
+from local_operator.fork import fork_instant
 from local_operator.harness.jobs import TRAJECTORY_SEQ_KEY
 
 # The row-visibility predicate lives in ``harness/rows.py`` beside the three row
@@ -49,7 +50,7 @@ from local_operator.harness.jobs import TRAJECTORY_SEQ_KEY
 # every existing caller and test stays put; there is ONE definition, in the
 # host-free module (see its docstring).
 from local_operator.harness.rows import visible_transcript_rows  # noqa: F401
-from local_operator.harness.rows import is_internal_mcp_notice
+from local_operator.harness.rows import is_internal_transcript_notice
 from local_operator.harness.types import (
     HistoryDeltaEvent,
     ModelSpec,
@@ -103,6 +104,7 @@ from local_operator.session.attachments import ATTACHMENTS_DIRNAME, AttachmentSt
 from local_operator.session.attention import (
     BULK_RECEIPT_SESSION_ID_RE,
     AttentionStore,
+    ReceiptTarget,
     acknowledge_session_receipt,
 )
 from local_operator.session.catalog import (
@@ -115,7 +117,9 @@ from local_operator.session.cleanup import delete_session
 from local_operator.session.cold_model import resolve_birth_effort
 from local_operator.session.condensed_reader import (
     CONDENSED_DEFAULT_LIMIT,
+    CONDENSED_HISTORY_MAX_WIRE_BYTES,
     CONDENSED_MAX_LIMIT,
+    CONDENSED_SNAPSHOT_MAX_WIRE_BYTES,
     SPAN_DEFAULT_LIMIT,
     SPAN_DEFAULT_MAX_BYTES,
     read_condensed_page,
@@ -712,7 +716,9 @@ def _wire_state_of(capture: _WireCapture) -> dict[str, Any]:
             sequence=state.sequence,
             snapshot=state,
             live_cursor=state.history_cursor,
-        )
+        ),
+        desktop=True,
+        inline_ui_capable=True,
     )
     snapshot = payload.get("snapshot")
     if isinstance(snapshot, dict):
@@ -4002,7 +4008,9 @@ class DesktopSessionBridge:
                 kept: list[Any] = []
                 hidden_ids: set[str] = set()
                 for row in raw_msgs:
-                    if isinstance(row, dict) and is_internal_mcp_notice(row.get("custom_type")):
+                    if isinstance(row, dict) and is_internal_transcript_notice(
+                        row.get("custom_type")
+                    ):
                         hidden_ids.add(str(row.get("id", "")))
                     else:
                         kept.append(row)
@@ -4640,6 +4648,14 @@ class DesktopSessionBridge:
             or not state.get("notify", True)
         ):
             return
+        # Keep child attention/approval frames on its own stream, but don't
+        # offer a banner that opens a canvas-only fork as a sidebar session.
+        from local_operator.session.side_conversations import is_side
+
+        if self.remote_row is None and await asyncio.to_thread(
+            is_side, self.root / "sessions" / self.session_id
+        ):
+            return
         # OFF THE LOOP, like every neighbouring store read in this method's poll
         # loop: the journal walk is 57-745 ms on this operator's largest
         # sessions (`session_uses_test_hosting`'s docstring carries the
@@ -5141,7 +5157,8 @@ class DesktopSessionBridge:
         async def _read_history() -> tuple[dict[str, Any], float | None]:
             nonlocal pre_read_cold_stat
             if not want_history:
-                return {"entries": [], "has_more": False, "cursor_missing": False}, None
+                empty = {"entries": [], "has_more": False, "cursor_missing": False}
+                return {**empty, **await self._fork_metadata()}, None
             if (
                 opening_cut is None
                 and self.remote_row is None
@@ -5234,9 +5251,13 @@ class DesktopSessionBridge:
             except BaseException:
                 probe.cancel()  # Nobody will read the verdict; don't leak the task.
                 raise
+            # A failed cut invalidates rows, not the conversation's origin.
+            missing: dict[str, Any] = {"entries": [], "has_more": False, "cursor_missing": True}
+            if "forked_at" in history:
+                missing["forked_at"] = history["forked_at"]
             if await opening_cut.settle(probe):
                 opening_cut.appended_size = None
-                history = {"entries": [], "has_more": False, "cursor_missing": True}
+                history = missing
             elif opening_cut.appended_size is not None and opening_cut.signature is not None:
                 # Same-inode append-only growth during snapshot assembly: splice
                 # only when bounded (<= COLD_GAP_MAX_BYTES), clean line boundary,
@@ -5254,7 +5275,7 @@ class DesktopSessionBridge:
                 )
                 if appended is None:
                     opening_cut.appended_size = None
-                    history = {"entries": [], "has_more": False, "cursor_missing": True}
+                    history = missing
                 else:
                     new_entries, _ino, new_offset = appended
                     spliced = self._splice_appended_snapshot_entries(
@@ -5269,7 +5290,7 @@ class DesktopSessionBridge:
                     )
                     if spliced is None:
                         opening_cut.appended_size = None
-                        history = {"entries": [], "has_more": False, "cursor_missing": True}
+                        history = missing
                     else:
                         opening_cut.appended_size = new_offset
                         history = spliced
@@ -5620,6 +5641,14 @@ class DesktopSessionBridge:
             return True
         return False
 
+    async def _fork_metadata(self) -> dict[str, float]:
+        # Origin belongs to the viewed session, not its cached transcript rows.
+        # A peer's id may also exist on this disk; never consult that copy.
+        if self.remote_row is not None:
+            return {}
+        instant = await asyncio.to_thread(fork_instant, self.root / "sessions" / self.session_id)
+        return {"forked_at": instant} if instant is not None else {}
+
     async def _condensed_history(
         self,
         *,
@@ -5639,15 +5668,30 @@ class DesktopSessionBridge:
     ) -> dict[str, Any]:
         """Serve one condensed page via ``session.condensed_reader.read_condensed_page``.
 
-        Schedules background v9 index refresh whenever the read took the cold
+        Schedules background index refresh whenever the read took the cold
         streaming fallback or an append-prefix hybrid; ``transcript_index``
-        automatically defers that refresh past any active ``hold_paint``.
+        automatically defers that refresh past any active ``hold_paint``. When
+        ``journal_order`` is requested and the cold read returns ``building``,
+        routes served entries, collapsed-segment ``span_start_id``s, and extra
+        ``order_ids`` through :meth:`_schedule_order_correction` so SSE clients
+        receive ``journal_order_ready`` once the index lands.
         """
         remote = self.remote
         if remote is not None and getattr(remote, "is_cold", False):
             tail_live = await asyncio.to_thread(self._is_tail_live)
         else:
             tail_live = self._is_tail_live()
+        origin = await self._fork_metadata()
+        # Condensed reads bound the *whole* page. Reserve the added field and
+        # its comma, not the two braces of a standalone object.
+        budget = None
+        if origin:
+            cap = (
+                CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
+                if snapshot_budget
+                else CONDENSED_HISTORY_MAX_WIRE_BYTES
+            )
+            budget = cap - (_row_clip.wire_size(origin) - 1)
         result = await asyncio.to_thread(
             read_condensed_page,
             self.root / "sessions" / self.session_id,
@@ -5664,6 +5708,7 @@ class DesktopSessionBridge:
             diff_bindings=diff_bindings,
             inline_ui=inline_ui,
             snapshot_budget=snapshot_budget,
+            max_wire_bytes=budget,
         )
         if opening_cut is not None:
             opening_cut.attempted = True
@@ -5671,9 +5716,8 @@ class DesktopSessionBridge:
             opening_cut.source_is_plain = result.source_is_plain
             opening_cut.signature = result.source_signature
             opening_cut.archive_generation = result.archive_generation
-        if result.needs_index_refresh:
-            transcript_index.start_refresh(self.root, self.session_id)
         answer: dict[str, Any] = {
+            **origin,
             "entries": result.entries,
             "has_more": result.has_more,
             "cursor_missing": result.cursor_missing,
@@ -5687,14 +5731,61 @@ class DesktopSessionBridge:
             answer["runs"] = []
             answer["runs_state"] = "ready" if result.condensed_state == "indexed" else "building"
             answer["head_cut"] = False
+        scheduled_correction = False
         if journal_order:
-            answer["journal_order_state"] = result.journal_order_state or "building"
+            state = result.journal_order_state or "building"
+            answer["journal_order_state"] = state
             if result.journal_generation is not None:
                 answer["journal_generation"] = result.journal_generation
             if result.journal_ordinals is not None:
                 answer["journal_ordinals"] = result.journal_ordinals
             if result.journal_missing_ids is not None:
                 answer["journal_missing_ids"] = result.journal_missing_ids
+            if state == "building":
+                if result.source_absent or result.source_is_plain is False:
+                    # A draft session with no transcript yet or a compressed
+                    # archive (no plain ``transcript.jsonl`` on disk) cannot be
+                    # indexed by ``transcript_index``; match raw ``history()``
+                    # by skipping correction so opening one cannot loop on
+                    # ``reconcile: True``.
+                    answer["journal_order_state"] = "unavailable"
+                else:
+                    # Cold condensed pages arrive without ``journal_seq`` on
+                    # entries or ``first_seq`` on collapsed segments. Queue
+                    # both served entries and every segment's ``span_start_id``
+                    # (plus any requested ``order_ids``) on the same coalesced
+                    # correction path raw ``_journal_page`` uses, so SSE
+                    # clients receive ``journal_order_ready`` once the
+                    # background refresh lands instead of staying stuck in
+                    # ``building``.
+                    extra_ids: list[str] = [
+                        seg["span_start_id"]
+                        for seg in result.collapsed_segments
+                        if isinstance(seg, Mapping)
+                        and isinstance(seg.get("span_start_id"), str)
+                        and seg["span_start_id"]
+                    ]
+                    if order_ids:
+                        extra_ids.extend(id_ for id_ in order_ids if isinstance(id_, str) and id_)
+                    scheduled_correction = self._schedule_order_correction(
+                        answer,
+                        source=result.source_signature,
+                        extra_ids=extra_ids,
+                    )
+        # Warm the index when the reader requested a refresh on a plain journal
+        # and no ``_order_correction`` flight already owns it (e.g.
+        # ``journal_order`` is False, an append-prefix hybrid already answered
+        # ``ready``, or an overflow cleared ``_order_pending`` and asked the
+        # client to reconcile). ``arm_refresh`` attaches a done callback so a
+        # failed fire-and-forget refresh never logs ``Task exception was never
+        # retrieved`` at GC.
+        if (
+            result.needs_index_refresh
+            and result.source_is_plain is not False
+            and not scheduled_correction
+            and not self._closing
+        ):
+            transcript_index.arm_refresh(self.root, self.session_id)
         if result.inline_ui is not None:
             answer["inline_ui"] = result.inline_ui
         return answer
@@ -5967,7 +6058,7 @@ class DesktopSessionBridge:
                     **inline_ui_opt_in(inline_ui),
                 )
                 return {**page, "runs": [], "runs_state": "unsupported", "head_cut": False}
-            return await self._open_frame_history(
+            frame = await self._open_frame_history(
                 before_id=before_id,
                 through_id=through_id,
                 around_id=around_id,
@@ -6000,6 +6091,7 @@ class DesktopSessionBridge:
                     else time.monotonic() + OPEN_FRAME_SNAPSHOT_BUDGET_S
                 ),
             )
+            return {**frame, **await self._fork_metadata()}
         if self.remote_row is not None:
             if around_id is not None:
                 # V1 CANNOT ANCHOR A PEER'S WINDOW (design §D4; the exact remote
@@ -6028,6 +6120,7 @@ class DesktopSessionBridge:
                 **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
                 peer_journal_source=peer_journal_source,
             )
+        origin = await self._fork_metadata()
         try:
             page = await load_transcript_page(
                 self.root / "sessions" / self.session_id,
@@ -6041,6 +6134,7 @@ class DesktopSessionBridge:
             )
         except FileNotFoundError:
             return {
+                **origin,
                 "entries": [],
                 "has_more": False,
                 "cursor_missing": bool(before_id or through_id or around_id),
@@ -6057,6 +6151,7 @@ class DesktopSessionBridge:
             _bounded_page, page.entries, self.session_id, around_id
         )
         answer = {
+            **origin,
             # EVERY ROW HERE IS A JOURNAL ENTRY, so its ``ts`` is the entry time by
             # construction — the ``entry`` value of the closed vocabulary, and the
             # reason a LOCAL page needs no negotiation to be honest. Stamped here
@@ -6894,22 +6989,48 @@ class DesktopSessionBridge:
         the resident scan once a projection has served the page. This one keeps
         its own policy for what a page with no provable source answers.
         """
-        from local_operator.session import transcript_index
-
         ids = list(dict.fromkeys(ids))
         sources = [page.source_signature for page in pages]
         source = sources[0] if sources and all(s == sources[0] for s in sources) else None
         if self._apply_journal_order(answer, source, ids):
             return answer
+        self._schedule_order_correction(answer, source=source, extra_ids=ids)
+        return answer
+
+    def _schedule_order_correction(
+        self,
+        answer: dict[str, Any],
+        *,
+        source: tuple[int, int, float] | None,
+        extra_ids: Sequence[str],
+    ) -> bool:
+        """Set fallback ``journal_order_state`` and arm coalesced correction.
+
+        Shared by raw :meth:`_journal_page` and condensed
+        :meth:`_condensed_history` when a page cannot carry final coordinates
+        on the first response. Sets ``journal_order_state`` to ``"building"``
+        when ``source`` proves what was read or ``"unavailable"`` otherwise,
+        queues served entries plus ``extra_ids`` under that witness, enforces
+        the 4096-entry overflow bound, and starts the singleflight
+        ``_order_correction`` task unless the bridge is already closing.
+
+        Returns ``True`` when ``_order_correction`` owns the background refresh
+        (newly started or already in flight), and ``False`` when no correction
+        task was armed (closing or overflowed to ``reconcile: True``).
+        """
+        from local_operator.session import transcript_index
+
         answer["journal_order_state"] = "building" if source is not None else "unavailable"
+        if self._closing:
+            return False
         for row in answer["entries"]:
             self._order_pending[row["id"]] = (self._order_descriptor(row), source)
-        for id_ in ids:
+        for id_ in dict.fromkeys(extra_ids):
             self._order_pending.setdefault(id_, ({"id": id_}, source))
         if len(self._order_pending) > 4096:
             self._order_pending.clear()
             self.publish("event", {"type": JOURNAL_ORDER_EVENT, "reconcile": True})
-            return answer
+            return False
         if self._order_correction is None or self._order_correction.done():
 
             async def correct() -> None:
@@ -6965,7 +7086,7 @@ class DesktopSessionBridge:
                         self.publish("event", {"type": JOURNAL_ORDER_EVENT, "reconcile": True})
 
             self._order_correction = asyncio.create_task(correct())
-        return answer
+        return True
 
     async def _companion_order_correction(self) -> bool:
         """Publish the pending journal-order coordinates from the companion.
@@ -9299,7 +9420,9 @@ def _remote_page(rows: list[Any], *, limit: int) -> tuple[list[Any], bool]:
     """
     # The caller already resolved the raw cursor; typed guidance must not
     # consume slots in the now-bounded display window from a legacy runtime.
-    visible = [row for row in rows if not is_internal_mcp_notice(getattr(row, "custom_type", None))]
+    visible = [
+        row for row in rows if not is_internal_transcript_notice(getattr(row, "custom_type", None))
+    ]
     page = visible[-limit:]
     return page, len(visible) > len(page)
 
@@ -9624,9 +9747,7 @@ async def _fetch_peer(
 def _open_blob(blob: Any) -> PeerAttachmentFile:
     from local_operator.remote_files import cache as remote_cache
 
-    handle = open(blob.path, "rb")  # noqa: SIM115 — the response body closes it
-    if blob.source == "cache":
-        remote_cache.touch(blob.path)
+    handle = remote_cache.open_blob(blob)
     return PeerAttachmentFile(handle=handle, mime_type=blob.mime)
 
 
@@ -10601,7 +10722,9 @@ class DesktopSessions:
             self.bump_list_epoch()
         return moved, deferred
 
-    async def acknowledge_attention(self, session_id: str, token: str) -> dict[str, Any]:
+    async def acknowledge_attention(
+        self, session_id: str, token: str, *, human: bool = False
+    ) -> dict[str, Any]:
         """A read receipt never admits work, binds a viewer, or starts a runtime.
 
         Validate the same durable user-session namespace as the bridge, but do
@@ -10615,7 +10738,7 @@ class DesktopSessions:
         """
 
         def acknowledge() -> dict[str, Any]:
-            return acknowledge_session_receipt(self.root, session_id, token)
+            return acknowledge_session_receipt(self.root, session_id, token, human=human)
 
         result = await run_interactive(self._executors, acknowledge)
         self.bump_list_epoch()
@@ -10892,7 +11015,7 @@ class DesktopSessions:
             logger.exception("desktop pool could not drop the deleted session %s", session_id)
         return result
 
-    async def acknowledge_attention_many(self, items: Sequence[tuple[str, str]]) -> dict[str, Any]:
+    async def acknowledge_attention_many(self, items: Sequence[ReceiptTarget]) -> dict[str, Any]:
         """Clear the unread completion marks a CLIENT enumerated, in one write.
 
         The machine-wide sibling of :meth:`acknowledge_attention`, and cold for
@@ -10903,10 +11026,11 @@ class DesktopSessions:
         conversations the user would have to open one by one.
 
         NOT a sweep, and the distinction is the whole safety story. The caller
-        sends the completions it actually RENDERED, each ``(session_id,
-        token)``; the store's own compare (:meth:`AttentionStore.
-        acknowledge_many`) runs inside the write transaction against each
-        item's CURRENT token, so a completion published after the client's
+        sends the completions it actually RENDERED. Each (session_id, token)
+        may opt in to the retained human reply with a third element, True.
+        The store's compare (:meth:`AttentionStore.acknowledge_many`) runs
+        inside the write transaction against each item's CURRENT target,
+        so a completion published after the client's
         render is not in the batch and stays unread. There is deliberately no
         "mark everything read" form: that would advance watermarks by the
         daemon's MAX(sequence) and silently clear results nobody saw.
@@ -10949,7 +11073,7 @@ class DesktopSessions:
             # in.
             outcomes: list[tuple[str, dict[str, Any] | None]] = [("unknown", None) for _ in items]
             batched: list[int] = []
-            for index, (session_id, token) in enumerate(items):
+            for index, (session_id, _token, *_) in enumerate(items):
                 if not BULK_RECEIPT_SESSION_ID_RE.fullmatch(session_id):
                     continue
                 path = self.root / "sessions" / session_id
@@ -10957,12 +11081,15 @@ class DesktopSessions:
                     continue
                 batched.append(index)
             verdicts = store.acknowledge_many(
-                [(f"session/{items[index][0]}", items[index][1]) for index in batched]
+                [
+                    (f"session/{item[0]}", item[1], len(item) == 3 and item[2] is True)
+                    for item in (items[index] for index in batched)
+                ]
             )
             for index, verdict in zip(batched, verdicts):
                 outcomes[index] = (verdict["status"], verdict["state"])
             result: dict[str, Any] = {"read": [], "superseded": [], "unknown": []}
-            for (session_id, _token), (status, state) in zip(items, outcomes):
+            for (session_id, _token, *_), (status, state) in zip(items, outcomes):
                 if status == "read":
                     result["read"].append(state)
                 else:
@@ -12198,6 +12325,25 @@ class DesktopSessions:
                     "tags_revision": str(state["revision"]),
                 }
 
+            # Older conversations needing the operator (open queued asks or
+            # unread high-priority notify items) ride the head page as extras
+            # beside pins and running rows so they never fall off page 1.
+            urgent_off_page: tuple[str, ...] = ()
+            if scope is None:
+                try:
+                    from local_operator.notifications import items as inbox
+
+                    open_ask_rows = inbox.open_asks(self.root)
+                    ask_counts, _opened, _notified, urgent_times = (
+                        inbox.session_attention_with_urgent(self.root, open_ask_rows)
+                    )
+                    urgent_off_page = tuple(set(ask_counts) | set(urgent_times))
+                except Exception:  # noqa: BLE001 — urgent extras are best-effort
+                    logger.debug(
+                        "desktop listing could not read urgent attention extras",
+                        exc_info=True,
+                    )
+
             # THE CATALOGUE, SCOPED AND PAGED — one call, and the same one the
             # head page makes: `catalogue_page` with no scope, no cursor and no
             # counts IS `load_catalog` plus the truncation verdict this method
@@ -12216,6 +12362,7 @@ class DesktopSessions:
                 # the request's own value to the one implementation.
                 sort=sort,
                 pinned_off_page=tuple(pins) if scope is None else (),
+                urgent_off_page=urgent_off_page,
                 # THE ARCHIVE FILTER, at the one choke point the two surfaces
                 # share. ``catalogue_page`` reaches the predicate through
                 # ``_scan_sessions``, so this route and the TUI sidebar cannot

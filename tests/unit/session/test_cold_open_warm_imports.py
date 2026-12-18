@@ -252,7 +252,8 @@ def test_the_warm_set_names_the_open_path_modules() -> None:
     Those were found by sweeping one (10,376 rows, an active team in the
     checkpoint) and they are pinned here so a rewrite of the list cannot drop
     them silently: every one is a first-party module whose first import landed
-    inside the open at 5-10 ms.
+    inside the open at 5-10 ms. The synthetic open also reaches fork provenance
+    through spend reconstruction; pin both modules even if one imports the other.
 
     Membership alone would pass for a name that no longer resolves, so the warm
     is RUN over the shipped list — a rename leaves an entry that the per-name
@@ -263,10 +264,12 @@ def test_the_warm_set_names_the_open_path_modules() -> None:
     from local_operator.session_factory import _WARM_IMPORTS, warm_session_imports
 
     expected = (
+        "local_operator.fork",
         "local_operator.model.prices",
         "local_operator.monitors.store",
         "local_operator.network.credentials.placement",
         "local_operator.network.identity",
+        "local_operator.session.side_conversations",
         "local_operator.session.tail_anchor",
         "local_operator.teams",
     )

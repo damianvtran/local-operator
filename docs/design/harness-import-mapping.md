@@ -548,6 +548,7 @@ Rules:
 |---|---|
 | Manifest complete, source fingerprint unchanged | no-op; return `skipped_already_imported` with the existing target id |
 | Source JSONL grew, target transcript prefix unchanged | resume from `last_source_offset`/event ordinal, append only new events; update manifest |
+| External image blob becomes available after a row was committed without it | no retroactive row replacement; keep `image_blob_missing` in the existing target's result and manifest. Newly appended rows or a fresh target can use the restored blob |
 | Source branch changed or source file rotated/replaced | do not append; create a new target session with a deterministic suffix and record the old target as predecessor |
 | Target `target_prefix_sha256` differs (user edited/compacted it) | never append to the user's session; import a new copy with a suffix and warn |
 | Partially written target (crash) | replay manifest; if the transcript is a prefix of the expected rows, resume; otherwise create a new copy |

@@ -1789,3 +1789,107 @@ def test_a_turn_whose_wire_names_no_model_records_an_empty_served_slug(tmp_path)
     assert prompt_hash == request_fingerprint(request)[0]
     rec.close()
     store.close()
+
+
+def test_default_retention_is_30_days_and_preserves_calendar_rollups(tmp_path):
+    """Raw rows older than 30d are pruned while usage_daily (365d) and usage_monthly survive."""
+    from local_operator.analytics.store import (
+        DAILY_ROLLUP_RETENTION_DAYS,
+        DEFAULT_RETENTION_DAYS,
+        MONTHLY_ROLLUP_RETENTION_MONTHS,
+    )
+
+    assert DEFAULT_RETENTION_DAYS == 30
+    assert DAILY_ROLLUP_RETENTION_DAYS == 365
+    assert MONTHLY_ROLLUP_RETENTION_MONTHS == 120
+
+    store = AnalyticsStore(tmp_path / "analytics.db")
+    now_ms = int(datetime(2026, 6, 15, 12, 0).timestamp() * 1000)
+    old_ms = now_ms - 45 * 86_400_000
+    recent_ms = now_ms - 5 * 86_400_000
+    store.record_batch([_snap(session_id="s-old", ts_ms=old_ms, input_tokens=100)])
+    store.record_batch([_snap(session_id="s-new", ts_ms=recent_ms, input_tokens=200)])
+
+    removed = store.prune(now_ms=now_ms)
+    assert removed == 1
+    conn = store._connect()
+    assert conn is not None
+    remaining_calls = conn.execute("SELECT session_id FROM calls").fetchall()
+    assert [r[0] for r in remaining_calls] == ["s-new"]
+    daily_days = [r[0] for r in conn.execute("SELECT DISTINCT day FROM usage_daily").fetchall()]
+    monthly_months = [
+        r[0] for r in conn.execute("SELECT DISTINCT month FROM usage_monthly").fetchall()
+    ]
+    assert len(daily_days) == 2, "usage_daily must retain >30d history (365d window)"
+    assert len(monthly_months) == 2, "usage_monthly must retain >30d history (120mo window)"
+    store.close()
+
+
+def test_new_analytics_db_enables_incremental_auto_vacuum_and_reclaims(tmp_path):
+    """Fresh analytics DBs start in auto_vacuum=INCREMENTAL and reclaim freed pages on prune."""
+    store = AnalyticsStore(tmp_path / "fresh.db")
+    conn = store._connect()
+    assert conn is not None
+    assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
+
+    now_ms = int(datetime(2026, 6, 15, 12, 0).timestamp() * 1000)
+    old_ms = now_ms - 40 * 86_400_000
+    batch = [_snap(session_id=f"s-{i}", ts_ms=old_ms + i, input_tokens=10) for i in range(600)]
+    store.record_batch(batch)
+    pages_before = conn.execute("PRAGMA page_count").fetchone()[0]
+
+    removed = store.prune(now_ms=now_ms)
+    assert removed == 600
+    pages_after = conn.execute("PRAGMA page_count").fetchone()[0]
+    freelist_after = conn.execute("PRAGMA freelist_count").fetchone()[0]
+    assert pages_after < pages_before
+    assert freelist_after == 0
+    store.close()
+
+
+def test_legacy_analytics_db_converts_to_incremental_vacuum_with_headroom_guard(
+    tmp_path, monkeypatch
+):
+    """A pre-existing auto_vacuum=0 DB runs VACUUM when disk headroom allows, and skips when low."""
+    import shutil
+    from collections import namedtuple
+
+    import local_operator.analytics.store as analytics_store_mod
+
+    db_path = tmp_path / "legacy.db"
+    # Pre-create with auto_vacuum=NONE (0), like pre-PR4 databases.
+    raw = sqlite3.connect(db_path)
+    raw.execute("PRAGMA auto_vacuum=NONE")
+    raw.execute("CREATE TABLE legacy_seed(id INTEGER PRIMARY KEY)")
+    raw.commit()
+    raw.close()
+
+    store = AnalyticsStore(db_path)
+    conn = store._connect()
+    assert conn is not None
+    assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
+
+    now_ms = int(datetime(2026, 6, 15, 12, 0).timestamp() * 1000)
+    old_ms = now_ms - 45 * 86_400_000
+    store.record_batch([_snap(session_id=f"old-{i}", ts_ms=old_ms + i) for i in range(200)])
+
+    DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+    # Low disk headroom -> skip VACUUM, stay at auto_vacuum=0 cleanly without failing prune.
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: DiskUsage(10**9, 999_000_000, 1_000_000))
+    assert store.prune(now_ms=now_ms) == 200
+    assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
+
+    # Sufficient headroom -> converts to INCREMENTAL (2) and compacts in one shot.
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: DiskUsage(10**11, 10**9, 10 * 1024**3))
+    assert store.prune(now_ms=now_ms) == 0
+    assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
+    assert conn.execute("PRAGMA freelist_count").fetchone()[0] == 0
+
+    # Also verify full VACUUM branch on mode=2 DB when freelist exceeds both thresholds.
+    monkeypatch.setattr(analytics_store_mod, "_FULL_VACUUM_MIN_FREELIST_BYTES", 1)
+    monkeypatch.setattr(analytics_store_mod, "_FULL_VACUUM_MIN_FREELIST_RATIO", 0.01)
+    store.record_batch([_snap(session_id=f"b-{i}", ts_ms=old_ms + i) for i in range(400)])
+    conn.execute("DELETE FROM calls WHERE ts_ms < ?", (now_ms,))
+    conn.commit()
+    assert store._reclaim_freelist(conn) == "vacuum"
+    store.close()

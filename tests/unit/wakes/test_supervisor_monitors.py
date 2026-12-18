@@ -12,7 +12,9 @@ runtime is left alone with nothing written to the wake ledger.
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -84,6 +86,10 @@ def _arm(
     if counters_due != "absent":
         counters = {"schema": 1, "monitor_id": "m1", "next_due_at": counters_due}
         monitor_state.write_counters(config_dir, session_id, "m1", counters)
+
+
+async def _no_live_owner(_config_dir: Path, _session_id: str) -> bool:
+    return False
 
 
 async def _not_quiet(config_dir, session_id, cwd=""):  # noqa: ANN001, ANN202
@@ -273,13 +279,20 @@ async def test_a_cold_monitor_session_is_engaged_with_a_monitor_schedule_id(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("frozen_ms", [None, NOW_MS], ids=["resident", "diagnostic"])
 async def test_a_failed_monitor_engage_backs_off_in_memory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    frozen_ms: int | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     attempts: list[str] = []
+    wall = NOW_MS / 1000
+    monkeypatch.setattr(
+        sup, "time", SimpleNamespace(time=lambda: wall, monotonic=sup.time.monotonic)
+    )
 
     async def failing(session_id, cwd, work, **_kwargs):  # noqa: ANN001, ANN202
+        nonlocal wall
         attempts.append(session_id)
+        wall += 180  # A slow launch must not consume its own retry delay.
         raise RuntimeError(f"could not start a runtime for session {session_id}: boom")
 
     async def cold(config_dir, session_id):  # noqa: ANN001, ANN202
@@ -290,10 +303,13 @@ async def test_a_failed_monitor_engage_backs_off_in_memory(
     monkeypatch.setattr(sup, "_parked_monitors_quiet", _not_quiet)
     _arm(tmp_path, "failingmon01", index_due=NOW_MS - 1_000, counters_due=NOW_MS - 1_000)
 
-    await fire_due_wakes(tmp_path, now_ms=NOW_MS)
+    await fire_due_wakes(tmp_path, now_ms=frozen_ms)
     assert attempts == ["failingmon01"]
-    # Held by the backoff on the next pass, and nothing written to the ledger.
-    assert sup._monitor_backoff.holds("failingmon01", NOW_MS + 1_000)
+    # Only the diagnostic clock stays frozen while the launch is in flight.
+    outcome_ms = int(wall * 1000) if frozen_ms is None else frozen_ms
+    retry_ms = outcome_ms + int(sup.MONITOR_ENGAGE_BACKOFF_S * 1000)
+    assert _due(tmp_path, retry_ms - 1) == []
+    assert [row[0] for row in _due(tmp_path, retry_ms)] == ["failingmon01"]
     from local_operator.wakes.deliveries import read_deliveries
 
     assert read_deliveries(tmp_path) == {}
@@ -447,6 +463,391 @@ async def test_an_unparked_cold_monitor_is_probed_and_booted_only_when_not_quiet
 
 
 @pytest.mark.asyncio
+async def test_monitor_sweeps_coalesce_queued_and_running_checks_until_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = "changing-due"
+    sweeper = sup._Sweeper(now_ms=NOW_MS)
+    sweeper._semaphore = asyncio.Semaphore(0)
+    calls: list[str] = []
+    running: list[tuple[int, int]] = []
+
+    def sweep() -> int:
+        return sweeper.sweep(tmp_path, {}, NOW_MS, monitors=sup._read_monitor_index(tmp_path))
+
+    async def probe(_root: Path, session_id: str, _cwd: str) -> bool:
+        calls.append(session_id)
+        if len(calls) == 1:
+            # A sibling can become the oldest due row during the same probe.
+            monitor_store.write_entry(
+                tmp_path, sid, cwd=str(tmp_path), monitors=[_row("m2", due=NOW_MS - 1)]
+            )
+            running.append((sweep(), sweeper.in_flight))
+        return True
+
+    monkeypatch.setattr(sup, "_has_live_runtime", _no_live_owner)
+    monkeypatch.setattr(sup, "_parked_monitors_quiet", probe)
+    _arm(tmp_path, sid, index_due=NOW_MS - 3)
+    try:
+        assert sweep() == 1
+        await asyncio.sleep(0)  # Waiting for a permit, not yet probing.
+        _arm(tmp_path, sid, index_due=NOW_MS - 2)
+        queued = sweep()
+        sweeper._semaphore.release()
+        await sweeper.drain()
+        assert queued == 0
+        assert running == [(0, 1)]
+        assert calls == [sid]
+        # A row missed by the probe's snapshot is still owed on the next pass.
+        assert sweep() == 1
+        await sweeper.drain()
+        assert calls == [sid, sid]
+    finally:
+        await sweeper.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_monitor_cancelled_before_start_releases_only_its_own_slot(tmp_path: Path) -> None:
+    sweeper = sup._Sweeper()
+
+    def queue(schedule: str, due: int = NOW_MS) -> bool:
+        return sweeper.engage(tmp_path, "owner", "", due, NOW_MS, schedule_id=schedule)
+
+    try:
+        assert queue("monitor:m1")
+        (task,) = sweeper._in_flight.values()
+        task.cancel()  # The coroutine's own finally will never run.
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert sweeper.in_flight == 0
+        assert queue("monitor:m1")
+        assert not queue("")  # Same occurrence still dedupes across kinds.
+        assert queue("", NOW_MS + 1)
+        assert not queue("", NOW_MS + 1)
+        assert queue("goal", NOW_MS + 2)
+    finally:
+        await sweeper.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["advanced", "held", "cancelled", "wedged", "live", "sibling"])
+async def test_monitor_admission_rechecks_before_spending_a_probe(
+    state: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = "stale-admission"
+    _arm(tmp_path, sid, index_due=NOW_MS - 1)
+    sweeper = sup._Sweeper(now_ms=NOW_MS)
+    probes: list[str] = []
+
+    async def spawn(*args: str, **_kwargs: Any) -> Any:
+        probes.append(args[args.index("--session") + 1])
+
+        async def communicate() -> tuple[bytes, bytes]:
+            return b'{"verdict":"quiet"}', b""
+
+        return SimpleNamespace(pid=123, returncode=0, communicate=communicate)
+
+    async def live(*_args: Any) -> bool:
+        return state == "live"
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(sup, "_sweep_probe_group", lambda *_: None)
+    monkeypatch.setattr(sup, "_has_live_runtime", live)
+    monkeypatch.setattr(
+        sup, "wedged_runtime", lambda *_: (123, 60.0) if state == "wedged" else None
+    )
+    assert sweeper.sweep(tmp_path, {}, NOW_MS, monitors=sup._read_monitor_index(tmp_path)) == 1
+    # Invalidate the admission snapshot before yielding to the queued task.
+    if state == "advanced":
+        _arm(tmp_path, sid, index_due=NOW_MS - 1, counters_due=NOW_MS + 60_000)
+    elif state == "held":
+        _arm(tmp_path, sid, index_due=NOW_MS - 1, held=True)
+    elif state == "cancelled":
+        assert monitor_store.remove_entry(tmp_path, sid)
+    elif state == "sibling":
+        monitor_store.write_entry(
+            tmp_path, sid, cwd=str(tmp_path), monitors=[_row("m2", due=NOW_MS)]
+        )
+    assert await sweeper.drain() == 0
+    assert probes == ([sid] if state == "sibling" else [])
+    assert sup._monitor_backoff.holds(sid, NOW_MS) == (state == "wedged")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verdict", ["changed", "failed", "quiet", "cancel"])
+async def test_monitor_probe_hands_its_slot_to_engage_or_releases_it(
+    verdict: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Two probes hold the cap; a later waiter can only enter a released slot."""
+    due = NOW_MS - 15_500
+    wall, monotonic = NOW_MS / 1000, 0.0
+    monkeypatch.setattr(
+        sup, "time", SimpleNamespace(time=lambda: wall, monotonic=lambda: monotonic)
+    )
+    caplog.set_level("INFO", logger=sup.__name__)
+    events: list[str] = []
+    active: set[str] = set()
+    peak = 0
+    both_probing = asyncio.Event()
+    verdict_ready = asyncio.Event()
+    next_stage = asyncio.Event()
+    finish = asyncio.Event()
+
+    def enter(stage: str) -> None:
+        nonlocal peak
+        events.append(stage)
+        active.add(stage)
+        peak = max(peak, len(active))
+
+    async def create_probe(*args: str, **_kwargs: Any) -> Any:
+        session_id = args[args.index("--session") + 1]
+        stage = f"{session_id}:probe"
+        enter(stage)
+        if len(events) == 2:
+            both_probing.set()
+        if session_id == "bystander":
+            next_stage.set()
+        if session_id == "target" and verdict == "failed":
+            try:
+                await verdict_ready.wait()
+                raise OSError("synthetic probe start failure")
+            finally:
+                active.remove(stage)
+
+        async def communicate() -> tuple[bytes, bytes]:
+            try:
+                if session_id == "target":
+                    await verdict_ready.wait()
+                    if verdict == "changed":
+                        return b'{"verdict":"engage","why":"m1: changed"}', b""
+                else:
+                    await finish.wait()
+                return b'{"verdict":"quiet"}', b""
+            finally:
+                active.remove(stage)
+
+        return SimpleNamespace(pid=123, returncode=0, communicate=communicate)
+
+    async def engage(session_id: str, _cwd: str, work: Any, **_kwargs: Any) -> None:
+        nonlocal monotonic
+        assert work.schedule_id == "monitor:m1"
+        stage = f"{session_id}:engage"
+        enter(stage)
+        next_stage.set()
+        try:
+            await finish.wait()
+            monotonic += 3.25
+        finally:
+            active.remove(stage)
+
+    async def reap_probe(_proc: Any) -> None:
+        events.append("probe:reaped")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_probe)
+    monkeypatch.setattr(sup, "_sweep_probe_group", lambda _pid: None)
+    monkeypatch.setattr(sup, "_reap_probe", reap_probe)
+    # This test is about permit ownership, not registry startup or disk reads.
+    # The post-probe matrix below exercises those ownership and store decisions.
+    monkeypatch.setattr(sup, "_has_live_runtime", _no_live_owner)
+    monkeypatch.setattr(sup, "wedged_runtime", lambda *_args: None)
+    monkeypatch.setattr(sup, "_monitor_entry_is_parked", lambda *_args: False)
+    monkeypatch.setattr(sup, "_session_exists", lambda *_args: True)
+    monkeypatch.setattr(sup, "_monitor_still_due", lambda *_args: True)
+    # Resolve _engage_one's lazy launch import before starting the event waits.
+    monkeypatch.setattr("local_operator.session.runtime.launch.engage_runtime", engage)
+    sweeper = sup._Sweeper()
+
+    def queue(session_id: str) -> None:
+        assert sweeper.engage(
+            tmp_path,
+            session_id,
+            str(tmp_path),
+            due,
+            NOW_MS,
+            schedule_id="monitor:m1",
+            probe_first=True,
+        )
+
+    try:
+        queue("target")
+        queue("resident")
+        await asyncio.wait_for(both_probing.wait(), 5)
+        queue("bystander")
+        await asyncio.sleep(0)  # Let the later task reach the occupied semaphore.
+        assert set(events) == {"target:probe", "resident:probe"}
+        wall = (due + 2_500_000) / 1000
+        monotonic = 40.0  # Time spent before launch is not startup time.
+        if verdict == "cancel":
+            target = sweeper._in_flight["target", due]
+            target.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await target
+            assert "probe:reaped" in events
+        else:
+            verdict_ready.set()
+        await asyncio.wait_for(next_stage.wait(), 5)
+        if verdict in {"changed", "failed"}:
+            assert events[-1] == "target:engage", events
+            assert "bystander:probe" not in events
+        else:
+            assert events[-1] == "bystander:probe", events
+        finish.set()
+        assert await asyncio.wait_for(sweeper.drain(), 5) == int(verdict in {"changed", "failed"})
+        assert "bystander:probe" in events
+        assert peak == 2
+        assert sweeper.in_flight == 0
+        if verdict in {"changed", "failed"}:
+            engaging = next(m for m in caplog.messages if m.startswith("engaging target:"))
+            started = next(
+                m for m in caplog.messages if m.startswith("started a runtime for target ")
+            )
+            assert "2500.0s overdue" in engaging
+            assert "2500.0s overdue, took 3.2s" in started
+    finally:
+        await sweeper.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "after_probe",
+    ["live", "ghost", "wedged", "stopped", "cancelled", "disabled", "advanced", "sibling"],
+)
+async def test_nonquiet_probe_still_needs_current_monitor_work_and_no_owner(
+    after_probe: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from local_operator.resume import TRANSCRIPT_NAME
+    from local_operator.wakes.deliveries import read_deliveries
+
+    session_id = "probe-race"
+    due = NOW_MS - 15_500
+    _arm(tmp_path, session_id, index_due=due)
+    probing, release = asyncio.Event(), asyncio.Event()
+    launched: list[str] = []
+    caplog.set_level("INFO", logger=sup.__name__)
+
+    async def probe(*_args: Any) -> bool:
+        probing.set()
+        await release.wait()
+        return False
+
+    async def live(*_args: Any) -> bool:
+        return release.is_set() and after_probe == "live"
+
+    def wedge(*_args: Any) -> tuple[int, float] | None:
+        return (123, 60.0) if release.is_set() and after_probe == "wedged" else None
+
+    async def launch(sid: str, *_args: Any, **_kwargs: Any) -> None:
+        launched.append(sid)
+
+    monkeypatch.setattr(sup, "_parked_monitors_quiet", probe)
+    monkeypatch.setattr(sup, "_has_live_runtime", live)
+    monkeypatch.setattr(sup, "wedged_runtime", wedge)
+    monkeypatch.setattr("local_operator.session.runtime.launch.engage_runtime", launch)
+    task = asyncio.create_task(fire_due_wakes(tmp_path, now_ms=NOW_MS))
+    try:
+        await asyncio.wait_for(probing.wait(), 5)
+        if after_probe == "ghost":
+            (tmp_path / "sessions" / session_id / TRANSCRIPT_NAME).unlink()
+        elif after_probe == "stopped":
+            _arm(tmp_path, session_id, index_due=due, held=True)
+        elif after_probe == "cancelled":
+            assert monitor_store.remove_entry(tmp_path, session_id)
+        elif after_probe == "disabled":
+            _arm(tmp_path, session_id, index_due=due, disabled=True)
+        elif after_probe == "advanced":
+            _arm(tmp_path, session_id, index_due=due, counters_due=NOW_MS + 60_000)
+        elif after_probe == "sibling":
+            # The originally selected row is gone but the probe was for the
+            # whole session. Its remaining armed row can still need the boot.
+            monitor_store.write_entry(
+                tmp_path, session_id, cwd=str(tmp_path), monitors=[_row("m2", due=due + 1)]
+            )
+        release.set()
+        assert await asyncio.wait_for(task, 5) == int(after_probe == "sibling")
+        assert launched == ([session_id] if after_probe == "sibling" else [])
+        if after_probe in {"live", "ghost", "wedged", "sibling"}:
+            # Explicit diagnostic time stays frozen even while the probe yields.
+            assert any("15.5s overdue" in msg for msg in caplog.messages)
+        assert read_deliveries(tmp_path) == {}
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("advance_on", "frozen_ms", "expected_starts"),
+    [
+        pytest.param("handoff", None, 0, id="live-clock-crosses-expiry-at-handoff"),
+        pytest.param("store-read", None, 0, id="live-clock-crosses-expiry-during-read"),
+        pytest.param("handoff", NOW_MS, 1, id="frozen-clock-ignores-wall-time"),
+    ],
+)
+async def test_monitor_boot_rechecks_expiry_after_the_worker_reads_current_rows(
+    advance_on: str,
+    frozen_ms: int | None,
+    expected_starts: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_id = "expiring-monitor"
+    due = NOW_MS - 1
+    _arm(tmp_path, session_id, index_due=due, counters_due=due, until_at=NOW_MS + 1_000)
+    wall = NOW_MS / 1000
+    probed = rechecking = False
+    rechecked_at: list[float] = []
+    launched: list[str] = []
+    real_to_thread = asyncio.to_thread
+    real_read_counters = monitor_state.read_counters
+
+    def read_counters(config_dir: Path, sid: str, monitor_id: str) -> dict[str, Any] | None:
+        nonlocal wall
+        counters = real_read_counters(config_dir, sid, monitor_id)
+        if rechecking:
+            # Counter I/O happens during iteration, not when effective_rows is called.
+            if advance_on == "store-read":
+                wall += 10
+            rechecked_at.append(wall)
+        return counters
+
+    async def probe(*_args: Any) -> bool:
+        nonlocal probed
+        probed = True
+        return False
+
+    async def to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        nonlocal rechecking, wall
+        if probed and func is sup._monitor_still_due:
+            # Call arguments are already evaluated. Advance at this boundary
+            # without sleeping or relying on actual thread-pool latency.
+            assert wall == NOW_MS / 1000
+            rechecking = True
+            if advance_on == "handoff":
+                wall += 10
+        return await real_to_thread(func, *args, **kwargs)
+
+    async def launch(sid: str, *_args: Any, **_kwargs: Any) -> None:
+        launched.append(sid)
+
+    monkeypatch.setattr(
+        sup, "time", SimpleNamespace(time=lambda: wall, monotonic=sup.time.monotonic)
+    )
+    monkeypatch.setattr(sup, "_parked_monitors_quiet", probe)
+    monkeypatch.setattr(sup, "_has_live_runtime", _no_live_owner)
+    monkeypatch.setattr(sup, "wedged_runtime", lambda *_args: None)
+    monkeypatch.setattr(monitor_state, "read_counters", read_counters)
+    monkeypatch.setattr(asyncio, "to_thread", to_thread)
+    monkeypatch.setattr("local_operator.session.runtime.launch.engage_runtime", launch)
+
+    assert await fire_due_wakes(tmp_path, now_ms=frozen_ms) == expected_starts
+    assert rechecked_at == [NOW_MS / 1000 + 10]
+    assert launched == ([session_id] if expected_starts else [])
+
+
+@pytest.mark.asyncio
 async def test_a_wake_row_is_never_routed_through_the_monitor_probe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -483,7 +884,6 @@ async def test_a_cancelled_parked_probe_is_reaped_and_the_cancellation_propagate
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """R1-5: shutdown mid-probe kills the probe's group and never engages the session."""
-    import asyncio
     import os
     import signal
     import sys

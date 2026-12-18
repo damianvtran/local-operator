@@ -343,13 +343,15 @@ PRODUCER_GENERIC = "generic"
 ACTION_RECLAIM = "reclaim"
 ACTION_KEEP = "keep"
 
-# Item outcomes. ``planned`` -> ``removed`` | ``skipped`` | ``failed`` on apply;
-# ``kept`` never changes.
+# Build output checkpoints ``in-flight`` before removal can have effects.
+# Other removers transition directly from ``planned`` to a terminal outcome.
 OUTCOME_PLANNED = "planned"
 OUTCOME_KEPT = "kept"
 OUTCOME_REMOVED = "removed"
 OUTCOME_SKIPPED = "skipped"
 OUTCOME_FAILED = "failed"
+OUTCOME_IN_FLIGHT = "in-flight"
+OUTCOME_INTERRUPTED = "interrupted"
 
 #: Entries in a worktree's gitdir that mean a multi-step git operation is
 #: half-done (the state is NOT in the commit graph).
@@ -2752,7 +2754,7 @@ def _raise_walk_error(exc: OSError) -> None:
     raise exc
 
 
-def _remove_tree(root: str) -> None:
+def _remove_tree(root: str, on_removed: Callable[[], None]) -> None:
     """Delete one tree bottom-up, never following a symlink out of it.
 
     ``os.walk(topdown=False, followlinks=False)`` visits the deepest directory
@@ -2766,8 +2768,8 @@ def _remove_tree(root: str) -> None:
     unreadable subdirectory, which would turn "could not look" into "part of it
     was removed". An entry that vanished underneath us is fine
     (``FileNotFoundError`` is a no-op); every other ``OSError`` reaches the
-    caller, which reports a partial removal instead of a receipt claiming space
-    it never got back.
+    caller. Report each successful return, not an inferred change to the tree:
+    an interrupted syscall may have taken effect without returning.
     """
     for directory, dirnames, filenames in os.walk(
         root, topdown=False, followlinks=False, onerror=_raise_walk_error
@@ -2783,10 +2785,12 @@ def _remove_tree(root: str) -> None:
                     os.unlink(entry)
             except FileNotFoundError:
                 continue
+            on_removed()
     try:
         os.rmdir(root)
     except FileNotFoundError:
         return
+    on_removed()
 
 
 def remove_build_output(
@@ -2812,7 +2816,7 @@ def remove_build_output(
        measurement is what the receipt carries for this item — the preview's
        figure and the removal's figure are different numbers, and the reader can
        see both;
-    4. :func:`_remove_tree` never follows a symlink out of the tree.
+    4. :func:`_remove_tree` does not descend symlink entries.
 
     The return value is a detail string: a prefix of ``no longer qualifies`` or
     ``refusing`` means the item was skipped (it stopped qualifying), anything else
@@ -2868,11 +2872,21 @@ def remove_build_output(
     item.evidence["entries_at_removal"] = walk.entries
     from local_operator.guardrails.removals import audited_removal
 
+    removed = 0
+
+    def record_removal() -> None:
+        nonlocal removed
+        removed += 1
+
     try:
         with audited_removal(item.path, source="disk_reclaim", state_root=config_root):
-            _remove_tree(item.path)
+            _remove_tree(item.path, record_removal)
     except OSError as exc:
-        return f"removal failed part-way ({exc.strerror or exc}); the tree is now partial"
+        effects = "observed partial removal" if removed else "no observed removal effects"
+        return f"removal failed ({exc.strerror or exc}); {effects}"
+    finally:
+        # Count only successful returns observed by this attempt.
+        item.evidence["entries_removed_observed"] = removed
     if os.path.lexists(item.path):
         # A remover that cannot prove its own end state reports failure rather
         # than a receipt claiming space it did not get back.
@@ -3090,12 +3104,14 @@ def apply(
     the result is a refusal (exit 2), because an unrecorded removal is exactly
     what this command exists to avoid; (3) per item: re-validate, remove through
     the guarded remover, rewrite the receipt with the outcome; (4) take the
-    after reading and finalise. An unexpected exception on an item keeps it
-    (``failed``) and the loop continues.
+    after reading and finalise. For build output the required in-flight
+    checkpoint precedes even revalidation. An unexpected exception fails an
+    item and the loop continues; an interrupt during build-output work or a
+    subsequent receipt write stops the batch and preserves known outcomes.
 
-    Exit codes, in precedence order: 2 a category was refused outright (reported,
-    nothing there touched) or the intent receipt could not be written; else 1 any
-    previewed item was skipped or failed, or a receipt update failed; else 0.
+    Exit codes, in precedence order: 130 interrupted during build-output apply;
+    else 2 a category was refused or the intent receipt could not be written;
+    else 1 an item was skipped or failed, or a receipt update failed; else 0.
     """
     # A caller may change Selection after preview. Reject before even writing
     # an intent, not only when a worktree happens to reach revalidation.
@@ -3114,6 +3130,20 @@ def apply(
         payload["confirmed"] = True
         payload["confirmation"] = confirmation
         return payload
+
+    # A library caller can reuse a Plan. Its prior build attempt's terminal
+    # evidence must not leak into this attempt's intent or in-flight receipt.
+    for item in plan_.reclaimable:
+        if item.category == CATEGORY_BUILD_OUTPUT:
+            item.outcome = OUTCOME_PLANNED
+            item.detail = ""
+            for key in (
+                "allocated_bytes_at_removal",
+                "bytes_truncated_at_removal",
+                "entries_at_removal",
+                "entries_removed_observed",
+            ):
+                item.evidence.pop(key, None)
 
     path = config_root / RECEIPT_DIRNAME / f"{utc_stamp(started)}-{os.getpid()}.json"
     before = disk_readings(plan_.probe_paths)
@@ -3149,11 +3179,9 @@ def apply(
 
     receipt_warnings: list[str] = []
 
-    def checkpoint(status: str = "in-progress") -> None:
-        # A failed mid-run receipt write must not stop removal bookkeeping, but it
-        # must not be silent either: the file on disk is now OLDER than reality,
-        # so the failure is recorded, surfaced by the CLI and turns the exit code
-        # into a failure.
+    def checkpoint() -> OSError | None:
+        # A stale post-item receipt warns without stopping bookkeeping. The
+        # build-output caller checks the error before starting any removal.
         try:
             write_receipt_atomic(
                 path,
@@ -3161,7 +3189,7 @@ def apply(
                     _receipt_payload(
                         plan_,
                         mode="apply",
-                        status=status,
+                        status="in-progress",
                         started_at=started,
                         before=before,
                         after=None,
@@ -3171,6 +3199,22 @@ def apply(
             )
         except OSError as exc:
             receipt_warnings.append(f"receipt checkpoint failed ({exc}); the file may be stale")
+            return exc
+        return None
+
+    build_started = False
+    interrupted = False
+
+    def checkpoint_completed_items() -> None:
+        nonlocal interrupted
+        try:
+            checkpoint()
+        except KeyboardInterrupt:
+            if not build_started:
+                raise
+            # Mutation and its outcome are already known. Finalise the run
+            # without changing the completed items or starting another one.
+            interrupted = True
 
     # Worktrees, Go cache and build output are per-item; scratchpads are one
     # batched, confinement-by-name pass.
@@ -3199,34 +3243,53 @@ def apply(
                     item.outcome = OUTCOME_FAILED if error else OUTCOME_REMOVED
                 item.detail = error or ""
             elif item.category == CATEGORY_BUILD_OUTPUT:
-                # The one remover this module owns; see its docstring for the
-                # guards it re-applies rather than trusting the preview.
-                error = remove_build_output(
-                    item,
-                    min_idle_minutes=plan_.selection.min_idle_minutes,
-                    config_root=config_root,
-                    probes=build_probes,
-                )
+                build_started = True
+                item.outcome = OUTCOME_IN_FLIGHT
+                # Publish before fresh eligibility checks: receipt I/O must
+                # not widen the window between those checks and mutation.
+                checkpoint_error = checkpoint()
+                if checkpoint_error is not None:
+                    item.evidence["entries_removed_observed"] = 0
+                    error = f"removal not started: receipt checkpoint failed ({checkpoint_error})"
+                else:
+                    error = remove_build_output(
+                        item,
+                        min_idle_minutes=plan_.selection.min_idle_minutes,
+                        config_root=config_root,
+                        probes=build_probes,
+                    )
+                item.detail = error or ""
                 if error and error.startswith(("no longer qualifies", "refusing")):
                     item.outcome = OUTCOME_SKIPPED
                 else:
                     item.outcome = OUTCOME_FAILED if error else OUTCOME_REMOVED
-                item.detail = error or ""
             else:  # pragma: no cover — unknown category: keep
                 item.outcome = OUTCOME_SKIPPED
                 item.detail = "unknown category"
+        except KeyboardInterrupt:
+            if item.category != CATEGORY_BUILD_OUTPUT:
+                raise
+            interrupted = True
+            if item.outcome == OUTCOME_IN_FLIGHT:
+                item.outcome = OUTCOME_INTERRUPTED
+                observed = item.evidence.setdefault("entries_removed_observed", 0)
+                effects = "removal effects observed" if observed else "no removal effects observed"
+                item.detail = f"removal interrupted; {effects}"
         except Exception as exc:  # noqa: BLE001 — fail closed: keep and report
             item.outcome = OUTCOME_FAILED
             item.detail = f"unexpected {type(exc).__name__}: {exc}"
         if on_progress:
             on_progress(item)
-        checkpoint()
-    if scratch_items:
+        if not interrupted:
+            checkpoint_completed_items()
+        if interrupted:
+            break  # Finalise the interrupted receipt without starting another item.
+    if scratch_items and not interrupted:
         apply_scratchpads(config_root, scratch_items, force=plan_.selection.force, now=plan_.now)
         for item in scratch_items:
             if on_progress:
                 on_progress(item)
-        checkpoint()
+        checkpoint_completed_items()
 
     failed = any(
         i.outcome in (OUTCOME_FAILED, OUTCOME_SKIPPED)
@@ -3234,7 +3297,7 @@ def apply(
         if i.action == ACTION_RECLAIM
     )
     failed = failed or bool(receipt_warnings)
-    status = "partial" if failed else "complete"
+    status = "interrupted" if interrupted else ("partial" if failed else "complete")
     finished = time.time()
     payload = recorded(
         _receipt_payload(
@@ -3252,12 +3315,20 @@ def apply(
         payload["receipt_warnings"] = receipt_warnings
         failed = True
     try:
-        write_receipt_atomic(path, payload)
+        try:
+            write_receipt_atomic(path, payload)
+        except KeyboardInterrupt:
+            if not build_started or interrupted:
+                raise
+            # The rename may or may not have happened. Try once to publish the
+            # interrupted status with the same completed outcomes; don't mask
+            # a second interrupt or claim recovery from hard process death.
+            interrupted = True
+            payload["status"] = "interrupted"
+            write_receipt_atomic(path, payload)
     except OSError as exc:
         payload["error"] = f"could not finalise the receipt ({exc})"
         failed = True
-    # PRECEDENCE: a refused category (2) outranks item failures (1), which
-    # outrank success (0). A script that sees 2 knows part of what it asked for
-    # was refused outright even when something else also went wrong.
-    code = 2 if plan_.refusals else (1 if failed else 0)
+    # An interruption takes precedence because the batch stopped early.
+    code = 130 if interrupted else (2 if plan_.refusals else (1 if failed else 0))
     return ApplyResult(payload, path, code)

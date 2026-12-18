@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "wire.providers.connect",
-  "history_sha256": "85d94ffdba1cc1cc8ceee8f449e99bdabd2190940ca37d855d9fa88282d0033f",
+  "history_sha256": "c5fec4d95aae49d4806171b5e8d5eebf1f85e42b69d0b54aa6aaa2d80d8a11bd",
   "entries": [
     {
       "locale": "zh-CN",
@@ -39,6 +39,52 @@
       "note": "Independent full audit (round 1) of the new wire.providers.connect namespace (5 keys: 4 key-check verdicts + suggested_automatic), audited at worktree head b5bb56079c50 (rebased to 18a93a76a0c0, range-diff '='; English source hash unchanged). Auditor a885f062f30a (openai/gpt-6.1-sol, no fallback) verdict clean: 0 blocker, 0 major, 0 minor, 0 nit. Record: i18n/audits/evidence/zh-CN/wire.providers.connect/pc1/record.json. Native-speaker review and rendered-frame certification not claimed.",
       "evidence": "i18n/audits/evidence/zh-CN/wire.providers.connect/pc1/record.json",
       "round": "pc1"
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.providers.connect",
+      "source_sha256": "0daeb2163790a7e3e5e8405b7b1d5852f7b97014042fb752e2e90ea5cef44ef1",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "44e41d37-fab3-4292-a61c-066a9ab85774",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "fallback_used": false
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor",
+        "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "fallback_used": false
+      },
+      "status": "passed",
+      "note": "Independent audit of zh-CN/wire.providers.connect (1 added key) at a13eab62ed26 by i18n-auditor (anthropic/claude-opus-4-6): clean pass, 0 findings."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.providers.connect",
+      "source_sha256": "576d6cd1b4d1e7bcf3e1ced1cc5d3f81f67dd8ff2a766ed2a987b5657516e6c7",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "0d5635b2-151c-4e1e-8f1c-0a472c2e822a",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "fallback_used": false
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor",
+        "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "fallback_used": false
+      },
+      "status": "passed",
+      "note": "Independent delta audit of zh-CN/wire.providers.connect (key_rejected_cta: 0 {reason}, {label}x2, {command}x1) at bed4004d8c8f (unchanged at f0f38b57129d) by i18n-auditor (anthropic/claude-opus-4-6): clean pass."
     }
   ]
 }

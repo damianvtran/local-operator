@@ -1,0 +1,92 @@
+{
+  "schema": 1,
+  "record_kind": "i18n-audit",
+  "audit_id": "inline-relay-todos-795366f6850e",
+  "audit_date": "2026-12-14",
+  "round": 1,
+  "base_commit": "a86b36ad8432e91d33c8229c20bf596f281e0f61",
+  "catalogue_commit": "7209ce05768ad49625046fdd5382dc575e136fde",
+  "locale": "fr",
+  "namespace": "relay.transcript",
+  "source_sha256": "2fa2f42a4b0aff87d8630fffc796bb047b5f1028eed7913c271490efd16c9d27",
+  "target_sha256": "3d9abcaba59e9b7823a08efef6ac110229b6e308f0bfae6d562c78fe1df7f8e8",
+  "context_sha256": "7efb3e005f38758d9d3212482039e2786d016df03ffbb31fa38216c8c6dc1c2e",
+  "key_count": 64,
+  "keys_audited": [
+    "relay.transcript.todos.progress",
+    "relay.transcript.todos.active",
+    "relay.transcript.todos.paused",
+    "relay.transcript.todos.pending",
+    "relay.transcript.todos.done",
+    "relay.transcript.todos.blocked",
+    "relay.transcript.todos.dropped"
+  ],
+  "translator": {
+    "agent": "i18n-translator",
+    "session": "1c709a16978f",
+    "model": "openai/gpt-6.3-astra",
+    "date": "2026-12-14",
+    "provenance": "Identity and actual model from manager brief; no fallback reported."
+  },
+  "auditor": {
+    "agent": "i18n-auditor",
+    "session": "795366f6850e",
+    "model": "openai/gpt-6.3-astra",
+    "date": "2026-12-14",
+    "independent_from_translator": true,
+    "fallback": "none observed",
+    "result": "passed",
+    "findings": 0,
+    "unresolved_blocker_major": 0
+  },
+  "style_inputs": {
+    "repository": "local-operator",
+    "revision": "a86b36ad8432e91d33c8229c20bf596f281e0f61",
+    "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+    "style_sha256": "5315e1ac10c2ce57aac631ba653d08de680ee70c9a022ed3a8345ce2f9902ee7"
+  },
+  "checks": {
+    "scope": "Seven additions only. All 57 prior messages and context entries unchanged from the prior passed source, context and target hashes. Full namespace parity; no duplicate JSON keys.",
+    "meaning": "Ratio first; total governs the noun. No claim that all closed items succeeded. Six distinct read-only states, not actions.",
+    "terminology": "Tâche agrees with Terminée, Bloquée and Abandonnée. En pause differs from En attente. Exact millions take de tâches with narrow no-break grouping.",
+    "catalogue": "check.py --catalogues-only --audit-base origin/main: 0 problems. Numeric closed, plural total, one # in every arm. NFC; no markup, identifiers or controls in the rendered delta.",
+    "runtime": "Authored maps in relay createMessageRuntime and Python render_record agreed on 18 count pairs and six statuses with correct provenance. Positive totals; 1.5 only to exercise fractional rules. Relay missing arguments rejected; absent and partial targets fell back to English 1/21 to-dos (ltr).",
+    "plural_categories": [
+      "many",
+      "one",
+      "other"
+    ],
+    "progress_samples": [
+      "0/1 tâche",
+      "1/2 tâches",
+      "3/5 tâches",
+      "1/21 tâches",
+      "2/22 tâches",
+      "0/1,5 tâche",
+      "123 456/1 000 000 de tâches"
+    ],
+    "statuses": {
+      "active": "En cours",
+      "paused": "En pause",
+      "pending": "En attente",
+      "done": "Terminée",
+      "blocked": "Bloquée",
+      "dropped": "Abandonnée"
+    },
+    "direction": "ltr",
+    "fit": "No sidecar cap. Rich cell_len at 3/5; CoreText system 12 pt, advances rounded up. Pseudo-English uses padded, accented copy.",
+    "progress_cells": 10,
+    "progress_points": {
+      "3/5 tâches": 60,
+      "99/100 tâches": 81,
+      "⟦3/5 ţö-ðöš····⟧": 84
+    }
+  },
+  "findings": [],
+  "current_report_verdict": {
+    "status": "passed",
+    "unresolved_blocker_major_count": 0,
+    "scope": "Independent translation delta only."
+  },
+  "limitations": "No browser layout, screen reader, device or design sign-off."
+}

@@ -104,6 +104,11 @@
     "tone": "plain, direct, operator-facing; no alarm, no up-sell",
     "note": "plain sentence"
   },
+  "cli.vault.disconnect_incomplete": {
+    "role": "lop vault disconnect CLI error (stderr), followed by the existing Console revoke hint and URL",
+    "tone": "plain, direct, operator-facing; no alarm, no up-sell",
+    "note": "result=cleanup only after local signer erasure returns an exact nonnegative count; the ICU =0 arm means no keys were found. The other arm is used when erasure raises: partial erasure is possible, so the count is unknown and must not appear. Do not imply remote revocation or completed local cleanup. Keep Vault as the product term."
+  },
   "cli.vault.revoke_hint": {
     "role": "lop vault CLI output",
     "tone": "plain, direct, operator-facing; no alarm, no up-sell",

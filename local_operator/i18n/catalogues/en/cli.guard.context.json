@@ -1,0 +1,117 @@
+{
+  "cli.guard.bucket_row": {
+    "role": "CLI diagnostic summary row",
+    "tone": "plain, factual",
+    "note": "One repo/team/agent ask rollup row. Placeholders: {name}, {friction}, {total}, {rubber_stamp_pct}, {wait}."
+  },
+  "cli.guard.checklist_item_1": {
+    "role": "CLI diagnostic checklist step",
+    "tone": "plain, actionable",
+    "note": "First review checklist bullet after findings."
+  },
+  "cli.guard.checklist_item_2": {
+    "role": "CLI diagnostic checklist step",
+    "tone": "plain, safety-focused",
+    "note": "Second review checklist bullet; preserve 2FA, CAPTCHA, C3-C5, and RFC as technical terms."
+  },
+  "cli.guard.checklist_title": {
+    "role": "CLI diagnostic section heading",
+    "tone": "plain, factual",
+    "note": "Heading above the non-destructive edit checklist."
+  },
+  "cli.guard.finding_correlation": {
+    "role": "CLI diagnostic finding detail",
+    "tone": "plain, factual",
+    "note": "Shows correlated repo/team and ask burden. Placeholders: {target}, {asks}, {rubber_stamp_pct}."
+  },
+  "cli.guard.finding_excerpt": {
+    "role": "CLI diagnostic finding detail",
+    "tone": "plain, factual",
+    "note": "Shows redacted untrusted excerpt. Placeholder: {excerpt}."
+  },
+  "cli.guard.finding_fix": {
+    "role": "CLI diagnostic finding detail",
+    "tone": "plain, actionable",
+    "note": "Shows suggested remediation. Placeholder: {fix}."
+  },
+  "cli.guard.finding_header": {
+    "role": "CLI diagnostic finding header",
+    "tone": "plain, factual",
+    "note": "Ranked finding line. Placeholders: {rank}, {severity}, {location}, {surface}, {rule_id}."
+  },
+  "cli.guard.header": {
+    "role": "CLI diagnostic title",
+    "tone": "plain, factual",
+    "note": "Report title with ICU plural on {days}."
+  },
+  "cli.guard.invalid_days": {
+    "role": "CLI validation error",
+    "tone": "plain, direct",
+    "note": "Printed to stderr when --days is outside {min}..{max}. Keep --days literal."
+  },
+  "cli.guard.invalid_max_findings": {
+    "role": "CLI validation error",
+    "tone": "plain, direct",
+    "note": "Printed to stderr when --max-findings is outside {min}..{max}. Keep --max-findings literal."
+  },
+  "cli.guard.invalid_repo": {
+    "role": "CLI validation error",
+    "tone": "plain, direct",
+    "note": "Printed to stderr when --repo path does not exist or is not a directory. Placeholder: {path}."
+  },
+  "cli.guard.no_findings": {
+    "role": "CLI diagnostic empty state",
+    "tone": "plain, factual",
+    "note": "Printed when zero poisoning rules matched."
+  },
+  "cli.guard.privacy_notice": {
+    "role": "CLI diagnostic safety banner",
+    "tone": "plain, clear, non-alarmist",
+    "note": "States offline/local-only privacy invariant and untrusted-data framing; keep Radient Guard and RFC literal."
+  },
+  "cli.guard.section_agents": {
+    "role": "CLI diagnostic section heading",
+    "tone": "plain, factual",
+    "note": "Heading above per-agent ask burden list."
+  },
+  "cli.guard.section_findings": {
+    "role": "CLI diagnostic section heading",
+    "tone": "plain, factual",
+    "note": "Heading above ranked guidance findings. Placeholders: {shown}, {total}."
+  },
+  "cli.guard.section_repos": {
+    "role": "CLI diagnostic section heading",
+    "tone": "plain, factual",
+    "note": "Heading above per-repo/workspace ask burden list."
+  },
+  "cli.guard.section_teams": {
+    "role": "CLI diagnostic section heading",
+    "tone": "plain, factual",
+    "note": "Heading above per-team ask burden list."
+  },
+  "cli.guard.summary_asks": {
+    "role": "CLI diagnostic summary metric line",
+    "tone": "plain, factual",
+    "note": "Placeholders: {total}, {legitimate}, {secret}, {friction}."
+  },
+  "cli.guard.summary_rates": {
+    "role": "CLI diagnostic summary metric line",
+    "tone": "plain, factual",
+    "note": "Placeholders: {rubber_stamp_pct}, {rubber_stamp}, {single_select}, {passive_pct}, {passive}, {pushbacks}, {offloads}."
+  },
+  "cli.guard.summary_sessions": {
+    "role": "CLI diagnostic summary metric line",
+    "tone": "plain, factual",
+    "note": "Placeholders: {scanned}, {with_asks}, {files}."
+  },
+  "cli.guard.summary_wait": {
+    "role": "CLI diagnostic summary metric line",
+    "tone": "plain, factual",
+    "note": "Placeholders: {total_wait}, {median_wait} (already human-formatted durations)."
+  },
+  "cli.guard.usage": {
+    "role": "CLI usage line",
+    "tone": "plain, direct",
+    "note": "Printed when `lop guard` is invoked without a subcommand; keep command and flags literal."
+  }
+}

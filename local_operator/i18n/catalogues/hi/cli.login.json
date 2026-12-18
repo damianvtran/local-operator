@@ -1,0 +1,9 @@
+{
+  "cli.login.unknown_provider": "अज्ञात प्रोवाइडर: {provider}। सभी समर्थित प्रोवाइडर देखने के लिए `lop login` या शुरू करने के लिए `lop login radient` चलाएँ।",
+  "cli.login.no_interactive": "प्रोवाइडर “{provider}” में इंटरैक्टिव लॉगिन नहीं है। इसकी API कुंजी अपने एनवायरनमेंट में सेट करें, या कोई अन्य प्रोवाइडर चुनने के लिए `lop login` चलाएँ।",
+  "cli.login.failed_cta": "लॉगिन विफल: {error}\nअपने क्रेडेंशियल या नेटवर्क कनेक्शन की जाँच करें और इस कमांड से फिर कोशिश करें: lop login {provider}",
+  "cli.login.local_setup_failed_cta": "{label} के लिए स्थानीय सेटअप विफल: {error}\nइस कमांड से फिर कोशिश करें: lop login {provider}",
+  "cli.login.unavailable_build": "त्रुटि: इस बिल्ड में प्रोवाइडर लॉगिन समर्थन उपलब्ध नहीं है। `lop-update` या `pip install -e '.[all]'` से फिर इंस्टॉल करें और दोबारा कोशिश करें।",
+  "cli.login.non_chat_unchanged": "कुछ नहीं बदला — `lop login <provider>` या `lop config edit hosting <provider>` से कोई चैट प्रोवाइडर जोड़ें।",
+  "cli.login.not_chat_hint": "चैट प्रोवाइडर जोड़ने के लिए `lop login radient` चलाएँ, या `lop config edit hosting <provider>` का उपयोग करें।"
+}

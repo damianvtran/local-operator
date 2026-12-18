@@ -1,4 +1,11 @@
 {
   "tui.composer.placeholder_default": "Напишите Local Operator…",
-  "tui.composer.temporary_placeholder": "Сообщение (временный чат — не сохраняется)…"
+  "tui.composer.temporary_placeholder": "Сообщение (временный чат — не сохраняется)…",
+  "tui.composer.inline_reply.open": "F3 · Ответы ({count, number})",
+  "tui.composer.inline_reply.choose": "↑↓ Перейти · Space Выбрать · Tab Далее · Esc Назад",
+  "tui.composer.inline_reply.edit": "Tab Далее · Esc Назад",
+  "tui.composer.inline_reply.send": "Enter Отправить · Esc Назад",
+  "tui.composer.inline_reply.review": "Просмотреть ответ",
+  "tui.composer.inline_reply.multi": "Любое число вариантов",
+  "tui.composer.inline_reply.single": "Один вариант"
 }

@@ -184,6 +184,16 @@ BILLING_LINKS: dict[str, BillingLink] = {
             "'Top up' section confirmed by search"
         ),
     ),
+    "together": BillingLink(
+        kind="balance",
+        url="https://api.together.ai/settings/billing",
+        dashboard="the Together AI billing page",
+        verified=True,
+        note=(
+            "2026-12-17: curl -I returned 307 -> /settings/organization/~current/billing "
+            "while bogus sibling /settings/billing-bogus-xyz returned 404"
+        ),
+    ),
     "xai": BillingLink(
         kind="subscription",
         # grok.com loads, but no usage page for the OAuth sign-in was found —

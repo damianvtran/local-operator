@@ -4424,7 +4424,10 @@ async def test_a_switch_that_does_not_take_closes_the_arm_out_loud(
         == REHOME_BUSY_REPLY
     )
 
-    async def _no_take(provider: str, model_id: str, effort: str | None) -> str:
+    async def _no_take(
+        provider: str, model_id: str, effort: str | None, *, reset_router_effort: bool = True
+    ) -> str:
+        assert not reset_router_effort
         return "no-op"
 
     session.is_streaming = False
@@ -4694,3 +4697,79 @@ async def test_the_heal_never_reads_the_fork_intent(tmp_path: Path) -> None:
     assert session._complete_calls[0][0] == naming.TITLE_SYSTEM_PROMPT
     assert session_tags.read_entity_tags(tmp_path, "session", session.session_id)["tags"] == []
     assert auto_tag.read(tmp_path, session.session_id) is not None
+
+
+@pytest.mark.asyncio
+async def test_a_default_born_auto_conversation_carries_the_standing_level_off_the_router(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """PR #5048 review round 2, MAJOR-2. Born at default on Radient ``auto``, the
+    conversation holds the router's ``auto`` seed in place of the standing
+    ``model_effort``. A switch to a model without ``auto`` must run that standing
+    level (``xhigh``), as a conversation opened there directly does, not the
+    target's seed (Opus ``medium``); a switch to another router keeps ``auto``."""
+    from local_operator.config import ConfigManager
+    from local_operator.model.configure import build_model_spec
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    ConfigManager(tmp_path).update_config({"model_effort": "xhigh"})
+    handle, session = make_handle()
+    applied: list[Any] = []
+
+    def _apply(spec: Any, explicit: bool = False, **kw: Any) -> None:
+        applied.append(spec)
+        session.model = spec
+
+    monkeypatch.setattr(session, "set_model", _apply, raising=False)
+    monkeypatch.setattr(handle, "_refresh_state", lambda **_: None)
+
+    born = build_model_spec("radient", "auto")
+    assert born.reasoning_effort == "auto" == born.reasoning_default_effort
+    session.model = born
+    session.chosen_effort = None
+
+    await handle.set_model_effort("anthropic", "claude-opus-5", None)
+    assert applied[-1].reasoning_effort == "xhigh"
+
+    session.model = born
+    await handle.set_model_effort("radient-key", "auto", None)
+    assert applied[-1].reasoning_effort == "auto"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["radient", "radient-key"])
+async def test_entering_automatic_starts_auto_but_a_repick_keeps_the_choice(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, provider: str
+) -> None:
+    from local_operator.config import ConfigManager
+    from local_operator.model.configure import build_model_spec
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    ConfigManager(tmp_path).update_config({"model_effort": "xhigh"})
+    handle, session = make_handle()
+    session.model = build_model_spec("anthropic", "claude-opus-5")
+    session.chosen_effort = "low"
+
+    def apply(spec: Any, explicit: bool = False, **kw: Any) -> None:
+        session.model = spec
+        if "effort_choice" in kw:
+            session.chosen_effort = kw["effort_choice"]
+
+    monkeypatch.setattr(session, "set_model", apply, raising=False)
+    monkeypatch.setattr(handle, "_refresh_state", lambda **_: None)
+
+    await handle.set_model_effort(provider, "auto", None)
+    assert session.model.reasoning_effort == "auto"
+    assert session.chosen_effort is None
+
+    await handle.set_model_effort("anthropic", "claude-opus-5", None)
+    assert session.model.reasoning_effort == "xhigh"
+    assert session.chosen_effort is None
+
+    await handle.set_model_effort(provider, "auto", "low")
+    assert session.model.reasoning_effort == "low"
+    assert session.chosen_effort == "low"
+
+    await handle.set_model_effort(provider, "auto", None)
+    assert session.model.reasoning_effort == "low"
+    assert session.chosen_effort == "low"

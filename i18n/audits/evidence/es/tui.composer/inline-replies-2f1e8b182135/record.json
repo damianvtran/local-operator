@@ -1,0 +1,102 @@
+{
+  "locale": "es",
+  "namespace": "tui.composer",
+  "source_sha256": "6dbbde7eac7f07e43a8b9ae069593ffa281b4a366eabb0db8511bde8b44b754d",
+  "target_sha256": "de01a94f77d2d704890749e075972311a44cfca76c8d08ee0d148a3d27e72308",
+  "context_sha256": "ee7aaf7416b72de1b8121827323b66dd9bfec9d7deba0a5ec3a2e8020dd6f96a",
+  "base": "d72b72bc16ead6a83e154683c43a1fc6effee0d3",
+  "base_source_sha256": "1164aebe2e66934357cecbda131b79ce7d73064016b8f188c5e835fc0bd98be6",
+  "base_target_sha256": "553137034d5bee6da40530f34724af1f38a573a2d858a4de4c4d76afaf40f657",
+  "base_keys_byte_identical": 2,
+  "keys": [
+    "tui.composer.inline_reply.open",
+    "tui.composer.inline_reply.choose",
+    "tui.composer.inline_reply.edit",
+    "tui.composer.inline_reply.send",
+    "tui.composer.inline_reply.other",
+    "tui.composer.inline_reply.review",
+    "tui.composer.inline_reply.multi",
+    "tui.composer.inline_reply.single"
+  ],
+  "rich_cells": {
+    "open": 20,
+    "choose": 49,
+    "edit": 23,
+    "send": 25,
+    "other": 4,
+    "review": 17,
+    "multi": 21,
+    "single": 16
+  },
+  "render_samples": {
+    "open": "F3 · Respuestas (21)",
+    "choose": "↑↓ Mover · Space Elegir · Tab Seguir · Esc Volver",
+    "edit": "Tab Seguir · Esc Volver",
+    "send": "Enter Enviar · Esc Volver",
+    "other": "Otro",
+    "review": "Revisar respuesta",
+    "multi": "Elige las que quieras",
+    "single": "Elige una opción"
+  },
+  "parameter_samples": {
+    "open": [
+      "F3 · Respuestas (0)",
+      "F3 · Respuestas (1)",
+      "F3 · Respuestas (2)",
+      "F3 · Respuestas (21)",
+      "F3 · Respuestas (10.000)",
+      "F3 · Respuestas (1.234.567)"
+    ]
+  },
+  "rich_wrap_choose": {
+    "32": [
+      "↑↓ Mover · Space Elegir · Tab ",
+      "Seguir · Esc Volver"
+    ],
+    "40": [
+      "↑↓ Mover · Space Elegir · Tab Seguir · ",
+      "Esc Volver"
+    ],
+    "60": [
+      "↑↓ Mover · Space Elegir · Tab Seguir · Esc Volver"
+    ]
+  },
+  "composed_header": {
+    "review_cells": 44,
+    "at_40_cells": "Enter Enviar · Esc Volver  Revisar resp…"
+  },
+  "translator": {
+    "agent": "i18n-translator",
+    "session": "31097182a148",
+    "job": "f5be15a76739",
+    "model": "openai/gpt-6.3-astra",
+    "fallback": "none",
+    "date": "2026-12-16"
+  },
+  "auditor": {
+    "agent": "i18n-auditor",
+    "session": "2f1e8b182135",
+    "model": "openai/gpt-6.3-astra",
+    "fallback": "none",
+    "date": "2026-12-16",
+    "result": "passed",
+    "findings": 0,
+    "independent_from_translator": true
+  },
+  "provenance": "Translator identity per manager brief; independent auditor self-reported. No MT.",
+  "status": "passed",
+  "round": 1,
+  "findings": [],
+  "scope": "Eight new inline_reply values in this pair. Review stages an ordinary draft, never sends, approves or saves preferences.",
+  "terminology": "Neutral tú field hints; infinitive actions. Revisar respuesta precedes Enviar; Enviada agrees with respuesta.",
+  "style_sha256": "4a6f6270f028e5f5fbca7156a8f5099077f92585db94c14653482e9b188248a6",
+  "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+  "checks": [
+    "Strict JSON, exact key and ICU argument parity, shortcut/arrow order, no markup or manual bidi controls. No plural/select arms or declared width limits on new strings.",
+    "All old serialized entries identical to git base; only appended keys, with JSON comma before first addition. Source and English context sidecar checked too.",
+    "scripts/i18n/check.py --catalogues-only: 0 problems; test_every_missing_key_is_covered_by_the_shrink_only_allowance: 1 passed.",
+    "Python ICU render_message; count samples 0, 1, 2, 21, 10000, 1234567. Missing parameter negative control. Rich cell widths use count 21 or label Plan A; not pixel or screen proof.",
+    "TUI generated key IDs/arguments, Rich wrap at 32/40/60, expanded pseudo copy at 32. Urdu localized_display with declared technical_literals retains key bytes, balanced isolates and width. No native shaping claim.",
+    "Composite send + two spaces + review title modeled with Rich ellipsis. If narrow, keep full Enter/Esc hints and wrap the review title rather than shorten its meaning."
+  ]
+}

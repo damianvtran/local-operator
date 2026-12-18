@@ -529,6 +529,11 @@ TAGGED_KINDS = frozenset({"exec"})
 #: is the only one that also reorders the list.
 NEEDS_YOU_MARKER = "!"
 
+#: The high-priority agent notify mark: U+25B4 (BLACK UP-POINTING SMALL
+#: TRIANGLE), single-cell (``cell_len == 1``, EAW=Neutral), painted in
+#: ``warning`` for unread ``notify(priority="high")`` rows in ``Needs you``.
+HIGH_NOTIFY_MARKER = "▴"
+
 #: A session with wakes armed. Dormant wakes (a stopped session) render the
 #: same glyph a step quieter rather than a different one: it is the same fact
 #: about the session, qualified.
@@ -3254,6 +3259,8 @@ class SessionPickerScreen(ModalScreen[str | None]):
     #:   REMOTE row for the inbox forwarder
     #:   (`notifications/remote_attention`). No picker pixel paints them; the
     #:   same move-when-rendered rule applies.
+    #: * `remote_reply` is the Desktop sidebar's retained human reply claim;
+    #:   this picker neither paints nor orders by reply attention.
     #: * `pending_queued` / `remote_asks_unknown` qualify a remote row's
     #:   `pending` and its forwarded asks for the park detector and the ask
     #:   settle (PR #3934); `pending` itself is the painted fact.
@@ -3279,6 +3286,7 @@ class SessionPickerScreen(ModalScreen[str | None]):
         "remote_attention",
         "remote_notices",
         "remote_attention_unknown",
+        "remote_reply",
         "temporary",
         "pending_queued",
         "remote_asks_unknown",

@@ -16,8 +16,9 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
 from typing import Any, ParamSpec, TypeVar
@@ -29,6 +30,34 @@ R = TypeVar("R")
 _LOCKS_GUARD = threading.Lock()
 _LOCKS: dict[str, threading.RLock] = {}
 _LOCAL = threading.local()
+
+#: WHO asked for the team edit that is about to run, set only by
+#: :func:`edit_source` (today: the hub apply path, ``hub_sync.service._write_team``).
+#: ``atomic_edit`` copies it into the edit journal together with the AFTER image,
+#: so a hub-applied roster change is distinguishable from a local or agent edit
+#: (``network/move_team.py``, "Hub roster additions"). Unset -- every other
+#: writer -- the journal is byte-for-byte what it was before. A ContextVar, not
+#: a parameter, because the edit runs several decorators deep
+#: (``team_definition_writer`` -> ``atomic_edit``) behind a registry method
+#: whose signature the hub path does not own.
+_EDIT_SOURCE: ContextVar[dict[str, Any] | None] = ContextVar("_EDIT_SOURCE", default=None)
+
+
+@contextmanager
+def edit_source(source: Mapping[str, Any]) -> Iterator[None]:
+    """Attribute the team update run inside this block to ``source``.
+
+    ``source`` must name the ``team_id`` it is for: :func:`team_definition_writer`
+    records it only on an ``update_team`` of exactly that team, so a stray or
+    nested write never inherits another edit's attribution. Evidence only --
+    a record carrying it is never authority to replay or restore anything.
+    """
+    token = _EDIT_SOURCE.set(dict(source))
+    try:
+        yield
+    finally:
+        _EDIT_SOURCE.reset(token)
+
 
 #: Identities consumed IN THIS PROCESS, after the runtime server's
 #: ``_live_challenges`` pattern: a leaked one-shot token is cleared on use, and
@@ -462,6 +491,7 @@ def atomic_edit(
     transaction_id: str | None = None,
     completed_binding: Callable[[Any, Any], dict[str, Any] | None] | None = None,
     publication_journal: Path | None = None,
+    source: Mapping[str, Any] | None = None,
 ) -> Iterator[None]:
     """Exception-atomic legacy edit; signed continuations use ``transact``.
 
@@ -474,6 +504,11 @@ def atomic_edit(
     For a managed team publication, ``read`` covers the exact row AND outbox.
     Its per-team intent fences the next save until the pair is settled; only a
     durable ``complete`` record acknowledges the attempted successor.
+
+    ``source`` (see :func:`edit_source`) attributes the edit: the record then
+    also carries the AFTER image on completion, so a reader can recompute both
+    commitments from the images instead of trusting a label. Still evidence,
+    never authority.
     """
     with definition_lock(root):
         before = read()
@@ -515,6 +550,8 @@ def atomic_edit(
             "before_image": before,
             "after": None,
         }
+        if source is not None:
+            record["source"] = dict(source)
 
         def rollback(primary: Exception) -> None:
             try:
@@ -560,6 +597,8 @@ def atomic_edit(
                 rollback(primary)
                 raise
             complete = {**record, "state": "complete", "after": commitment(after)}
+            if source is not None:
+                complete["after_image"] = after
             if binding is not None:
                 complete["binding"] = binding
             try:
@@ -712,12 +751,23 @@ def team_definition_writer(fn: Callable[P, R]) -> Callable[P, R]:
                                 restore_outbox=old_outbox,
                             )
 
+            source = _EDIT_SOURCE.get()
+            if (
+                source is None
+                or fn.__name__ != "update_team"
+                or publication_journal is not None
+                or source.get("team_id") != team_id
+            ):
+                # Attribution is for the ordinary update of the one team it
+                # names; anything else journals exactly as before.
+                source = None
             with atomic_edit(
                 root,
                 owner=registry,
                 read=read,
                 restore=restore,
                 publication_journal=publication_journal,
+                source=source,
             ):
                 return fn(*args, **kwargs)
 

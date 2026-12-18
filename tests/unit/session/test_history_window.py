@@ -492,6 +492,45 @@ async def test_real_attach_pages_without_viewer_journal_parse_and_records_shell_
 
 
 @pytest.mark.asyncio
+async def test_model_switch_is_agent_only_on_real_attach_and_refresh(tmp_path, monkeypatch):
+    config = tmp_path / "config"
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config))
+    directory = config / "sessions" / "window-switch"
+    quote = Message.user("I saw [model switch] in a log", id="quote")
+    answer = Message.assistant("The actual answer", id="answer")
+    session = build_session(directory, ScriptedStream([text_turn("unused")]), cwd=tmp_path)
+    await session._transcript.append_message(quote)
+    await session.journal_model_switch("test/new", "test/old")
+    await session._transcript.append_message(answer)
+    assert any(
+        getattr(row, "custom_type", None) == "session_model_switch"
+        for row in session._transcript.build_llm_history()
+    )
+    handle = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(tmp_path))
+    server = RuntimeServer(handle, kind="daemon")
+    remote = None
+    await server.start_in_process()
+    try:
+        remote = await AttachedSession.connect(
+            server._record,
+            "window-switch",
+            config_dir=config,
+            takeover_factory=_never_take_over,
+            display_window=True,
+        )
+        assert [row.id for row in remote.display_history_window()] == [quote.id, answer.id]
+        assert remote.history_message_count == 2
+        await remote._refresh_display_history()
+        assert [row.id for row in remote.display_history_window()] == [quote.id, answer.id]
+        assert remote.history_message_count == 2
+    finally:
+        if remote is not None:
+            await remote.dispose()
+        server.close()
+        await handle.dispose()
+
+
+@pytest.mark.asyncio
 async def test_live_replay_mutations_refresh_without_replacing_the_connection(
     tmp_path, monkeypatch
 ):
@@ -963,6 +1002,36 @@ def _walk(transcript: Transcript, **kwargs):
         rows[0:0] = list(page.messages)
         pages.append(page)
     return rows, pages
+
+
+@pytest.mark.asyncio
+async def test_model_switch_spends_no_context_or_audit_page_slots(tmp_path):
+    transcript = Transcript(tmp_path / "s")
+
+    def switch():
+        return CustomMessage(
+            custom_type="session_model_switch",
+            attribution="system",
+            details={"text": format_model_switch_message("test/new", "test/old")},
+        )
+
+    older = [Message.user("Earlier question"), Message.assistant("Earlier answer")]
+    newer = [Message.user("Current question"), Message.assistant("Current answer")]
+    await transcript.append_messages([switch(), *older, switch(), newer[0], switch(), newer[1]])
+    await transcript.append_compaction("summary", newer[0].id, 500)
+    raw = transcript.path.read_bytes()
+
+    rows, pages = _walk(transcript, max_messages=2)
+    assert [row.id for row in pages[0].messages] == [row.id for row in newer]
+    assert pages[0].total_message_count == 3  # latest summary + two visible messages
+    (audit,) = [page for page in pages if page.audit]
+    assert [row.id for row in audit.messages] == [row.id for row in older]
+    assert not audit.has_more and audit.before_token is None
+    assert [row.id for row in rows if isinstance(row, Message)] == [
+        row.id for row in [*older, *newer]
+    ]
+    assert transcript.path.read_bytes() == raw
+    assert b"session_model_switch" in raw
 
 
 @pytest.mark.asyncio
