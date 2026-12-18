@@ -5051,6 +5051,52 @@
     },
     {
       "schema_version": 1,
+      "id": "health-vietnam",
+      "name": "Health Vietnam",
+      "tagline": "WHO Asia-Pacific clinical calculators, medical guides, and healthcare career tools.",
+      "description": "WHO Asia-Pacific clinical calculators, medical guides, and healthcare career tools.",
+      "version": "1.0.0",
+      "publisher": "Health Vietnam",
+      "homepage": "https://healthvietnam.com/en",
+      "docs_url": "https://github.com/healthvietnam/healthvietnam.com/blob/main/mcp/README.md",
+      "verified": "official",
+      "category": "research_legal",
+      "featured": false,
+      "tags": [
+        "healthcare",
+        "clinical-calculators",
+        "medical-guides",
+        "nutrition",
+        "vietnam"
+      ],
+      "icon": "health-vietnam",
+      "accent": "#0F766E",
+      "kind": "mcp",
+      "auth_mode": "keyless",
+      "builtin": null,
+      "mcp": {
+        "server_name": "health-vietnam",
+        "transport": "http",
+        "url": "https://healthvietnam.com/mcp",
+        "command": null,
+        "args": [],
+        "env": {},
+        "headers": {},
+        "oauth": false,
+        "config_fields": []
+      },
+      "mcp_servers": {},
+      "skills": [],
+      "routing_hint": null,
+      "routing_objects": [],
+      "match_hosts": [
+        "healthvietnam.com"
+      ],
+      "match_packages": [],
+      "source_format": "local-operator"
+    },
+    {
+      "schema_version": 1,
       "id": "ideals-vdr",
       "name": "Ideals VDR",
       "tagline": "Search and review due-diligence documents inside Ideals Virtual Data Rooms.",
