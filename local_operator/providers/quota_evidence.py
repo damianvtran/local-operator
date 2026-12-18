@@ -109,6 +109,22 @@ def cached_radient_facts(provider: str, *, strict: bool = False) -> "RecoveryFac
         return None
 
 
+def _cached_report_providers_match(reports: list["UsageReport"], storage_provider: str) -> bool:
+    """Whether every payload canonically names this non-passive incident provider."""
+    from local_operator.providers.usage import PASSIVE_USAGE_PROVIDERS
+
+    for report in reports:
+        payload_provider = report.provider
+        if not isinstance(payload_provider, str) or not payload_provider.strip():
+            return False
+        if get_provider_definition(payload_provider) is None:
+            return False
+        canonical = credential_provider_id(payload_provider)
+        if canonical != storage_provider or canonical in PASSIVE_USAGE_PROVIDERS:
+            return False
+    return True
+
+
 def _exact_account_identities(reports: list["UsageReport"], expected: list[str]) -> bool:
     """Whether stored OAuth accounts and reports map one-to-one, without blanks."""
     if not expected or len(reports) != len(expected):
@@ -144,7 +160,9 @@ def build_provider_limit_metadata(
     of balance/Radient metadata. Cached evidence is intentionally limited to
     NON-PASSIVE STORED-OAUTH SUBSCRIPTION verdicts from the active session's
     committed cache. Passive providers return before any controller, cache,
-    account, catalogue, or secret read. Expected identities must be nonempty and
+    account, catalogue, or secret read. Every payload provider must be a
+    nonblank valid definition canonicalizing to the SAME non-passive storage ID
+    (canonical aliases are allowed). Expected identities must be nonempty and
     unique, with exactly one unique, nonblank report identity per expected
     account; API-key-only, environment-only, cached balance/Radient, healthy,
     unknown, stale, incomplete, mixed-credential, unreadable, and unattributed
@@ -242,6 +260,8 @@ def build_provider_limit_metadata(
             strict_provider=provider,
         )
         reports = controller.cached_usage_reports(provider)
+        if not _cached_report_providers_match(reports, storage_provider):
+            return None
         expected = controller.expected_oauth_identities(provider)
         if not _exact_account_identities(reports, expected):
             return None

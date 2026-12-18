@@ -1252,6 +1252,168 @@ async def test_cached_identity_mapping_must_be_exact_before_verdict(
         rig.close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("incident_provider", "payload_provider"),
+    [
+        pytest.param("anthropic", "meta-muse", id="passive-muse"),
+        pytest.param("anthropic", "google-ai-ultra", id="passive-google"),
+        pytest.param("anthropic", "deepseek", id="nonpassive-mismatch"),
+        pytest.param("anthropic", "", id="blank"),
+        pytest.param("anthropic", "   ", id="whitespace"),
+        pytest.param("anthropic", None, id="null"),
+        pytest.param("anthropic", 123, id="malformed"),
+        pytest.param("anthropic", "unknown-provider", id="unknown"),
+        pytest.param("anthropic", "xai-oauth", id="alias-confused"),
+    ],
+)
+async def test_cached_payload_provider_must_match_incident_before_identities(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    incident_provider: str,
+    payload_provider: Any,
+) -> None:
+    email_a = "a@example.invalid"
+    email_b = "b@example.invalid"
+    rig = _CachedRig(
+        tmp_path,
+        incident_provider,
+        [
+            {"type": "oauth", "access": "synthetic-a", "refresh": "r-a", "email": email_a},
+            {"type": "oauth", "access": "synthetic-b", "refresh": "r-b", "email": email_b},
+        ],
+    )
+    try:
+        # _CachedRig.seed calls UsageCacheStore.set; payloads are never SQL-edited.
+        rig.seed(
+            incident_provider,
+            [
+                _window(
+                    payload_provider,
+                    identity=email_a,
+                    fraction=1.0,
+                    fetched_at=NOW_MS - 1_000,
+                    resets_at_ms=NOW_MS + 3_600_000,
+                ),
+                _window(
+                    payload_provider,
+                    identity=email_b,
+                    fraction=1.0,
+                    fetched_at=NOW_MS - 1_000,
+                    resets_at_ms=NOW_MS + 3_600_000,
+                ),
+            ],
+        )
+        expected_calls: list[str] = []
+        evaluate_calls: list[Any] = []
+        model_calls: list[Any] = []
+        observed: dict[str, list[str]] = {}
+        real_expected = ProviderController.expected_oauth_identities
+        real_evaluate = qe.evaluate_quota_notice
+        real_model_entry = qe.quota_model_entry
+
+        def setup(scoped: pytest.MonkeyPatch) -> None:
+            def expected_spy(controller: ProviderController, provider: str) -> list[str]:
+                expected_calls.append(provider)
+                return real_expected(controller, provider)
+
+            def evaluate_spy(*args: Any, **kwargs: Any) -> Any:
+                evaluate_calls.append(kwargs)
+                return real_evaluate(*args, **kwargs)
+
+            def model_spy(*args: Any, **kwargs: Any) -> Any:
+                model_calls.append(kwargs)
+                return real_model_entry(*args, **kwargs)
+
+            scoped.setattr(ProviderController, "expected_oauth_identities", expected_spy)
+            scoped.setattr(qe, "evaluate_quota_notice", evaluate_spy)
+            scoped.setattr(qe, "quota_model_entry", model_spy)
+            observed["side_effects"] = _side_effect_guards(scoped)
+
+        details = await _journal(
+            tmp_path,
+            "429 quota exceeded",
+            provider=incident_provider,
+            model="claude-synthetic",
+            auth_store=rig.store,
+            evidence_monkeypatch=monkeypatch,
+            evidence_setup=setup,
+        )
+
+        assert "provider_limit" not in details
+        assert expected_calls == []
+        assert evaluate_calls == [] and model_calls == []
+        assert observed["side_effects"] == []
+    finally:
+        rig.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("incident_provider", "payload_provider"),
+    [
+        pytest.param("anthropic", "anthropic-key", id="base-incident-alias-payload"),
+    ],
+)
+async def test_cached_same_storage_alias_provider_remains_valid(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    incident_provider: str,
+    payload_provider: str,
+) -> None:
+    email = "a@example.invalid"
+    rig = _CachedRig(
+        tmp_path,
+        incident_provider,
+        [{"type": "oauth", "access": "synthetic-a", "refresh": "r-a", "email": email}],
+    )
+    try:
+        rig.seed(
+            incident_provider,
+            [
+                _window(
+                    payload_provider,
+                    identity=email,
+                    fraction=1.0,
+                    fetched_at=NOW_MS - 1_000,
+                    resets_at_ms=NOW_MS + 3_600_000,
+                )
+            ],
+        )
+        observed: dict[str, list[str]] = {}
+
+        def setup(scoped: pytest.MonkeyPatch) -> None:
+            observed["side_effects"] = _side_effect_guards(scoped)
+
+        details = await _journal(
+            tmp_path,
+            "429 quota exceeded",
+            provider=incident_provider,
+            model="claude-synthetic",
+            auth_store=rig.store,
+            evidence_monkeypatch=monkeypatch,
+            evidence_setup=setup,
+        )
+
+        assert details["provider_limit"] == {
+            "version": 1,
+            "provider": incident_provider,
+            "model_id": "claude-synthetic",
+            "brand": "Anthropic",
+            "state": "limit_reached",
+            "kind": "subscription",
+            "resets_at_ms": NOW_MS + 3_600_000,
+            "observed_at_ms": NOW_MS,
+            "evidence_at_ms": NOW_MS - 1_000,
+            "source": "cached",
+        }
+        assert observed["side_effects"] == []
+    finally:
+        rig.close()
+
+
 def _inventory_spy(
     monkeypatch: pytest.MonkeyPatch,
     store: AuthStore,
