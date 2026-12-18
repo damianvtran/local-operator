@@ -1750,27 +1750,41 @@ def test_a_pad_whose_receipt_cannot_be_written_is_not_touched(
     assert not (root / "sessions" / CLEANUP_LOG_NAME).exists()
 
 
-def test_a_manifest_write_failure_never_fails_the_removal(
-    root: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The manifest is best-effort: the removal the operator asked for proceeds,
-    and the log row records ``manifest_error`` instead of a path."""
+def test_a_manifest_store_failure_keeps_the_content(root: Path) -> None:
+    """A regular file at .cleanup-manifests is a portable, real write failure."""
     pad = _kept_pad(root, "nomanifest")
     big = _stale_file(pad / "desktop-suite.log")
+    (root / "sessions" / dr.CONTENT_MANIFEST_DIRNAME).write_text("not a directory\n")
 
-    def boom(*_args: object, **_kwargs: object) -> None:
-        raise OSError("manifest store is read-only")
+    result = _pass(root)
 
-    monkeypatch.setattr(dr, "_write_cleanup_manifest", boom)
-    _pass(root)
-    assert not big.exists(), "a manifest failure must not keep the content"
-    row = json.loads((root / "sessions" / CLEANUP_LOG_NAME).read_text().splitlines()[0])
-    assert row["manifest"] == ""
-    assert row["manifest_error"].startswith("planned: OSError")
-    # No manifest to point at: the row carries path-level provenance itself.
-    assert row["paths"] == [str(big)]
-    assert row["paths_total"] == 1
-    assert row["trigger"] == "startup"
+    assert big.exists(), "no durable planned manifest means no removal"
+    assert result.content == []
+    assert any(sid == "nomanifest" and "manifest" in reason for sid, reason in result.content_kept)
+    log = root / "sessions" / CLEANUP_LOG_NAME
+    rows = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+    assert not any(row.get("phase") == "completed" for row in rows)
+
+
+def test_a_manifest_without_planned_paths_keeps_the_content(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A successful write call is not a receipt unless the paths are durable."""
+    pad = _kept_pad(root, "emptymalifest")
+    big = _stale_file(pad / "desktop-suite.log")
+
+    def empty_manifest(path: Path, _payload: dict[str, Any]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}\n", encoding="utf-8")
+
+    monkeypatch.setattr(dr, "_write_cleanup_manifest", empty_manifest)
+    result = _pass(root)
+
+    assert big.exists()
+    assert result.content == []
+    assert any(
+        sid == "emptymalifest" and "manifest" in reason for sid, reason in result.content_kept
+    )
 
 
 def test_a_failed_completed_rewrite_still_names_the_taken_paths(
@@ -4184,7 +4198,7 @@ def test_a_dry_run_reports_the_recent_keep_and_no_reclaim_rows(root: Path) -> No
 
 
 # ---------------------------------------------------------------------------
-# PR 2: Leaked-subagent bug fixes, 24h/6h retention & 14d/30d parent hygiene
+# PR 2: Leaked-subagent bug fixes, 24h/6h retention & 14d parent safe-arm hygiene
 # ---------------------------------------------------------------------------
 
 
@@ -4242,10 +4256,10 @@ def test_default_24h_policy_reaps_30h_subagent_and_keeps_12h_record(root: Path) 
     assert (root / "sessions" / "sub12h").is_dir()
 
 
-def test_settled_unpaused_subagent_reclaims_scratchpad_at_6h_keeping_transcript(
+def test_settled_unpaused_subagent_reclaims_only_safe_scratchpad_at_6h_keeping_transcript(
     root: Path,
 ) -> None:
-    """6h idle settled unpaused non-git subagent reclaims scratchpad while keeping transcript."""
+    """At 6h only proven-safe shapes go; notes, JSONL and arbitrary work stay."""
     # Settled parent (child record has numeric settled_at and paused=False).
     parent = _mk(root, "parent", origin=None, age_h=8)
     sub = _mk(root, "settled8h", age_h=8)
@@ -4265,23 +4279,33 @@ def test_settled_unpaused_subagent_reclaims_scratchpad_at_6h_keeping_transcript(
     )
     pad = sub / "scratchpad"
     pad.mkdir()
+    build = pad / "build"
+    build.mkdir()
+    (build / "out.o").write_bytes(b"object" * 100)
     artifact = pad / "dump.txt"
     artifact.write_text("intermediate output\n")
     subdir = pad / "work"
     subdir.mkdir()
-    (subdir / "data.bin").write_bytes(b"abc" * 100)
-    for p in (artifact, subdir / "data.bin", subdir, pad):
+    (subdir / "data.txt").write_text("user data\n")
+    series = pad / "asvc-watch" / "02xx-series.jsonl"
+    series.parent.mkdir()
+    series.write_text('{"night":"2026-12-18"}\n')
+    for p in sorted(pad.rglob("*"), reverse=True):
         _age(p, NOW - 8 * HOUR)
+    _age(pad, NOW - 8 * HOUR)
 
     result = _pass(root, idle=False, now=NOW, policy=lambda: CleanupPolicy())
     assert result.removed == [], "record must stay until 24h for hub peek/resume"
     assert sub.is_dir() and (sub / dr.TRANSCRIPT_FILENAME).is_file()
-    assert pad.is_dir() and list(pad.iterdir()) == [], "scratchpad entries must be reclaimed"
+    assert pad.is_dir() and not build.exists(), "the recognized build shape is reclaimable"
+    assert artifact.read_text() == "intermediate output\n"
+    assert (subdir / "data.txt").read_text() == "user data\n"
+    assert series.read_text() == '{"night":"2026-12-18"}\n'
     assert len(result.content) == 1
     row = result.content[0]
     assert row.session == "settled8h"
     assert row.policy == dr.DELEGATED_SCRATCHPAD_POLICY
-    assert row.classes == (dr.CONTENT_CLASS_SETTLED_SCRATCHPAD,)
+    assert row.classes == (dr.CONTENT_CLASS_BUILD,)
     assert row.manifest and Path(row.manifest).is_file()
     log_rows = [
         json.loads(line)
@@ -4329,12 +4353,20 @@ def test_6h_settled_subagent_scratchpad_reclaim_respects_all_guards(root: Path) 
         pad.mkdir()
         f = pad / "keep.txt"
         f.write_text("keep\n")
+        build = pad / "build"
+        build.mkdir()
+        output = build / "out.o"
+        output.write_bytes(b"object")
         stamp = NOW - 3 * HOUR if sub is fresh_pad_sub else NOW - 8 * HOUR
-        _age(f, stamp)
+        for path in (f, output, build):
+            _age(path, stamp)
         _age(pad, stamp)
 
     dirty_pad = dirty_sub / "scratchpad"
     dirty_pad.mkdir()
+    dirty_build = dirty_pad / "build"
+    dirty_build.mkdir()
+    (dirty_build / "out.o").write_bytes(b"object")
     repo = dirty_pad / "repo"
     repo.mkdir()
     _git(repo, "init", "-q", "-b", "main")
@@ -4347,7 +4379,11 @@ def test_6h_settled_subagent_scratchpad_reclaim_respects_all_guards(root: Path) 
     assert result.content == []
     for sub in (paused_sub, inflight_sub, young_sub, fresh_pad_sub, proj_sub):
         assert (sub / "scratchpad" / "keep.txt").is_file(), f"{sub.name} pad must stay"
+        assert (
+            sub / "scratchpad" / "build" / "out.o"
+        ).is_file(), f"{sub.name} guard must veto an otherwise reclaimable shape"
     assert (dirty_sub / "scratchpad" / "repo" / "wip.txt").is_file()
+    assert (dirty_build / "out.o").is_file(), "git hazard vetoes the whole settled pad"
 
 
 def _seed_recent_parents(root: Path, count: int = 10) -> None:
@@ -4356,11 +4392,11 @@ def _seed_recent_parents(root: Path, count: int = 10) -> None:
         _mk(root, f"recent{idx:02d}", origin=None, age_h=1 + idx * 0.1)
 
 
-def test_inactive_parent_14d_hygiene_and_30d_non_git_reclaim(root: Path) -> None:
-    """Unprotected parents run safe arms at >=14d and non-git reclaim at >=30d; transcripts stay."""
+def test_inactive_parent_hygiene_preserves_arbitrary_content_at_any_age(root: Path) -> None:
+    """Unprotected parents run only safe arms at >=14d; transcripts and notes stay."""
     _seed_recent_parents(root, 10)
 
-    # 20d idle parent (14d <= age < 30d): build/ & stale log go, evidence/ & notes.md stay!
+    # 20d idle parent: build/ & stale log go, evidence/ & arbitrary notes stay.
     p20 = _mk(root, "parent20d", origin=None, age_h=20 * 24)
     pad20 = p20 / "scratchpad"
     (pad20 / "build").mkdir(parents=True)
@@ -4368,17 +4404,19 @@ def test_inactive_parent_14d_hygiene_and_30d_non_git_reclaim(root: Path) -> None
     (pad20 / "evidence-cache").mkdir()
     (pad20 / "evidence-cache" / "bench.json").write_text("{}\n")
     _stale_file(pad20 / "old.log", age_h=20 * 24)
-    (pad20 / "notes.md").write_text("keep until 30d\n")
+    (pad20 / "notes.md").write_text("user notes always stay\n")
 
-    # 35d idle workstream (>= 30d, clean): both build/ and non-git notes.md go, transcript stays!
+    # 35d idle workstream: build/ goes, while arbitrary notes and artifacts stay.
     p35 = _mk(root, "parent35d", origin="agent-workstream", age_h=35 * 24)
     pad35 = p35 / "scratchpad"
     pad35.mkdir()
-    (pad35 / "notes.md").write_text("reclaim at 30d\n")
+    (pad35 / "notes.md").write_text("user notes always stay\n")
     (pad35 / "artifacts").mkdir()
     (pad35 / "artifacts" / "frame.png").write_bytes(b"png")
+    (pad35 / "build").mkdir()
+    (pad35 / "build" / "out.o").write_bytes(b"object")
 
-    # 35d idle parent with dirty git repo: non-git notes.md stays (git hazard blocks 30d wipe)!
+    # A dirty git repo keeps its own work; it does not authorize deleting notes.
     p35_dirty = _mk(root, "parent35d-dirty", origin=None, age_h=35 * 24)
     pad35_dirty = p35_dirty / "scratchpad"
     pad35_dirty.mkdir()
@@ -4407,16 +4445,17 @@ def test_inactive_parent_14d_hygiene_and_30d_non_git_reclaim(root: Path) -> None
     assert (pad20 / "evidence-cache" / "bench.json").is_file()
     assert (pad20 / "notes.md").is_file()
 
-    # 35d workstream: non-git entries reclaimed, transcript & pad root kept.
-    assert list(pad35.iterdir()) == []
-    # 35d dirty parent: git hazard vetoes 30d non-git reclaim.
+    # Age never turns arbitrary user content into a build/cache shape.
+    assert (pad35 / "notes.md").is_file()
+    assert (pad35 / "artifacts" / "frame.png").is_file()
+    assert not (pad35 / "build").exists()
     assert (pad35_dirty / "notes.md").is_file()
     assert (pad35_dirty / "repo" / "dirty.txt").is_file()
 
     by_session = {row.session: row for row in result.content}
     assert by_session["parent20d"].policy == dr.INACTIVE_PARENT_SCRATCHPAD_POLICY
     assert by_session["parent35d"].policy == dr.INACTIVE_PARENT_SCRATCHPAD_POLICY
-    assert dr.CONTENT_CLASS_INACTIVE_SCRATCHPAD in by_session["parent35d"].classes
+    assert by_session["parent35d"].classes == (dr.CONTENT_CLASS_BUILD,)
 
 
 @pytest.mark.parametrize(
@@ -4437,7 +4476,7 @@ def test_inactive_parent_14d_hygiene_and_30d_non_git_reclaim(root: Path) -> None
     ],
 )
 def test_60d_protected_parent_scratchpad_is_never_touched(root: Path, signal: str) -> None:
-    """Set-and-forget: ANY must-retain signal vetoes 14d/30d parent scratchpad hygiene."""
+    """Set-and-forget: ANY must-retain signal vetoes parent safe-arm hygiene."""
     import fcntl
 
     _seed_recent_parents(root, 10)
@@ -4556,7 +4595,7 @@ def test_60d_protected_parent_scratchpad_is_never_touched(root: Path, signal: st
         for fd in fds:
             os.close(fd)
 
-    assert result.content == [], f"{signal} must veto 14d/30d parent scratchpad hygiene"
+    assert result.content == [], f"{signal} must veto parent scratchpad hygiene"
     assert (pad / "build" / "out.o").is_file()
     assert (pad / "notes.md").is_file()
     assert parent.is_dir()
@@ -4757,8 +4796,10 @@ def test_6h_settled_subagent_never_rmtrees_linked_git_worktree(root: Path, tmp_p
     sub = _mk(root, "settled-wt8h", age_h=8)
     pad = sub / "scratchpad"
     pad.mkdir()
-    debris = pad / "debris.txt"
-    debris.write_text("reclaim me\n", encoding="utf-8")
+    debris_dir = pad / "build"
+    debris_dir.mkdir()
+    debris = debris_dir / "out.o"
+    debris.write_bytes(b"object\n")
 
     # 1. Clean pushed (unmerged) linked worktree: scratchpad_git_hazard is None,
     #    but _plan_tree must keep it cleanly rather than rmtree-ing it into a prunable state.
@@ -4769,12 +4810,14 @@ def test_6h_settled_subagent_never_rmtrees_linked_git_worktree(root: Path, tmp_p
     _git(wt_unmerged, "commit", "-qm", "feat work")
     _git(wt_unmerged, "push", "-qu", "origin", "feat/unmerged")
 
-    # 2. Clean merged linked worktree nested under a subdir alongside non-git debris:
-    #    nested debris must be reclaimed, and the merged worktree must use ``git worktree remove``
+    # 2. Clean merged linked worktree nested under a subdir alongside build output:
+    #    the output must be reclaimed, and the merged worktree must use ``git worktree remove``
     #    so main_repo has zero prunable entries and ``git checkout feat/merged`` succeeds!
     nested = pad / "nested"
     nested.mkdir()
-    nested_debris = nested / "temp.bin"
+    nested_build = nested / "build"
+    nested_build.mkdir()
+    nested_debris = nested_build / "out.o"
     nested_debris.write_bytes(b"1234" * 16)
     wt_merged = nested / "wt-merged"
     _git(main_repo, "worktree", "add", "-q", "-b", "feat/merged", str(wt_merged))
@@ -4791,8 +4834,8 @@ def test_6h_settled_subagent_never_rmtrees_linked_git_worktree(root: Path, tmp_p
 
     result = _pass(root, idle=False, now=NOW, policy=lambda: CleanupPolicy())
     assert result.removed == []
-    assert not debris.exists(), "top-level non-git debris should be reclaimed"
-    assert not nested_debris.exists(), "sibling non-git debris inside nested dir should go"
+    assert not debris.exists(), "top-level build output should be reclaimed"
+    assert not nested_debris.exists(), "sibling build output inside nested dir should go"
     assert wt_unmerged.is_dir(), "unmerged pushed linked worktree must stay intact (never rmtree'd)"
     assert not wt_merged.exists(), "merged linked worktree should go via git worktree remove"
 
@@ -4808,10 +4851,10 @@ def test_6h_settled_subagent_never_rmtrees_linked_git_worktree(root: Path, tmp_p
     _git(main_repo, "checkout", "-q", "feat/merged")
 
 
-def test_30d_inactive_parent_preserves_evidence_paths_without_contradictory_kept_reasons(
+def test_inactive_parent_preserves_notes_and_evidence_paths(
     root: Path,
 ) -> None:
-    """m1: 30d parent non-git reclaim keeps top-level and nested evidence* paths intact."""
+    """Arbitrary notes and top-level/nested evidence survive inactive-parent hygiene."""
     _seed_recent_parents(root, 10)
     parent = _mk(root, "parent35d-ev", origin=None, age_h=35 * 24)
     pad = parent / "scratchpad"
@@ -4819,15 +4862,15 @@ def test_30d_inactive_parent_preserves_evidence_paths_without_contradictory_kept
     (pad / "evidence-cache" / "bench.json").write_text('{"ok": true}\n', encoding="utf-8")
     (pad / "docs" / "evidence").mkdir(parents=True)
     (pad / "docs" / "evidence" / "report.txt").write_text("keep evidence\n", encoding="utf-8")
-    (pad / "docs" / "scratch.txt").write_text("reclaim sibling\n", encoding="utf-8")
-    (pad / "notes.md").write_text("reclaim top-level\n", encoding="utf-8")
+    (pad / "docs" / "scratch.txt").write_text("keep sibling\n", encoding="utf-8")
+    (pad / "notes.md").write_text("keep top-level\n", encoding="utf-8")
     for p in sorted(pad.rglob("*"), reverse=True):
         _age(p, NOW - 20 * 24 * HOUR)
     _age(pad, NOW - 20 * 24 * HOUR)
 
     result = _pass(root, idle=False, now=NOW, policy=lambda: CleanupPolicy())
-    assert not (pad / "notes.md").exists()
-    assert not (pad / "docs" / "scratch.txt").exists()
+    assert (pad / "notes.md").is_file()
+    assert (pad / "docs" / "scratch.txt").is_file()
     assert (pad / "evidence-cache" / "bench.json").is_file()
     assert (pad / "docs" / "evidence" / "report.txt").is_file()
     assert any(
@@ -4836,22 +4879,26 @@ def test_30d_inactive_parent_preserves_evidence_paths_without_contradictory_kept
     )
 
 
-def test_scratchpads_only_reclaims_settled_subagent_monotonically_past_24h(root: Path) -> None:
-    """m3: --scratchpads-only (only=()) reclaims settled subagents >=6h even when >=24h idle."""
+def test_scratchpads_only_reclaims_safe_shapes_monotonically_past_24h(root: Path) -> None:
+    """--scratchpads-only keeps arbitrary files but reclaims safe shapes past 24h."""
     sub26 = _mk(root, "settled26h", age_h=26)
     pad26 = sub26 / "scratchpad"
-    pad26.mkdir()
-    (pad26 / "artifact.txt").write_text("reclaim past 24h\n", encoding="utf-8")
-    for p in (pad26 / "artifact.txt", pad26):
+    (pad26 / "build").mkdir(parents=True)
+    (pad26 / "build" / "out.o").write_bytes(b"object")
+    (pad26 / "artifact.txt").write_text("keep past 24h\n", encoding="utf-8")
+    for p in sorted(pad26.rglob("*"), reverse=True):
         _age(p, NOW - 26 * HOUR)
+    _age(pad26, NOW - 26 * HOUR)
 
-    # Also verify 6h floor (not 12h) still applies past 24h under --scratchpads-only.
+    # Also verify the 6h floor (not 12h) still applies past 24h under --scratchpads-only.
     sub26_pad8 = _mk(root, "settled26h-pad8h", age_h=26)
     pad8 = sub26_pad8 / "scratchpad"
-    pad8.mkdir()
-    (pad8 / "mid.txt").write_text("8h old file\n", encoding="utf-8")
-    for p in (pad8 / "mid.txt", pad8):
+    (pad8 / "build").mkdir(parents=True)
+    (pad8 / "build" / "out.o").write_bytes(b"object")
+    (pad8 / "mid.txt").write_text("8h old user file\n", encoding="utf-8")
+    for p in sorted(pad8.rglob("*"), reverse=True):
         _age(p, NOW - 8 * HOUR)
+    _age(pad8, NOW - 8 * HOUR)
 
     # A 26h settled subagent with dirty git repo + build/ keeps the repo and reclaims build/.
     sub26_dirty = _mk(root, "settled26h-dirty", age_h=26)
@@ -4868,13 +4915,15 @@ def test_scratchpads_only_reclaims_settled_subagent_monotonically_past_24h(root:
 
     result = _pass(root, idle=False, now=NOW, policy=lambda: CleanupPolicy(), only=())
     assert result.removed == [], "--scratchpads-only must never delete session records"
-    assert sub26.is_dir() and list(pad26.iterdir()) == []
-    assert sub26_pad8.is_dir() and list(pad8.iterdir()) == []
+    assert sub26.is_dir() and not (pad26 / "build").exists()
+    assert (pad26 / "artifact.txt").is_file()
+    assert sub26_pad8.is_dir() and not (pad8 / "build").exists()
+    assert (pad8 / "mid.txt").is_file()
     assert (dirty_repo / "wip.txt").is_file()
     assert not (pad_dirty / "build").exists()
     by_session = {row.session: row for row in result.content}
-    assert by_session["settled26h"].classes == (dr.CONTENT_CLASS_SETTLED_SCRATCHPAD,)
-    assert by_session["settled26h-pad8h"].classes == (dr.CONTENT_CLASS_SETTLED_SCRATCHPAD,)
+    assert by_session["settled26h"].classes == (dr.CONTENT_CLASS_BUILD,)
+    assert by_session["settled26h-pad8h"].classes == (dr.CONTENT_CLASS_BUILD,)
     assert by_session["settled26h-dirty"].classes == (dr.CONTENT_CLASS_BUILD,)
 
 
@@ -4912,3 +4961,105 @@ def test_inactive_parent_compressed_transcript_surfaces_title(root: Path) -> Non
     assert len(rows) == 1
     assert rows[0].title == "Quarterly Architecture Review"
     assert not (pad / "build").exists()
+
+
+def _settled_late_signal_pad(root: Path) -> tuple[Path, Path]:
+    """One 8h settled subagent with two independent, recognized removal roots."""
+    parent = _mk(root, "late-parent", origin=None, age_h=8)
+    sub = _mk(root, "late-sub", age_h=8)
+    (parent / dr.ROSTER_NAME).write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "records": [
+                    {
+                        "session_dir": str(sub),
+                        "settled_at": NOW - 8 * HOUR,
+                        "paused": False,
+                    }
+                ],
+            }
+        )
+    )
+    pad = sub / "scratchpad"
+    for name in ("build", "node_modules"):
+        directory = pad / name
+        directory.mkdir(parents=True)
+        (directory / "out.o").write_bytes(b"object")
+    for path in sorted(pad.rglob("*"), reverse=True):
+        _age(path, NOW - 8 * HOUR)
+    _age(pad, NOW - 8 * HOUR)
+    return sub, pad
+
+
+@pytest.mark.parametrize("when", ["after_planning", "before_second_removal"])
+@pytest.mark.parametrize(
+    ("signal", "expected"),
+    [
+        ("activity", "active since the scan"),
+        ("wake", "armed wake"),
+        ("project", "linked to an open project"),
+        ("claim", "claimed by a live process"),
+    ],
+)
+def test_protection_appearing_after_planning_fails_closed(
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    signal: str,
+    expected: str,
+    when: str,
+) -> None:
+    """Real passes re-read activity/wake/project/claim before every removal root."""
+    sub, pad = _settled_late_signal_pad(root)
+
+    def arm() -> None:
+        if signal == "activity":
+            stamp = NOW + 60
+            os.utime(sub / dr.TRANSCRIPT_FILENAME, (stamp, stamp))
+        elif signal == "wake":
+            (root / "wakes").mkdir(exist_ok=True)
+            (root / "wakes" / f"{sub.name}.json").write_text(
+                json.dumps({"schedules": [{"id": "late-wake"}]})
+            )
+        elif signal == "project":
+            _project(root, "late-open-project", "active", [sub.name])
+        elif signal == "claim":
+            (sub / ".session.pid").write_text(str(os.getpid()))
+
+    if when == "after_planning":
+        real_plan = dr._plan_settled_subagent_pad
+
+        def plan_then_arm(session_dir: Path, *, now: float) -> dr._PadPlan | None:
+            plan = real_plan(session_dir, now=now)
+            arm()
+            return plan
+
+        monkeypatch.setattr(dr, "_plan_settled_subagent_pad", plan_then_arm)
+    else:
+        real_remove = dr.remove_scratchpad_entry
+        calls = 0
+
+        def remove_then_arm(target: Path, *, config_dir: Path | None, sessions_dir: Path) -> bool:
+            nonlocal calls
+            calls += 1
+            removed = real_remove(target, config_dir=config_dir, sessions_dir=sessions_dir)
+            if calls == 1:
+                # Arm after the first root has finished, so the NEXT iteration's
+                # immediately-before-removal gate is the behavior under test.
+                arm()
+            return removed
+
+        monkeypatch.setattr(dr, "remove_scratchpad_entry", remove_then_arm)
+
+    result = _pass(root, idle=False, now=NOW, policy=lambda: CleanupPolicy())
+
+    first = pad / "build"
+    second = pad / "node_modules"
+    if when == "after_planning":
+        assert first.is_dir() and second.is_dir()
+        assert result.content == []
+    else:
+        assert not first.exists(), "the first root was removed before the signal appeared"
+        assert second.is_dir(), "the new signal must stop the next removal root"
+    reasons = [reason for sid, reason in result.content_kept if sid == sub.name]
+    assert any(expected in reason for reason in reasons), reasons

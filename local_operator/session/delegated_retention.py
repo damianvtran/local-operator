@@ -282,22 +282,21 @@ RECONCILIATION WITH THE DISK LADDER (two scratchpad policies, on purpose)
 Two policies trim scratchpad content on this machine, and they are
 deliberate halves rather than drift:
 
-* the disk ladder's runtime-hygiene prune (``~/tools/disk-hygiene``, e.g.
-  ``src/stored_scratchpad_prune.py``) runs with the standing scope
-  ``--min-mb 300 --min-idle-days 0.5`` — machine-local, operator-approved,
-  tuned for THIS host's disk pressure, and it removes blob-level candidates
-  with no knowledge of what the session was for;
+* the disk ladder's stored-scratchpad tool (``~/tools/disk-hygiene``,
+  ``src/stored_scratchpad_prune.py``) is REPORT-ONLY: its own module contract
+  refuses ``--apply`` for product roots, and ``src/disk_check.sh`` explicitly
+  names session retention as product-owned. Its measurements are not deletion
+  authority;
 * THIS module's content layer is the shipped, default-on retention policy:
   it runs against non-live delegated pads PAST the record window (a parent,
   an open project or a scratchpad repo is what keeps such a pad's record),
-  and it takes only merged-clean git trees, build shapes and
-  stale output, with the LIVENESS guards left standing.
+  and it takes only merged-clean git trees, build shapes and stale output,
+  with the LIVENESS guards left standing. Arbitrary notes, JSONL and other
+  user content are preserved until the existing full-session expiry.
 
-The thresholds differ because the audiences do: the desk automates a
-MACHINE-LOCAL disk emergency and can be aggressive under its own approval,
-while this policy ships to every machine and must be safe by default — hence
-the much narrower vocabulary (merged+clean+fully-pushed only, a 12-hour
-grace, ``.git`` only ever via a whole-tree rule).
+The product policy ships to every machine and must be safe by default — hence
+the narrow vocabulary (merged+clean+fully-pushed only, a grace period, and
+``.git`` only ever via a whole-tree rule), not a machine-local age heuristic.
 
 DRAINING A BACKLOG WITHOUT A SPIKE
 ==================================
@@ -392,14 +391,15 @@ DELEGATED_POLICY = "delegated_max_age"
 DELEGATED_SCRATCHPAD_POLICY = "delegated_scratchpad"
 
 #: The ``policy`` string for activity-based inactive parent/workstream
-#: scratchpad hygiene (14 d safe arms / 30 d non-git reclaim); transcripts and
+#: scratchpad hygiene (14 d safe arms); transcripts, arbitrary notes and
 #: session metadata are never deleted by this policy.
 INACTIVE_PARENT_SCRATCHPAD_POLICY = "inactive_parent_scratchpad"
 
 #: Hours of inactivity (BOTH transcript activity AND scratchpad mtime) before
 #: a settled, unpaused delegated subagent/agent-shell with zero must-retain
-#: signals and no scratchpad git hazard reclaims its scratchpad entries while
-#: keeping its transcript + sidecars intact until the 24 h full reap.
+#: signals and no scratchpad git hazard reclaims only the documented safe arms
+#: while keeping arbitrary content, its transcript and sidecars intact until
+#: the 24 h full reap.
 #: Safely above measured p99 child lifetime (5.53 h across n=7,057 runs).
 SETTLED_SUBAGENT_SCRATCHPAD_MAX_AGE_HOURS = 6
 SETTLED_SUBAGENT_PAD_RECENT_REASON = "pad edited within 6h"
@@ -410,9 +410,8 @@ SETTLED_SUBAGENT_PAD_RECENT_REASON = "pad edited within 6h"
 #: ``evidence*``, stale logs > 10 MiB). HARD VETO on ANY must-retain signal.
 INACTIVE_PARENT_SCRATCHPAD_HYGIENE_DAYS = 14
 
-#: Days of inactivity before an UNPROTECTED non-delegated session with
-#: ``scratchpad_git_hazard is None`` reclaims remaining non-git scratchpad
-#: entries while keeping its transcript & metadata completely intact.
+#: Legacy age marker retained for callers that used the old 30 d non-git arm.
+#: Age never authorizes deletion of arbitrary notes, JSONL or other user content.
 INACTIVE_PARENT_SCRATCHPAD_RECLAIM_DAYS = 30
 
 #: The notice/progress record. See the module docstring for why it is its own file.
@@ -467,8 +466,8 @@ CONTENT_MAX_REPOS = 8
 #: rewritten with the completed subset after the loop. The aggregate cleanup
 #: log row carries only counts, so without this a loss cannot name the path
 #: (the incident this exists for: two pads were emptied and the log could not
-#: say what had been in them). A write failure never fails the removal — the
-#: log row records ``manifest_error`` instead.
+#: say what had been in them). A planned manifest that cannot be written and
+#: read back with every path is a hard removal gate, like the planned log row.
 CONTENT_MANIFEST_DIRNAME = ".cleanup-manifests"
 CONTENT_MANIFEST_SCHEMA = "cleanup.removal.v1"
 
@@ -561,11 +560,10 @@ CONTENT_CLASS_STALE = "stale output"
 #: removal is per FILE, proven against a reference repository, and the row must
 #: not claim a git check that never ran on this directory.
 CONTENT_CLASS_COPY = "non-git copy"
-#: Scratchpad entries reclaimed from a settled, unpaused subagent/agent-shell
-#: idle >= 6 h (transcript stays intact until the 24 h full reap).
+#: Legacy class labels kept for import compatibility with older callers. New
+#: plans never use them: settled/inactive hygiene emits only safe-arm classes,
+#: because age alone never makes arbitrary scratchpad content reclaimable.
 CONTENT_CLASS_SETTLED_SCRATCHPAD = "settled subagent scratchpad"
-#: Remaining non-git scratchpad entries reclaimed from an unprotected
-#: non-delegated session idle >= 30 d (transcript stays intact).
 CONTENT_CLASS_INACTIVE_SCRATCHPAD = "inactive scratchpad"
 
 #: --- The NON-GIT COPY arm -------------------------------------------------
@@ -812,14 +810,15 @@ class ContentRow:
     #: requested by a person is distinguishable from one that was.
     trigger: str = "startup"
     #: Absolute path of this pad's manifest, when one was written. Empty for a
-    #: dry run (no file is written) and when every manifest write failed.
+    #: dry run. A planned-manifest failure produces no row and removes nothing;
+    #: a completed-rewrite failure retains the already durable planned path.
     manifest: str = ""
     #: Why the manifest is missing or incomplete; the log row carries it
     #: rather than swallowing a failed write.
     manifest_error: str = ""
     #: Path-level provenance carried IN the row when the on-disk manifest
-    #: cannot name the taken paths: a dry run (no file), a failed manifest
-    #: write, or a failed COMPLETED rewrite whose manifest still says
+    #: cannot name the taken paths: a dry run (no file) or a failed COMPLETED
+    #: rewrite whose manifest still says
     #: ``completed: []`` — the cleanup-log row then carries these paths instead
     #: of a bare count. Bounded by :data:`CONTENT_ROW_PATHS_CAP`; a complete
     #: manifest leaves this empty and points at the file.
@@ -1780,6 +1779,9 @@ class _PadPlan:
     copy_deferred: int = 0
     #: Newest mtime observed in this pad, including entries the arms take whole.
     newest_mtime_ns: int = 0
+    #: The settled-subagent arm uses a 6 h floor; the standard safe arms use 12 h.
+    grace_s: float = CONTENT_PAD_GRACE_S
+    recent_reason: str = CONTENT_PAD_RECENT_REASON
 
     def keep_whole(self, reason: str) -> None:
         """Refuse the whole pad and name the one reason the operator needs.
@@ -1798,9 +1800,9 @@ class _PadPlan:
 
     def keep_for_recent_edit(self, now: float) -> bool:
         """Discard every planned removal when the pad was edited recently."""
-        if not _pad_recent(now, self.newest_mtime_ns):
+        if not _pad_recent(now, self.newest_mtime_ns, grace_s=self.grace_s):
             return False
-        self.keep_whole(CONTENT_PAD_RECENT_REASON)
+        self.keep_whole(self.recent_reason)
         return True
 
     def classes(self) -> tuple[str, ...]:
@@ -1849,7 +1851,12 @@ def _observe_pad_mtime(path: Path, plan: _PadPlan, *, now: float) -> bool:
 
 
 def _plan_pad_content(
-    pad: Path, *, now: float, copy_arm: "_CopyArm | None" = None
+    pad: Path,
+    *,
+    now: float,
+    copy_arm: "_CopyArm | None" = None,
+    grace_s: float = CONTENT_PAD_GRACE_S,
+    recent_reason: str = CONTENT_PAD_RECENT_REASON,
 ) -> _PadPlan | None:
     """Walk one pad (bounded, symlinks never followed) and plan its reclaim.
 
@@ -1886,7 +1893,7 @@ def _plan_pad_content(
     root = os.path.join(os.fspath(pad), "scratchpad")
     if not os.path.isdir(root) or os.path.islink(root):
         return None
-    plan = _PadPlan()
+    plan = _PadPlan(grace_s=grace_s, recent_reason=recent_reason)
     if os.path.lexists(os.path.join(root, ".git")):
         # The PAD ROOT is itself a git tree. It is never a removal candidate
         # (only entries below it are), and deleting selected content under a
@@ -1989,7 +1996,14 @@ def _plan_pad_content(
                                 "scratchpad holds more than "
                                 f"{CONTENT_MAX_REPOS} git repositories to inspect"
                             )
-                        if _plan_tree(entry.path, root, plan, now=now):
+                        if _plan_tree(
+                            entry.path,
+                            root,
+                            plan,
+                            now=now,
+                            grace_s=grace_s,
+                            recent_reason=recent_reason,
+                        ):
                             return plan
                         continue
                     refused_name = _is_refused_segment(name)
@@ -2015,7 +2029,7 @@ def _plan_pad_content(
                             # keeps the pad whole instead of being discovered
                             # after the removal row already exists.
                             measured, counted, newest, truncated = _scan_for_floor(
-                                Path(entry.path), now=now
+                                Path(entry.path), now=now, grace_s=grace_s
                             )
                             plan.newest_mtime_ns = max(plan.newest_mtime_ns, newest)
                             if plan.keep_for_recent_edit(now):
@@ -3270,6 +3284,8 @@ class _ContentOutcome:
     #: Refusals from the remover's own guards (kept; not counted as errors,
     #: exactly as the record pass treats a refused removal).
     refused: int = 0
+    #: The existing pass deadline expired during a non-guaranteed pad.
+    budget_exhausted: bool = False
     #: The non-git COPY arm's counters for this pad (zero when the arm is off);
     #: rolled into :class:`DelegatedResult` by the caller.
     copy_candidates: int = 0
@@ -3403,294 +3419,42 @@ def _content_guard(
 
 
 def _plan_settled_subagent_pad(session_dir: Path, *, now: float) -> _PadPlan | None:
-    """Plan scratchpad entry reclaim for a 6 h+ idle, settled, unprotected subagent.
+    """Plan only the documented safe arms for a 6 h+ idle settled subagent.
 
-    Preserves the session's ``transcript.jsonl``, metadata, and empty
-    ``scratchpad/`` root so ``hub peek``/``resume`` keep working until the 24 h
-    full session reap. Refuses if the pad or session root is itself a git tree,
-    if any entry inside ``scratchpad/`` was edited within 6 h (with future-mtime
-    clamping), if the strict scan hits the entry cap or an unreadable entry, or
-    if :func:`scratchpad_git_hazard` reports unsaved git work.
-
-    Git repositories and linked worktrees anywhere inside the pad are NEVER
-    ``rmtree``d raw: every ``.git`` tree routes through :func:`_plan_tree` (so
-    merged-clean linked worktrees use ``git worktree remove``, clones write a
-    verified rescue bundle when needed, and unmerged/non-reclaimable trees stay
-    intact without leaving prunable worktree state in a main repo), and non-git
-    directories are only removed whole once :func:`_dir_contains_git_or_special`
-    proves they contain no nested ``.git`` tree, rescue bundle, or symlink.
+    The 6 h floor applies to the whole pad, but it never turns arbitrary notes,
+    JSONL or other user files into reclaimable content. Git trees still use the
+    shared merged-clean/rescue path, and the existing git-hazard veto keeps the
+    whole pad whenever this arm is selected. Full-session expiry remains the
+    only policy that removes the transcript and arbitrary scratchpad content.
     """
-    root = os.path.join(os.fspath(session_dir), PAD_DIRNAME)
-    if not os.path.isdir(root) or os.path.islink(root):
-        return None
-    plan = _PadPlan()
-    if os.path.lexists(os.path.join(root, ".git")):
-        plan.kept.append("the scratchpad root is itself a git tree")
-        return plan
-    if os.path.lexists(os.path.join(os.fspath(session_dir), ".git")):
-        plan.kept.append("the session directory is itself a git tree")
-        return plan
-    try:
-        with os.scandir(root) as entries:
-            if not any(True for _ in entries):
-                return plan
-    except OSError as exc:
-        raise _PadAbort(f"scratchpad directory {root} cannot be read") from exc
     grace_s = SETTLED_SUBAGENT_SCRATCHPAD_MAX_AGE_HOURS * 3600.0
-    try:
-        root_mtime = effective_mtime_ns(Path(root).stat(follow_symlinks=False), now=now)
-    except OSError as exc:
-        raise _PadAbort(f"scratchpad root {root} cannot be inspected") from exc
-    _bytes, entries_seen, walked_mtime, truncated = _scan_for_floor(
-        Path(root), now=now, grace_s=grace_s
+    plan = _plan_pad_content(
+        session_dir,
+        now=now,
+        copy_arm=None,
+        grace_s=grace_s,
+        recent_reason=SETTLED_SUBAGENT_PAD_RECENT_REASON,
     )
-    if entries_seen == 0 and not truncated:
-        return plan
-    newest = max(root_mtime, walked_mtime)
-    plan.newest_mtime_ns = newest
-    if _pad_recent(now, newest, grace_s=grace_s):
-        plan.keep_whole(SETTLED_SUBAGENT_PAD_RECENT_REASON)
-        return plan
-    if truncated:
-        plan.keep_whole(
-            f"scratchpad too large to prove idle (more than {CONTENT_RECENCY_MAX_ENTRIES} entries)"
-        )
-        return plan
-    hazard = scratchpad_git_hazard(session_dir)
-    if hazard is not None:
-        plan.keep_whole("scratchpad git repo has uncommitted/unpushed work")
-        return plan
-    planned_paths: set[str] = set()
-    repos = 0
-    stack: list[tuple[str, int]] = [(root, 0)]
-    while stack:
-        current, depth = stack.pop()
-        try:
-            with os.scandir(current) as entries:
-                children = sorted(entries, key=lambda entry: entry.name)
-        except OSError as exc:
-            raise _PadAbort(f"scratchpad directory {current} cannot be read") from exc
-        for entry in children:
-            if entry.path in planned_paths or entry.name == ".git":
-                continue
-            if entry.name.startswith(RESCUE_BUNDLE_PREFIX) and entry.name.endswith(
-                RESCUE_BUNDLE_SUFFIX
-            ):
-                continue
-            try:
-                if entry.is_symlink():
-                    continue
-                if entry.is_dir(follow_symlinks=False):
-                    if os.path.lexists(os.path.join(entry.path, ".git")):
-                        repos += 1
-                        if repos > CONTENT_MAX_REPOS:
-                            raise _PadAbort(
-                                "scratchpad holds more than "
-                                f"{CONTENT_MAX_REPOS} git repositories to inspect"
-                            )
-                        if _plan_tree(
-                            entry.path,
-                            root,
-                            plan,
-                            now=now,
-                            grace_s=grace_s,
-                            recent_reason=SETTLED_SUBAGENT_PAD_RECENT_REASON,
-                        ):
-                            return plan
-                        planned_paths.add(entry.path)
-                        continue
-                    if not _dir_contains_git_or_special(
-                        Path(entry.path), planned_paths, depth=depth
-                    ):
-                        measured, counted = _bounded_dir_stats(Path(entry.path))
-                        plan.removals.append(
-                            _PlannedRemoval(
-                                Path(entry.path),
-                                CONTENT_CLASS_SETTLED_SCRATCHPAD,
-                                measured,
-                                counted,
-                            )
-                        )
-                        planned_paths.add(entry.path)
-                    elif depth < CONTENT_MAX_DEPTH:
-                        stack.append((entry.path, depth + 1))
-                elif entry.is_file(follow_symlinks=False):
-                    info = entry.stat(follow_symlinks=False)
-                    plan.removals.append(
-                        _PlannedRemoval(
-                            Path(entry.path), CONTENT_CLASS_SETTLED_SCRATCHPAD, info.st_size, 1
-                        )
-                    )
-                    planned_paths.add(entry.path)
-            except OSError as exc:
-                raise _PadAbort(f"scratchpad entry {entry.path} cannot be inspected") from exc
+    if plan is not None and plan.removals:
+        # Keep the settled arm's whole-pad veto; the past-record-window caller
+        # deliberately falls back to per-tree safe arms for a dirty repository.
+        if scratchpad_git_hazard(session_dir) is not None:
+            plan.keep_whole("scratchpad git repo has uncommitted/unpushed work")
     return plan
-
-
-def _dir_contains_git_or_special(
-    directory: Path,
-    planned_paths: set[str],
-    *,
-    depth: int = 0,
-    preserve_evidence: bool = False,
-) -> bool:
-    """Whether ``directory`` contains a ``.git`` repo, planned path, rescue bundle, symlink,
-    or (when ``preserve_evidence=True``) an ``evidence*`` path.
-
-    Fail-closed: returns ``True`` when the depth cap is exceeded or a child
-    cannot be read, so scratchpad non-git reclaim descends carefully rather than
-    deleting an uninspected subtree whole.
-    """
-    if depth >= CONTENT_MAX_DEPTH:
-        return True
-    try:
-        with os.scandir(directory) as entries:
-            children = list(entries)
-    except OSError:
-        return True
-    for entry in children:
-        if entry.name == ".git" or entry.path in planned_paths:
-            return True
-        if preserve_evidence and entry.name.lower().startswith("evidence"):
-            return True
-        if entry.name.startswith(RESCUE_BUNDLE_PREFIX) and entry.name.endswith(
-            RESCUE_BUNDLE_SUFFIX
-        ):
-            return True
-        try:
-            if entry.is_symlink():
-                return True
-            if entry.is_dir(follow_symlinks=False):
-                if os.path.lexists(os.path.join(entry.path, ".git")):
-                    return True
-                if _dir_contains_git_or_special(
-                    Path(entry.path),
-                    planned_paths,
-                    depth=depth + 1,
-                    preserve_evidence=preserve_evidence,
-                ):
-                    return True
-        except OSError:
-            return True
-    return False
 
 
 def _plan_inactive_parent_pad(
-    session_dir: Path, *, now: float, allow_non_git_reclaim: bool
+    session_dir: Path, *, now: float, allow_non_git_reclaim: bool = False
 ) -> _PadPlan | None:
-    """Plan scratchpad hygiene for an unprotected, inactive non-delegated session.
+    """Plan safe content arms for an unprotected, inactive parent session.
 
-    * >= 14 d idle: runs the safe content-layer arms (merged-clean git trees
-      with rescue bundle, build shapes excluding ``evidence*``, stale logs
-      > 10 MiB), gated on the 12 h whole-pad recency floor.
-    * >= 30 d idle (``allow_non_git_reclaim=True``): when ``scratchpad_git_hazard``
-      is ``None`` and the entire pad is strictly proved >= 12 h idle, also
-      reclaims remaining non-git scratchpad entries while preserving any git
-      tree, rescue bundle, symlink, and ``evidence*`` path, keeping the session
-      transcript & metadata intact.
+    ``allow_non_git_reclaim`` remains in the signature for older callers, but
+    is deliberately ignored: no age authorizes deletion of arbitrary notes,
+    JSONL or other user content. Only merged-clean git, recognized build/cache
+    shapes and stale output are reclaimable; full-session expiry is unchanged.
     """
-    root = os.path.join(os.fspath(session_dir), PAD_DIRNAME)
-    if not os.path.isdir(root) or os.path.islink(root):
-        return None
-    try:
-        with os.scandir(root) as entries:
-            if not any(True for _ in entries):
-                return _PadPlan()
-    except OSError as exc:
-        raise _PadAbort(f"scratchpad directory {root} cannot be read") from exc
-    plan = _plan_pad_content(session_dir, now=now, copy_arm=None)
-    if plan is None:
-        return None
-    if plan.keep_for_recent_edit(now):
-        return plan
-    if not allow_non_git_reclaim:
-        return plan
-    if os.path.lexists(os.path.join(root, ".git")) or os.path.lexists(
-        os.path.join(os.fspath(session_dir), ".git")
-    ):
-        return plan
-    # Strict whole-pad recency check before reclaiming remaining non-git files.
-    try:
-        root_mtime = effective_mtime_ns(Path(root).stat(follow_symlinks=False), now=now)
-    except OSError as exc:
-        raise _PadAbort(f"scratchpad root {root} cannot be inspected") from exc
-    _bytes, entries_seen, walked_mtime, truncated = _scan_for_floor(Path(root), now=now)
-    if entries_seen == 0 and not truncated:
-        return plan
-    plan.newest_mtime_ns = max(plan.newest_mtime_ns, root_mtime, walked_mtime)
-    if plan.keep_for_recent_edit(now):
-        return plan
-    if truncated:
-        plan.keep_whole(
-            f"scratchpad too large to prove idle (more than {CONTENT_RECENCY_MAX_ENTRIES} entries)"
-        )
-        return plan
-    hazard = scratchpad_git_hazard(session_dir)
-    if hazard is not None:
-        plan.kept.append("scratchpad git repo has uncommitted/unpushed work")
-        return plan
-    planned_paths = {os.fspath(removal.path) for removal in plan.removals}
-    stack: list[tuple[str, int]] = [(root, 0)]
-    while stack:
-        current, depth = stack.pop()
-        try:
-            with os.scandir(current) as entries:
-                children = sorted(entries, key=lambda entry: entry.name)
-        except OSError as exc:
-            raise _PadAbort(f"scratchpad directory {current} cannot be read") from exc
-        for entry in children:
-            if entry.path in planned_paths:
-                continue
-            if entry.name == ".git":
-                continue
-            if entry.name.lower().startswith("evidence"):
-                # Preserve ``evidence*`` paths consistently with the shape arm's
-                # exemption so 30 d reclaim neither deletes evidence artifacts
-                # nor contradicts ``plan.kept`` telemetry.
-                continue
-            if entry.name.startswith(RESCUE_BUNDLE_PREFIX) and entry.name.endswith(
-                RESCUE_BUNDLE_SUFFIX
-            ):
-                continue
-            try:
-                if entry.is_symlink():
-                    continue
-                if entry.is_dir(follow_symlinks=False):
-                    if os.path.lexists(os.path.join(entry.path, ".git")):
-                        # A git repo not taken by the merged-clean arm stays intact.
-                        continue
-                    if not _dir_contains_git_or_special(
-                        Path(entry.path),
-                        planned_paths,
-                        depth=depth,
-                        preserve_evidence=True,
-                    ):
-                        measured, counted = _bounded_dir_stats(Path(entry.path))
-                        plan.removals.append(
-                            _PlannedRemoval(
-                                Path(entry.path),
-                                CONTENT_CLASS_INACTIVE_SCRATCHPAD,
-                                measured,
-                                counted,
-                            )
-                        )
-                        planned_paths.add(entry.path)
-                    elif depth < CONTENT_MAX_DEPTH:
-                        stack.append((entry.path, depth + 1))
-                elif entry.is_file(follow_symlinks=False):
-                    info = entry.stat(follow_symlinks=False)
-                    plan.removals.append(
-                        _PlannedRemoval(
-                            Path(entry.path),
-                            CONTENT_CLASS_INACTIVE_SCRATCHPAD,
-                            info.st_size,
-                            1,
-                        )
-                    )
-                    planned_paths.add(entry.path)
-            except OSError as exc:
-                raise _PadAbort(f"scratchpad entry {entry.path} cannot be inspected") from exc
-    return plan
+    del allow_non_git_reclaim
+    return _plan_pad_content(session_dir, now=now, copy_arm=None)
 
 
 def _inactive_parent_content_guard(
@@ -3702,7 +3466,7 @@ def _inactive_parent_content_guard(
     snapshot: ProtectionSnapshot,
     parents: set[str],
 ) -> _ContentGuard:
-    """HARD-VETO guard for 14 d / 30 d inactive parent/workstream scratchpad hygiene.
+    """HARD-VETO guard for inactive parent/workstream safe-arm scratchpad hygiene.
 
     Enforces the set-and-forget invariant: ANY must-retain signal (live claim/
     lease/writer lock/runtime registry, armed wake of ANY future horizon,
@@ -3750,8 +3514,8 @@ def _write_cleanup_manifest(path: Path, payload: Mapping[str, Any]) -> None:
     The temp file shares the directory so the rename is same-filesystem and
     atomic; a reader either sees the previous manifest or the new one, never a
     half-written JSON file. Raises ``OSError`` (or a JSON encoding error) for
-    the caller to record and continue: a manifest failure never fails a
-    removal the operator asked for.
+    the caller to record. A PLANNED manifest failure refuses every removal;
+    only a completed rewrite happens after content has already been removed.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(f".{path.name}.tmp")
@@ -3767,6 +3531,30 @@ def _write_cleanup_manifest(path: Path, payload: Mapping[str, Any]) -> None:
         except OSError:
             pass
         raise
+
+
+def _require_planned_manifest(path: Path, removals: list[_PlannedRemoval]) -> None:
+    """Read back the durable plan and prove it names every removal root.
+
+    A successful writer call alone is not a receipt: an empty, stale or partial
+    JSON file must fail closed just like an unwritable manifest directory.
+    """
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise OSError(f"cannot read planned manifest: {exc}") from exc
+    expected = [os.fspath(removal.path) for removal in removals]
+    entries = payload.get("planned") if isinstance(payload, dict) else None
+    if (
+        not isinstance(payload, dict)
+        or payload.get("schema") != CONTENT_MANIFEST_SCHEMA
+        or payload.get("completed") != []
+        or not isinstance(entries, list)
+        or len(entries) != len(expected)
+        or any(not isinstance(entry, dict) for entry in entries)
+        or [entry.get("path") for entry in entries] != expected
+    ):
+        raise OSError("planned manifest does not contain every planned path")
 
 
 def _manifest_classes(removals: Iterable[_PlannedRemoval]) -> tuple[str, ...]:
@@ -3846,14 +3634,58 @@ def _execute_pad_plan(
     actor: str,
     trigger: str,
     policy: str = DELEGATED_SCRATCHPAD_POLICY,
+    protection_recheck: Callable[[], str | None] | None = None,
+    budget_expired: Callable[[], bool] | None = None,
 ) -> _ContentOutcome:
-    """Write manifest + planned receipt, execute ``plan.removals``, and build the outcome."""
+    """Write both planned receipts, re-check protection, then execute the plan."""
     outcome = _ContentOutcome()
     outcome.kept.extend(plan.kept)
     outcome.copy_candidates = plan.copy_candidates
     outcome.copy_candidate_bytes = plan.copy_candidate_bytes
     outcome.copy_deferred = plan.copy_deferred
     if not plan.removals:
+        return outcome
+
+    def expired() -> bool:
+        if budget_expired is None:
+            return False
+        try:
+            return budget_expired()
+        except Exception as exc:  # noqa: BLE001 — an unreadable clock fails closed
+            logger.warning("session cleanup: pass budget check failed: %r", exc)
+            return True
+
+    def removal_gate() -> bool:
+        """Fail closed on a spent budget or any newly appeared protection."""
+        if expired():
+            outcome.budget_exhausted = True
+            return False
+        if protection_recheck is not None:
+            try:
+                reason = protection_recheck()
+            except Exception as exc:  # noqa: BLE001 — guards fail closed
+                reason = f"guard failed: {type(exc).__name__}"
+                logger.warning("session cleanup: protection re-check failed: %r", exc)
+            if reason is not None:
+                outcome.refused += 1
+                outcome.kept.append(reason)
+                logger.warning(
+                    "session cleanup: REFUSED remaining scratchpad removals for %s: %s",
+                    cand.path.name,
+                    reason,
+                )
+                return False
+        # A slow store-wide re-check must not consume the deadline and then
+        # remove on the strength of the earlier reading.
+        if expired():
+            outcome.budget_exhausted = True
+            return False
+        return True
+
+    # This is the AFTER-PLANNING check, before either receipt is written. The
+    # loop repeats it immediately before every root, including the first, to
+    # close the receipt-writing and prior-removal windows as well.
+    if not dry_run and not removal_gate():
         return outcome
     manifest_path = _manifest_path(sessions_dir, cand.path.name, now)
     manifest_error = ""
@@ -3873,6 +3705,7 @@ def _execute_pad_plan(
                     policy=policy,
                 ),
             )
+            _require_planned_manifest(manifest_path, plan.removals)
             manifest_written = True
         except Exception as exc:
             manifest_error = f"planned: {exc.__class__.__name__}"
@@ -3909,12 +3742,22 @@ def _execute_pad_plan(
                 sessions_dir / CLEANUP_LOG_NAME,
             )
             return outcome
+        if manifest_error:
+            outcome.errors += 1
+            outcome.kept.append("cannot write the planned removal manifest")
+            logger.error(
+                "session cleanup: REFUSED to reclaim %s: its planned manifest is not durable",
+                cand.path.name,
+            )
+            return outcome
     taken: list[_PlannedRemoval] = []
     bundles: list[tuple[str, int]] = []
     for removal in plan.removals:
         if dry_run:
             taken.append(removal)
             continue
+        if not removal_gate():
+            break
         if removal.bundle_path is not None:
             failure = _write_rescue_bundle(removal.path, removal.bundle_path, removal.bundle_refs)
             if failure is not None:
@@ -4047,6 +3890,7 @@ def _reclaim_pad_content(
     parents: set[str] | frozenset[str] = frozenset(),
     projects: set[str] | frozenset[str] = frozenset(),
     allow_settled_past_cutoff: bool = False,
+    budget_expired: Callable[[], bool] | None = None,
 ) -> _ContentOutcome:
     """Evaluate — and in a real pass execute — the content reclaim for ONE delegated pad."""
     outcome = _ContentOutcome()
@@ -4095,6 +3939,36 @@ def _reclaim_pad_content(
         return outcome
     if not used_settled_plan:
         plan.keep_for_recent_edit(now)
+
+    def protection_recheck() -> str | None:
+        """Re-read store-wide and per-session state; never reuse the plan snapshot."""
+        fresh = ProtectionSnapshot.build(
+            config_dir, now, include_recent_keep=False, live_dir=live_resolved
+        )
+        fresh_guard = _content_guard(
+            cand,
+            config_dir=config_dir,
+            now=now,
+            cutoff=cutoff,
+            live_resolved=live_resolved,
+            pinned=fresh.pinned,
+            snapshot=fresh,
+            # Keep the initially selected plan's eligibility here so a NEW
+            # project/roster signal is named explicitly below rather than
+            # being hidden by the generic retention-window reason.
+            allow_settled_6h=settled_eligible,
+        )
+        if fresh_guard.reason is not None:
+            return fresh_guard.reason
+        if use_settled_plan:
+            if name in fresh.open_projects:
+                return cleanup_module.OPEN_PROJECT_REASON
+            if name in parents:
+                return "parent session still active"
+            if _own_roster_active(cand.path):
+                return "has active subagent children"
+        return None
+
     return _execute_pad_plan(
         cand,
         plan,
@@ -4106,6 +3980,8 @@ def _reclaim_pad_content(
         actor=actor,
         trigger=trigger,
         policy=DELEGATED_SCRATCHPAD_POLICY,
+        protection_recheck=protection_recheck,
+        budget_expired=budget_expired,
     )
 
 
@@ -4121,8 +3997,9 @@ def _reclaim_inactive_parent_pad(
     trigger: str,
     snapshot: ProtectionSnapshot,
     parents: set[str],
+    budget_expired: Callable[[], bool] | None = None,
 ) -> _ContentOutcome:
-    """Evaluate and execute 14 d / 30 d scratchpad hygiene for ONE unprotected parent session."""
+    """Evaluate and execute safe scratchpad hygiene for ONE inactive parent."""
     outcome = _ContentOutcome()
     guard = _inactive_parent_content_guard(
         cand,
@@ -4135,17 +4012,27 @@ def _reclaim_inactive_parent_pad(
     if guard.reason is not None:
         outcome.kept.append(guard.reason)
         return outcome
-    idle_days = (now - (guard.activity or now)) / 86400.0
-    allow_non_git_reclaim = idle_days >= INACTIVE_PARENT_SCRATCHPAD_RECLAIM_DAYS
     try:
-        plan = _plan_inactive_parent_pad(
-            cand.path, now=now, allow_non_git_reclaim=allow_non_git_reclaim
-        )
+        plan = _plan_inactive_parent_pad(cand.path, now=now)
     except OSError as exc:
         raise _PadAbort(f"scratchpad cannot be inspected ({exc.__class__.__name__})") from exc
     if plan is None:
         return outcome
     plan.keep_for_recent_edit(now)
+
+    def protection_recheck() -> str | None:
+        fresh = ProtectionSnapshot.build(
+            config_dir, now, include_recent_keep=True, live_dir=live_resolved
+        )
+        return _inactive_parent_content_guard(
+            cand,
+            config_dir=config_dir,
+            now=now,
+            live_resolved=live_resolved,
+            snapshot=fresh,
+            parents=parents,
+        ).reason
+
     return _execute_pad_plan(
         cand,
         plan,
@@ -4157,6 +4044,8 @@ def _reclaim_inactive_parent_pad(
         actor=actor,
         trigger=trigger,
         policy=INACTIVE_PARENT_SCRATCHPAD_POLICY,
+        protection_recheck=protection_recheck,
+        budget_expired=budget_expired,
     )
 
 
@@ -4200,8 +4089,8 @@ def _content_log_record(row: ContentRow, *, actor: str) -> dict[str, Any]:
         "method": row.method,
         # Provenance: the aggregate counts alone cannot name a lost path, so
         # the row points at the manifest that can, and names what ran it. With
-        # no manifest (a failed write) the row carries the taken paths itself
-        # instead of only a count — path-level provenance for every removal.
+        # no completed manifest (a failed rewrite) the row carries the taken
+        # paths itself — path-level provenance for every completed removal.
         "trigger": row.trigger,
         "manifest": row.manifest,
     }
@@ -5196,6 +5085,11 @@ def run_delegated_pass(
                 if cand.path.name in wanted_content
             ]
         content_position = 0
+
+        def content_budget_expired() -> bool:
+            """Bound later pads without breaking the guaranteed first-pad progress."""
+            return deadline is not None and content_position > 1 and time.monotonic() > deadline
+
         content_failed = 0
         content_in_batch = 0
         content_recorded = 0
@@ -5265,6 +5159,7 @@ def run_delegated_pass(
                         trigger=trigger,
                         snapshot=snapshot,
                         parents=parents,
+                        budget_expired=content_budget_expired,
                     )
                 else:
                     outcome = _reclaim_pad_content(
@@ -5285,6 +5180,7 @@ def run_delegated_pass(
                         allow_settled_past_cutoff=(
                             wanted_records is not None and name not in wanted_records
                         ),
+                        budget_expired=content_budget_expired,
                     )
             except _PadAbort as abort:
                 result.errors += 1
@@ -5303,6 +5199,9 @@ def run_delegated_pass(
             if outcome.copy_deferred:
                 result.copy_budget_exhausted = True
             if outcome.row is None:
+                if outcome.budget_exhausted:
+                    result.content_budget_exhausted = True
+                    break
                 continue
             result.content.append(outcome.row)
             if dry_run:
@@ -5332,6 +5231,9 @@ def run_delegated_pass(
             )
             if removal_pause_s > 0:
                 time.sleep(removal_pause_s)
+            if outcome.budget_exhausted:
+                result.content_budget_exhausted = True
+                break
         result.content_remaining = max(0, len(content_pool) - content_position)
     else:
         result.content_skipped = "disabled"
