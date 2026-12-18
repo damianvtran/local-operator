@@ -1,4 +1,36 @@
 {
+  "network.readiness.mcp.ref_refused": {
+    "role": "mesh readiness row detail",
+    "note": "Readiness row detail for a peer whose most recent sync of a shared MCP credential reference was refused by the owner device, recently. {peer} is the peer device label, {refs} is a comma-separated list of credential reference names, {server} the MCP server name, {owner} the owning device label, {when} a clock time and age such as '16:45 UTC, 3 min ago' (English, not translated). Definite: state that the peer cannot use it. Do not translate reference names."
+  },
+  "network.readiness.mcp.ref_refused_remedy": {
+    "role": "mesh readiness row remedy",
+    "note": "Remedy for a fresh owner refusal. Imperative, addressed to the operator. {owner} is the owning device label, {refs} reference names, {peer} the peer device label. Keep the backticked command verbatim."
+  },
+  "network.readiness.mcp.ref_refused_stale": {
+    "role": "mesh readiness row detail",
+    "note": "Readiness row detail for an OLD recorded refusal of a shared MCP credential reference. Hedged: the refusal is a past observation, not a current verdict. {when} is a clock time and age such as '16:45 UTC, 54 min ago' (English, not translated). Keep the 'may be out of date' hedge."
+  },
+  "network.readiness.mcp.ref_refused_undated": {
+    "role": "mesh readiness row detail",
+    "note": "Same as ref_refused_stale but the refusal time is unknown. Keep the 'not recorded' and 'may be out of date' hedges."
+  },
+  "network.readiness.mcp.ref_retry_remedy": {
+    "role": "mesh readiness row remedy",
+    "note": "Remedy for a stale or undated refusal: retry the sync from the peer. {peer} is the peer device label. Keep the backticked command verbatim."
+  },
+  "network.readiness.mcp.references_accepted": {
+    "role": "mesh readiness row detail",
+    "note": "Readiness row detail: the peer's most recent sync of shared references from the owner succeeded, recently. {when} is a clock time and age (English, not translated). Do not imply the MCP server accepted the credentials; keep the 'not verified' clause."
+  },
+  "network.readiness.mcp.references_accepted_stale": {
+    "role": "mesh readiness row detail",
+    "note": "As references_accepted, but the success was observed long ago. Keep both the 'may be out of date' hedge and the 'not verified' clause; never imply current usability."
+  },
+  "network.readiness.mcp.references_accepted_undated": {
+    "role": "mesh readiness row detail",
+    "note": "As references_accepted_stale, but the time of the success is unknown."
+  },
   "network.readiness.mcp.references_present": {
     "role": "mesh readiness row detail",
     "note": "{server} is the configured MCP server name and {peer} is the reporting device label. The peer reports every configured credential reference as present. Readiness did not check that the credentials can be used or accepted by the MCP server. Keep both clauses and do not imply login, successful resolution, or acceptance."
