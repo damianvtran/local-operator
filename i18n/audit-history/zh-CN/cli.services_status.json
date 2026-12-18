@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "cli.services_status",
-  "history_sha256": "ba720707fab50180aa6a43f7029c8e44181867f33e66e00efb78f597a2d34745",
+  "history_sha256": "85614e0172677b6771f8611545d2fac7afd19a90979acdd48ab7688d0178aca6",
   "entries": [
     {
       "locale": "zh-CN",
@@ -43,6 +43,33 @@
       },
       "status": "translated",
       "note": "Supersedes the translator-only row appended immediately before it in this same uncommitted pass: that row's source_sha256 ae14884d1c5a… and target_sha256 62e5be1f8a06… were hashed by mistake from the installed pipx runtime's catalogues, not this checkout, so it is stale from birth and carries no translation claim. Translator-only receipt, PR #5470 (fix/pipx-migrate-uv-tool) at English head 79693edc7d. New keys translated: cli.services_status.restart_inplace_no_pointer, cli.services_status.install_inplace_no_pointer, cli.services_status.serve_inplace_no_pointer; the other 14 keys in the namespace are unchanged from the last passed row. Independent audit NOT completed: zh-CN must not be treated as carrying an audited cli.services_status until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and i18n/style-guides/zh-CN.md. Placeholders ({kind}/{installer}), backticked commands, PATH, uv, lop preserved byte-for-byte. The status label 'install:' in install_inplace_no_pointer is kept verbatim because the neighbouring `install: …` status lines are hardcoded English. No rendered, pseudo, RTL-visual or native-speaker audit claimed."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "cli.services_status",
+      "source_sha256": "aa53f9ead8343719f127990deb0b3c0cf9712d5f1882b75900b1a36b75ca627f",
+      "context_sha256": "ebe3539e54aa5ada1bd3f5d34494f4e8a0e87cea36aef0ff5db6f2741c8aa7fb",
+      "target_sha256": "c6923deb67305bde73b46d4a678beb4bdc6488313c7e613385d82c95d0ae4d78",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5470 translator-only pass; independent of the English author)",
+        "session": "e7c964fcddd4",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team, independent consolidated pass; did not author the translator bytes)",
+        "session": "ba37f81ef5e0",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-18",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "keys_audited": 3,
+      "note": "Independent consolidated i18n-auditor pass, PR #5470 (fix/pipx-migrate-uv-tool) at head bac2145b26 for the translator bytes; en source_sha256 aa53f9ead834…, context ebe3539e54aa…. Scope: 3 new keys (restart_inplace_no_pointer, install_inplace_no_pointer, serve_inplace_no_pointer); the other 14 keys are unchanged since the last passed row. Read each value against i18n/glossary.md, i18n/style-guides/zh-CN.md, the en context sidecar, the call sites in update.py/services.py and neighbouring catalogue keys. Mechanical, by script over all 7 new keys: placeholders ({kind}, {installer}) and every backticked span byte-identical to en; PATH, uv, lop, serve verbatim; no bidi control characters; final full stop matches en (or the locale's own stop). Keys outside the new ones are byte-identical to origin/main, and the last passed row on base was at the base en hash. Rulings on translator notes: (1) both translator rows are superseded by this row; the first row's source hash is the pre-PR origin/main en hash, not this checkout's, the second's source matches the current en bytes; this row binds to the current en and target bytes. (2) The 'install:' label is kept in English, which is confirmed: services.py prints this value in the same slot as the hardcoded English `install: {label}` and `install: no build …` lines, and the en context says it sits among those lines; a translated label would make the first status line read differently by install kind. (3) Capitalising after a full stop is accepted (en guide: adapt the lowercase lean, don't copy it); each value still opens lowercase. (4) The NOTHING emphasis is required by the en context ('NOTHING is emphasised on purpose'). NOTHING: Chinese has no letter case; '也未向任何进程发送信号' says it with 任何 ('to any process'), which is accepted. 请 placement per guide; 'install: ' label then Chinese body; 代次指针 / 构建 / 守护进程 match neighbours. The translator (session e7c964fcddd4) and the auditor (this session) are separate agent sessions on the same model id; no fallback observed. No rendered, pseudo-loc, RTL-visual or native-speaker check is claimed."
     }
   ]
 }
