@@ -1443,22 +1443,49 @@ def _durable_cwd_for_restart(config_dir: Path, session_id: str) -> str:
     still outranks the record; only the empty sentinel reaches here; HOME stays
     the last resort, and an explicit HOME never reaches this function at all.
 
-    The record is the one the mobile door already trusts
-    (``session_files.service.session_cwd``): the ``desktop.json`` marker written
-    at create — rewritten by a move — else the code-request ledger. A recorded
-    directory that is gone is skipped rather than forked into, so a deleted
-    tree degrades to HOME instead of a runtime that cannot start. Cost on the
-    ordinary path is one file read and one ``stat``.
+    Of usable cwd.json and desktop.json records, the newest wins (ties go to
+    cwd.json). A desktop move updates only its marker, while exec resume updates
+    cwd.json, so neither record always has priority. If neither is usable, keep
+    the mobile door's existing session_cwd fallback and its validation.
     """
     name = str(session_id or "")
     # Public identifier, not a path: the join below must not be able to escape
     # ``sessions/`` (the mobile door applies the same check before it reads).
     if not name or Path(name).name != name:
         return ""
+    import json
+    import math
+
+    from local_operator.session.creation import read_session_cwd_document
     from local_operator.session_files.service import session_cwd
 
     try:
-        recorded = session_cwd(config_dir, name, Path(config_dir) / "sessions" / name)
+        directory = Path(config_dir) / "sessions" / name
+        document = read_session_cwd_document(directory)
+        cwd = document.get("cwd")
+        if not isinstance(cwd, str) or not os.path.isabs(cwd) or not os.path.isdir(cwd):
+            cwd = ""
+        at = document.get("at")
+        if not isinstance(at, (int, float)) or not math.isfinite(at):
+            at = 0
+
+        marker_path = directory / "desktop.json"
+        try:
+            with marker_path.open("r", encoding="utf-8", errors="replace") as handle:
+                marker = json.load(handle)
+            desktop_cwd = marker.get("cwd") if isinstance(marker, dict) else None
+            if (
+                isinstance(desktop_cwd, str)
+                and os.path.isabs(desktop_cwd)
+                and os.path.isdir(desktop_cwd)
+            ):
+                if not cwd or marker_path.stat().st_mtime > at:
+                    return desktop_cwd
+        except (OSError, ValueError):
+            pass
+        if cwd:
+            return cwd
+        recorded = session_cwd(config_dir, name, directory)
     except Exception:  # noqa: BLE001 — an unknown cwd only costs the HOME fallback
         return ""
     recorded = str(recorded or "")
