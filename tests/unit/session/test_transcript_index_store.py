@@ -539,7 +539,125 @@ def test_a_cold_process_naming_patch_writes_only_the_head(tmp_path):
     after = _store_of(tmp_path)
     assert after == before, "a cold naming patch rewrote the snapshot or delta"
     assert snapshot.stat().st_ino == snapshot_inode
-    snapshots = [p for p in ti._index_dir(tmp_path).iterdir() if p.suffix == ".snapshot"]
+    snapshots = [
+        p
+        for p in ti._index_dir(tmp_path).iterdir()
+        if p.name.endswith((".snapshot", ".snapshot.zst", ".snapshot.gz"))
+    ]
     assert snapshots == [snapshot]
     cold = _cold(tmp_path)
     assert cold is not None and cold.naming["items"]["u00004"]["name"] == "Cold"
+
+
+def test_snapshot_compression_roundtrip_and_legacy_snapshot_cleanup(tmp_path):
+    """Snapshots write .snapshot.zst (3.14+) or .snapshot zlib-1 (<3.14), read legacy
+    .snapshot transparently, and clean up legacy .snapshot files on rewrite."""
+    import sys
+
+    _append(tmp_path, _rows(0, 20))
+    assert ti.refresh_index(tmp_path, SID) is not None
+    store = _store_of(tmp_path)
+    assert store is not None
+    snap_path, _delta = ti._store_paths(ti._index_dir(tmp_path), SID, store)
+    if sys.version_info >= (3, 14):
+        assert store["encoding"] == "zstd"
+        assert snap_path.name.endswith(".snapshot.zst")
+    else:
+        assert store["encoding"] == "zlib"
+        assert snap_path.name.endswith(".snapshot")
+    assert snap_path.exists()
+
+    # Craft a legacy zlib-encoded .snapshot file + head and verify transparent read.
+    import zlib
+
+    full_doc = ti._document(_full_scan(tmp_path))
+    legacy_id = "f" * 32
+    legacy_snap = ti._index_dir(tmp_path) / f"{SID}.snap.{legacy_id}.snapshot"
+    legacy_body = json.dumps(full_doc, separators=(",", ":")).encode("utf-8")
+    legacy_snap.write_bytes(zlib.compress(legacy_body, 1))
+    head = json.loads(ti.index_path(tmp_path, SID).read_text())
+    head["store"]["snapshot"] = legacy_id
+    head["store"]["encoding"] = "zlib"
+    head["store"]["frames"] = 0
+    head["store"]["length"] = 0
+    head["store"].pop("compact", None)
+    ti.index_path(tmp_path, SID).write_text(json.dumps(head))
+    ti._reset_for_tests()
+    loaded_legacy = ti.read_index(tmp_path, SID)
+    assert loaded_legacy is not None
+    assert _comparable(loaded_legacy) == _comparable(_full_scan(tmp_path))
+
+    # Rewrite via new inode (compact_file shape) -> replaces with new compressed snapshot
+    # AND retires the legacy .snapshot file.
+    path = _journal(tmp_path)
+    tmp_j = path.with_suffix(".rewrite")
+    tmp_j.write_text(path.read_text())
+    os.replace(tmp_j, path)
+    assert ti.refresh_index(tmp_path, SID) is not None
+    assert not legacy_snap.exists(), "legacy .snapshot must be cleaned on rewrite"
+
+
+def test_evict_transcript_index_cache_enforces_lru_and_skips_active_build_lock(tmp_path):
+    """512 MiB LRU eviction drops oldest idle sessions first, holds build/publish
+    locks while unlinking, skips locked sessions, and never unlinks lock files."""
+    from local_operator.procstate import O_BINARY
+    from local_operator.wakes.lock import _try_lock, _unlock
+
+    index_dir = ti._index_dir(tmp_path)
+    index_dir.mkdir(parents=True, exist_ok=True)
+    rm_dir = index_dir / "read-models"
+    rm_dir.mkdir(parents=True, exist_ok=True)
+
+    now = 1_750_000_000.0
+    specs = [
+        ("s_oldest_locked", now - 4000),
+        ("s_oldest_pub_locked", now - 3000),
+        ("s_old_idle", now - 2000),
+        ("s_mid_idle", now - 1000),
+        ("s_newest", now - 10),
+    ]
+    for sid, mtime in specs:
+        head = index_dir / f"{sid}.json"
+        snap = index_dir / f"{sid}.snap.{'a' * 32}.snapshot.zst"
+        head.write_bytes(b"h" * 100)
+        snap.write_bytes(b"s" * 500)
+        os.utime(head, (mtime, mtime))
+        os.utime(snap, (mtime, mtime))
+        s_rm = rm_dir / sid
+        s_rm.mkdir(parents=True, exist_ok=True)
+        rm_file = s_rm / "abc.sqlite"
+        rm_file.write_bytes(b"r" * 400)
+        os.utime(rm_file, (mtime, mtime))
+
+    # Hold an active .build.lock on s_oldest_locked AND an active .publish.lock
+    # on s_oldest_pub_locked.
+    build_lock = index_dir / "s_oldest_locked.build.lock"
+    pub_lock = index_dir / "s_oldest_pub_locked.publish.lock"
+    bfd = os.open(build_lock, os.O_CREAT | os.O_RDWR | O_BINARY, 0o600)
+    pfd = os.open(pub_lock, os.O_CREAT | os.O_RDWR | O_BINARY, 0o600)
+    try:
+        assert _try_lock(bfd)
+        assert _try_lock(pfd)
+        try:
+            # Each session holds 1,000 bytes (5,000 total). Budget 3,200 -> evict 2 idle
+            # oldest (s_old_idle, s_mid_idle) while preserving both locked sessions and s_newest!
+            removed = ti.evict_transcript_index_cache(tmp_path, max_bytes=3200)
+        finally:
+            _unlock(pfd)
+            _unlock(bfd)
+    finally:
+        os.close(pfd)
+        os.close(bfd)
+
+    assert removed == 6
+    assert (index_dir / "s_oldest_locked.json").exists(), "build-locked session must be skipped"
+    assert (
+        index_dir / "s_oldest_pub_locked.json"
+    ).exists(), "publish-locked session must be skipped"
+    assert (index_dir / "s_newest.json").exists(), "newest session must remain under cap"
+    assert not (index_dir / "s_old_idle.json").exists()
+    assert not (rm_dir / "s_old_idle" / "abc.sqlite").exists()
+    assert not (index_dir / "s_mid_idle.json").exists()
+    assert (rm_dir / "s_old_idle").is_dir(), "eviction must leave directories in place"
+    assert (index_dir / "s_old_idle.build.lock").exists(), "lock files must never be unlinked"
+    assert (index_dir / "s_old_idle.publish.lock").exists(), "lock files must never be unlinked"

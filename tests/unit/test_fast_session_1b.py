@@ -333,7 +333,8 @@ def test_zlib_compact_snapshot_roundtrip_legacy_compat_and_long_run_watermark(
     assert idx1 is not None
     head = json.loads(ti.index_path(tmp_path, SID).read_text(encoding="utf-8"))
     assert head["version"] == ti.TRANSCRIPT_INDEX_VERSION
-    assert head["store"]["encoding"] == "zlib"
+    expected_encoding = "zstd" if ti._zstd is not None else "zlib"
+    assert head["store"]["encoding"] == expected_encoding
     assert head["store"]["compact"] == 1
     assert idx1.scan.watermark_offset is not None
     assert idx1.scan.watermark_rows == 281
@@ -362,7 +363,11 @@ def test_zlib_compact_snapshot_roundtrip_legacy_compat_and_long_run_watermark(
     )
     import zlib
 
-    raw_snap = json.loads(zlib.decompress(snap_path.read_bytes()).decode("utf-8"))
+    snap_bytes = snap_path.read_bytes()
+    if head["store"]["encoding"] == "zstd" and ti._zstd is not None:
+        raw_snap = json.loads(ti._zstd.decompress(snap_bytes).decode("utf-8"))
+    else:
+        raw_snap = json.loads(zlib.decompress(snap_bytes).decode("utf-8"))
     raw_snap["journal_rows"] = {
         f["id"]: f["seq"] for f in raw_snap["source_projection_facts"] if f.get("id")
     }

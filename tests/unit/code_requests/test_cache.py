@@ -261,3 +261,27 @@ def test_gitea_pending_ttl_is_explicitly_90s() -> None:
     assert cache.ttl_seconds(pending, forge="gitea") == 90.0
     assert cache.ttl_seconds(pending, forge="github") == cache.TTL_OPEN_PENDING_GITHUB_S
     assert cache.ttl_seconds(pending, forge="gitlab") == cache.TTL_OPEN_PENDING_GITLAB_S
+
+
+def test_sweep_enforces_byte_cap_preferring_over_7d_then_oldest(tmp_path: Path) -> None:
+    """sweep(..., max_bytes=...) evicts >7d entries first, then oldest overall until under cap."""
+    cache._reset_for_tests()
+    now = 1_800_000_000.0
+    specs = [
+        ("github.com", 1, now - 10 * 86400.0, 400),  # >7d oldest
+        ("gitlab.com", 2, now - 8 * 86400.0, 400),  # >7d second
+        ("github.com", 3, now - 3 * 86400.0, 400),  # <=7d older
+        ("gitlab.com", 4, now - 1 * 86400.0, 400),  # <=7d newest
+    ]
+    paths: list[Path] = []
+    for host, num, mtime, size in specs:
+        p = cache.entry_path(tmp_path, host=host, project="p", number=num)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"x" * size)
+        os.utime(p, (mtime, mtime))
+        paths.append(p)
+
+    # Total is 1600 bytes; cap at 500 -> evicts #1, #2 (>7d) and #3 (older <=7d), keeping #4.
+    removed = cache.sweep(tmp_path, now=now, min_interval_s=0.0, max_bytes=500)
+    assert removed == 3
+    assert [p.exists() for p in paths] == [False, False, False, True]

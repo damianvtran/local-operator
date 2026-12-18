@@ -6010,14 +6010,27 @@ def _store_maintenance_thread_main(
             except RuntimeError:
                 compression_worker = None
                 logger.debug("compression sweep worker could not start", exc_info=True)
+        _run_storage_hygiene(config_dir, stop_event)
         _run_delegated_sweeps(config_manager, config_dir, live_dir, stop_event)
         # When delegated retention is disabled, its loop returns immediately;
-        # continue running the 6h attachment GC loop on this same thread.
+        # continue running 6h attachment GC + hourly storage hygiene here.
         _run_attachment_gc_sweeps(config_dir, live_dir, stop_event)
         if compression_worker is not None and stop_event.is_set():
             compression_worker.join(timeout=1.0)
     finally:
         done_event.set()
+
+
+def _run_storage_hygiene(config_dir: Path, stop_event: threading.Event) -> None:
+    """Run hourly auxiliary storage hygiene (caches, logs, browser, backups, DBs)."""
+    if stop_event.is_set():
+        return
+    try:
+        from local_operator.storage_hygiene import run_storage_hygiene
+
+        run_storage_hygiene(config_dir)
+    except Exception:  # noqa: BLE001 — housekeeping never fails a session
+        logger.debug("auxiliary storage hygiene failed", exc_info=True)
 
 
 def _run_attachment_gc_step(
@@ -6058,17 +6071,30 @@ def _run_attachment_gc_sweeps(
     live_dir: Path | None,
     stop_event: threading.Event,
 ) -> None:
-    """Recurring 6h attachment GC loop on the store-maintenance thread."""
+    """Recurring 6h attachment GC + hourly storage hygiene loop when delegated sweeps are off."""
     if stop_event.is_set():
         return
     try:
         from local_operator.session.attachment_gc import run_attachment_gc_sweeps
 
+        def _wait_with_hourly_hygiene(seconds: float) -> bool:
+            remaining = float(seconds)
+            while remaining > 3600.0 and not stop_event.is_set():
+                if stop_event.wait(3600.0):
+                    return True
+                remaining -= 3600.0
+                _run_storage_hygiene(config_dir, stop_event)
+            if stop_event.wait(max(0.0, remaining)):
+                return True
+            if seconds >= 3600.0:
+                _run_storage_hygiene(config_dir, stop_event)
+            return stop_event.is_set()
+
         run_attachment_gc_sweeps(
             config_dir,
             live_dir=live_dir,
             should_stop=stop_event.is_set,
-            wait=stop_event.wait,
+            wait=_wait_with_hourly_hygiene,
         )
     except Exception:  # noqa: BLE001 — housekeeping never fails session start
         logger.debug("attachment gc sweeps failed", exc_info=True)
@@ -6132,12 +6158,14 @@ def _run_delegated_sweeps(
             run_sweeps,
         )
 
-        def _wait_with_attachment_gc(seconds: float) -> bool:
+        def _wait_with_housekeeping(seconds: float) -> bool:
             if stop_event.is_set():
                 return True
             if seconds >= STEADY_SWEEP_S:
-                # Piggyback the 6h attachment GC check onto the steady-state wait
-                # so one maintenance thread serves both without spawning another.
+                # Piggyback hourly auxiliary storage hygiene + 6h attachment GC
+                # onto the steady-state wait so one maintenance thread serves all
+                # without spawning another.
+                _run_storage_hygiene(config_dir, stop_event)
                 needs_drain = _run_attachment_gc_step(config_dir, live_dir, stop_event)
                 if needs_drain and not stop_event.is_set():
                     from local_operator.session.attachment_gc import DRAIN_RESUME_S
@@ -6158,7 +6186,7 @@ def _run_delegated_sweeps(
             actor="startup",
             trigger="session-startup",
             should_stop=stop_event.is_set,
-            wait=_wait_with_attachment_gc,
+            wait=_wait_with_housekeeping,
         )
     except Exception:  # noqa: BLE001 — housekeeping never fails session start
         logger.debug("delegated session sweeps failed", exc_info=True)

@@ -475,8 +475,8 @@ CHUNK = 1024 * 1024
 
 #: The decompressed cache's bounds (bytes of decompressed transcript, entries).
 #: A cache that outgrows either is trimmed least-recently-used first.
-CACHE_MAX_BYTES = 256 * 1024 * 1024
-CACHE_MAX_ENTRIES = 64
+CACHE_MAX_BYTES = 128 * 1024 * 1024
+CACHE_MAX_ENTRIES = 16
 
 #: Free space that must remain on the cache's volume after materialising an
 #: archive into it. Under that, the archive is restored in place instead (which
@@ -3070,15 +3070,25 @@ def _append_log(sessions_dir: Path, record: dict[str, Any]) -> bool:
     the archive is verified before anything is removed, so a failure to record
     costs an audit line, not data.
     """
-    path = Path(sessions_dir) / COMPRESSION_LOG_NAME
-    try:
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, sort_keys=True) + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-    except OSError as exc:
-        logger.error("transcript compression: cannot append to %s: %s", path, exc)
-        return False
+    from local_operator.storage_hygiene import session_log_lock
+
+    sessions_path = Path(sessions_dir)
+    path = sessions_path / COMPRESSION_LOG_NAME
+    # Serialize with storage_hygiene.rotate_session_jsonl_logs on
+    # <config_dir>/.session-logs.lock so a durable receipt can never land on an
+    # inode immediately replaced by log rotation.
+    with session_log_lock(sessions_path.parent, blocking=True) as locked:
+        if not locked:
+            logger.error("transcript compression: cannot acquire session-log lock for %s", path)
+            return False
+        try:
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, sort_keys=True) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError as exc:
+            logger.error("transcript compression: cannot append to %s: %s", path, exc)
+            return False
     return True
 
 

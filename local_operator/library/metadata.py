@@ -469,6 +469,14 @@ class MetadataStore:
                 # property, and a dead connection belongs in the typed refusal.
                 # First, though, a recreated file must not inherit the siblings
                 # of the one it replaced (see ``drop_foreign_siblings``).
+                # Set INCREMENTAL auto_vacuum BEFORE ``drop_foreign_siblings``
+                # (whose ``BEGIN EXCLUSIVE; ROLLBACK`` primes SQLite's pager
+                # header) so brand-new library databases start in mode 2.
+                try:
+                    if not self.path.exists() or self.path.stat().st_size == 0:
+                        connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
+                except (OSError, sqlite3.Error):
+                    pass
                 drop_foreign_siblings(connection, self.path)
                 connection.execute("PRAGMA journal_mode=WAL")
                 connection.executescript(_SCHEMA)

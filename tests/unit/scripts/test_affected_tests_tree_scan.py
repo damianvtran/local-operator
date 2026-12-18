@@ -750,7 +750,11 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: scratchpad directories (`pad`, `dirty_pad`, `pad35`, `pad_dirty`, `pad26`,
 #: `pad8`) created under `tmp_path` to backdate mtimes or assert emptiness.
 #: None of these ten walks scans product code.
-_UNSEEN_WALKS = 470
+#: 470 -> 471 after #5424 (2026-12-17):
+#: tests/unit/secrets/test_audit.py:495 calls
+#: `secrets_dir.glob("audit-archive-*.jsonl.*")` on `tmp_path/secrets` to
+#: verify rotated audit archive naming, never scanning product code.
+_UNSEEN_WALKS = 471
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:

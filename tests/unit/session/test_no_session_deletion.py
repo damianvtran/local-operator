@@ -5624,6 +5624,79 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "scratchpad after asserting target.name == PRE_MUTATION_BACKUP_DIRNAME; never "
         "removes scratchpad itself or any session directory.",
     ),
+    # -- Auxiliary storage bounds (PR 4): caches, browser artifacts, logs, backups, audit --
+    (
+        "local_operator/browser_files.py::sweep_browser_artifacts",
+        "<path>.unlink",
+        "Unlinks only S_ISREG-verified regular artifact files under browser/downloads/ "
+        "or browser/recordings/ past TTL or byte cap; never touches sessions/ or dirs.",
+    ),
+    (
+        "local_operator/code_requests/cache.py::_enforce_byte_cap",
+        "<path>.unlink",
+        "Unlinks only S_ISREG-verified regular cache files under cache/code_requests/<host>/ "
+        "when over CACHE_MAX_BYTES; never touches sessions/ or directories.",
+    ),
+    (
+        "local_operator/secrets/audit.py::_unlink_regular_file",
+        "os.unlink",
+        "Unlinks only S_ISREG-verified regular files under secrets/ (this call's O_EXCL "
+        "audit-archive temp file or aged audit-archive-*.jsonl.{zst,gz}); never sessions/.",
+    ),
+    (
+        "local_operator/secrets/audit.py::rotate_checkpoint",
+        "os.replace",
+        "Atomically publishes this call's O_EXCL 0600 audit-archive temp FILE onto "
+        "<secrets_dir>/audit-archive-<YYYYMM>*.jsonl.{zst,gz}; never touches sessions/.",
+    ),
+    (
+        "local_operator/session/cold_metadata.py::evict_cold_metadata_cache",
+        "<path>.unlink",
+        "Unlinks only S_ISREG-verified *.json files directly under cache/cold_replay/ "
+        "when over COLD_REPLAY_MAX_BYTES; never follows symlinks or touches sessions/.",
+    ),
+    (
+        "local_operator/session/open_trace.py::sweep_open_traces",
+        "os.replace",
+        "Rotates an S_ISREG-verified *.jsonl FILE directly under <config_dir>/open-trace/ "
+        "onto <name>.1 once > 16 MiB; never renames directories or touches sessions/.",
+    ),
+    (
+        "local_operator/session/open_trace.py::sweep_open_traces",
+        "os.unlink",
+        "Removes only an S_ISREG-verified *.jsonl.1 backup FILE directly under "
+        "<config_dir>/open-trace/ older than 7 days; never touches sessions/ or dirs.",
+    ),
+    (
+        "local_operator/session/prefix_cache.py::evict_prefix_cache",
+        "<path>.unlink",
+        "Unlinks only S_ISREG-verified *.prefix.v1.bin files directly under "
+        "cache/transcript_prefix/ when over PREFIX_CACHE_MAX_BYTES; never touches sessions/.",
+    ),
+    (
+        "local_operator/session/transcript_index.py::evict_transcript_index_cache",
+        "<path>.unlink",
+        "Unlinks only S_ISREG-verified derived index/read-model files under "
+        "cache/transcript_index/ when over TRANSCRIPT_INDEX_MAX_BYTES; never touches sessions/.",
+    ),
+    (
+        "local_operator/storage_hygiene.py::_unlink_regular",
+        "os.unlink",
+        "Unlinks only S_ISREG-verified regular files (aged logs/exec-*.log, aged backups/*, "
+        "or this call's failed O_EXCL temp files); never removes directories or session dirs.",
+    ),
+    (
+        "local_operator/storage_hygiene.py::_atomic_write_compressed",
+        "os.replace",
+        "Atomically publishes an O_EXCL 0600 compressed archive temp FILE (.1.zst/.1.gz) "
+        "beside rotated launchd/session maintenance logs; replace refuses directory targets.",
+    ),
+    (
+        "local_operator/storage_hygiene.py::_atomic_write_bytes_durable",
+        "os.replace",
+        "Atomically publishes an O_EXCL 0600 temp FILE onto sessions/.cleanup-log.jsonl, "
+        "sessions/.compression-log.jsonl, or run/storage-hygiene.json; never a session dir.",
+    ),
 )
 
 
@@ -5927,6 +6000,8 @@ _NEAR_DISPLACERS: frozenset[str] = frozenset(
         "local_operator/session/attachments.py::AttachmentStore.adopt_file",
         # regular JSONL trace FILE (LOP_OPEN_TRACE) -> <path>.1 once > 16 MiB (S_ISREG-guarded)
         "local_operator/session/open_trace.py::_maybe_rotate_locked",
+        # regular JSONL trace FILE under <config_dir>/open-trace/ -> <path>.1 once > 16 MiB
+        "local_operator/session/open_trace.py::sweep_open_traces",
         # config-root .attachment-gc-state.json tmp FILE -> .attachment-gc-state.json FILE
         "local_operator/session/attachment_gc.py::_write_gc_state",
         # attachments/<digest>.{bin,json}.tmp FILE -> attachments/<digest>.{bin,json} FILE

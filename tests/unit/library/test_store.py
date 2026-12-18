@@ -2139,3 +2139,70 @@ def test_preview_candidates_refreshes_modified_files_and_ooxml_magic_sniff(
     assert store.save_ooxml_thumbnail(asset_id, b"<html>not an image</html>", ".jpg", "s1") is None
     saved = store.save_ooxml_thumbnail(asset_id, png(), ".jpg", "s1")
     assert saved is not None and saved.endswith(".png")
+
+
+def test_library_store_enables_incremental_auto_vacuum_and_maintains_freelist(
+    tmp_path, monkeypatch
+) -> None:
+    """New library.sqlite3 enables auto_vacuum=INCREMENTAL and maintain_vacuum reclaims pages."""
+    import shutil
+    from collections import namedtuple
+
+    root = config_root(monkeypatch, tmp_path)
+    store = LibraryStore(root)
+    assert store.ensure_schema() is True
+
+    with store.read() as conn:
+        assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
+
+    # Populate and delete rows to create freelist pages, then run incremental_vacuum.
+    with store.write() as conn:
+        conn.executemany(
+            "INSERT INTO idx_state(key, value) VALUES(?, ?)",
+            [(f"tmp_k_{i}", "x" * 2048) for i in range(200)],
+        )
+    with store.write() as conn:
+        conn.execute("DELETE FROM idx_state WHERE key LIKE 'tmp_k_%'")
+    with store.read() as conn:
+        fl_before = conn.execute("PRAGMA freelist_count").fetchone()[0]
+    assert fl_before > 0
+
+    assert store.maintain_vacuum() == "incremental_vacuum"
+    with store.read() as conn:
+        fl_after = conn.execute("PRAGMA freelist_count").fetchone()[0]
+    assert fl_after == 0
+
+    # Legacy DB (auto_vacuum=0) converts once via headroom-guarded VACUUM when over threshold.
+    legacy_root = tmp_path / "legacy_cfg"
+    legacy_root.mkdir()
+    legacy_db = legacy_root / "library" / "library.sqlite3"
+    legacy_db.parent.mkdir(parents=True)
+    raw = sqlite3.connect(legacy_db)
+    raw.execute("PRAGMA auto_vacuum=NONE")
+    raw.execute("CREATE TABLE seed_blob(id INTEGER PRIMARY KEY, body TEXT)")
+    raw.executemany("INSERT INTO seed_blob(body) VALUES(?)", [("y" * 2048,) for _ in range(120)])
+    raw.commit()
+    raw.execute("DELETE FROM seed_blob")
+    raw.commit()
+    raw.close()
+
+    legacy_store = LibraryStore(legacy_root)
+    assert legacy_store.ensure_schema() is True
+    DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: DiskUsage(10**9, 999_000_000, 1_000_000))
+    assert (
+        legacy_store.maintain_vacuum(
+            full_vacuum_min_freelist_bytes=1, full_vacuum_min_freelist_ratio=0.01
+        )
+        == "skipped_low_disk"
+    )
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: DiskUsage(10**11, 10**9, 10 * 1024**3))
+    assert (
+        legacy_store.maintain_vacuum(
+            full_vacuum_min_freelist_bytes=1, full_vacuum_min_freelist_ratio=0.01
+        )
+        == "vacuum"
+    )
+    with legacy_store.read() as conn:
+        assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
+        assert conn.execute("PRAGMA freelist_count").fetchone()[0] == 0

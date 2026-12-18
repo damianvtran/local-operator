@@ -55,7 +55,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -87,6 +89,9 @@ COLD_METADATA_SCHEMA = 3
 #: Beside the other derived per-session caches under ``<config>/cache`` — the
 #: one place a user or an operator can clear without touching a durable store.
 CACHE_DIRNAME = "cold_replay"
+
+#: Disk byte cap for ``<config_dir>/cache/cold_replay/`` (LRU eviction).
+COLD_REPLAY_MAX_BYTES = 64 * 1024 * 1024
 
 #: The allow-list ``code_requests.ledger`` applies to its own derived stems. An
 #: id that cannot become a path component must not become one: a ``/`` or ``..``
@@ -532,12 +537,66 @@ def _journal_still_at(witness: ColdMetadataWitness) -> bool:
     )
 
 
+def evict_cold_metadata_cache(
+    config_dir: str | Path,
+    *,
+    max_bytes: int = COLD_REPLAY_MAX_BYTES,
+    exclude_path: Path | None = None,
+) -> int:
+    """Trim ``<config_dir>/cache/cold_replay/`` to ``max_bytes``, oldest-first.
+
+    Regular ``*.json`` files only (``S_ISREG`` via ``lstat``); never follows
+    symlinks and never removes directories. Returns files evicted.
+    """
+    cache_root = Path(config_dir) / "cache" / CACHE_DIRNAME
+    try:
+        entries = list(os.scandir(cache_root))
+    except OSError:
+        return 0
+    files: list[tuple[int, int, Path]] = []
+    total = 0
+    for entry in entries:
+        if not entry.name.endswith(".json"):
+            continue
+        path = Path(entry.path)
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        total += st.st_size
+        files.append((st.st_mtime_ns, st.st_size, path))
+    if total <= max(0, max_bytes):
+        return 0
+    files.sort(key=lambda item: item[0])
+    removed = 0
+    limit = max(0, max_bytes)
+    for _mtime_ns, size, path in files:
+        if total <= limit:
+            break
+        if exclude_path is not None and path == exclude_path:
+            continue
+        try:
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            path.unlink(missing_ok=True)
+        except OSError:
+            continue
+        total -= size
+        removed += 1
+    return removed
+
+
 __all__ = [
     "CACHE_DIRNAME",
     "COLD_METADATA_SCHEMA",
+    "COLD_REPLAY_MAX_BYTES",
     "ColdMetadata",
     "ColdMetadataWitness",
     "cold_metadata_path",
+    "evict_cold_metadata_cache",
     "read_cold_metadata",
     "safe_metadata_path",
     "witness_for",
