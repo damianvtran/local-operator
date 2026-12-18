@@ -596,6 +596,7 @@ def test_rotate_checkpoint_truncates_wal_after_vacuum(
 
     with closing(sqlite3.connect(store.path, isolation_level=None)) as conn:
         assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+        conn.execute("PRAGMA busy_timeout=4321")
         conn.execute("PRAGMA wal_autocheckpoint=0")
         conn.execute("BEGIN IMMEDIATE")
         for i in range(400):
@@ -623,5 +624,21 @@ def test_rotate_checkpoint_truncates_wal_after_vacuum(
         assert res.archived_rows == 400
         assert res.vacuumed is True
         assert (not wal_path.exists()) or wal_path.stat().st_size == 0
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 4321
+
+        # Non-blocking behind a pinning reader (must not stall for 4.3s busy_timeout).
+        import time
+
+        conn.execute("BEGIN IMMEDIATE")
+        audit.append(conn, event="get", ts=hot_ts + 99, outcome="ok", secret_id="pin-row")
+        conn.execute("COMMIT")
+        with closing(sqlite3.connect(store.path, isolation_level=None)) as reader:
+            reader.execute("BEGIN")
+            reader.execute("SELECT COUNT(*) FROM audit").fetchone()
+            t0 = time.monotonic()
+            audit._truncate_wal_if_wal(conn)
+            assert time.monotonic() - t0 < 1.0
+            assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 4321
+            reader.execute("ROLLBACK")
 
     assert store.verify_audit() == (True, None, "audit chain intact")

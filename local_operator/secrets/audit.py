@@ -724,15 +724,26 @@ def rotate_checkpoint(
 
 
 def _truncate_wal_if_wal(connection: sqlite3.Connection) -> None:
-    """Truncate the WAL file back to zero after ``VACUUM`` when in WAL mode.
+    """Non-blocking ``PASSIVE`` then ``busy_timeout=0`` ``TRUNCATE`` checkpoint in WAL mode.
 
-    Non-fatal on ``sqlite3.Error`` so a concurrent reader never turns a
-    completed ``VACUUM`` into a failed rotation.
+    Saves and restores ``PRAGMA busy_timeout`` in ``finally`` so a concurrent
+    reader pinning a snapshot never stalls rotation or alters connection
+    timeout settings. Non-fatal on ``sqlite3.Error``.
     """
     try:
         mode_row = connection.execute("PRAGMA journal_mode").fetchone()
-        if mode_row is not None and str(mode_row[0]).lower() == "wal":
+        if mode_row is None or str(mode_row[0]).lower() != "wal":
+            return
+        row = connection.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        if row is None or row[0] != 0 or row[1] < 0 or row[1] != row[2]:
+            return
+        timeout_row = connection.execute("PRAGMA busy_timeout").fetchone()
+        prev_timeout = int(timeout_row[0]) if timeout_row is not None else 0
+        connection.execute("PRAGMA busy_timeout=0")
+        try:
             connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        finally:
+            connection.execute("PRAGMA busy_timeout=%d" % prev_timeout)
     except sqlite3.Error:
         logger.debug("secrets audit: wal_checkpoint(TRUNCATE) skipped/failed", exc_info=True)
 

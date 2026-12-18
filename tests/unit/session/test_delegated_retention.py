@@ -4295,12 +4295,13 @@ def test_settled_unpaused_subagent_reclaims_scratchpad_at_1h_keeping_transcript(
 
 
 def test_1h_settled_subagent_scratchpad_reclaim_respects_all_guards(root: Path) -> None:
-    """Paused, in-flight, <1h, fresh-pad, git-hazard, and project-linked subagents keep pads."""
+    """Paused, in-flight, <=1h, fresh-pad, git-hazard, and project-linked subagents keep pads."""
     parent = _mk(root, "parent", origin=None, age_h=2)
 
     paused_sub = _mk(root, "paused8h", age_h=8)
     inflight_sub = _mk(root, "inflight8h", age_h=8)
     young_sub = _mk(root, "young30m", age_h=0.5)
+    exact_1h_sub = _mk(root, "exact1h", age_h=1)
     fresh_pad_sub = _mk(root, "freshpad8h", age_h=8)
     dirty_sub = _mk(root, "dirty8h", age_h=8)
     proj_sub = _mk(root, "proj8h", age_h=8)
@@ -4326,7 +4327,7 @@ def test_1h_settled_subagent_scratchpad_reclaim_respects_all_guards(root: Path) 
     )
     _project(root, "openp", "active", ["proj8h"])
 
-    for sub in (paused_sub, inflight_sub, young_sub, fresh_pad_sub, proj_sub):
+    for sub in (paused_sub, inflight_sub, young_sub, exact_1h_sub, fresh_pad_sub, proj_sub):
         pad = sub / "scratchpad"
         pad.mkdir()
         f = pad / "keep.txt"
@@ -4347,9 +4348,10 @@ def test_1h_settled_subagent_scratchpad_reclaim_respects_all_guards(root: Path) 
 
     result = _pass(root, idle=False, now=NOW, policy=lambda: CleanupPolicy())
     assert result.content == []
-    for sub in (paused_sub, inflight_sub, young_sub, fresh_pad_sub, proj_sub):
+    for sub in (paused_sub, inflight_sub, young_sub, exact_1h_sub, fresh_pad_sub, proj_sub):
         assert (sub / "scratchpad" / "keep.txt").is_file(), f"{sub.name} pad must stay"
     assert (dirty_sub / "scratchpad" / "repo" / "wip.txt").is_file()
+    assert ("exact1h", "inside the retention window") in result.content_kept
     assert any(
         sid == "freshpad8h" and dr.SETTLED_SUBAGENT_PAD_RECENT_REASON in reason
         for sid, reason in result.content_kept

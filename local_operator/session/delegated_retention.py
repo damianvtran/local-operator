@@ -3330,7 +3330,7 @@ def _content_guard(
     live_resolved: Path | None,
     pinned: frozenset[str] = frozenset(),
     snapshot: ProtectionSnapshot | None = None,
-    allow_settled_6h: bool = False,
+    allow_settled_1h: bool = False,
 ) -> _ContentGuard:
     """The content phase's OWN guards: why this pad must not be touched at all.
 
@@ -3343,8 +3343,8 @@ def _content_guard(
 
     For the narrow delegated cache-shape carve-out (past ``cutoff``), active
     parent roster, open project, and git hazard still keep only the RECORD
-    (not build shapes / stale logs). For the 6 h settled-unpaused subagent
-    scratchpad reclaim (``allow_settled_6h=True`` when inside ``cutoff``),
+    (not build shapes / stale logs). For the 1 h settled-unpaused subagent
+    scratchpad reclaim (``allow_settled_1h=True`` when inside ``cutoff``),
     ZERO must-retain signals — including parent roster, open project, and git
     hazard — are enforced by the caller.
     """
@@ -3396,7 +3396,7 @@ def _content_guard(
         return _ContentGuard("no activity clock", None)
     if fresh >= cutoff:
         settled_cutoff = now - SETTLED_SUBAGENT_SCRATCHPAD_MAX_AGE_HOURS * 3600.0
-        if not allow_settled_6h or fresh >= settled_cutoff:
+        if not allow_settled_1h or fresh >= settled_cutoff:
             return _ContentGuard("inside the retention window", fresh)
     return _ContentGuard(None, fresh)
 
@@ -4049,7 +4049,7 @@ def _reclaim_pad_content(
 ) -> _ContentOutcome:
     """Evaluate — and in a real pass execute — the content reclaim for ONE delegated pad."""
     outcome = _ContentOutcome()
-    # A delegated session inside the full-reap window (6h <= idle < max_age_hours)
+    # A delegated session inside the full-reap window (1h < idle <= max_age_hours)
     # — or past ``cutoff`` when the caller skipped record reaping (e.g.
     # ``--scratchpads-only`` / ``only=()``) — qualifies for settled-subagent
     # scratchpad reclaim ONLY when it has zero must-retain signals (settled &
@@ -4066,7 +4066,7 @@ def _reclaim_pad_content(
         live_resolved=live_resolved,
         pinned=pinned,
         snapshot=snapshot,
-        allow_settled_6h=settled_eligible,
+        allow_settled_1h=settled_eligible,
     )
     if guard.reason is not None:
         outcome.kept.append(guard.reason)
@@ -5177,7 +5177,7 @@ def run_delegated_pass(
     if content_runs:
         removed_names = {row.session for row in result.removed}
         # Pool of ``(cand, is_parent)`` tuples: delegated sessions first (the
-        # existing carve-out + 6 h settled-subagent scratchpad reclaim), then
+        # existing carve-out + 1 h settled-subagent scratchpad reclaim), then
         # >= 14 d inactive non-delegated sessions (subject to HARD VETO on ANY
         # must-retain signal; never deletes user conversations).
         content_pool: list[tuple[_Cand, bool]] = [

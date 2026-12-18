@@ -2283,5 +2283,21 @@ def test_maintain_vacuum_truncates_wal_after_vacuum_and_incremental_vacuum(
             == "vacuum"
         )
         assert (not legacy_wal.exists()) or legacy_wal.stat().st_size == 0
+
+        # Non-blocking behind a pinning reader (no stall; busy_timeout restored).
+        holder.execute("PRAGMA busy_timeout=4321")
+        holder.execute("INSERT INTO seed_blob(body) VALUES(?)", ("p" * 4096,))
+        holder.commit()
+        reader = sqlite3.connect(legacy_db, isolation_level=None)
+        try:
+            reader.execute("BEGIN")
+            reader.execute("SELECT COUNT(*) FROM seed_blob").fetchone()
+            t0 = time.monotonic()
+            LibraryStore._truncate_wal_if_wal(holder)
+            assert time.monotonic() - t0 < 1.0
+            assert holder.execute("PRAGMA busy_timeout").fetchone()[0] == 4321
+        finally:
+            reader.execute("ROLLBACK")
+            reader.close()
     finally:
         holder.close()

@@ -2889,20 +2889,34 @@ class AnalyticsStore:
 
     @staticmethod
     def _truncate_wal(conn: sqlite3.Connection) -> bool:
-        """Run non-fatal ``PRAGMA wal_checkpoint(TRUNCATE)`` to reclaim WAL disk bytes.
+        """Non-blocking ``PASSIVE`` then ``busy_timeout=0`` ``TRUNCATE`` WAL checkpoint.
 
         ``VACUUM`` in WAL mode writes the rebuilt database into the WAL without
         shrinking the ``-wal`` file back to zero; following ``VACUUM`` and
         ``incremental_vacuum`` (and reclaiming any lingering oversized WAL)
-        returns those gigabytes to the OS immediately. Guarded against
-        ``sqlite3.Error`` so a busy reader never fails ``prune()``.
+        returns those gigabytes to the OS immediately. Mirrors :meth:`bound_wal`'s
+        two-step protocol so a concurrent reader pinning an old snapshot never
+        stalls ``prune()`` for ``_BUSY_TIMEOUT_MS``. Returns ``True`` only when
+        a WAL checkpoint completed and truncated (never on non-WAL ``(0, -1, -1)``
+        or partial checkpoints).
         """
         try:
-            rows = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+            row = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        except sqlite3.Error:
+            logger.debug("analytics: WAL passive checkpoint failed", exc_info=True)
+            return False
+        if row is None or row[0] != 0 or row[1] < 0 or row[1] != row[2]:
+            return False
+        try:
+            conn.execute("PRAGMA busy_timeout=0")
+            try:
+                row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            finally:
+                conn.execute("PRAGMA busy_timeout=%d" % _BUSY_TIMEOUT_MS)
         except sqlite3.Error:
             logger.debug("analytics: wal_checkpoint(TRUNCATE) skipped/failed", exc_info=True)
             return False
-        return bool(rows and rows[0][0] == 0)
+        return row is not None and row[0] == 0 and row[1] >= 0 and row[1] == row[2]
 
     def _reclaim_freelist(self, conn: sqlite3.Connection) -> str:
         """Return freed SQLite pages to the OS after a prune, safely.

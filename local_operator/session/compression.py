@@ -3291,17 +3291,19 @@ def _keep_reason(
 
 
 def _plain_transcript_mtime(directory: Path) -> float | None:
-    """Return ``transcript.jsonl``'s ``st_mtime`` (regular file only), or ``None``.
+    """Return ``transcript.jsonl``'s ``st_mtime`` (regular non-symlink file only), or ``None``.
 
     Compression's idle clock reads ONLY ``transcript.jsonl`` rather than
     ``retention.session_activity`` (which also folds in ``inbox.jsonl``):
     archiving ``transcript.jsonl`` never touches ``inbox.jsonl`` or
     ``memory-session.jsonl``, so background mail arriving for an otherwise idle
-    session must not indefinitely prevent compressing its transcript. Every
+    session must not indefinitely prevent compressing its transcript. Uses
+    ``os.lstat`` (matching :func:`fold_bloated_transcripts` and
+    :func:`upgrade_legacy_archives`) so symlinks are refused. Every
     active-writer guard in :func:`_keep_reason` still protects live sessions.
     """
     try:
-        st = os.stat(os.fspath(plain_path(directory)))
+        st = os.lstat(os.fspath(plain_path(directory)))
     except OSError:
         return None
     if not _stat.S_ISREG(st.st_mode):
@@ -3443,6 +3445,7 @@ def fold_bloated_transcripts(
     checked_cache = _load_fold_checked(config_dir)
     checked_dirty = False
 
+    from local_operator.session import cleanup
     from local_operator.session.transcript import fold_transcript_file_lines
 
     try:
@@ -3453,7 +3456,10 @@ def fold_bloated_transcripts(
             if not dry_run and time.monotonic() > deadline:
                 result.budget_exhausted = True
                 break
-            if _fold_stamp_matches(checked_cache, name, scan_st):
+            fold_key = f"fold:{name}"
+            if _fold_stamp_matches(checked_cache, fold_key, scan_st) or _fold_stamp_matches(
+                checked_cache, name, scan_st
+            ):
                 result.skipped += 1
                 continue
             reason = _keep_reason(
@@ -3476,14 +3482,14 @@ def fold_bloated_transcripts(
             if dry_run:
                 try:
                     did_fold, line_stream = fold_transcript_file_lines(plain, lossless=False)
+                    if not did_fold or line_stream is None:
+                        result.skipped += 1
+                        continue
+                    after_size = sum(len(chunk) for chunk in line_stream if chunk)
                 except Exception as exc:  # noqa: BLE001 - fail soft on malformed/unreadable
                     logger.warning("transcript fold: dry-run fold failed for %s: %s", name, exc)
                     result.errors += 1
                     continue
-                if not did_fold or line_stream is None:
-                    result.skipped += 1
-                    continue
-                after_size = sum(len(chunk) for chunk in line_stream if chunk)
                 saved = scan_st.st_size - after_size
                 if (
                     after_size <= 0
@@ -3529,19 +3535,46 @@ def fold_bloated_transcripts(
                 if not _stat.S_ISREG(st0.st_mode) or st0.st_size < min_bytes:
                     result.skipped += 1
                     continue
-                if _fold_stamp_matches(checked_cache, name, st0):
+                if _fold_stamp_matches(checked_cache, fold_key, st0) or _fold_stamp_matches(
+                    checked_cache, name, st0
+                ):
+                    result.skipped += 1
+                    continue
+                # Guard free disk headroom before writing a sibling temp file up to st0.st_size.
+                if _free_bytes(directory) < st0.st_size + CACHE_FREE_RESERVE_BYTES:
+                    logger.info(
+                        "transcript fold: low disk space, skipping %s (%d bytes)",
+                        name,
+                        st0.st_size,
+                    )
                     result.skipped += 1
                     continue
                 sig0 = journal_file_stamp(st0)
                 times0 = (st0.st_atime_ns, st0.st_mtime_ns)
                 try:
                     did_fold, line_stream = fold_transcript_file_lines(plain, lossless=False)
-                except Exception as exc:  # noqa: BLE001 — never abort pass on one file
+                except OSError as exc:
+                    logger.warning("transcript fold: read failed for %s: %s", name, exc)
+                    result.errors += 1
+                    continue
+                except Exception as exc:  # noqa: BLE001 — deterministic fold failure; cache stamp
                     logger.warning("transcript fold: fold failed for %s: %s", name, exc)
+                    checked_cache[fold_key] = [
+                        st0.st_ino,
+                        st0.st_size,
+                        st0.st_mtime_ns,
+                        int(moment),
+                    ]
+                    checked_dirty = True
                     result.errors += 1
                     continue
                 if not did_fold or line_stream is None:
-                    checked_cache[name] = [st0.st_ino, st0.st_size, st0.st_mtime_ns, int(moment)]
+                    checked_cache[fold_key] = [
+                        st0.st_ino,
+                        st0.st_size,
+                        st0.st_mtime_ns,
+                        int(moment),
+                    ]
                     checked_dirty = True
                     result.skipped += 1
                     continue
@@ -3572,7 +3605,7 @@ def fold_bloated_transcripts(
                         or st0.st_size <= 0
                         or (saved / st0.st_size) < min_saved_ratio
                     ):
-                        checked_cache[name] = [
+                        checked_cache[fold_key] = [
                             st0.st_ino,
                             st0.st_size,
                             st0.st_mtime_ns,
@@ -3582,13 +3615,33 @@ def fold_bloated_transcripts(
                         result.skipped += 1
                         continue
                     os.utime(tmp, ns=times0)
-                    if _stat_sig(plain) != sig0:
+                    # Re-check file identity and active move/claim guards right before publish.
+                    try:
+                        blocked = (
+                            _stat_sig(plain) != sig0
+                            or _has_active_mesh_move(config_dir, name)
+                            or cleanup._claimed(directory, moment)
+                        )
+                    except Exception:  # noqa: BLE001 — fail closed without stamping
+                        blocked = True
+                    if blocked:
                         result.skipped += 1
                         continue
                     _publish(tmp, plain)
                     published = True
                 except OSError as exc:
                     logger.error("transcript fold: write/publish failed for %s: %s", name, exc)
+                    result.errors += 1
+                    continue
+                except Exception as exc:  # noqa: BLE001 — Pass-2 stream error; fail soft & stamp
+                    logger.error("transcript fold: pass-2 fold failed for %s: %s", name, exc)
+                    checked_cache[fold_key] = [
+                        st0.st_ino,
+                        st0.st_size,
+                        st0.st_mtime_ns,
+                        int(moment),
+                    ]
+                    checked_dirty = True
                     result.errors += 1
                     continue
                 finally:
@@ -3608,12 +3661,13 @@ def fold_bloated_transcripts(
                     logger.warning("transcript fold: cache cleanup failed for %s: %s", name, exc)
                 try:
                     new_st = os.lstat(os.fspath(plain))
-                    checked_cache[name] = [
+                    checked_cache[fold_key] = [
                         new_st.st_ino,
                         new_st.st_size,
                         new_st.st_mtime_ns,
                         int(moment),
                     ]
+                    checked_cache.pop(name, None)
                     checked_dirty = True
                 except OSError:
                     pass
@@ -3713,7 +3767,7 @@ def upgrade_legacy_archives(
         result.elapsed_s = time.monotonic() - started
         return result
 
-    candidates: list[tuple[int, str, Path, Path]] = []
+    candidates: list[tuple[int, str, Path, Path, os.stat_result]] = []
     for entry in dir_entries:
         directory = Path(entry.path)
         zst_path = directory / zst_name
@@ -3724,85 +3778,35 @@ def upgrade_legacy_archives(
         if not _stat.S_ISREG(st.st_mode):
             continue
         try:
-            if plain_path(directory).exists():
+            if plain_path(directory).exists() or (directory / QUARANTINE_NAME).exists():
                 continue
         except OSError:
             continue
-        candidates.append((st.st_size, entry.name, directory, zst_path))
+        candidates.append((st.st_size, entry.name, directory, zst_path, st))
     candidates.sort(key=lambda item: (-item[0], item[1]))
     result.scanned = len(candidates)
     if not candidates:
         result.elapsed_s = time.monotonic() - started
         return result
 
+    checked_cache = _load_fold_checked(config_dir)
+    checked_dirty = False
+
     from local_operator.session.transcript import fold_transcript_file_lines
 
-    for size_hint, name, directory, zst_path in candidates:
-        if should_stop is not None and should_stop():
-            result.stopped = True
-            break
-        if not dry_run and time.monotonic() > deadline:
-            result.budget_exhausted = True
-            break
-        # O(1) 9-byte tail check: skip already-seekable archives without locking.
-        try:
-            opened = SeekableTranscriptFile.try_open(zst_path)
-        except ArchiveUnavailable:
-            result.skipped += 1
-            continue
-        if opened is not None:
-            seekable_fh, _st = opened
-            seekable_fh.close()
-            result.skipped += 1
-            continue
-
-        reason = _keep_reason(
-            directory,
-            config_dir,
-            moment,
-            live_dir=live_dir,
-            live_runtimes=live_runtimes,
-        )
-        if reason is not None:
-            result.skipped += 1
-            continue
-
-        item_started = time.monotonic()
-        if dry_run:
-            result.updated.append(
-                Outcome(
-                    name,
-                    "candidate",
-                    "",
-                    bytes_before=size_hint,
-                    codec="zstd",
-                    elapsed_s=time.monotonic() - item_started,
-                )
-            )
-            result.bytes_before += size_hint
-            continue
-
-        _settle_deferred_releases()
-        if writer_holders(directory) > 0:
-            result.skipped += 1
-            continue
-        lock_fd = _try_acquire_lock(directory)
-        if lock_fd is None:
-            result.skipped += 1
-            continue
-        try:
-            try:
-                if plain_path(directory).exists():
-                    result.skipped += 1
-                    continue
-                st0 = os.lstat(os.fspath(zst_path))
-            except OSError:
+    try:
+        for size_hint, name, directory, zst_path, scan_st in candidates:
+            if should_stop is not None and should_stop():
+                result.stopped = True
+                break
+            if not dry_run and time.monotonic() > deadline:
+                result.budget_exhausted = True
+                break
+            upgrade_key = f"upgrade:{name}"
+            if _fold_stamp_matches(checked_cache, upgrade_key, scan_st):
                 result.skipped += 1
                 continue
-            if not _stat.S_ISREG(st0.st_mode):
-                result.skipped += 1
-                continue
-            # Re-verify non-seekable under lock in case a sibling upgraded it.
+            # O(1) 9-byte tail check: skip already-seekable archives without locking.
             try:
                 opened = SeekableTranscriptFile.try_open(zst_path)
             except ArchiveUnavailable:
@@ -3814,109 +3818,223 @@ def upgrade_legacy_archives(
                 result.skipped += 1
                 continue
 
-            # Guard disk space for large archives before full temp decompression.
-            if st0.st_size >= 1024 * 1024:
-                needed = st0.st_size * CACHE_EXPANSION_ESTIMATE + CACHE_FREE_RESERVE_BYTES
-                if _free_bytes(directory) < needed:
-                    result.skipped += 1
-                    continue
+            reason = _keep_reason(
+                directory,
+                config_dir,
+                moment,
+                live_dir=live_dir,
+                live_runtimes=live_runtimes,
+            )
+            if reason is not None:
+                result.skipped += 1
+                continue
 
-            sig0 = journal_file_stamp(st0)
-            times0 = (st0.st_atime_ns, st0.st_mtime_ns)
-            lossless = _is_session_held(directory)
-
-            tag = f"{os.getpid()}.{secrets.token_hex(4)}"
-            raw_tmp = directory / f".{PLAIN_FILENAME}.{tag}.upgrade-raw.tmp"
-            zst_tmp = directory / f".{PLAIN_FILENAME}.{tag}.upgrade.tmp"
-            did_fold = False
-            published = False
-            try:
-                _reserve(raw_tmp)
-                _decode_to_file(zst_path, "zstd", raw_tmp)
-                line_stream: Iterator[bytes] | None = None
-                if not lossless:
-                    try:
-                        did_fold, line_stream = fold_transcript_file_lines(raw_tmp, lossless=False)
-                    except Exception as exc:  # noqa: BLE001 — fall back to lossless seekable
-                        logger.warning(
-                            "transcript archive upgrade: fold failed for %s, "
-                            "upgrading losslessly: %s",
-                            name,
-                            exc,
-                        )
-                        did_fold = False
-                        line_stream = None
-                _reserve(zst_tmp)
-                expected_digest, expected_size, is_seekable = _write_compressed(
-                    raw_tmp, zst_tmp, "zstd", line_stream=line_stream
-                )
-                if not is_seekable:
-                    # Exceeded 4 GiB single-frame seek table limit; leave legacy archive intact.
-                    result.skipped += 1
-                    continue
-                decoded_digest, decoded_size = _decoded_digest(zst_tmp, "zstd")
-                if decoded_digest != expected_digest or decoded_size != expected_size:
-                    logger.error(
-                        "transcript archive upgrade: digest mismatch for %s "
-                        "(wrote %d, read back %d)",
+            item_started = time.monotonic()
+            if dry_run:
+                result.updated.append(
+                    Outcome(
                         name,
-                        expected_size,
-                        decoded_size,
+                        "candidate",
+                        "",
+                        bytes_before=size_hint,
+                        codec="zstd",
+                        elapsed_s=time.monotonic() - item_started,
                     )
+                )
+                result.bytes_before += size_hint
+                continue
+
+            _settle_deferred_releases()
+            if writer_holders(directory) > 0:
+                result.skipped += 1
+                continue
+            lock_fd = _try_acquire_lock(directory)
+            if lock_fd is None:
+                result.skipped += 1
+                continue
+            try:
+                try:
+                    if plain_path(directory).exists() or (directory / QUARANTINE_NAME).exists():
+                        result.skipped += 1
+                        continue
+                    st0 = os.lstat(os.fspath(zst_path))
+                except OSError:
+                    result.skipped += 1
+                    continue
+                if not _stat.S_ISREG(st0.st_mode):
+                    result.skipped += 1
+                    continue
+                if _fold_stamp_matches(checked_cache, upgrade_key, st0):
+                    result.skipped += 1
+                    continue
+                # Re-verify non-seekable under lock in case a sibling upgraded it.
+                try:
+                    opened = SeekableTranscriptFile.try_open(zst_path)
+                except ArchiveUnavailable:
+                    result.skipped += 1
+                    continue
+                if opened is not None:
+                    seekable_fh, _st = opened
+                    seekable_fh.close()
+                    result.skipped += 1
+                    continue
+
+                # Guard disk space for large archives before full temp decompression.
+                if st0.st_size >= 1024 * 1024:
+                    needed = st0.st_size * CACHE_EXPANSION_ESTIMATE + CACHE_FREE_RESERVE_BYTES
+                    if _free_bytes(directory) < needed:
+                        result.skipped += 1
+                        continue
+
+                sig0 = journal_file_stamp(st0)
+                times0 = (st0.st_atime_ns, st0.st_mtime_ns)
+                lossless = _is_session_held(directory)
+
+                tag = f"{os.getpid()}.{secrets.token_hex(4)}"
+                raw_tmp = directory / f".{PLAIN_FILENAME}.{tag}.upgrade-raw.tmp"
+                zst_tmp = directory / f".{PLAIN_FILENAME}.{tag}.upgrade.tmp"
+                did_fold = False
+                published = False
+                try:
+                    _reserve(raw_tmp)
+                    _decode_to_file(zst_path, "zstd", raw_tmp)
+                    line_stream: Iterator[bytes] | None = None
+                    if not lossless:
+                        try:
+                            did_fold, line_stream = fold_transcript_file_lines(
+                                raw_tmp, lossless=False
+                            )
+                        except Exception as exc:  # noqa: BLE001 — fall back to lossless seekable
+                            logger.warning(
+                                "transcript archive upgrade: fold failed for %s, "
+                                "upgrading losslessly: %s",
+                                name,
+                                exc,
+                            )
+                            did_fold = False
+                            line_stream = None
+                    _reserve(zst_tmp)
+                    expected_digest, expected_size, is_seekable = _write_compressed(
+                        raw_tmp, zst_tmp, "zstd", line_stream=line_stream
+                    )
+                    if not is_seekable:
+                        # Exceeded 4 GiB single-frame seek table limit; stamp & leave intact.
+                        checked_cache[upgrade_key] = [
+                            st0.st_ino,
+                            st0.st_size,
+                            st0.st_mtime_ns,
+                            int(moment),
+                        ]
+                        checked_dirty = True
+                        result.skipped += 1
+                        continue
+                    decoded_digest, decoded_size = _decoded_digest(zst_tmp, "zstd")
+                    if decoded_digest != expected_digest or decoded_size != expected_size:
+                        logger.error(
+                            "transcript archive upgrade: digest mismatch for %s "
+                            "(wrote %d, read back %d)",
+                            name,
+                            expected_size,
+                            decoded_size,
+                        )
+                        checked_cache[upgrade_key] = [
+                            st0.st_ino,
+                            st0.st_size,
+                            st0.st_mtime_ns,
+                            int(moment),
+                        ]
+                        checked_dirty = True
+                        result.errors += 1
+                        continue
+                    _verify_seekable_archive(zst_tmp, expected_size)
+                    _fsync_file(zst_tmp)
+                    os.utime(zst_tmp, ns=times0)
+                    if (
+                        plain_path(directory).exists()
+                        or (directory / QUARANTINE_NAME).exists()
+                        or _stat_sig(zst_path) != sig0
+                    ):
+                        result.skipped += 1
+                        continue
+                    _publish(zst_tmp, zst_path)
+                    published = True
+                except ArchiveUnavailable as exc:
+                    logger.error("transcript archive upgrade: unavailable for %s: %s", name, exc)
                     result.errors += 1
                     continue
-                _verify_seekable_archive(zst_tmp, expected_size)
-                _fsync_file(zst_tmp)
-                os.utime(zst_tmp, ns=times0)
-                if plain_path(directory).exists() or _stat_sig(zst_path) != sig0:
-                    result.skipped += 1
+                except ArchiveError as exc:
+                    # Deterministic content corruption: stamp so unchanged archive skips in O(1).
+                    logger.error("transcript archive upgrade: corrupt archive %s: %s", name, exc)
+                    checked_cache[upgrade_key] = [
+                        st0.st_ino,
+                        st0.st_size,
+                        st0.st_mtime_ns,
+                        int(moment),
+                    ]
+                    checked_dirty = True
+                    result.errors += 1
                     continue
-                _publish(zst_tmp, zst_path)
-                published = True
-            except (OSError, ArchiveError) as exc:
-                logger.error("transcript archive upgrade: failed for %s: %s", name, exc)
-                result.errors += 1
-                continue
-            finally:
-                _unlink_file(raw_tmp)
-                if not published:
-                    _unlink_file(zst_tmp)
+                except OSError as exc:
+                    logger.error("transcript archive upgrade: I/O error for %s: %s", name, exc)
+                    result.errors += 1
+                    continue
+                except Exception as exc:  # noqa: BLE001 — e.g. ZstdError or Pass-2 stream error
+                    logger.error("transcript archive upgrade: failed for %s: %s", name, exc)
+                    checked_cache[upgrade_key] = [
+                        st0.st_ino,
+                        st0.st_size,
+                        st0.st_mtime_ns,
+                        int(moment),
+                    ]
+                    checked_dirty = True
+                    result.errors += 1
+                    continue
+                finally:
+                    _unlink_file(raw_tmp)
+                    if not published:
+                        _unlink_file(zst_tmp)
 
-            _fsync_dir(directory)
-            _drop_cache(directory)
-            _after_archive(directory, zst_path, "zstd", folded=did_fold)
-            try:
-                after_size = zst_path.stat().st_size
-            except OSError:
-                after_size = 0
-            outcome = Outcome(
-                name,
-                "upgraded",
-                "",
-                bytes_before=st0.st_size,
-                bytes_after=after_size,
-                codec="zstd",
-                elapsed_s=time.monotonic() - item_started,
-            )
-            result.updated.append(outcome)
-            result.bytes_before += st0.st_size
-            result.bytes_after += after_size
-            _append_log(
-                sessions_dir,
-                {
-                    "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-                    "action": "upgrade_seekable",
-                    "session": name,
-                    "codec": "zstd",
-                    "folded": did_fold,
-                    "bytes_before": st0.st_size,
-                    "bytes_after": after_size,
-                    "actor": actor,
-                    "pid": os.getpid(),
-                },
-            )
-        finally:
-            _release_lock_fd(lock_fd)
+                if upgrade_key in checked_cache:
+                    checked_cache.pop(upgrade_key, None)
+                    checked_dirty = True
+                _fsync_dir(directory)
+                _drop_cache(directory)
+                _after_archive(directory, zst_path, "zstd", folded=did_fold)
+                try:
+                    after_size = zst_path.stat().st_size
+                except OSError:
+                    after_size = 0
+                outcome = Outcome(
+                    name,
+                    "upgraded",
+                    "",
+                    bytes_before=st0.st_size,
+                    bytes_after=after_size,
+                    codec="zstd",
+                    elapsed_s=time.monotonic() - item_started,
+                )
+                result.updated.append(outcome)
+                result.bytes_before += st0.st_size
+                result.bytes_after += after_size
+                _append_log(
+                    sessions_dir,
+                    {
+                        "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                        "action": "upgrade_seekable",
+                        "session": name,
+                        "codec": "zstd",
+                        "folded": did_fold,
+                        "bytes_before": st0.st_size,
+                        "bytes_after": after_size,
+                        "actor": actor,
+                        "pid": os.getpid(),
+                    },
+                )
+            finally:
+                _release_lock_fd(lock_fd)
+    finally:
+        if checked_dirty and not dry_run:
+            _save_fold_checked(config_dir, checked_cache)
 
     result.elapsed_s = time.monotonic() - started
     return result
@@ -4115,7 +4233,7 @@ def run_compression(
                 result.errors += fold_res.errors
                 if fold_res.stopped:
                     result.stopped = True
-                if fold_res.budget_exhausted:
+                if fold_res.budget_exhausted and (fold_res.updated or fold_res.errors == 0):
                     result.budget_exhausted = True
             except Exception as exc:  # noqa: BLE001 — maintenance sub-pass is fail-soft
                 logger.warning("transcript compression: bloated fold pass failed: %s", exc)
@@ -4139,7 +4257,9 @@ def run_compression(
                 result.errors += upgrade_res.errors
                 if upgrade_res.stopped:
                     result.stopped = True
-                if upgrade_res.budget_exhausted:
+                if upgrade_res.budget_exhausted and (
+                    upgrade_res.updated or upgrade_res.errors == 0
+                ):
                     result.budget_exhausted = True
             except Exception as exc:  # noqa: BLE001 — maintenance sub-pass is fail-soft
                 logger.warning("transcript compression: legacy archive upgrade failed: %s", exc)

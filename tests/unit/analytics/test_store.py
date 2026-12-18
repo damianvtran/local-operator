@@ -1943,15 +1943,33 @@ def test_reclaim_freelist_truncates_wal_after_vacuum_and_when_oversized(tmp_path
     assert store._reclaim_freelist(conn) == "wal_checkpoint"
     assert (not wal_path.exists()) or wal_path.stat().st_size == 0
 
-    # 4. Concurrent pinning reader must not make prune() raise.
+    # 4. Concurrent pinning reader must not stall prune() for _BUSY_TIMEOUT_MS (5s)
+    #    or raise, and busy_timeout must be restored after non-blocking checkpoint.
     store.record_batch([_snap(session_id=f"busy-{i}", ts_ms=now_ms - i) for i in range(50)])
     reader = sqlite3.connect(db_path, isolation_level=None)
     try:
         reader.execute("BEGIN")
         reader.execute("SELECT COUNT(*) FROM calls").fetchone()
-        conn.execute("PRAGMA busy_timeout=50")
+        t0 = time.monotonic()
         assert store.prune(now_ms=now_ms) == 0
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.0, f"prune() stalled behind pinning reader ({elapsed:.2f}s)"
+        assert (
+            conn.execute("PRAGMA busy_timeout").fetchone()[0]
+            == analytics_store_mod._BUSY_TIMEOUT_MS
+        )
     finally:
         reader.execute("ROLLBACK")
         reader.close()
     store.close()
+
+    # 5. Non-WAL (DELETE mode) DB must return False (never report (0, -1, -1) as truncated).
+    delete_db = tmp_path / "delete_mode.db"
+    del_conn = sqlite3.connect(delete_db)
+    try:
+        del_conn.execute("PRAGMA journal_mode=DELETE")
+        del_conn.execute("CREATE TABLE t(x INT)")
+        del_conn.commit()
+        assert AnalyticsStore._truncate_wal(del_conn) is False
+    finally:
+        del_conn.close()

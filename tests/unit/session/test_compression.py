@@ -2998,7 +2998,7 @@ async def test_fold_bloated_transcripts_in_place_cache_guards_and_parity(
         checked_file = config / "cache" / compression.FOLD_CHECKED_NAME
         assert checked_file.is_file()
         checked_data = json.loads(checked_file.read_text(encoding="utf-8"))
-        assert {"foldok01", "unshrink", "tinysave"}.issubset(set(checked_data))
+        assert {"fold:foldok01", "fold:unshrink", "fold:tinysave"}.issubset(set(checked_data))
 
         fold_calls: list[str] = []
         real_fold_fn = transcript_mod.fold_transcript_file_lines
@@ -3191,3 +3191,223 @@ async def test_upgrade_legacy_archives_seekable_folding_held_lossless_and_wiring
     )
     budget_res = compression.run_compression(config2, _policy(after_days=1), now=now, budget_s=10.0)
     assert budget_res.budget_exhausted is True
+
+
+@pytest.mark.asyncio
+async def test_upgrade_legacy_archives_stamps_corrupt_and_avoids_drain_livelock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR #2 & MINOR #1: deterministic corrupt/ZstdError legacy .zst archives are
+    stamped in .fold-checked.json so pass 2 skips them in O(1) and reaches smaller
+    valid archives behind them; zero-progress error passes do not propagate
+    budget_exhausted into run_compression; quarantined dirs are skipped."""
+    zstd_mod = compression.zstd_decoder()
+    if zstd_mod is None:
+        pytest.skip("no zstd decoder/backport available in this Python environment")
+    monkeypatch.setattr(compression, "_zstd", zstd_mod)
+
+    now = 1_800_000_000.0
+    mtime = now - 5 * DAY
+    config = _store(tmp_path, name="upgrade_livelock")
+    sessions = config / "sessions"
+
+    seed_plain = await _seed_foldable_transcript(tmp_path / "seed_ok", bloat_bytes=8_000)
+    raw_bytes = seed_plain.read_bytes()
+
+    # smallok: valid legacy single-frame .zst (smaller than bigcorrupt).
+    small_dir = sessions / "smallok1"
+    small_dir.mkdir(parents=True)
+    small_zst = small_dir / "transcript.jsonl.zst"
+    with zstd_mod.ZstdFile(os.fspath(small_zst), "wb") as out:
+        out.write(raw_bytes)
+    os.utime(small_zst, (mtime, mtime))
+
+    # bigcorrupt: larger corrupt legacy .zst sorted FIRST ahead of smallok1.
+    big_dir = sessions / "bigcorr1"
+    big_dir.mkdir(parents=True)
+    big_zst = big_dir / "transcript.jsonl.zst"
+    big_zst.write_bytes(b"CORRUPT_ZSTD_PAYLOAD" * (small_zst.stat().st_size // 10 + 10))
+    os.utime(big_zst, (mtime, mtime))
+
+    # Pass 1 under a tight budget: clock advances past deadline right after bigcorr1 fails,
+    # before smallok1 is reached. run_compression must NOT propagate budget_exhausted=True
+    # because upgrade made zero progress (updated=[], errors=1), preventing 5s livelock!
+    decode_calls: list[str] = []
+    real_decode = compression._decode_to_file
+    clock = {"t": 1000.0}
+
+    def scripted_monotonic() -> float:
+        return clock["t"]
+
+    def spy_decode(archive: Path, codec: str, destination: Path | object, *, source=None):
+        decode_calls.append(archive.parent.name)
+        clock["t"] += 20.0  # exhaust the 5s budget during bigcorr1
+        return real_decode(archive, codec, destination, source=source)
+
+    monkeypatch.setattr(compression.time, "monotonic", scripted_monotonic)
+    monkeypatch.setattr(compression, "_decode_to_file", spy_decode)
+
+    pass1 = compression.run_compression(config, _policy(after_days=1), now=now, budget_s=5.0)
+    assert decode_calls == ["bigcorr1"]
+    assert pass1.upgraded == []
+    assert pass1.errors == 1
+    assert pass1.budget_exhausted is False, "zero-progress error pass must back off, not spin"
+    assert compression.SeekableTranscriptFile.try_open(small_zst) is None
+
+    # Stamp was persisted for bigcorr1 in .fold-checked.json.
+    checked = json.loads(
+        (config / "cache" / compression.FOLD_CHECKED_NAME).read_text(encoding="utf-8")
+    )
+    assert "upgrade:bigcorr1" in checked
+
+    # Pass 2: bigcorr1 is skipped in O(1) (NOT decoded again!) and smallok1 succeeds!
+    decode_calls.clear()
+    clock["t"] = 2000.0
+    monkeypatch.setattr(compression, "_decode_to_file", real_decode)
+    pass2 = compression.run_compression(config, _policy(after_days=1), now=now, budget_s=10.0)
+    assert [o.session for o in pass2.upgraded] == ["smallok1"]
+    assert pass2.errors == 0
+    opened_small = compression.SeekableTranscriptFile.try_open(small_zst)
+    assert opened_small is not None
+    opened_small[0].close()
+
+    # Direct upgrade_legacy_archives call outside run_compression skips quarantined dirs.
+    q_dir = sessions / "quaran01"
+    q_dir.mkdir(parents=True)
+    q_zst = q_dir / "transcript.jsonl.zst"
+    with zstd_mod.ZstdFile(os.fspath(q_zst), "wb") as out:
+        out.write(raw_bytes)
+    (q_dir / compression.QUARANTINE_NAME).write_bytes(raw_bytes)
+    os.utime(q_zst, (mtime, mtime))
+    q_res = compression.upgrade_legacy_archives(config, now=now)
+    assert q_res.updated == []
+    assert compression.SeekableTranscriptFile.try_open(q_zst) is None
+    assert (q_dir / compression.QUARANTINE_NAME).is_file()
+
+    # Non-OSError/ArchiveError exception during _write_compressed (e.g. Python 3.14 ZstdError)
+    # must be caught cleanly, clean up .tmp files, and stamp the session.
+    zerr_dir = sessions / "zsterr01"
+    zerr_dir.mkdir(parents=True)
+    zerr_zst = zerr_dir / "transcript.jsonl.zst"
+    with zstd_mod.ZstdFile(os.fspath(zerr_zst), "wb") as out:
+        out.write(raw_bytes)
+    os.utime(zerr_zst, (mtime, mtime))
+
+    class _FakeZstdError(Exception):
+        pass
+
+    def boom_write(*_args: object, **_kwargs: object) -> object:
+        raise _FakeZstdError("simulated zstd encoder error")
+
+    monkeypatch.setattr(compression, "_write_compressed", boom_write)
+    err_res = compression.upgrade_legacy_archives(config, now=now)
+    assert err_res.errors == 1
+    assert err_res.updated == []
+    with os.scandir(zerr_dir) as scan:
+        assert not any(e.name.endswith(".tmp") for e in scan)
+    checked_after = json.loads(
+        (config / "cache" / compression.FOLD_CHECKED_NAME).read_text(encoding="utf-8")
+    )
+    assert "upgrade:zsterr01" in checked_after
+
+
+@pytest.mark.asyncio
+async def test_fold_bloated_transcripts_handles_pass2_errors_low_disk_and_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR #3 & MINOR #2/#3: dry-run & real Pass-2 stream errors fail soft with temp
+    cleanup, low disk skips cleanly, pre-publish mesh-move guard aborts publish, and
+    _plain_transcript_mtime refuses symlinks."""
+    from local_operator.session import transcript as transcript_mod
+
+    now = 1_800_000_000.0
+    config = _store(tmp_path, name="fold_edge_cases")
+    sessions = config / "sessions"
+    target_dir = sessions / "folderr1"
+    plain = await _seed_foldable_transcript(target_dir, bloat_bytes=20_000)
+    original_bytes = plain.read_bytes()
+    os.utime(plain, (now - 3600.0, now - 3600.0))
+
+    # MINOR #3: _plain_transcript_mtime uses lstat and refuses symlinks.
+    sym_dir = sessions / "symlink1"
+    sym_dir.mkdir(parents=True)
+    (sym_dir / compression.PLAIN_FILENAME).symlink_to(plain)
+    assert compression._plain_transcript_mtime(sym_dir) is None
+
+    # 1. Dry-run Pass-2 OSError inside the generator is caught cleanly (never raises).
+    def pass2_oserror(_src: Path, *, lossless: bool = False):
+        def _gen():
+            yield b'{"id":"m0"}\n'
+            raise OSError("simulated pass-2 read error")
+
+        return True, _gen()
+
+    monkeypatch.setattr(transcript_mod, "fold_transcript_file_lines", pass2_oserror)
+    dry_res = compression.fold_bloated_transcripts(
+        config, min_bytes=4_096, min_saved_bytes=512, min_saved_ratio=0.15, now=now, dry_run=True
+    )
+    assert dry_res.errors == 1
+    assert dry_res.updated == []
+
+    # 2. Real-run Pass-2 OSError cleans up .tmp and does NOT stamp (transient I/O).
+    real_io_err = compression.fold_bloated_transcripts(
+        config, min_bytes=4_096, min_saved_bytes=512, min_saved_ratio=0.15, now=now
+    )
+    assert real_io_err.errors == 1
+    assert plain.read_bytes() == original_bytes
+    with os.scandir(target_dir) as scan:
+        assert not any(e.name.endswith(".tmp") for e in scan)
+    assert not (config / "cache" / compression.FOLD_CHECKED_NAME).exists()
+
+    # 3. Low free disk headroom skips cleanly without reserving .tmp or touching plain.
+    monkeypatch.undo()
+    monkeypatch.setattr(compression, "_free_bytes", lambda _p: 1024)
+    low_disk = compression.fold_bloated_transcripts(
+        config, min_bytes=4_096, min_saved_bytes=512, min_saved_ratio=0.15, now=now
+    )
+    assert low_disk.updated == []
+    assert low_disk.errors == 0
+    assert low_disk.skipped >= 1
+    assert plain.read_bytes() == original_bytes
+
+    # 4. Pre-publish active mesh move guard aborts publish and removes .tmp.
+    monkeypatch.undo()
+    real_fold = transcript_mod.fold_transcript_file_lines
+    move_file = config / "network" / "queue" / "move-folderr1.json"
+
+    def fold_then_start_move(src: Path, *, lossless: bool = False):
+        did_fold, stream = real_fold(src, lossless=lossless)
+        move_file.parent.mkdir(parents=True, exist_ok=True)
+        move_file.write_text(json.dumps({"phase": "copying"}), encoding="utf-8")
+        return did_fold, stream
+
+    monkeypatch.setattr(transcript_mod, "fold_transcript_file_lines", fold_then_start_move)
+    raced = compression.fold_bloated_transcripts(
+        config, min_bytes=4_096, min_saved_bytes=512, min_saved_ratio=0.15, now=now
+    )
+    assert raced.updated == []
+    assert plain.read_bytes() == original_bytes
+    with os.scandir(target_dir) as scan:
+        assert not any(e.name.endswith(".tmp") for e in scan)
+    move_file.unlink()
+
+    # 5. Real-run Pass-2 deterministic non-OSError error cleans up .tmp and stamps fold:folderr1.
+    def pass2_value_error(_src: Path, *, lossless: bool = False):
+        def _gen():
+            yield b'{"id":"m0"}\n'
+            raise ValueError("simulated deterministic pass-2 bug")
+
+        return True, _gen()
+
+    monkeypatch.setattr(transcript_mod, "fold_transcript_file_lines", pass2_value_error)
+    det_err = compression.fold_bloated_transcripts(
+        config, min_bytes=4_096, min_saved_bytes=512, min_saved_ratio=0.15, now=now
+    )
+    assert det_err.errors == 1
+    assert plain.read_bytes() == original_bytes
+    with os.scandir(target_dir) as scan:
+        assert not any(e.name.endswith(".tmp") for e in scan)
+    checked = json.loads(
+        (config / "cache" / compression.FOLD_CHECKED_NAME).read_text(encoding="utf-8")
+    )
+    assert "fold:folderr1" in checked
