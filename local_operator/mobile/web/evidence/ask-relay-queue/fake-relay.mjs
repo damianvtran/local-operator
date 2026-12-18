@@ -83,6 +83,7 @@ const find=(label)=>{ const d=f.contentDocument; const all=[...d.querySelectorAl
 document.getElementById("run").onclick=async()=>{ const out=document.getElementById("out"); out.textContent="running";
  for (const step of document.getElementById("cmd").value.split(";")) { const i=step.indexOf(":"); const k=step.slice(0,i), v=step.slice(i+1);
   if(k==="wait") await sleep(Number(v)); else if(k==="ctl") await fetch("/__ctl/"+v);
+  else if(k==="measure"){ const d=f.contentDocument; const r=(sel)=>{const e=d.querySelector(sel); return e?Math.round(e.getBoundingClientRect().top*10)/10:null;}; const send=[...d.querySelectorAll("button")].find(x=>/Send answer/.test(x.textContent)); const dec=[...d.querySelectorAll("button")].find(x=>x.textContent.trim()==="Decline"); const show=d.querySelector('[data-testid="ask-sheet-arrived-show"]'); const strip=d.querySelector('[data-testid="ask-sheet-arrived"]'); const hd=(e)=>e?[Math.round(e.getBoundingClientRect().top*10)/10,Math.round(e.getBoundingClientRect().bottom*10)/10]:null; await fetch("/__ctl/log?"+encodeURIComponent(JSON.stringify({m:v,panel:hd(d.querySelector(".lo-sheet-panel")),cardTop:r('[data-testid="ask-card"]'),send:hd(send),decline:hd(dec),show:hd(show),strip:hd(strip)}))); }
   else if(k==="click"){ const el=find(v); if(!el){ out.textContent="NOT FOUND "+v; return; } el.click(); await sleep(150); }
   else if(k==="fill"){ const [ph,...t]=v.split("="); const el=[...f.contentDocument.querySelectorAll("input,textarea")].find(x=>x.placeholder===ph); const set=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el),"value").set; set.call(el,t.join("=")); el.dispatchEvent(new Event("input",{bubbles:true})); await sleep(100);} }
  out.textContent="done"; };
@@ -102,7 +103,8 @@ document.getElementById("run").onclick=async()=>{ const out=document.getElementB
       pushAll();
     } else if (cmd === "timeout") {
       asks = asks.map((a) => (a.ask_id === q.get("id") ? { ...a, status: "timed_out" } : a)); pushAll();
-    } else if (cmd === "answer") {
+    } else if (cmd === "log") { console.log("MEASURE", decodeURIComponent(req.url.split("?")[1] || "")); }
+    else if (cmd === "answer") {
       asks = asks.filter((a) => a.ask_id !== q.get("id")); pushAll();
     } else if (cmd === "drop") { // lose every stream and refuse new ones
       refuseStreams = true;

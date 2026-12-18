@@ -22,7 +22,7 @@ the right**: the same scenario driven against two builds of the same page.
   2. a command bar outside the iframe clicks and fills inside it (the tool cannot click inside an
      iframe), so each scenario in `sc.json` is a script of those moves;
   3. AFTER frames 02 / 02b / 03 stretch ONE named page timer (1.2 s Sent hold, 4 s Next line,
-     2 s caught-up close) 40x, so a still can be taken of a state the page holds for seconds. The
+     4 s caught-up close) 40x, so a still can be taken of a state the page holds for seconds. The
      page's own timer values are unchanged and are pinned by fake-timer tests.
 - **Themes:** light = `ayuLight`; dark = the page's default. 200 % text = iframe root font size.
 
@@ -33,9 +33,9 @@ the right**: the same scenario driven against two builds of the same page.
 | 01 light / dark / 200 % | two asks, sheet opened from the dock | the urgent card, the other ask a one-line row under it | `2 questions waiting`, `‹ 1 of 2 ›`, Step \| List; at 200 % `1/2`, the toggle wraps under the arrows |
 | 02 | first ask sent | sheet jumps at once to the other ask, the answered one under Settled | `✓ Sent · 1 of 2 done`, the answered card held as its receipt |
 | 02b | ~1.2 s later (AFTER only) | n/a | next waiting ask, `Sent · 1 of 2 done · Next: a-9a2c` |
-| 03 | last ask sent | title `Questions`, both under Settled | title `All caught up`, `✓ Sent · 2 of 2 done`, List of settled asks (the sheet closes itself ~2 s later; held open here) |
+| 03 | last ask sent | title `Questions`, both under Settled | title `All caught up`, `✓ Sent · 2 of 2 done`, List of settled asks (the sheet closes itself ~4 s later; held open here) |
 | 04 | list: 2 waiting, 1 timed out, 1 answered | accordion | one row per ask, waiting in queue order, `Timed out` and `Settled` headings, id last |
-| 05 | a question arrives while the sheet is open (same conversation) | nothing (the banner is behind the scrim and times out unseen) | strip `1 new question arrived` + Show, in the footer, the card does not move |
+| 05 | a question arrives while the sheet is open (same conversation) | nothing (the banner is behind the scrim and times out unseen) | strip `1 new question arrived` + Show, in the footer; the panel keeps its height, so the card does not move (measured, below) |
 | 06 | every ask timed out | `Questions`, a card and a row | `All caught up`, List with `Timed out`, no toggle |
 
 ## Not verified
@@ -43,3 +43,19 @@ the right**: the same scenario driven against two builds of the same page.
 A real phone; the swipe by touch (pointer events, unit-tested with synthetic pointers);
 VoiceOver / TalkBack; 320 / 360 / 430 widths and landscape; the sheet closing itself (unit-tested
 with fake timers, held open here); Show's jump (unit-tested); a real relay and daemon.
+
+## Layout measurement (remediation round 1)
+
+The panel is a fixed share of the column in Step view (0.74), so an arrival strip or the Sent hold takes
+scroller room, not panel height. `measure` steps in the frame harness read `getBoundingClientRect()` in
+the AFTER page at 390x844, light theme, before a new ask arrives and with its strip drawn (px, relative to
+the panel top; panel 624.5 tall in both):
+
+| state | card top | Send top | Send bottom to panel bottom | strip |
+|---|---|---|---|---|
+| before arrival | 134.0 | 104 above bottom | 60 | none |
+| strip drawn | 134.0 | 104 above bottom | 60 | 454.5-508.5, Show 459.5-503.5 |
+| after Show | 134.0 | 104 above bottom | 60 | gone |
+
+The strip's bottom is 12 px above Send (strip bottom 508.5, Send top 520.5). During the Sent hold the panel is still 624.5 tall (the card moves down because the Sent line is
+drawn above it, inside the scroller).
