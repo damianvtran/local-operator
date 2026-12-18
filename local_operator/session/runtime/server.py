@@ -11547,7 +11547,7 @@ class RuntimeServer:
             capture = getattr(h, "subscribe_frontend", None)
             if not callable(capture):
                 raise ValueError("canonical history refresh is unavailable")
-            options = {"display_window": True}
+            options: dict[str, Any] = {"display_window": True}
             if inline_ui_capable and _accepts_keyword(capture, "inline_ui_sidecars"):
                 options["inline_ui_sidecars"] = True
             if inline_ui_provider_login_capable and _accepts_keyword(

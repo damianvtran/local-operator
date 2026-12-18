@@ -5769,7 +5769,7 @@ def _inline_ui_frame(frame: dict[str, Any], entry: SessionEntry) -> dict[str, An
         return frame
     # As with the durable page, bound the optional data without clipping its
     # exact text or widget offsets. Prefer the visible tail when both won't fit.
-    visible: dict[str, LiveInlineUiEnvelope] = {}
+    visible: dict[str, dict[str, Any]] = {}
     envelope = {"version": 1, "messages": visible}
     used = len(json.dumps(envelope, separators=(",", ":")))
     for row in reversed(frame["transcript"]):

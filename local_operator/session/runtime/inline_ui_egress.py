@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import json
 from collections.abc import Callable, Iterable
-from typing import Any
+from typing import Any, TypeGuard
 
 from local_operator.harness.types import (
     AgentEndEvent,
@@ -460,7 +460,7 @@ def without_desktop_inline_ui(frame: dict[str, Any]) -> dict[str, Any]:
     return frame if payload is original else {**frame, "payload": payload}
 
 
-def _valid_provider_placement(item: Any) -> bool:
+def _valid_provider_placement(item: Any) -> TypeGuard[InlineWidgetPlacement]:
     if not isinstance(item, dict) or set(item) != {"offset", "payload"}:
         return False
     offset = item["offset"]

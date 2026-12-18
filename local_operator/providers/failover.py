@@ -7761,7 +7761,7 @@ def dead_grant_reason(auth: Any, provider: str) -> tuple[bool, str | None]:
         return aggregate_dead_grant_rows(
             rows,
             provider,
-            row_is_dead=lambda row: is_dead(row.id),
+            row_is_dead=lambda row: bool(is_dead(row.id)),
             row_dead_reason=read_reason,
         )
     except Exception:  # noqa: BLE001 - diagnosis must never mask the real failure

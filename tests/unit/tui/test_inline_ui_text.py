@@ -133,7 +133,9 @@ def test_invalid_fences_are_hidden_with_prose_retained(fence) -> None:
     assert visible == "Before.\n\nAfter."
 
 
-def _provider_payload(kind: object = "mcp_plugin", provider_id: object = "notion") -> dict:
+def _provider_payload(
+    kind: object = "mcp_plugin", provider_id: object = "notion"
+) -> dict[str, object]:
     return {"type": "provider-login", "target": {"kind": kind, "id": provider_id}}
 
 
@@ -231,6 +233,7 @@ def test_provider_login_projection_always_supplies_generated_guidance(kind, guid
     assert "inline_ui" not in old
     # The provider opt-in is insufficient without the base inline-ui capability.
     assert "inline_ui" not in provider_only
+    assert "inline_ui" in capable
     assert capable["inline_ui"] == {
         "version": 1,
         "widgets": [{"offset": 0, "payload": payload}],

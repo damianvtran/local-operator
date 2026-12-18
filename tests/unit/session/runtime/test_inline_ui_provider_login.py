@@ -252,6 +252,7 @@ def test_projection_and_filtering_make_no_auth_calls(monkeypatch: pytest.MonkeyP
         capabilities=frozenset({INLINE_UI_V1, INLINE_UI_PROVIDER_LOGIN_V1}),
     )
     assert projected["text"] == "Open Settings → Integrations to log in.\n"
+    assert "inline_ui" in projected
     assert projected["inline_ui"]["widgets"] == [_PROVIDER | {"offset": 0}]
 
     for capable in (False, True):
@@ -340,8 +341,10 @@ def test_mobile_projection_and_tui_keep_only_actionable_base() -> None:
     assert base["messages"]["mixed"]["widgets"] == [{**_SIBLING, "offset": 5}]
     decoded = read_live_inline_ui(envelope)
     assert decoded["provider-only"] is None
-    assert decoded["mixed"]["widgets"] == [{**_SIBLING, "offset": 5}]
-    assert decoded["mixed"]["text"] == text
+    mixed = decoded["mixed"]
+    assert mixed is not None
+    assert mixed["widgets"] == [{**_SIBLING, "offset": 5}]
+    assert mixed["text"] == text
 
     visible = terminal_inline_ui(
         "```lop-ui\n" + json.dumps(_PROVIDER["payload"]) + "\n```",

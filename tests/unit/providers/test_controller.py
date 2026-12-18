@@ -5732,9 +5732,9 @@ class TestProviderView:
         assert self._row(controller, "ollama").sign_in_required is None
 
         store.upsert_credential("openai", {"type": "oauth", "grant_dead_at": 1})
-        keyless = dataclasses.replace(
-            get_provider_definition("openai"), allows_missing_api_key=True
-        )
+        openai_definition = get_provider_definition("openai")
+        assert openai_definition is not None
+        keyless = dataclasses.replace(openai_definition, allows_missing_api_key=True)
         assert (
             _provider_sign_in_required(
                 keyless,

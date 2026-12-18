@@ -267,8 +267,13 @@ async def test_subscription_admission_charges_each_viewer_its_own_variant(
     capable = bridge.subscribe(inline_ui=True, inline_ui_provider_login=True)
     try:
         bridge.publish("event", {**_provider_event_payload(), "type": "provider_fixture"})
-        old_live, old_size = old.queue.get_nowait()
-        capable_live, capable_size = capable.queue.get_nowait()
+        old_item = old.queue.get_nowait()
+        capable_item = capable.queue.get_nowait()
+        assert old_item is not None and capable_item is not None
+        old_live, old_size = old_item
+        capable_live, capable_size = capable_item
+        assert isinstance(old_live, PreEncodedFrame)
+        assert isinstance(capable_live, PreEncodedFrame)
         assert old_size == old_live.byte_len
         assert capable_size == capable_live.byte_len
         assert old_size < capable_size
@@ -341,6 +346,7 @@ async def test_replay_serves_each_viewer_its_own_variant(
             assert opened["type"] == "open"
             assert opened["payload"]["gap"] is False
             replayed = await asyncio.wait_for(anext(stream), timeout=5)
+            assert isinstance(replayed, PreEncodedFrame)
             assert replayed["type"] == "event"
             assert replayed["payload"]["type"] == "provider_fixture"
             assert ("provider-login" in replayed.encoded_json) is expected
