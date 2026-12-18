@@ -2790,3 +2790,404 @@ def test_open_seekable_transcript_propagates_non_enoent_oserror(
     monkeypatch.setattr(Path, "open", deny_plain)
     with pytest.raises(PermissionError, match="simulated EACCES"):
         compression.open_seekable_transcript(directory)
+
+
+def test_run_compression_uses_transcript_mtime_ignoring_fresh_inbox_and_memory_sidecars(
+    tmp_path: Path,
+) -> None:
+    """run_compression checks transcript.jsonl mtime rather than retention.session_activity,
+    so fresh inbox.jsonl / memory-session.jsonl writes do not block compressing an idle
+    transcript while active-writer guards still protect live sessions."""
+    from local_operator.session.runtime.inbox import INBOX_NAME
+
+    now = 1_800_000_000.0
+    config = _store(tmp_path, name="transcript_mtime_idle")
+    idle_dir = _session(config, "idlemail", age_days=3, now=now)
+    live_dir = _session(config, "claimed3d", age_days=3, now=now)
+    _claim(config, "claimed3d", live_dir)
+
+    plain_mtime_ns = (idle_dir / compression.PLAIN_FILENAME).stat().st_mtime_ns
+    # Background mail and memory sidecar touched 5 minutes ago (inside 1d window).
+    inbox = idle_dir / INBOX_NAME
+    mem_sidecar = idle_dir / "memory-session.jsonl"
+    inbox.write_text('{"from": "peer", "body": "ping"}\n', encoding="utf-8")
+    mem_sidecar.write_text('{"fact": "note"}\n', encoding="utf-8")
+    os.utime(inbox, (now - 300.0, now - 300.0))
+    os.utime(mem_sidecar, (now - 300.0, now - 300.0))
+
+    result = compression.run_compression(config, _policy(after_days=1), now=now)
+    assert [row.session for row in result.compressed] == ["idlemail"]
+    archive = compression.archive_path(idle_dir)
+    assert archive is not None
+    assert not (idle_dir / compression.PLAIN_FILENAME).exists()
+    assert archive.stat().st_mtime_ns == plain_mtime_ns
+    # Sidecars are never removed or modified by transcript compression.
+    assert inbox.read_text(encoding="utf-8") == '{"from": "peer", "body": "ping"}\n'
+    assert mem_sidecar.read_text(encoding="utf-8") == '{"fact": "note"}\n'
+    # Active-writer guards still protect claimed sessions even with 3d-old transcript.
+    assert (live_dir / compression.PLAIN_FILENAME).is_file()
+    assert compression.archive_path(live_dir) is None
+
+
+async def _seed_foldable_transcript(directory: Path, *, bloat_bytes: int = 24_000) -> Path:
+    from local_operator.harness.types import Message, TextContent, ToolCall
+    from local_operator.session import transcript
+
+    t = transcript.Transcript(directory)
+    try:
+        u0 = Message.user("old user turn")
+        await t.append_message(u0)
+        a0 = Message(
+            role="assistant",
+            content=[TextContent(text="old assistant reply")],
+            tool_calls=[ToolCall(id="tc0", name="bash", arguments={"cmd": "echo old"})],
+            provider_payload={"native_replay": {"cipher": "N" * bloat_bytes}},
+        )
+        await t.append_message(a0)
+        tool0 = Message(
+            role="tool",
+            content=[TextContent(text="tool out 0")],
+            tool_call_id="tc0",
+            tool_name="bash",
+            provider_payload={"details": {"huge_stdout": "O" * bloat_bytes}},
+        )
+        await t.append_message(tool0)
+        u1 = Message.user("kept user turn")
+        await t.append_message(u1)
+        await t.append_compaction("summary-0", u1.id, 1000)
+        a_post = Message(
+            role="assistant",
+            content=[TextContent(text="post-compaction reply MUST survive verbatim")],
+            provider_payload={"native_replay": {"cipher": "KEEP_POST"}},
+        )
+        await t.append_message(a_post)
+    finally:
+        t.close()
+    return directory / compression.PLAIN_FILENAME
+
+
+@pytest.mark.asyncio
+async def test_fold_bloated_transcripts_in_place_cache_guards_and_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """fold_bloated_transcripts folds unlocked unheld bloated plain transcripts in place,
+    preserves mtime & post-compaction rows, drops plain caches & provenance proofs, skips
+    held/locked/live/under-threshold sessions, caches checked stamps in .fold-checked.json,
+    and supports read-only dry_run."""
+    from local_operator.session import transcript as transcript_mod
+
+    now = 1_800_000_000.0
+    config = _store(tmp_path, name="fold_in_place")
+    sessions = config / "sessions"
+
+    ok_dir = sessions / "foldok01"
+    held_dir = sessions / "foldheld"
+    locked_dir = sessions / "foldlock"
+    unshrink_dir = sessions / "unshrink"
+    tiny_save_dir = sessions / "tinysave"
+
+    ok_plain = await _seed_foldable_transcript(ok_dir, bloat_bytes=20_000)
+    held_plain = await _seed_foldable_transcript(held_dir, bloat_bytes=20_000)
+    locked_plain = await _seed_foldable_transcript(locked_dir, bloat_bytes=20_000)
+    tiny_plain = await _seed_foldable_transcript(tiny_save_dir, bloat_bytes=2_000)
+    # Add large post-compaction message to tinysave so ratio < 0.50 when tested.
+    t_tiny = transcript_mod.Transcript(tiny_save_dir)
+    try:
+        from local_operator.harness.types import Message
+
+        await t_tiny.append_message(Message.user("P" * 40_000))
+    finally:
+        t_tiny.close()
+
+    # Large non-foldable transcript (no compaction, no prunes, no collapsible customs).
+    unshrink_dir.mkdir(parents=True)
+    unshrink_plain = unshrink_dir / compression.PLAIN_FILENAME
+    unshrink_line = (
+        json.dumps({"id": "m1", "type": "message", "payload": {"role": "user", "text": "U" * 500}})
+        + "\n"
+    ).encode("utf-8")
+    unshrink_plain.write_bytes(unshrink_line * 30)
+
+    stamp = now - 3 * 3600.0
+    for p in (ok_plain, held_plain, locked_plain, unshrink_plain, tiny_plain):
+        os.utime(p, (stamp, stamp))
+
+    ok_mtime_ns = ok_plain.stat().st_mtime_ns
+    ok_before_size = ok_plain.stat().st_size
+    held_before = held_plain.read_bytes()
+    locked_before = locked_plain.read_bytes()
+    tiny_before = tiny_plain.read_bytes()
+
+    # Seed derived caches + provenance proofs for ok_dir to verify invalidation.
+    anchor = ok_dir / compression.TAIL_ANCHOR_NAME
+    anchor.write_text('{"offset": 123}', encoding="utf-8")
+    prefix_bin = config / "cache" / "transcript_prefix" / "foldok01.prefix.v1.bin"
+    prefix_bin.parent.mkdir(parents=True, exist_ok=True)
+    prefix_bin.write_bytes(b"prefix")
+    cold_meta = config / "cache" / "cold_replay" / "foldok01.json"
+    cold_meta.parent.mkdir(parents=True, exist_ok=True)
+    cold_meta.write_text("{}", encoding="utf-8")
+    prov_dir = ok_dir / ".file-provenance"
+    prov_dir.mkdir()
+    prov_proof = prov_dir / ("a" * 32 + ".json")
+    prov_meta = prov_dir / "meta.json"
+    prov_proof.write_text('{"offset": 42}', encoding="utf-8")
+    prov_meta.write_text('{"v": 1}', encoding="utf-8")
+
+    # Apply operator hold on foldheld and writer lock on foldlock.
+    cleanup.set_hold(sessions, "foldheld", reason="legal hold", by="test")
+    assert compression.acquire_writer(locked_dir) is True
+    try:
+        # 1. Dry run reports foldok01 candidate without creating lock/cache/log files.
+        dry = compression.fold_bloated_transcripts(
+            config,
+            min_bytes=4_096,
+            min_saved_bytes=1_024,
+            min_saved_ratio=0.15,
+            now=now,
+            dry_run=True,
+        )
+        assert [o.session for o in dry.updated] == ["foldok01"]
+        assert dry.bytes_saved > 10_000
+        assert not (config / "cache" / compression.FOLD_CHECKED_NAME).exists()
+        assert not (sessions / compression.COMPRESSION_LOG_NAME).exists()
+        assert ok_plain.stat().st_size == ok_before_size
+
+        # 2. Real run folds foldok01, preserves mtime & post-compaction rows, skips held/locked/etc.
+        real = compression.fold_bloated_transcripts(
+            config,
+            min_bytes=4_096,
+            min_saved_bytes=1_024,
+            min_saved_ratio=0.15,
+            now=now,
+        )
+        assert [o.session for o in real.updated] == ["foldok01"]
+        assert real.errors == 0
+        assert ok_plain.stat().st_size < ok_before_size
+        assert ok_plain.stat().st_mtime_ns == ok_mtime_ns
+        folded_text = ok_plain.read_text(encoding="utf-8")
+        assert "post-compaction reply MUST survive verbatim" in folded_text
+        assert "KEEP_POST" in folded_text
+        assert "N" * 1000 not in folded_text
+
+        # Stale caches & provenance proofs dropped; meta.json preserved.
+        assert not anchor.exists()
+        assert not prefix_bin.exists()
+        assert not cold_meta.exists()
+        assert not prov_proof.exists()
+        assert prov_meta.is_file()
+
+        # Held, locked, and below-ratio sessions remain byte-identical.
+        assert held_plain.read_bytes() == held_before
+        assert locked_plain.read_bytes() == locked_before
+        assert tiny_plain.read_bytes() == tiny_before
+
+        # Audit log records action="fold".
+        log_rows = [
+            json.loads(line)
+            for line in (sessions / compression.COMPRESSION_LOG_NAME).read_text().splitlines()
+            if line.strip()
+        ]
+        assert len(log_rows) == 1
+        assert log_rows[0]["action"] == "fold"
+        assert log_rows[0]["session"] == "foldok01"
+        assert log_rows[0]["bytes_before"] == ok_before_size
+        assert log_rows[0]["bytes_after"] == ok_plain.stat().st_size
+
+        # 3. .fold-checked.json skips already-folded / unshrinkable / below-ratio in O(1) stat.
+        checked_file = config / "cache" / compression.FOLD_CHECKED_NAME
+        assert checked_file.is_file()
+        checked_data = json.loads(checked_file.read_text(encoding="utf-8"))
+        assert {"foldok01", "unshrink", "tinysave"}.issubset(set(checked_data))
+
+        fold_calls: list[str] = []
+        real_fold_fn = transcript_mod.fold_transcript_file_lines
+
+        def spy_fold(src: Path, *, lossless: bool = False):
+            fold_calls.append(src.parent.name)
+            return real_fold_fn(src, lossless=lossless)
+
+        monkeypatch.setattr(transcript_mod, "fold_transcript_file_lines", spy_fold)
+        second = compression.fold_bloated_transcripts(
+            config,
+            min_bytes=4_096,
+            min_saved_bytes=1_024,
+            min_saved_ratio=0.15,
+            now=now + 60.0,
+        )
+        assert second.updated == []
+        assert fold_calls == []
+
+        # Appending a new line invalidates unshrink's cached (ino, size, mtime_ns) stamp.
+        with unshrink_plain.open("ab") as fh:
+            fh.write(b'{"id":"m2","type":"message","payload":{"role":"user","text":"new"}}\n')
+        os.utime(unshrink_plain, (now + 120.0, now + 120.0))
+        compression.fold_bloated_transcripts(
+            config,
+            min_bytes=4_096,
+            min_saved_bytes=1_024,
+            min_saved_ratio=0.15,
+            now=now + 120.0,
+        )
+        assert fold_calls == ["unshrink"]
+    finally:
+        compression.release_writer(locked_dir)
+
+
+@pytest.mark.asyncio
+async def test_upgrade_legacy_archives_seekable_folding_held_lossless_and_wiring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """upgrade_legacy_archives converts legacy single-frame .zst archives to folded
+    seekable .zst (losslessly for held sessions), skips already-seekable and locked
+    archives, drops stale decompressed caches, preserves mtime, leaves zero .tmp
+    artifacts on error, and integrates into run_compression with budget propagation."""
+    zstd_mod = compression.zstd_decoder()
+    if zstd_mod is None:
+        pytest.skip("no zstd decoder/backport available in this Python environment")
+
+    now = 1_800_000_000.0
+    config = _store(tmp_path, name="upgrade_legacy")
+    sessions = config / "sessions"
+
+    # Build raw foldable transcript bytes via real Transcript writer.
+    seed_dir = tmp_path / "seed_session"
+    seed_plain = await _seed_foldable_transcript(seed_dir, bloat_bytes=20_000)
+    raw_bytes = seed_plain.read_bytes()
+
+    def _write_legacy_zst(directory: Path, payload: bytes, *, mtime: float) -> Path:
+        directory.mkdir(parents=True, exist_ok=True)
+        zpath = directory / "transcript.jsonl.zst"
+        with zstd_mod.ZstdFile(os.fspath(zpath), "wb") as out:
+            out.write(payload)
+        os.utime(zpath, (mtime, mtime))
+        return zpath
+
+    mtime = now - 5 * DAY
+    fold_dir = sessions / "legfold1"
+    held_dir = sessions / "legheld1"
+    lock_dir = sessions / "leglock1"
+    seek_dir = sessions / "already1"
+    bad_dir = sessions / "corrupt1"
+
+    fold_zst = _write_legacy_zst(fold_dir, raw_bytes, mtime=mtime)
+    held_zst = _write_legacy_zst(held_dir, raw_bytes, mtime=mtime)
+    lock_zst = _write_legacy_zst(lock_dir, raw_bytes, mtime=mtime)
+    bad_dir.mkdir(parents=True)
+    bad_zst = bad_dir / "transcript.jsonl.zst"
+    bad_zst.write_bytes(b"NOT_A_VALID_ZSTD_STREAM")
+    os.utime(bad_zst, (mtime, mtime))
+
+    # Already-seekable archive.
+    seek_dir.mkdir(parents=True)
+    seek_zst = seek_dir / "transcript.jsonl.zst"
+    compression._write_seekable_zstd(iter([raw_bytes]), seek_zst, zstd_mod=zstd_mod)
+    os.utime(seek_zst, (mtime, mtime))
+    seek_stat_before = (seek_zst.stat().st_ino, seek_zst.stat().st_mtime_ns)
+
+    # Confirm legacy files are NOT seekable beforehand.
+    assert compression.SeekableTranscriptFile.try_open(fold_zst) is None
+    assert compression.SeekableTranscriptFile.try_open(held_zst) is None
+    opened_seek = compression.SeekableTranscriptFile.try_open(seek_zst)
+    assert opened_seek is not None
+    opened_seek[0].close()
+
+    # Seed stale decompressed cache + provenance proof on legfold1.
+    cache_entry = config / "cache" / "decompressed" / "legfold1"
+    cache_entry.mkdir(parents=True)
+    cached_plain = cache_entry / compression.PLAIN_FILENAME
+    cached_meta = cache_entry / ".meta.json"
+    cached_plain.write_bytes(raw_bytes)
+    cached_meta.write_text("{}", encoding="utf-8")
+    prov_dir = fold_dir / ".file-provenance"
+    prov_dir.mkdir()
+    prov_proof = prov_dir / ("b" * 32 + ".json")
+    prov_meta = prov_dir / "meta.json"
+    prov_proof.write_text('{"offset": 7}', encoding="utf-8")
+    prov_meta.write_text('{"v": 1}', encoding="utf-8")
+
+    fold_mtime_ns = fold_zst.stat().st_mtime_ns
+    held_mtime_ns = held_zst.stat().st_mtime_ns
+    cleanup.set_hold(sessions, "legheld1", reason="audit hold", by="test")
+
+    # 1. When available_codec() != "zstd" (e.g. Python 3.12), upgrade is a strict no-op.
+    monkeypatch.setattr(compression, "_zstd", None)
+    noop = compression.upgrade_legacy_archives(config, now=now)
+    assert noop.updated == []
+    assert noop.scanned == 0
+    assert compression.SeekableTranscriptFile.try_open(fold_zst) is None
+
+    # 2. Enable zstd writer (native on 3.14, backports.zstd on 3.12) and run upgrade.
+    monkeypatch.setattr(compression, "_zstd", zstd_mod)
+    assert compression.acquire_writer(lock_dir) is True
+    try:
+        res = compression.upgrade_legacy_archives(config, now=now)
+        assert {o.session for o in res.updated} == {"legfold1", "legheld1"}
+        assert res.errors == 1  # corrupt1
+
+        # legfold1: now seekable, folded, mtime preserved, caches & proof dropped, meta kept.
+        opened_fold = compression.SeekableTranscriptFile.try_open(fold_zst)
+        assert opened_fold is not None
+        with opened_fold[0] as sf:
+            decoded_fold = sf.read()
+        assert len(decoded_fold) < len(raw_bytes)
+        assert b"post-compaction reply MUST survive verbatim" in decoded_fold
+        assert b"KEEP_POST" in decoded_fold
+        assert fold_zst.stat().st_mtime_ns == fold_mtime_ns
+        assert not cached_plain.exists()
+        assert not cached_meta.exists()
+        assert not prov_proof.exists()
+        assert prov_meta.is_file()
+
+        # legheld1: now seekable AND 100% lossless byte-for-byte!
+        opened_held = compression.SeekableTranscriptFile.try_open(held_zst)
+        assert opened_held is not None
+        with opened_held[0] as sf:
+            decoded_held = sf.read()
+        assert decoded_held == raw_bytes
+        assert held_zst.stat().st_mtime_ns == held_mtime_ns
+
+        # leglock1 stayed legacy; already1 stayed untouched; corrupt1 stayed intact with no .tmp.
+        assert compression.SeekableTranscriptFile.try_open(lock_zst) is None
+        assert (seek_zst.stat().st_ino, seek_zst.stat().st_mtime_ns) == seek_stat_before
+        assert bad_zst.read_bytes() == b"NOT_A_VALID_ZSTD_STREAM"
+        for d in (fold_dir, held_dir, bad_dir):
+            with os.scandir(d) as scan:
+                assert not any(e.name.endswith(".tmp") for e in scan)
+
+        # Audit log recorded action="upgrade_seekable" for both upgraded archives.
+        log_rows = [
+            json.loads(line)
+            for line in (sessions / compression.COMPRESSION_LOG_NAME).read_text().splitlines()
+            if line.strip()
+        ]
+        upgraded_rows = {r["session"]: r for r in log_rows if r.get("action") == "upgrade_seekable"}
+        assert set(upgraded_rows) == {"legfold1", "legheld1"}
+        assert upgraded_rows["legfold1"]["folded"] is True
+        assert upgraded_rows["legheld1"]["folded"] is False
+
+        # Second pass skips already-seekable archives cleanly.
+        res2 = compression.upgrade_legacy_archives(config, now=now)
+        assert res2.updated == []
+    finally:
+        compression.release_writer(lock_dir)
+
+    # 3. Verify run_compression wires in fold + upgrade and propagates budget_exhausted.
+    config2 = _store(tmp_path, name="wired_run")
+    _write_legacy_zst(config2 / "sessions" / "wiredzst", raw_bytes, mtime=mtime)
+    wired_res = compression.run_compression(config2, _policy(after_days=1), now=now, budget_s=10.0)
+    assert [o.session for o in wired_res.upgraded] == ["wiredzst"]
+    opened_w = compression.SeekableTranscriptFile.try_open(
+        config2 / "sessions" / "wiredzst" / "transcript.jsonl.zst"
+    )
+    assert opened_w is not None
+    opened_w[0].close()
+
+    # Budget exhaustion from upgrade_legacy_archives propagates to run_compression result.
+    monkeypatch.setattr(
+        compression,
+        "upgrade_legacy_archives",
+        lambda *a, **k: compression.TranscriptMaintenanceResult(budget_exhausted=True),
+    )
+    budget_res = compression.run_compression(config2, _policy(after_days=1), now=now, budget_s=10.0)
+    assert budget_res.budget_exhausted is True

@@ -3184,6 +3184,16 @@ class LibraryStore:
         """Alias kept explicit for callers that want the id lookup, not a page."""
         return self.asset(asset_id)
 
+    @staticmethod
+    def _truncate_wal_if_wal(connection: sqlite3.Connection) -> None:
+        """Truncate the WAL file back to zero after vacuum when in WAL mode."""
+        try:
+            mode_row = connection.execute("PRAGMA journal_mode").fetchone()
+            if mode_row is not None and str(mode_row[0]).lower() == "wal":
+                connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        except sqlite3.Error:
+            logger.debug("library store: wal_checkpoint(TRUNCATE) skipped/failed", exc_info=True)
+
     def maintain_vacuum(
         self,
         *,
@@ -3199,7 +3209,8 @@ class LibraryStore:
         (mode != 2) whose freelist exceeds both ``full_vacuum_min_freelist_bytes``
         (16 MiB) and ``full_vacuum_min_freelist_ratio`` (15%), checks free disk
         headroom (``max(2 * est_live_bytes, 1 GiB)``) and performs a one-time
-        ``PRAGMA auto_vacuum=INCREMENTAL; VACUUM``.
+        ``PRAGMA auto_vacuum=INCREMENTAL; VACUUM``. Follows both vacuum modes
+        with a non-fatal ``PRAGMA wal_checkpoint(TRUNCATE)`` when in WAL mode.
         """
         if not self.path.exists():
             return "missing"
@@ -3234,6 +3245,7 @@ class LibraryStore:
                         connection.commit()
                         connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
                         connection.execute("VACUUM")
+                        self._truncate_wal_if_wal(connection)
                         return "vacuum"
                     return "skipped_low_disk"
                 if auto_vacuum == 2 and freelist_count > 0:
@@ -3243,6 +3255,7 @@ class LibraryStore:
                         f"PRAGMA incremental_vacuum({max(1, incremental_pages)})"
                     ).fetchall()
                     connection.commit()
+                    self._truncate_wal_if_wal(connection)
                     return "incremental_vacuum"
                 return "noop"
         except (IndexUnavailable, sqlite3.Error, OSError):

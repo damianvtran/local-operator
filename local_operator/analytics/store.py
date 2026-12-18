@@ -107,6 +107,9 @@ _INCREMENTAL_VACUUM_PAGES = 4096
 _FULL_VACUUM_MIN_FREELIST_BYTES = 64 * 1024 * 1024
 _FULL_VACUUM_MIN_FREELIST_RATIO = 0.25
 _FULL_VACUUM_MIN_FREE_DISK_BYTES = 1024 * 1024 * 1024
+#: Truncate a lingering ``-wal`` file even when ``freelist_count == 0`` (e.g.
+#: an already-vacuumed database whose prior ``VACUUM`` wrote gigabytes into WAL).
+_WAL_TRUNCATE_THRESHOLD_BYTES = 16 * 1024 * 1024
 
 #: Bounded retry for a write that loses the lock race past ``busy_timeout``.
 #: Runs on the background writer thread, so waiting a moment is free to the
@@ -2884,6 +2887,23 @@ class AnalyticsStore:
         self._reclaim_freelist(conn)
         return removed
 
+    @staticmethod
+    def _truncate_wal(conn: sqlite3.Connection) -> bool:
+        """Run non-fatal ``PRAGMA wal_checkpoint(TRUNCATE)`` to reclaim WAL disk bytes.
+
+        ``VACUUM`` in WAL mode writes the rebuilt database into the WAL without
+        shrinking the ``-wal`` file back to zero; following ``VACUUM`` and
+        ``incremental_vacuum`` (and reclaiming any lingering oversized WAL)
+        returns those gigabytes to the OS immediately. Guarded against
+        ``sqlite3.Error`` so a busy reader never fails ``prune()``.
+        """
+        try:
+            rows = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        except sqlite3.Error:
+            logger.debug("analytics: wal_checkpoint(TRUNCATE) skipped/failed", exc_info=True)
+            return False
+        return bool(rows and rows[0][0] == 0)
+
     def _reclaim_freelist(self, conn: sqlite3.Connection) -> str:
         """Return freed SQLite pages to the OS after a prune, safely.
 
@@ -2894,6 +2914,9 @@ class AnalyticsStore:
         :data:`_FULL_VACUUM_MIN_FREELIST_RATIO` converts/compacts once via
         ``PRAGMA auto_vacuum=INCREMENTAL; VACUUM`` — ONLY when the filesystem
         has at least ``max(2 * estimated_compacted_bytes, 1 GiB)`` free.
+        Always follows with a non-fatal ``PRAGMA wal_checkpoint(TRUNCATE)``, and
+        also checkpoints any lingering ``-wal`` file larger than
+        :data:`_WAL_TRUNCATE_THRESHOLD_BYTES` even when no vacuum was needed.
         """
         try:
             av_row = conn.execute("PRAGMA auto_vacuum").fetchone()
@@ -2930,6 +2953,7 @@ class AnalyticsStore:
                     conn.commit()
                     conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
                     conn.execute("VACUUM")
+                    self._truncate_wal(conn)
                     return "vacuum"
                 except Exception:  # noqa: BLE001 — busy or I/O error; retry next sweep
                     logger.debug("analytics: full VACUUM skipped/failed", exc_info=True)
@@ -2946,10 +2970,19 @@ class AnalyticsStore:
                 # reclaimed page; without ``fetchall()`` it steps only 1 page!
                 conn.execute(f"PRAGMA incremental_vacuum({_INCREMENTAL_VACUUM_PAGES})").fetchall()
                 conn.commit()
+                self._truncate_wal(conn)
                 return "incremental_vacuum"
             except Exception:  # noqa: BLE001 — non-fatal; retry next sweep
                 logger.debug("analytics: incremental_vacuum failed", exc_info=True)
                 return "error"
+
+        wal_path = Path(f"{self._db_path}-wal")
+        try:
+            wal_size = wal_path.stat().st_size
+        except OSError:
+            wal_size = 0
+        if wal_size > _WAL_TRUNCATE_THRESHOLD_BYTES and self._truncate_wal(conn):
+            return "wal_checkpoint"
         return "noop"
 
     def bound_wal(self) -> bool:

@@ -400,9 +400,8 @@ INACTIVE_PARENT_SCRATCHPAD_POLICY = "inactive_parent_scratchpad"
 #: a settled, unpaused delegated subagent/agent-shell with zero must-retain
 #: signals and no scratchpad git hazard reclaims its scratchpad entries while
 #: keeping its transcript + sidecars intact until the 24 h full reap.
-#: Safely above measured p99 child lifetime (5.53 h across n=7,057 runs).
-SETTLED_SUBAGENT_SCRATCHPAD_MAX_AGE_HOURS = 6
-SETTLED_SUBAGENT_PAD_RECENT_REASON = "pad edited within 6h"
+SETTLED_SUBAGENT_SCRATCHPAD_MAX_AGE_HOURS = 1
+SETTLED_SUBAGENT_PAD_RECENT_REASON = "pad edited within 1h"
 
 #: Days of inactivity before an UNPROTECTED non-delegated (user / fork /
 #: agent-workstream) session's scratchpad runs the safe content-layer arms
@@ -562,7 +561,7 @@ CONTENT_CLASS_STALE = "stale output"
 #: not claim a git check that never ran on this directory.
 CONTENT_CLASS_COPY = "non-git copy"
 #: Scratchpad entries reclaimed from a settled, unpaused subagent/agent-shell
-#: idle >= 6 h (transcript stays intact until the 24 h full reap).
+#: idle >= 1 h (transcript stays intact until the 24 h full reap).
 CONTENT_CLASS_SETTLED_SCRATCHPAD = "settled subagent scratchpad"
 #: Remaining non-git scratchpad entries reclaimed from an unprotected
 #: non-delegated session idle >= 30 d (transcript stays intact).
@@ -3397,18 +3396,18 @@ def _content_guard(
         return _ContentGuard("no activity clock", None)
     if fresh >= cutoff:
         settled_cutoff = now - SETTLED_SUBAGENT_SCRATCHPAD_MAX_AGE_HOURS * 3600.0
-        if not allow_settled_6h or fresh > settled_cutoff:
+        if not allow_settled_6h or fresh >= settled_cutoff:
             return _ContentGuard("inside the retention window", fresh)
     return _ContentGuard(None, fresh)
 
 
 def _plan_settled_subagent_pad(session_dir: Path, *, now: float) -> _PadPlan | None:
-    """Plan scratchpad entry reclaim for a 6 h+ idle, settled, unprotected subagent.
+    """Plan scratchpad entry reclaim for a 1 h+ idle, settled, unprotected subagent.
 
     Preserves the session's ``transcript.jsonl``, metadata, and empty
     ``scratchpad/`` root so ``hub peek``/``resume`` keep working until the 24 h
     full session reap. Refuses if the pad or session root is itself a git tree,
-    if any entry inside ``scratchpad/`` was edited within 6 h (with future-mtime
+    if any entry inside ``scratchpad/`` was edited within 1 h (with future-mtime
     clamping), if the strict scan hits the entry cap or an unreadable entry, or
     if :func:`scratchpad_git_hazard` reports unsaved git work.
 
@@ -4075,7 +4074,7 @@ def _reclaim_pad_content(
     in_settled_window = guard.activity is not None and guard.activity >= cutoff
     settled_age_met = (
         guard.activity is not None
-        and (now - guard.activity) >= SETTLED_SUBAGENT_SCRATCHPAD_MAX_AGE_HOURS * 3600.0
+        and (now - guard.activity) > SETTLED_SUBAGENT_SCRATCHPAD_MAX_AGE_HOURS * 3600.0
     )
     use_settled_plan = in_settled_window or (
         allow_settled_past_cutoff and settled_eligible and settled_age_met

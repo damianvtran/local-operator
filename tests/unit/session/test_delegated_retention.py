@@ -4242,13 +4242,15 @@ def test_default_24h_policy_reaps_30h_subagent_and_keeps_12h_record(root: Path) 
     assert (root / "sessions" / "sub12h").is_dir()
 
 
-def test_settled_unpaused_subagent_reclaims_scratchpad_at_6h_keeping_transcript(
+def test_settled_unpaused_subagent_reclaims_scratchpad_at_1h_keeping_transcript(
     root: Path,
 ) -> None:
-    """6h idle settled unpaused non-git subagent reclaims scratchpad while keeping transcript."""
+    """1h+ idle settled unpaused non-git subagent reclaims scratchpad while keeping transcript."""
+    assert dr.SETTLED_SUBAGENT_SCRATCHPAD_MAX_AGE_HOURS == 1
+    assert dr.SETTLED_SUBAGENT_PAD_RECENT_REASON == "pad edited within 1h"
     # Settled parent (child record has numeric settled_at and paused=False).
-    parent = _mk(root, "parent", origin=None, age_h=8)
-    sub = _mk(root, "settled8h", age_h=8)
+    parent = _mk(root, "parent", origin=None, age_h=2)
+    sub = _mk(root, "settled2h", age_h=2)
     (parent / dr.ROSTER_NAME).write_text(
         json.dumps(
             {
@@ -4256,7 +4258,7 @@ def test_settled_unpaused_subagent_reclaims_scratchpad_at_6h_keeping_transcript(
                 "records": [
                     {
                         "session_dir": str(sub),
-                        "settled_at": NOW - 8 * HOUR,
+                        "settled_at": NOW - 2 * HOUR,
                         "paused": False,
                     }
                 ],
@@ -4271,7 +4273,7 @@ def test_settled_unpaused_subagent_reclaims_scratchpad_at_6h_keeping_transcript(
     subdir.mkdir()
     (subdir / "data.bin").write_bytes(b"abc" * 100)
     for p in (artifact, subdir / "data.bin", subdir, pad):
-        _age(p, NOW - 8 * HOUR)
+        _age(p, NOW - 2 * HOUR)
 
     result = _pass(root, idle=False, now=NOW, policy=lambda: CleanupPolicy())
     assert result.removed == [], "record must stay until 24h for hub peek/resume"
@@ -4279,7 +4281,7 @@ def test_settled_unpaused_subagent_reclaims_scratchpad_at_6h_keeping_transcript(
     assert pad.is_dir() and list(pad.iterdir()) == [], "scratchpad entries must be reclaimed"
     assert len(result.content) == 1
     row = result.content[0]
-    assert row.session == "settled8h"
+    assert row.session == "settled2h"
     assert row.policy == dr.DELEGATED_SCRATCHPAD_POLICY
     assert row.classes == (dr.CONTENT_CLASS_SETTLED_SCRATCHPAD,)
     assert row.manifest and Path(row.manifest).is_file()
@@ -4288,17 +4290,17 @@ def test_settled_unpaused_subagent_reclaims_scratchpad_at_6h_keeping_transcript(
         for line in (root / "sessions" / CLEANUP_LOG_NAME).read_text().splitlines()
         if line.strip()
     ]
-    assert any(r["session"] == "settled8h" and r["phase"] == "planned" for r in log_rows)
-    assert any(r["session"] == "settled8h" and r["phase"] == "completed" for r in log_rows)
+    assert any(r["session"] == "settled2h" and r["phase"] == "planned" for r in log_rows)
+    assert any(r["session"] == "settled2h" and r["phase"] == "completed" for r in log_rows)
 
 
-def test_6h_settled_subagent_scratchpad_reclaim_respects_all_guards(root: Path) -> None:
-    """Paused, in-flight, <6h, fresh-pad, git-hazard, and project-linked subagents keep pads."""
+def test_1h_settled_subagent_scratchpad_reclaim_respects_all_guards(root: Path) -> None:
+    """Paused, in-flight, <1h, fresh-pad, git-hazard, and project-linked subagents keep pads."""
     parent = _mk(root, "parent", origin=None, age_h=2)
 
     paused_sub = _mk(root, "paused8h", age_h=8)
     inflight_sub = _mk(root, "inflight8h", age_h=8)
-    young_sub = _mk(root, "young4h", age_h=4)
+    young_sub = _mk(root, "young30m", age_h=0.5)
     fresh_pad_sub = _mk(root, "freshpad8h", age_h=8)
     dirty_sub = _mk(root, "dirty8h", age_h=8)
     proj_sub = _mk(root, "proj8h", age_h=8)
@@ -4329,7 +4331,7 @@ def test_6h_settled_subagent_scratchpad_reclaim_respects_all_guards(root: Path) 
         pad.mkdir()
         f = pad / "keep.txt"
         f.write_text("keep\n")
-        stamp = NOW - 3 * HOUR if sub is fresh_pad_sub else NOW - 8 * HOUR
+        stamp = NOW - 0.5 * HOUR if sub is fresh_pad_sub else NOW - 8 * HOUR
         _age(f, stamp)
         _age(pad, stamp)
 
@@ -4348,6 +4350,10 @@ def test_6h_settled_subagent_scratchpad_reclaim_respects_all_guards(root: Path) 
     for sub in (paused_sub, inflight_sub, young_sub, fresh_pad_sub, proj_sub):
         assert (sub / "scratchpad" / "keep.txt").is_file(), f"{sub.name} pad must stay"
     assert (dirty_sub / "scratchpad" / "repo" / "wip.txt").is_file()
+    assert any(
+        sid == "freshpad8h" and dr.SETTLED_SUBAGENT_PAD_RECENT_REASON in reason
+        for sid, reason in result.content_kept
+    )
 
 
 def _seed_recent_parents(root: Path, count: int = 10) -> None:

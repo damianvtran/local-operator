@@ -2206,3 +2206,82 @@ def test_library_store_enables_incremental_auto_vacuum_and_maintains_freelist(
     with legacy_store.read() as conn:
         assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
         assert conn.execute("PRAGMA freelist_count").fetchone()[0] == 0
+
+
+def test_maintain_vacuum_truncates_wal_after_vacuum_and_incremental_vacuum(
+    tmp_path, monkeypatch
+) -> None:
+    """maintain_vacuum runs PRAGMA wal_checkpoint(TRUNCATE) after both incremental_vacuum
+    and full VACUUM when library.sqlite3 is in WAL mode."""
+    import shutil
+    from collections import namedtuple
+
+    DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: DiskUsage(10**11, 10**9, 10 * 1024**3))
+
+    # 1. Incremental vacuum in WAL mode shrinks -wal to 0 bytes.
+    inc_base = tmp_path / "inc_cfg"
+    inc_base.mkdir()
+    root = config_root(monkeypatch, inc_base)
+    store = LibraryStore(root)
+    assert store.ensure_schema() is True
+    wal_path = Path(f"{store.path}-wal")
+
+    # Keep a helper connection open in WAL mode with autocheckpoint disabled so
+    # -wal stays populated right up until maintain_vacuum() runs.
+    writer = sqlite3.connect(store.path)
+    try:
+        assert writer.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.executemany(
+            "INSERT INTO idx_state(key, value) VALUES(?, ?)",
+            [(f"wal_k_{i}", "v" * 2048) for i in range(150)],
+        )
+        writer.commit()
+        writer.execute("DELETE FROM idx_state WHERE key LIKE 'wal_k_%'")
+        writer.commit()
+        assert wal_path.exists() and wal_path.stat().st_size > 0
+
+        assert store.maintain_vacuum() == "incremental_vacuum"
+        assert (not wal_path.exists()) or wal_path.stat().st_size == 0
+    finally:
+        writer.close()
+
+    # 2. Full VACUUM conversion on legacy auto_vacuum=0 DB in WAL mode shrinks -wal to 0.
+    legacy_root = tmp_path / "leg_wal_cfg"
+    legacy_root.mkdir()
+    legacy_db = legacy_root / "library" / "library.sqlite3"
+    legacy_db.parent.mkdir(parents=True)
+    legacy_wal = Path(f"{legacy_db}-wal")
+
+    raw = sqlite3.connect(legacy_db)
+    raw.execute("PRAGMA auto_vacuum=NONE")
+    raw.execute("PRAGMA journal_mode=WAL")
+    raw.execute("PRAGMA wal_autocheckpoint=0")
+    raw.execute("CREATE TABLE seed_blob(id INTEGER PRIMARY KEY, body TEXT)")
+    raw.executemany("INSERT INTO seed_blob(body) VALUES(?)", [("y" * 2048,) for _ in range(120)])
+    raw.commit()
+    raw.execute("DELETE FROM seed_blob")
+    raw.commit()
+    raw.close()
+
+    legacy_store = LibraryStore(legacy_root)
+    assert legacy_store.ensure_schema() is True
+    # Ensure WAL is non-empty before VACUUM.
+    holder = sqlite3.connect(legacy_db)
+    try:
+        holder.execute("PRAGMA wal_autocheckpoint=0")
+        holder.execute("INSERT INTO seed_blob(body) VALUES(?)", ("z" * 4096,))
+        holder.commit()
+        holder.execute("DELETE FROM seed_blob")
+        holder.commit()
+        assert legacy_wal.exists() and legacy_wal.stat().st_size > 0
+        assert (
+            legacy_store.maintain_vacuum(
+                full_vacuum_min_freelist_bytes=1, full_vacuum_min_freelist_ratio=0.01
+            )
+            == "vacuum"
+        )
+        assert (not legacy_wal.exists()) or legacy_wal.stat().st_size == 0
+    finally:
+        holder.close()

@@ -834,11 +834,12 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
     ),
     # ---- the transcript compression pass's STORE-LEVEL names ----
     "local_operator/session/compression.py": (
-        4,
+        5,
         "``COMPRESSION_LOG_NAME`` ('.compression-log.jsonl'), ``LAST_COMPRESSION_NAME`` "
         "('last-compression.json'), and ``SWEEP_STATE_NAME`` ('.compression-sweep-state.json') "
-        "live at the ``sessions/`` ROOT, and ``SWEEP_LOCK_NAME`` ('.compression-sweep.lock') "
-        "lives at the config root beside the delegated sweep lock — none of the four is ever "
+        "live at the ``sessions/`` ROOT, ``SWEEP_LOCK_NAME`` ('.compression-sweep.lock') "
+        "lives at the config root beside the delegated sweep lock, and ``FOLD_CHECKED_NAME`` "
+        "('.fold-checked.json') lives under ``<config>/cache/`` — none of the five is ever "
         "written inside a session directory, so none is a copy-set entry. The module's "
         "per-session path-shaped sidecars ARE session entries and are classified in "
         "``sync.EXCLUDED_ENTRIES``: ``LOCK_NAME`` (the per-device writer lock), "

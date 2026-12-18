@@ -1893,3 +1893,65 @@ def test_legacy_analytics_db_converts_to_incremental_vacuum_with_headroom_guard(
     conn.commit()
     assert store._reclaim_freelist(conn) == "vacuum"
     store.close()
+
+
+def test_reclaim_freelist_truncates_wal_after_vacuum_and_when_oversized(tmp_path, monkeypatch):
+    """_reclaim_freelist truncates the -wal file after VACUUM, incremental_vacuum, and when
+    -wal exceeds _WAL_TRUNCATE_THRESHOLD_BYTES even with freelist_count == 0."""
+    import shutil
+    from collections import namedtuple
+
+    import local_operator.analytics.store as analytics_store_mod
+
+    db_path = tmp_path / "wal_reclaim.db"
+    wal_path = tmp_path / "wal_reclaim.db-wal"
+    store = AnalyticsStore(db_path)
+    conn = store._connect()
+    assert conn is not None
+    assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+
+    DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: DiskUsage(10**11, 10**9, 10 * 1024**3))
+
+    now_ms = int(datetime(2026, 6, 15, 12, 0).timestamp() * 1000)
+    old_ms = now_ms - 45 * 86_400_000
+
+    # 1. Post-incremental_vacuum WAL truncation.
+    conn.execute("PRAGMA wal_autocheckpoint=0")
+    store.record_batch([_snap(session_id=f"inc-{i}", ts_ms=old_ms + i) for i in range(300)])
+    conn.execute("DELETE FROM calls WHERE ts_ms < ?", (now_ms,))
+    conn.commit()
+    assert wal_path.exists() and wal_path.stat().st_size > 0
+    assert store._reclaim_freelist(conn) == "incremental_vacuum"
+    assert (not wal_path.exists()) or wal_path.stat().st_size == 0
+
+    # 2. Post-VACUUM WAL truncation.
+    monkeypatch.setattr(analytics_store_mod, "_FULL_VACUUM_MIN_FREELIST_BYTES", 1)
+    monkeypatch.setattr(analytics_store_mod, "_FULL_VACUUM_MIN_FREELIST_RATIO", 0.01)
+    store.record_batch([_snap(session_id=f"vac-{i}", ts_ms=old_ms + i) for i in range(300)])
+    conn.execute("DELETE FROM calls WHERE ts_ms < ?", (now_ms,))
+    conn.commit()
+    assert wal_path.exists() and wal_path.stat().st_size > 0
+    assert store._reclaim_freelist(conn) == "vacuum"
+    assert (not wal_path.exists()) or wal_path.stat().st_size == 0
+
+    # 3. Lingering oversized -wal with freelist_count == 0 -> wal_checkpoint(TRUNCATE).
+    monkeypatch.setattr(analytics_store_mod, "_WAL_TRUNCATE_THRESHOLD_BYTES", 1024)
+    store.record_batch([_snap(session_id=f"live-{i}", ts_ms=now_ms - i) for i in range(200)])
+    assert conn.execute("PRAGMA freelist_count").fetchone()[0] == 0
+    assert wal_path.exists() and wal_path.stat().st_size > 1024
+    assert store._reclaim_freelist(conn) == "wal_checkpoint"
+    assert (not wal_path.exists()) or wal_path.stat().st_size == 0
+
+    # 4. Concurrent pinning reader must not make prune() raise.
+    store.record_batch([_snap(session_id=f"busy-{i}", ts_ms=now_ms - i) for i in range(50)])
+    reader = sqlite3.connect(db_path, isolation_level=None)
+    try:
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM calls").fetchone()
+        conn.execute("PRAGMA busy_timeout=50")
+        assert store.prune(now_ms=now_ms) == 0
+    finally:
+        reader.execute("ROLLBACK")
+        reader.close()
+    store.close()

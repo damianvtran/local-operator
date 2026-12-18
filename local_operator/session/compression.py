@@ -263,6 +263,12 @@ __all__ = [
     "DEFAULT_AFTER_DAYS",
     "DEFAULT_BUDGET_S",
     "DEFAULT_ENABLED",
+    "FOLD_CHECKED_MAX_ENTRIES",
+    "FOLD_CHECKED_NAME",
+    "FOLD_DEFAULT_BUDGET_S",
+    "FOLD_MIN_BYTES",
+    "FOLD_MIN_SAVED_BYTES",
+    "FOLD_MIN_SAVED_RATIO",
     "LAST_COMPRESSION_NAME",
     "LOCK_NAME",
     "MAX_AFTER_DAYS",
@@ -275,6 +281,8 @@ __all__ = [
     "QUARANTINE_NAME",
     "SEEKABLE_FRAME_TARGET_BYTES",
     "SeekableTranscriptFile",
+    "TranscriptMaintenanceResult",
+    "UPGRADE_DEFAULT_BUDGET_S",
     "WRITER_LOCK_WAIT_S",
     "WRITER_WAIT_POLL_S",
     "acquire_writer",
@@ -283,6 +291,7 @@ __all__ = [
     "compact_bloated_rosters",
     "compress_from_config",
     "compress_session",
+    "fold_bloated_transcripts",
     "has_transcript",
     "iter_lines",
     "live_policy_provider",
@@ -302,6 +311,7 @@ __all__ = [
     "transcript_for_read",
     "transcript_source",
     "unreadable_archive_error",
+    "upgrade_legacy_archives",
     "write_last_compression",
     "write_listing_preview",
 ]
@@ -461,6 +471,19 @@ SWEEP_BUDGET_S = 30.0
 ROSTER_COMPACT_MIN_BYTES = 64 * 1024
 ROSTER_COMPACT_BUDGET_S = 5.0
 ROSTER_COMPACT_MAX_FILES = 200
+
+#: In-place folding bounds for unlocked bloated plain ``transcript.jsonl`` files
+#: and legacy single-frame ``.zst`` upgrade bounds.
+FOLD_MIN_BYTES = 32 * 1024 * 1024
+FOLD_MIN_SAVED_BYTES = 4 * 1024 * 1024
+FOLD_MIN_SAVED_RATIO = 0.15
+FOLD_DEFAULT_BUDGET_S = 20.0
+#: Cache of ``(st_ino, st_size, st_mtime_ns)`` stamps under ``<config_dir>/cache/``
+#: so already-folded or unshrinkable large transcripts skip in O(1) stat on
+#: subsequent hourly sweeps without re-reading hundreds of megabytes.
+FOLD_CHECKED_NAME = ".fold-checked.json"
+FOLD_CHECKED_MAX_ENTRIES = 2000
+UPGRADE_DEFAULT_BUDGET_S = 15.0
 
 #: The startup pass's wall-clock budget. The store maintenance sequence runs
 #: after the first frame and must not hold a launch hostage: this pass stops
@@ -2459,6 +2482,30 @@ class Outcome:
 
 
 @dataclass
+class TranscriptMaintenanceResult:
+    """Summary of one in-place fold or legacy-archive upgrade maintenance pass."""
+
+    scanned: int = 0
+    updated: list[Outcome] = field(default_factory=list)
+    skipped: int = 0
+    errors: int = 0
+    bytes_before: int = 0
+    bytes_after: int = 0
+    elapsed_s: float = 0.0
+    dry_run: bool = False
+    budget_exhausted: bool = False
+    stopped: bool = False
+
+    @property
+    def count(self) -> int:
+        return len(self.updated)
+
+    @property
+    def bytes_saved(self) -> int:
+        return max(0, self.bytes_before - self.bytes_after)
+
+
+@dataclass
 class CompressionResult:
     """One pass, with enough detail for a dry run and for an audit row."""
 
@@ -2466,6 +2513,10 @@ class CompressionResult:
     #: Directories that are candidates and NOT guarded (dry run rows).
     candidates: list[Outcome] = field(default_factory=list)
     compressed: list[Outcome] = field(default_factory=list)
+    #: Unlocked bloated plain transcripts folded in place during this pass.
+    folded: list[Outcome] = field(default_factory=list)
+    #: Legacy single-frame ``.zst`` archives upgraded to folded seekable ``.zst``.
+    upgraded: list[Outcome] = field(default_factory=list)
     #: Every per-session skip this pass decided, in scan order.
     skipped_rows: list[Outcome] = field(default_factory=list)
     skipped_by_reason: dict[str, int] = field(default_factory=dict)
@@ -3239,6 +3290,638 @@ def _keep_reason(
     return None
 
 
+def _plain_transcript_mtime(directory: Path) -> float | None:
+    """Return ``transcript.jsonl``'s ``st_mtime`` (regular file only), or ``None``.
+
+    Compression's idle clock reads ONLY ``transcript.jsonl`` rather than
+    ``retention.session_activity`` (which also folds in ``inbox.jsonl``):
+    archiving ``transcript.jsonl`` never touches ``inbox.jsonl`` or
+    ``memory-session.jsonl``, so background mail arriving for an otherwise idle
+    session must not indefinitely prevent compressing its transcript. Every
+    active-writer guard in :func:`_keep_reason` still protects live sessions.
+    """
+    try:
+        st = os.stat(os.fspath(plain_path(directory)))
+    except OSError:
+        return None
+    if not _stat.S_ISREG(st.st_mode):
+        return None
+    return float(st.st_mtime)
+
+
+def _fold_checked_path(config_dir: Path) -> Path:
+    return Path(config_dir) / "cache" / FOLD_CHECKED_NAME
+
+
+def _load_fold_checked(config_dir: Path) -> dict[str, list[int]]:
+    raw = _read_json(_fold_checked_path(config_dir))
+    if not isinstance(raw, dict):
+        return {}
+    cleaned: dict[str, list[int]] = {}
+    for key, val in raw.items():
+        if (
+            isinstance(key, str)
+            and isinstance(val, list)
+            and len(val) >= 3
+            and all(isinstance(item, int) and not isinstance(item, bool) for item in val[:3])
+        ):
+            checked_at = (
+                int(val[3])
+                if len(val) >= 4 and isinstance(val[3], int) and not isinstance(val[3], bool)
+                else 0
+            )
+            cleaned[key] = [int(val[0]), int(val[1]), int(val[2]), checked_at]
+    return cleaned
+
+
+def _save_fold_checked(config_dir: Path, entries: dict[str, list[int]]) -> None:
+    path = _fold_checked_path(config_dir)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
+    if len(entries) > FOLD_CHECKED_MAX_ENTRIES:
+        ordered = sorted(
+            entries.items(),
+            key=lambda item: (item[1][3] if len(item[1]) >= 4 else 0, item[0]),
+            reverse=True,
+        )
+        entries = dict(ordered[:FOLD_CHECKED_MAX_ENTRIES])
+    _write_json_atomic(path, entries)
+
+
+def _fold_stamp_matches(entries: dict[str, list[int]], name: str, st: os.stat_result) -> bool:
+    recorded = entries.get(name)
+    if not recorded or len(recorded) < 3:
+        return False
+    return recorded[0] == st.st_ino and recorded[1] == st.st_size and recorded[2] == st.st_mtime_ns
+
+
+def fold_bloated_transcripts(
+    config_dir: Path,
+    *,
+    min_bytes: int = FOLD_MIN_BYTES,
+    min_saved_bytes: int = FOLD_MIN_SAVED_BYTES,
+    min_saved_ratio: float = FOLD_MIN_SAVED_RATIO,
+    live_dir: Path | None = None,
+    now: float | None = None,
+    budget_s: float = FOLD_DEFAULT_BUDGET_S,
+    should_stop: Callable[[], bool] | None = None,
+    dry_run: bool = False,
+    actor: str = "maintenance",
+    _live_runtimes: set[str] | None = None,
+) -> TranscriptMaintenanceResult:
+    """Safely fold unlocked bloated plain ``transcript.jsonl`` files in place.
+
+    Scans uncompressed ``transcript.jsonl`` files ``>= min_bytes`` (default
+    32 MiB), largest first, skipping any session protected by
+    :func:`_keep_reason` or carrying an operator hold (held sessions stay 100%
+    lossless). Uses ``<config_dir>/cache/.fold-checked.json`` to skip
+    previously checked ``(st_ino, st_size, st_mtime_ns)`` stamps in O(1) stat on
+    subsequent hourly sweeps.
+
+    Folding applies :func:`local_operator.session.transcript.fold_transcript_file_lines`
+    under the exclusive writer lock, replaces ``transcript.jsonl`` atomically
+    only when savings meet both ``min_saved_bytes`` and ``min_saved_ratio``,
+    preserves ``(st_atime_ns, st_mtime_ns)`` so session idle age never shifts,
+    invalidates offset-dependent plain caches, and appends an ``action="fold"``
+    receipt to ``.compression-log.jsonl``.
+    """
+    config_dir = Path(config_dir)
+    sessions_dir = config_dir / "sessions"
+    result = TranscriptMaintenanceResult(dry_run=dry_run)
+    started = time.monotonic()
+    if not sessions_dir.is_dir():
+        result.elapsed_s = time.monotonic() - started
+        return result
+
+    moment = now if now is not None else time.time()
+    deadline = float("inf") if dry_run else started + max(0.0, float(budget_s))
+
+    if _live_runtimes is not None:
+        live_runtimes = _live_runtimes
+    else:
+        try:
+            live_runtimes = _active_runtime_sessions(config_dir)
+        except Exception as exc:  # noqa: BLE001 — fail closed when live runtimes unreadable
+            logger.warning("transcript fold: cannot read live runtimes: %s", exc)
+            result.errors += 1
+            result.elapsed_s = time.monotonic() - started
+            return result
+
+    try:
+        with os.scandir(sessions_dir) as scan:
+            dir_entries = [
+                entry
+                for entry in scan
+                if not entry.name.startswith(".") and entry.is_dir(follow_symlinks=False)
+            ]
+    except OSError as exc:
+        logger.warning("transcript fold: cannot scan %s: %s", sessions_dir, exc)
+        result.errors += 1
+        result.elapsed_s = time.monotonic() - started
+        return result
+
+    candidates: list[tuple[int, str, Path, os.stat_result]] = []
+    for entry in dir_entries:
+        directory = Path(entry.path)
+        plain = plain_path(directory)
+        try:
+            st = os.lstat(os.fspath(plain))
+        except OSError:
+            continue
+        if not _stat.S_ISREG(st.st_mode) or st.st_size < min_bytes:
+            continue
+        candidates.append((st.st_size, entry.name, directory, st))
+    # Largest first, then name for deterministic budget cuts.
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    result.scanned = len(candidates)
+    if not candidates:
+        result.elapsed_s = time.monotonic() - started
+        return result
+
+    checked_cache = _load_fold_checked(config_dir)
+    checked_dirty = False
+
+    from local_operator.session.transcript import fold_transcript_file_lines
+
+    try:
+        for _size_hint, name, directory, scan_st in candidates:
+            if should_stop is not None and should_stop():
+                result.stopped = True
+                break
+            if not dry_run and time.monotonic() > deadline:
+                result.budget_exhausted = True
+                break
+            if _fold_stamp_matches(checked_cache, name, scan_st):
+                result.skipped += 1
+                continue
+            reason = _keep_reason(
+                directory,
+                config_dir,
+                moment,
+                live_dir=live_dir,
+                live_runtimes=live_runtimes,
+            )
+            if reason is not None:
+                result.skipped += 1
+                continue
+            if _is_session_held(directory):
+                result.skipped += 1
+                continue
+
+            plain = plain_path(directory)
+            item_started = time.monotonic()
+
+            if dry_run:
+                try:
+                    did_fold, line_stream = fold_transcript_file_lines(plain, lossless=False)
+                except Exception as exc:  # noqa: BLE001 - fail soft on malformed/unreadable
+                    logger.warning("transcript fold: dry-run fold failed for %s: %s", name, exc)
+                    result.errors += 1
+                    continue
+                if not did_fold or line_stream is None:
+                    result.skipped += 1
+                    continue
+                after_size = sum(len(chunk) for chunk in line_stream if chunk)
+                saved = scan_st.st_size - after_size
+                if (
+                    after_size <= 0
+                    or saved < min_saved_bytes
+                    or scan_st.st_size <= 0
+                    or (saved / scan_st.st_size) < min_saved_ratio
+                ):
+                    result.skipped += 1
+                    continue
+                result.updated.append(
+                    Outcome(
+                        name,
+                        "candidate",
+                        "",
+                        bytes_before=scan_st.st_size,
+                        bytes_after=after_size,
+                        codec="plain",
+                        elapsed_s=time.monotonic() - item_started,
+                    )
+                )
+                result.bytes_before += scan_st.st_size
+                result.bytes_after += after_size
+                continue
+
+            _settle_deferred_releases()
+            if writer_holders(directory) > 0:
+                result.skipped += 1
+                continue
+            lock_fd = _try_acquire_lock(directory)
+            if lock_fd is None:
+                result.skipped += 1
+                continue
+            try:
+                # Re-verify hold + stat under the exclusive writer lock.
+                if _is_session_held(directory):
+                    result.skipped += 1
+                    continue
+                try:
+                    st0 = os.lstat(os.fspath(plain))
+                except OSError:
+                    result.skipped += 1
+                    continue
+                if not _stat.S_ISREG(st0.st_mode) or st0.st_size < min_bytes:
+                    result.skipped += 1
+                    continue
+                if _fold_stamp_matches(checked_cache, name, st0):
+                    result.skipped += 1
+                    continue
+                sig0 = journal_file_stamp(st0)
+                times0 = (st0.st_atime_ns, st0.st_mtime_ns)
+                try:
+                    did_fold, line_stream = fold_transcript_file_lines(plain, lossless=False)
+                except Exception as exc:  # noqa: BLE001 — never abort pass on one file
+                    logger.warning("transcript fold: fold failed for %s: %s", name, exc)
+                    result.errors += 1
+                    continue
+                if not did_fold or line_stream is None:
+                    checked_cache[name] = [st0.st_ino, st0.st_size, st0.st_mtime_ns, int(moment)]
+                    checked_dirty = True
+                    result.skipped += 1
+                    continue
+
+                tmp = directory / (
+                    f".{PLAIN_FILENAME}.{os.getpid()}.{secrets.token_hex(4)}.fold.tmp"
+                )
+                try:
+                    fd = _reserve_fd(tmp)
+                except OSError as exc:
+                    logger.error("transcript fold: cannot create tmp for %s: %s", name, exc)
+                    result.errors += 1
+                    continue
+                published = False
+                try:
+                    after_size = 0
+                    with os.fdopen(fd, "wb") as sink:
+                        for chunk in line_stream:
+                            if chunk:
+                                sink.write(chunk)
+                                after_size += len(chunk)
+                        sink.flush()
+                        _fsync_fd(sink.fileno())
+                    saved = st0.st_size - after_size
+                    if (
+                        after_size <= 0
+                        or saved < min_saved_bytes
+                        or st0.st_size <= 0
+                        or (saved / st0.st_size) < min_saved_ratio
+                    ):
+                        checked_cache[name] = [
+                            st0.st_ino,
+                            st0.st_size,
+                            st0.st_mtime_ns,
+                            int(moment),
+                        ]
+                        checked_dirty = True
+                        result.skipped += 1
+                        continue
+                    os.utime(tmp, ns=times0)
+                    if _stat_sig(plain) != sig0:
+                        result.skipped += 1
+                        continue
+                    _publish(tmp, plain)
+                    published = True
+                except OSError as exc:
+                    logger.error("transcript fold: write/publish failed for %s: %s", name, exc)
+                    result.errors += 1
+                    continue
+                finally:
+                    if not published:
+                        _unlink_file(tmp)
+
+                _fsync_dir(directory)
+                anchor = directory / TAIL_ANCHOR_NAME
+                try:
+                    if anchor.is_file():
+                        _unlink_file(anchor)
+                except OSError:
+                    pass
+                try:
+                    _drop_plain_caches(directory, folded=True)
+                except Exception as exc:  # noqa: BLE001 — cache cleanup is advisory
+                    logger.warning("transcript fold: cache cleanup failed for %s: %s", name, exc)
+                try:
+                    new_st = os.lstat(os.fspath(plain))
+                    checked_cache[name] = [
+                        new_st.st_ino,
+                        new_st.st_size,
+                        new_st.st_mtime_ns,
+                        int(moment),
+                    ]
+                    checked_dirty = True
+                except OSError:
+                    pass
+                outcome = Outcome(
+                    name,
+                    "folded",
+                    "",
+                    bytes_before=st0.st_size,
+                    bytes_after=after_size,
+                    codec="plain",
+                    elapsed_s=time.monotonic() - item_started,
+                )
+                result.updated.append(outcome)
+                result.bytes_before += st0.st_size
+                result.bytes_after += after_size
+                _append_log(
+                    sessions_dir,
+                    {
+                        "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                        "action": "fold",
+                        "session": name,
+                        "codec": "plain",
+                        "bytes_before": st0.st_size,
+                        "bytes_after": after_size,
+                        "actor": actor,
+                        "pid": os.getpid(),
+                    },
+                )
+            finally:
+                _release_lock_fd(lock_fd)
+    finally:
+        if checked_dirty and not dry_run:
+            _save_fold_checked(config_dir, checked_cache)
+
+    result.elapsed_s = time.monotonic() - started
+    return result
+
+
+def upgrade_legacy_archives(
+    config_dir: Path,
+    *,
+    live_dir: Path | None = None,
+    now: float | None = None,
+    budget_s: float = UPGRADE_DEFAULT_BUDGET_S,
+    should_stop: Callable[[], bool] | None = None,
+    dry_run: bool = False,
+    actor: str = "maintenance",
+    _live_runtimes: set[str] | None = None,
+) -> TranscriptMaintenanceResult:
+    """Upgrade legacy single-frame ``transcript.jsonl.zst`` files to seekable folded ``.zst``.
+
+    Only runs when :func:`available_codec` is ``"zstd"`` (Python 3.14+ stdlib
+    zstd writer). Scans ``transcript.jsonl.zst`` files largest first, skipping
+    already-seekable archives in O(1) via :meth:`SeekableTranscriptFile.try_open`
+    and any session protected by :func:`_keep_reason`. Held sessions upgrade
+    100% losslessly (skipping folding); unheld sessions fold pre-compaction
+    bloat before writing multi-frame seekable zstd, verify both full-stream
+    digest and seek table, preserve ``(st_atime_ns, st_mtime_ns)``, publish
+    atomically, drop stale decompressed caches, and log ``action="upgrade_seekable"``.
+    """
+    config_dir = Path(config_dir)
+    sessions_dir = config_dir / "sessions"
+    result = TranscriptMaintenanceResult(dry_run=dry_run)
+    started = time.monotonic()
+    if available_codec() != "zstd":
+        result.elapsed_s = time.monotonic() - started
+        return result
+    if not sessions_dir.is_dir():
+        result.elapsed_s = time.monotonic() - started
+        return result
+
+    moment = now if now is not None else time.time()
+    deadline = float("inf") if dry_run else started + max(0.0, float(budget_s))
+
+    if _live_runtimes is not None:
+        live_runtimes = _live_runtimes
+    else:
+        try:
+            live_runtimes = _active_runtime_sessions(config_dir)
+        except Exception as exc:  # noqa: BLE001 — fail closed when live runtimes unreadable
+            logger.warning("transcript archive upgrade: cannot read live runtimes: %s", exc)
+            result.errors += 1
+            result.elapsed_s = time.monotonic() - started
+            return result
+
+    zst_name = PLAIN_FILENAME + ARCHIVE_SUFFIXES["zstd"]
+    try:
+        with os.scandir(sessions_dir) as scan:
+            dir_entries = [
+                entry
+                for entry in scan
+                if not entry.name.startswith(".") and entry.is_dir(follow_symlinks=False)
+            ]
+    except OSError as exc:
+        logger.warning("transcript archive upgrade: cannot scan %s: %s", sessions_dir, exc)
+        result.errors += 1
+        result.elapsed_s = time.monotonic() - started
+        return result
+
+    candidates: list[tuple[int, str, Path, Path]] = []
+    for entry in dir_entries:
+        directory = Path(entry.path)
+        zst_path = directory / zst_name
+        try:
+            st = os.lstat(os.fspath(zst_path))
+        except OSError:
+            continue
+        if not _stat.S_ISREG(st.st_mode):
+            continue
+        try:
+            if plain_path(directory).exists():
+                continue
+        except OSError:
+            continue
+        candidates.append((st.st_size, entry.name, directory, zst_path))
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    result.scanned = len(candidates)
+    if not candidates:
+        result.elapsed_s = time.monotonic() - started
+        return result
+
+    from local_operator.session.transcript import fold_transcript_file_lines
+
+    for size_hint, name, directory, zst_path in candidates:
+        if should_stop is not None and should_stop():
+            result.stopped = True
+            break
+        if not dry_run and time.monotonic() > deadline:
+            result.budget_exhausted = True
+            break
+        # O(1) 9-byte tail check: skip already-seekable archives without locking.
+        try:
+            opened = SeekableTranscriptFile.try_open(zst_path)
+        except ArchiveUnavailable:
+            result.skipped += 1
+            continue
+        if opened is not None:
+            seekable_fh, _st = opened
+            seekable_fh.close()
+            result.skipped += 1
+            continue
+
+        reason = _keep_reason(
+            directory,
+            config_dir,
+            moment,
+            live_dir=live_dir,
+            live_runtimes=live_runtimes,
+        )
+        if reason is not None:
+            result.skipped += 1
+            continue
+
+        item_started = time.monotonic()
+        if dry_run:
+            result.updated.append(
+                Outcome(
+                    name,
+                    "candidate",
+                    "",
+                    bytes_before=size_hint,
+                    codec="zstd",
+                    elapsed_s=time.monotonic() - item_started,
+                )
+            )
+            result.bytes_before += size_hint
+            continue
+
+        _settle_deferred_releases()
+        if writer_holders(directory) > 0:
+            result.skipped += 1
+            continue
+        lock_fd = _try_acquire_lock(directory)
+        if lock_fd is None:
+            result.skipped += 1
+            continue
+        try:
+            try:
+                if plain_path(directory).exists():
+                    result.skipped += 1
+                    continue
+                st0 = os.lstat(os.fspath(zst_path))
+            except OSError:
+                result.skipped += 1
+                continue
+            if not _stat.S_ISREG(st0.st_mode):
+                result.skipped += 1
+                continue
+            # Re-verify non-seekable under lock in case a sibling upgraded it.
+            try:
+                opened = SeekableTranscriptFile.try_open(zst_path)
+            except ArchiveUnavailable:
+                result.skipped += 1
+                continue
+            if opened is not None:
+                seekable_fh, _st = opened
+                seekable_fh.close()
+                result.skipped += 1
+                continue
+
+            # Guard disk space for large archives before full temp decompression.
+            if st0.st_size >= 1024 * 1024:
+                needed = st0.st_size * CACHE_EXPANSION_ESTIMATE + CACHE_FREE_RESERVE_BYTES
+                if _free_bytes(directory) < needed:
+                    result.skipped += 1
+                    continue
+
+            sig0 = journal_file_stamp(st0)
+            times0 = (st0.st_atime_ns, st0.st_mtime_ns)
+            lossless = _is_session_held(directory)
+
+            tag = f"{os.getpid()}.{secrets.token_hex(4)}"
+            raw_tmp = directory / f".{PLAIN_FILENAME}.{tag}.upgrade-raw.tmp"
+            zst_tmp = directory / f".{PLAIN_FILENAME}.{tag}.upgrade.tmp"
+            did_fold = False
+            published = False
+            try:
+                _reserve(raw_tmp)
+                _decode_to_file(zst_path, "zstd", raw_tmp)
+                line_stream: Iterator[bytes] | None = None
+                if not lossless:
+                    try:
+                        did_fold, line_stream = fold_transcript_file_lines(raw_tmp, lossless=False)
+                    except Exception as exc:  # noqa: BLE001 — fall back to lossless seekable
+                        logger.warning(
+                            "transcript archive upgrade: fold failed for %s, "
+                            "upgrading losslessly: %s",
+                            name,
+                            exc,
+                        )
+                        did_fold = False
+                        line_stream = None
+                _reserve(zst_tmp)
+                expected_digest, expected_size, is_seekable = _write_compressed(
+                    raw_tmp, zst_tmp, "zstd", line_stream=line_stream
+                )
+                if not is_seekable:
+                    # Exceeded 4 GiB single-frame seek table limit; leave legacy archive intact.
+                    result.skipped += 1
+                    continue
+                decoded_digest, decoded_size = _decoded_digest(zst_tmp, "zstd")
+                if decoded_digest != expected_digest or decoded_size != expected_size:
+                    logger.error(
+                        "transcript archive upgrade: digest mismatch for %s "
+                        "(wrote %d, read back %d)",
+                        name,
+                        expected_size,
+                        decoded_size,
+                    )
+                    result.errors += 1
+                    continue
+                _verify_seekable_archive(zst_tmp, expected_size)
+                _fsync_file(zst_tmp)
+                os.utime(zst_tmp, ns=times0)
+                if plain_path(directory).exists() or _stat_sig(zst_path) != sig0:
+                    result.skipped += 1
+                    continue
+                _publish(zst_tmp, zst_path)
+                published = True
+            except (OSError, ArchiveError) as exc:
+                logger.error("transcript archive upgrade: failed for %s: %s", name, exc)
+                result.errors += 1
+                continue
+            finally:
+                _unlink_file(raw_tmp)
+                if not published:
+                    _unlink_file(zst_tmp)
+
+            _fsync_dir(directory)
+            _drop_cache(directory)
+            _after_archive(directory, zst_path, "zstd", folded=did_fold)
+            try:
+                after_size = zst_path.stat().st_size
+            except OSError:
+                after_size = 0
+            outcome = Outcome(
+                name,
+                "upgraded",
+                "",
+                bytes_before=st0.st_size,
+                bytes_after=after_size,
+                codec="zstd",
+                elapsed_s=time.monotonic() - item_started,
+            )
+            result.updated.append(outcome)
+            result.bytes_before += st0.st_size
+            result.bytes_after += after_size
+            _append_log(
+                sessions_dir,
+                {
+                    "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                    "action": "upgrade_seekable",
+                    "session": name,
+                    "codec": "zstd",
+                    "folded": did_fold,
+                    "bytes_before": st0.st_size,
+                    "bytes_after": after_size,
+                    "actor": actor,
+                    "pid": os.getpid(),
+                },
+            )
+        finally:
+            _release_lock_fd(lock_fd)
+
+    result.elapsed_s = time.monotonic() - started
+    return result
+
+
 def run_compression(
     config_dir: Path,
     policy: CompressionPolicy,
@@ -3255,10 +3938,15 @@ def run_compression(
 
     ELIGIBILITY, in the order the pass evaluates it (cheap local facts first,
     then per-candidate active-writer guards): the session is not ``live_dir``,
-    has a plain transcript older than ``policy.after_days``, and carries no
-    active-writer, live-runtime, active-move, or post-restore cooldown guard.
-    Waking, monitored, open-project, and held sessions ARE eligible (held
-    sessions skip folding and compress 100% losslessly).
+    has a plain ``transcript.jsonl`` whose own ``st_mtime`` is older than
+    ``policy.after_days``, and carries no active-writer, live-runtime,
+    active-move, or post-restore cooldown guard. Waking, monitored,
+    open-project, and held sessions ARE eligible (held sessions skip folding
+    and compress 100% losslessly). After compressing idle transcripts, any
+    remaining ``budget_s`` runs :func:`fold_bloated_transcripts` (in-place
+    folding of unlocked ``>= 32 MiB`` plain transcripts) and, on Python 3.14+,
+    :func:`upgrade_legacy_archives` (legacy single-frame ``.zst`` → folded
+    seekable ``.zst``).
 
     A DRY RUN changes nothing: it lists the candidates and every skip with its
     reason, and does not create a lock file or even a cache directory.
@@ -3288,8 +3976,6 @@ def run_compression(
     budget = DEFAULT_BUDGET_S if budget_s is None else float(budget_s)
     deadline = float("inf") if dry_run else started + budget
 
-    from local_operator.session import retention
-
     try:
         live_runtimes = _active_runtime_sessions(config_dir)
     except Exception as exc:  # noqa: BLE001 — cannot read live runtimes: keep everything
@@ -3312,17 +3998,14 @@ def run_compression(
         return result
     entries = [entry for entry in entries if not entry.name.startswith(".")]
 
-    # One stat for the clock per directory, then oldest first, then name: a
-    # deterministic order makes the budget cut and a dry run agree about what a
-    # pass would do. A clockless directory ranks LAST and is skipped below.
+    # One stat for ``transcript.jsonl``'s mtime per directory, then oldest first,
+    # then name: deterministic ordering makes budget cuts and dry runs agree,
+    # and ignores background ``inbox.jsonl`` / ``memory-session.jsonl`` touches.
     ranked: list[tuple[float, str, Path, float | None]] = []
     for entry in entries:
         result.scanned += 1
         directory = Path(entry.path)
-        try:
-            activity = retention.session_activity(directory)
-        except Exception:  # noqa: BLE001 — no clock is a keep, not a reason to stop
-            activity = None
+        activity = _plain_transcript_mtime(directory)
         ranked.append((0.0 if activity is None else activity, entry.name, directory, activity))
     ranked.sort(key=lambda row: (row[3] is None, row[0], row[1]))
 
@@ -3347,7 +4030,8 @@ def run_compression(
             # plain file parked under a dot-name. Without this the session reads
             # as "already compressed" AND has no readable transcript, so it
             # would never be revisited (review M2). One stat per candidate.
-            _recover_quarantine(directory)
+            if _recover_quarantine(directory):
+                activity = _plain_transcript_mtime(directory)
         plain_present = plain_path(directory).exists()
         if not plain_present:
             skip(
@@ -3355,6 +4039,8 @@ def run_compression(
                 "already compressed" if archive_path(directory) is not None else "no transcript",
             )
             continue
+        if activity is None:
+            activity = _plain_transcript_mtime(directory)
         if activity is None:
             skip(name, "no activity clock")
             continue
@@ -3410,6 +4096,55 @@ def run_compression(
             skip(name, outcome.reason or "failed")
         else:
             skip(name, outcome.reason or "skipped")
+
+    if not dry_run and not result.stopped and not result.budget_exhausted:
+        remaining_s = deadline - time.monotonic()
+        if remaining_s > 0.0:
+            try:
+                fold_res = fold_bloated_transcripts(
+                    config_dir,
+                    live_dir=live_dir,
+                    now=moment,
+                    budget_s=remaining_s,
+                    should_stop=should_stop,
+                    dry_run=False,
+                    actor=actor,
+                    _live_runtimes=live_runtimes,
+                )
+                result.folded.extend(fold_res.updated)
+                result.errors += fold_res.errors
+                if fold_res.stopped:
+                    result.stopped = True
+                if fold_res.budget_exhausted:
+                    result.budget_exhausted = True
+            except Exception as exc:  # noqa: BLE001 — maintenance sub-pass is fail-soft
+                logger.warning("transcript compression: bloated fold pass failed: %s", exc)
+                result.errors += 1
+
+    if not dry_run and not result.stopped and not result.budget_exhausted:
+        remaining_s = deadline - time.monotonic()
+        if remaining_s > 0.0 and available_codec() == "zstd":
+            try:
+                upgrade_res = upgrade_legacy_archives(
+                    config_dir,
+                    live_dir=live_dir,
+                    now=moment,
+                    budget_s=remaining_s,
+                    should_stop=should_stop,
+                    dry_run=False,
+                    actor=actor,
+                    _live_runtimes=live_runtimes,
+                )
+                result.upgraded.extend(upgrade_res.updated)
+                result.errors += upgrade_res.errors
+                if upgrade_res.stopped:
+                    result.stopped = True
+                if upgrade_res.budget_exhausted:
+                    result.budget_exhausted = True
+            except Exception as exc:  # noqa: BLE001 — maintenance sub-pass is fail-soft
+                logger.warning("transcript compression: legacy archive upgrade failed: %s", exc)
+                result.errors += 1
+
     result.elapsed_s = time.monotonic() - started
     return result
 

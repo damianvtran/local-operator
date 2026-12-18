@@ -723,6 +723,20 @@ def rotate_checkpoint(
     return AuditRotationResult(old_count, archive_path, vacuumed, swept)
 
 
+def _truncate_wal_if_wal(connection: sqlite3.Connection) -> None:
+    """Truncate the WAL file back to zero after ``VACUUM`` when in WAL mode.
+
+    Non-fatal on ``sqlite3.Error`` so a concurrent reader never turns a
+    completed ``VACUUM`` into a failed rotation.
+    """
+    try:
+        mode_row = connection.execute("PRAGMA journal_mode").fetchone()
+        if mode_row is not None and str(mode_row[0]).lower() == "wal":
+            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    except sqlite3.Error:
+        logger.debug("secrets audit: wal_checkpoint(TRUNCATE) skipped/failed", exc_info=True)
+
+
 def _maybe_vacuum_after_rotation(
     connection: sqlite3.Connection,
     secrets_dir: Path,
@@ -757,9 +771,10 @@ def _maybe_vacuum_after_rotation(
         return False
     try:
         connection.execute("VACUUM")
-        return True
     except sqlite3.Error:
         return False
+    _truncate_wal_if_wal(connection)
+    return True
 
 
 def maybe_rotate_store_audit(

@@ -285,3 +285,62 @@ def test_sweep_enforces_byte_cap_preferring_over_7d_then_oldest(tmp_path: Path) 
     removed = cache.sweep(tmp_path, now=now, min_interval_s=0.0, max_bytes=500)
     assert removed == 3
     assert [p.exists() for p in paths] == [False, False, False, True]
+
+
+def test_sweep_byte_cap_includes_top_level_scan_caches_evicting_orphans_first(
+    tmp_path: Path,
+) -> None:
+    """Top-level <sid>.json scan-cache files count toward max_bytes, with orphaned
+    sessions evicted before >7d live caches and <=7d live caches, even with no host dirs."""
+    cache._reset_for_tests()
+    now = 1_800_000_000.0
+    root = cache.fetch_dir(tmp_path)
+    root.mkdir(parents=True, exist_ok=True)
+    sessions = tmp_path / "sessions"
+    (sessions / "live_old").mkdir(parents=True)
+    (sessions / "live_fresh").mkdir(parents=True)
+
+    # Orphaned scan cache is the NEWEST file, yet must evict FIRST (bucket 0).
+    orphan_new = root / "gone_session.json"
+    orphan_new.write_bytes(b"o" * 400)
+    os.utime(orphan_new, (now - 60.0, now - 60.0))
+
+    # Live >7d scan cache (bucket 1, oldest).
+    live_old = root / "live_old.json"
+    live_old.write_bytes(b"l" * 400)
+    os.utime(live_old, (now - 10 * 86400.0, now - 10 * 86400.0))
+
+    # Host >7d cache (bucket 1, second oldest).
+    host_old = cache.entry_path(tmp_path, host="github.com", project="p", number=1)
+    host_old.parent.mkdir(parents=True, exist_ok=True)
+    host_old.write_bytes(b"h" * 400)
+    os.utime(host_old, (now - 8 * 86400.0, now - 8 * 86400.0))
+
+    # Live <=7d scan cache (bucket 2, kept).
+    live_fresh = root / "live_fresh.json"
+    live_fresh.write_bytes(b"f" * 400)
+    os.utime(live_fresh, (now - 1 * 86400.0, now - 1 * 86400.0))
+
+    # Total = 1600 B, cap = 900 B -> evicts orphan_new (400) then live_old (400) -> 800 <= 900.
+    removed = cache.sweep(tmp_path, now=now, min_interval_s=0.0, max_bytes=900)
+    assert removed == 2
+    assert not orphan_new.exists()
+    assert not live_old.exists()
+    assert host_old.exists()
+    assert live_fresh.exists()
+
+    # Also works when NO host subdirectories exist at all.
+    cfg2 = tmp_path / "no_hosts"
+    root2 = cache.fetch_dir(cfg2)
+    root2.mkdir(parents=True, exist_ok=True)
+    (cfg2 / "sessions" / "keep_me").mkdir(parents=True)
+    orph2 = root2 / "dead_sid.json"
+    keep2 = root2 / "keep_me.json"
+    orph2.write_bytes(b"a" * 500)
+    keep2.write_bytes(b"b" * 500)
+    os.utime(orph2, (now - 10.0, now - 10.0))
+    os.utime(keep2, (now - 3600.0, now - 3600.0))
+    cache._reset_for_tests()
+    assert cache.sweep(cfg2, now=now, min_interval_s=0.0, max_bytes=600) == 1
+    assert not orph2.exists()
+    assert keep2.exists()
