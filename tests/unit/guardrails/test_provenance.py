@@ -242,10 +242,10 @@ def test_explicit_mktemp_ownership_carries_into_later_preview(home: Path) -> Non
     assert preview(literal, OTHER).builtin_risk == "HIGH"
 
     protected = preview(shlex.join(["rm", "-rf", str(home / ".local-operator")]))
-    assert (protected.builtin_risk, protected.action) == ("CRITICAL", "refuse")
+    assert (protected.builtin_risk, protected.action) == ("CRITICAL", "review")
     # The opaque relative operand could resolve to the protected cwd itself.
     opaque = preview('rm -rf "$(unknown-target)"')
-    assert (opaque.builtin_risk, opaque.action) == ("CRITICAL", "refuse")
+    assert (opaque.builtin_risk, opaque.action) == ("CRITICAL", "review")
     assert target.is_dir()  # Every delete-shaped call above was preview-only.
 
 

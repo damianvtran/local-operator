@@ -110,7 +110,7 @@ import random
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
@@ -395,6 +395,12 @@ class ClassificationService:
         # lower-priority native leg was selected. The plain probe cannot.
         self._typed_radient_stamp: RadientStamp | None = None
         self._typed_trace: VendorResolution | None = None
+        # Guardrail System 1 lane keeps its own leg-order memo (native Jev 1.16
+        # legs first, then Google Decisions fallback) so it never perturbs the
+        # message/typed lane's order.
+        self._guardrail_legs: tuple[DecisionVendor, ...] | None = None
+        self._guardrail_radient_stamp: RadientStamp | None = None
+        self._guardrail_trace: VendorResolution | None = None
         self._auth_store: AdvisoryAuthSource | None = None
         self._advisory_session_id: str | None = None
         #: Why the first leg was skipped, when it was. Set by :meth:`_available_legs`
@@ -424,8 +430,9 @@ class ClassificationService:
         # No leg selected before binding may retain a different session's
         # owner policy or login selector, even as a later fallback.
         self._vendors.clear()
-        self._legs = self._typed_legs = None
-        self._routing_trace = self._typed_trace = None
+        self._legs = self._typed_legs = self._guardrail_legs = None
+        self._routing_trace = self._typed_trace = self._guardrail_trace = None
+        self._typed_radient_stamp = self._guardrail_radient_stamp = None
         self._auth_store = auth_store
         self._advisory_session_id = session_id
 
@@ -607,6 +614,112 @@ class ClassificationService:
             logger.warning("classification: decide failed", exc_info=True)
             self._record_failure("error")
             return None
+
+    async def decide_batch(
+        self,
+        request: DecisionRequest,
+        *,
+        timeout_s: float,
+        lane: Literal["typed", "guardrail"] = "typed",
+    ) -> DecisionResponse | None:
+        """Run a multi-question decision batch over the shared keep-alive cascade.
+
+        When ``lane == "guardrail"``:
+        * bypasses ``self.enabled`` (``values.classification.auto``) so disabling
+          advisory resource hints never disables System 1 guardrails;
+        * forces ``radient_suggestions=False``;
+        * never reads or writes :attr:`_decide_cache` so guardrail reviews
+          always reflect fresh filesystem, git, and operator state;
+        * walks native Jev 1.16 legs first (``radient`` -> ``typesafe`` ->
+          ``openrouter``), falling back to Gemini Decision 2 only if no native
+          Jev credential is available;
+        * returns ``None`` on no-vendor, timeout, circuit-open, exhausted
+          cascade, or schema rejection so the guardrail checkpoint falls back
+          cleanly to its context-free chat judge.
+        """
+        is_guardrail = lane == "guardrail"
+        if not is_guardrail and not self.enabled:
+            logger.debug("classification: decide_batch skipped (disabled)")
+            return None
+        if self._circuit_open:
+            logger.debug("classification: decide_batch skipped (circuit open)")
+            return None
+        if not request.questions:
+            return None
+        disabled = [q.id for q in request.questions if q.id in self._disabled_shapes]
+        if disabled:
+            logger.debug("classification: decide_batch skipped (shape(s) %r disabled)", disabled)
+            return None
+        effective_request = (
+            DecisionRequest(
+                state=request.state,
+                questions=request.questions,
+                radient_suggestions=False,
+            )
+            if is_guardrail and request.radient_suggestions
+            else request
+        )
+        started = time.monotonic()
+        budget_s = max(0.05, float(timeout_s))
+        dispatch = _Dispatch(
+            "guardrail" if is_guardrail else "typed",
+            asyncio.get_running_loop().time(),
+        )
+        try:
+            deadline = asyncio.get_running_loop().time() + budget_s
+            async with asyncio.timeout_at(deadline):
+                response = await self._call_cascade(
+                    effective_request,
+                    deadline,
+                    dispatch=dispatch,
+                    guardrail=is_guardrail,
+                )
+        except TimeoutError:
+            dispatch.interrupted("timed out")
+            if dispatch.attempted:
+                self._record_failure("timeout")
+            return None
+        except DecisionSchemaError as exc:
+            self._disable_shape(exc.shape)
+            return None
+        except _NoUsableLeg:
+            return None
+        except DecisionVendorError as exc:
+            logger.warning(
+                "classification: decide_batch (%s) failed after %d attempt(s) in %.0f ms (%s: %s)",
+                lane,
+                exc.attempts,
+                (time.monotonic() - started) * 1000,
+                exc.kind,
+                exc,
+            )
+            self._record_failure(exc.kind)
+            return None
+        except asyncio.CancelledError:
+            dispatch.interrupted("cancelled")
+            raise
+        except Exception:  # noqa: BLE001 — callers handle None as clean fallback
+            logger.warning("classification: decide_batch (%s) call failed", lane, exc_info=True)
+            self._record_failure("error")
+            return None
+
+        elapsed = time.monotonic() - started
+        self._consecutive_failures = 0
+        if response.latency_s <= 0.0:
+            response = dataclasses.replace(response, latency_s=elapsed)
+        cost = response.cost_usd
+        logger.info(
+            "classification: decide_batch lane=%s vendor=%s model=%s "
+            "tokens=%s/%s cost=%s latency=%.3fs",
+            lane,
+            response.vendor,
+            response.model,
+            response.input_tokens if response.input_tokens is not None else "-",
+            response.output_tokens if response.output_tokens is not None else "-",
+            f"${cost:.6f}" if cost is not None else "-",
+            elapsed,
+        )
+        return response
 
     # NO ``notice()`` METHOD, and its absence is the point rather than an omission.
     #
@@ -887,16 +1000,22 @@ class ClassificationService:
         *,
         automatic: bool | None = None,
         dispatch: _Dispatch,
+        guardrail: bool = False,
     ) -> DecisionResponse:
         # A late login can supersede either lane. Re-select within the same
         # absolute budget, without recording a vendor failure or a phantom POST.
         while True:
             try:
                 return await self._walk_cascade(
-                    request, deadline, advisory=automatic is True, dispatch=dispatch
+                    request,
+                    deadline,
+                    advisory=automatic is True,
+                    dispatch=dispatch,
+                    guardrail=guardrail,
                 )
             except RadientCredentialsChanged:
-                self._legs = self._typed_legs = None
+                self._legs = self._typed_legs = self._guardrail_legs = None
+                self._routing_trace = self._typed_trace = self._guardrail_trace = None
                 await asyncio.sleep(0)
 
     async def _walk_cascade(
@@ -906,6 +1025,7 @@ class ClassificationService:
         *,
         advisory: bool,
         dispatch: _Dispatch,
+        guardrail: bool = False,
     ) -> DecisionResponse:
         """Walk the legs in order; the first that answers wins.
 
@@ -929,10 +1049,12 @@ class ClassificationService:
             return seconds
 
         remaining()
-        cached = self._legs if advisory else self._typed_legs
+        cached = (
+            self._legs if advisory else (self._guardrail_legs if guardrail else self._typed_legs)
+        )
         # Guard lower-priority routes on BOTH native calls and detached hints.
         # A warm Radient success needs neither a stamp nor any Google lookup.
-        auto_route = GOOGLE_VERTEX in leg_order(self._settings)
+        auto_route = GOOGLE_VERTEX in leg_order(self._settings, guardrail=guardrail)
         fenced = auto_route and (not cached or cached[0].name != "radient")
 
         async def snapshot() -> RadientStamp:
@@ -951,6 +1073,7 @@ class ClassificationService:
         after_probe = check_radient if fenced else None
         legs = await self._available_legs(
             advisory=advisory,
+            guardrail=guardrail,
             radient_snapshot=authorized_stamp,
             after_probe=after_probe,
         )
@@ -977,7 +1100,11 @@ class ClassificationService:
                         google_deadlines = await self._google_deadlines(legs[index + 1 :], deadline)
                     leg_deadline = google_deadlines.get(vendor.name)
                 try:
-                    note = self._fallback_note(advisory=advisory)
+                    fallback_note = self._fallback_note(advisory=advisory, guardrail=guardrail)
+                    if guardrail:
+                        note = f"guardrail; {fallback_note}" if fallback_note else "guardrail"
+                    else:
+                        note = fallback_note
                     response = await self._metered_decide(
                         vendor,
                         request,
@@ -1004,6 +1131,9 @@ class ClassificationService:
                     if advisory:
                         self._legs = None
                         self._routing_trace = None
+                    elif guardrail:
+                        self._guardrail_legs = None
+                        self._guardrail_trace = None
                     else:
                         self._typed_legs = None
                         self._typed_trace = None
@@ -1030,7 +1160,7 @@ class ClassificationService:
                 )
                 await asyncio.sleep(DEFAULT_RETRY_BACKOFF_S * (0.5 + random.random()))
         if last is None:
-            self._legs = self._typed_legs = None
+            self._legs = self._typed_legs = self._guardrail_legs = None
             self._vendor_name = None
             raise _NoUsableLeg("no leg still has a usable credential")
         counts = collections.Counter(attempts)
@@ -1199,7 +1329,7 @@ class ClassificationService:
         finally:
             accounting.end_attempt(token)
 
-    def _fallback_note(self, *, advisory: bool) -> str:
+    def _fallback_note(self, *, advisory: bool, guardrail: bool = False) -> str:
         """The spend row's routing note, or "" for the ordinary first-leg path.
 
         Names the FIRST preferred leg the resolution skipped. That is the leg the
@@ -1208,7 +1338,11 @@ class ClassificationService:
         present the fallback as the choice (the defect this slice closes). Empty
         when nothing was skipped, which keeps every pre-slice row identical.
         """
-        trace = self._routing_trace if advisory else self._typed_trace
+        trace = (
+            self._routing_trace
+            if advisory
+            else (self._guardrail_trace if guardrail else self._typed_trace)
+        )
         if trace is None or not trace.skipped:
             return ""
         first = trace.skipped[0]
@@ -1268,6 +1402,7 @@ class ClassificationService:
         self,
         *,
         advisory: bool,
+        guardrail: bool = False,
         radient_snapshot: RadientStamp | None = None,
         after_probe: Callable[[], Awaitable[None]] | None = None,
     ) -> tuple[DecisionVendor, ...]:
@@ -1281,8 +1416,15 @@ class ClassificationService:
         background route re-probes a native miss before Vertex.
         The trace is kept on the service (:attr:`routing_note`).
         """
-        cached = self._legs if advisory else self._typed_legs
-        order = leg_order(self._settings, advisory=advisory and not self._structured_circuit_open)
+        cached = (
+            self._legs if advisory else (self._guardrail_legs if guardrail else self._typed_legs)
+        )
+        cached_stamp = self._guardrail_radient_stamp if guardrail else self._typed_radient_stamp
+        order = leg_order(
+            self._settings,
+            advisory=advisory and not self._structured_circuit_open,
+            guardrail=guardrail,
+        )
         if advisory and (not cached or cached[0].name != "radient"):
             # Re-prove that all native routes are unavailable on each distinct
             # hint; a new TypeSafe/OpenRouter login also outranks Vertex.
@@ -1291,7 +1433,7 @@ class ClassificationService:
             not advisory
             and radient_snapshot is not None
             and (not cached or cached[0].name != "radient")
-            and radient_snapshot != self._typed_radient_stamp
+            and radient_snapshot != cached_stamp
         ):
             # A warm foreground miss is only valid for the auth generation
             # that selected it. Also re-prove a memo from an availability
@@ -1322,9 +1464,15 @@ class ClassificationService:
         # caller's diagnostics explain WHY no leg was available.
         if advisory:
             self._routing_trace = resolution
+        elif guardrail:
+            self._guardrail_trace = resolution
         else:
             self._typed_trace = resolution
-        note = self.routing_note if advisory else self._fallback_note(advisory=False)
+        note = (
+            self.routing_note
+            if advisory
+            else self._fallback_note(advisory=False, guardrail=guardrail)
+        )
         if note:
             # ONE LINE PER RESOLUTION, and that is the point: the recommendation and
             # the spend row carry the downgrade, but this is the surface an operator
@@ -1340,7 +1488,7 @@ class ClassificationService:
                 # native memo. A native refusal isn't "no native provider".
                 legs = (first,)
             else:
-                order = leg_order(self._settings)
+                order = leg_order(self._settings, guardrail=guardrail)
                 start = order.index(first.name)
                 self._vendors[first.name] = first
                 legs = tuple(self._vendor_for(name) for name in order[start:])
@@ -1349,6 +1497,9 @@ class ClassificationService:
             if legs and not isinstance(first, AdvisoryVendor):
                 self._typed_legs, self._typed_trace = legs, resolution
                 self._typed_radient_stamp = radient_snapshot
+        elif guardrail:
+            self._guardrail_legs = legs
+            self._guardrail_radient_stamp = radient_snapshot
         else:
             self._typed_legs = legs
             self._typed_radient_stamp = radient_snapshot
@@ -1408,6 +1559,10 @@ class ClassificationService:
         self._routing_trace = None
         self._typed_legs = None
         self._typed_trace = None
+        self._typed_radient_stamp = None
+        self._guardrail_legs = None
+        self._guardrail_trace = None
+        self._guardrail_radient_stamp = None
         self._vendor_name = None
 
     def warm_up(self) -> None:

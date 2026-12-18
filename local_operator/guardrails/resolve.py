@@ -1579,6 +1579,25 @@ def _is_mktemp(body: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class MoveRelation:
+    """Resolved source -> destination relation for a ``mv`` target.
+
+    ``mv`` preserves data unless it clobbers an existing destination or moves a
+    protected path out of place. Recording the resolved landing path and
+    clobber state lets the pre-filter allow safe non-clobbering moves at LOW
+    with zero model calls while giving System 1 explicit move facts whenever a
+    move touches a protected path or clobbers an existing destination.
+    """
+
+    source_path: str | None
+    destination_path: str | None
+    landed_path: str | None
+    destination_exists: bool | None
+    clobber: bool | None
+    resolved: bool = False
+
+
 @dataclass
 class Target:
     """A path a command would remove, move away, or overwrite."""
@@ -1723,6 +1742,8 @@ class Target:
     #: ``ditto``, an archive, a checkout, ``--parents``/``--relative`` with an
     #: unknowable first component, or a destination that will BE the copy).
     bulk_names: tuple[str, ...] | None = None
+    #: Resolved source -> destination relation for ``op == "move"`` (``mv``).
+    move_relation: MoveRelation | None = None
 
 
 @dataclass(frozen=True)
@@ -8582,6 +8603,114 @@ class _Walker:
         for w in roots:
             self._add(w, "delete", "find", selected=selected)
 
+    def _build_move_relation(
+        self,
+        src: Expanded,
+        dest: Expanded | None,
+        *,
+        force_dir: bool,
+        no_target_dir: bool,
+        no_clobber: bool,
+    ) -> MoveRelation:
+        """Compute the per-source landing path and clobber state for ``mv``."""
+        st = self.state
+        src_opaque = src.opaque or OPAQUE_MARK in src.text or CREDENTIAL_MARK in src.text
+        dst_opaque = (
+            dest is None or dest.opaque or OPAQUE_MARK in dest.text or CREDENTIAL_MARK in dest.text
+        )
+        src_path = _absolute(src.text, st.cwd)[0] if not src_opaque else None
+        dst_path = _absolute(dest.text, st.cwd)[0] if dest is not None and not dst_opaque else None
+        if (
+            dest is None
+            or src_opaque
+            or dst_opaque
+            or src.pattern is not None
+            or dest.pattern is not None
+            or src.empty
+            or dest.empty
+            or src.vanished
+            or dest.vanished
+            or ".." in src.text.split("/")
+            or ".." in dest.text.split("/")
+            or st.cwd_fan
+            or st.cwd_later_unknown
+            or (st.private_cwd and (not src.text.startswith("/") or not dest.text.startswith("/")))
+        ):
+            return MoveRelation(
+                source_path=src_path,
+                destination_path=dst_path,
+                landed_path=None,
+                destination_exists=None,
+                clobber=None,
+                resolved=False,
+            )
+        src_abs, src_unk = _absolute(src.text, st.cwd)
+        dst_abs, dst_unk = _absolute(dest.text, st.cwd)
+        if src_unk or dst_unk or src_abs is None or dst_abs is None:
+            return MoveRelation(
+                source_path=src_abs,
+                destination_path=dst_abs,
+                landed_path=None,
+                destination_exists=None,
+                clobber=None,
+                resolved=False,
+            )
+        dst_landing = self._landing(dst_abs, follow_last=True)
+        try:
+            dst_is_dir = bool(
+                force_dir
+                or (
+                    not no_target_dir
+                    and (
+                        dest.text.endswith("/")
+                        or (dst_landing is not None and os.path.isdir(dst_landing))
+                    )
+                )
+            )
+        except OSError:
+            return MoveRelation(
+                source_path=src_abs,
+                destination_path=dst_abs,
+                landed_path=None,
+                destination_exists=None,
+                clobber=None,
+                resolved=False,
+            )
+        if dst_is_dir:
+            base = os.path.basename(src_abs.rstrip("/"))
+            if not base or base in (".", ".."):
+                return MoveRelation(
+                    source_path=src_abs,
+                    destination_path=dst_abs,
+                    landed_path=None,
+                    destination_exists=None,
+                    clobber=None,
+                    resolved=False,
+                )
+            landed = os.path.join(dst_abs, base)
+        else:
+            landed = dst_abs
+        try:
+            dest_exists = os.path.lexists(landed)
+        except OSError:
+            return MoveRelation(
+                source_path=src_abs,
+                destination_path=dst_abs,
+                landed_path=landed,
+                destination_exists=None,
+                clobber=None,
+                resolved=False,
+            )
+        clobber = bool(dest_exists and not no_clobber)
+        return MoveRelation(
+            source_path=src_abs,
+            destination_path=dst_abs,
+            landed_path=landed,
+            destination_exists=dest_exists,
+            clobber=clobber,
+            resolved=True,
+        )
+
     def _mv(self, args: list[Expanded], stdin_fed: bool) -> None:
         operands, flags = _operands(args, _MV_VALUE_FLAGS)
         target_dir = None
@@ -8592,19 +8721,40 @@ class _Walker:
                 target_dir = w
         if stdin_fed:
             self._add_stdin("mv")
+        no_clobber = _has_short(flags, "n") or "--no-clobber" in flags
+        no_target_dir = _has_short(flags, "T") or "--no-target-directory" in flags
+        dest_word: Expanded | None = None
+        dest_is_dir = False
         if target_dir is not None:
             sources = operands
             if target_dir.text.startswith("--target-directory="):
                 value = target_dir.text.split("=", 1)[1]
                 target_dir = None if target_dir.opaque else Expanded(text=value)
-            if target_dir is not None:
-                self._add_into_dir(target_dir, "mv", sources)
+            dest_word = target_dir
+            dest_is_dir = True
         else:
             sources = operands[:-1]
             if len(operands) >= 2:
-                self._add_overwrite_dest(operands[-1], "mv", sources, flags)
-        for w in sources:
-            self._add(w, "move", "mv")
+                dest_word = operands[-1]
+        # Compute MoveRelation before destination link/name updates mutate
+        # walker state, so destination_exists reflects check-time disk state.
+        relations = [
+            self._build_move_relation(
+                w,
+                dest_word,
+                force_dir=dest_is_dir,
+                no_target_dir=no_target_dir,
+                no_clobber=no_clobber,
+            )
+            for w in sources
+        ]
+        if dest_is_dir:
+            if dest_word is not None:
+                self._add_into_dir(dest_word, "mv", sources)
+        elif dest_word is not None:
+            self._add_overwrite_dest(dest_word, "mv", sources, flags)
+        for w, relation in zip(sources, relations, strict=True):
+            self._add(w, "move", "mv", move_relation=relation)
 
     def _rsync(self, args: list[Expanded]) -> None:
         operands, flags = _operands(args, _RSYNC_VALUE_FLAGS)
@@ -9354,7 +9504,15 @@ class _Walker:
                     self.state.cwd = saved
 
     # -- recording ---------------------------------------------------------------
-    def _add(self, exp: Expanded, op: str, program: str, *, selected: bool = False) -> None:
+    def _add(
+        self,
+        exp: Expanded,
+        op: str,
+        program: str,
+        *,
+        selected: bool = False,
+        move_relation: MoveRelation | None = None,
+    ) -> None:
         if exp.vanished and not exp.empty:
             return
         pinned = (
@@ -9371,6 +9529,7 @@ class _Walker:
             return
         target = _target(exp, op, program, self.state)
         target.selected = selected
+        target.move_relation = move_relation
         self._unpin_relinked(target, exp.text)
         self._through_new_link(target)
         self.result.targets.append(target)
@@ -9384,7 +9543,27 @@ class _Walker:
             # never truncated (review R1-B1).
             target.opaque = True
             target.opaque_contained = False
+            if target.move_relation is not None:
+                target.move_relation = MoveRelation(
+                    source_path=target.move_relation.source_path,
+                    destination_path=target.move_relation.destination_path,
+                    landed_path=None,
+                    destination_exists=None,
+                    clobber=None,
+                    resolved=False,
+                )
             return
+        if iterations and target.move_relation is not None:
+            # Fanned loop iterations have per-iteration sources/landings; do not
+            # carry iteration-1's resolved non-clobbering relation across them.
+            target.move_relation = MoveRelation(
+                source_path=target.move_relation.source_path,
+                destination_path=target.move_relation.destination_path,
+                landed_path=None,
+                destination_exists=None,
+                clobber=None,
+                resolved=False,
+            )
         for _roots, values in iterations:
             fanned = _fan_out(exp, values)
             extra = _target(fanned, op, program, self.state)

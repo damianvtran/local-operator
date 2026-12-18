@@ -2292,6 +2292,12 @@ class _KnowledgeHooks:
     #: ``decide`` — a host's own classifier — simply has no gate and every
     #: change is delivered (the fail-open posture, never a required method).
     classifier: Any | None = None
+    #: Zero-import-cost System 1 guardrail reviewer holder
+    #: (:class:`~local_operator.guardrails.review.LazyGuardrailReviewer`).
+    #: Always attached (interactive, headless, SDK, and ``classification.auto=False``):
+    #: reuses ``classifier`` when available and lazily creates/owns a private
+    #: ``ClassificationService`` on the first flagged guardrail call otherwise.
+    guard_system1: Any | None = None
     #: The classification roster (one row per candidate resource) and the inputs
     #: it was derived from. Built ONCE per roster, never per user message: the
     #: walk and the row allocation are session-shaped work, and re-deriving them
@@ -6618,6 +6624,17 @@ async def _prepare(
             include_resources_catalog=False,
         )
         _seed_mcp_routing(hooks, effective_cwd, world_root=world_root)
+    # Attach the lazy System 1 guardrail reviewer outside the interactive-only
+    # branch so interactive, headless, SDK, and classification.auto=False
+    # sessions all get Jev 1.16 guardrail triage with ZERO classification
+    # cold-import cost at startup.
+    from local_operator.guardrails.review import LazyGuardrailReviewer
+
+    hooks.guard_system1 = LazyGuardrailReviewer(
+        config_dir=config_manager.config_dir,
+        settings=_classification_values(config_manager),
+        service_provider=lambda: hooks.classifier,
+    )
     for warning in knowledge_warnings:
         print(f"\033[1;33mWarning: {warning}\033[0m", file=sys.stderr)
 
@@ -6997,6 +7014,9 @@ async def _prepare(
         # Turn supplements decide on the SAME service (one cascade, one breaker, one
         # credential memo), resolved per call for the reason the lines above give.
         supplement_seam=lambda: hooks.classifier,
+        # System 1 pre-execution guardrail reviewer (Jev 1.16), lazy and
+        # cold-import-free when classification.auto is False.
+        guard_system1=hooks.guard_system1,
         # Provenance distinguishes deliberate resume flags from persisted
         # identity; no provenance subscribes a session to mutable defaults.
         model_source=model_source,
@@ -7876,6 +7896,9 @@ def attach_classification_spend(session: Session, hooks: "_KnowledgeHooks | None
     ingest = getattr(session, "record_channel_spend", None)
     if callable(bind) and callable(ingest):
         bind(ingest)
+    guard_bind = getattr(hooks.guard_system1, "bind_spend_sink", None)
+    if callable(guard_bind) and callable(ingest):
+        guard_bind(ingest)
 
 
 def attach_classification_dispose(session: Session, hooks: "_KnowledgeHooks | None") -> None:
@@ -7917,8 +7940,8 @@ def attach_classification_dispose(session: Session, hooks: "_KnowledgeHooks | No
     if hooks is None:
         return
 
-    def _release_the_seam() -> Any:
-        """Cancel what is running, then close the seam. Returns the awaitable."""
+    async def _release_the_seam() -> None:
+        """Cancel what is running, then close the shared seam and any owned guardrail service."""
         for call in hooks.classification_outstanding:
             if not call.task.done():
                 call.task.cancel()
@@ -7927,10 +7950,17 @@ def attach_classification_dispose(session: Session, hooks: "_KnowledgeHooks | No
         # ``getattr`` rather than a typed call, matching ``attach_auth_dispose`` and
         # ``attach_stream_dispose``: a host's own classifier need not publish
         # an ``aclose``, and a seam without one simply owns no resource this harness
-        # has to release. The returned value is handed straight back to the dispose
-        # runner, which awaits what it gets (``Session.dispose``).
+        # has to release.
         close = getattr(hooks.classifier, "aclose", None)
-        return close() if callable(close) else None
+        if callable(close):
+            res = close()
+            if inspect.isawaitable(res):
+                await res
+        guard_close = getattr(hooks.guard_system1, "aclose", None)
+        if callable(guard_close):
+            res = guard_close()
+            if inspect.isawaitable(res):
+                await res
 
     session.add_dispose_hook(cast("Callable[[], Awaitable[None] | None]", _release_the_seam))
 
@@ -8529,6 +8559,9 @@ async def create_session(
         bind_route = getattr(plan.knowledge_hooks.classifier, "bind_advisory_route", None)
         if callable(bind_route):
             bind_route(plan.auth_store, session.session_id)
+        guard_route = getattr(plan.knowledge_hooks.guard_system1, "bind_advisory_route", None)
+        if callable(guard_route):
+            guard_route(plan.auth_store, session.session_id)
     attach_classification_spend(session, plan.knowledge_hooks)
     attach_classification_dispose(session, plan.knowledge_hooks)
     attach_stream_dispose(session, plan.session_kwargs["stream_fn"])

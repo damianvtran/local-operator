@@ -1097,13 +1097,12 @@ async def test_exact_cleanup_preserves_unverified_work(
     command = f'git -C "{repo}" worktree remove {opts} "{target}"'
     context = CallContext(cwd=str(home), env=_env(home), scratchpad=None, session_id=ME)
     report = preview_tool_call("bash", {"command": command}, context, settings=GuardSettings())
-    judge = _Judge("ALLOW ledger")
+    judge = _Judge("BLOCK: cleanup obstacle holds removal")
     outcome = await _check(home, command, judge)
-    assert outcome.blocked and not judge.prompts
-    assert report.builtin_effect == "hold-cleanup", report.render()
-    assert report.builtin_text == outcome.text
+    assert outcome.blocked and len(judge.prompts) == 1
+    assert report.builtin_effect == "judge", report.render()
+    assert any("cleanup hold" in f.lower() for f in report.builtin_facts), report.render()
     assert "Nothing was run." in report.render()
-    assert "not permission to re-issue or reroute" in outcome.text
     if obstacle == "residue":
         assert "excludes unregistered residue" in outcome.text
     if obstacle == "missing-force":

@@ -27,14 +27,12 @@ import pytest
 from local_operator.guardrails import secret_transform as secret_transform_module
 from local_operator.guardrails.check import (
     BLOCK_MARKER,
-    DANGEROUS_DELETE_RULE,
     REFUSAL_SCOPE,
     CallContext,
     GuardSettings,
     check_tool_call,
 )
 from local_operator.guardrails.preview import (
-    BUILTIN_REFUSE_CRITICAL,
     BUILTIN_REFUSE_SECRET_TRANSFORM,
     preview_tool_call,
 )
@@ -587,7 +585,9 @@ async def test_m1_check_and_preview_precedence_parity_with_dangerous_delete(
         assert outcome.rule == SECRET_TRANSFORM_RULE
         assert outcome.text == report.builtin_text
 
-    # 2. `dangerous-delete (critical)` still outranks `secret-transform-leak` in BOTH.
+    # 2. Hard deterministic `secret-transform-leak` precedes System 1
+    #    `dangerous-delete` review in BOTH preview and check_tool_call with zero
+    #    model calls (secret-transform never leaks a command into a model).
     critical_and_leak = (
         "rm -rf ~/.local-operator && "
         "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d | sed 's/a/b/'"
@@ -598,10 +598,10 @@ async def test_m1_check_and_preview_precedence_parity_with_dangerous_delete(
 
     assert judge_calls == []
     assert crit_report.action == "refuse"
-    assert crit_report.rule == DANGEROUS_DELETE_RULE
-    assert crit_report.builtin_effect == BUILTIN_REFUSE_CRITICAL
+    assert crit_report.rule == SECRET_TRANSFORM_RULE
+    assert crit_report.builtin_effect == BUILTIN_REFUSE_SECRET_TRANSFORM
     assert crit_outcome is not None and crit_outcome.blocked is True
-    assert crit_outcome.rule == DANGEROUS_DELETE_RULE
+    assert crit_outcome.rule == SECRET_TRANSFORM_RULE
     assert crit_outcome.text == crit_report.builtin_text
 
 

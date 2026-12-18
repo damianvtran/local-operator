@@ -597,13 +597,14 @@ def test_open_pr_refuses_any_linked_worktree_outright(
 def test_open_pr_refusal_is_not_lifted_by_an_answered_ask(
     home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """CRITICAL never reaches the ask/judge route: an earlier approval cannot cover it."""
-    from local_operator.guardrails.check import BUILTIN_REFUSE_CRITICAL, builtin_branch
+    """Open PR ranks CRITICAL and routes to System 1 / fallback-judge review."""
+    from local_operator.guardrails.check import BUILTIN_JUDGE, builtin_branch
 
     monkeypatch.setattr(prov, "_gh_prs", lambda r, b: [prov.ForgeChange(7, "open", "")])
     wt = _add(repo, repo / ".worktrees" / "asked", "asked")
     verdict = _verdict(home, f"git -C {repo} worktree remove {wt}")
-    assert builtin_branch(verdict, critical_override=False) == BUILTIN_REFUSE_CRITICAL
+    assert verdict.risk is Risk.CRITICAL
+    assert builtin_branch(verdict, critical_override=False) == BUILTIN_JUDGE
 
 
 @pytest.mark.parametrize(

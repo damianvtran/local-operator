@@ -1030,12 +1030,12 @@ async def test_ignored_cleanup_approval_at_real_checkpoint(
         assert preview.builtin_effect == "judge", preview.render()
         assert result is not None and result.blocked and calls
     elif mode.endswith("-vanished-operand"):
-        assert preview.builtin_effect == "hold-cleanup", preview.render()
-        assert result is not None and result.blocked and not calls
-        assert "expanded away" not in result.text
+        assert preview.builtin_effect == "judge", preview.render()
+        assert result is not None and result.blocked and calls
+        assert any("cleanup hold" in f.lower() for f in preview.builtin_facts)
     else:
-        assert preview.builtin_effect in ("hold-cleanup", "refuse-critical"), preview.render()
-        assert result is not None and result.blocked and not calls
+        assert preview.builtin_effect == "judge", preview.render()
+        assert result is not None and result.blocked and calls
     assert (wt / "local-data" / "payload").read_text() == "preserve"
 
 

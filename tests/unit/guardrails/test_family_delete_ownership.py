@@ -406,19 +406,20 @@ async def test_field_case_cleanup_child_respects_strict_live_owner_hold(
     verdict = _rank(home, command, C)
     ctx = CallContext(cwd=str(home), env=_env(home), scratchpad=None, session_id=C)
     report = preview_tool_call("bash", {"command": command}, ctx, settings=GuardSettings())
-    judge = _Judge()
+    judge = _Judge("BLOCK: parent session still running")
     result = await _check(home, command, C, judge)
     reason = "another session still holds it; wait for that session to finish"
     if force and parent_live:
         assert verdict.risk is Risk.HIGH and verdict.targets[0].cleanup_hold, verdict.reasons
         assert reason in verdict.targets[0].reason
-        assert report.builtin_effect == "hold-cleanup" and reason in report.render()
+        assert report.builtin_effect == "judge" and reason in report.render()
         assert result is not None and result.blocked and reason in result.text
+        assert len(judge.prompts) == 1
     else:
         assert verdict.risk is Risk.LOW, verdict.targets[0].reason
         assert report.builtin_effect == BUILTIN_PASS, report.render()
         assert result is None or not result.blocked, result and result.text
-    assert not judge.prompts
+        assert not judge.prompts
     assert wt.is_dir()  # preview and checkpoint do not dispatch removal
     if parent_live:
         foreign = _rank(home, command, U)

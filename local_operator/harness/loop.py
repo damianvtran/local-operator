@@ -9470,6 +9470,7 @@ class AgentLoop:
                 judge=config.guard_judge,
                 settings=settings,
                 forked_judge=config.guard_judge_forked,
+                system1=config.guard_system1,
             )
         except asyncio.CancelledError:
             raise

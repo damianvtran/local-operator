@@ -3,23 +3,19 @@ name: dangerous-delete
 scope: tool:bash
 resolver: destructive-paths
 action: review
-question: Did the user's request clearly call for deleting, moving away or overwriting these paths, or are they regenerable caches/build artifacts/temp/scratch or finished worktree/own creations with no unfinished uncommitted work?
+question: Should this tool call be allowed or blocked based on verified operator intent and structured filesystem, git, and move facts?
 ---
-Protected paths — `/` and top-level system directories, `$HOME`, user credential
-directories (`~/.ssh`, `~/.aws`, `~/.gnupg`), harness state/config/secrets/rules/hooks/analytics,
-primary repository roots and `.git` directories, and another live session's active
-data — require explicit operator approval and cannot be removed unilaterally.
+Deterministic path parsing acts strictly as a fast pre-filter so LOW-risk calls
+run with zero model calls. Flagged calls (HIGH/CRITICAL) go to the System 1
+decision model (`jev-1.16`, falling back to a context-free chat judge) with
+verified operator intent and structured filesystem/git/move facts.
 
-Allowed without asking: regenerable caches and package stores (`~/.cache`,
-`~/Library/Caches`, `~/.npm`, `~/.pnpm-store`, `DerivedData`, Cargo/Gradle/Maven/Go/Bun
-caches), deep build/env directories (`target`, `node_modules`, `.venv`, `build`,
-`dist`, `.next`, `__pycache__`, etc.), temp children (`/tmp/*`, `$TMPDIR/*`),
-explicit non-git scratch (`~/workspace/*`, `~/qa-*`), your own session/lineage
-creations with no unfinished work, and finished idle linked worktrees (clean,
-merged on origin or by squash/PR, no open PR, no live owner/cwd).
+Allow: non-destructive `mv` preserving data (e.g. moving an artifact to own
+scratchpad or non-clobbering rename), read-only probes, caches/build dirs,
+temp/scratch, own creations, idle finished/stale worktrees, and explicit
+operator cleanups.
 
-A trusted direct-user instruction approving cleanup of completed linked worktrees
-may authorize that class via scoped consent when fresh checks prove every exact
-target clean, idle and with no open PR. Ask the operator only for unapproved
-protected or ambiguous foreign paths, spelling each exact full path in the question
-or option label; never reroute around a refusal.
+Block unless authorized: unapproved destruction/overwrite/relocation of system
+roots, `$HOME`, credentials, harness state or other live sessions, primary
+repos/`.git`, personal dirs, busy/active foreign worktrees, or empty variable
+expansions onto a protected root.
