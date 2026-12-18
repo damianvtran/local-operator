@@ -52,6 +52,7 @@ import json
 import logging
 import math
 import mimetypes
+import ntpath
 import os
 import re
 import shutil
@@ -169,7 +170,7 @@ from local_operator.imaging import (
 )
 from local_operator.interpreter import python_argv, session_python_argv
 from local_operator.media import ImageInfo, sniff_image_file
-from local_operator.paths import config_dir
+from local_operator.paths import CONFIG_DIR_ENV, config_dir
 from local_operator.procstate import (
     detached_popen_kwargs,
     is_windows,
@@ -671,8 +672,55 @@ NON_INTERACTIVE_ENV: dict[str, str] = {
 }
 
 
+_WINDOWS_LAUNCHER_SUFFIXES = frozenset({".exe", ".cmd", ".bat"})
+
+
+def _wsl_env_injection(env: Mapping[str, str], *, extra_keys: Iterable[str] = ()) -> dict[str, str]:
+    """``{"WSLENV": ...}`` so session and credential variables cross into WSL bash.
+
+    Windows environment variables do not automatically cross the Win32 -> WSL
+    boundary unless listed in ``WSLENV`` (``:``-delimited; ``/p`` translates a
+    Windows path to its WSL Linux path). Only variables actually present in
+    ``env`` are added so ``shell_env`` exclusions remain honoured, and any
+    existing ``WSLENV`` entries are preserved without duplicating a base name.
+    """
+    from local_operator.secrets.access import SESSION_ID_ENV
+
+    existing_raw = env.get("WSLENV", "")
+    entries = [part for part in existing_raw.split(":") if part]
+    seen = {part.partition("/")[0].upper() for part in entries}
+    changed = False
+
+    def _add(name: str, suffix: str = "") -> None:
+        nonlocal changed
+        if not name or "/" in name or ":" in name:
+            return
+        if name not in env:
+            return
+        key = name.upper()
+        if key in seen:
+            return
+        seen.add(key)
+        entries.append(f"{name}{suffix}")
+        changed = True
+
+    for path_var in (CONFIG_DIR_ENV, SCRATCHPAD_PATH_ENV):
+        _add(path_var, "/p")
+    for plain_var in (SESSION_ID_ENV, AGENT_SHELL_ENV, MAY_DELEGATE_ENV):
+        _add(plain_var)
+    for extra_key in extra_keys:
+        _add(str(extra_key))
+
+    if not changed:
+        return {}
+    return {"WSLENV": ":".join(entries)}
+
+
 def own_launcher_path_injection(
-    shim_root: Path | str | None = None, parent_path: str | None = None
+    shim_root: Path | str | None = None,
+    parent_path: str | None = None,
+    *,
+    wsl_shell: bool = False,
 ) -> dict[str, str]:
     """``{"PATH": ...}`` with a ``lop``-ONLY shim directory prepended when ``lop`` is absent.
 
@@ -698,6 +746,14 @@ def own_launcher_path_injection(
     exists for. The shim directory holds ONE entry (a ``lop`` link to this
     build's own launcher) and nothing else.
 
+    When ``wsl_shell=True`` (Windows running legacy WSL ``bash.exe``), Linux
+    does not resolve extensionless ``lop`` to ``lop.exe`` even when ``lop.exe``
+    is already on Windows ``PATH``. In that mode this preserves any operator
+    ``lop.exe`` found on ``PATH`` (else falls back to ``sys.executable``'s
+    sibling ``lop.exe``) and stages an extensionless LF ``/bin/sh`` wrapper at
+    ``<shim_root>/bin/lop`` unless a non-Windows-extension ``lop`` or sibling
+    regular file ``lop`` is already reachable.
+
     ``shim_root`` is the session's scratchpad root, the session's own removable
     space and a directory that is guaranteed to exist by the time the bash tool
     builds a child env (``ensure_scratchpad_dir`` runs on the same path). With
@@ -706,18 +762,49 @@ def own_launcher_path_injection(
     ``lop`` unresolved — is the pre-fix behaviour rather than a new failure.
     """
     path = os.environ.get("PATH", "") if parent_path is None else parent_path
-    if shutil.which("lop", path=path) is not None:
+    if not wsl_shell:
+        if shutil.which("lop", path=path) is not None:
+            return {}
+        launcher = Path(sys.executable).parent / ("lop.exe" if os.name == "nt" else "lop")
+        if not launcher.exists() or shim_root is None:
+            return {}
+        shim = _launcher_shim_dir(Path(shim_root), launcher)
+        if shim is None:
+            return {}
+        return {"PATH": os.pathsep.join(part for part in (str(shim), path) if part)}
+
+    found = shutil.which("lop", path=path)
+    if found is None and os.name != "nt":
+        found = shutil.which("lop.exe", path=path)
+    shim_bin = (Path(shim_root) / "bin") if shim_root is not None else None
+    if found is not None:
+        ext = ntpath.splitext(found)[1].lower()
+        if ext not in _WINDOWS_LAUNCHER_SUFFIXES:
+            return {}
+        found_path = Path(found)
+        if shim_bin is not None and found_path.parent == shim_bin:
+            venv_launcher = Path(sys.executable).parent / "lop.exe"
+            launcher = venv_launcher if venv_launcher.exists() else found_path
+        else:
+            if found_path.exists() and (found_path.parent / "lop").is_file():
+                return {}
+            launcher = found_path
+    else:
+        launcher = Path(sys.executable).parent / "lop.exe"
+        if not launcher.exists():
+            return {}
+    if shim_root is None:
         return {}
-    launcher = Path(sys.executable).parent / ("lop.exe" if os.name == "nt" else "lop")
-    if not launcher.exists() or shim_root is None:
-        return {}
-    shim = _launcher_shim_dir(Path(shim_root), launcher)
+    shim = _launcher_shim_dir(Path(shim_root), launcher, posix_wrapper=True)
     if shim is None:
         return {}
+    existing_parts = [part for part in path.split(os.pathsep) if part]
+    if existing_parts and existing_parts[0] == str(shim):
+        return {"PATH": path}
     return {"PATH": os.pathsep.join(part for part in (str(shim), path) if part)}
 
 
-def _launcher_shim_dir(root: Path, launcher: Path) -> Path | None:
+def _launcher_shim_dir(root: Path, launcher: Path, *, posix_wrapper: bool = False) -> Path | None:
     """``root/bin`` holding only a ``lop`` entry for ``launcher``, or ``None``.
 
     Converges rather than creates-once: an entry already naming the desired
@@ -732,43 +819,86 @@ def _launcher_shim_dir(root: Path, launcher: Path) -> Path | None:
     way, and an existing copy is left alone (there is no generation layout there
     to drift from).
 
+    When ``posix_wrapper=True`` (Windows running legacy WSL ``bash.exe``), also
+    stages an extensionless LF ``/bin/sh`` wrapper at ``root/bin/lop`` that
+    invokes ``wslpath -u`` on the target launcher (falling back to
+    ``$(dirname "$0")/<launcher.name>``), comparing existing bytes first so
+    unchanged wrappers are not rewritten and changed targets are atomically
+    replaced.
+
     NEVER A DIRECTORY: ``root`` is the session's scratchpad, which lives under
     ``sessions/<id>/`` — the tree the session-deletion guard
     (``tests/unit/session/test_no_session_deletion.py``) protects. The only
-    entry this function replaces is the fixed name ``bin/<launcher-name>``, and it
-    is ``lstat``-ed first: a real directory there (not a symlink to one) makes
-    the shim give up, so a user's or another tool's directory is left
-    byte-for-byte alone and the call falls back to no injection. The staging
-    entry is a per-write name (:func:`local_operator.atomic_files.unique_temp`):
-    two bash calls of one process building the shim at once each stage their
-    own, ``symlink_to``/``copyfile`` cannot land on anything pre-existing at a
-    name nobody else picks, and the only thing ever removed is this call's own
-    staging entry after a failure.
+    entries this function replaces are the fixed names ``bin/<launcher-name>``
+    and (in ``posix_wrapper`` mode) ``bin/lop``, and each is ``lstat``-ed first:
+    a real directory there (not a symlink to one) makes the shim give up, so a
+    user's or another tool's directory is left byte-for-byte alone and the call
+    falls back to no injection. The staging entry is a per-write name
+    (:func:`local_operator.atomic_files.unique_temp`): two bash calls of one
+    process building the shim at once each stage their own,
+    ``symlink_to``/``copyfile``/``write_bytes`` cannot land on anything
+    pre-existing at a name nobody else picks, and the only thing ever removed
+    is this call's own staging entry after a failure.
     """
     bin_dir = root / "bin"
-    target = bin_dir / launcher.name
+    launcher_name = ntpath.basename(str(launcher)) if posix_wrapper else launcher.name
+    target = bin_dir / launcher_name
     desired = _stable_launcher(launcher)
     try:
         bin_dir.mkdir(parents=True, exist_ok=True)
-        if _is_real_directory(target):
-            return None
-        if target.is_symlink():
-            # ``exists()`` follows the link: a pruned generation reads as gone.
-            if os.readlink(target) == str(desired) and target.exists():
-                return bin_dir
-        elif target.is_file():
-            return bin_dir
-        staged = unique_temp(target, hidden=True)
-        try:
+        plans: list[tuple[Path, bytes | None]] = []
+        if not posix_wrapper:
+            plans.append((target, None))
+        else:
+            posix_target = bin_dir / "lop"
+            if _is_real_directory(posix_target):
+                return None
+            if launcher_name != "lop" and launcher.exists() and target != launcher:
+                if _is_real_directory(target):
+                    return None
+                plans.append((target, None))
+            escaped_desired = str(desired).replace("'", "'\\''")
+            wrapper_bytes = (
+                "#!/bin/sh\n"
+                "if command -v wslpath >/dev/null 2>&1; then\n"
+                f'  exec "$(wslpath -u \'{escaped_desired}\')" "$@"\n'
+                "fi\n"
+                f'exec "$(dirname "$0")/{launcher_name}" "$@"\n'
+            ).encode("utf-8")
+            plans.append((posix_target, wrapper_bytes))
+
+        for dest, payload in plans:
+            if _is_real_directory(dest):
+                return None
+            if payload is None:
+                if dest.is_symlink():
+                    # ``exists()`` follows the link: a pruned generation reads as gone.
+                    if os.readlink(dest) == str(desired) and dest.exists():
+                        continue
+                elif dest.is_file():
+                    continue
+            else:
+                if not dest.is_symlink() and dest.is_file():
+                    try:
+                        if dest.read_bytes() == payload:
+                            continue
+                    except OSError:
+                        pass
+            staged = unique_temp(dest, hidden=True)
             try:
-                staged.symlink_to(desired)
-            except OSError:
-                shutil.copyfile(launcher, staged)
-                staged.chmod(0o755)
-            os.replace(staged, target)
-        except BaseException:
-            discard_temp(staged)
-            raise
+                if payload is None:
+                    try:
+                        staged.symlink_to(desired)
+                    except OSError:
+                        shutil.copyfile(launcher, staged)
+                        staged.chmod(0o755)
+                else:
+                    staged.write_bytes(payload)
+                    staged.chmod(0o755)
+                os.replace(staged, dest)
+            except BaseException:
+                discard_temp(staged)
+                raise
         return bin_dir
     except OSError:
         logger.debug("could not build the lop shim directory under %s", root, exc_info=True)
@@ -2715,14 +2845,105 @@ def _last_resort_shell() -> str:
     return BASH_SHELL_FALLBACK
 
 
+def _is_legacy_wsl_bash(path: str) -> bool:
+    """Whether ``path`` names Windows' legacy WSL ``bash.exe`` launcher.
+
+    Only True when ``is_windows()`` holds. Normalized with ``ntpath`` so
+    cross-platform tests monkeypatching ``procstate._PLATFORM = "win32"`` match
+    identically on macOS and Linux.
+
+    On Windows 11 with WSL installed, ``C:\\Windows\\System32\\bash.exe`` (plus
+    SysWOW64/Sysnative and the Store WindowsApps alias) sits ahead of Git for
+    Windows on ``PATH``. Passing ``-c <command>`` to that launcher
+    double-evaluates shell syntax (stripping ``$VAR``, ``$@``, and backticks).
+    Detecting it lets :func:`resolve_bash_shell` prefer a real Windows bash
+    first, and lets :func:`execute_bash` feed commands over stdin (``-s``) when
+    WSL ``bash.exe`` is still chosen.
+    """
+    if not is_windows():
+        return False
+    candidate = path.strip()
+    if not candidate:
+        return False
+    drive, tail = ntpath.splitdrive(candidate)
+    if not drive and "/" not in tail and "\\" not in tail:
+        resolved = shutil.which(candidate)
+        if not resolved:
+            return False
+        candidate = resolved
+    elif os.name == "nt" and not ntpath.isabs(candidate):
+        candidate = os.path.abspath(candidate)
+    norm = ntpath.normcase(ntpath.normpath(candidate))
+    if norm.startswith("\\\\?\\"):
+        norm = norm[4:]
+    if norm.endswith(r"\microsoft\windowsapps\bash.exe") or norm.endswith(
+        r"\microsoft\windowsapps\bash"
+    ):
+        return True
+    roots = [
+        root.strip()
+        for root in (
+            os.environ.get("SystemRoot"),
+            os.environ.get("SYSTEMROOT"),
+            os.environ.get("WINDIR"),
+            os.environ.get("windir"),
+            r"C:\Windows",
+        )
+        if root and root.strip()
+    ]
+    for root in roots:
+        for subdir in ("System32", "SysWOW64", "Sysnative"):
+            for exe in ("bash.exe", "bash"):
+                expected = ntpath.normcase(ntpath.normpath(ntpath.join(root, subdir, exe)))
+                if expected.startswith("\\\\?\\"):
+                    expected = expected[4:]
+                if norm == expected:
+                    return True
+    return False
+
+
+def _split_windows_path(raw_path: str) -> list[str]:
+    """Split ``PATH`` into cleaned directory entries on Windows and POSIX tests."""
+    sep = os.pathsep if (os.name == "nt" or ";" not in raw_path) else ";"
+    entries: list[str] = []
+    for raw_entry in raw_path.split(sep):
+        cleaned = raw_entry.strip().strip('"')
+        if cleaned:
+            entries.append(cleaned)
+    return entries
+
+
+def _non_wsl_bash_on_path() -> str | None:
+    """Scan ``PATH`` entries for a non-legacy-WSL ``bash`` on Windows."""
+    raw_path = os.environ.get("PATH", "")
+    for entry in _split_windows_path(raw_path):
+        for name in ("bash", "bash.exe"):
+            candidate = shutil.which(name, path=entry)
+            if candidate and not _is_legacy_wsl_bash(candidate):
+                return candidate
+        # On native Windows, shutil.which prepends os.curdir (`.`); if cwd is
+        # itself System32, every entry probe returns System32\bash.exe. Check
+        # the directory directly for bash.exe/.cmd/.bat as a safe backstop
+        # (never bare `bash`, so POSIX cross-platform tests with mocked `which`
+        # never pick up `/bin/bash`).
+        if os.path.isdir(entry):
+            for exe in ("bash.exe", "bash.cmd", "bash.bat"):
+                direct = os.path.join(entry, exe)
+                if os.path.isfile(direct) and not _is_legacy_wsl_bash(direct):
+                    return direct
+    return None
+
+
 def resolve_bash_shell(configured: str | None) -> str:
     """Pick the interpreter the ``bash`` tool spawns (#629).
 
-    Order: the ``bash.shell`` config value when set and non-blank; else the
-    first ``bash`` on PATH (Homebrew's bash 5 when installed, else
-    ``/bin/bash`` on macOS or ``/usr/bin/bash`` on Linux); else
-    :func:`_last_resort_shell` — ``/bin/sh`` on POSIX, and on Windows a Git for
-    Windows ``bash.exe`` that ``which`` could not see, falling back to
+    Order: the ``bash.shell`` config value when set and non-blank; else on POSIX
+    the first ``bash`` on PATH (Homebrew's bash 5 when installed, else
+    ``/bin/bash`` on macOS or ``/usr/bin/bash`` on Linux) falling back to
+    ``/bin/sh``. On Windows: the first non-legacy-WSL ``bash`` on PATH (scanning
+    past ``System32\\bash.exe`` if WSL sits first), then Git for Windows'
+    install directories (:func:`_windows_bash_on_disk`), then the legacy WSL
+    ``bash.exe`` on PATH if that is the only bash present, and finally
     ``/bin/sh`` as a SENTINEL the caller refuses on with an install hint.
 
     Deliberately NOT ``$SHELL``: the login shell is zsh on macOS, and zsh's
@@ -2737,9 +2958,20 @@ def resolve_bash_shell(configured: str | None) -> str:
     reach ``execve`` verbatim and fail every call.
     """
     stripped = (configured or "").strip()
-    chosen = (
-        os.path.expanduser(stripped) if stripped else shutil.which("bash") or _last_resort_shell()
-    )
+    if stripped:
+        chosen = os.path.expanduser(stripped)
+        logger.debug("bash tool interpreter: %s", chosen)
+        return chosen
+    if not is_windows():
+        chosen = shutil.which("bash") or _last_resort_shell()
+        logger.debug("bash tool interpreter: %s", chosen)
+        return chosen
+    first_on_path = shutil.which("bash")
+    if first_on_path and not _is_legacy_wsl_bash(first_on_path):
+        chosen = first_on_path
+    else:
+        non_wsl_on_path = _non_wsl_bash_on_path() if first_on_path else None
+        chosen = non_wsl_on_path or _windows_bash_on_disk() or first_on_path or BASH_SHELL_FALLBACK
     logger.debug("bash tool interpreter: %s", chosen)
     return chosen
 
@@ -5858,8 +6090,26 @@ async def execute_bash(
         # step and reading `FileNotFoundError: [WinError 2]` naming a Unix
         # path they never asked for. See WINDOWS_NO_BASH_MESSAGE.
         return _error(tool_call_id, "bash", WINDOWS_NO_BASH_MESSAGE)
+    # Legacy WSL `bash.exe` on Windows double-evaluates `-c <command>`,
+    # stripping `$VAR`, `$@`, and backticks, and does not resolve extensionless
+    # `lop` to `lop.exe` or propagate Windows env vars without `WSLENV`.
+    # Applied AFTER `shell_env.child_environment` (preserving the fail-closed
+    # policy read before `ConfigManager`) and honoring `applied.exclude`.
+    wsl_stdin_transport = is_windows() and _is_legacy_wsl_bash(shell)
+    if wsl_stdin_transport:
+        applied = env_policy if env_policy is not None else shell_env.load_policy()
+        excluded = getattr(applied, "exclude", frozenset())
+        if "PATH" not in excluded:
+            env.update(
+                own_launcher_path_injection(
+                    scratch_root, parent_path=env.get("PATH", ""), wsl_shell=True
+                )
+            )
+        if "WSLENV" not in excluded:
+            extra_keys = tuple(str(name) for name in extra) if isinstance(extra, dict) else ()
+            env.update(_wsl_env_injection(env, extra_keys=extra_keys))
     cwd = _safe_cwd(context)
-    shell_argv = [shell, "-c", params.command]
+    shell_argv = [shell, "-s"] if wsl_stdin_transport else [shell, "-c", params.command]
     if confinement is not None:
         cwd_denial = confinement.cwd_denial(cwd)
         if cwd_denial is not None:
@@ -5930,6 +6180,8 @@ async def execute_bash(
         argv: Sequence[str], spawn_env: Mapping[str, str], report_fd: int | None = None
     ) -> asyncio.subprocess.Process:
         options = dict(spawn_options)
+        if wsl_stdin_transport:
+            options["stdin"] = asyncio.subprocess.PIPE
         if report_fd is not None:
             # The trampoline's report pipe: passed to the launcher only; the
             # trampoline marks it close-on-exec, so the shell never holds it.
@@ -6387,6 +6639,11 @@ async def execute_bash(
         cancelled task (review round 1, m2). Idempotent: the normal tail runs the
         same steps, so calling this on the way to that tail would be harmless too.
         """
+        if stdin_task is not None and not stdin_task.done():
+            stdin_task.cancel()
+        if wsl_stdin_transport and process.stdin is not None:
+            with contextlib.suppress(Exception):
+                process.stdin.close()
         transport = getattr(process, "_transport", None)
         if transport is not None:
             with contextlib.suppress(Exception):
@@ -6492,10 +6749,35 @@ async def execute_bash(
                 sink.append(safe)
                 _mirror(safe)
 
+    async def _feed_stdin() -> None:
+        # Legacy WSL `bash.exe -s` reads the command literally from stdin,
+        # avoiding `-c`'s double shell evaluation. Runs concurrently alongside
+        # stdout/stderr readers so large commands cannot deadlock pipe buffers.
+        writer = process.stdin
+        if writer is None:
+            return
+        payload = (
+            params.command if params.command.endswith("\n") else f"{params.command}\n"
+        ).encode("utf-8")
+        try:
+            writer.write(payload)
+            await writer.drain()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            with contextlib.suppress(Exception):
+                writer.close()
+
     # Hold the tasks ourselves so the readers are never abandoned mid-run.
     stdout_task = asyncio.create_task(_pump(process.stdout, stdout_chunks))
     stderr_task = asyncio.create_task(_pump(process.stderr, stderr_chunks))
+    stdin_task: asyncio.Task[None] | None = (
+        asyncio.create_task(_feed_stdin()) if wsl_stdin_transport else None
+    )
     readers = (stdout_task, stderr_task)
+    stream_tasks: tuple[asyncio.Task[None], ...] = (
+        (*readers, stdin_task) if stdin_task is not None else readers
+    )
 
     # The one settle thread a stop path started (see _kill); the result tail
     # waits on it so its notice reaches the agent in this result.
@@ -6846,14 +7128,14 @@ async def execute_bash(
                         await asyncio.wait_for(process.wait(), timeout=1.0)
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(
-                        asyncio.gather(stdout_task, stderr_task, return_exceptions=True),
+                        asyncio.gather(*stream_tasks, return_exceptions=True),
                         timeout=0.5,
                     )
-                for reader in readers:
-                    if not reader.done():
-                        reader.cancel()
-                if readers:
-                    await asyncio.gather(*readers, return_exceptions=True)
+                for task in stream_tasks:
+                    if not task.done():
+                        task.cancel()
+                if stream_tasks:
+                    await asyncio.gather(*stream_tasks, return_exceptions=True)
                 if not bg_wait.done():
                     bg_wait.cancel()
                     await asyncio.gather(bg_wait, return_exceptions=True)
@@ -7055,9 +7337,12 @@ async def execute_bash(
                 # No runner entry => no launch frame. EOF releases the idle
                 # keeper even if the cancelling task is itself interrupted.
                 service.close()
-            for reader in readers:
-                if not reader.done():
-                    reader.cancel()
+            for task in stream_tasks:
+                if not task.done():
+                    task.cancel()
+            if wsl_stdin_transport and process.stdin is not None:
+                with contextlib.suppress(Exception):
+                    process.stdin.close()
             if removal is not None:
                 removal.finish()
 
@@ -7084,6 +7369,12 @@ async def execute_bash(
                 _kill_unstarted()
             else:
                 _kill()
+                for task in stream_tasks:
+                    if not task.done():
+                        task.cancel()
+                if wsl_stdin_transport and process.stdin is not None:
+                    with contextlib.suppress(Exception):
+                        process.stdin.close()
             raise
         if removal is not None:
             removal.deferred = True
@@ -7129,8 +7420,12 @@ async def execute_bash(
             wait_task.cancel()
             if abort_waiter is not None and not abort_waiter.done():
                 abort_waiter.cancel()
-            for reader in readers:
-                reader.cancel()
+            for task in stream_tasks:
+                if not task.done():
+                    task.cancel()
+            if wsl_stdin_transport and process.stdin is not None:
+                with contextlib.suppress(Exception):
+                    process.stdin.close()
             return _error(
                 tool_call_id,
                 "bash",
@@ -7143,8 +7438,9 @@ async def execute_bash(
                 wait_task.cancel()
                 if abort_waiter is not None:
                     abort_waiter.cancel()
-                for reader in readers:
-                    reader.cancel()
+                for task in stream_tasks:
+                    if not task.done():
+                        task.cancel()
                 return _error(
                     tool_call_id,
                     "bash",
@@ -7267,11 +7563,21 @@ async def execute_bash(
             raise
         if signal is not None and signal.aborted:
             _kill()
+            if stdin_task is not None and not stdin_task.done():
+                stdin_task.cancel()
+            if wsl_stdin_transport and process.stdin is not None:
+                with contextlib.suppress(Exception):
+                    process.stdin.close()
             raise
         jobs = context.jobs if context is not None else None
         if jobs is None or not allow_bg:
             # No job manager or no ``jobs`` tool to observe a detached child: kill rather than leak.
             _kill()
+            if stdin_task is not None and not stdin_task.done():
+                stdin_task.cancel()
+            if wsl_stdin_transport and process.stdin is not None:
+                with contextlib.suppress(Exception):
+                    process.stdin.close()
             raise
         if pad_exceeded:
             # The same §10 rule for the pad watchdog: a pad-killed command must
@@ -7349,8 +7655,8 @@ async def execute_bash(
     # Bounded drain: the kill above EOFs both pipes; give the readers 250 ms
     # to consume what is already buffered so partial output survives.
     with contextlib.suppress(TimeoutError):
-        await asyncio.wait_for(asyncio.gather(*readers, return_exceptions=True), timeout=0.25)
-    for task in readers:
+        await asyncio.wait_for(asyncio.gather(*stream_tasks, return_exceptions=True), timeout=0.25)
+    for task in stream_tasks:
         if not task.done():
             task.cancel()
             with contextlib.suppress(BaseException):
