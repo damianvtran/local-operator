@@ -31641,16 +31641,14 @@ class Session:
                             _seam = getattr(self, "supplement_seam", None)
                             _cls_svc = _seam() if callable(_seam) else None
                             if _cls_svc is not None:
-                                _guard_friction_v1 = (
-                                    await _guard_rt.evaluate_active_trace_friction(
-                                        self._config_dir,
-                                        self._session_id,
-                                        outcome=_pre_outcome,
-                                        classification_service=_cls_svc,
-                                        messages=new_messages,
-                                        enrichment={"tool_call_count": _guard_turn_tool_calls},
-                                        team_id=_pre_live_team_id or None,
-                                    )
+                                _guard_friction_v1 = await _guard_rt.evaluate_active_trace_friction(
+                                    self._config_dir,
+                                    self._session_id,
+                                    outcome=_pre_outcome,
+                                    classification_service=_cls_svc,
+                                    messages=new_messages,
+                                    enrichment={"tool_call_count": _guard_turn_tool_calls},
+                                    team_id=_pre_live_team_id or None,
                                 )
                     except asyncio.CancelledError:
                         raise

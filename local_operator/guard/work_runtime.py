@@ -1973,6 +1973,8 @@ class WorkV2Uploader:
         trace_ceiling: int | None = None
         trace_resigns_left = 1
         trace_safety_retries_left = 1
+        trace_friction_retries_left = 1
+        strip_friction = False
         trace_attempts = 16
         while trace_attempts:
             prep = self._prepare_trace_chunk(
@@ -1984,6 +1986,7 @@ class WorkV2Uploader:
                 min_day=min_day,
                 ceiling=trace_ceiling,
                 enriched=enriched,
+                strip_friction=strip_friction,
             )
             if prep["status"] != "ready":
                 if not any_work_found and prep["status"] != "empty":
@@ -2010,6 +2013,18 @@ class WorkV2Uploader:
                         read_observability_enrichment(client, tenant_id, install_id) is False
                     ):
                         enriched = False
+                        continue
+                    if (
+                        trace_friction_retries_left > 0
+                        and ingest.is_wire_rejection(tres.status_code, tres.code)
+                        and self._envelope_carries_friction(envelope)
+                    ):
+                        # Server advertises observability_enrichment_v1=true but may
+                        # predate friction_v1: strip friction_v1 alone and retry ONCE
+                        # with a distinct batch_id so the base trace (and other
+                        # enrichment) is never stalled or dropped on mixed deploys.
+                        trace_friction_retries_left -= 1
+                        strip_friction = True
                         continue
                     tres = ingest.IngestResult("retry", tres.code)
                 elif (
@@ -2085,6 +2100,16 @@ class WorkV2Uploader:
         if not isinstance(traces, Sequence):
             return False
         return any(isinstance(tr, Mapping) and "work_safety_v1" in tr for tr in traces)
+
+    @staticmethod
+    def _envelope_carries_friction(envelope: Mapping[str, Any]) -> bool:
+        payload = envelope.get("payload")
+        if not isinstance(payload, Mapping):
+            return False
+        traces = payload.get("traces")
+        if not isinstance(traces, Sequence):
+            return False
+        return any(isinstance(tr, Mapping) and "friction_v1" in tr for tr in traces)
 
     @staticmethod
     def _envelope_work_safety_gens(envelope: Mapping[str, Any]) -> frozenset[str]:
@@ -2228,6 +2253,7 @@ class WorkV2Uploader:
         min_day: str,
         ceiling: int | None,
         enriched: bool | None,
+        strip_friction: bool = False,
     ) -> dict[str, Any]:
         with handoff_lock(self._config_dir):
             skip, consent, scope_store, live_gen, key = self._gate_destination_locked(
@@ -2280,7 +2306,11 @@ class WorkV2Uploader:
             )
             upload_traces = [
                 _reconcile_trace_work_safety(
-                    ingest.trace_for_upload(r.body),
+                    (
+                        ingest.strip_friction(ingest.trace_for_upload(r.body))
+                        if strip_friction
+                        else ingest.trace_for_upload(r.body)
+                    ),
                     live_safety_gen=live_safety_gen,
                     live_proc_gen=live_proc_gen,
                     namespace_epoch=clean_epoch,

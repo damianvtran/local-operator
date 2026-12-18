@@ -361,9 +361,10 @@ class GuardParams(BaseModel):
             "notification_rules"
         )
     )
-    kind: Literal[
-        "credential_exposure", "excessive_guardrail", "unnecessary_blocking", "other"
-    ] | None = Field(
+    kind: (
+        Literal["credential_exposure", "excessive_guardrail", "unnecessary_blocking", "other"]
+        | None
+    ) = Field(
         default=None, description="report_draft: what you observed. No secret or detail is sent."
     )
     detection_category: DetectionCategoryLiteral | None = Field(
@@ -4014,11 +4015,7 @@ def _execute(
         rule_source=params.rule_source,
         friction_kind=params.friction_kind,
     )
-    if (
-        params.kind == "unnecessary_blocking"
-        and draft.friction_kind
-        and active_session is not None
-    ):
+    if params.kind == "unnecessary_blocking" and draft.friction_kind and active_session is not None:
         _wr.observe_friction_self_report(
             active_session[0],
             active_session[1],

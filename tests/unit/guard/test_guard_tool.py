@@ -676,9 +676,7 @@ def test_update_advisory_local_validation_and_role_guards(
     _raise_guard(root)
 
     # report_draft refuses note & advisory triage fields (no free-text on reports).
-    assert _run(
-        {"action": "report_draft", "kind": "other", "note": "synthetic_free_text"}
-    ).is_error
+    assert _run({"action": "report_draft", "kind": "other", "note": "synthetic_free_text"}).is_error
     assert _run({"action": "status", "advisory_code": "low_cache_hit_rate"}).is_error
 
     # Missing required fields.

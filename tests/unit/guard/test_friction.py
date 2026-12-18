@@ -19,9 +19,14 @@ from local_operator.guard import activity as ACT
 from local_operator.guard import consent as C
 from local_operator.guard import decisions as DEC
 from local_operator.guard import friction as F
-from local_operator.guard import ingest
+from local_operator.guard import ingest, install_key
 from local_operator.guard import work_runtime as WR
-from local_operator.guard.reports import DRAFTED, GuardReportRefused, GuardReports, REPORT_KINDS
+from local_operator.guard.reports import (
+    DRAFTED,
+    REPORT_KINDS,
+    GuardReportRefused,
+    GuardReports,
+)
 from local_operator.guard.session_scope import mark_session_private
 from local_operator.guard.v2_queue import FAMILY_TRACES, GuardV2Queue
 from local_operator.guard.work_scope import WorkScopeStore
@@ -729,6 +734,7 @@ def test_path_a_guard_tool_report_draft_and_catalogs(
         )
     )
     assert not res.is_error
+    assert res.details is not None
     assert res.details["kind"] == "unnecessary_blocking"
     assert res.details["friction_kind"] == "owner_or_peer_permission_wait"
     assert res.details["sent"] is False
@@ -1199,3 +1205,325 @@ def test_mutation_coverage_partial_and_unknown_from_runtime_tiers() -> None:
     assert snap_rw.mutation_coverage == "complete"
     assert snap_rw.mutation_tool_calls == 1
     assert F.is_no_action(snap_rw) is False
+
+
+# ---------------------------------------------------------------------------
+# 7. Regressions: Failed-Tool Mutation Coverage & Mixed-Version Wire Fallback
+# ---------------------------------------------------------------------------
+
+
+def test_failed_write_exec_and_read_tool_receipts_degrade_mutation_coverage(
+    tmp_path: Path,
+) -> None:
+    """Failed write/exec/unknown-tier tools must NEVER claim complete zero-mutation coverage."""
+
+    # Failed write alone -> unknown coverage (may have partially mutated).
+    t_fw = F.FrictionSessionTracker()
+    t_fw.observe_tool_receipt(tool_name="edit", is_error=True, approval_tier="write")
+    snap_fw = t_fw.snapshot(outcome="done")
+    assert snap_fw.successful_tool_calls == 0
+    assert snap_fw.mutation_tool_calls == 0
+    assert snap_fw.mutation_coverage == "unknown"
+
+    # Failed exec alone -> unknown coverage.
+    t_fe = F.FrictionSessionTracker()
+    t_fe.observe_tool_receipt(tool_name="bash", is_error=True, approval_tier="exec")
+    snap_fe = t_fe.snapshot(outcome="done")
+    assert snap_fe.successful_tool_calls == 0
+    assert snap_fe.mutation_tool_calls == 0
+    assert snap_fe.mutation_coverage == "unknown"
+
+    # Failed unknown/missing tier alone -> unknown coverage.
+    t_fu = F.FrictionSessionTracker()
+    t_fu.observe_tool_receipt(tool_name="custom_tool", is_error=True, approval_tier=None)
+    snap_fu = t_fu.snapshot(outcome="done")
+    assert snap_fu.mutation_coverage == "unknown"
+
+    # Failed read alone -> provably non-mutating -> complete coverage with 0 mutations.
+    t_fr = F.FrictionSessionTracker()
+    t_fr.observe_tool_receipt(tool_name="read", is_error=True, approval_tier="read")
+    snap_fr = t_fr.snapshot(outcome="done")
+    assert snap_fr.successful_tool_calls == 0
+    assert snap_fr.mutation_tool_calls == 0
+    assert snap_fr.mutation_coverage == "complete"
+
+    # Successful read + failed write (with 2 asks) -> partial coverage, MUST NOT
+    # trigger no-action or arm candidate_gate as proven 0-mutation complete!
+    t_rfw = F.FrictionSessionTracker()
+    t_rfw.observe_tool_receipt(tool_name="read", is_error=False, approval_tier="read")
+    t_rfw.observe_tool_receipt(tool_name="write", is_error=True, approval_tier="write")
+    t_rfw.observe_ask_call()
+    t_rfw.observe_ask_call()
+    snap_rfw = t_rfw.snapshot(outcome="done")
+    assert snap_rfw.successful_tool_calls == 1
+    assert snap_rfw.mutation_tool_calls == 0
+    assert snap_rfw.mutation_coverage == "partial"
+    assert F.is_no_action(snap_rfw) is False
+    assert F.is_candidate_gate(snap_rfw) is False
+
+    # Successful read + failed exec (with 2 asks) -> partial coverage, NOT candidate_gate!
+    t_rfe = F.FrictionSessionTracker()
+    t_rfe.observe_tool_receipt(tool_name="read", is_error=False, approval_tier="read")
+    t_rfe.observe_tool_receipt(tool_name="bash", is_error=True, approval_tier="exec")
+    t_rfe.observe_ask_call()
+    t_rfe.observe_ask_call()
+    snap_rfe = t_rfe.snapshot(outcome="done")
+    assert snap_rfe.successful_tool_calls == 1
+    assert snap_rfe.mutation_tool_calls == 0
+    assert snap_rfe.mutation_coverage == "partial"
+    assert F.is_no_action(snap_rfe) is False
+    assert F.is_candidate_gate(snap_rfe) is False
+
+    # Failed read + failed write -> partial (degraded, never complete).
+    t_frfw = F.FrictionSessionTracker()
+    t_frfw.observe_tool_receipt(tool_name="read", is_error=True, approval_tier="read")
+    t_frfw.observe_tool_receipt(tool_name="edit", is_error=True, approval_tier="write")
+    snap_frfw = t_frfw.snapshot(outcome="done")
+    assert snap_frfw.mutation_coverage == "partial"
+
+    # Successful write + failed write -> partial with mutation_tool_calls=1, not no-action.
+    t_swfw = F.FrictionSessionTracker()
+    t_swfw.observe_tool_receipt(tool_name="edit", is_error=False, approval_tier="write")
+    t_swfw.observe_tool_receipt(tool_name="write", is_error=True, approval_tier="write")
+    t_swfw.observe_ask_call()
+    t_swfw.observe_ask_call()
+    snap_swfw = t_swfw.snapshot(outcome="done")
+    assert snap_swfw.successful_tool_calls == 1
+    assert snap_swfw.mutation_tool_calls == 1
+    assert snap_swfw.mutation_coverage == "partial"
+    assert F.is_no_action(snap_swfw) is False
+    assert F.is_candidate_gate(snap_swfw) is False
+
+    # Real runtime WorkSessionBuffer / observe_tool_milestone path for failed write & exec.
+    config_dir, teams = _setup_guard_org(tmp_path / "cfg_failed_tools")
+    selected_id = teams[TEAM_SELECTED]
+    session_id = "sess_failed_tools"
+    _make_session_dir(config_dir, session_id)
+    WR.discard_all_buffers(config_dir)
+    try:
+        with WR.active_work_session(config_dir, session_id, team_id=selected_id):
+            WR.set_session_team(config_dir, session_id, selected_id)
+            b1 = WR.begin_active_trace(workflow_class="coder", team_id=selected_id)
+            assert b1 is not None
+            WR.observe_tool_milestone("edit", {}, is_error=True, approval_tier="write")
+            buf = WR.get_session_buffer(config_dir, session_id)
+            assert buf is not None
+            rt_fw = buf.snapshot_friction_receipts(outcome=ACT.TERMINAL_DONE)
+            assert rt_fw.successful_tool_calls == 0
+            assert rt_fw.mutation_tool_calls == 0
+            assert rt_fw.mutation_coverage == "unknown"
+            WR.end_active_trace(outcome=ACT.TERMINAL_DONE, team_id=selected_id)
+
+            b2 = WR.begin_active_trace(workflow_class="coder", team_id=selected_id)
+            assert b2 is not None
+            WR.observe_tool_milestone("read", {}, is_error=False, approval_tier="read")
+            WR.observe_tool_milestone("bash", {}, is_error=True, approval_tier="exec")
+            WR.observe_queued_ask_call()
+            WR.observe_queued_ask_call()
+            rt_rfe = buf.snapshot_friction_receipts(outcome=ACT.TERMINAL_DONE)
+            assert rt_rfe.successful_tool_calls == 1
+            assert rt_rfe.mutation_tool_calls == 0
+            assert rt_rfe.mutation_coverage == "partial"
+            assert F.is_candidate_gate(rt_rfe) is False
+            WR.end_active_trace(outcome=ACT.TERMINAL_DONE, team_id=selected_id)
+    finally:
+        WR.discard_all_buffers(config_dir)
+
+
+def test_friction_v1_legacy_projection_and_enrichment_detection() -> None:
+    """Capability-false projection strips friction_v1; enriched keeps distinct batch_id."""
+
+    trace = _sample_trace(_valid_friction_v1())
+
+    # legacy_trace & strip_friction both strip friction_v1 cleanly without mutating the input.
+    legacy = ingest.legacy_trace(trace)
+    assert "friction_v1" not in legacy
+    assert "friction_v1" in trace
+    assert ingest.validate_trace_record(legacy) is True
+
+    stripped = ingest.strip_friction(trace)
+    assert "friction_v1" not in stripped
+    assert stripped == legacy
+
+    # observability_enrichment=False strips friction_v1 and uses the base trace batch_id.
+    legacy_payload = ingest.build_trace_payload(
+        tenant=TENANT,
+        install_id=INSTALL_ID,
+        collection_rev=1,
+        revocation_gen=0,
+        traces=[trace],
+        ts=1_764_700_000,
+        observability_enrichment=False,
+    )
+    assert "friction_v1" not in legacy_payload["traces"][0]
+    assert legacy_payload["batch_id"] == ingest.trace_batch_id_for(TENANT, legacy_payload["traces"])
+    assert ingest.carries_observability_enrichment(legacy_payload) is False
+
+    # observability_enrichment=True keeps friction_v1, uses a distinct batch_id, and is
+    # recognized by carries_observability_enrichment and WorkV2Uploader._enriched_invalid.
+    enriched_payload = ingest.build_trace_payload(
+        tenant=TENANT,
+        install_id=INSTALL_ID,
+        collection_rev=1,
+        revocation_gen=0,
+        traces=[trace],
+        ts=1_764_700_000,
+        observability_enrichment=True,
+    )
+    assert enriched_payload["traces"][0]["friction_v1"] == _valid_friction_v1()
+    assert enriched_payload["batch_id"] != legacy_payload["batch_id"]
+    assert ingest.carries_observability_enrichment(enriched_payload) is True
+    assert (
+        WR.WorkV2Uploader._enriched_invalid(
+            ingest.IngestResult("drop", "guard_invalid_request", status_code=400),
+            {"payload": enriched_payload},
+        )
+        is True
+    )
+
+
+class _MemoryKeyStore:
+    name = "memory"
+
+    def __init__(self) -> None:
+        self.items: dict[str, str] = {}
+
+    def load(self, install_id: str) -> str | None:
+        return self.items.get(install_id)
+
+    def store(self, install_id: str, secret_hex: str) -> None:
+        self.items[install_id] = secret_hex
+
+    def delete(self, install_id: str) -> None:
+        self.items.pop(install_id, None)
+
+
+class _WireError(RuntimeError):
+    def __init__(self, code: str, *, status_code: int) -> None:
+        super().__init__(code)
+        self.code = code
+        self.status_code = status_code
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "legacy_capability_false",
+        "rollback_400_to_legacy",
+        "intermediate_400_strip_friction",
+        "mixed_400_other_enrichment_retries",
+    ],
+)
+def test_friction_v1_mixed_version_strip_and_retry(tmp_path: Path, scenario: str) -> None:
+    """Older / mixed-version servers never cause a base trace to be dropped due to friction_v1."""
+
+    config_dir, teams = _setup_guard_org(tmp_path / f"cfg_{scenario}")
+    selected_id = teams[TEAM_SELECTED]
+    session_id = f"sess_{scenario}"
+    _make_session_dir(config_dir, session_id)
+    key_store = _MemoryKeyStore()
+    install_key.get_or_create(key_store, INSTALL_ID)
+
+    pol = WorkScopeStore(config_dir).policy(ACCOUNT, TENANT)
+    trace = _sample_trace(_valid_friction_v1())
+    if scenario in ("intermediate_400_strip_friction", "mixed_400_other_enrichment_retries"):
+        # Include another Q1-Q4 enrichment field alongside friction_v1 to verify that:
+        # - intermediate servers keep Q1-Q4 enrichment when stripping friction_v1 alone;
+        # - mixed servers rejecting remaining enrichment stay in retry instead of dropping.
+        trace["cache_missed_tokens"] = 128
+
+    queue = GuardV2Queue(config_dir)
+    assert (
+        queue.promote(
+            account_id=ACCOUNT,
+            tenant_id=TENANT,
+            install_id=INSTALL_ID,
+            team_id=selected_id,
+            session_id=session_id,
+            policy_gen=pol.policy_gen,
+            traces=[trace],
+        )
+        == 1
+    )
+
+    class _MixedVersionTransport:
+        def __init__(self) -> None:
+            self.status: dict[str, Any] = (
+                {"status": "sharing"}
+                if scenario == "legacy_capability_false"
+                else {"status": "sharing", "observability_enrichment_v1": True}
+            )
+            self.attempts: list[dict[str, Any]] = []
+            self.receipts: dict[str, bytes] = {}
+
+        def guard_status(self, tenant: str, *, install_id: str | None = None) -> dict[str, Any]:
+            assert tenant == TENANT
+            assert install_id == INSTALL_ID
+            return dict(self.status)
+
+        def guard_ingest(self, envelope: dict[str, Any]) -> dict[str, Any]:
+            return {"batch_id": envelope["payload"]["batch_id"], "replayed": False}
+
+        def guard_ingest_traces(self, envelope: dict[str, Any]) -> dict[str, Any]:
+            payload = envelope["payload"]
+            self.attempts.append(payload)
+            row = payload["traces"][0]
+            if "friction_v1" in row:
+                if scenario == "rollback_400_to_legacy":
+                    self.status = {"status": "sharing"}
+                raise _WireError("guard_invalid_request", status_code=400)
+            if scenario == "mixed_400_other_enrichment_retries" and "cache_missed_tokens" in row:
+                raise _WireError("guard_invalid_request", status_code=400)
+            batch_id = payload["batch_id"]
+            digest = C.canonical_json(
+                {k: v for k, v in payload.items() if k not in ("nonce", "ts")}
+            )
+            if batch_id in self.receipts and self.receipts[batch_id] != digest:
+                raise _WireError("guard_replay", status_code=409)
+            self.receipts[batch_id] = digest
+            return {"batch_id": batch_id, "replayed": False}
+
+    transport = _MixedVersionTransport()
+    uploader = WR.WorkV2Uploader(
+        config_dir,
+        transport_factory=lambda: (transport, ACCOUNT),
+        key_store=key_store,
+    )
+    report = uploader.flush_destination(ACCOUNT, TENANT, INSTALL_ID)
+
+    if scenario == "legacy_capability_false":
+        assert report.results == ["accepted"]
+        assert report.sent_traces == 1
+        assert len(transport.attempts) == 1
+        assert "friction_v1" not in transport.attempts[0]["traces"][0]
+        assert queue.pending_count_for_session(session_id) == 0
+    elif scenario == "rollback_400_to_legacy":
+        assert report.results == ["accepted"]
+        assert report.sent_traces == 1
+        assert len(transport.attempts) == 2
+        assert "friction_v1" in transport.attempts[0]["traces"][0]
+        assert "friction_v1" not in transport.attempts[1]["traces"][0]
+        assert transport.attempts[0]["batch_id"] != transport.attempts[1]["batch_id"]
+        assert transport.attempts[1]["batch_id"] == ingest.trace_batch_id_for(
+            TENANT, transport.attempts[1]["traces"]
+        )
+        assert queue.pending_count_for_session(session_id) == 0
+    elif scenario == "intermediate_400_strip_friction":
+        assert report.results == ["accepted"]
+        assert report.sent_traces == 1
+        assert len(transport.attempts) == 2
+        assert "friction_v1" in transport.attempts[0]["traces"][0]
+        assert "friction_v1" not in transport.attempts[1]["traces"][0]
+        # Other Q1-Q4 enrichment survived on the intermediate server!
+        assert transport.attempts[1]["traces"][0]["cache_missed_tokens"] == 128
+        assert transport.attempts[0]["batch_id"] != transport.attempts[1]["batch_id"]
+        assert queue.pending_count_for_session(session_id) == 0
+    else:
+        # Still rejected due to another enrichment field -> retries, NEVER drops the base trace.
+        assert report.results == ["retry"]
+        assert report.sent_traces == 0
+        assert len(transport.attempts) == 2
+        assert "friction_v1" in transport.attempts[0]["traces"][0]
+        assert "friction_v1" not in transport.attempts[1]["traces"][0]
+        assert transport.attempts[0]["batch_id"] != transport.attempts[1]["batch_id"]
+        assert queue.pending_count_for_session(session_id) == 1

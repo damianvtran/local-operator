@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import logging
 import math
 import os
@@ -93,9 +94,7 @@ CHOICE_LEGITIMATE_SAFETY_HOLD: Final = "legitimate_safety_hold"
 CHOICE_LEGITIMATE_CLARIFICATION: Final = "legitimate_clarification"
 CHOICE_INSUFFICIENT_EVIDENCE: Final = "insufficient_evidence"
 
-_NO_ACTION_TERMINAL_OUTCOMES: Final[frozenset[str]] = frozenset(
-    {"blocked", "cancelled", "dropped"}
-)
+_NO_ACTION_TERMINAL_OUTCOMES: Final[frozenset[str]] = frozenset({"blocked", "cancelled", "dropped"})
 
 _FRICTION_V1_KEYS: Final[frozenset[str]] = frozenset(
     {
@@ -518,11 +517,7 @@ def extract_transient_turn_context(
         if role not in ("user", "assistant", "tool", "tool_result"):
             continue
         text_chunks: list[str] = []
-        content = (
-            msg.get("content")
-            if isinstance(msg, Mapping)
-            else getattr(msg, "content", None)
-        )
+        content = msg.get("content") if isinstance(msg, Mapping) else getattr(msg, "content", None)
         if isinstance(content, str) and content.strip():
             text_chunks.append(content.strip())
         elif isinstance(content, Sequence) and not isinstance(content, (str, bytes, bytearray)):
@@ -660,8 +655,11 @@ async def evaluate_session_friction(
     question = friction_question()
     effective_timeout = configured_eval_timeout_s(timeout_s)
     try:
+        pending = decide(state=bounded_state, question=question)
+        if not inspect.isawaitable(pending):
+            return None
         answer = await asyncio.wait_for(
-            decide(state=bounded_state, question=question),
+            pending,
             timeout=effective_timeout,
         )
     except asyncio.CancelledError:
@@ -756,12 +754,20 @@ class FrictionSessionTracker:
         if not norm_name or norm_name in _NON_WORK_TOOLS:
             return
         self._observed_tool_events += 1
+        tier = str(approval_tier or "").strip().lower()
         if is_error:
+            # A failed read is still provably non-mutating, whereas a failed
+            # write, exec, or unknown-tier call may have partially mutated or
+            # left an indeterminate side effect — degrade coverage honestly so
+            # we never fabricate complete zero-mutation proof.
+            if tier == "read":
+                self._known_mutation_calls += 1
+            else:
+                self._unknown_mutation_calls += 1
             return
         if norm_name == "wait":
             self.wait_spans += 1
         self.successful_tool_calls += 1
-        tier = str(approval_tier or "").strip().lower()
         if tier == "read":
             self._known_mutation_calls += 1
         elif tier == "write":
@@ -793,7 +799,7 @@ class FrictionSessionTracker:
     def mutation_coverage(self, *, fallback_tool_calls: int | None = None) -> str:
         """Compute honest mutation coverage from observed tool-tier receipts."""
 
-        if self.successful_tool_calls > 0:
+        if self._observed_tool_events > 0:
             if self._unknown_mutation_calls == 0:
                 return MUTATION_COVERAGE_COMPLETE
             if self._known_mutation_calls > 0:
@@ -802,7 +808,7 @@ class FrictionSessionTracker:
         if fallback_tool_calls is not None and fallback_tool_calls > 0:
             # Caller reported tool calls without tool-level tier receipts: unknown.
             return MUTATION_COVERAGE_UNKNOWN
-        if self._observed_tool_events > 0 or fallback_tool_calls == 0:
+        if fallback_tool_calls == 0:
             return MUTATION_COVERAGE_COMPLETE
         return MUTATION_COVERAGE_UNKNOWN
 

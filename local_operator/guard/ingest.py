@@ -276,6 +276,7 @@ _TRACE_ENRICHMENT_KEYS: Final = frozenset(
         "mcp_unhealthy_servers",
         "stale_team_names",
         "stale_skill_names",
+        "friction_v1",
     }
 )
 _TRACE_SPAN_REQUIRED_KEYS: Final = frozenset({"span_id", "kind", "offset_ms", "duration_ms"})
@@ -1411,9 +1412,9 @@ def sign(key: Any, payload: Mapping[str, Any]) -> dict[str, Any]:
 def trace_for_upload(trace: Mapping[str, Any]) -> dict[str, Any]:
     """Repair newly invalid optional fields from old queued rows, without changing IDs."""
     entry = dict(trace)
-    for key in (
-        _TRACE_ENRICHMENT_KEYS | {"model_id", "team_label", "work_safety_v1", "friction_v1"}
-    ) & (entry.keys()):
+    for key in (_TRACE_ENRICHMENT_KEYS | {"model_id", "team_label", "work_safety_v1"}) & (
+        entry.keys()
+    ):
         if not _valid_trace_optional_field(key, entry[key]):
             del entry[key]
     if all(
@@ -1429,6 +1430,12 @@ def strip_work_safety(trace: Mapping[str, Any]) -> dict[str, Any]:
     """Return a shallow copy of ``trace`` with ``work_safety_v1`` removed."""
 
     return {k: v for k, v in trace.items() if k != "work_safety_v1"}
+
+
+def strip_friction(trace: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of ``trace`` with ``friction_v1`` removed."""
+
+    return {k: v for k, v in trace.items() if k != "friction_v1"}
 
 
 def legacy_trace(trace: Mapping[str, Any]) -> dict[str, Any]:
