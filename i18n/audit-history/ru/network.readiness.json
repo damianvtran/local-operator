@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ru",
   "namespace": "network.readiness",
-  "history_sha256": "5f7b817fc7b03c5cd3db361ce890a792c24a404a5f9156dd9bcb912a542c8f10",
+  "history_sha256": "8acd970585edd5304e12bba4ff3553f1e4d52fa392349f99d341859b1aabf6b2",
   "entries": [
     {
       "locale": "ru",
@@ -49,6 +49,32 @@
       },
       "status": "translated",
       "note": "Translator-only receipt (direct LLM reasoning, no MT service) for branch fix/readiness-mcp-ref-evidence @ 24ef2d4767: 8 new per-reference MCP readiness keys (mcp.ref_refused, ref_refused_remedy, ref_refused_stale, ref_refused_undated, ref_retry_remedy, references_accepted, references_accepted_stale, references_accepted_undated); existing references_present unchanged. Placeholders kept in en first-appearance order; `lop network mcp credentials --repair` byte-identical; {when} (English clock/age phrase) left untranslated; 'may be out of date' and 'not verified/not recorded' hedges kept, no claim of current usability. network.readiness must not ship for this locale until an independent i18n-auditor appends a passed receipt against this source hash."
+    },
+    {
+      "locale": "ru",
+      "namespace": "network.readiness",
+      "source_sha256": "a920250e005cfc70afc6c0d95699df667b379c5d778e32a99f57bd1ea5966ca2",
+      "translation_sha256": "3a3616ea2db3aec98a9f52e1b307537e7b0aed33c696e1031eeba38a795adf3f",
+      "context_sha256": "96e5d48369a95b47b50d833d8ec369bf7d49f0ba3e84db0ed61a540e9fc3e11b",
+      "translator": {
+        "agent": "i18n-translator (lopdev)",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-18",
+        "run_id": "75affa14d9b3"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev)",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-18",
+        "run_id": "e1961747a1f9",
+        "independent_from_translator": true,
+        "result": "passed",
+        "unresolved_blocker_major": 0,
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent audit, 8 new keys: PASS 0 findings. Hedges (могут быть устаревшими, не зафиксировано, не проверялось) kept; вы; устройство-prefixed labels avoid case breaks; command/placeholders byte-identical; references_present unchanged."
     }
   ]
 }
