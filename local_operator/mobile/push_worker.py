@@ -84,11 +84,12 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Protocol
 
+from local_operator.asks import store as ask_store
 from local_operator.config import read_config_values
 from local_operator.mobile import push_devices as mobile_push_devices
 from local_operator.mobile import push_handles
@@ -97,6 +98,9 @@ from local_operator.mobile.push_payload import (
     SOUND_CUSTOM_FIELD,
     TYPE_COMPLETION,
     TYPE_DIGEST,
+    URGENCY_HIGH,
+    ask_emit_key,
+    ask_payload,
     attention_emit_key,
     attention_payload,
     completion_emit_key,
@@ -104,10 +108,17 @@ from local_operator.mobile.push_payload import (
     digest_emit_key,
     digest_payload,
     emit_body,
+    notification_emit_key,
+    notification_payload,
     push_sound,
 )
 from local_operator.notifications import routing as push_routing
 from local_operator.notifications.catalog_view import selected_push_stem
+from local_operator.notifications.store import (
+    PSEUDO_SESSION_IDS,
+    SYSTEM_KEY_PREFIXES,
+    NotificationStore,
+)
 from local_operator.session.attention import AttentionStore
 from local_operator.session.runtime.presence import (
     PRESENCE_TTL_S,
@@ -184,12 +195,38 @@ EMIT_RETRY_INTERVAL_S = EMIT_RETRY_WINDOW_S / (EMIT_RETRY_ATTEMPTS - 1)
 #: keeps every body it sends within it.
 MAX_EXCLUDE_IDS = 10
 
-#: The three kinds of emit this worker composes. A DIGEST is the coalesced
-#: catch-up of more than ``BURST_LIMIT`` eligible rows (§2.1); an ATTENTION emit
-#: is a badge correction raised because a read moved somewhere on this machine.
+#: The emit kinds this worker composes. A DIGEST is the coalesced catch-up of
+#: more than ``BURST_LIMIT`` eligible baseline rows (§2.1); an ATTENTION emit
+#: is a badge correction raised because a read moved somewhere on this machine;
+#: a NOTIFICATION emit carries a high-priority ``notifications.db`` row (parked
+#: gate or explicit urgent agent ``notify``) on the ``completion`` wire shape.
 EVENT_COMPLETION = "completion"
 EVENT_DIGEST = "digest"
 EVENT_ATTENTION = "attention"
+EVENT_NOTIFICATION = "notification"
+#: A queued ask pushed at the moment it is raised (``asks/``), as opposed to the
+#: end-of-run ``completion`` that says "this run is waiting on you".
+EVENT_ASK = "ask"
+
+#: The ask ledger's two states (see ``WorkerCursors.asks``).
+ASK_PUSHED = "p"
+ASK_SKIPPED = "s"
+
+#: How long a ledger row outlives its ask's disappearance from the index. The
+#: index keeps a settled ask for ``asks.store.LATE_WINDOW_S`` (7 days), so a row
+#: older than that and absent from the index can never be seen again.
+ASK_LEDGER_KEEP_MS = 7 * 24 * 3600 * 1000
+
+#: Hard ceiling on the ledger, oldest evicted first. Eight open asks per session
+#: (``asks.policy.OPEN_ASK_CAP``) over a week stays far below it; it exists so a
+#: pathological machine cannot grow ``mobile-push-worker.json`` without bound.
+ASK_LEDGER_MAX = 2048
+
+#: Per-item cooldown for keyed ``notify(priority="high")`` updates (``revision > 1``)
+#: matching ``notifications/store.py::BANNER_COOLDOWN_MS`` so recurring watchers
+#: cannot buzz the phone every few minutes. First emissions (``revision == 1``)
+#: and parked gates (``gate:*``) bypass this cooldown.
+NOTIFICATION_PUSH_COOLDOWN_S = 30 * 60
 
 #: Each kind's value IS its ``type`` on the wire (a test asserts the three
 #: against ``push_payload``), and the three are deliberately not one form with
@@ -227,6 +264,14 @@ class WorkerCursors:
     supersede_cursor: int = 0
     attention_sequence: int = 0
     enabled_at: float = 0.0
+    #: Durable sequence cursor over ``notifications.db`` (``items.seq``).
+    #: Seeded to ``NotificationStore.high_water()`` on fresh baseline and when
+    #: upgrading an older state file that predates this key, so an upgrade
+    #: never replays historical inbox rows and never re-baselines ``attention.db``.
+    notification_cursor: int = 0
+    #: Internal upgrade marker set only by :meth:`from_json` when an existing
+    #: file lacks ``notification_cursor``; consumed once by :meth:`PushWorker._load`.
+    _notification_cursor_missing: bool = field(default=False, repr=False, compare=False)
     #: The pending coalescing window: ``{emit_id, publications, supersedes}``.
     #:
     #: DURABLE, and that is a contract requirement rather than tidiness (§3.4 at
@@ -239,15 +284,44 @@ class WorkerCursors:
     #: re-minting. What the cursor only DERIVES is this window, which is exactly
     #: why the id has to be stored for the one visible type.
     digest_window: dict[str, Any] | None = None
+    #: The ask-raise ledger: ``"<session_id>/<ask_id>" -> [state, handled_at_ms]``
+    #: where ``state`` is :data:`ASK_PUSHED` (the cloud accepted its push) or
+    #: :data:`ASK_SKIPPED` (no push will ever be sent for it: held and then seen
+    #: at the desk, answered/withdrawn/timed out before it could go, no device,
+    #: or present before this worker was enabled).
+    #:
+    #: A LEDGER OF IDS, NOT A SEQUENCE CURSOR, because an ask has no monotone
+    #: position the way an ``attention.db`` publication or a ``notifications.db``
+    #: row does; its identity is ``(session, ask id)``. It is the durable half of
+    #: "one push per ask": a restart reads it back and an ask in it is never
+    #: considered again, exactly as a cursor makes a resolved position
+    #: unreachable. An ask NOT in it that is still open is re-derived and re-sent
+    #: under the same :func:`ask_emit_key`, which the cloud turns into a duplicate
+    #: ``202`` — the same replay story the cursors tell.
+    asks: dict[str, list[Any]] = field(default_factory=dict)
+    #: Internal upgrade marker set only by :meth:`from_json` when the file has no
+    #: usable ``asks`` ledger; consumed once by :meth:`PushWorker._load`, which
+    #: seeds the ledger with every ask that already exists so an upgrade never
+    #: pushes history.
+    _asks_missing: bool = field(default=False, repr=False, compare=False)
 
     def as_json(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "publication_cursor": self.publication_cursor,
             "supersede_cursor": self.supersede_cursor,
             "attention_sequence": self.attention_sequence,
             "enabled_at": self.enabled_at,
+            "notification_cursor": self.notification_cursor,
             "digest_window": self.digest_window,
         }
+        # NOT written until the ledger has been seeded: a file that said
+        # ``"asks": {}`` would, after a crash between the baseline and the seed,
+        # read back as "an empty ledger" and push every open ask as new.
+        if not self._asks_missing:
+            # A COPY: ``_save`` compares against the last snapshot it wrote, and a
+            # shared dict would be mutated under that snapshot and never differ.
+            data["asks"] = {key: list(entry) for key, entry in self.asks.items()}
+        return data
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> WorkerCursors:
@@ -269,8 +343,56 @@ class WorkerCursors:
         if not isinstance(enabled_at, (int, float)) or isinstance(enabled_at, bool):
             raise ValueError("push worker state has no usable 'enabled_at'")
         fields["enabled_at"] = float(enabled_at)
+        if "notification_cursor" in data:
+            notif_cursor = data.get("notification_cursor")
+            if (
+                not isinstance(notif_cursor, int)
+                or isinstance(notif_cursor, bool)
+                or notif_cursor < 0
+            ):
+                raise ValueError("push worker state has no usable 'notification_cursor'")
+            fields["notification_cursor"] = notif_cursor
+            fields["_notification_cursor_missing"] = False
+        else:
+            # Upgrade path: older state files lack notification_cursor. Keep the
+            # existing attention.db cursors intact and let _load() seed from
+            # NotificationStore.high_water().
+            fields["notification_cursor"] = 0
+            fields["_notification_cursor_missing"] = True
         fields["digest_window"] = _usable_digest_window(data.get("digest_window"))
+        ledger = _usable_ask_ledger(data.get("asks"))
+        if ledger is None:
+            # Absent (a file from before push-on-raise) or unusable: seed from
+            # what exists rather than treat every open ask as new.
+            fields["asks"] = {}
+            fields["_asks_missing"] = True
+        else:
+            fields["asks"] = ledger
         return cls(**fields)
+
+
+def _usable_ask_ledger(value: object) -> dict[str, list[Any]] | None:
+    """The persisted ask ledger, or ``None`` when it is absent or not usable.
+
+    ``None`` means "re-seed from the live ask index", never "empty": an empty
+    ledger would read every open ask as newly raised and push the whole backlog.
+    A malformed row is a malformed file for the same reason.
+    """
+    if not isinstance(value, Mapping):
+        return None
+    ledger: dict[str, list[Any]] = {}
+    for key, entry in value.items():
+        if (
+            not isinstance(key, str)
+            or not isinstance(entry, list)
+            or len(entry) != 2
+            or entry[0] not in (ASK_PUSHED, ASK_SKIPPED)
+            or not isinstance(entry[1], int)
+            or isinstance(entry[1], bool)
+        ):
+            return None
+        ledger[key] = [entry[0], entry[1]]
+    return ledger
 
 
 def _usable_digest_window(value: object) -> dict[str, Any] | None:
@@ -379,6 +501,19 @@ class _PendingEmit:
     kind: str
     publications: tuple[int, ...] = ()
     supersedes: tuple[int, ...] = ()
+    notifications: tuple[int, ...] = ()
+    notification_item_id: str = ""
+    notification_revision: int = 0
+    notification_key: str = ""
+    #: An ``EVENT_ASK`` item's subject: the owning session, the ask id and its
+    #: ledger key. Empty for every other kind.
+    ask_session: str = ""
+    ask_id: str = ""
+    ask_created_at: int = 0
+    #: Set only when the cloud ACCEPTED the emit, so :meth:`PushWorker._resolve`
+    #: can tell "pushed" from "decided not to push" when it writes the ask ledger.
+    accepted: bool = False
+    high_urgency: bool = False
     body: dict[str, Any] | None = None
     attempts: int = 0
     first_attempt_at: float | None = None
@@ -436,6 +571,7 @@ class PushWorker:
         unread_count: Callable[[], int | None] | None = None,
         attending: Callable[[str], bool] | None = None,
         preferences: Callable[[], Mapping[str, Mapping[str, Any]]] | None = None,
+        notification_store: NotificationStore | None = None,
     ) -> None:
         """``computer`` is the opaque per-account handle §3.2 carries.
 
@@ -503,6 +639,7 @@ class PushWorker:
         #: device_preferences``); injectable beside ``live_devices`` because an
         #: injected live list names devices the registry does not hold.
         self._preferences = preferences
+        self._notification_store_override = notification_store
         self._unread_count = unread_count if unread_count is not None else self._store_count
         self._cursors = WorkerCursors()
         self._loaded = False
@@ -518,6 +655,7 @@ class PushWorker:
         #: once nothing is pending above them (see :meth:`_advance`).
         self._seen_publication = 0
         self._seen_supersede = 0
+        self._seen_notification = 0
         #: Items whose emit is not accepted yet — the pending backlog.
         self._pending: dict[str, _PendingEmit] = {}
         #: Sequences already resolved that sit ABOVE the cursor, because a
@@ -526,6 +664,19 @@ class PushWorker:
         #: cursor", not "everything not yet done".
         self._resolved_publications: set[int] = set()
         self._resolved_supersedes: set[int] = set()
+        self._resolved_notifications: set[int] = set()
+        #: Per-item accepted push timestamps (wall clock) enforcing the 30-min
+        #: cooldown on keyed watcher updates (``revision > 1``).
+        self._notified_item_at: dict[str, float] = {}
+        #: This pass's open asks by ledger key, read once per tick from the
+        #: derived ask index. ``None`` until the first successful read, and left
+        #: at its last value when a read fails (a failed read must not look like
+        #: "every ask was withdrawn" and cancel what is pending).
+        self._open_asks: dict[str, dict[str, Any]] | None = None
+        #: Whether THIS pass's read of the index succeeded. A pending ask push is
+        #: held while it is False: sending on the previous pass's view could push
+        #: an ask that was withdrawn since, and dropping it would lose a live one.
+        self._open_asks_fresh = False
         #: The previous tick's ``{conversation: acknowledged}``. In-memory on
         #: purpose (see :meth:`_load`).
         self._acks: dict[str, int] = {}
@@ -620,11 +771,22 @@ class PushWorker:
                 self._baseline(now)
             else:
                 self._acks = self.store.acknowledgement_map()
-                # Record what is already on disk, so the write-skip in
-                # :meth:`_save` is armed from the first tick: without this the
-                # first tick after every restart rewrites an identical file.
-                self._written = self._cursors.as_json()
+                if self._cursors._notification_cursor_missing:
+                    self._cursors.notification_cursor = self._notification_store().high_water()
+                    self._cursors._notification_cursor_missing = False
+                    # Persist the upgraded cursor without touching attention.db positions.
+                    self._written = None
+                else:
+                    # Record what is already on disk, so the write-skip in
+                    # :meth:`_save` is armed from the first tick: without this the
+                    # first tick after every restart rewrites an identical file.
+                    self._written = self._cursors.as_json()
         self._loaded = True
+
+    def _notification_store(self) -> NotificationStore:
+        if self._notification_store_override is not None:
+            return self._notification_store_override
+        return NotificationStore(self.config_dir)
 
     def _baseline(self, now: float) -> None:
         """Take the position that makes "nothing from before enabling" true."""
@@ -638,6 +800,9 @@ class PushWorker:
             supersede_cursor=int(superseded[-1]["sequence"]) if superseded else 0,
             attention_sequence=0,
             enabled_at=now,
+            notification_cursor=self._notification_store().high_water(),
+            # Seeded by the first :meth:`_collect_asks` of this same pass.
+            _asks_missing=True,
         )
         self._acks = self.store.acknowledgement_map()
         self._save()
@@ -797,6 +962,12 @@ class PushWorker:
                 continue
             self._add_completion(conversation, supersedes=(sequence,), now=now, gate=gate)
 
+        # 2a. Asks raised mid-run. Before the publications so that, when an ask
+        #     and the end-of-run completion of the run that raised it land in one
+        #     pass, the ask is already pending (or in the ledger) when the
+        #     completion asks whether the ask has spoken for it.
+        self._collect_asks(now, gate, deliverable=deliverable)
+
         # 2. The publication cursor: new completions.
         for row in self.store.published_since(self._cursors.publication_cursor):
             sequence = int(row["sequence"])
@@ -810,6 +981,42 @@ class PushWorker:
             if sequence in covered:
                 continue
             self._add_completion(conversation, publications=(sequence,), now=now, gate=gate)
+
+        # 2b. The notification cursor: high-priority local inbox items (parked
+        #     gates and explicit agent notify(priority="high")). Uses its own
+        #     sequence namespace independent of attention.db.
+        covered_notifications = {
+            seq for item in self._pending.values() for seq in item.notifications
+        }
+        notif_limit = 64
+        notif_store = self._notification_store()
+        notif_rows, notif_high_water = notif_store.high_priority_since_with_high_water(
+            self._cursors.notification_cursor, limit=notif_limit
+        )
+        for row in notif_rows:
+            seq = int(row["seq"])
+            self._seen_notification = max(self._seen_notification, seq)
+            if seq in self._resolved_notifications:
+                continue
+            notif_kind = _notification_push_kind(str(row.get("key") or ""))
+            session_id = str(row.get("session_id") or "")
+            if (
+                not deliverable
+                or notif_kind is None
+                or not self._is_notification_candidate(session_id)
+            ):
+                self._discard_positions(notifications=(seq,))
+                continue
+            if seq in covered_notifications:
+                continue
+            self._add_notification(row, notif_kind=notif_kind, seq=seq, now=now, gate=gate)
+        # When fewer than ``notif_limit`` matching rows were returned, every seq
+        # up to ``notif_high_water`` in the same WAL snapshot was either handled
+        # above or is non-high / already read / dismissed. Advancing
+        # ``_seen_notification`` lets ``_advance`` move ``notification_cursor``
+        # past quiet tails instead of rescanning them every tick.
+        if len(notif_rows) < notif_limit:
+            self._seen_notification = max(self._seen_notification, notif_high_water)
 
         # 3. The acknowledgement map, diffed against the last tick. An ack is a
         #    durable change to the same watermark ``unseen`` is computed from, and
@@ -885,6 +1092,185 @@ class PushWorker:
                 ),
             )
 
+    # -- asks raised mid-run ---------------------------------------------------
+
+    def _read_open_asks(self) -> dict[str, dict[str, Any]] | None:
+        """Every OPEN ask on this machine by ledger key, or ``None`` if unreadable.
+
+        The hook, and why it is this one: an ask raised mid-run is written to
+        ``asks.jsonl`` and the derived index (``<config>/asks/<session>.json``) by
+        whichever process raised it (``AskQueue._refresh`` rewrites the entry on
+        every change), and the index is exactly what the phone's asks sheet and
+        the desktop's ``/asks`` route read. The worker already runs on the daemon's
+        2 s scan, so one more cheap directory read per pass sees every raise
+        without a new thread, a new store or an edit in the queue. The read
+        applies the deadline against NOW (``asks.store`` re-derives a stale
+        ``open``), so a timed-out ask is not open here.
+
+        Team Bridge requests and cross-session relay rows are not conversation
+        asks of this session (their own owners notify), so they are left out.
+        """
+        # ``unreadable=set()`` is what makes a failed read OBSERVABLE: without it
+        # ``index_asks`` swallows a directory or entry that cannot be read and
+        # answers as if it were empty, which this worker would then take for
+        # "every ask was withdrawn" and resolve held pushes as moot.
+        unreadable: set[str] = set()
+        try:
+            rows = ask_store.index_asks(self.config_dir, unreadable=unreadable)
+        except OSError as exc:
+            logger.warning("push worker could not read the ask index: %s", exc)
+            return None
+        if unreadable:
+            logger.warning(
+                "push worker could not read %d ask index entr%s; holding ask pushes this pass",
+                len(unreadable),
+                "y" if len(unreadable) == 1 else "ies",
+            )
+            return None
+        open_asks: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            if row.get("status") != ask_store.STATUS_OPEN:
+                continue
+            if row.get("relay") or ask_store.is_native_bridge_request(row):
+                continue
+            session_id = str(row.get("session_id") or "")
+            ask_id = str(row.get("ask_id") or "")
+            if not session_id or not ask_id:
+                continue
+            open_asks[f"{session_id}/{ask_id}"] = dict(row)
+        return open_asks
+
+    def _collect_asks(self, now: float, gate: "_DeskGate", *, deliverable: bool) -> None:
+        """Queue one push for each open ask this worker has not considered.
+
+        ONE PUSH PER ASK, ONCE: an ask is considered exactly when it is first
+        seen open and absent from the ledger. It then either becomes a pending
+        emit (ledger written when that emit resolves) or is written to the ledger
+        as skipped right here. Everything else that can change about it — answered,
+        withdrawn, timed out — is handled by :meth:`_settle_deferred` and
+        :meth:`_compose`, which drop the pending emit.
+        """
+        current = self._read_open_asks()
+        if current is None:
+            self._open_asks_fresh = False
+            return
+        self._open_asks_fresh = True
+        self._open_asks = current
+        stamp = int(now * 1000)
+        ledger = self._cursors.asks
+        if self._cursors._asks_missing:
+            # Enablement or an upgrade: everything open now was raised before
+            # this worker could push it, so none of it is pushed (the baseline's
+            # rule, for asks).
+            for key in current:
+                ledger.setdefault(key, [ASK_SKIPPED, stamp])
+            self._cursors._asks_missing = False
+        pending_asks = {
+            item.ask_session + "/" + item.ask_id
+            for item in self._pending.values()
+            if item.kind == EVENT_ASK
+        }
+        for key, row in sorted(
+            current.items(), key=lambda pair: int(pair[1].get("created_at") or 0)
+        ):
+            if key in ledger or key in pending_asks:
+                continue
+            session_id = str(row["session_id"])
+            if not deliverable or not self._is_notification_candidate(session_id):
+                ledger[key] = [ASK_SKIPPED, stamp]
+                continue
+            self._add_ask(row, now=now, gate=gate)
+        self._prune_ask_ledger(current, stamp)
+
+    def _prune_ask_ledger(self, current: Mapping[str, Any], stamp: int) -> None:
+        """Bound the ledger: drop rows whose ask is gone for good, then the oldest."""
+        ledger = self._cursors.asks
+        pending = {
+            item.ask_session + "/" + item.ask_id
+            for item in self._pending.values()
+            if item.kind == EVENT_ASK
+        }
+        for key, (_state, handled_at) in list(ledger.items()):
+            if (
+                key not in current
+                and key not in pending
+                and stamp - handled_at > ASK_LEDGER_KEEP_MS
+            ):
+                del ledger[key]
+        # Never an ask that is still open or pending: forgetting it would read it
+        # as newly raised and re-send it. The open set is already bounded
+        # (``OPEN_ASK_CAP`` per session), so this cannot be pinned open forever.
+        overflow = len(ledger) - ASK_LEDGER_MAX
+        if overflow > 0:
+            evictable = [key for key in ledger if key not in current and key not in pending]
+            for key in sorted(evictable, key=lambda k: ledger[k][1])[:overflow]:
+                del ledger[key]
+
+    def _add_ask(self, row: Mapping[str, Any], *, now: float, gate: "_DeskGate") -> None:
+        """Queue the push for one newly raised ask, held unless it is Urgent.
+
+        THE HOLD is the completion's (ADR 0008 rule 1, PHONE <= DESKTOP): while a
+        person is at an active desk that can banner, the phone says nothing and
+        the item waits for the presence to lapse (:meth:`_due`) or for the desk to
+        have shown it (:meth:`_settle_deferred`). THE EXCEPTION is an Urgent ask
+        (``urgent`` on the row — a deadline of 15 minutes or less, derived by
+        ``asks.policy.is_urgent``): it expires before a lapsed presence would
+        release it, so holding it is the same as losing it, and it is pushed
+        even while the desktop is attended. ``attention: always`` bypasses the
+        hold for the same reason it does for every other needs-you item.
+        """
+        session_id = str(row["session_id"])
+        ask_id = str(row["ask_id"])
+        key = ask_emit_key(session_id, ask_id)
+        if key in self._pending:
+            return
+        item = _PendingEmit(
+            key=key,
+            kind=EVENT_ASK,
+            conversations=(f"session/{session_id}",),
+            emit_id=uuid.uuid4().hex,
+            high_urgency=True,
+            ask_session=session_id,
+            ask_id=ask_id,
+            ask_created_at=int(row.get("created_at") or 0),
+        )
+        self._pending[key] = item
+        if bool(row.get("urgent")):
+            return
+        attention = self._attention_mode()
+        holds = gate.holds(None, origin="", needs_user=True, attention=attention) or (
+            not gate.legacy
+            and gate.active
+            and attention != "always"
+            and self._attending(session_id)
+        )
+        if holds:
+            item.deferred_since = now
+
+    def _asks_covered(self, session_id: str | None) -> bool:
+        """Whether every open ask of this session has already been pushed or queued.
+
+        The end-of-run ``needs_user`` completion says "this run is waiting on
+        you", which a push for the ask itself already said. When EVERY open ask of
+        the session is pushed (ledger) or on its way (pending), the completion
+        would be a second banner for the same question, so it is not sent. If
+        any open ask is not covered — never seen, skipped, or none open at all —
+        the completion keeps its own rules, exactly as before.
+        """
+        if not session_id or not self._open_asks:
+            return False
+        keys = [key for key in self._open_asks if key.startswith(f"{session_id}/")]
+        if not keys:
+            return False
+        pending = {
+            item.ask_session + "/" + item.ask_id
+            for item in self._pending.values()
+            if item.kind == EVENT_ASK
+        }
+        return all(
+            key in pending or self._cursors.asks.get(key, [""])[0] == ASK_PUSHED for key in keys
+        )
+
     def _is_candidate(self, conversation: str) -> bool:
         """Whether a moved conversation needs the phone told about it.
 
@@ -916,6 +1302,28 @@ class PushWorker:
         return self._desktop_would_announce(
             conversation, state.get("kind"), mobile=push_routing.is_mobile_origin(state)
         )
+
+    def _is_notification_candidate(self, session_id: str) -> bool:
+        """Whether a local ``notifications.db`` high-priority item may push."""
+        if (
+            not session_id
+            or session_id in PSEUDO_SESSION_IDS
+            or session_id in (".", "..")
+            or Path(session_id).name != session_id
+        ):
+            return False
+        preferences = self._device_preferences()
+        defaults = mobile_push_devices.PREFERENCE_DEFAULTS
+        if not any(
+            preferences.get(str(device), defaults).get("attention", "away") != "never"
+            for device in self._live_devices()
+        ):
+            return False
+        from local_operator.session.runtime.serving import session_may_announce
+
+        directory = self.config_dir / "sessions" / session_id
+        handle = SimpleNamespace(transcript=SimpleNamespace(directory=directory))
+        return session_may_announce(handle)
 
     def _device_preferences(self) -> dict[str, dict[str, Any]]:
         """The registry's resolved switches; unreadable imposes no preference.
@@ -1031,8 +1439,22 @@ class PushWorker:
             self._resolved_publications |= set(publications)
             self._resolved_supersedes |= set(supersedes)
             return
+        origin = str(state.get("origin") or "")
+        needs_user = bool(state.get("needs_user"))
+        is_high = needs_user or kind == "error"
         key = completion_emit_key(token, anchor, kind)
         existing = self._pending.get(key)
+        if (
+            existing is None
+            and needs_user
+            and kind == "complete"
+            and self._asks_covered(_session_id_of(conversation))
+        ):
+            # Push-on-raise already told the phone about every question this run
+            # is waiting on; the end-of-run banner would be the same ask twice.
+            self._resolved_publications |= set(publications)
+            self._resolved_supersedes |= set(supersedes)
+            return
         if existing is None:
             existing = _PendingEmit(
                 key=key,
@@ -1043,16 +1465,17 @@ class PushWorker:
                 # record is keyed on, so it must not move between attempts of one
                 # emit.
                 emit_id=uuid.uuid4().hex,
+                high_urgency=is_high,
             )
             self._pending[key] = existing
+        else:
+            existing.high_urgency = existing.high_urgency or is_high
         existing.publications += tuple(
             sequence for sequence in publications if sequence not in existing.publications
         )
         existing.supersedes += tuple(
             sequence for sequence in supersedes if sequence not in existing.supersedes
         )
-        origin = str(state.get("origin") or "")
-        needs_user = bool(state.get("needs_user"))
         if (
             push_routing.is_mobile_origin(state)
             and existing.attempts == 0
@@ -1079,6 +1502,102 @@ class PushWorker:
             existing.deferred_since = now
         if existing.deferred_since is not None:
             self._absorb_superseded(conversation, existing)
+
+    def _add_notification(
+        self,
+        row: Mapping[str, Any],
+        *,
+        notif_kind: str,
+        seq: int,
+        now: float,
+        gate: "_DeskGate",
+    ) -> None:
+        """Queue one high-priority ``notifications.db`` emit or defer behind presence."""
+        item_id = str(row.get("id") or "")
+        revision = int(row.get("revision") or 1)
+        notif_key = str(row.get("key") or "")
+        session_id = str(row.get("session_id") or "")
+        if not item_id or not session_id:
+            self._discard_positions(notifications=(seq,))
+            return
+        is_gate = notif_key.startswith("gate:")
+        # Prune expired cooldown stamps so the dict stays bounded by recent bursts.
+        self._notified_item_at = {
+            known_id: ts
+            for known_id, ts in self._notified_item_at.items()
+            if now - ts < NOTIFICATION_PUSH_COOLDOWN_S
+        }
+        # Keyed watcher updates (revision > 1, non-gate) honour the 30-min per-item
+        # cooldown so recurring monitors cannot buzz the phone every few minutes.
+        if revision > 1 and not is_gate:
+            last_sent = self._notified_item_at.get(item_id)
+            if last_sent is not None and now - last_sent < NOTIFICATION_PUSH_COOLDOWN_S:
+                self._discard_positions(notifications=(seq,))
+                return
+        attention = self._attention_mode()
+        # Legacy presence (no desk idle/lock fields): if the user is focused on
+        # this session, a parked gate card is already in band right in front of
+        # them. Under ADR 0008 desk presence (``gate.legacy == False``), never
+        # discard on arrival — defer so ``_settle_deferred`` enforces
+        # ``surfaced_at + SEEN_GRACE_S`` and still emits if the user walked away
+        # with the window open.
+        if (
+            is_gate
+            and gate.legacy
+            and gate.active
+            and attention != "always"
+            and self._attending(session_id)
+        ):
+            self._discard_positions(notifications=(seq,))
+            return
+        key = notification_emit_key(item_id, revision)
+        existing = self._pending.get(key)
+        if existing is None:
+            existing = _PendingEmit(
+                key=key,
+                kind=EVENT_NOTIFICATION,
+                conversations=(f"session/{session_id}",),
+                emit_id=uuid.uuid4().hex,
+                notification_item_id=item_id,
+                notification_revision=revision,
+                notification_key=notif_key,
+                high_urgency=True,
+            )
+            self._pending[key] = existing
+        if seq not in existing.notifications:
+            existing.notifications += (seq,)
+        # Fold older never-attempted revisions of the same inbox item so only
+        # the newest revision emits while the cursor waits for it.
+        for other_key, other in list(self._pending.items()):
+            if (
+                other is existing
+                or other.kind != EVENT_NOTIFICATION
+                or other.first_attempt_at is not None
+                or other.notification_item_id != item_id
+            ):
+                continue
+            existing.notifications += tuple(
+                s for s in other.notifications if s not in existing.notifications
+            )
+            del self._pending[other_key]
+        # Under ADR 0008, defer attending gates even if ``not presence.delivers(None)``
+        # because the gate card renders in-band inside the focused window;
+        # ``_settle_deferred`` resolves on post-surface input or gate resolution,
+        # and releases to the phone once the desk goes away unanswered.
+        holds = gate.holds(
+            None,
+            origin="",
+            needs_user=True,
+            attention=attention,
+        ) or (
+            is_gate
+            and not gate.legacy
+            and gate.active
+            and attention != "always"
+            and self._attending(session_id)
+        )
+        if holds and existing.deferred_since is None:
+            existing.deferred_since = now
 
     def _absorb_superseded(self, conversation: str, keep: _PendingEmit) -> None:
         """Fold this conversation's OLDER never-attempted completions into ``keep``.
@@ -1143,6 +1662,40 @@ class PushWorker:
         window is focused); the presence lapse releases those, still unseen.
         """
         for item in list(self._pending.values()):
+            if item.kind == EVENT_ASK:
+                self._settle_ask(item, now, gate)
+                continue
+            if item.kind == EVENT_NOTIFICATION:
+                row = self._notification_store().get_item(item.notification_item_id)
+                if (
+                    row is None
+                    or row.get("dismissed_at") is not None
+                    or int(row.get("read_rev") or 0) >= item.notification_revision
+                    or int(row.get("revision") or 0) > item.notification_revision
+                ):
+                    self._resolve(item)
+                    continue
+                if item.deferred_since is None:
+                    continue
+                conversation = item.conversations[0] if item.conversations else ""
+                session_id = _session_id_of(conversation) or ""
+                is_gate = item.notification_key.startswith("gate:")
+                announced = int(row.get("delivered_rev") or 0) >= item.notification_revision
+                if gate.legacy:
+                    if announced or (is_gate and gate.active and self._attending(session_id)):
+                        self._resolve(item)
+                    continue
+                if item.surfaced_at is None and (
+                    announced or (is_gate and self._attending(session_id))
+                ):
+                    item.surfaced_at = now
+                if (
+                    item.surfaced_at is not None
+                    and gate.last_input_at is not None
+                    and gate.last_input_at > item.surfaced_at + SEEN_GRACE_S
+                ):
+                    self._resolve(item)
+                continue
             if item.kind != EVENT_COMPLETION or item.deferred_since is None:
                 continue
             conversation = item.conversations[0] if item.conversations else ""
@@ -1163,6 +1716,42 @@ class PushWorker:
                 and gate.last_input_at > item.surfaced_at + SEEN_GRACE_S
             ):
                 self._resolve(item)
+
+    def _settle_ask(self, item: _PendingEmit, now: float, gate: "_DeskGate") -> None:
+        """Drop a pending ask push the world has moved past; end its hold if seen.
+
+        An ask that is no longer OPEN — answered on any surface, declined,
+        dismissed, withdrawn by the asker, or past its deadline — is dropped, held
+        or not, and never sent: a push for a question nobody can answer any more
+        is noise. Only a SUCCESSFUL read of the ask index counts as "no longer
+        open"; a failed read leaves the item pending (see ``_open_asks``).
+
+        A held ask follows the same two rules as a held completion, on the one
+        piece of positive evidence an ask has — the card is on an attended window
+        (rung 1): the legacy rule drops it at once, the desk rule drops it only
+        once input lands strictly after the grace. An ask has no desktop banner
+        claim to read, so there is no "announced" arm.
+        """
+        if self._open_asks_fresh and f"{item.ask_session}/{item.ask_id}" not in (
+            self._open_asks or {}
+        ):
+            self._resolve(item)
+            return
+        if item.deferred_since is None:
+            return
+        attending = self._attending(item.ask_session)
+        if gate.legacy:
+            if gate.active and attending:
+                self._resolve(item)
+            return
+        if item.surfaced_at is None and attending:
+            item.surfaced_at = now
+        if (
+            item.surfaced_at is not None
+            and gate.last_input_at is not None
+            and gate.last_input_at > item.surfaced_at + SEEN_GRACE_S
+        ):
+            self._resolve(item)
 
     # -- the emit ------------------------------------------------------------
 
@@ -1204,10 +1793,39 @@ class PushWorker:
         one emit whose key cannot be re-derived from the record (review round 1,
         m1).
         """
+        ready_urgent = [
+            (key, item)
+            for key, item in self._pending.items()
+            if item.high_urgency
+            and item.kind in (EVENT_COMPLETION, EVENT_NOTIFICATION, EVENT_ASK)
+            and (item.kind != EVENT_ASK or self._open_asks_fresh)
+            and self._due(item, now, desk_active)
+        ]
+        # Notifications, then asks (oldest raise first), then completions. An ask
+        # is NEVER folded into a digest and spends none of the burst budget, like
+        # every other high-priority Needs-you item: two asks in a row are two
+        # pushes, and the open-ask cap (``OPEN_ASK_CAP``) is what bounds a flood.
+        ready_urgent.sort(
+            key=lambda pair: (
+                {EVENT_NOTIFICATION: 0, EVENT_ASK: 1}.get(pair[1].kind, 2),
+                (
+                    pair[1].ask_created_at
+                    if pair[1].kind == EVENT_ASK
+                    else (
+                        min(pair[1].notifications or pair[1].sequences)
+                        if (pair[1].notifications or pair[1].sequences)
+                        else 0
+                    )
+                ),
+                pair[0],
+            )
+        )
         ready_completions = [
             (key, item)
             for key, item in self._pending.items()
-            if item.kind == EVENT_COMPLETION and self._due(item, now, desk_active)
+            if item.kind == EVENT_COMPLETION
+            and not item.high_urgency
+            and self._due(item, now, desk_active)
         ]
         others = [
             (key, item)
@@ -1215,12 +1833,9 @@ class PushWorker:
             if item.kind in (EVENT_ATTENTION, EVENT_DIGEST) and self._due(item, now, desk_active)
         ]
 
-        # Only items that have NEVER been on the wire may be folded into a
-        # digest. An item already attempted carries a key the cloud may have
-        # seen, and §2.1's retry policy is a retry with the SAME key — folding it
-        # into a fresh digest would hand the cloud a second, different key for
-        # one event, which is exactly the duplicate the ``Idempotency-Key``
-        # exists to prevent.
+        # Only baseline completions that have NEVER been on the wire may fold
+        # into a digest. High-priority Needs-you items (gates, asks, urgent
+        # notices, errors) are NEVER folded into a generic digest.
         fresh = [(key, item) for key, item in ready_completions if item.first_attempt_at is None]
         # THE DESKTOP'S PER-WINDOW BUDGET (``desktop_feed`` BURST, "per WINDOW,
         # not per tick"). INVARIANT: within one ``BURST_WINDOW_S`` the phone
@@ -1249,13 +1864,13 @@ class PushWorker:
                 self._pending[key] = item
                 self._window_digested = True
                 remaining = [(key, item) for key, item in ready_completions if key not in folded]
-                return [*remaining, (key, item), *others]
+                return [*ready_urgent, *remaining, (key, item), *others]
         self._window_singles += len(fresh)
         ordered = sorted(
             ready_completions,
             key=lambda pair: min(pair[1].sequences) if pair[1].sequences else 0,
         )
-        return [*ordered, *others]
+        return [*ready_urgent, *ordered, *others]
 
     def _digest(
         self,
@@ -1388,6 +2003,9 @@ class PushWorker:
         verdict = self.transport(dict(item.body), idempotency_key=item.key)
         _log_wire_attempt(item, verdict, time.monotonic() - started)
         if isinstance(verdict, EmitAccepted):
+            if item.kind == EVENT_NOTIFICATION and item.notification_item_id:
+                self._notified_item_at[item.notification_item_id] = now
+            item.accepted = True
             self._resolve(item)
             return EmitRecord(kind=item.kind, idempotency_key=item.key, accepted=True, status=202)
         if item.attempts >= EMIT_RETRY_ATTEMPTS or (
@@ -1453,11 +2071,14 @@ class PushWorker:
             # degraded read) stays ``None``: inventing a number there is exactly
             # what the degraded form refuses.
             completion_count = None if count is None else max(1, count)
+            needs_user = bool(state.get("needs_user"))
+            is_high = needs_user or kind == "error"
+            wire_kind = "ask" if (needs_user and kind == "complete") else kind
             payload = completion_payload(
                 computer=self.computer,
                 conversation=handle,
                 completion_token=token,
-                kind=kind,
+                kind=wire_kind,
                 emit_id=emit_id,
                 count=completion_count,
                 sound=sound,
@@ -1470,6 +2091,61 @@ class PushWorker:
                 # worker thread, never the event loop, because compose reads
                 # the transcript.
                 session_dir=_session_dir_of(self.config_dir, session_id),
+                previews=self._previews_allowed(),
+                urgency=URGENCY_HIGH if is_high else None,
+            )
+        elif item.kind == EVENT_NOTIFICATION:
+            row = self._notification_store().get_item(item.notification_item_id)
+            if (
+                row is None
+                or row.get("dismissed_at") is not None
+                or int(row.get("read_rev") or 0) >= item.notification_revision
+                or int(row.get("revision") or 0) > item.notification_revision
+            ):
+                return None
+            notif_kind = _notification_push_kind(str(row.get("key") or ""))
+            session_id = str(row.get("session_id") or "")
+            handle = self._handle(session_id)
+            if notif_kind is None or handle is None:
+                return None
+            # Route strictly under category ``attention`` (enabled + attention != never),
+            # independent of the ``completions`` switch.
+            route_states = [{"kind": notif_kind, "needs_user": True}]
+            notif_count = None if count is None else max(1, count)
+            payload = notification_payload(
+                computer=self.computer,
+                conversation=handle,
+                item_id=item.notification_item_id,
+                revision=item.notification_revision,
+                kind=notif_kind,
+                emit_id=emit_id,
+                count=notif_count,
+                sound=sound,
+                sound_custom=sound_custom,
+                session_dir=_session_dir_of(self.config_dir, session_id),
+                session_name=str(row.get("session_title") or ""),
+                detail=_notification_detail(row, notif_kind),
+                previews=self._previews_allowed(),
+            )
+        elif item.kind == EVENT_ASK:
+            # Re-read at composition: an ask answered, withdrawn or timed out in
+            # the moment since it was queued is not pushed.
+            row = (self._open_asks or {}).get(f"{item.ask_session}/{item.ask_id}")
+            handle = self._handle(item.ask_session)
+            if row is None or handle is None:
+                return None
+            route_states = [{"kind": "ask", "needs_user": True}]
+            ask_count = None if count is None else max(1, count)
+            payload = ask_payload(
+                computer=self.computer,
+                conversation=handle,
+                ask_id=item.ask_id,
+                emit_id=emit_id,
+                count=ask_count,
+                sound=sound,
+                sound_custom=sound_custom,
+                session_dir=_session_dir_of(self.config_dir, item.ask_session),
+                detail=_first_question(row),
                 previews=self._previews_allowed(),
             )
         elif item.kind == EVENT_DIGEST:
@@ -1608,6 +2284,15 @@ class PushWorker:
         self._pending.pop(item.key, None)
         self._resolved_publications |= set(item.publications)
         self._resolved_supersedes |= set(item.supersedes)
+        self._resolved_notifications |= set(item.notifications)
+        if item.kind == EVENT_ASK:
+            # The ledger is the ask's cursor: written on EVERY exit (accepted,
+            # dropped, moot) so a resolved ask is never considered again, and
+            # tagged so the end-of-run path can tell "pushed" from "skipped".
+            self._cursors.asks[f"{item.ask_session}/{item.ask_id}"] = [
+                ASK_PUSHED if item.accepted else ASK_SKIPPED,
+                int(self._clock() * 1000),
+            ]
         if item.kind == EVENT_DIGEST:
             self._cursors.digest_window = None
 
@@ -1624,6 +2309,9 @@ class PushWorker:
             sequence for item in self._pending.values() for sequence in item.publications
         ]
         supersedes = [sequence for item in self._pending.values() for sequence in item.supersedes]
+        notifications = [
+            sequence for item in self._pending.values() for sequence in item.notifications
+        ]
         # With nothing pending, the cursor moves to the newest position this pass
         # actually read — otherwise it would never move at all, the resolved set
         # above it would grow with the machine's history, and every tick would
@@ -1640,6 +2328,12 @@ class PushWorker:
             self._cursors.supersede_cursor = max(
                 self._cursors.supersede_cursor, self._seen_supersede
             )
+        if notifications:
+            self._cursors.notification_cursor = min(notifications) - 1
+        else:
+            self._cursors.notification_cursor = max(
+                self._cursors.notification_cursor, self._seen_notification
+            )
         # Resolved-but-above-the-cursor bookkeeping is dropped below the cursor:
         # it exists only to stop a re-emit while a lower item is pending, so it
         # is bounded by the backlog rather than by the machine's history.
@@ -1653,12 +2347,18 @@ class PushWorker:
             for sequence in self._resolved_supersedes
             if sequence > self._cursors.supersede_cursor
         }
+        self._resolved_notifications = {
+            sequence
+            for sequence in self._resolved_notifications
+            if sequence > self._cursors.notification_cursor
+        }
 
     def _discard_positions(
         self,
         *,
         publications: tuple[int, ...] = (),
         supersedes: tuple[int, ...] = (),
+        notifications: tuple[int, ...] = (),
     ) -> None:
         """Resolve positions that no longer need an emit, and the items over them.
 
@@ -1674,8 +2374,13 @@ class PushWorker:
         """
         self._resolved_publications.update(publications)
         self._resolved_supersedes.update(supersedes)
+        self._resolved_notifications.update(notifications)
         for _key, item in list(self._pending.items()):
-            if set(publications) & set(item.publications) or set(supersedes) & set(item.supersedes):
+            if (
+                set(publications) & set(item.publications)
+                or set(supersedes) & set(item.supersedes)
+                or set(notifications) & set(item.notifications)
+            ):
                 self._resolve(item)
 
     def _mint_emit(self) -> str:
@@ -2058,7 +2763,7 @@ class _DeskGate:
 
     def holds(
         self,
-        kind: str,
+        kind: str | None,
         *,
         origin: str = "",
         needs_user: bool = False,
@@ -2126,6 +2831,66 @@ def _session_id_of(conversation: str) -> str | None:
     if namespace != "session" or not session_id:
         return None
     return session_id
+
+
+def _notification_push_kind(key: str) -> str | None:
+    """Map a local ``notifications.db`` row's key to its push kind, or ``None``.
+
+    Strict local ownership: accept parked local gates (``gate:approval:*``,
+    ``gate:ask:*``) and explicit agent ``notify(priority="high")`` rows (keys
+    outside :data:`SYSTEM_KEY_PREFIXES`); exclude forwarded remote rows and
+    Team Bridge rows (their own owners emit their pushes).
+    """
+    if key.startswith("gate:approval:"):
+        return "approval"
+    if key.startswith("gate:ask:"):
+        return "ask"
+    if any(key.startswith(prefix) for prefix in SYSTEM_KEY_PREFIXES):
+        return None
+    return "urgent"
+
+
+def _first_question(row: Mapping[str, Any]) -> str:
+    """The text a push says for an ask: its first question, or ``""``.
+
+    EMPTY FOR A SECRET QUESTION. The prose names the credential being requested
+    ("Paste your OpenAI key"), and a lock-screen banner must not enumerate which
+    of the user's keys a session is missing — the rule the blocking gate follows
+    (``serving`` announces a secret question with no detail). The empty detail
+    falls back to the house "needs your answer" copy.
+    """
+    questions = row.get("questions")
+    if not isinstance(questions, list) or not questions:
+        return ""
+    first = questions[0]
+    if not isinstance(first, Mapping) or first.get("secret"):
+        return ""
+    return str(first.get("question") or "").strip()
+
+
+def _notification_detail(row: Mapping[str, Any], notif_kind: str) -> str:
+    """Extract the push detail line for one ``notifications.db`` row."""
+    from local_operator.tui.notify import BODIES
+
+    title = str(row.get("title") or "").strip()
+    if notif_kind in ("approval", "ask"):
+        # ``raise_gate_item`` writes the state category (``"Input required"``)
+        # into ``body_md`` and falls back ``title`` to ``BODIES[kind]`` when the
+        # gate has no safe detail (e.g. a secret prompt). Treat that fallback as
+        # empty detail so ``completion_alert`` uses the clean empty-detail copy.
+        if not title or title == BODIES.get(notif_kind):
+            return ""
+        return title
+    body_md = str(row.get("body_md") or "").strip()
+    excerpt = next((line.strip() for line in body_md.splitlines() if line.strip()), "")
+    if (
+        title
+        and excerpt
+        and excerpt.lower() != title.lower()
+        and not title.lower().startswith(excerpt.lower())
+    ):
+        return f"{title} — {excerpt}"
+    return title or excerpt
 
 
 def _session_dir_of(config_dir: Path, session_id: str | None) -> Path | None:

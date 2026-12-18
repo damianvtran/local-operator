@@ -569,3 +569,114 @@ def test_a_broker_child_keeps_a_working_interpreter(no_branded_image, tmp_path: 
     reported = completed.stdout.strip()
     assert reported, "the broker's command line left the child unable to name its interpreter"
     assert Path(reported).exists()
+
+
+def test_the_broker_spawns_with_neutral_root_cwd_and_anchored_paths(
+    no_branded_image, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Part A: ``_spawn_broker`` passes a neutral root ``cwd`` and anchors relative paths.
+
+    Uses ``os.path.abspath`` (never ``Path.resolve``) so already-absolute
+    symlinked macOS directories keep their exact string and
+    ``_runtime_fallback_dir`` SHA-256 socket-path digest unchanged.
+    """
+    import os
+
+    from local_operator.secrets import client
+    from local_operator.secrets.protocol import _runtime_fallback_dir
+
+    work = tmp_path / "worktree"
+    work.mkdir()
+    real_dir = tmp_path / "real_target"
+    real_dir.mkdir()
+    sym_dir = tmp_path / "sym_target"
+    sym_dir.symlink_to(real_dir)
+    monkeypatch.chdir(work)
+
+    monkeypatch.setenv("TMPDIR", "rel_tmp")
+    monkeypatch.setenv("TEMP", "rel_temp")
+    monkeypatch.setenv("TMP", "rel_tmp2")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(["rel_py", "", str(sym_dir)]))
+
+    recorded: dict[str, Any] = {}
+
+    def fake_popen(argv, **kwargs):
+        recorded["argv"] = list(argv)
+        recorded["cwd"] = kwargs.get("cwd")
+        recorded["env"] = dict(kwargs.get("env") or {})
+        return _Child()
+
+    monkeypatch.setattr(client.subprocess, "Popen", fake_popen)
+
+    # 1. Relative base + both `--bind <path>` and `--bind=<path>` spellings.
+    client._spawn_broker(
+        Path("rel_cfg"),
+        ("--bind", "rel_sock/broker.next", "--bind=rel_sock2/broker.next"),
+    )
+    assert recorded["cwd"] == os.path.abspath(os.sep)
+    assert recorded["env"][CONFIG_DIR_ENV] == os.path.abspath("rel_cfg")
+    assert recorded["env"]["TMPDIR"] == os.path.abspath("rel_tmp")
+    assert recorded["env"]["TEMP"] == os.path.abspath("rel_temp")
+    assert recorded["env"]["TMP"] == os.path.abspath("rel_tmp2")
+    assert recorded["env"]["PYTHONPATH"] == os.pathsep.join(
+        [os.path.abspath("rel_py"), os.path.abspath("."), str(sym_dir)]
+    )
+    assert recorded["argv"][-3:] == [
+        "--bind",
+        os.path.abspath("rel_sock/broker.next"),
+        f"--bind={os.path.abspath('rel_sock2/broker.next')}",
+    ]
+
+    # 2. Relative LOCAL_OPERATOR_CONFIG_DIR when base=None.
+    monkeypatch.setenv(CONFIG_DIR_ENV, "env_rel_cfg")
+    client._spawn_broker(None)
+    assert recorded["cwd"] == os.path.abspath(os.sep)
+    assert recorded["env"][CONFIG_DIR_ENV] == os.path.abspath("env_rel_cfg")
+
+    # 3. Already-absolute symlinked paths keep their symlink spelling & digest.
+    sym_cfg = sym_dir / "config"
+    sym_tmp = sym_dir / "tmp"
+    sym_bind = sym_dir / "broker.next"
+    monkeypatch.setenv("TMPDIR", str(sym_tmp))
+    expected_fallback = _runtime_fallback_dir(sym_cfg / "secrets")
+    client._spawn_broker(sym_cfg, ("--bind", str(sym_bind), f"--bind={sym_bind}"))
+    assert recorded["env"][CONFIG_DIR_ENV] == str(sym_cfg)
+    assert recorded["env"]["TMPDIR"] == str(sym_tmp)
+    assert recorded["argv"][-3:] == ["--bind", str(sym_bind), f"--bind={sym_bind}"]
+    assert _runtime_fallback_dir(Path(recorded["env"][CONFIG_DIR_ENV]) / "secrets") == (
+        expected_fallback
+    )
+
+
+def test_prepare_broker_env_preserves_implicit_cwd_only_for_uninstalled_checkout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Implicit-cwd PYTHONPATH injection fires only when imported strictly via ``""``."""
+    import os
+
+    from local_operator.secrets import client
+
+    pkg_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(client.__file__))))
+    monkeypatch.chdir(pkg_root)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+
+    # Case A: strictly via cwd (no pkg_root in sys.path[1:], no editable hook).
+    monkeypatch.setattr(client.sys, "path", ["", "/nonexistent-site-packages"])
+    monkeypatch.setattr(client.sys, "meta_path", [])
+    env_uninstalled = client._prepare_broker_env(None)
+    assert env_uninstalled.get("PYTHONPATH") == pkg_root
+
+    # Case B: editable hook present -> PYTHONPATH left untouched.
+    class _FakeEditableLocalOperatorFinder:
+        def __repr__(self) -> str:
+            return "<class '__editable___local_operator_finder._EditableFinder'>"
+
+    monkeypatch.setattr(client.sys, "meta_path", [_FakeEditableLocalOperatorFinder()])
+    env_editable = client._prepare_broker_env(None)
+    assert "PYTHONPATH" not in env_editable
+
+    # Case C: pkg_root already reachable on sys.path[1:] -> PYTHONPATH left untouched.
+    monkeypatch.setattr(client.sys, "meta_path", [])
+    monkeypatch.setattr(client.sys, "path", ["", pkg_root])
+    env_reachable = client._prepare_broker_env(None)
+    assert "PYTHONPATH" not in env_reachable

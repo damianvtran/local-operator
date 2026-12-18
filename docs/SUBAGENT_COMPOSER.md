@@ -245,10 +245,16 @@ parent's admission words), `oversized` (900 kB frame, existing).
   channel — no polling; bytes are trivial.
 - `child_status` payload (on demand: reader open, after a `child_set_model`
   ack): `{job_id, status, live, paused, resumable, streaming, queued_steers,
-  model: {provider, model_id, label, requested_label}, effort,
-  effort_choices: [...], audio_capable: bool, session_id}`. Effort rungs are
-  per-model, so they are NOT folded into every frame (the brief's frame-size
-  concern, `frontend_state.py:3188-3196`).
+  model: {provider, model_id, label, requested_label, display_name?}, effort,
+  effort_choices: [...], audio_capable: bool, session_id}`. `model.label` remains
+  the exact selector, not a display name; `requested_label` remains the
+  requested selector. `model.display_name` is presentation metadata only: the same
+  resolved `ModelSpec.display_name` the parent snapshot exposes for its own
+  model, here for the child's reported `provider`/`model_id` pair. Fall back to
+  `model.label` if the name is absent or null (e.g. an older runtime or a
+  settled child with only its selector retained). Status does not fetch model
+  metadata. Effort rungs are per-model, so they are NOT folded into every frame
+  (the brief's frame-size concern, `frontend_state.py:3188-3196`).
 - Mobile `SubagentRow` (`types.py:909`) gains `transcript_seq: int`,
   `streaming`, `queued_steers`, `input_ready` (additive dataclass fields; the
   projection already fills `status`/`model_label`/`effort`, `projection.py:4255-4312`).

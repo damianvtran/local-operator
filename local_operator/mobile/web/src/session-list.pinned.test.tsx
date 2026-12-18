@@ -162,7 +162,7 @@ describe("★ Pinned section", () => {
 		];
 		render(<SessionListScreen />);
 		const card = cardByName("Pinned");
-		const star = card.querySelector("[aria-label=\"pinned\"]");
+		const star = card.querySelector("[aria-label=\"Pinned\"]");
 		expect(star).toBeTruthy();
 		expect(star?.textContent).toContain("★");
 	});
@@ -170,7 +170,7 @@ describe("★ Pinned section", () => {
 	it("carries no ★ on an unpinned card", () => {
 		sessionList = [summary({ session_id: "a1", conversation_name: "Alpha" })];
 		render(<SessionListScreen />);
-		expect(cardByName("Alpha").querySelector("[aria-label=\"pinned\"]")).toBeNull();
+		expect(cardByName("Alpha").querySelector("[aria-label=\"Pinned\"]")).toBeNull();
 	});
 });
 
@@ -301,7 +301,7 @@ describe("the pin gesture", () => {
 });
 
 describe("empty sections cost no heading (design round 1, D1)", () => {
-	it("omits the Active heading when every active row is pinned away", () => {
+	it("omits the date heading when every row is pinned away", () => {
 		/* A pin LIFTS a row out of its ranked section, so pinning the only
 		   active row leaves Active empty — newly reachable because of pinning.
 		   The sidebar's own rule is that an empty section contributes no
@@ -311,15 +311,15 @@ describe("empty sections cost no heading (design round 1, D1)", () => {
 		];
 		render(<SessionListScreen />);
 		expect(screen.getByRole("heading", { name: "Pinned", level: 2 })).toBeTruthy();
-		expect(screen.queryByText("Active")).toBeNull();
-		expect(screen.queryByText("Previous")).toBeNull();
+		expect(screen.queryByText("Older")).toBeNull();
+		expect(screen.queryByText("Running")).toBeNull();
 	});
 
-	it("omits the Previous heading when there are no previous rows", () => {
+	it("omits Running when the only row is idle", () => {
 		sessionList = [summary({ session_id: "a1", conversation_name: "Alpha" })];
 		render(<SessionListScreen />);
-		expect(screen.getByText("Active")).toBeTruthy();
-		expect(screen.queryByText("Previous")).toBeNull();
+		expect(screen.getByText("Older")).toBeTruthy();
+		expect(screen.queryByText("Running")).toBeNull();
 	});
 
 	it("says so when a search matches nothing at all", () => {
@@ -328,7 +328,7 @@ describe("empty sections cost no heading (design round 1, D1)", () => {
 		const input = openSearch();
 		fireEvent.change(input, { target: { value: "zzz-no-match" } });
 		expect(screen.getByText("No matching conversations")).toBeTruthy();
-		expect(screen.queryByText("Active")).toBeNull();
+		expect(screen.queryByText("Older")).toBeNull();
 	});
 });
 
@@ -444,7 +444,7 @@ describe("a pin press reorders nothing until the daemon confirms (Q13/Q14/Q15/D1
 	}
 
 	function starOn(name: string): boolean {
-		return cardByName(name, true).querySelector("[aria-label=\"pinned\"]") !== null;
+		return cardByName(name, true).querySelector("[aria-label=\"Pinned\"]") !== null;
 	}
 
 	/* Two animation frames, so a repaint that any part of the mark path
@@ -784,7 +784,7 @@ describe("a refused pin says why, in the sheet that asked (design round 11, D25)
 		];
 		view.rerender(<SessionListScreen />);
 		await waitFor(() => expect(screen.getByRole("heading", { name: "Pinned", level: 2 })).toBeTruthy());
-		expect(cardByName("Alpha").querySelector("[aria-label=\"pinned\"]")).toBeTruthy();
+		expect(cardByName("Alpha").querySelector("[aria-label=\"Pinned\"]")).toBeTruthy();
 	});
 });
 

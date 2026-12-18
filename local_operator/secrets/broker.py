@@ -167,6 +167,16 @@ PREDECESSOR_EXIT_WAIT_S = 30.0
 #: unregistered for life and its descendants would hit the unnotified fallback.
 KNOWN_CAPS = frozenset({"reroll"})
 
+#: Window over which identical repeated broker denials for the same
+#: ``(event, outcome, pid, exe, secret_id)`` are coalesced in memory so a
+#: tight polling client cannot bloat ``secrets/store.db`` with millions of
+#: duplicate ``deny:key`` / ``deny:retrieve`` rows. The first denial in each
+#: window is recorded immediately; suppressed duplicates are summarized on the
+#: next window rollover or graceful broker shutdown. Non-denial events are
+#: never coalesced.
+DENIAL_COALESCE_WINDOW_S = 60.0
+_DENIAL_COALESCE_MAX_KEYS = 2048
+
 
 def _install_version() -> str:
     """This interpreter's installed ``local-operator`` version, or ``""``.
@@ -316,6 +326,12 @@ class SecretBroker:
         #: broker, pinned by identity. Authorizing ancestors for this boot in
         #: the hardened tier only — see :meth:`_grant_terminal`.
         self._terminals: dict[int, ProcessIdentity] = {}
+        #: In-memory 60 s coalescing windows for identical broker denials:
+        #: ``(event, outcome, pid, exe, secret_id) -> (window_start_mono, suppressed_count)``.
+        self._denial_lock = threading.Lock()
+        self._denial_windows: dict[
+            tuple[str, str, int | None, str | None, str | None], tuple[float, int]
+        ] = {}
 
     # --- lifecycle ----------------------------------------------------------
 
@@ -705,6 +721,7 @@ class SecretBroker:
                 pass
         for watcher in watchers:
             watcher.join(timeout=timeout)
+        self.flush_coalesced_denials()
         self._unlink_own_socket()
         # Drop the key reference on the way out. Python offers no guarantee the
         # bytes are scrubbed from the heap, so this is hygiene, not erasure,
@@ -1627,7 +1644,96 @@ class SecretBroker:
 
     # --- audit --------------------------------------------------------------
 
-    def _audit(self, identity: ProcessIdentity, event: str, outcome: str) -> None:
+    @staticmethod
+    def _is_denial_audit(event: str, outcome: str) -> bool:
+        return outcome.startswith("deny") or event.startswith("deny:")
+
+    def _coalesce_denial(
+        self,
+        event: str,
+        outcome: str,
+        pid: int | None,
+        exe: str | None,
+        secret_id: str | None,
+        *,
+        now_mono: float | None = None,
+    ) -> tuple[bool, str]:
+        """Coalesce identical denials within :data:`DENIAL_COALESCE_WINDOW_S`.
+
+        Returns ``(should_write, effective_outcome)``. Non-denial events always
+        write immediately unchanged. The first denial for a key writes
+        immediately; repeats within 60 s are counted in memory; the next denial
+        after the window expires emits a summary suffix ``(+N coalesced)``.
+        """
+        if not self._is_denial_audit(event, outcome):
+            return True, outcome
+        moment = time.monotonic() if now_mono is None else now_mono
+        key = (event, outcome, pid, exe, secret_id)
+        with self._denial_lock:
+            existing = self._denial_windows.get(key)
+            if existing is None:
+                if len(self._denial_windows) >= _DENIAL_COALESCE_MAX_KEYS:
+                    expired = [
+                        k
+                        for k, (started, _) in self._denial_windows.items()
+                        if moment - started >= DENIAL_COALESCE_WINDOW_S
+                    ]
+                    for k in expired:
+                        self._denial_windows.pop(k, None)
+                    while len(self._denial_windows) >= _DENIAL_COALESCE_MAX_KEYS:
+                        oldest_key = min(
+                            self._denial_windows, key=lambda k: self._denial_windows[k][0]
+                        )
+                        self._denial_windows.pop(oldest_key, None)
+                self._denial_windows[key] = (moment, 0)
+                return True, outcome
+            started, suppressed = existing
+            if moment - started < DENIAL_COALESCE_WINDOW_S:
+                self._denial_windows[key] = (started, suppressed + 1)
+                return False, outcome
+            self._denial_windows[key] = (moment, 0)
+            if suppressed > 0:
+                return True, f"{outcome} (+{suppressed} coalesced)"
+            return True, outcome
+
+    def flush_coalesced_denials(self) -> int:
+        """Emit summary rows for any suppressed denials still held in memory."""
+        with self._denial_lock:
+            pending = [
+                (key, suppressed)
+                for key, (_, suppressed) in self._denial_windows.items()
+                if suppressed > 0
+            ]
+            self._denial_windows.clear()
+        if not pending:
+            return 0
+        flushed = 0
+        try:
+            from local_operator.secrets.store import SecretStore
+
+            key_bytes = self._master_key()
+            store = SecretStore(key_bytes, base=self._base)
+            for (event, outcome, pid, exe, secret_id), suppressed in pending:
+                store.record_broker_event(
+                    event=event,
+                    outcome=f"{outcome} (+{suppressed} coalesced)",
+                    pid=pid,
+                    exe=exe,
+                    secret_id=secret_id,
+                )
+                flushed += 1
+        except Exception:  # noqa: BLE001 - best-effort shutdown flush
+            pass
+        return flushed
+
+    def _audit(
+        self,
+        identity: ProcessIdentity,
+        event: str,
+        outcome: str,
+        *,
+        secret_id: str | None = None,
+    ) -> None:
         """Record a broker decision against the store's hash chain (§12).
 
         Best-effort by construction: a store that cannot be opened (locked,
@@ -1637,6 +1743,13 @@ class SecretBroker:
         """
         try:
             from local_operator.secrets.store import SecretStore
+
+            exe = executable_path(identity.pid)
+            should_write, effective_outcome = self._coalesce_denial(
+                event, outcome, identity.pid, exe, secret_id
+            )
+            if not should_write:
+                return
 
             # Resolve through `_master_key`, not `self._key`. In `keyfile` mode
             # the key arrives lazily from `_key_provider` and `self._key` stays
@@ -1648,9 +1761,10 @@ class SecretBroker:
             key = self._master_key()
             SecretStore(key, base=self._base).record_broker_event(
                 event=event,
-                outcome=outcome,
+                outcome=effective_outcome,
                 pid=identity.pid,
-                exe=executable_path(identity.pid),
+                exe=exe,
+                secret_id=secret_id,
             )
         except Exception:  # noqa: BLE001 - audit must never break a decision
             pass

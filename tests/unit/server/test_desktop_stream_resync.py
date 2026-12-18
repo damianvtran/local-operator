@@ -38,6 +38,28 @@ def _fresh_snapshot_pool() -> Any:
     module.shutdown_snapshot_pool(wait=True)
 
 
+@pytest.fixture(autouse=True)
+def _quiescent_attention(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Isolate attention producers, not the frames the stream actually sends.
+
+    A snapshot can finish before its attention read; the late confirmation is
+    a legal extra frame. Attention timing is tested in test_desktop_attention;
+    here only the resync's exact frame order and state are under test.
+    """
+
+    async def idle_poll(_bridge: module.DesktopSessionBridge) -> None:
+        return
+
+    def settled_refresh(bridge: module.DesktopSessionBridge) -> asyncio.Future[dict[str, Any]]:
+        # An already-settled read cannot race snapshot's bounded attention wait.
+        settled = asyncio.get_running_loop().create_future()
+        settled.set_result(bridge.attention)
+        return settled
+
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", idle_poll)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_shared_attention_refresh", settled_refresh)
+
+
 async def _opened(bridge: Any) -> tuple[Any, Any]:
     """A subscriber past its OPEN handshake (open + snapshot consumed)."""
     sub = bridge.subscribe()

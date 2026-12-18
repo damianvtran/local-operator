@@ -30,10 +30,16 @@ checking either alone.
 
 from __future__ import annotations
 
+import json
+from collections import deque
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+from local_operator.guides import discover_guides, make_guide_resolver
 from local_operator.harness.types import (
     AbortSignal,
     AskQuestion,
@@ -42,11 +48,15 @@ from local_operator.harness.types import (
     ModelSpec,
     StreamEndEvent,
     StreamTextDelta,
+    StreamToolCallDelta,
     ToolContext,
+    ToolExecutionEndEvent,
 )
 from local_operator.prompts_api import TOOL_INVENTORY_HEADING, build_system_blocks
 from local_operator.session.session import SESSION_CAPABILITY_TOOLS, Session
 from local_operator.session.transcript import Transcript
+from local_operator.session_factory import _KnowledgeHooks, _make_system_blocks_provider
+from local_operator.skills.discovery import Skill
 from local_operator.tools.registry import create_tools
 
 MODEL = ModelSpec(provider="test", model_id="m", context_window=100_000)
@@ -57,15 +67,23 @@ DEFERRED_LINE_PREFIX = "Schema on demand"
 
 
 class RecordingStream:
-    """Answers every turn with one line, keeping the requests it was given."""
+    """Records requests and plays any scripted tool calls before answering."""
 
     def __init__(self) -> None:
         self.requests: list[ChatRequest] = []
+        self.calls: deque[tuple[str, dict[str, Any]]] = deque()
 
     def __call__(self, request: ChatRequest, signal: AbortSignal | None):
         self.requests.append(request)
 
         async def gen():
+            if self.calls:
+                name, args = self.calls.popleft()
+                yield StreamToolCallDelta(
+                    index=0, id=f"c{len(self.requests)}", name=name, argument_delta=json.dumps(args)
+                )
+                yield StreamEndEvent(stop_reason="toolUse")
+                return
             yield StreamTextDelta(delta="ok")
             yield StreamEndEvent(stop_reason="stop")
 
@@ -199,6 +217,39 @@ def make_prompt_session(tmp_path, stream: RecordingStream, **kwargs: Any) -> Ses
         has_ui=True,
         **kwargs,
     )
+
+
+@asynccontextmanager
+async def local_owner_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stream: RecordingStream, **kwargs: Any
+) -> AsyncIterator[Session]:
+    """Use the owner host's real capability merge, routing, and tool resolver."""
+    root = tmp_path / "config"
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+    directory = root / "sessions" / "f00d01cab1"
+    directory.mkdir(parents=True)
+    transcript = Transcript(directory)
+    guides: dict[str, Skill] = {guide.name: guide for guide in discover_guides()}
+    hooks = _KnowledgeHooks(guides_by_name=guides)
+    tools = create_tools(ToolContext(), enabled=["read"])
+    session = Session(
+        model=MODEL,
+        stream_fn=stream,
+        tools=tools,
+        transcript=transcript,
+        system_blocks_provider=_make_system_blocks_provider(tools, transcript, hooks),
+        skill_resolver=make_guide_resolver(guides),
+        cwd=str(tmp_path),
+        has_ui=True,
+        owner_prompt_consent=True,
+        local_plugin_setup_host=True,
+        **kwargs,
+    )
+    try:
+        session.set_knowledge_hooks(hooks)
+        yield session
+    finally:
+        await session.dispose()
 
 
 @pytest.mark.asyncio
@@ -583,9 +634,8 @@ async def test_every_session_gated_tool_is_in_the_merge_set(
     from local_operator.tools import video_tool
 
     monkeypatch.setattr(video_tool, "video_provider_reachable", lambda *a, **k: True)
-    # The music trio carries the same kind of second gate: a persisted Radient
-    # login (``music_tool._available``), which a bare CI host never holds, so
-    # without this presence-only stub the trio is absent on CI only.
+    # The music tools also require a persisted Radient login, which a bare
+    # CI host never holds. Stub only that presence probe, not the builders.
     from local_operator.tools import music_tool
 
     monkeypatch.setattr(music_tool, "radient_available", lambda *a, **k: True)
@@ -593,24 +643,26 @@ async def test_every_session_gated_tool_is_in_the_merge_set(
     _sign_in_to_radient(monkeypatch)
 
     stream = RecordingStream()
-    session = make_session(tmp_path, stream, request_approval=allow_all)
-    session.set_ask_handler(answer_nothing)
+    # A generic session can't exercise the owner-only plugins createIf. Use a
+    # local owner host so it contributes to the derived diff like every other tool.
+    async with local_owner_session(
+        tmp_path, monkeypatch, stream, request_approval=allow_all
+    ) as session:
+        session.set_ask_handler(answer_nothing)
 
-    # What ``session_factory`` builds the inventory from: no session fields.
-    # The factory's warm context DOES carry the profile root (session_factory
-    # sets ``memory_config_dir``), which is the ``skill`` tool's whole createIf,
-    # so ``skill`` is factory-built rather than a session capability and must
-    # stay out of the merge set.
-    factory_side = {
-        tool.name
-        for tool in create_tools(
-            ToolContext(cwd=".", session_id="s", has_ui=True, memory_config_dir=str(tmp_path))
+        # The warm factory has both roots, so ``skill`` and ``code_requests``
+        # are factory-built. What it lacks are the live capability hooks.
+        warm_context = ToolContext(
+            cwd=str(tmp_path),
+            session_id=session.session_id,
+            session_dir=str(session.transcript.directory),
+            has_ui=True,
+            memory_config_dir=str(tmp_path / "config"),
         )
-    }
-    session_side = {tool.name for tool in create_tools(session._build_tool_context())}
+        factory_side = {tool.name for tool in create_tools(warm_context)}
+        session_side = {tool.name for tool in create_tools(session._build_tool_context())}
 
-    assert session_side - factory_side == set(SESSION_CAPABILITY_TOOLS)
-    await session.dispose()
+        assert session_side - factory_side == set(SESSION_CAPABILITY_TOOLS)
 
 
 def test_the_merge_set_names_only_real_tools() -> None:
@@ -661,9 +713,8 @@ async def test_a_late_installed_ask_is_described_in_the_prompt_not_just_advertis
     # credential so it is IN the merge set's contribution this test asserts on
     # (a bare CI host has no provider key and the pair never appears).
     monkeypatch.setattr(video_tool, "video_provider_reachable", lambda *a, **k: True)
-    # The music trio carries the same kind of second gate: a persisted Radient
-    # login (``music_tool._available``), which a bare CI host never holds, so
-    # without this presence-only stub the trio is absent on CI only.
+    # The music tools also require a persisted Radient login, which a bare
+    # CI host never holds. Stub only that presence probe, not the builders.
     from local_operator.tools import music_tool
 
     monkeypatch.setattr(music_tool, "radient_available", lambda *a, **k: True)
@@ -671,16 +722,185 @@ async def test_a_late_installed_ask_is_described_in_the_prompt_not_just_advertis
     _sign_in_to_radient(monkeypatch)
 
     stream = RecordingStream()
-    session = make_prompt_session(tmp_path, stream, request_approval=allow_all)
-    session.set_ask_handler(answer_nothing)
+    async with local_owner_session(
+        tmp_path, monkeypatch, stream, request_approval=allow_all
+    ) as session:
+        session.set_ask_handler(answer_nothing)
+        await session.prompt("go")
 
-    await session.prompt("go")
+        described = set(stream.described())
+        advertised = set(stream.advertised())
+        deferred = session.deferred_tool_names()
+        eager = set(SESSION_CAPABILITY_TOOLS) - deferred
+        assert "ask" in described
+        assert eager <= advertised & described
+        # Deferrable capabilities still get the compact inventory entry, not an
+        # eager schema. Use this session's partition so a host pin isn't exempt.
+        assert deferred <= described - advertised
 
-    assert "ask" in stream.described()
-    # The other five capabilities merge in ``__init__`` rather than later, and
-    # were equally undescribed: the prompt was frozen, not merely late.
-    assert set(SESSION_CAPABILITY_TOOLS) <= set(stream.described())
-    await session.dispose()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signed_in,excluded", [(True, False), (False, False), (True, True)])
+async def test_music_reference_discovery_and_host_gate_on_the_wire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, signed_in: bool, excluded: bool
+) -> None:
+    """The warm factory cannot build the upload tool; only the live merge can.
+
+    No gate isn't Auto. Exercise discovery, then a real SDK policy change at
+    the base gate, through the same turn loop that dispatches paid uploads.
+    """
+    from unittest.mock import AsyncMock
+
+    from local_operator.tools import music_tool
+
+    # Synthetic calls must not start the process-wide analytics writer.
+    monkeypatch.setattr("local_operator.analytics.record_tool_call", lambda *_: None)
+    monkeypatch.setattr("local_operator.analytics.enqueue_channel_record", lambda *_: None)
+    monkeypatch.setattr(music_tool, "radient_available", lambda *_: signed_in)
+    request = AsyncMock()
+    monkeypatch.setattr(music_tool.MusicClient, "request", request)
+    name = "upload_music_reference"
+    enabled = ("read", "generate_music") if excluded else ("read", "generate_music", name)
+    transcript = Transcript(tmp_path / "sessions" / "f00d01cab1")
+    warm = ToolContext(cwd=str(tmp_path), session_dir=str(transcript.directory))
+    tools = create_tools(warm, enabled=enabled)
+    assert [tool.name for tool in tools] == ["read"]
+    hooks = _KnowledgeHooks()
+    stream = RecordingStream()
+    session = Session(
+        model=MODEL,
+        stream_fn=stream,
+        tools=tools,
+        construction_tools=frozenset(enabled),
+        transcript=transcript,
+        system_blocks_provider=_make_system_blocks_provider(tools, transcript, hooks),
+        cwd=str(tmp_path),
+    )
+    try:
+        session.set_knowledge_hooks(hooks)
+        await session.prompt("Which music tools are available?")
+        available = signed_in and not excluded
+        assert ("generate_music" in stream.described()) is signed_in
+        assert (name in stream.described()) is available
+        assert (name in {row.name for row in hooks.tool_roster}) is available
+        assert name not in stream.advertised()
+
+        stream.calls.append(("read", {"path": f"tool://{name}"}))
+        await session.prompt("Read the reference tool's schema.")
+        read = stream.requests[-1].messages[-1]
+        assert read.role == "tool"
+        assert name not in stream.advertised()  # frozen until the next turn
+        if not available:
+            assert "Unknown tool" in read.text
+            return
+        assert "`reference_id`" in read.text and "NEXT TURN" in read.text
+
+        stream.calls.append((name, {"path": "owned.wav"}))
+        await session.prompt("Use my reference clip.")
+        (schema,) = (tool for tool in stream.requests[-1].tools if tool.name == name)
+        assert "reference_id" in schema.parameters["properties"]
+        result = stream.requests[-1].messages[-1]
+        assert result.role == "tool" and "music_upload_approval_unavailable" in result.text
+        request.assert_not_called()
+
+        from local_operator import sdk
+        from local_operator.harness.approval import MUSIC_UPLOAD_GATE
+        from tests.unit.tools.test_music_reference import PRICING, REF, VERSION, clip
+
+        path = tmp_path / "owned.wav"
+        path.write_bytes(clip(10001))
+        model = dict(
+            enabled=True,
+            id="radient/music",
+            operations={"upload_reference": True},
+            upload_pricing=PRICING,
+        )
+        receipt = dict(
+            reference_id=REF,
+            status="ready",
+            duration_ms=10001,
+            settled=True,
+            revoked=False,
+            cost=dict(v=1, basis="billed", amount_usd=0.025003, price_version=VERSION),
+        )
+        request.side_effect = [{"models": [model]}, receipt, receipt, {"models": [model]}]
+        sdk._install_approval_policy(session, sdk.ApprovalPolicy.auto())
+        stream.calls.append((name, {"path": str(path)}))
+        await session.prompt("Upload this original recording of mine as the reference.")
+        bought = stream.requests[-1].messages[-1].text
+        assert REF in bought and "$0.025003 billed" in bought
+
+        decline = AsyncMock(return_value=False)
+        sdk._install_approval_policy(session, sdk.ApprovalPolicy.callback(decline))
+        stream.calls.append((name, {"action": "status", "reference_id": REF}))
+        await session.prompt("Check its status.")
+        assert REF in stream.requests[-1].messages[-1].text
+        decline.assert_not_called()
+        stream.calls.append((name, {"path": str(path)}))
+        await session.prompt("Upload the recording again.")
+        assert "music_upload_declined" in stream.requests[-1].messages[-1].text
+        decline.assert_awaited_once()
+        review = decline.await_args
+        assert review is not None
+        assert review.args[0] == MUSIC_UPLOAD_GATE
+        assert "$0.025003" in review.args[1]
+        assert [c.args[0] for c in request.await_args_list] == [
+            "models",
+            "upload",
+            "reference",
+            "models",
+        ]
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_owner_plugin_setup_is_discoverable_and_callable_before_schema_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stream = RecordingStream()
+    results: list[ToolExecutionEndEvent] = []
+
+    def record(event: Any) -> None:
+        if isinstance(event, ToolExecutionEndEvent):
+            results.append(event)
+
+    def recommends_setup(request: ChatRequest) -> bool:
+        sources = list(request.system_blocks or [])
+        sources.extend(
+            message.text
+            for message in request.messages
+            if (message.text or "").startswith("[session-state]")
+        )
+        # The compact inventory entry also mentions guide://plugins; only the
+        # standalone recommendation line is evidence that the classifier fired.
+        return any("- guide://plugins" in text.splitlines() for text in sources)
+
+    async with local_owner_session(tmp_path, monkeypatch, stream) as session:
+        session.subscribe(record)
+        await session.prompt("Summarize my Gmail inbox", input_surface="desktop")
+        assert "plugins" in session.deferred_tool_names()
+        assert "plugins" in stream.described()
+        assert "plugins" not in stream.advertised()
+        assert not recommends_setup(stream.requests[-1])
+
+        first = len(stream.requests)
+        stream.calls.extend([("read", {"path": "tool://plugins"}), ("plugins", {"op": "list"})])
+        await session.prompt("Connect my Gmail", input_surface="desktop")
+
+        setup_requests = stream.requests[first:]
+        assert recommends_setup(setup_requests[0])
+        assert all("plugins" not in {tool.name for tool in req.tools} for req in setup_requests)
+        read, listed = [event.result for event in results]
+        assert read.tool_name == "read" and not read.is_error
+        assert "- `op` (" in read.text and "NEXT TURN" in read.text
+        assert listed.tool_name == "plugins" and not listed.is_error
+        assert listed.details is not None and listed.details["state"] == "listed"
+
+        # Discovery resolves the tool in this turn; the wire latch publishes its
+        # schema at the next turn boundary, not in the middle of a cached prefix.
+        await session.prompt("Continue", input_surface="desktop")
+        assert "plugins" in stream.advertised()
 
 
 @pytest.mark.asyncio

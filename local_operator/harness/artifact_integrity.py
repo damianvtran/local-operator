@@ -1,0 +1,4821 @@
+"""Zero-dependency deterministic artifact integrity validators and OOXML/ICS extractors.
+
+WHY THIS MODULE EXISTS
+----------------------
+Rich deliverables (``.xlsx``, ``.pptx``, ``.docx``, ``.pdf``, ``.ics``, and structured
+text/code artifacts) frequently fail in silent structural ways that a plain file-exists
+check misses:
+
+* ``openpyxl`` / script-generated spreadsheets leave ``<f>`` formula cells without
+  cached ``<v>`` values, or with Excel errors (``#REF!``, ``#NAME?``, ``#DIV/0!``),
+  ``_xlfn.`` compatibility failures, or empty chart series caches.
+* Generated slide decks leave placeholder boilerplate (``"Click to add title"``),
+  broken internal media links, off-canvas clipping, or colliding text boxes.
+* Corrupt ZIP/XML/PDF/ICS/code files fail silently until opened by a recipient.
+
+Keeping this module pure stdlib (plus the existing lazy ``pypdf`` bridge in
+:mod:`local_operator.harness.pdf_pages`) means BOTH native rich-document ``read``
+(:mod:`local_operator.tools.rich_documents`) and completion-time integrity gates run
+in milliseconds with zero extra third-party package dependencies (no ``openpyxl``,
+``python-pptx``, or ``python-docx``).
+
+SECURITY BOUNDS
+---------------
+All OOXML archive reads enforce ZIP-bomb and XXE defenses before XML parsing:
+
+* Maximum 2,000 ZIP entries per archive.
+* Maximum 16 MiB uncompressed bytes per XML member, checked from headers AND while
+  streaming (defending against spoofed central-directory sizes).
+* Maximum 48 MiB total uncompressed XML read per archive.
+* Reject compression ratios ``> 100x`` for entries exceeding 1 MiB uncompressed.
+* Reject ``<!ENTITY`` declarations (case-insensitive, including BOM-less UTF-16
+  and UTF-32 payloads) before passing bytes to :func:`xml.etree.ElementTree.fromstring`.
+"""
+
+from __future__ import annotations
+
+import ast
+import io
+import json
+import math
+import os
+import posixpath
+import re
+import shlex
+import shutil
+import subprocess
+import time
+import urllib.parse
+import xml.etree.ElementTree as ET
+import zipfile
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from local_operator import redaction_shapes
+from local_operator.harness.pdf_pages import pdf_page_count
+
+# ---------------------------------------------------------------------------
+# Security & budget constants
+# ---------------------------------------------------------------------------
+
+#: Hard cap on total entries in an OOXML ZIP archive (ZIP-bomb guard).
+OOXML_MAX_ENTRIES = 2_000
+#: Hard cap on uncompressed bytes read from any single XML member (16 MiB).
+OOXML_MAX_MEMBER_BYTES = 16 * 1024 * 1024
+#: Hard cap on total uncompressed XML bytes read across one archive (48 MiB).
+OOXML_MAX_TOTAL_XML_BYTES = 48 * 1024 * 1024
+#: Maximum allowed uncompressed/compressed ratio for entries larger than 1 MiB.
+OOXML_MAX_COMPRESSION_RATIO = 100.0
+#: Minimum uncompressed byte size before applying the compression-ratio guard.
+OOXML_RATIO_CHECK_MIN_BYTES = 1 * 1024 * 1024
+#: Streaming chunk size for bounded ZIP member extraction.
+_ZIP_READ_CHUNK_BYTES = 64 * 1024
+
+#: Default upper bound on file size inspected by :func:`check_artifact_integrity`.
+DEFAULT_MAX_FILE_BYTES = 50 * 1024 * 1024
+#: Default upper bound on text size inspected by :func:`check_text_syntax` (<2 ms target).
+DEFAULT_MAX_TEXT_BYTES = 1024 * 1024
+#: Default upper bound on file size scanned by credential-leak checks (256 KiB).
+DEFAULT_MAX_CREDENTIAL_FILE_BYTES = 256 * 1024
+
+#: File extensions supported by :func:`capture_structural_fingerprint`.
+STRUCTURAL_FINGERPRINT_EXTENSIONS: frozenset[str] = frozenset(
+    {".pptx", ".xlsx", ".xlsm", ".docx", ".tex"}
+)
+
+#: Canonical LaTeX structural environments tracked by :class:`StructuralFingerprint`.
+_TEX_TRACKED_ENVS: tuple[str, ...] = (
+    "itemize",
+    "enumerate",
+    "tabular",
+    "table",
+    "figure",
+    "equation",
+)
+#: Structural LaTeX environments whose complete disappearance triggers ``TEX_STRUCTURE_DROPPED``.
+_TEX_REQUIRED_STRUCTURE_ENVS: frozenset[str] = frozenset(
+    {"itemize", "enumerate", "tabular", "table", "figure"}
+)
+#: Common starred/package variants normalized to their canonical structural family so
+#: legitimate upgrades (e.g. ``tabular`` -> ``tabularx``) never false-trigger.
+_TEX_ENV_ALIASES: dict[str, str] = {
+    "itemize": "itemize",
+    "itemize*": "itemize",
+    "enumerate": "enumerate",
+    "enumerate*": "enumerate",
+    "tabular": "tabular",
+    "tabular*": "tabular",
+    "tabularx": "tabular",
+    "tabulary": "tabular",
+    "longtable": "tabular",
+    "table": "table",
+    "table*": "table",
+    "figure": "figure",
+    "figure*": "figure",
+    "equation": "equation",
+    "equation*": "equation",
+}
+_TEX_TABLE_ENV_NAMES: frozenset[str] = frozenset(
+    {"tabular", "tabular*", "tabularx", "tabulary", "longtable"}
+)
+_TEX_LIST_ENV_NAMES: frozenset[str] = frozenset({"itemize", "itemize*", "enumerate", "enumerate*"})
+
+#: Standalone template-placeholder markers matched strictly on table cells, ``\item``
+#: bodies, or standalone slide/doc placeholder runs (never on prose em-dashes ``---``).
+_STANDALONE_PLACEHOLDER_RE = re.compile(
+    r"^(?:---|TBD|TODO|FIXME|XXX|XX+(?:\.X+)?%)$",
+    re.IGNORECASE,
+)
+#: Unmistakable inline bracketed or percentage template placeholders.
+_INLINE_PLACEHOLDER_RE = re.compile(
+    r"\[(?:TBD|TODO|FIXME|XXX|INSERT[^\]]{0,60})\]|\bXX+(?:\.X+)?%",
+    re.IGNORECASE,
+)
+#: Explicit label-then-placeholder suffix inside a table cell or ``\item``
+#: (e.g. ``Entropy: ---`` or ``Metric: TBD``), excluding mid-sentence dashes.
+_TRAILING_COLON_PLACEHOLDER_RE = re.compile(
+    r":\s*(?:---|TBD|TODO|FIXME|XXX)\s*$",
+    re.IGNORECASE,
+)
+_TEX_MULTICOLUMN_RE = re.compile(r"^\\multicolumn\s*\{[^{}]*\}\s*\{[^{}]*\}\s*\{(.*)\}$", re.DOTALL)
+_TEX_SIMPLE_WRAPPER_RE = re.compile(
+    r"^\\(?:textbf|textit|emph|text|mathrm|mathbf|mathit|underline|centerline|texttt)\s*\{(.*)\}$",
+    re.DOTALL,
+)
+_TEX_TABLE_RULE_RE = re.compile(
+    r"\\(?:hline|toprule|midrule|bottomrule|hlinefill|addlinespace(?:\[[^\]]*\])?|"
+    r"cline\{[^{}]*\}|cmidrule(?:\([^)]*\))?\{[^{}]*\}|multicolumn\b(?![^{]*\{))"
+)
+
+#: High-precision subset of :data:`redaction_shapes.CREDENTIAL_SHAPES` evaluated directly
+#: so broad rules (``cookie-header``, generic ``credential-assignment``) never cause
+#: source-code false positives or swallow issuer-specific token labels.
+_HIGH_PRECISION_CREDENTIAL_LABELS: frozenset[str] = frozenset(
+    {
+        "pem-private-key",
+        "gcp-service-account-key",
+        "gcp-service-account-value",
+        "gcp-service-account-value-open",
+        "aws-access-key-id",
+        "github-token",
+        "github-pat",
+        "google-api-key",
+        "google-oauth-token",
+        "slack-token",
+        "slack-webhook-url",
+        "stripe-key",
+        "sendgrid-key",
+        "vendor-prefixed-token",
+        "minerva-api-key",
+        "npmrc-auth-token",
+        "dsn-password",
+        "dsn-password-plain",
+    }
+)
+_HIGH_PRECISION_CREDENTIAL_SHAPES: tuple[redaction_shapes.Shape, ...] = tuple(
+    shape
+    for shape in redaction_shapes.CREDENTIAL_SHAPES
+    if shape.label in _HIGH_PRECISION_CREDENTIAL_LABELS
+)
+
+#: High-confidence quoted key-assignment pattern (catches e.g. ``WANDB_API_KEY = "..."``,
+#: ``os.environ["WANDB_API_KEY"] = "..."``, JSON/Python dict ``{"wandb_api_key": "..."}``,
+#: and ``AWS_SECRET_ACCESS_KEY = "..."`` where the token has no issuer prefix).
+_CREDENTIAL_KEY_ASSIGN_QUOTED_RE = re.compile(
+    r"(?<![A-Za-z0-9_])"
+    r"(?P<key>(?:WANDB|OPENAI|ANTHROPIC|HF|HUGGING_FACE|GITHUB|GITLAB|"
+    r"AWS_SECRET|STRIPE|SLACK|API)_?(?:API_|ACCESS_)?(?:KEY|TOKEN|SECRET))"
+    r"""(?:["']\s*\]?)?\s*[:=]\s*(?P<q>["'])(?P<val>[A-Za-z0-9_\-./+=]{16,})(?P=q)""",
+    re.IGNORECASE,
+)
+#: High-confidence unquoted key-assignment pattern for ``.env`` / shell / YAML lines
+#: (requires ``>= 20`` token chars containing at least one digit so plain words/identifiers
+#: never match).
+_CREDENTIAL_KEY_ASSIGN_UNQUOTED_RE = re.compile(
+    r"(?<![A-Za-z0-9_])"
+    r"(?P<key>(?:WANDB|OPENAI|ANTHROPIC|HF|HUGGING_FACE|GITHUB|GITLAB|"
+    r"AWS_SECRET|STRIPE|SLACK|API)_?(?:API_|ACCESS_)?(?:KEY|TOKEN|SECRET))"
+    r"\s*[:=]\s*(?P<val>(?=[A-Za-z0-9_\-./+=]*\d)[A-Za-z0-9_\-./+=]{20,})(?=\s*(?:#|$))",
+    re.IGNORECASE,
+)
+
+#: Substrings inside a candidate secret value that identify a non-secret placeholder.
+_PLACEHOLDER_SECRET_SUBSTRINGS: tuple[str, ...] = (
+    "example",
+    "dummy",
+    "placeholder",
+    "your_",
+    "your-",
+    "changeme",
+    "change_me",
+    "change-me",
+    "redacted",
+    "xxxx",
+    "test_",
+    "fake",
+    "os.environ",
+    "os.getenv",
+)
+#: Exact generic words ignored as placeholder DSN passwords
+#: (e.g. ``postgres://user:password@host``).
+_GENERIC_PLACEHOLDER_VALUES: frozenset[str] = frozenset(
+    {
+        "password",
+        "passwd",
+        "secret",
+        "pass",
+        "admin",
+        "root",
+        "postgres",
+        "test",
+        "dev",
+        "local",
+        "localhost",
+        "none",
+        "null",
+        "true",
+        "false",
+    }
+)
+_TEMPLATE_VALUE_RE = re.compile(r"<[^<>\s]{1,64}>|\$\{[^}\s]{1,64}\}|\{\{[^}\s]{1,64}\}\}")
+#: Identifier-style environment variable name (requires ``_`` so uppercase hex tokens
+#: like ``ABCDEF0123...`` are never mistaken for env-var lookup identifiers).
+_ENV_VAR_IDENT_RE = re.compile(r"^[A-Z][A-Z0-9_]*_[A-Z0-9_]+$")
+#: Filesystem path and URL prefixes rejected by :func:`_is_placeholder_secret_value`
+#: (except ``slack-webhook-url``) so permitting ``/+=`` in base64/AWS secrets never
+#: false-positives on paths or URLs.
+_NON_SECRET_PATH_OR_URL_PREFIXES: tuple[str, ...] = (
+    "/",
+    "./",
+    "../",
+    "http://",
+    "https://",
+)
+_TEST_FIXTURE_DIR_NAMES: frozenset[str] = frozenset({"tests", "fixtures"})
+_NON_TEXT_CREDENTIAL_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".bmp",
+        ".ico",
+        ".pdf",
+        ".pptx",
+        ".xlsx",
+        ".xlsm",
+        ".docx",
+        ".zip",
+        ".tar",
+        ".gz",
+        ".bz2",
+        ".xz",
+        ".mp4",
+        ".mov",
+        ".mkv",
+        ".webm",
+        ".wav",
+        ".mp3",
+        ".pyc",
+        ".so",
+        ".dylib",
+        ".dll",
+        ".exe",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".otf",
+        ".sqlite",
+        ".db",
+        ".pkl",
+        ".pt",
+        ".pth",
+        ".ckpt",
+        ".bin",
+        ".npy",
+        ".npz",
+        ".parquet",
+        ".feather",
+        ".onnx",
+        ".safetensors",
+    }
+)
+_GIT_CREDENTIAL_REMEDIATION_HINT = (  # i18n: ignore model-facing prompt
+    "Externalize credentials to environment variables or a gitignored .env file, "
+    "remove secrets from tracked files, rewrite git history if already committed/pushed, "
+    "and verify with `git log -p`."
+)
+
+#: Maximum sample locations listed per grouped integrity finding.
+MAX_FINDING_SAMPLES = 5
+
+#: Standard Excel formula error tokens. Never flagged on literal string cells
+#: lacking ``<f>`` and ``t="e"``.
+EXCEL_ERROR_VALUES: frozenset[str] = frozenset(
+    {"#REF!", "#NAME?", "#VALUE!", "#DIV/0!", "#N/A", "#NUM!", "#NULL!"}
+)
+
+#: Leftover slide boilerplate phrases flagged case-insensitively on ``.pptx``.
+_PPTX_BOILERPLATE_PHRASES: tuple[str, ...] = (
+    "click to add title",
+    "click to add subtitle",
+    "click to add text",
+    "lorem ipsum",
+)
+
+#: Text extensions validated by :func:`check_text_syntax`.
+XML_SYNTAX_EXTENSIONS: frozenset[str] = frozenset({".xml", ".svg", ".mlt", ".kdenlive"})
+TEXT_SYNTAX_EXTENSIONS: frozenset[str] = (
+    frozenset({".py", ".json", ".ics", ".tex"}) | XML_SYNTAX_EXTENSIONS
+)
+
+#: CommonMark code-fence matcher for markdown checklist scanning.
+_MD_FENCE_RE = re.compile(r"^\s*(?P<fence>(?P<char>`|~)(?P=char){2,})(?P<info>.*)$")
+#: Explicit pass/fail audit checklist markers (`- [p]` / `- [f]`, case-insensitive).
+#: Trailing whitespace/EOL prevents false positives on bulleted links like `- [P](url)`.
+_MD_AUDIT_MARKER_RE = re.compile(r"^\s*[-*+]\s+\[[pPfF]\](?:\s|$)")
+#: Unchecked markdown task list item (`- [ ]`).
+_MD_UNCHECKED_ITEM_RE = re.compile(r"^\s*[-*+]\s+\[\s\](?:\s+(.*)|$)")
+
+#: OOXML cell reference (`A1`, `AA42`).
+_CELL_REF_RE = re.compile(r"^([A-Za-z]+)(\d+)$")
+#: Natural numeric sort helper for slide/header/footer fallback names.
+_DIGITS_RE = re.compile(r"(\d+)")
+#: Chart member path matcher (`xl/charts/chart*.xml`).
+_XLSX_CHART_RE = re.compile(r"^xl/charts/chart[^/]*\.xml$", re.IGNORECASE)
+#: RFC 5545 DATE / DATETIME value matcher.
+_ICS_DT_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})(Z)?)?$")
+#: LaTeX verbatim-like environments whose interior is not parsed for braces/envs.
+_TEX_VERBATIM_ENVS: frozenset[str] = frozenset(
+    {"verbatim", "verbatim*", "lstlisting", "minted", "comment"}
+)
+
+
+class OoxmlSafetyError(ValueError):
+    """Raised when an OOXML archive violates ZIP-bomb or XXE safety limits."""
+
+
+@dataclass(frozen=True)
+class IntegrityFinding:
+    """Single deterministic integrity or syntax finding for an artifact."""
+
+    code: str
+    severity: Literal["error", "warning"]
+    path: str
+    location: str = ""
+    message: str = ""
+    remediation_hint: str = ""
+    blocking: bool = True
+    affected_count: int = 0
+
+
+@dataclass
+class XmlReadBudget:
+    """Mutable per-archive budget tracking total uncompressed XML bytes read."""
+
+    max_total_bytes: int = OOXML_MAX_TOTAL_XML_BYTES
+    total_bytes: int = 0
+
+
+# ---------------------------------------------------------------------------
+# Structured extraction dataclasses (shared with tools/rich_documents.py)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class XlsxCell:
+    """One extracted spreadsheet cell (value, optional formula, error/cache flags)."""
+
+    ref: str
+    row: int
+    col: int
+    value: str
+    formula: str | None = None
+    uncached: bool = False
+    is_error: bool = False
+
+
+@dataclass(frozen=True)
+class XlsxSheet:
+    """Extracted metadata and bounded preview rows for one worksheet."""
+
+    name: str
+    member: str
+    row_count: int
+    col_count: int
+    formula_count: int
+    uncached_count: int
+    error_count: int
+    preview_rows: list[tuple[int, dict[int, XlsxCell]]] = field(default_factory=list)
+
+
+@dataclass
+class XlsxInspection:
+    """Full structural and integrity inspection of an ``.xlsx``/``.xlsm`` workbook."""
+
+    path: str
+    sheets: list[XlsxSheet] = field(default_factory=list)
+    chart_count: int = 0
+    findings: list[IntegrityFinding] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class PptxSlide:
+    """Extracted content for one presentation slide in true presentation order."""
+
+    index: int
+    member: str
+    title: str
+    paragraphs: list[str] = field(default_factory=list)
+    tables: list[list[list[str]]] = field(default_factory=list)
+    notes: str = ""
+    media_count: int = 0
+
+
+@dataclass
+class PptxInspection:
+    """Full structural and integrity inspection of a ``.pptx`` presentation."""
+
+    path: str
+    slides: list[PptxSlide] = field(default_factory=list)
+    slide_width_emu: int | None = None
+    slide_height_emu: int | None = None
+    findings: list[IntegrityFinding] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class DocxBlock:
+    """One ordered block in a ``.docx`` body (heading, paragraph, or markdown table)."""
+
+    kind: Literal["heading", "paragraph", "table"]
+    text: str
+    level: int = 0
+    rows: list[list[str]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class DocxComment:
+    """One comment extracted from ``word/comments.xml``."""
+
+    comment_id: str
+    author: str
+    date: str
+    text: str
+
+
+@dataclass
+class DocxInspection:
+    """Full structural and integrity inspection of a ``.docx`` document."""
+
+    path: str
+    blocks: list[DocxBlock] = field(default_factory=list)
+    headers: list[str] = field(default_factory=list)
+    footers: list[str] = field(default_factory=list)
+    comments: list[DocxComment] = field(default_factory=list)
+    media_count: int = 0
+    findings: list[IntegrityFinding] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class IcsComponent:
+    """One structured ``VEVENT`` or ``VTODO`` extracted from an ``.ics`` file."""
+
+    kind: Literal["VEVENT", "VTODO"]
+    summary: str = ""
+    uid: str = ""
+    dtstart: str = ""
+    dtend: str = ""
+    due: str = ""
+    duration: str = ""
+    location: str = ""
+    status: str = ""
+    rrule: str = ""
+    organizer: str = ""
+    attendees: tuple[str, ...] = ()
+    description: str = ""
+    line_number: int = 1
+
+
+@dataclass
+class IcsInspection:
+    """Full structural and validity inspection of an RFC 5545 ``.ics`` payload."""
+
+    path: str
+    calendar_name: str = ""
+    prodid: str = ""
+    events: list[IcsComponent] = field(default_factory=list)
+    todos: list[IcsComponent] = field(default_factory=list)
+    findings: list[IntegrityFinding] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class StructuralFingerprint:
+    """Compact pre-mutation structural snapshot for preservation diff validation.
+
+    Captured lazily before edits (or during turn-start workspace baseline scans)
+    so completion-time Step 2.25 can detect destructive template wipes, dropped
+    LaTeX structural environments, dropped spreadsheet charts, and partially
+    filled templates with leftover placeholders at zero false-positive risk.
+    """
+
+    kind: str
+    slide_count: int = 0
+    slide_metrics: tuple[tuple[int, int, int, int], ...] = ()
+    slide_shape_ids: tuple[tuple[str, ...], ...] = ()
+    sheet_names: tuple[str, ...] = ()
+    total_charts: int = 0
+    chart_types: tuple[str, ...] = ()
+    missing_cached_formula_count: int = 0
+    env_counts: tuple[tuple[str, int], ...] = ()
+    table_count: int = 0
+    heading_count: int = 0
+    image_count: int = 0
+    placeholder_count: int = 0
+    is_libreoffice_saved: bool = False
+
+
+# ---------------------------------------------------------------------------
+# Public helper functions
+# ---------------------------------------------------------------------------
+
+
+def format_libreoffice_recalc_hint(path: str | Path) -> str:
+    """Return a lock-safe isolated-profile LibreOffice recalculation one-liner.
+
+    Using an isolated ``-env:UserInstallation`` avoids colliding with a desktop
+    LibreOffice session or leaving lock files in the workspace. Preserves VBA
+    macros for ``.xlsm`` workbooks and matches LibreOffice's lowercase output
+    extension on case-sensitive filesystems (e.g. ``.XLSX`` -> ``.xlsx``).
+    """
+    p = Path(path)
+    is_xlsm = p.suffix.lower() == ".xlsm"
+    out_ext = "xlsm" if is_xlsm else "xlsx"
+    convert_spec = shlex.quote("xlsm:Calc MS Excel 2007 VBA XML") if is_xlsm else "xlsx"
+    quoted_out = shlex.quote(f"{p.stem}.{out_ext}")
+    quoted_path = shlex.quote(str(path))
+    return (
+        "tmpdir=$(mktemp -d) && "
+        'soffice --headless -env:UserInstallation=file://"$tmpdir/prof" '
+        f'--convert-to {convert_spec} --outdir "$tmpdir" {quoted_path} && '
+        f'mv -- "$tmpdir"/{quoted_out} {quoted_path} && '
+        'rm -rf "$tmpdir"'
+    )
+
+
+def xlsx_has_charts(path: Path, *, max_file_bytes: int = DEFAULT_MAX_FILE_BYTES) -> bool:
+    """ZIP-safe check whether an ``.xlsx``/``.xlsm`` contains any ``xl/charts/chart*.xml``."""
+    try:
+        st = path.stat()
+        if st.st_size <= 0 or st.st_size > max_file_bytes:
+            return False
+        with zipfile.ZipFile(path, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > OOXML_MAX_ENTRIES:
+                return False
+            return any(
+                _XLSX_CHART_RE.match(posixpath.normpath(info.filename.lstrip("/")))
+                for info in infos
+            )
+    except (OSError, zipfile.BadZipFile):
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Shared ZIP-bomb & XXE-safe OOXML helpers
+# ---------------------------------------------------------------------------
+
+
+def _local_name(tag: str) -> str:
+    """Strip Clark-notation XML namespace prefix (``{uri}local`` -> ``local``)."""
+    if "}" in tag:
+        return tag.rsplit("}", 1)[1]
+    return tag
+
+
+#: Standard & Strict OOXML relationship namespaces for ``r:id`` attribute lookup.
+_REL_ATTR_KEYS: tuple[str, ...] = (
+    "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id",
+    "{http://purl.oclc.org/ooxml/officeDocument/relationships}id",
+)
+
+
+def _attr_by_local(elem: ET.Element, local: str) -> str | None:
+    """Look up an XML attribute by local name."""
+    direct = elem.attrib.get(local)
+    if direct is not None:
+        return direct
+    for key, val in elem.attrib.items():
+        if _local_name(key) == local:
+            return val
+    return None
+
+
+def _rel_id_attr(elem: ET.Element) -> str:
+    """Look up an OOXML relationship ``r:id`` attribute (never bare numeric ``id``).
+
+    Elements such as ``<p:sldId id="256" r:id="rId2"/>`` carry BOTH an
+    unqualified numeric ``id`` and a namespaced ``r:id``. Preferring the
+    relationships namespace prevents matching the numeric ``id`` by mistake.
+    """
+    for key in _REL_ATTR_KEYS:
+        val = elem.attrib.get(key)
+        if val is not None:
+            return val
+    for key, val in elem.attrib.items():
+        if key.startswith("{") and _local_name(key) == "id":
+            return val
+    return ""
+
+
+def _natural_sort_key(text: str) -> list[int | str]:
+    return [int(tok) if tok.isdigit() else tok.lower() for tok in _DIGITS_RE.split(text)]
+
+
+def _check_entity_bytes(raw: bytes) -> bool:
+    """Return True if ``raw`` contains a forbidden ``<!ENTITY`` declaration."""
+    if b"<!entity" in raw.lower():
+        return True
+    # Guard NUL-interleaved encodings: Expat auto-detects BOM-less UTF-16LE/BE
+    # per XML 1.0 Appendix F.1 (plus BOM-prefixed UTF-16 and UTF-32). Checking
+    # ``b"\\x00" in raw`` keeps zero overhead on normal UTF-8 XML.
+    if b"\x00" in raw:
+        encodings: tuple[str, ...] = (
+            ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be")
+            if b"\x00\x00" in raw
+            else ("utf-16-le", "utf-16-be")
+        )
+        for enc in encodings:
+            try:
+                decoded = raw.decode(enc, errors="ignore")
+            except UnicodeError:
+                continue
+            if "<!entity" in decoded.lower():
+                return True
+    return False
+
+
+def safe_parse_xml_bytes(raw: bytes, *, context: str = "") -> ET.Element:
+    """Parse XML bytes after rejecting ``<!ENTITY`` (XXE / billion-laughs guard)."""
+    if _check_entity_bytes(raw):
+        label = f" in {context}" if context else ""
+        raise OoxmlSafetyError(  # i18n: ignore model-facing prompt
+            f"Forbidden <!ENTITY declaration detected{label}."
+        )
+    return ET.fromstring(raw)
+
+
+def _validate_zip_archive(zf: zipfile.ZipFile) -> dict[str, zipfile.ZipInfo]:
+    """Verify entry count ceiling and return normalized-name -> ZipInfo map."""
+    infos = zf.infolist()
+    if len(infos) > OOXML_MAX_ENTRIES:
+        raise OoxmlSafetyError(  # i18n: ignore model-facing prompt
+            f"OOXML archive exceeds maximum entry count ({len(infos)} > {OOXML_MAX_ENTRIES})."
+        )
+    member_map: dict[str, zipfile.ZipInfo] = {}
+    for info in infos:
+        norm = posixpath.normpath(info.filename.lstrip("/"))
+        member_map[norm] = info
+    return member_map
+
+
+def _lookup_member(member_map: dict[str, zipfile.ZipInfo], target: str) -> zipfile.ZipInfo | None:
+    """Resolve an archive member with exact, percent-unquoted, and case-folded lookup."""
+    norm = posixpath.normpath(target.lstrip("/"))
+    if norm in member_map:
+        return member_map[norm]
+    unquoted = posixpath.normpath(urllib.parse.unquote(norm).lstrip("/"))
+    if unquoted in member_map:
+        return member_map[unquoted]
+    lower_targets = {norm.lower(), unquoted.lower()}
+    for name, info in member_map.items():
+        if name.lower() in lower_targets:
+            return info
+    return None
+
+
+def safe_read_zip_member(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    *,
+    budget: XmlReadBudget,
+    max_member_bytes: int = OOXML_MAX_MEMBER_BYTES,
+) -> bytes:
+    """Read one ZIP member with header + streaming ZIP-bomb and total-budget guards."""
+    if info.file_size > max_member_bytes:
+        raise OoxmlSafetyError(  # i18n: ignore model-facing prompt
+            f"ZIP member '{info.filename}' exceeds {max_member_bytes} bytes "
+            f"({info.file_size} bytes declared)."
+        )
+    if info.file_size > OOXML_RATIO_CHECK_MIN_BYTES:
+        compressed = max(1, info.compress_size)
+        ratio = info.file_size / compressed
+        if ratio > OOXML_MAX_COMPRESSION_RATIO:
+            raise OoxmlSafetyError(  # i18n: ignore model-facing prompt
+                f"ZIP member '{info.filename}' exceeds max compression ratio "
+                f"({ratio:.1f}x > {OOXML_MAX_COMPRESSION_RATIO:.0f}x)."
+            )
+
+    chunks: list[bytes] = []
+    read_bytes = 0
+    with zf.open(info, "r") as stream:
+        while True:
+            chunk = stream.read(_ZIP_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            read_bytes += len(chunk)
+            if read_bytes > max_member_bytes:
+                raise OoxmlSafetyError(  # i18n: ignore model-facing prompt
+                    f"ZIP member '{info.filename}' exceeded {max_member_bytes} bytes while reading."
+                )
+            if budget.total_bytes + read_bytes > budget.max_total_bytes:
+                raise OoxmlSafetyError(  # i18n: ignore model-facing prompt
+                    f"Total uncompressed XML exceeded {budget.max_total_bytes} bytes."
+                )
+            if read_bytes > OOXML_RATIO_CHECK_MIN_BYTES:
+                compressed = max(1, info.compress_size)
+                ratio = read_bytes / compressed
+                if ratio > OOXML_MAX_COMPRESSION_RATIO:
+                    raise OoxmlSafetyError(  # i18n: ignore model-facing prompt
+                        f"ZIP member '{info.filename}' exceeded max compression ratio while "
+                        f"streaming ({ratio:.1f}x > {OOXML_MAX_COMPRESSION_RATIO:.0f}x)."
+                    )
+            chunks.append(chunk)
+    budget.total_bytes += read_bytes
+    return b"".join(chunks)
+
+
+def resolve_ooxml_target(source_member: str, target: str) -> str:
+    """Resolve an OOXML ``.rels`` target relative to ``source_member``.
+
+    Examples:
+        ``resolve_ooxml_target("ppt/slides/slide1.xml", "../media/image1.png")``
+        -> ``"ppt/media/image1.png"``
+        ``resolve_ooxml_target("xl/workbook.xml", "/xl/worksheets/sheet1.xml")``
+        -> ``"xl/worksheets/sheet1.xml"``
+    """
+    cleaned = target.split("#", 1)[0].strip()
+    if cleaned.startswith("/"):
+        return posixpath.normpath(cleaned.lstrip("/"))
+    base_dir = posixpath.dirname(source_member.lstrip("/"))
+    return posixpath.normpath(posixpath.join(base_dir, cleaned))
+
+
+def _rels_path_for(member: str) -> str:
+    """Compute the OPC ``_rels/<name>.rels`` path for an OOXML part."""
+    norm = member.lstrip("/")
+    parent = posixpath.dirname(norm)
+    base = posixpath.basename(norm)
+    return f"{parent}/_rels/{base}.rels" if parent else f"_rels/{base}.rels"
+
+
+@dataclass(frozen=True)
+class _OoxmlRel:
+    rel_id: str
+    rel_type: str
+    target: str
+    resolved_target: str
+    external: bool
+
+
+def _parse_rels(
+    zf: zipfile.ZipFile,
+    member_map: dict[str, zipfile.ZipInfo],
+    source_member: str,
+    budget: XmlReadBudget,
+) -> list[_OoxmlRel]:
+    """Parse OPC relationships for ``source_member`` if its ``.rels`` part exists."""
+    rels_member = _rels_path_for(source_member)
+    info = _lookup_member(member_map, rels_member)
+    if info is None:
+        return []
+    raw = safe_read_zip_member(zf, info, budget=budget)
+    root = safe_parse_xml_bytes(raw, context=rels_member)
+    rels: list[_OoxmlRel] = []
+    for child in root:
+        if _local_name(child.tag) != "Relationship":
+            continue
+        rel_id = child.attrib.get("Id", "")
+        rel_type = child.attrib.get("Type", "")
+        target = child.attrib.get("Target", "")
+        target_mode = child.attrib.get("TargetMode", "")
+        external = target_mode.strip().lower() == "external"
+        if external:
+            resolved = target
+        else:
+            resolved = resolve_ooxml_target(source_member, target)
+            # Some real-world OOXML producers (Google Sheets, Apache POI, EPPlus)
+            # emit package-root-relative targets without a leading '/' (e.g.
+            # ``Target="xl/worksheets/sheet1.xml"`` inside ``xl/_rels/workbook.xml.rels``).
+            # Fall back to package-root resolution when the source-relative join
+            # misses and the cleaned target exists directly in the archive.
+            if _lookup_member(member_map, resolved) is None:
+                cleaned = target.split("#", 1)[0].strip()
+                if (
+                    cleaned
+                    and not cleaned.startswith(("/", "."))
+                    and _lookup_member(member_map, cleaned) is not None
+                ):
+                    resolved = posixpath.normpath(cleaned)
+        rels.append(
+            _OoxmlRel(
+                rel_id=rel_id,
+                rel_type=rel_type,
+                target=target,
+                resolved_target=resolved,
+                external=external,
+            )
+        )
+    return rels
+
+
+# ---------------------------------------------------------------------------
+# XLSX / XLSM inspector
+# ---------------------------------------------------------------------------
+
+
+def _col_letters_to_index(letters: str) -> int:
+    idx = 0
+    for ch in letters.upper():
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return idx
+
+
+def _col_index_to_letters(idx: int) -> str:
+    chars: list[str] = []
+    n = max(1, idx)
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        chars.append(chr(ord("A") + rem))
+    return "".join(reversed(chars))
+
+
+def _parse_cell_ref(ref: str) -> tuple[int, int] | None:
+    match = _CELL_REF_RE.match(ref.strip())
+    if not match:
+        return None
+    return _col_letters_to_index(match.group(1)), int(match.group(2))
+
+
+def _extract_shared_strings(root: ET.Element) -> list[str]:
+    strings: list[str] = []
+    for child in root:
+        if _local_name(child.tag) != "si":
+            continue
+        parts: list[str] = []
+        for sub in child:
+            local = _local_name(sub.tag)
+            if local == "t":
+                if sub.text:
+                    parts.append(sub.text)
+            elif local == "r":
+                for rchild in sub:
+                    if _local_name(rchild.tag) == "t" and rchild.text:
+                        parts.append(rchild.text)
+        strings.append("".join(parts))
+    return strings
+
+
+def _extract_inline_string(is_elem: ET.Element) -> str:
+    parts: list[str] = []
+    for sub in is_elem:
+        local = _local_name(sub.tag)
+        if local == "t":
+            if sub.text:
+                parts.append(sub.text)
+        elif local == "r":
+            for rchild in sub:
+                if _local_name(rchild.tag) == "t" and rchild.text:
+                    parts.append(rchild.text)
+    return "".join(parts)
+
+
+def inspect_xlsx(
+    path: Path,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    collect_preview_rows: bool = True,
+    row_start: int = 1,
+    row_end: int | None = 200,
+    max_preview_cols: int = 64,
+) -> XlsxInspection:
+    """Inspect an ``.xlsx``/``.xlsm`` workbook using pure stdlib ``zipfile`` + ``ET``.
+
+    Always scans every formula cell and chart series across all sheets for integrity
+    findings, while optionally retaining only preview rows in ``[row_start, row_end]``
+    to keep memory bounded on large workbooks.
+    """
+    path_str = str(path)
+    result = XlsxInspection(path=path_str)
+    try:
+        st = path.stat()
+    except OSError as exc:
+        result.findings.append(
+            IntegrityFinding(
+                code="XLSX_UNREADABLE",
+                severity="error",
+                path=path_str,
+                message=f"Cannot read workbook: {exc}",
+            )
+        )
+        return result
+
+    if st.st_size <= 0:
+        result.findings.append(
+            IntegrityFinding(
+                code="XLSX_CORRUPT",
+                severity="error",
+                path=path_str,
+                message="Workbook file is empty (0 bytes).",
+            )
+        )
+        return result
+    if st.st_size > max_file_bytes:
+        return result
+
+    budget = XmlReadBudget()
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            member_map = _validate_zip_archive(zf)
+
+            wb_info = _lookup_member(member_map, "xl/workbook.xml")
+            if wb_info is None:
+                result.findings.append(
+                    IntegrityFinding(
+                        code="XLSX_CORRUPT",
+                        severity="error",
+                        path=path_str,
+                        location="xl/workbook.xml",
+                        message="Missing required xl/workbook.xml part.",
+                    )
+                )
+                return result
+
+            wb_root = safe_parse_xml_bytes(
+                safe_read_zip_member(zf, wb_info, budget=budget),
+                context="xl/workbook.xml",
+            )
+            wb_rels = _parse_rels(zf, member_map, "xl/workbook.xml", budget)
+            rel_by_id = {r.rel_id: r for r in wb_rels if not r.external}
+
+            # Optional sharedStrings table.
+            shared_strings: list[str] = []
+            ss_info = _lookup_member(member_map, "xl/sharedStrings.xml")
+            if ss_info is not None:
+                ss_root = safe_parse_xml_bytes(
+                    safe_read_zip_member(zf, ss_info, budget=budget),
+                    context="xl/sharedStrings.xml",
+                )
+                shared_strings = _extract_shared_strings(ss_root)
+
+            # Resolve sheets in true workbook order.
+            sheet_entries: list[tuple[str, str]] = []
+            for elem in wb_root.iter():
+                if _local_name(elem.tag) != "sheet":
+                    continue
+                sheet_name = elem.attrib.get("name", "Sheet")
+                rel_id = _rel_id_attr(elem)
+                rel = rel_by_id.get(rel_id)
+                if rel is not None:
+                    sheet_entries.append((sheet_name, rel.resolved_target))
+
+            if not sheet_entries:
+                result.findings.append(
+                    IntegrityFinding(
+                        code="XLSX_NO_SHEETS",
+                        severity="error",
+                        path=path_str,
+                        location="xl/workbook.xml",
+                        message="Workbook declares 0 worksheets.",
+                    )
+                )
+                return result
+
+            uncached_samples: list[str] = []
+            uncached_total = 0
+            error_samples: list[str] = []
+            error_total = 0
+            xlfn_samples: list[str] = []
+            xlfn_total = 0
+
+            for sheet_name, sheet_member in sheet_entries:
+                sheet_info = _lookup_member(member_map, sheet_member)
+                if sheet_info is None:
+                    result.findings.append(
+                        IntegrityFinding(
+                            code="XLSX_MISSING_SHEET_PART",
+                            severity="error",
+                            path=path_str,
+                            location=sheet_member,
+                            message=(
+                                f"Worksheet '{sheet_name}' targets missing archive part "
+                                f"'{sheet_member}'."
+                            ),
+                        )
+                    )
+                    continue
+
+                sheet_root = safe_parse_xml_bytes(
+                    safe_read_zip_member(zf, sheet_info, budget=budget),
+                    context=sheet_member,
+                )
+
+                max_row = 0
+                max_col = 0
+                formula_count = 0
+                sheet_uncached = 0
+                sheet_errors = 0
+                preview_rows: list[tuple[int, dict[int, XlsxCell]]] = []
+                shared_formulas: dict[str, str] = {}
+
+                # Read optional <dimension ref="A1:D20"/> as baseline bounds.
+                for child in sheet_root:
+                    if _local_name(child.tag) == "dimension":
+                        dim_ref = child.attrib.get("ref", "")
+                        parts = dim_ref.split(":")
+                        parsed_end = _parse_cell_ref(parts[-1]) if parts else None
+                        if parsed_end is not None:
+                            max_col = max(max_col, parsed_end[0])
+                            max_row = max(max_row, parsed_end[1])
+                        break
+
+                sheet_data = next(
+                    (c for c in sheet_root if _local_name(c.tag) == "sheetData"), None
+                )
+                next_row_num = 1
+                if sheet_data is not None:
+                    for row_elem in sheet_data:
+                        if _local_name(row_elem.tag) != "row":
+                            continue
+                        r_attr = row_elem.attrib.get("r")
+                        if r_attr and r_attr.isdigit():
+                            row_num = int(r_attr)
+                        else:
+                            row_num = next_row_num
+                        next_row_num = row_num + 1
+                        max_row = max(max_row, row_num)
+
+                        in_window = (
+                            collect_preview_rows
+                            and row_num >= row_start
+                            and (row_end is None or row_num <= row_end)
+                        )
+                        row_cells: dict[int, XlsxCell] = {}
+                        next_col_num = 1
+
+                        for c_elem in row_elem:
+                            if _local_name(c_elem.tag) != "c":
+                                continue
+                            raw_ref = c_elem.attrib.get("r", "")
+                            parsed = _parse_cell_ref(raw_ref) if raw_ref else None
+                            if parsed is not None:
+                                col_num, cell_row = parsed
+                                cell_ref = raw_ref
+                            else:
+                                col_num = next_col_num
+                                cell_row = row_num
+                                cell_ref = f"{_col_index_to_letters(col_num)}{cell_row}"
+                            next_col_num = col_num + 1
+                            max_col = max(max_col, col_num)
+
+                            cell_type = c_elem.attrib.get("t", "")
+                            f_elem: ET.Element | None = None
+                            v_elem: ET.Element | None = None
+                            is_elem: ET.Element | None = None
+                            for sub in c_elem:
+                                slocal = _local_name(sub.tag)
+                                if slocal == "f":
+                                    f_elem = sub
+                                elif slocal == "v":
+                                    v_elem = sub
+                                elif slocal == "is":
+                                    is_elem = sub
+
+                            has_formula = f_elem is not None
+                            formula_text: str | None = None
+                            if f_elem is not None:
+                                formula_count += 1
+                                raw_f = (f_elem.text or "").strip()
+                                if raw_f.startswith("="):
+                                    raw_f = raw_f[1:]
+                                f_type = f_elem.attrib.get("t", "")
+                                si = f_elem.attrib.get("si")
+                                if f_type == "shared" and si is not None:
+                                    if raw_f:
+                                        shared_formulas[si] = raw_f
+                                        formula_text = raw_f
+                                    else:
+                                        formula_text = shared_formulas.get(si, f"shared#{si}")
+                                else:
+                                    formula_text = raw_f
+
+                            raw_v = (v_elem.text or "") if v_elem is not None else ""
+                            v_stripped = raw_v.strip()
+
+                            # Resolve display value for preview.
+                            if cell_type == "s":
+                                try:
+                                    idx = int(v_stripped)
+                                    display_val = (
+                                        shared_strings[idx]
+                                        if 0 <= idx < len(shared_strings)
+                                        else ""
+                                    )
+                                except ValueError:
+                                    display_val = v_stripped
+                            elif cell_type == "inlineStr":
+                                display_val = (
+                                    _extract_inline_string(is_elem) if is_elem is not None else ""
+                                )
+                            elif cell_type == "b":
+                                display_val = "TRUE" if v_stripped == "1" else "FALSE"
+                            elif cell_type == "e":
+                                display_val = v_stripped or "#ERROR!"
+                            else:
+                                display_val = raw_v
+
+                            # Uncached formula detection:
+                            # <c> has <f> AND (<v> missing OR <v> empty).
+                            # NOTE: ECMA-376 allows Excel/Calc to cache an empty string result
+                            # as t="str" with an explicit <v/> element; requiring v_elem is None
+                            # OR (v_stripped == "" and cell_type != "str") avoids false positives
+                            # on valid =IF(cond, "", val) cells recalculated by Excel/LibreOffice.
+                            is_uncached = False
+                            if has_formula and (
+                                v_elem is None or (v_stripped == "" and cell_type != "str")
+                            ):
+                                is_uncached = True
+                                sheet_uncached += 1
+                                uncached_total += 1
+                                if len(uncached_samples) < MAX_FINDING_SAMPLES:
+                                    uncached_samples.append(
+                                        f"{sheet_name}!{cell_ref} (={formula_text or ''})"
+                                    )
+
+                            # Excel formula error detection:
+                            # Flag t="e" OR (<f> with <v> in EXCEL_ERROR_VALUES).
+                            # NEVER flag literal string cells without <f> and t != "e".
+                            is_cell_error = False
+                            if cell_type == "e" or (
+                                has_formula and v_stripped in EXCEL_ERROR_VALUES
+                            ):
+                                is_cell_error = True
+                                sheet_errors += 1
+                                error_total += 1
+                                if len(error_samples) < MAX_FINDING_SAMPLES:
+                                    err_tok = v_stripped or "#ERROR!"
+                                    suffix_f = f" (={formula_text})" if formula_text else ""
+                                    error_samples.append(
+                                        f"{sheet_name}!{cell_ref} -> {err_tok}{suffix_f}"
+                                    )
+
+                            # _xlfn. Excel 365/2019 function failure check.
+                            if (
+                                has_formula
+                                and formula_text
+                                and "_xlfn." in formula_text.lower()
+                                and (v_stripped == "#NAME?" or is_uncached)
+                            ):
+                                xlfn_total += 1
+                                if len(xlfn_samples) < MAX_FINDING_SAMPLES:
+                                    status_tok = v_stripped if v_stripped else "<UNCACHED>"
+                                    xlfn_samples.append(
+                                        f"{sheet_name}!{cell_ref} -> {status_tok} (={formula_text})"
+                                    )
+
+                            if in_window and col_num <= max_preview_cols:
+                                if display_val or has_formula or is_cell_error:
+                                    row_cells[col_num] = XlsxCell(
+                                        ref=cell_ref,
+                                        row=cell_row,
+                                        col=col_num,
+                                        value=display_val,
+                                        formula=formula_text,
+                                        uncached=is_uncached,
+                                        is_error=is_cell_error,
+                                    )
+
+                        if in_window and row_cells:
+                            preview_rows.append((row_num, row_cells))
+
+                result.sheets.append(
+                    XlsxSheet(
+                        name=sheet_name,
+                        member=sheet_member,
+                        row_count=max_row,
+                        col_count=max_col,
+                        formula_count=formula_count,
+                        uncached_count=sheet_uncached,
+                        error_count=sheet_errors,
+                        preview_rows=preview_rows,
+                    )
+                )
+
+            # Inspect xl/charts/chart*.xml for empty series caches.
+            chart_members = sorted(
+                (name for name in member_map if _XLSX_CHART_RE.match(name)),
+                key=_natural_sort_key,
+            )
+            result.chart_count = len(chart_members)
+            empty_chart_samples: list[str] = []
+            empty_chart_total = 0
+            for chart_name in chart_members:
+                c_root = safe_parse_xml_bytes(
+                    safe_read_zip_member(zf, member_map[chart_name], budget=budget),
+                    context=chart_name,
+                )
+                for elem in c_root.iter():
+                    local = _local_name(elem.tag)
+                    if local not in ("numRef", "strRef"):
+                        continue
+                    cache_tag = "numCache" if local == "numRef" else "strCache"
+                    cache_elem = next((c for c in elem if _local_name(c.tag) == cache_tag), None)
+                    ref_formula_elem = next((c for c in elem if _local_name(c.tag) == "f"), None)
+                    ref_label = (
+                        (ref_formula_elem.text or "").strip()
+                        if ref_formula_elem is not None
+                        else ""
+                    )
+                    cache_empty = False
+                    if cache_elem is None:
+                        cache_empty = True
+                    else:
+                        pt_count = next(
+                            (c for c in cache_elem if _local_name(c.tag) == "ptCount"),
+                            None,
+                        )
+                        if pt_count is not None:
+                            if (pt_count.attrib.get("val") or "").strip() == "0":
+                                cache_empty = True
+                        else:
+                            has_pt = any(_local_name(c.tag) == "pt" for c in cache_elem)
+                            if not has_pt:
+                                cache_empty = True
+                    if cache_empty:
+                        empty_chart_total += 1
+                        if len(empty_chart_samples) < MAX_FINDING_SAMPLES:
+                            loc = f"{chart_name} ({ref_label})" if ref_label else chart_name
+                            empty_chart_samples.append(loc)
+
+            recalc_hint = format_libreoffice_recalc_hint(path)
+            if uncached_total > 0:
+                result.findings.append(
+                    IntegrityFinding(
+                        code="XLSX_UNCACHED_FORMULAS",
+                        severity="error",
+                        path=path_str,
+                        location=", ".join(uncached_samples),
+                        message=(
+                            f"{uncached_total} formula cell(s) have no cached <v> value "
+                            f"(e.g. {'; '.join(uncached_samples)}). Readers that do not "
+                            "recalculate formulas will see blank/zero values."
+                        ),
+                        remediation_hint=f"Recalculate and cache values via: {recalc_hint}",
+                        blocking=True,
+                    )
+                )
+            if error_total > 0:
+                result.findings.append(
+                    IntegrityFinding(
+                        code="XLSX_FORMULA_ERRORS",
+                        severity="error",
+                        path=path_str,
+                        location=", ".join(error_samples),
+                        message=(
+                            f"{error_total} Excel formula error cell(s) detected "
+                            f"(e.g. {'; '.join(error_samples)})."
+                        ),
+                        remediation_hint=(
+                            "Fix the broken formula references/divisors and recalculate: "
+                            f"{recalc_hint}"
+                        ),
+                        blocking=True,
+                    )
+                )
+            if xlfn_total > 0:
+                result.findings.append(
+                    IntegrityFinding(
+                        code="XLSX_XLFN_ERRORS",
+                        severity="error",
+                        path=path_str,
+                        location=", ".join(xlfn_samples),
+                        message=(
+                            f"{xlfn_total} '_xlfn.' formula cell(s) failed with #NAME? or "
+                            f"uncached value (e.g. {'; '.join(xlfn_samples)})."
+                        ),
+                        remediation_hint=(
+                            "Replace Excel-365-only _xlfn. functions with standard formulas "
+                            f"(e.g. INDEX/MATCH) or recalculate: {recalc_hint}"
+                        ),
+                        blocking=True,
+                    )
+                )
+            if empty_chart_total > 0:
+                result.findings.append(
+                    IntegrityFinding(
+                        code="XLSX_EMPTY_CHART_CACHE",
+                        severity="error",
+                        path=path_str,
+                        location=", ".join(empty_chart_samples),
+                        message=(
+                            f"{empty_chart_total} chart series reference(s) have missing or "
+                            f"empty caches ({'; '.join(empty_chart_samples)})."
+                        ),
+                        remediation_hint=(
+                            f"Populate chart caches via LibreOffice recalculation: {recalc_hint}"
+                        ),
+                        blocking=True,
+                    )
+                )
+    except OoxmlSafetyError as exc:
+        result.findings.append(
+            IntegrityFinding(
+                code="OOXML_UNSAFE",
+                severity="error",
+                path=path_str,
+                message=str(exc),
+                blocking=True,
+            )
+        )
+    except (zipfile.BadZipFile, ET.ParseError, KeyError, OSError) as exc:
+        result.findings.append(
+            IntegrityFinding(
+                code="XLSX_CORRUPT",
+                severity="error",
+                path=path_str,
+                message=f"Invalid OOXML spreadsheet archive/XML: {exc}",
+                blocking=True,
+            )
+        )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# PPTX inspector
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _TextBoxGeometry:
+    text: str
+    char_count: int
+    x: float
+    y: float
+    w: float
+    h: float
+
+
+def _parse_xfrm(
+    xfrm: ET.Element | None,
+) -> tuple[float, float, float, float, int] | None:
+    """Return ``(x, y, cx, cy, rot)`` in EMUs from an ``<a:xfrm>`` element."""
+    if xfrm is None:
+        return None
+    off = next((c for c in xfrm if _local_name(c.tag) == "off"), None)
+    ext = next((c for c in xfrm if _local_name(c.tag) == "ext"), None)
+    if off is None or ext is None:
+        return None
+    try:
+        x = float(off.attrib["x"])
+        y = float(off.attrib["y"])
+        cx = float(ext.attrib["cx"])
+        cy = float(ext.attrib["cy"])
+        rot = int(xfrm.attrib.get("rot", "0"))
+    except (KeyError, ValueError):
+        return None
+    if cx <= 0 or cy <= 0:
+        return None
+    return x, y, cx, cy, rot
+
+
+def _extract_txbody_paragraphs(elem: ET.Element) -> list[str]:
+    paragraphs: list[str] = []
+    for sub in elem:
+        if _local_name(sub.tag) != "p":
+            continue
+        runs: list[str] = []
+        for child in sub:
+            local = _local_name(child.tag)
+            if local in ("r", "fld"):
+                for rsub in child:
+                    if _local_name(rsub.tag) == "t" and rsub.text:
+                        runs.append(rsub.text)
+            elif local == "br":
+                runs.append("\n")
+        para = "".join(runs).strip()
+        if para:
+            paragraphs.append(para)
+    return paragraphs
+
+
+def _extract_pptx_table(tbl: ET.Element) -> list[list[str]]:
+    rows: list[list[str]] = []
+    for tr in tbl:
+        if _local_name(tr.tag) != "tr":
+            continue
+        row: list[str] = []
+        for tc in tr:
+            if _local_name(tc.tag) != "tc":
+                continue
+            tx = next((c for c in tc if _local_name(c.tag) == "txBody"), None)
+            cell_text = " ".join(_extract_txbody_paragraphs(tx)) if tx is not None else ""
+            row.append(cell_text)
+        if row:
+            rows.append(row)
+    return rows
+
+
+def _xfrm_has_nonzero_off_or_ext(xfrm: ET.Element) -> bool:
+    """Return True if ``<a:xfrm>`` declares any non-zero or unparseable ``off``/``ext``."""
+    for tag_name, attrs in (("off", ("x", "y")), ("ext", ("cx", "cy"))):
+        el = next((c for c in xfrm if _local_name(c.tag) == tag_name), None)
+        if el is None:
+            continue
+        for attr in attrs:
+            raw_val = el.attrib.get(attr)
+            if raw_val is None:
+                continue
+            try:
+                if float(raw_val) != 0.0:
+                    return True
+            except ValueError:
+                return True
+    return False
+
+
+def _walk_pptx_sp_tree(
+    container: ET.Element,
+    *,
+    transform: tuple[float, float, float, float, float, float] | None,
+    titles: list[str],
+    paragraphs: list[str],
+    tables: list[list[list[str]]],
+    boxes: list[_TextBoxGeometry],
+    collect_boxes: bool = True,
+) -> None:
+    """Collect text, tables, and transformed EMU text boxes from ``spTree``/``grpSp``."""
+
+    def _map_rect(x: float, y: float, w: float, h: float) -> tuple[float, float, float, float]:
+        if transform is None:
+            return x, y, w, h
+        off_x, off_y, ch_off_x, ch_off_y, scale_x, scale_y = transform
+        return (
+            off_x + (x - ch_off_x) * scale_x,
+            off_y + (y - ch_off_y) * scale_y,
+            w * scale_x,
+            h * scale_y,
+        )
+
+    for child in container:
+        local = _local_name(child.tag)
+        if local == "sp":
+            # Detect title/center-title placeholder type.
+            ph_type = ""
+            nv_sp_pr = next((c for c in child if _local_name(c.tag) == "nvSpPr"), None)
+            if nv_sp_pr is not None:
+                nv_pr = next((c for c in nv_sp_pr if _local_name(c.tag) == "nvPr"), None)
+                if nv_pr is not None:
+                    ph = next((c for c in nv_pr if _local_name(c.tag) == "ph"), None)
+                    if ph is not None:
+                        ph_type = (ph.attrib.get("type") or "").strip().lower()
+
+            tx_body = next((c for c in child if _local_name(c.tag) == "txBody"), None)
+            sp_paras = _extract_txbody_paragraphs(tx_body) if tx_body is not None else []
+            joined = "\n".join(sp_paras).strip()
+
+            if sp_paras:
+                if ph_type in ("title", "ctrtitle"):
+                    titles.append(" ".join(sp_paras))
+                else:
+                    paragraphs.extend(sp_paras)
+
+            # Extract axis-aligned EMU bounds for layout geometry checks.
+            if collect_boxes and joined:
+                sp_pr = next((c for c in child if _local_name(c.tag) == "spPr"), None)
+                xfrm = (
+                    next((c for c in sp_pr if _local_name(c.tag) == "xfrm"), None)
+                    if sp_pr is not None
+                    else None
+                )
+                geom = _parse_xfrm(xfrm)
+                if geom is not None:
+                    gx, gy, gw, gh, rot = geom
+                    norm_rot = rot % (360 * 60_000)
+                    # Skip arbitrary non-orthogonal rotations where axis-aligned bbox is inaccurate.
+                    if norm_rot in (0, 180 * 60_000):
+                        mx, my, mw, mh = _map_rect(gx, gy, gw, gh)
+                        boxes.append(
+                            _TextBoxGeometry(
+                                text=joined,
+                                char_count=len(joined),
+                                x=mx,
+                                y=my,
+                                w=mw,
+                                h=mh,
+                            )
+                        )
+                    elif norm_rot in (90 * 60_000, 270 * 60_000):
+                        # Rotate 90/270 deg around rectangle center.
+                        cx_mid = gx + gw / 2.0
+                        cy_mid = gy + gh / 2.0
+                        rx = cx_mid - gh / 2.0
+                        ry = cy_mid - gw / 2.0
+                        mx, my, mw, mh = _map_rect(rx, ry, gh, gw)
+                        boxes.append(
+                            _TextBoxGeometry(
+                                text=joined,
+                                char_count=len(joined),
+                                x=mx,
+                                y=my,
+                                w=mw,
+                                h=mh,
+                            )
+                        )
+
+        elif local == "graphicFrame":
+            for tbl in child.iter():
+                if _local_name(tbl.tag) == "tbl":
+                    extracted = _extract_pptx_table(tbl)
+                    if extracted:
+                        tables.append(extracted)
+
+        elif local == "grpSp":
+            grp_pr = next((c for c in child if _local_name(c.tag) == "grpSpPr"), None)
+            xfrm = (
+                next((c for c in grp_pr if _local_name(c.tag) == "xfrm"), None)
+                if grp_pr is not None
+                else None
+            )
+            child_transform = transform
+            child_collect_boxes = collect_boxes
+            if xfrm is not None:
+                try:
+                    is_rotated = (int(xfrm.attrib.get("rot", "0")) % (360 * 60_000)) != 0
+                except ValueError:
+                    is_rotated = True
+                is_flipped = xfrm.attrib.get("flipH", "0").strip().lower() in (
+                    "1",
+                    "true",
+                ) or xfrm.attrib.get("flipV", "0").strip().lower() in ("1", "true")
+                geom = _parse_xfrm(xfrm)
+                ch_off = next((c for c in xfrm if _local_name(c.tag) == "chOff"), None)
+                ch_ext = next((c for c in xfrm if _local_name(c.tag) == "chExt"), None)
+                if is_rotated or is_flipped:
+                    # Rotated/flipped group transforms remap children around the group
+                    # center/axes; keep text/table extraction but skip box collection
+                    # to avoid false-positive off-canvas clipping or overlap findings.
+                    child_collect_boxes = False
+                elif geom is not None and ch_off is not None and ch_ext is not None:
+                    try:
+                        gx, gy, gw, gh, _rot = geom
+                        cox = float(ch_off.attrib["x"])
+                        coy = float(ch_off.attrib["y"])
+                        cex = float(ch_ext.attrib["cx"])
+                        cey = float(ch_ext.attrib["cy"])
+                        if cex > 0 and cey > 0:
+                            mx, my, mw, mh = _map_rect(gx, gy, gw, gh)
+                            child_transform = (mx, my, cox, coy, mw / cex, mh / cey)
+                        else:
+                            child_collect_boxes = False
+                    except (KeyError, ValueError):
+                        child_collect_boxes = False
+                elif _xfrm_has_nonzero_off_or_ext(xfrm):
+                    # Non-zero group off/ext without valid chOff/chExt cannot be mapped
+                    # reliably into slide coordinates.
+                    child_collect_boxes = False
+            _walk_pptx_sp_tree(
+                child,
+                transform=child_transform,
+                titles=titles,
+                paragraphs=paragraphs,
+                tables=tables,
+                boxes=boxes,
+                collect_boxes=child_collect_boxes,
+            )
+
+
+def _extract_pptx_notes(notes_root: ET.Element) -> str:
+    notes_lines: list[str] = []
+    for sp in notes_root.iter():
+        if _local_name(sp.tag) != "sp":
+            continue
+        # Skip slide-number placeholders in notes so page numbers don't appear as notes.
+        nv_sp_pr = next((c for c in sp if _local_name(c.tag) == "nvSpPr"), None)
+        ph_type = ""
+        if nv_sp_pr is not None:
+            nv_pr = next((c for c in nv_sp_pr if _local_name(c.tag) == "nvPr"), None)
+            if nv_pr is not None:
+                ph = next((c for c in nv_pr if _local_name(c.tag) == "ph"), None)
+                if ph is not None:
+                    ph_type = (ph.attrib.get("type") or "").strip().lower()
+        if ph_type == "sldnum":
+            continue
+        tx_body = next((c for c in sp if _local_name(c.tag) == "txBody"), None)
+        if tx_body is not None:
+            notes_lines.extend(_extract_txbody_paragraphs(tx_body))
+    return "\n".join(notes_lines).strip()
+
+
+def inspect_pptx(
+    path: Path,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+) -> PptxInspection:
+    """Inspect a ``.pptx`` presentation in true slide order (pure stdlib ``zipfile``+``ET``)."""
+    path_str = str(path)
+    result = PptxInspection(path=path_str)
+    try:
+        st = path.stat()
+    except OSError as exc:
+        result.findings.append(
+            IntegrityFinding(
+                code="PPTX_UNREADABLE",
+                severity="error",
+                path=path_str,
+                message=f"Cannot read presentation: {exc}",
+            )
+        )
+        return result
+
+    if st.st_size <= 0:
+        result.findings.append(
+            IntegrityFinding(
+                code="PPTX_CORRUPT",
+                severity="error",
+                path=path_str,
+                message="Presentation file is empty (0 bytes).",
+            )
+        )
+        return result
+    if st.st_size > max_file_bytes:
+        return result
+
+    budget = XmlReadBudget()
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            member_map = _validate_zip_archive(zf)
+
+            pres_info = _lookup_member(member_map, "ppt/presentation.xml")
+            if pres_info is None:
+                result.findings.append(
+                    IntegrityFinding(
+                        code="PPTX_CORRUPT",
+                        severity="error",
+                        path=path_str,
+                        location="ppt/presentation.xml",
+                        message="Missing required ppt/presentation.xml part.",
+                    )
+                )
+                return result
+
+            pres_root = safe_parse_xml_bytes(
+                safe_read_zip_member(zf, pres_info, budget=budget),
+                context="ppt/presentation.xml",
+            )
+            pres_rels = _parse_rels(zf, member_map, "ppt/presentation.xml", budget)
+            rel_by_id = {r.rel_id: r for r in pres_rels if not r.external}
+
+            # Slide canvas dimensions (EMUs).
+            sld_sz = next((e for e in pres_root.iter() if _local_name(e.tag) == "sldSz"), None)
+            if sld_sz is not None:
+                try:
+                    cx = int(sld_sz.attrib["cx"])
+                    cy = int(sld_sz.attrib["cy"])
+                    if cx > 0 and cy > 0:
+                        result.slide_width_emu = cx
+                        result.slide_height_emu = cy
+                except (KeyError, ValueError):
+                    pass
+
+            # Resolve slides in true <p:sldIdLst> order (not ZIP or lexicographic order).
+            slide_members: list[str] = []
+            for elem in pres_root.iter():
+                if _local_name(elem.tag) != "sldId":
+                    continue
+                rid = _rel_id_attr(elem)
+                rel = rel_by_id.get(rid)
+                if rel is not None:
+                    slide_members.append(rel.resolved_target)
+
+            if not slide_members:
+                # Fallback if sldIdLst omitted: discover ppt/slides/slide*.xml naturally.
+                slide_members = sorted(
+                    (
+                        name
+                        for name in member_map
+                        if re.match(r"^ppt/slides/slide\d+\.xml$", name, re.IGNORECASE)
+                    ),
+                    key=_natural_sort_key,
+                )
+
+            if not slide_members:
+                result.findings.append(
+                    IntegrityFinding(
+                        code="PPTX_NO_SLIDES",
+                        severity="error",
+                        path=path_str,
+                        location="ppt/presentation.xml",
+                        message="Presentation contains 0 slides.",
+                    )
+                )
+                return result
+
+            missing_media_samples: list[str] = []
+            boilerplate_samples: list[str] = []
+            severe_clip_samples: list[str] = []
+            advisory_clip_samples: list[str] = []
+            severe_overlap_samples: list[str] = []
+            advisory_overlap_samples: list[str] = []
+
+            sld_cx = result.slide_width_emu
+            sld_cy = result.slide_height_emu
+
+            for slide_idx, slide_member in enumerate(slide_members, start=1):
+                slide_info = _lookup_member(member_map, slide_member)
+                if slide_info is None:
+                    result.findings.append(
+                        IntegrityFinding(
+                            code="PPTX_MISSING_SLIDE_PART",
+                            severity="error",
+                            path=path_str,
+                            location=f"Slide {slide_idx} ({slide_member})",
+                            message=f"Slide {slide_idx} references missing part '{slide_member}'.",
+                        )
+                    )
+                    continue
+
+                slide_root = safe_parse_xml_bytes(
+                    safe_read_zip_member(zf, slide_info, budget=budget),
+                    context=slide_member,
+                )
+
+                # Slide relationships: media verification & speaker notes lookup.
+                slide_rels = _parse_rels(zf, member_map, slide_member, budget)
+                media_count = 0
+                notes_text = ""
+                for rel in slide_rels:
+                    if rel.external:
+                        continue
+                    rel_type_lower = rel.rel_type.lower()
+                    is_media_rel = rel.resolved_target.lower().startswith(
+                        "ppt/media/"
+                    ) or rel_type_lower.endswith(("/image", "/media", "/audio", "/video"))
+                    if is_media_rel:
+                        media_count += 1
+                        if _lookup_member(member_map, rel.resolved_target) is None:
+                            missing_media_samples.append(  # i18n: ignore model-facing prompt
+                                f"Slide {slide_idx}: {rel.target} -> {rel.resolved_target}"
+                            )
+                    elif rel_type_lower.endswith("/notesslide"):
+                        notes_info = _lookup_member(member_map, rel.resolved_target)
+                        if notes_info is not None:
+                            notes_root = safe_parse_xml_bytes(
+                                safe_read_zip_member(zf, notes_info, budget=budget),
+                                context=rel.resolved_target,
+                            )
+                            notes_text = _extract_pptx_notes(notes_root)
+
+                titles: list[str] = []
+                paragraphs: list[str] = []
+                tables: list[list[list[str]]] = []
+                boxes: list[_TextBoxGeometry] = []
+
+                sp_tree = next(
+                    (e for e in slide_root.iter() if _local_name(e.tag) == "spTree"), None
+                )
+                if sp_tree is not None:
+                    _walk_pptx_sp_tree(
+                        sp_tree,
+                        transform=None,
+                        titles=titles,
+                        paragraphs=paragraphs,
+                        tables=tables,
+                        boxes=boxes,
+                    )
+
+                slide_title = " / ".join(titles).strip()
+                result.slides.append(
+                    PptxSlide(
+                        index=slide_idx,
+                        member=slide_member,
+                        title=slide_title,
+                        paragraphs=paragraphs,
+                        tables=tables,
+                        notes=notes_text,
+                        media_count=media_count,
+                    )
+                )
+
+                # Leftover boilerplate check across slide text and tables.
+                all_slide_text = "\n".join(
+                    [
+                        slide_title,
+                        *paragraphs,
+                        *(cell for tbl in tables for row in tbl for cell in row),
+                    ]
+                ).lower()
+                for phrase in _PPTX_BOILERPLATE_PHRASES:
+                    if phrase in all_slide_text:
+                        boilerplate_samples.append(  # i18n: ignore model-facing prompt
+                            f"Slide {slide_idx} ({phrase!r})"
+                        )
+                        break
+
+                # Off-canvas clipping check.
+                if sld_cx and sld_cy:
+                    for box in boxes:
+                        area = box.w * box.h
+                        if area <= 0:
+                            continue
+                        ix = max(0.0, min(box.x + box.w, float(sld_cx)) - max(box.x, 0.0))
+                        iy = max(0.0, min(box.y + box.h, float(sld_cy)) - max(box.y, 0.0))
+                        outside_frac = 1.0 - (ix * iy) / area
+                        snippet = box.text.replace("\n", " ")[:40]
+                        if outside_frac > 0.10 and box.char_count >= 20:
+                            severe_clip_samples.append(  # i18n: ignore model-facing prompt
+                                f"Slide {slide_idx} ({outside_frac * 100:.0f}% off-canvas: "
+                                f"{snippet!r})"
+                            )
+                        elif (0.02 < outside_frac <= 0.10 and box.char_count >= 10) or (
+                            outside_frac > 0.10 and 5 <= box.char_count < 20
+                        ):
+                            advisory_clip_samples.append(  # i18n: ignore model-facing prompt
+                                f"Slide {slide_idx} ({outside_frac * 100:.0f}% off-canvas: "
+                                f"{snippet!r})"
+                            )
+
+                # Non-contained text-box overlap check.
+                for i in range(len(boxes)):
+                    a = boxes[i]
+                    area_a = a.w * a.h
+                    if area_a <= 0:
+                        continue
+                    for j in range(i + 1, len(boxes)):
+                        b = boxes[j]
+                        area_b = b.w * b.h
+                        if area_b <= 0:
+                            continue
+                        ox = max(0.0, min(a.x + a.w, b.x + b.w) - max(a.x, b.x))
+                        oy = max(0.0, min(a.y + a.h, b.y + b.h) - max(a.y, b.y))
+                        inter = ox * oy
+                        if inter <= 0:
+                            continue
+                        smaller = min(area_a, area_b)
+                        larger = max(area_a, area_b)
+                        frac_small = inter / smaller
+                        frac_large = inter / larger
+                        sa = a.text.replace("\n", " ")[:28]
+                        sb = b.text.replace("\n", " ")[:28]
+                        # Strict blocking rule: >=40% of smaller box AND <85% of larger box,
+                        # both >=20 chars. Tight wrappers, animation-swap stacks, and drop-shadow
+                        # duplicate layers (>=85% of larger box) intentionally downgrade to
+                        # non-blocking PPTX_OVERLAP_ADVISORY to preserve strict zero-FP.
+                        if (
+                            frac_small >= 0.40
+                            and frac_large < 0.85
+                            and a.char_count >= 20
+                            and b.char_count >= 20
+                        ):
+                            severe_overlap_samples.append(  # i18n: ignore model-facing prompt
+                                f"Slide {slide_idx} ({frac_small * 100:.0f}% overlap: "
+                                f"{sa!r} vs {sb!r})"
+                            )
+                        elif frac_small >= 0.20 and a.char_count >= 10 and b.char_count >= 10:
+                            advisory_overlap_samples.append(  # i18n: ignore model-facing prompt
+                                f"Slide {slide_idx} ({frac_small * 100:.0f}% overlap: "
+                                f"{sa!r} vs {sb!r})"
+                            )
+
+            if missing_media_samples:
+                result.findings.append(
+                    IntegrityFinding(
+                        code="PPTX_MISSING_MEDIA",
+                        severity="error",
+                        path=path_str,
+                        location="; ".join(missing_media_samples[:MAX_FINDING_SAMPLES]),
+                        message=(
+                            f"{len(missing_media_samples)} slide media relationship(s) point to "
+                            f"missing archive files: "
+                            f"{'; '.join(missing_media_samples[:MAX_FINDING_SAMPLES])}."
+                        ),
+                        remediation_hint=(
+                            "Re-embed missing images/media or remove broken slide relationships."
+                        ),
+                        blocking=True,
+                    )
+                )
+            if boilerplate_samples:
+                result.findings.append(
+                    IntegrityFinding(
+                        code="PPTX_BOILERPLATE",
+                        severity="error",
+                        path=path_str,
+                        location="; ".join(boilerplate_samples[:MAX_FINDING_SAMPLES]),
+                        message=(
+                            f"Leftover template boilerplate detected on "
+                            f"{len(boilerplate_samples)} slide(s): "
+                            f"{'; '.join(boilerplate_samples[:MAX_FINDING_SAMPLES])}."
+                        ),
+                        remediation_hint="Replace or delete placeholder boilerplate shapes.",
+                        blocking=True,
+                    )
+                )
+            if severe_clip_samples:
+                result.findings.append(
+                    IntegrityFinding(
+                        code="PPTX_OFF_CANVAS_CLIPPING",
+                        severity="error",
+                        path=path_str,
+                        location="; ".join(severe_clip_samples[:MAX_FINDING_SAMPLES]),
+                        message=(
+                            f"{len(severe_clip_samples)} text box(es) clip >10% outside the "
+                            f"slide canvas: "
+                            f"{'; '.join(severe_clip_samples[:MAX_FINDING_SAMPLES])}."
+                        ),
+                        remediation_hint=(
+                            "Reposition or resize shapes inside slide bounds and inspect visually "
+                            "with read(..., visual=true)."
+                        ),
+                        blocking=True,
+                    )
+                )
+            if severe_overlap_samples:
+                result.findings.append(
+                    IntegrityFinding(
+                        code="PPTX_TEXT_OVERLAP",
+                        severity="error",
+                        path=path_str,
+                        location="; ".join(severe_overlap_samples[:MAX_FINDING_SAMPLES]),
+                        message=(
+                            f"{len(severe_overlap_samples)} severe text-shape overlap(s) "
+                            f"detected: {'; '.join(severe_overlap_samples[:MAX_FINDING_SAMPLES])}."
+                        ),
+                        remediation_hint=(
+                            "Separate overlapping text frames and verify visually with "
+                            "read(..., visual=true)."
+                        ),
+                        blocking=True,
+                    )
+                )
+            if advisory_clip_samples:
+                result.findings.append(
+                    IntegrityFinding(
+                        code="PPTX_OFF_CANVAS_ADVISORY",
+                        severity="warning",
+                        path=path_str,
+                        location="; ".join(advisory_clip_samples[:MAX_FINDING_SAMPLES]),
+                        message=(
+                            f"Minor edge clipping on {len(advisory_clip_samples)} shape(s): "
+                            f"{'; '.join(advisory_clip_samples[:MAX_FINDING_SAMPLES])}."
+                        ),
+                        blocking=False,
+                    )
+                )
+            if advisory_overlap_samples:
+                result.findings.append(
+                    IntegrityFinding(
+                        code="PPTX_OVERLAP_ADVISORY",
+                        severity="warning",
+                        path=path_str,
+                        location="; ".join(advisory_overlap_samples[:MAX_FINDING_SAMPLES]),
+                        message=(
+                            f"Possible layout overlap on {len(advisory_overlap_samples)} pair(s): "
+                            f"{'; '.join(advisory_overlap_samples[:MAX_FINDING_SAMPLES])}."
+                        ),
+                        blocking=False,
+                    )
+                )
+    except OoxmlSafetyError as exc:
+        result.findings.append(
+            IntegrityFinding(
+                code="OOXML_UNSAFE",
+                severity="error",
+                path=path_str,
+                message=str(exc),
+                blocking=True,
+            )
+        )
+    except (zipfile.BadZipFile, ET.ParseError, KeyError, OSError) as exc:
+        result.findings.append(
+            IntegrityFinding(
+                code="PPTX_CORRUPT",
+                severity="error",
+                path=path_str,
+                message=f"Invalid OOXML presentation archive/XML: {exc}",
+                blocking=True,
+            )
+        )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# DOCX inspector
+# ---------------------------------------------------------------------------
+
+
+def _extract_docx_paragraph_text(p_elem: ET.Element) -> str:
+    parts: list[str] = []
+    for elem in p_elem.iter():
+        local = _local_name(elem.tag)
+        if local == "t" and elem.text:
+            parts.append(elem.text)
+        elif local == "tab":
+            parts.append("\t")
+        elif local == "br":
+            parts.append("\n")
+    return "".join(parts).strip()
+
+
+def _docx_heading_level(p_elem: ET.Element) -> int:
+    p_pr = next((c for c in p_elem if _local_name(c.tag) == "pPr"), None)
+    if p_pr is None:
+        return 0
+    p_style = next((c for c in p_pr if _local_name(c.tag) == "pStyle"), None)
+    if p_style is None:
+        return 0
+    val = (_attr_by_local(p_style, "val") or "").strip()
+    lower = val.lower()
+    if lower == "title":
+        return 1
+    if lower == "subtitle":
+        return 2
+    match = re.match(r"^heading\s*([1-6])$", lower)
+    if match:
+        return int(match.group(1))
+    return 0
+
+
+def _extract_docx_table(tbl_elem: ET.Element) -> list[list[str]]:
+    rows: list[list[str]] = []
+    for tr in tbl_elem:
+        if _local_name(tr.tag) != "tr":
+            continue
+        row: list[str] = []
+        for tc in tr:
+            if _local_name(tc.tag) != "tc":
+                continue
+            cell_paras = [_extract_docx_paragraph_text(p) for p in tc if _local_name(p.tag) == "p"]
+            row.append(" ".join(t for t in cell_paras if t))
+        if row:
+            rows.append(row)
+    return rows
+
+
+def inspect_docx(
+    path: Path,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+) -> DocxInspection:
+    """Inspect a ``.docx`` document (headings, paragraphs, tables, headers/footers, comments)."""
+    path_str = str(path)
+    result = DocxInspection(path=path_str)
+    try:
+        st = path.stat()
+    except OSError as exc:
+        result.findings.append(
+            IntegrityFinding(
+                code="DOCX_UNREADABLE",
+                severity="error",
+                path=path_str,
+                message=f"Cannot read document: {exc}",
+            )
+        )
+        return result
+
+    if st.st_size <= 0:
+        result.findings.append(
+            IntegrityFinding(
+                code="DOCX_CORRUPT",
+                severity="error",
+                path=path_str,
+                message="Document file is empty (0 bytes).",
+            )
+        )
+        return result
+    if st.st_size > max_file_bytes:
+        return result
+
+    budget = XmlReadBudget()
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            member_map = _validate_zip_archive(zf)
+
+            doc_info = _lookup_member(member_map, "word/document.xml")
+            if doc_info is None:
+                result.findings.append(
+                    IntegrityFinding(
+                        code="DOCX_CORRUPT",
+                        severity="error",
+                        path=path_str,
+                        location="word/document.xml",
+                        message="Missing required word/document.xml part.",
+                    )
+                )
+                return result
+
+            doc_root = safe_parse_xml_bytes(
+                safe_read_zip_member(zf, doc_info, budget=budget),
+                context="word/document.xml",
+            )
+
+            all_text_chunks: list[str] = []
+            body = next((c for c in doc_root if _local_name(c.tag) == "body"), None)
+            if body is not None:
+                for child in body:
+                    local = _local_name(child.tag)
+                    if local == "p":
+                        text = _extract_docx_paragraph_text(child)
+                        if not text:
+                            continue
+                        all_text_chunks.append(text)
+                        lvl = _docx_heading_level(child)
+                        if lvl > 0:
+                            result.blocks.append(DocxBlock(kind="heading", text=text, level=lvl))
+                        else:
+                            result.blocks.append(DocxBlock(kind="paragraph", text=text))
+                    elif local == "tbl":
+                        rows = _extract_docx_table(child)
+                        if rows:
+                            for row in rows:
+                                all_text_chunks.extend(row)
+                            result.blocks.append(DocxBlock(kind="table", text="", rows=rows))
+
+            # Headers and footers.
+            header_members = sorted(
+                (n for n in member_map if re.match(r"^word/header\d*\.xml$", n, re.IGNORECASE)),
+                key=_natural_sort_key,
+            )
+            footer_members = sorted(
+                (n for n in member_map if re.match(r"^word/footer\d*\.xml$", n, re.IGNORECASE)),
+                key=_natural_sort_key,
+            )
+            for h_name in header_members:
+                h_root = safe_parse_xml_bytes(
+                    safe_read_zip_member(zf, member_map[h_name], budget=budget),
+                    context=h_name,
+                )
+                lines = [
+                    _extract_docx_paragraph_text(p)
+                    for p in h_root.iter()
+                    if _local_name(p.tag) == "p"
+                ]
+                joined = " | ".join(line for line in lines if line)
+                if joined:
+                    result.headers.append(joined)
+                    all_text_chunks.append(joined)
+            for f_name in footer_members:
+                f_root = safe_parse_xml_bytes(
+                    safe_read_zip_member(zf, member_map[f_name], budget=budget),
+                    context=f_name,
+                )
+                lines = [
+                    _extract_docx_paragraph_text(p)
+                    for p in f_root.iter()
+                    if _local_name(p.tag) == "p"
+                ]
+                joined = " | ".join(line for line in lines if line)
+                if joined:
+                    result.footers.append(joined)
+                    all_text_chunks.append(joined)
+
+            # Comments (`word/comments.xml`).
+            comments_info = _lookup_member(member_map, "word/comments.xml")
+            if comments_info is not None:
+                c_root = safe_parse_xml_bytes(
+                    safe_read_zip_member(zf, comments_info, budget=budget),
+                    context="word/comments.xml",
+                )
+                for c_elem in c_root:
+                    if _local_name(c_elem.tag) != "comment":
+                        continue
+                    cid = _attr_by_local(c_elem, "id") or ""
+                    author = _attr_by_local(c_elem, "author") or ""
+                    date = _attr_by_local(c_elem, "date") or ""
+                    c_lines = [
+                        _extract_docx_paragraph_text(p) for p in c_elem if _local_name(p.tag) == "p"
+                    ]
+                    c_text = " ".join(line for line in c_lines if line)
+                    if c_text:
+                        result.comments.append(
+                            DocxComment(comment_id=cid, author=author, date=date, text=c_text)
+                        )
+                        all_text_chunks.append(c_text)
+
+            # Media relationship verification across document, headers, and footers.
+            missing_media: list[str] = []
+            rel_sources = ["word/document.xml", *header_members, *footer_members]
+            for src in rel_sources:
+                for rel in _parse_rels(zf, member_map, src, budget):
+                    if rel.external:
+                        continue
+                    rel_type_lower = rel.rel_type.lower()
+                    is_media = rel.resolved_target.lower().startswith(
+                        "word/media/"
+                    ) or rel_type_lower.endswith(("/image", "/media", "/audio", "/video"))
+                    if not is_media:
+                        continue
+                    result.media_count += 1
+                    if _lookup_member(member_map, rel.resolved_target) is None:
+                        missing_media.append(f"{src}: {rel.target} -> {rel.resolved_target}")
+
+            if missing_media:
+                result.findings.append(
+                    IntegrityFinding(
+                        code="DOCX_MISSING_MEDIA",
+                        severity="error",
+                        path=path_str,
+                        location="; ".join(missing_media[:MAX_FINDING_SAMPLES]),
+                        message=(
+                            f"{len(missing_media)} internal media target(s) missing from "
+                            f"archive: {'; '.join(missing_media[:MAX_FINDING_SAMPLES])}."
+                        ),
+                        remediation_hint="Re-embed missing images/media into word/media/.",
+                        blocking=True,
+                    )
+                )
+
+            if "lorem ipsum" in "\n".join(all_text_chunks).lower():
+                result.findings.append(
+                    IntegrityFinding(
+                        code="DOCX_PLACEHOLDER_TEXT",
+                        severity="error",
+                        path=path_str,
+                        message="Document contains leftover 'Lorem ipsum' placeholder text.",
+                        remediation_hint="Replace placeholder text with real content.",
+                        blocking=True,
+                    )
+                )
+    except OoxmlSafetyError as exc:
+        result.findings.append(
+            IntegrityFinding(
+                code="OOXML_UNSAFE",
+                severity="error",
+                path=path_str,
+                message=str(exc),
+                blocking=True,
+            )
+        )
+    except (zipfile.BadZipFile, ET.ParseError, KeyError, OSError) as exc:
+        result.findings.append(
+            IntegrityFinding(
+                code="DOCX_CORRUPT",
+                severity="error",
+                path=path_str,
+                message=f"Invalid OOXML document archive/XML: {exc}",
+                blocking=True,
+            )
+        )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# ICS (RFC 5545) parser & validator
+# ---------------------------------------------------------------------------
+
+
+def _unfold_ics_lines(content: str) -> list[tuple[int, str]]:
+    """Unfold RFC 5545 logical lines, returning ``(1-based start_line, line)``."""
+    raw_lines = content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    logical: list[tuple[int, str]] = []
+    for idx, line in enumerate(raw_lines, start=1):
+        if line.startswith((" ", "\t")) and logical:
+            prev_ln, prev_text = logical[-1]
+            logical[-1] = (prev_ln, prev_text + line[1:])
+        else:
+            logical.append((idx, line))
+    return logical
+
+
+def _split_ics_content_line(line: str) -> tuple[str, dict[str, str], str] | None:
+    """Split ``NAME;PARAM=VAL:VALUE`` respecting quoted parameter strings."""
+    in_quotes = False
+    colon_idx = -1
+    for i, ch in enumerate(line):
+        if ch == '"':
+            in_quotes = not in_quotes
+        elif ch == ":" and not in_quotes:
+            colon_idx = i
+            break
+    if colon_idx <= 0:
+        return None
+    head = line[:colon_idx]
+    value = line[colon_idx + 1 :]
+
+    # Split head on ';' outside double quotes.
+    tokens: list[str] = []
+    buf: list[str] = []
+    in_quotes = False
+    for ch in head:
+        if ch == '"':
+            in_quotes = not in_quotes
+            buf.append(ch)
+        elif ch == ";" and not in_quotes:
+            tokens.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    tokens.append("".join(buf))
+
+    prop_name = tokens[0].strip().upper()
+    params: dict[str, str] = {}
+    for tok in tokens[1:]:
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            params[k.strip().upper()] = v.strip().strip('"')
+    return prop_name, params, value
+
+
+_ICS_ESCAPE_RE = re.compile(r"\\([nN,;\\])")
+_ICS_ESCAPE_MAP: dict[str, str] = {
+    "n": "\n",
+    "N": "\n",
+    ",": ",",
+    ";": ";",
+    "\\": "\\",
+}
+
+
+def _unescape_ics_text(text: str) -> str:
+    """Unescape RFC 5545 TEXT escapes in one pass so ``\\\\n`` stays literal ``\\n``."""
+    return _ICS_ESCAPE_RE.sub(lambda m: _ICS_ESCAPE_MAP[m.group(1)], text)
+
+
+def _parse_ics_temporal(
+    value: str, params: dict[str, str]
+) -> tuple[Literal["date", "aware", "floating"], datetime, str] | None:
+    """Parse RFC 5545 DATE or DATE-TIME for safe comparability checks."""
+    match = _ICS_DT_RE.match(value.strip())
+    if not match:
+        return None
+    year, month, day = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    try:
+        if match.group(4) is None:
+            return ("date", datetime(year, month, day), "")
+        hour, minute, second = int(match.group(4)), int(match.group(5)), int(match.group(6))
+        is_utc = match.group(7) == "Z"
+        tzid = params.get("TZID", "").strip()
+        if is_utc:
+            return (
+                "aware",
+                datetime(year, month, day, hour, minute, second, tzinfo=ZoneInfo("UTC")),
+                "UTC",
+            )
+        if tzid:
+            try:
+                return (
+                    "aware",
+                    datetime(year, month, day, hour, minute, second, tzinfo=ZoneInfo(tzid)),
+                    tzid,
+                )
+            except ZoneInfoNotFoundError:
+                return ("floating", datetime(year, month, day, hour, minute, second), tzid)
+        return ("floating", datetime(year, month, day, hour, minute, second), "")
+    except ValueError:
+        return None
+
+
+def _ics_dt_less_than(
+    end_val: str,
+    end_params: dict[str, str],
+    start_val: str,
+    start_params: dict[str, str],
+) -> bool:
+    """Return True iff ``DTEND`` and ``DTSTART`` are comparable and ``DTEND < DTSTART``."""
+    parsed_end = _parse_ics_temporal(end_val, end_params)
+    parsed_start = _parse_ics_temporal(start_val, start_params)
+    if parsed_end is None or parsed_start is None:
+        return False
+    end_kind, end_dt, end_tz = parsed_end
+    start_kind, start_dt, start_tz = parsed_start
+    if end_kind != start_kind:
+        return False
+    if end_kind == "floating" and end_tz != start_tz:
+        return False
+    return end_dt < start_dt
+
+
+def inspect_ics(content: str, *, path: str = "") -> IcsInspection:
+    """Unfold, parse, and validate an RFC 5545 ``.ics`` calendar string."""
+    result = IcsInspection(path=path)
+    logical_lines = _unfold_ics_lines(content.lstrip("\ufeff"))
+
+    stack: list[tuple[str, int]] = []
+    saw_vcalendar = False
+    unbalanced_reported = False
+
+    # Active component accumulators (only capture direct properties, skipping child VALARM).
+    active_kind: Literal["VEVENT", "VTODO"] | None = None
+    active_line = 1
+    active_depth = 0
+    active_props: dict[str, tuple[str, dict[str, str]]] = {}
+    active_attendees: list[str] = []
+
+    def _finalize_component(
+        kind: Literal["VEVENT", "VTODO"],
+        start_ln: int,
+        props: dict[str, tuple[str, dict[str, str]]],
+        attendees: list[str],
+    ) -> None:
+        uid = props.get("UID", ("", {}))[0].strip()
+        dtstart_val, dtstart_params = props.get("DTSTART", ("", {}))
+        dtend_val, dtend_params = props.get("DTEND", ("", {}))
+        due_val = props.get("DUE", ("", {}))[0].strip()
+        summary = _unescape_ics_text(props.get("SUMMARY", ("", {}))[0].strip())
+        location = _unescape_ics_text(props.get("LOCATION", ("", {}))[0].strip())
+        description = _unescape_ics_text(props.get("DESCRIPTION", ("", {}))[0].strip())
+        organizer = props.get("ORGANIZER", ("", {}))[0].strip()
+        status = props.get("STATUS", ("", {}))[0].strip()
+        rrule = props.get("RRULE", ("", {}))[0].strip()
+        duration = props.get("DURATION", ("", {}))[0].strip()
+
+        comp = IcsComponent(
+            kind=kind,
+            summary=summary,
+            uid=uid,
+            dtstart=dtstart_val.strip(),
+            dtend=dtend_val.strip(),
+            due=due_val,
+            duration=duration,
+            location=location,
+            status=status,
+            rrule=rrule,
+            organizer=organizer,
+            attendees=tuple(attendees),
+            description=description,
+            line_number=start_ln,
+        )
+        if kind == "VEVENT":
+            result.events.append(comp)
+            label = f"VEVENT at line {start_ln}" + (f" ({summary})" if summary else "")
+            if not uid:
+                result.findings.append(
+                    IntegrityFinding(
+                        code="ICS_VEVENT_MISSING_UID",
+                        severity="error",
+                        path=path,
+                        location=f"line {start_ln}",
+                        message=f"{label} is missing required RFC 5545 UID property.",
+                        blocking=True,
+                    )
+                )
+            if not dtstart_val.strip():
+                result.findings.append(
+                    IntegrityFinding(
+                        code="ICS_VEVENT_MISSING_DTSTART",
+                        severity="error",
+                        path=path,
+                        location=f"line {start_ln}",
+                        message=f"{label} is missing required RFC 5545 DTSTART property.",
+                        blocking=True,
+                    )
+                )
+            elif dtend_val.strip() and _ics_dt_less_than(
+                dtend_val, dtend_params, dtstart_val, dtstart_params
+            ):
+                result.findings.append(
+                    IntegrityFinding(
+                        code="ICS_VEVENT_END_BEFORE_START",
+                        severity="error",
+                        path=path,
+                        location=f"line {start_ln}",
+                        message=(
+                            f"{label} has DTEND ({dtend_val.strip()}) earlier than "
+                            f"DTSTART ({dtstart_val.strip()})."
+                        ),
+                        blocking=True,
+                    )
+                )
+        else:
+            result.todos.append(comp)
+
+    for line_no, line in logical_lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parsed = _split_ics_content_line(stripped)
+        if parsed is None:
+            continue
+        prop, params, value = parsed
+        if prop == "BEGIN":
+            comp_name = value.strip().upper()
+            if comp_name == "VCALENDAR":
+                saw_vcalendar = True
+            stack.append((comp_name, line_no))
+            if comp_name in ("VEVENT", "VTODO") and active_kind is None:
+                active_kind = "VEVENT" if comp_name == "VEVENT" else "VTODO"
+                active_line = line_no
+                active_depth = len(stack)
+                active_props = {}
+                active_attendees = []
+        elif prop == "END":
+            comp_name = value.strip().upper()
+            if not stack or stack[-1][0] != comp_name:
+                if not unbalanced_reported:
+                    expected = stack[-1][0] if stack else "none"
+                    result.findings.append(
+                        IntegrityFinding(
+                            code="ICS_UNBALANCED_COMPONENT",
+                            severity="error",
+                            path=path,
+                            location=f"line {line_no}",
+                            message=(
+                                f"Unmatched END:{comp_name} at line {line_no} "
+                                f"(expected END:{expected})."
+                            ),
+                            blocking=True,
+                        )
+                    )
+                    unbalanced_reported = True
+                if stack and any(name == comp_name for name, _ in stack):
+                    while stack and stack[-1][0] != comp_name:
+                        stack.pop()
+                    if stack:
+                        stack.pop()
+            else:
+                if (
+                    active_kind is not None
+                    and len(stack) == active_depth
+                    and comp_name == active_kind
+                ):
+                    _finalize_component(active_kind, active_line, active_props, active_attendees)
+                    active_kind = None
+                stack.pop()
+        else:
+            if len(stack) == 1 and stack[0][0] == "VCALENDAR":
+                if prop == "PRODID" and not result.prodid:
+                    result.prodid = value.strip()
+                elif prop == "X-WR-CALNAME" and not result.calendar_name:
+                    result.calendar_name = _unescape_ics_text(value.strip())
+            elif active_kind is not None and len(stack) == active_depth:
+                if prop == "ATTENDEE":
+                    cn = params.get("CN", "").strip()
+                    clean_val = value.strip()
+                    active_attendees.append(f"{cn} <{clean_val}>" if cn else clean_val)
+                elif prop not in active_props:
+                    active_props[prop] = (value, params)
+
+    if not saw_vcalendar:
+        result.findings.append(
+            IntegrityFinding(
+                code="ICS_MISSING_VCALENDAR",
+                severity="error",
+                path=path,
+                message="ICS file is missing BEGIN:VCALENDAR / END:VCALENDAR wrapper.",
+                blocking=True,
+            )
+        )
+    if stack:
+        unclosed = ", ".join(f"{name} (line {ln})" for name, ln in stack)
+        result.findings.append(
+            IntegrityFinding(
+                code="ICS_UNCLOSED_COMPONENT",
+                severity="error",
+                path=path,
+                location=f"line {stack[-1][1]}",
+                message=f"Unclosed ICS component(s): {unclosed}.",
+                blocking=True,
+            )
+        )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Fast text syntax validators (<2 ms)
+# ---------------------------------------------------------------------------
+
+
+def _count_preceding_backslashes(line: str, pos: int) -> int:
+    count = 0
+    idx = pos - 1
+    while idx >= 0 and line[idx] == "\\":
+        count += 1
+        idx -= 1
+    return count
+
+
+def _check_tex_syntax(path_str: str, content: str) -> list[IntegrityFinding]:
+    """Validate LaTeX ``\\begin``/``\\end`` and ``{}`` balance outside comments & verbatim."""
+    findings: list[IntegrityFinding] = []
+    env_stack: list[tuple[str, int]] = []
+    brace_stack: list[int] = []
+    in_verbatim_env: str | None = None
+    unmatched_close_reported = False
+    env_mismatch_reported = False
+
+    lines = content.splitlines()
+    for line_no, raw_line in enumerate(lines, start=1):
+        i = 0
+        n = len(raw_line)
+        while i < n:
+            if in_verbatim_env is not None:
+                end_marker = f"\\end{{{in_verbatim_env}}}"
+                pos = raw_line.find(end_marker, i)
+                if pos == -1:
+                    break
+                in_verbatim_env = None
+                i = pos + len(end_marker)
+                continue
+
+            ch = raw_line[i]
+            # Unescaped '%' starts a comment to end-of-line.
+            if ch == "%" and _count_preceding_backslashes(raw_line, i) % 2 == 0:
+                break
+
+            # Command starting with unescaped '\'.
+            if ch == "\\":
+                if i + 1 < n and raw_line[i + 1] in ("\\", "{", "}", "%"):
+                    i += 2
+                    continue
+                # Inline \verb<delim>...<delim> or \verb*<delim>...<delim>.
+                if raw_line.startswith("\\verb", i):
+                    after = i + 5
+                    if after < n and raw_line[after] == "*":
+                        after += 1
+                    if after < n and not raw_line[after].isalpha():
+                        delim = raw_line[after]
+                        close = raw_line.find(delim, after + 1)
+                        i = (close + 1) if close != -1 else n
+                        continue
+                # \begin{env} or \end{env}
+                env_match = re.match(r"\\(begin|end)\{([^{}]+)\}", raw_line[i:])
+                if env_match is not None:
+                    kind = env_match.group(1)
+                    env_name = env_match.group(2).strip()
+                    i += env_match.end()
+                    if kind == "begin":
+                        if env_name in _TEX_VERBATIM_ENVS:
+                            in_verbatim_env = env_name
+                        else:
+                            env_stack.append((env_name, line_no))
+                    else:
+                        if not env_stack or env_stack[-1][0] != env_name:
+                            if not env_mismatch_reported:
+                                expected = env_stack[-1][0] if env_stack else "none"
+                                findings.append(
+                                    IntegrityFinding(
+                                        code="TEX_UNBALANCED_ENV",
+                                        severity="error",
+                                        path=path_str,
+                                        location=f"line {line_no}",
+                                        message=(
+                                            f"Unmatched \\end{{{env_name}}} at line {line_no} "
+                                            f"(expected \\end{{{expected}}})."
+                                        ),
+                                        blocking=True,
+                                    )
+                                )
+                                env_mismatch_reported = True
+                            if env_stack and any(name == env_name for name, _ in env_stack):
+                                while env_stack and env_stack[-1][0] != env_name:
+                                    env_stack.pop()
+                                if env_stack:
+                                    env_stack.pop()
+                        else:
+                            env_stack.pop()
+                    continue
+                i += 1
+                continue
+
+            if ch == "{" and _count_preceding_backslashes(raw_line, i) % 2 == 0:
+                brace_stack.append(line_no)
+            elif ch == "}" and _count_preceding_backslashes(raw_line, i) % 2 == 0:
+                if brace_stack:
+                    brace_stack.pop()
+                elif not unmatched_close_reported:
+                    findings.append(
+                        IntegrityFinding(
+                            code="TEX_UNBALANCED_BRACES",
+                            severity="error",
+                            path=path_str,
+                            location=f"line {line_no}",
+                            message=f"Unmatched closing '}}' at line {line_no}.",
+                            blocking=True,
+                        )
+                    )
+                    unmatched_close_reported = True
+            i += 1
+
+    if in_verbatim_env is not None:
+        findings.append(
+            IntegrityFinding(
+                code="TEX_UNBALANCED_ENV",
+                severity="error",
+                path=path_str,
+                message=f"Unclosed verbatim environment '\\begin{{{in_verbatim_env}}}'.",
+                blocking=True,
+            )
+        )
+    if env_stack and not env_mismatch_reported:
+        unclosed = ", ".join(f"\\begin{{{name}}} (line {ln})" for name, ln in env_stack[:3])
+        findings.append(
+            IntegrityFinding(
+                code="TEX_UNBALANCED_ENV",
+                severity="error",
+                path=path_str,
+                location=f"line {env_stack[-1][1]}",
+                message=f"Unclosed LaTeX environment(s): {unclosed}.",
+                blocking=True,
+            )
+        )
+    if brace_stack and not unmatched_close_reported:
+        findings.append(
+            IntegrityFinding(
+                code="TEX_UNBALANCED_BRACES",
+                severity="error",
+                path=path_str,
+                location=f"line {brace_stack[-1]}",
+                message=(
+                    f"{len(brace_stack)} unclosed '{{' brace(s) "
+                    f"(last opened at line {brace_stack[-1]})."
+                ),
+                blocking=True,
+            )
+        )
+    return findings
+
+
+def check_text_syntax(
+    path: Path | str,
+    content: str,
+    *,
+    max_bytes: int = DEFAULT_MAX_TEXT_BYTES,
+) -> list[IntegrityFinding]:
+    """Fast (<2 ms) deterministic syntax validator for structured text artifacts.
+
+    Validates ``.py``, ``.json``, ``.xml``/``.svg``/``.mlt``/``.kdenlive``, ``.ics``,
+    and ``.tex``. Files exceeding ``max_bytes`` are skipped cleanly.
+    """
+    path_obj = Path(path)
+    path_str = str(path_obj)
+    suffix = path_obj.suffix.lower()
+    if suffix not in TEXT_SYNTAX_EXTENSIONS:
+        return []
+    if len(content) > max_bytes or len(content.encode("utf-8", errors="ignore")) > max_bytes:
+        return []
+
+    if suffix == ".py":
+        try:
+            ast.parse(content, filename=path_str)
+        except (SyntaxError, ValueError) as exc:
+            lineno = getattr(exc, "lineno", None)
+            offset = getattr(exc, "offset", None)
+            loc = f"line {lineno}" + (f", col {offset}" if offset else "") if lineno else ""
+            msg = getattr(exc, "msg", None) or str(exc)
+            return [
+                IntegrityFinding(
+                    code="PY_SYNTAX_ERROR",
+                    severity="error",
+                    path=path_str,
+                    location=loc,
+                    message=f"Python syntax error: {msg}",
+                    blocking=True,
+                )
+            ]
+        return []
+
+    if suffix == ".json":
+        try:
+            json.loads(content)
+        except json.JSONDecodeError as exc:
+            return [
+                IntegrityFinding(
+                    code="JSON_SYNTAX_ERROR",
+                    severity="error",
+                    path=path_str,
+                    location=f"line {exc.lineno}, col {exc.colno}",
+                    message=f"Invalid JSON: {exc.msg}",
+                    blocking=True,
+                )
+            ]
+        return []
+
+    if suffix in XML_SYNTAX_EXTENSIONS:
+        raw = content.encode("utf-8")
+        try:
+            safe_parse_xml_bytes(raw, context=path_obj.name)
+        except OoxmlSafetyError as exc:
+            return [
+                IntegrityFinding(
+                    code="XML_FORBIDDEN_ENTITY",
+                    severity="error",
+                    path=path_str,
+                    message=str(exc),
+                    blocking=True,
+                )
+            ]
+        except ET.ParseError as exc:
+            pos = getattr(exc, "position", None)
+            loc = f"line {pos[0]}, col {pos[1]}" if isinstance(pos, tuple) and len(pos) == 2 else ""
+            return [
+                IntegrityFinding(
+                    code="XML_SYNTAX_ERROR",
+                    severity="error",
+                    path=path_str,
+                    location=loc,
+                    message=f"Malformed XML ({suffix}): {exc}",
+                    blocking=True,
+                )
+            ]
+        return []
+
+    if suffix == ".ics":
+        return inspect_ics(content, path=path_str).findings
+
+    if suffix == ".tex":
+        return _check_tex_syntax(path_str, content)
+
+    return []
+
+
+# ---------------------------------------------------------------------------
+# PDF and Markdown validators
+# ---------------------------------------------------------------------------
+
+
+def _check_pdf_integrity(path: Path, *, max_file_bytes: int) -> list[IntegrityFinding]:
+    path_str = str(path)
+    try:
+        st = path.stat()
+    except OSError as exc:
+        return [
+            IntegrityFinding(
+                code="PDF_UNREADABLE",
+                severity="error",
+                path=path_str,
+                message=f"Cannot read PDF: {exc}",
+                blocking=True,
+            )
+        ]
+
+    if st.st_size <= 0:
+        return [
+            IntegrityFinding(
+                code="PDF_EMPTY",
+                severity="error",
+                path=path_str,
+                message="PDF file is empty (0 bytes).",
+                blocking=True,
+            )
+        ]
+    if st.st_size > max_file_bytes:
+        return []
+
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        return [
+            IntegrityFinding(
+                code="PDF_UNREADABLE",
+                severity="error",
+                path=path_str,
+                message=f"Cannot read PDF bytes: {exc}",
+                blocking=True,
+            )
+        ]
+
+    if not raw.startswith(b"%PDF-"):
+        return [
+            IntegrityFinding(
+                code="PDF_INVALID_MAGIC",
+                severity="error",
+                path=path_str,
+                message="File does not start with '%PDF-' header magic.",
+                blocking=True,
+            )
+        ]
+
+    count = pdf_page_count(raw)
+    if count is not None:
+        if count <= 0:
+            return [
+                IntegrityFinding(
+                    code="PDF_ZERO_PAGES",
+                    severity="error",
+                    path=path_str,
+                    message="PDF has 0 pages.",
+                    blocking=True,
+                )
+            ]
+        return []
+
+    # ``pdf_page_count`` returns None on both encrypted and corrupt PDFs.
+    # Distinguish encrypted PDFs gracefully so password-protected inputs never false-fail.
+    try:
+        from pypdf import PdfReader
+
+        reader = PdfReader(io.BytesIO(raw), strict=False)
+        if reader.is_encrypted:
+            return []
+        if len(reader.pages) <= 0:
+            return [
+                IntegrityFinding(
+                    code="PDF_ZERO_PAGES",
+                    severity="error",
+                    path=path_str,
+                    message="PDF has 0 pages.",
+                    blocking=True,
+                )
+            ]
+        return []
+    except Exception as exc:  # noqa: BLE001 — corrupt PDFs raise diverse pypdf/zlib errors
+        return [
+            IntegrityFinding(
+                code="PDF_CORRUPT",
+                severity="error",
+                path=path_str,
+                message=f"PDF is corrupt or unreadable: {exc}",
+                blocking=True,
+            )
+        ]
+
+
+def _check_markdown_audit_checklist(path_str: str, content: str) -> list[IntegrityFinding]:
+    """Flag unchecked ``- [ ]`` items ONLY when the same file uses ``- [p]``/``- [f]`` markers.
+
+    Ordinary ``[x]``/``[ ]`` roadmaps and TODO lists are NEVER flagged.
+    """
+    open_fence: str | None = None
+    has_audit_marker = False
+    unchecked: list[str] = []
+
+    for line_no, line in enumerate(content.splitlines(), start=1):
+        fence_match = _MD_FENCE_RE.match(line)
+        if fence_match is not None:
+            delim = fence_match.group("fence")
+            if open_fence is None:
+                open_fence = delim
+                continue
+            if (
+                delim[0] == open_fence[0]
+                and len(delim) >= len(open_fence)
+                and not fence_match.group("info").strip()
+            ):
+                open_fence = None
+                continue
+        if open_fence is not None:
+            continue
+
+        if _MD_AUDIT_MARKER_RE.match(line):
+            has_audit_marker = True
+            continue
+        unchecked_match = _MD_UNCHECKED_ITEM_RE.match(line)
+        if unchecked_match is not None:
+            snippet = (unchecked_match.group(1) or "").strip()[:60]
+            unchecked.append(  # i18n: ignore model-facing prompt
+                f"line {line_no}: {snippet}" if snippet else f"line {line_no}"
+            )
+
+    if not has_audit_marker or not unchecked:
+        return []
+    samples = unchecked[:MAX_FINDING_SAMPLES]
+    return [
+        IntegrityFinding(
+            code="MD_UNCHECKED_AUDIT_ITEMS",
+            severity="error",
+            path=path_str,
+            location="; ".join(samples),
+            message=(
+                f"Audit checklist uses [p]/[f] markers but still has {len(unchecked)} "
+                f"unchecked '- [ ]' item(s): {'; '.join(samples)}."
+            ),
+            remediation_hint="Mark each remaining audit checklist item as [p] or [f].",
+            blocking=True,
+        )
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Public top-level integrity entry points
+# ---------------------------------------------------------------------------
+
+
+def check_artifact_integrity(
+    path: Path,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+) -> list[IntegrityFinding]:
+    """Run deterministic integrity validation for one artifact path on disk."""
+    target = Path(path)
+    try:
+        if not target.is_file():
+            return []
+        st = target.stat()
+    except OSError:
+        return []
+
+    suffix = target.suffix.lower()
+    if suffix in (".xlsx", ".xlsm"):
+        return inspect_xlsx(
+            target, max_file_bytes=max_file_bytes, collect_preview_rows=False
+        ).findings
+    if suffix == ".pptx":
+        return inspect_pptx(target, max_file_bytes=max_file_bytes).findings
+    if suffix == ".docx":
+        return inspect_docx(target, max_file_bytes=max_file_bytes).findings
+    if suffix == ".pdf":
+        return _check_pdf_integrity(target, max_file_bytes=max_file_bytes)
+
+    if suffix in TEXT_SYNTAX_EXTENSIONS or suffix == ".md":
+        text_limit = min(max_file_bytes, DEFAULT_MAX_TEXT_BYTES)
+        if st.st_size > text_limit:
+            return []
+        try:
+            content = target.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return [
+                IntegrityFinding(
+                    code="TEXT_UNREADABLE",
+                    severity="error",
+                    path=str(target),
+                    message=f"Cannot read text file: {exc}",
+                    blocking=True,
+                )
+            ]
+        if suffix == ".md":
+            return _check_markdown_audit_checklist(str(target), content)
+        return check_text_syntax(target, content, max_bytes=text_limit)
+
+    return []
+
+
+def check_artifacts_batch(
+    paths: Sequence[Path],
+    *,
+    max_files: int = 16,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    max_wall_ms: float = 250.0,
+) -> list[IntegrityFinding]:
+    """Validate up to ``max_files`` artifacts within a wall-clock budget (milliseconds)."""
+    findings: list[IntegrityFinding] = []
+    seen: set[str] = set()
+    deadline = time.monotonic() + (max(0.0, float(max_wall_ms)) / 1000.0)
+    checked = 0
+
+    for raw_path in paths:
+        if checked >= max_files:
+            break
+        if checked > 0 and max_wall_ms > 0 and time.monotonic() >= deadline:
+            break
+        p = Path(raw_path)
+        try:
+            key = str(p.resolve())
+        except OSError:
+            key = str(p)
+        if key in seen:
+            continue
+        seen.add(key)
+        findings.extend(check_artifact_integrity(p, max_file_bytes=max_file_bytes))
+        checked += 1
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Pre-mutation structural fingerprinting & preservation diff checks
+# ---------------------------------------------------------------------------
+
+
+def _strip_tex_cell_wrappers(text: str) -> str:
+    """Unwrap common single-argument LaTeX styling macros around a table/list cell."""
+    cleaned = text.strip()
+    for _ in range(4):
+        if len(cleaned) >= 2 and cleaned.startswith("$") and cleaned.endswith("$"):
+            cleaned = cleaned[1:-1].strip()
+            continue
+        mc = _TEX_MULTICOLUMN_RE.match(cleaned)
+        if mc is not None:
+            cleaned = mc.group(1).strip()
+            continue
+        wrap = _TEX_SIMPLE_WRAPPER_RE.match(cleaned)
+        if wrap is not None:
+            cleaned = wrap.group(1).strip()
+            continue
+        break
+    # Unescape LaTeX percent (`XX\%` -> `XX%`) after comment stripping has already run.
+    return cleaned.replace(r"\%", "%").strip()
+
+
+def _count_text_placeholders(text: str, *, is_tex: bool = False) -> int:
+    """Count explicit template placeholders inside a table cell, list item, or slide run.
+
+    Never matches prose em-dashes ``---`` inside normal sentences: ``---`` only
+    counts when it is the entire stripped cell/item value (or immediately follows
+    a trailing label colon like ``Entropy: ---``).
+    """
+    cleaned = _strip_tex_cell_wrappers(text) if is_tex else text.strip()
+    if not cleaned:
+        return 0
+    if _STANDALONE_PLACEHOLDER_RE.fullmatch(cleaned) is not None:
+        return 1
+    inline_hits = len(_INLINE_PLACEHOLDER_RE.findall(cleaned))
+    if inline_hits > 0:
+        return inline_hits
+    if _TRAILING_COLON_PLACEHOLDER_RE.search(cleaned) is not None:
+        return 1
+    return 0
+
+
+def _strip_tex_comments_and_verbatim(content: str) -> str:
+    """Remove unescaped ``%`` comments and verbatim environment bodies from LaTeX text."""
+    out_lines: list[str] = []
+    in_verbatim_env: str | None = None
+    for raw_line in content.splitlines():
+        if in_verbatim_env is not None:
+            end_marker = f"\\end{{{in_verbatim_env}}}"
+            pos = raw_line.find(end_marker)
+            if pos == -1:
+                continue
+            raw_line = raw_line[pos + len(end_marker) :]
+            in_verbatim_env = None
+        i = 0
+        n = len(raw_line)
+        kept: list[str] = []
+        while i < n:
+            if in_verbatim_env is not None:
+                end_marker = f"\\end{{{in_verbatim_env}}}"
+                pos = raw_line.find(end_marker, i)
+                if pos == -1:
+                    break
+                in_verbatim_env = None
+                i = pos + len(end_marker)
+                continue
+            ch = raw_line[i]
+            if ch == "%" and _count_preceding_backslashes(raw_line, i) % 2 == 0:
+                break
+            if ch == "\\":
+                env_match = re.match(r"\\begin\{([^{}]+)\}", raw_line[i:])
+                if env_match is not None and env_match.group(1).strip() in _TEX_VERBATIM_ENVS:
+                    in_verbatim_env = env_match.group(1).strip()
+                    i += env_match.end()
+                    continue
+            kept.append(ch)
+            i += 1
+        out_lines.append("".join(kept))
+    return "\n".join(out_lines)
+
+
+def _split_unescaped_tex(text: str, delim: str) -> list[str]:
+    """Split ``text`` on unescaped single-character ``delim`` (e.g. ``&``)."""
+    parts: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == delim and _count_preceding_backslashes(text, i) % 2 == 0:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    parts.append("".join(buf))
+    return parts
+
+
+def _extract_tex_env_bodies(cleaned_tex: str, target_envs: frozenset[str]) -> list[str]:
+    """Return non-nested inner bodies for all environments whose name is in ``target_envs``."""
+    bodies: list[str] = []
+    token_re = re.compile(r"\\(begin|end)\{([^{}]+)\}")
+    active_env: str | None = None
+    active_depth = 0
+    body_start = 0
+
+    for match in token_re.finditer(cleaned_tex):
+        kind = match.group(1)
+        env_name = match.group(2).strip()
+        if active_env is None:
+            if kind == "begin" and env_name in target_envs:
+                active_env = env_name
+                active_depth = 1
+                body_start = match.end()
+        else:
+            if env_name == active_env:
+                if kind == "begin":
+                    active_depth += 1
+                else:
+                    active_depth -= 1
+                    if active_depth == 0:
+                        bodies.append(cleaned_tex[body_start : match.start()])
+                        active_env = None
+    return bodies
+
+
+def _count_tex_placeholders(cleaned_tex: str) -> int:
+    """Count placeholder markers inside LaTeX table cells and ``\\item`` values only."""
+    count = 0
+
+    # 1. Table cells inside tabular/tabular*/tabularx/longtable environments.
+    for body in _extract_tex_env_bodies(cleaned_tex, _TEX_TABLE_ENV_NAMES):
+        # Skip optional column specifiers at the start of tabular (`{lcc}` / `[t]{lcc}`).
+        trimmed = body.lstrip()
+        while trimmed.startswith(("[", "{")):
+            open_ch = trimmed[0]
+            close_ch = "]" if open_ch == "[" else "}"
+            depth = 0
+            end_idx = -1
+            for idx, ch in enumerate(trimmed):
+                if ch == open_ch:
+                    depth += 1
+                elif ch == close_ch:
+                    depth -= 1
+                    if depth == 0:
+                        end_idx = idx
+                        break
+            if end_idx == -1:
+                break
+            trimmed = trimmed[end_idx + 1 :].lstrip()
+
+        rows = re.split(r"\\\\(?:\s*\[[^\]]*\])?|\\tabularnewline\b", trimmed)
+        for row in rows:
+            row_clean = _TEX_TABLE_RULE_RE.sub("", row).strip()
+            if not row_clean:
+                continue
+            for cell in _split_unescaped_tex(row_clean, "&"):
+                cell_clean = _TEX_TABLE_RULE_RE.sub("", cell).strip()
+                if cell_clean:
+                    count += _count_text_placeholders(cell_clean, is_tex=True)
+
+    # 2. List items inside itemize/enumerate environments.
+    item_re = re.compile(r"\\item\b")
+    for body in _extract_tex_env_bodies(cleaned_tex, _TEX_LIST_ENV_NAMES):
+        starts = [m.end() for m in item_re.finditer(body)]
+        for idx, start in enumerate(starts):
+            end = starts[idx + 1] - len(r"\item") if idx + 1 < len(starts) else len(body)
+            item_text = body[start:end].strip()
+            # Only strip optional `\item[label]` when immediately attached with no space
+            # and followed by real item text (so `\item [TBD]` stays intact as a placeholder).
+            if body[start : start + 1] == "[":
+                close_pos = item_text.find("]")
+                if close_pos != -1 and item_text[close_pos + 1 :].strip():
+                    item_text = item_text[close_pos + 1 :].strip()
+            if item_text:
+                count += _count_text_placeholders(item_text, is_tex=True)
+
+    return count
+
+
+#: Direct PPTX slide element tags whose identities are tracked to detect
+#: destructive slide shape wipes/rebuilds.
+_PPTX_SHAPE_ELEMENT_TAGS: frozenset[str] = frozenset(
+    {"sp", "pic", "graphicFrame", "grpSp", "cxnSp"}
+)
+#: Non-visual property container tags carrying ``<p:cNvPr>`` on slide elements.
+_PPTX_NV_PR_TAGS: frozenset[str] = frozenset(
+    {"nvSpPr", "nvPicPr", "nvGraphicFramePr", "nvGrpSpPr", "nvCxnSpPr"}
+)
+#: Generator substrings in ``docProps/app.xml`` ``<Application>`` indicating a
+#: LibreOffice / OpenOffice Impress export (which monotonically renumbers
+#: ``cNvPr/@id`` attributes via ``ShapeExport::GetNewShapeID``).
+_LIBREOFFICE_APP_MARKERS: tuple[str, ...] = ("libreoffice", "impress", "openoffice")
+#: Request phrasing explicitly asking for a brand-new/separate deliverable file
+#: or forbidding mutation of the original input (exempts ``DELIVERABLE_ORPHAN_RENAME``).
+#: Deliberately excludes bare singular ``slide``/``sheet``/``chart`` so requests
+#: like "add a new slide" still enforce in-place updates of the existing file.
+_REQUEST_NEW_DELIVERABLE_RE = re.compile(
+    r"\b(?:"
+    r"(?:create|make|build|generate|write|save|output|produce)\s+"
+    r"(?:a\s+|an\s+)?(?:new|separate|fresh|standalone)\s+"
+    r"(?:[\w-]+\s+){0,2}"
+    r"(?:file|workbook|spreadsheet|deck|presentation|slide\s+deck|document|doc|report|copy)"
+    r"|save\s+(?:a\s+)?copy"
+    r"|do\s+not\s+(?:modify|edit|overwrite|touch|change|alter)"
+    r"|don't\s+(?:modify|edit|overwrite|touch|change|alter)"
+    r"|leave\s+(?:the\s+)?(?:original|existing|source)\s+"
+    r"(?:[\w-]+\s+)?(?:untouched|intact|unchanged)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _iter_active_ooxml_children(container: ET.Element) -> Iterable[ET.Element]:
+    """Yield direct child elements while unwrapping ``<mc:AlternateContent>``.
+
+    For each ``<mc:AlternateContent>`` branch, selects the first ``<mc:Choice>``
+    containing a ``chart`` element (e.g. Office 2016+ ``<cx:chart>``), otherwise
+    the first ``<mc:Choice>``, falling back to ``<mc:Fallback>`` only when no
+    ``<mc:Choice>`` exists. Never yields both ``Choice`` and ``Fallback``,
+    preventing double-counting shapes or charts.
+    """
+    for child in container:
+        if _local_name(child.tag) == "AlternateContent":
+            choices = [c for c in child if _local_name(c.tag) == "Choice"]
+            if choices:
+                selected = next(
+                    (
+                        choice
+                        for choice in choices
+                        if any(_local_name(el.tag) == "chart" for el in choice.iter())
+                    ),
+                    choices[0],
+                )
+                yield from _iter_active_ooxml_children(selected)
+            else:
+                fallback = next((c for c in child if _local_name(c.tag) == "Fallback"), None)
+                if fallback is not None:
+                    yield from _iter_active_ooxml_children(fallback)
+        else:
+            yield child
+
+
+def _iter_active_ooxml_descendants(root: ET.Element) -> Iterable[ET.Element]:
+    """Depth-first walk over ``root`` respecting active ``<mc:AlternateContent>`` branches."""
+    for child in _iter_active_ooxml_children(root):
+        yield child
+        yield from _iter_active_ooxml_descendants(child)
+
+
+def _extract_pptx_element_shape_identity(elem: ET.Element) -> str | None:
+    """Return ``"<kind>|<id>|<geom>|<ph_type>|<name>"`` for a PPTX slide element.
+
+    Encoding tag kind, preset geometry / ``txBox`` / frame kind, and placeholder
+    type alongside ``cNvPr/@id`` and ``cNvPr/@name`` prevents collisions when
+    wiping template shapes and redrawing synthetic rectangles/ovals/lines while
+    keeping in-place text/table/chart edits 100% preserved. Placing ``name``
+    last makes ``split("|", 4)`` lossless even if ``name`` contains ``|``.
+    """
+    kind = _local_name(elem.tag)
+    id_attr = ""
+    name_attr = ""
+    geom = ""
+    ph_type = ""
+
+    nv_pr_container: ET.Element | None = None
+    sp_pr: ET.Element | None = None
+    for child in elem:
+        clocal = _local_name(child.tag)
+        if clocal in _PPTX_NV_PR_TAGS and nv_pr_container is None:
+            nv_pr_container = child
+        elif clocal == "spPr" and sp_pr is None:
+            sp_pr = child
+
+    if nv_pr_container is not None:
+        for sub in nv_pr_container:
+            slocal = _local_name(sub.tag)
+            if slocal == "cNvPr":
+                id_attr = (sub.attrib.get("id") or "").strip()
+                name_attr = (sub.attrib.get("name") or "").strip()
+            elif slocal == "cNvSpPr":
+                tx_box = (sub.attrib.get("txBox") or "").strip().lower()
+                if tx_box in ("1", "true"):
+                    geom = "textBox"
+            elif slocal == "nvPr":
+                ph = next((c for c in sub if _local_name(c.tag) == "ph"), None)
+                if ph is not None:
+                    p_type = (ph.attrib.get("type") or "").strip().lower()
+                    p_idx = (ph.attrib.get("idx") or "").strip()
+                    if p_type and p_idx:
+                        ph_type = f"{p_type}:{p_idx}"
+                    elif p_type:
+                        ph_type = p_type
+                    elif p_idx:
+                        ph_type = f"idx{p_idx}"
+                    else:
+                        ph_type = "ph"
+
+    if not id_attr and not name_attr:
+        return None
+
+    if not geom and kind in ("sp", "cxnSp") and sp_pr is not None:
+        prst = next((c for c in sp_pr if _local_name(c.tag) == "prstGeom"), None)
+        if prst is not None:
+            geom = (prst.attrib.get("prst") or "").strip()
+        elif any(_local_name(c.tag) == "custGeom" for c in sp_pr):
+            geom = "custGeom"
+    elif kind == "graphicFrame":
+        for sub in _iter_active_ooxml_descendants(elem):
+            slocal = _local_name(sub.tag)
+            if slocal == "chart":
+                geom = "chart"
+                break
+            if slocal == "tbl":
+                geom = "tbl"
+                break
+
+    return f"{kind}|{id_attr}|{geom}|{ph_type}|{name_attr}"
+
+
+def _pptx_shape_idless_key(ident: str) -> tuple[str, str, str, str]:
+    """Return ``(kind, geom, ph_type, normalized_name)`` stripping ``cNvPr/@id``."""
+    parts = ident.split("|", 4)
+    if len(parts) == 5:
+        return (parts[0], parts[2], parts[3], parts[4].strip().lower())
+    # Backwards-compatible fallback for legacy ``"<id>:<name>"`` fingerprints.
+    name = ident.split(":", 1)[1].strip().lower() if ":" in ident else ident.strip().lower()
+    return ("", "", "", name)
+
+
+def _pptx_shape_nonempty_name(ident: str) -> str:
+    """Return normalized non-empty shape name from a tracked PPTX shape identity."""
+    parts = ident.split("|", 4)
+    if len(parts) == 5:
+        return parts[4].strip().lower()
+    return ident.split(":", 1)[1].strip().lower() if ":" in ident else ""
+
+
+def _collect_pptx_slide_shape_ids(sp_tree: ET.Element) -> tuple[str, ...]:
+    """Collect structured shape identities for all active direct and nested slide shapes.
+
+    Skips the root ``<p:spTree>/<p:nvGrpSpPr>`` container (``id="1"``) because
+    only direct/nested ``<p:sp>``, ``<p:pic>``, ``<p:graphicFrame>``,
+    ``<p:grpSp>``, and ``<p:cxnSp>`` elements (including active
+    ``<mc:AlternateContent>`` branches) are inspected.
+    """
+    ids: list[str] = []
+
+    def _walk(container: ET.Element) -> None:
+        for child in _iter_active_ooxml_children(container):
+            local = _local_name(child.tag)
+            if local not in _PPTX_SHAPE_ELEMENT_TAGS:
+                continue
+            ident = _extract_pptx_element_shape_identity(child)
+            if ident is not None:
+                ids.append(ident)
+            if local == "grpSp":
+                _walk(child)
+
+    _walk(sp_tree)
+    return tuple(ids)
+
+
+def _count_pptx_slide_metrics(
+    sp_tree: ET.Element,
+    slide_rels: Sequence[_OoxmlRel],
+) -> tuple[int, int, int, int, int]:
+    """Return ``(shape_count, chart_count, image_count, table_count, placeholder_count)``.
+
+    Counts ONLY active chart and image references inside ``sp_tree`` (including
+    nested ``<p:grpSp>`` and active ``<mc:AlternateContent>`` branches). Does
+    NOT take ``max(xml_count, rel_count)`` against ``slide_rels``, because
+    deleting a chart or picture in ``python-pptx`` via ``el.getparent().remove(el)``
+    removes the XML shape from ``slideN.xml`` while leaving an orphaned
+    relationship entry in ``slideN.xml.rels``.
+    """
+    shape_count = 0
+    active_charts = 0
+    active_images = 0
+    table_count = 0
+    placeholder_count = 0
+
+    chart_rel_ids: set[str] = {
+        rel.rel_id
+        for rel in slide_rels
+        if not rel.external
+        and rel.rel_id
+        and (rel.rel_type.lower().endswith("/chart") or rel.rel_type.lower().endswith("/chartex"))
+    }
+    all_rel_ids: set[str] = {rel.rel_id for rel in slide_rels if rel.rel_id}
+    image_rel_ids: set[str] = {
+        rel.rel_id
+        for rel in slide_rels
+        if not rel.external
+        and rel.rel_id
+        and (
+            rel.rel_type.lower().endswith("/image")
+            or rel.resolved_target.lower().startswith("ppt/media/")
+        )
+    }
+
+    def _walk(container: ET.Element) -> None:
+        nonlocal shape_count, active_charts, active_images, table_count, placeholder_count
+        for child in _iter_active_ooxml_children(container):
+            local = _local_name(child.tag)
+            if local == "sp":
+                shape_count += 1
+                tx_body = next((c for c in child if _local_name(c.tag) == "txBody"), None)
+                if tx_body is not None:
+                    for para in _extract_txbody_paragraphs(tx_body):
+                        placeholder_count += _count_text_placeholders(para)
+                if image_rel_ids:
+                    for sub in _iter_active_ooxml_descendants(child):
+                        if _local_name(sub.tag) != "blip":
+                            continue
+                        embed_id = _attr_by_local(sub, "embed") or _attr_by_local(sub, "link") or ""
+                        if embed_id in image_rel_ids:
+                            active_images += 1
+            elif local == "cxnSp":
+                shape_count += 1
+            elif local == "pic":
+                shape_count += 1
+                active_images += 1
+            elif local == "graphicFrame":
+                shape_count += 1
+                frame_charts = 0
+                graphic_data_nodes: list[ET.Element] = []
+                for sub in _iter_active_ooxml_descendants(child):
+                    slocal = _local_name(sub.tag)
+                    if slocal == "chart":
+                        rid = _rel_id_attr(sub)
+                        if (
+                            not rid
+                            or not slide_rels
+                            or rid in chart_rel_ids
+                            or rid not in all_rel_ids
+                        ):
+                            frame_charts += 1
+                    elif slocal == "graphicData":
+                        graphic_data_nodes.append(sub)
+                    elif slocal == "tbl":
+                        table_count += 1
+                        for row in _extract_pptx_table(sub):
+                            for cell in row:
+                                placeholder_count += _count_text_placeholders(cell)
+                if frame_charts == 0 and chart_rel_ids:
+                    # Fallback for graphicData children that reference a chart rel directly.
+                    matched_rids: set[str] = set()
+                    for gdata in graphic_data_nodes:
+                        for sub in _iter_active_ooxml_descendants(gdata):
+                            rid = _rel_id_attr(sub)
+                            if rid and rid in chart_rel_ids and rid not in matched_rids:
+                                matched_rids.add(rid)
+                                frame_charts += 1
+                active_charts += frame_charts
+            elif local == "grpSp":
+                _walk(child)
+
+    _walk(sp_tree)
+    return (
+        shape_count,
+        active_charts,
+        active_images,
+        table_count,
+        placeholder_count,
+    )
+
+
+def _fingerprint_pptx(path: Path) -> StructuralFingerprint | None:
+    budget = XmlReadBudget()
+    with zipfile.ZipFile(path, "r") as zf:
+        member_map = _validate_zip_archive(zf)
+        pres_info = _lookup_member(member_map, "ppt/presentation.xml")
+        if pres_info is None:
+            return None
+        pres_root = safe_parse_xml_bytes(
+            safe_read_zip_member(zf, pres_info, budget=budget),
+            context="ppt/presentation.xml",
+        )
+        pres_rels = _parse_rels(zf, member_map, "ppt/presentation.xml", budget)
+        rel_by_id = {r.rel_id: r for r in pres_rels if not r.external}
+
+        slide_members: list[str] = []
+        for elem in pres_root.iter():
+            if _local_name(elem.tag) != "sldId":
+                continue
+            rel = rel_by_id.get(_rel_id_attr(elem))
+            if rel is not None:
+                slide_members.append(rel.resolved_target)
+        if not slide_members:
+            slide_members = sorted(
+                (
+                    name
+                    for name in member_map
+                    if re.match(r"^ppt/slides/slide\d+\.xml$", name, re.IGNORECASE)
+                ),
+                key=_natural_sort_key,
+            )
+
+        is_libreoffice_saved = False
+        app_info = _lookup_member(member_map, "docProps/app.xml")
+        if app_info is not None:
+            try:
+                app_root = safe_parse_xml_bytes(
+                    safe_read_zip_member(zf, app_info, budget=budget),
+                    context="docProps/app.xml",
+                )
+            except ET.ParseError:
+                app_root = None
+            if app_root is not None:
+                for elem in app_root.iter():
+                    if _local_name(elem.tag) == "Application":
+                        app_text = (elem.text or "").strip().lower()
+                        if any(marker in app_text for marker in _LIBREOFFICE_APP_MARKERS):
+                            is_libreoffice_saved = True
+                        break
+
+        metrics: list[tuple[int, int, int, int]] = []
+        shape_ids_per_slide: list[tuple[str, ...]] = []
+        total_placeholders = 0
+        for slide_member in slide_members:
+            slide_info = _lookup_member(member_map, slide_member)
+            if slide_info is None:
+                metrics.append((0, 0, 0, 0))
+                shape_ids_per_slide.append(())
+                continue
+            slide_root = safe_parse_xml_bytes(
+                safe_read_zip_member(zf, slide_info, budget=budget),
+                context=slide_member,
+            )
+            slide_rels = _parse_rels(zf, member_map, slide_member, budget)
+            sp_tree = next((e for e in slide_root.iter() if _local_name(e.tag) == "spTree"), None)
+            if sp_tree is None:
+                metrics.append((0, 0, 0, 0))
+                shape_ids_per_slide.append(())
+                continue
+            shapes, charts, images, tables, placeholders = _count_pptx_slide_metrics(
+                sp_tree, slide_rels
+            )
+            metrics.append((shapes, charts, images, tables))
+            shape_ids_per_slide.append(_collect_pptx_slide_shape_ids(sp_tree))
+            total_placeholders += placeholders
+
+    return StructuralFingerprint(
+        kind="pptx",
+        slide_count=len(metrics),
+        slide_metrics=tuple(metrics),
+        slide_shape_ids=tuple(shape_ids_per_slide),
+        total_charts=sum(m[1] for m in metrics),
+        image_count=sum(m[2] for m in metrics),
+        table_count=sum(m[3] for m in metrics),
+        placeholder_count=total_placeholders,
+        is_libreoffice_saved=is_libreoffice_saved,
+    )
+
+
+def _fingerprint_xlsx(path: Path) -> StructuralFingerprint | None:
+    budget = XmlReadBudget()
+    with zipfile.ZipFile(path, "r") as zf:
+        member_map = _validate_zip_archive(zf)
+        wb_info = _lookup_member(member_map, "xl/workbook.xml")
+        if wb_info is None:
+            return None
+        wb_root = safe_parse_xml_bytes(
+            safe_read_zip_member(zf, wb_info, budget=budget),
+            context="xl/workbook.xml",
+        )
+        wb_rels = _parse_rels(zf, member_map, "xl/workbook.xml", budget)
+        rel_by_id = {r.rel_id: r for r in wb_rels if not r.external}
+
+        sheet_names_list: list[str] = []
+        sheet_members: list[str] = []
+        for elem in wb_root.iter():
+            if _local_name(elem.tag) != "sheet":
+                continue
+            sheet_names_list.append(elem.attrib.get("name", "Sheet"))
+            rel = rel_by_id.get(_rel_id_attr(elem))
+            if rel is not None:
+                sheet_members.append(rel.resolved_target)
+        sheet_names = tuple(sheet_names_list)
+        if not sheet_members:
+            sheet_members = sorted(
+                (
+                    name
+                    for name in member_map
+                    if re.match(r"^xl/worksheets/sheet\d+\.xml$", name, re.IGNORECASE)
+                ),
+                key=_natural_sort_key,
+            )
+
+        # Count <c> cells carrying an <f> formula child without a cached <v> value
+        # (matching ECMA-376 empty-string t="str" handling in inspect_xlsx).
+        missing_cached_formula_count = 0
+        for sheet_member in sheet_members:
+            sheet_info = _lookup_member(member_map, sheet_member)
+            if sheet_info is None:
+                continue
+            sheet_root = safe_parse_xml_bytes(
+                safe_read_zip_member(zf, sheet_info, budget=budget),
+                context=sheet_member,
+            )
+            sheet_data = next((c for c in sheet_root if _local_name(c.tag) == "sheetData"), None)
+            if sheet_data is None:
+                continue
+            for row_elem in sheet_data:
+                if _local_name(row_elem.tag) != "row":
+                    continue
+                for c_elem in row_elem:
+                    if _local_name(c_elem.tag) != "c":
+                        continue
+                    cell_type = c_elem.attrib.get("t", "")
+                    f_elem: ET.Element | None = None
+                    v_elem: ET.Element | None = None
+                    for sub in c_elem:
+                        slocal = _local_name(sub.tag)
+                        if slocal == "f":
+                            f_elem = sub
+                        elif slocal == "v":
+                            v_elem = sub
+                    if f_elem is None:
+                        continue
+                    v_stripped = ((v_elem.text or "") if v_elem is not None else "").strip()
+                    if v_elem is None or (v_stripped == "" and cell_type != "str"):
+                        missing_cached_formula_count += 1
+
+        chart_members = sorted(
+            (name for name in member_map if _XLSX_CHART_RE.match(name)),
+            key=_natural_sort_key,
+        )
+        chart_types: list[str] = []
+        for chart_name in chart_members:
+            c_root = safe_parse_xml_bytes(
+                safe_read_zip_member(zf, member_map[chart_name], budget=budget),
+                context=chart_name,
+            )
+            plot_area = next((e for e in c_root.iter() if _local_name(e.tag) == "plotArea"), None)
+            if plot_area is None:
+                continue
+            for child in plot_area:
+                local = _local_name(child.tag)
+                if local.endswith("Chart"):
+                    chart_types.append(local)
+
+    return StructuralFingerprint(
+        kind="xlsx",
+        sheet_names=sheet_names,
+        total_charts=len(chart_members),
+        chart_types=tuple(chart_types),
+        missing_cached_formula_count=missing_cached_formula_count,
+    )
+
+
+def _fingerprint_docx(path: Path) -> StructuralFingerprint | None:
+    budget = XmlReadBudget()
+    with zipfile.ZipFile(path, "r") as zf:
+        member_map = _validate_zip_archive(zf)
+        doc_info = _lookup_member(member_map, "word/document.xml")
+        if doc_info is None:
+            return None
+        doc_root = safe_parse_xml_bytes(
+            safe_read_zip_member(zf, doc_info, budget=budget),
+            context="word/document.xml",
+        )
+
+        table_count = 0
+        heading_count = 0
+        placeholder_count = 0
+        body = next((c for c in doc_root if _local_name(c.tag) == "body"), None)
+        if body is not None:
+            for child in body:
+                local = _local_name(child.tag)
+                if local == "p":
+                    if _docx_heading_level(child) > 0:
+                        heading_count += 1
+                    text = _extract_docx_paragraph_text(child)
+                    if text:
+                        placeholder_count += _count_text_placeholders(text)
+                elif local == "tbl":
+                    table_count += 1
+                    for row in _extract_docx_table(child):
+                        for cell in row:
+                            placeholder_count += _count_text_placeholders(cell)
+
+        xml_images = sum(1 for elem in doc_root.iter() if _local_name(elem.tag) == "blip")
+        rel_images = sum(
+            1
+            for rel in _parse_rels(zf, member_map, "word/document.xml", budget)
+            if not rel.external
+            and (
+                rel.rel_type.lower().endswith("/image")
+                or rel.resolved_target.lower().startswith("word/media/")
+            )
+        )
+
+    return StructuralFingerprint(
+        kind="docx",
+        table_count=table_count,
+        heading_count=heading_count,
+        image_count=max(xml_images, rel_images),
+        placeholder_count=placeholder_count,
+    )
+
+
+def _fingerprint_tex(path: Path, *, max_file_bytes: int) -> StructuralFingerprint | None:
+    limit = min(max_file_bytes, DEFAULT_MAX_TEXT_BYTES)
+    st = path.stat()
+    if st.st_size > limit:
+        return None
+    content = path.read_text(encoding="utf-8", errors="replace")
+    cleaned = _strip_tex_comments_and_verbatim(content)
+    counts: dict[str, int] = {env: 0 for env in _TEX_TRACKED_ENVS}
+    for match in re.finditer(r"\\begin\{([^{}]+)\}", cleaned):
+        canonical = _TEX_ENV_ALIASES.get(match.group(1).strip())
+        if canonical is not None:
+            counts[canonical] += 1
+    placeholder_count = _count_tex_placeholders(cleaned)
+    return StructuralFingerprint(
+        kind="tex",
+        env_counts=tuple((env, counts[env]) for env in _TEX_TRACKED_ENVS),
+        table_count=counts["tabular"],
+        image_count=counts["figure"],
+        placeholder_count=placeholder_count,
+    )
+
+
+def capture_structural_fingerprint(
+    path: Path,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+) -> StructuralFingerprint | None:
+    """Capture a fast, ZIP-bomb/XXE-safe structural fingerprint for structured deliverables.
+
+    Supports ``.pptx``, ``.xlsx``/``.xlsm``, ``.docx``, and ``.tex``. Returns
+    ``None`` cleanly for unsupported extensions, missing/oversized files, or
+    unreadable/corrupt inputs.
+    """
+    target = Path(path)
+    suffix = target.suffix.lower()
+    if suffix not in STRUCTURAL_FINGERPRINT_EXTENSIONS:
+        return None
+    try:
+        st = target.stat()
+        if st.st_size <= 0 or st.st_size > max_file_bytes:
+            return None
+        if suffix == ".pptx":
+            return _fingerprint_pptx(target)
+        if suffix in (".xlsx", ".xlsm"):
+            return _fingerprint_xlsx(target)
+        if suffix == ".docx":
+            return _fingerprint_docx(target)
+        if suffix == ".tex":
+            return _fingerprint_tex(target, max_file_bytes=max_file_bytes)
+    except (OSError, zipfile.BadZipFile, ET.ParseError, KeyError, OoxmlSafetyError):
+        return None
+    return None
+
+
+def check_xlsx_formula_cache(
+    path: Path,
+    *,
+    pre: StructuralFingerprint | None = None,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    post: StructuralFingerprint | None = None,
+) -> list[IntegrityFinding]:
+    """Check whether an ``.xlsx``/``.xlsm`` workbook has uncached ``<f>`` formula cells.
+
+    Strictly differential when ``pre`` is supplied (fires only when
+    ``post.missing_cached_formula_count > pre.missing_cached_formula_count``) so
+    untouched pre-existing spreadsheets produce zero false positives. For newly
+    created workbooks (``pre is None``), fires whenever any formula cell lacks a
+    cached ``<v>`` value. Blocking (``severity="error"``) iff ``soffice`` or
+    ``libreoffice`` is on ``PATH``; advisory ``warning`` otherwise.
+    """
+    target = Path(path)
+    if target.suffix.lower() not in (".xlsx", ".xlsm"):
+        return []
+    post_fp = (
+        post
+        if post is not None
+        else capture_structural_fingerprint(target, max_file_bytes=max_file_bytes)
+    )
+    if post_fp is None or post_fp.kind != "xlsx":
+        return []
+    if post_fp.missing_cached_formula_count <= 0:
+        return []
+    if pre is not None and pre.kind == "xlsx":
+        if post_fp.missing_cached_formula_count <= pre.missing_cached_formula_count:
+            return []
+        loc = (
+            f"{pre.missing_cached_formula_count} -> "
+            f"{post_fp.missing_cached_formula_count} uncached formula(s)"
+        )
+    else:
+        loc = f"{post_fp.missing_cached_formula_count} uncached formula(s)"
+
+    has_libreoffice = bool(shutil.which("soffice") or shutil.which("libreoffice"))
+    recalc_hint = format_libreoffice_recalc_hint(target)
+    return [
+        IntegrityFinding(
+            code="XLSX_FORMULA_CACHE_STALE",
+            severity="error" if has_libreoffice else "warning",
+            path=str(target),
+            location=loc,
+            message=(  # i18n: ignore model-facing prompt
+                f"Workbook has {post_fp.missing_cached_formula_count} formula cell(s) "
+                "missing cached <v> values (e.g. after saving with openpyxl). Recalculate "
+                "via LibreOffice so downstream readers see evaluated values."
+            ),
+            remediation_hint=(  # i18n: ignore model-facing prompt
+                f"Recalculate and populate cached formula values via: {recalc_hint}"
+            ),
+            blocking=has_libreoffice,
+        )
+    ]
+
+
+def check_orphan_deliverable_renames(
+    source_files_read: Sequence[str | Path],
+    mutated_files: Sequence[str | Path],
+    *,
+    cwd: Path | str | None = None,
+    request_text: str = "",
+    baseline_stats: Mapping[str, Any] | None = None,
+) -> list[IntegrityFinding]:
+    """Detect unrequested sibling copies created while leaving the read source file untouched.
+
+    Strictly zero-FP: only fires for structured deliverables
+    (``.pptx``, ``.xlsx``, ``.xlsm``, ``.docx``, ``.tex``) when an existing
+    source file in ``source_files_read`` remains untouched on disk, a brand-new
+    file (neither in ``source_files_read`` nor in ``baseline_stats``) was
+    written in the exact same parent directory with the exact same suffix, AND
+    neither the new filename nor its stem appears case-insensitively in
+    ``request_text``.
+    """
+    if not source_files_read or not mutated_files:
+        return []
+    if request_text and _REQUEST_NEW_DELIVERABLE_RE.search(request_text):
+        return []
+    cwd_path = Path(cwd).expanduser() if cwd is not None and str(cwd).strip() else None
+
+    def _resolve_real(raw: str | Path) -> tuple[Path, str] | None:
+        text = str(raw).strip()
+        if not text:
+            return None
+        p = Path(text).expanduser()
+        if not p.is_absolute() and cwd_path is not None:
+            p = cwd_path / p
+        try:
+            real = os.path.realpath(str(p))
+            return Path(real), real
+        except OSError:
+            return p, str(p)
+
+    baseline_realpaths: set[str] = set()
+    baseline_stat_by_real: dict[str, tuple[int, int]] = {}
+    if baseline_stats:
+        for raw_key, raw_val in baseline_stats.items():
+            resolved = _resolve_real(raw_key)
+            if resolved is None:
+                continue
+            baseline_realpaths.add(resolved[1])
+            if (
+                isinstance(raw_val, tuple)
+                and len(raw_val) == 2
+                and isinstance(raw_val[0], int)
+                and isinstance(raw_val[1], int)
+            ):
+                baseline_stat_by_real[resolved[1]] = (raw_val[0], raw_val[1])
+
+    mutated_entries: list[tuple[Path, str]] = []
+    mutated_realpaths: set[str] = set()
+    for raw_mut in mutated_files:
+        resolved = _resolve_real(raw_mut)
+        if resolved is None:
+            continue
+        path_obj, real = resolved
+        if real in mutated_realpaths:
+            continue
+        try:
+            if not path_obj.is_file():
+                continue
+        except OSError:
+            continue
+        mutated_realpaths.add(real)
+        mutated_entries.append((path_obj, real))
+
+    if not mutated_entries:
+        return []
+
+    source_realpaths: set[str] = set()
+    untouched_by_dir_ext: dict[tuple[str, str], list[Path]] = {}
+    seen_untouched: set[str] = set()
+    for raw_src in source_files_read:
+        resolved = _resolve_real(raw_src)
+        if resolved is None:
+            continue
+        path_obj, real = resolved
+        source_realpaths.add(real)
+        ext = path_obj.suffix.lower()
+        if ext not in STRUCTURAL_FINGERPRINT_EXTENSIONS:
+            continue
+        if real in mutated_realpaths or real in seen_untouched:
+            continue
+        try:
+            if not path_obj.is_file():
+                continue
+            st = path_obj.stat()
+        except OSError:
+            continue
+        base_stat = baseline_stat_by_real.get(real)
+        if base_stat is not None and (st.st_mtime_ns, st.st_size) != base_stat:
+            # Indirect in-place update: source file changed on disk since the
+            # turn-start baseline even though it was omitted from mutated_files.
+            continue
+        seen_untouched.add(real)
+        untouched_by_dir_ext.setdefault((str(path_obj.parent), ext), []).append(path_obj)
+
+    if not untouched_by_dir_ext:
+        return []
+
+    req_lower = (request_text or "").lower()
+    findings: list[IntegrityFinding] = []
+    for new_path, new_real in mutated_entries:
+        ext = new_path.suffix.lower()
+        if ext not in STRUCTURAL_FINGERPRINT_EXTENSIONS:
+            continue
+        if new_real in source_realpaths or new_real in baseline_realpaths:
+            continue
+        if new_path.name.startswith((".", "~$")):
+            continue
+        untouched_siblings = untouched_by_dir_ext.get((str(new_path.parent), ext))
+        if not untouched_siblings:
+            continue
+        name_lower = new_path.name.lower()
+        stem_lower = new_path.stem.lower()
+        if name_lower in req_lower or (bool(stem_lower) and stem_lower in req_lower):
+            continue
+        orig = untouched_siblings[0]
+        findings.append(
+            IntegrityFinding(
+                code="DELIVERABLE_ORPHAN_RENAME",
+                severity="error",
+                path=str(new_path),
+                location=f"{orig.name} -> {new_path.name}",
+                message=(  # i18n: ignore model-facing prompt
+                    f"Created new deliverable '{new_path.name}' in the same directory while "
+                    f"leaving existing '{orig.name}' untouched, even though '{new_path.name}' "
+                    "was not requested as a new filename."
+                ),
+                remediation_hint=(  # i18n: ignore model-facing prompt
+                    f"Update '{orig.name}' in place and remove the stray copy '{new_path.name}' "
+                    "unless a new filename was explicitly requested."
+                ),
+                blocking=True,
+            )
+        )
+    return findings
+
+
+def check_structural_preservation(
+    path: Path,
+    pre: StructuralFingerprint,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    backup_path: Path | None = None,
+) -> list[IntegrityFinding]:
+    """Diff a mutated artifact against its pre-mutation :class:`StructuralFingerprint`.
+
+    All rules are strictly differential so untouched drafts, newly created files,
+    and clean in-place text/value edits produce zero false positives.
+    """
+    target = Path(path)
+    path_str = str(target)
+    post = capture_structural_fingerprint(target, max_file_bytes=max_file_bytes)
+    if post is None or post.kind != pre.kind:
+        return []
+
+    backup_hint_suffix = ""
+    if backup_path is not None:
+        try:
+            backup_file = Path(backup_path)
+            if backup_file.is_file():
+                backup_hint_suffix = (  # i18n: ignore model-facing prompt
+                    f" Original pre-mutation template copy preserved at {backup_file} — "
+                    "copy/extract untouched slides or charts from it and edit existing "
+                    "XML shapes/data in place."
+                )
+        except OSError:
+            backup_hint_suffix = ""
+
+    findings: list[IntegrityFinding] = []
+
+    # 1. PPTX_TEMPLATE_WIPED (blocking):
+    #    (a) >= max(2, ceil(0.35 * pre.slide_count)) slides dropped or lost >=50%
+    #        non-text visuals (when >=1) or >=60% shapes (when >=5); OR
+    #    (b) shape-ID turnover: when pre.slide_count >= 4 and slide count is unchanged,
+    #        >= 2 slides with >= 4 original shape IDs retain < 40% of those IDs
+    #        (catches `reset()` + redrawing synthetic shapes even when shape count stays high).
+    template_wiped_emitted = False
+    if pre.kind == "pptx" and pre.slide_count >= 3:
+        min_affected = max(2, math.ceil(0.35 * pre.slide_count))
+        paired = min(len(pre.slide_metrics), len(post.slide_metrics))
+        affected: list[str] = []
+        for idx in range(paired):
+            pre_shapes, pre_charts, pre_imgs, _pre_tables = pre.slide_metrics[idx]
+            post_shapes, post_charts, post_imgs, _post_tables = post.slide_metrics[idx]
+            pre_visuals = pre_charts + pre_imgs
+            post_visuals = post_charts + post_imgs
+            lost_visuals = pre_visuals >= 1 and (post_visuals * 2 <= pre_visuals)
+            lost_shapes = pre_shapes >= 5 and (post_shapes * 5 <= pre_shapes * 2)
+            if lost_visuals or lost_shapes:
+                affected.append(  # i18n: ignore model-facing prompt
+                    f"Slide {idx + 1} (shapes {pre_shapes}->{post_shapes}, "
+                    f"visuals {pre_visuals}->{post_visuals})"
+                )
+        for dropped_idx in range(paired + 1, pre.slide_count + 1):
+            affected.append(f"Slide {dropped_idx} (dropped)")  # i18n: ignore model-facing prompt
+        if len(affected) >= min_affected:
+            samples = affected[:MAX_FINDING_SAMPLES]
+            findings.append(
+                IntegrityFinding(
+                    code="PPTX_TEMPLATE_WIPED",
+                    severity="error",
+                    path=path_str,
+                    location="; ".join(samples),
+                    message=(  # i18n: ignore model-facing prompt
+                        f"Presentation template structure was wiped on {len(affected)}/"
+                        f"{pre.slide_count} slide(s): {'; '.join(samples)}."
+                    ),
+                    remediation_hint=(  # i18n: ignore model-facing prompt
+                        "Restore the original presentation template and update slide text/data "
+                        "in place without wiping template shapes, charts, or images."
+                        f"{backup_hint_suffix}"
+                    ),
+                    blocking=True,
+                    affected_count=len(affected),
+                )
+            )
+            template_wiped_emitted = True
+
+    if (
+        pre.kind == "pptx"
+        and not template_wiped_emitted
+        and pre.slide_count >= 4
+        and post.slide_count == pre.slide_count
+        and len(pre.slide_shape_ids) == pre.slide_count
+        and len(post.slide_shape_ids) == post.slide_count
+    ):
+        rebuilt_slides: list[str] = []
+        for idx in range(pre.slide_count):
+            pre_ids = pre.slide_shape_ids[idx]
+            post_ids = post.slide_shape_ids[idx]
+            pre_set = set(pre_ids)
+            if len(pre_set) < 4:
+                continue
+            post_set = set(post_ids)
+
+            if post.is_libreoffice_saved:
+                # LibreOffice Impress renumbers ``cNvPr/@id`` monotonically on
+                # export (``ShapeExport::GetNewShapeID``). Preserve zero-FP on
+                # round-trip saves while still catching structural drops (Rule 1a)
+                # and wholesale template shape replacement.
+                slide_counts_intact = True
+                if idx < len(pre.slide_metrics) and idx < len(post.slide_metrics):
+                    pre_shapes, pre_charts, pre_imgs, _pre_tables = pre.slide_metrics[idx]
+                    post_shapes, post_charts, post_imgs, _post_tables = post.slide_metrics[idx]
+                    pre_visuals = pre_charts + pre_imgs
+                    post_visuals = post_charts + post_imgs
+                    slide_counts_intact = (pre_visuals == 0 or post_visuals * 2 > pre_visuals) and (
+                        pre_shapes < 5 or post_shapes * 5 > pre_shapes * 2
+                    )
+                pre_names = {n for ident in pre_ids if (n := _pptx_shape_nonempty_name(ident))}
+                post_names = {n for ident in post_ids if (n := _pptx_shape_nonempty_name(ident))}
+                names_preserved = bool(pre_names) and (
+                    len(pre_names & post_names) * 10 >= len(pre_names) * 4
+                )
+                pre_idless = Counter(_pptx_shape_idless_key(ident) for ident in pre_ids)
+                post_idless = Counter(_pptx_shape_idless_key(ident) for ident in post_ids)
+                idless_preserved = sum((pre_idless & post_idless).values())
+                idless_ok = idless_preserved * 10 >= len(pre_ids) * 4
+                if (
+                    idless_ok
+                    or names_preserved
+                    or (not pre.is_libreoffice_saved and slide_counts_intact)
+                ):
+                    continue
+                rebuilt_slides.append(  # i18n: ignore model-facing prompt
+                    f"Slide {idx + 1} ({idless_preserved}/{len(pre_ids)} original shapes preserved)"
+                )
+                continue
+
+            preserved = len(pre_set & post_set)
+            if preserved * 10 < len(pre_set) * 4:
+                rebuilt_slides.append(  # i18n: ignore model-facing prompt
+                    f"Slide {idx + 1} ({preserved}/{len(pre_set)} original shape IDs preserved)"
+                )
+        if len(rebuilt_slides) >= 2:
+            samples = rebuilt_slides[:MAX_FINDING_SAMPLES]
+            findings.append(
+                IntegrityFinding(
+                    code="PPTX_TEMPLATE_WIPED",
+                    severity="error",
+                    path=path_str,
+                    location="; ".join(samples),
+                    message=(  # i18n: ignore model-facing prompt
+                        f"Original slide template shapes were wiped and replaced on "
+                        f"{len(rebuilt_slides)}/{pre.slide_count} slide(s): {'; '.join(samples)}."
+                    ),
+                    remediation_hint=(  # i18n: ignore model-facing prompt
+                        "Restore the original template slides and edit existing shapes in place "
+                        "instead of clearing slide spTrees and redrawing shapes from scratch."
+                        f"{backup_hint_suffix}"
+                    ),
+                    blocking=True,
+                    affected_count=len(rebuilt_slides),
+                )
+            )
+
+    # 1b. PPTX_CHART_DROPPED (blocking): any native PowerPoint chart lost.
+    if pre.kind == "pptx" and pre.total_charts >= 1 and post.total_charts < pre.total_charts:
+        lost_chart_slides: list[str] = []
+        paired = min(len(pre.slide_metrics), len(post.slide_metrics))
+        for idx in range(paired):
+            pre_c = pre.slide_metrics[idx][1]
+            post_c = post.slide_metrics[idx][1]
+            if post_c < pre_c:
+                lost_chart_slides.append(  # i18n: ignore model-facing prompt
+                    f"Slide {idx + 1} ({pre_c}->{post_c})"
+                )
+        for idx in range(paired, len(pre.slide_metrics)):
+            pre_c = pre.slide_metrics[idx][1]
+            if pre_c >= 1:
+                lost_chart_slides.append(  # i18n: ignore model-facing prompt
+                    f"Slide {idx + 1} ({pre_c}->0, dropped)"
+                )
+        if lost_chart_slides:
+            loc = "; ".join(lost_chart_slides[:MAX_FINDING_SAMPLES])
+        else:
+            loc = f"{pre.total_charts} -> {post.total_charts} chart(s)"
+        findings.append(
+            IntegrityFinding(
+                code="PPTX_CHART_DROPPED",
+                severity="error",
+                path=path_str,
+                location=loc,
+                message=(  # i18n: ignore model-facing prompt
+                    f"Presentation dropped {pre.total_charts - post.total_charts} of "
+                    f"{pre.total_charts} native PowerPoint chart(s) ({loc})."
+                ),
+                remediation_hint=(  # i18n: ignore model-facing prompt
+                    "Preserve and update the native PowerPoint chart XML "
+                    "(ppt/charts/chart*.xml) in place rather than deleting it or redrawing "
+                    "it with raw shapes or polygons."
+                    f"{backup_hint_suffix}"
+                ),
+                blocking=True,
+                affected_count=pre.total_charts - post.total_charts,
+            )
+        )
+
+    # 2. TEX_STRUCTURE_DROPPED (blocking): any tracked structural env went >=1 -> 0.
+    if pre.kind == "tex":
+        pre_env_map = dict(pre.env_counts)
+        post_env_map = dict(post.env_counts)
+        dropped_envs = [
+            f"\\begin{{{env}}} ({pre_env_map[env]}->0)"
+            for env in _TEX_TRACKED_ENVS
+            if env in _TEX_REQUIRED_STRUCTURE_ENVS
+            and pre_env_map.get(env, 0) >= 1
+            and post_env_map.get(env, 0) == 0
+        ]
+        if dropped_envs:
+            findings.append(
+                IntegrityFinding(
+                    code="TEX_STRUCTURE_DROPPED",
+                    severity="error",
+                    path=path_str,
+                    location=", ".join(dropped_envs),
+                    message=(  # i18n: ignore model-facing prompt
+                        f"Existing LaTeX structural environment(s) were completely removed: "
+                        f"{', '.join(dropped_envs)}."
+                    ),
+                    remediation_hint=(  # i18n: ignore model-facing prompt
+                        "Restore the dropped LaTeX environment(s) in place instead of flattening "
+                        "structured lists, tables, or figures into plain prose."
+                    ),
+                    blocking=True,
+                )
+            )
+
+    # 3. TEMPLATE_PLACEHOLDER_REMAINING (blocking, strictly differential zero-FP rule):
+    #    fires ONLY when pre >= 2 AND 0 < post < pre.
+    if pre.placeholder_count >= 2 and 0 < post.placeholder_count < pre.placeholder_count:
+        findings.append(
+            IntegrityFinding(
+                code="TEMPLATE_PLACEHOLDER_REMAINING",
+                severity="error",
+                path=path_str,
+                location=(  # i18n: ignore model-facing prompt
+                    f"{post.placeholder_count} of {pre.placeholder_count} placeholder(s) left"
+                ),
+                message=(  # i18n: ignore model-facing prompt
+                    f"Template was partially filled ({pre.placeholder_count} -> "
+                    f"{post.placeholder_count} placeholder(s)), leaving "
+                    f"{post.placeholder_count} unfilled placeholder(s) behind."
+                ),
+                remediation_hint=(  # i18n: ignore model-facing prompt
+                    "Fill in or remove every remaining template placeholder ('---', 'TBD', "
+                    "'TODO', '[INSERT...]', 'XX%') using verified source data."
+                ),
+                blocking=True,
+            )
+        )
+
+    # 4. XLSX_CHART_DROPPED (blocking when all charts dropped, advisory otherwise).
+    if pre.kind == "xlsx" and pre.total_charts >= 1 and post.total_charts < pre.total_charts:
+        all_dropped = post.total_charts == 0
+        findings.append(
+            IntegrityFinding(
+                code="XLSX_CHART_DROPPED",
+                severity="error" if all_dropped else "warning",
+                path=path_str,
+                location=f"{pre.total_charts} -> {post.total_charts} chart(s)",
+                message=(  # i18n: ignore model-facing prompt
+                    f"Workbook lost {pre.total_charts - post.total_charts} of "
+                    f"{pre.total_charts} embedded chart(s) ({pre.total_charts} -> "
+                    f"{post.total_charts})."
+                ),
+                remediation_hint=(  # i18n: ignore model-facing prompt
+                    "Preserve existing workbook charts when editing spreadsheets in place "
+                    "(avoid saves that silently drop xl/charts/ XML parts)."
+                    f"{backup_hint_suffix}"
+                ),
+                blocking=all_dropped,
+                affected_count=pre.total_charts - post.total_charts,
+            )
+        )
+
+    # 4b. XLSX_FORMULA_CACHE_STALE (differential, blocking iff soffice/libreoffice on PATH).
+    if pre.kind == "xlsx":
+        findings.extend(
+            check_xlsx_formula_cache(
+                target,
+                pre=pre,
+                max_file_bytes=max_file_bytes,
+                post=post,
+            )
+        )
+
+    return findings
+
+
+#: Blocking structural defect codes that qualify for adaptive Step 2.25 repair
+#: budget expansion on multi-slide/multi-chart template restorations.
+_ADAPTIVE_STRUCTURAL_CODES: frozenset[str] = frozenset(
+    {"PPTX_TEMPLATE_WIPED", "PPTX_CHART_DROPPED", "XLSX_CHART_DROPPED"}
+)
+_WIPED_SLIDE_MSG_RE = re.compile(r"\bon\s+(\d+)/\d+\s+slide(?:\(s\)|s)?\b", re.IGNORECASE)
+_SLIDE_LOC_RE = re.compile(r"\bSlide\s+\d+\b", re.IGNORECASE)
+
+#: Unambiguously temporary/staging stem or workspace-relative parent directory
+#: tokens for standalone (``has_other_primary_xlsx=False``) brand-new scratch
+#: workbook ``XLSX_FORMULA_CACHE_STALE`` FP exclusion. Ordinary deliverable
+#: words (``work``, ``out``, ``draft``, ``backup``) are intentionally excluded
+#: so standalone workbooks like ``work_schedule.xlsx`` or ``out/q3_model.xlsx``
+#: remain blocking when they are the sole workbook produced.
+_SCRATCH_WORKBOOK_TOKEN_RE = re.compile(
+    r"^(?:stage\d*|tmp\d*|temp\d*|scratch|intermediate)$",
+    re.IGNORECASE,
+)
+
+
+def _wiped_slide_count(finding: Any) -> int:
+    """Extract wiped-slide count for a ``PPTX_TEMPLATE_WIPED`` finding."""
+    count = int(getattr(finding, "affected_count", 0) or 0)
+    if count > 0:
+        return count
+    msg = str(getattr(finding, "message", "") or "")
+    match = _WIPED_SLIDE_MSG_RE.search(msg)
+    if match is not None:
+        return int(match.group(1))
+    loc = str(getattr(finding, "location", "") or "")
+    return len(_SLIDE_LOC_RE.findall(loc))
+
+
+def compute_step225_repair_budget(
+    blocking_findings: Sequence[Any],
+    *,
+    base_requests: int = 12,
+    max_requests: int = 18,
+) -> int:
+    """Compute adaptive Step 2.25 repair request budget for structural wipes.
+
+    Keeps ``base_requests`` (12) for all normal findings (syntax errors, stale
+    caches, 1-2 wiped slides, or a single dropped chart). Expands cleanly up to
+    ``max_requests`` (18) only when multi-slide template wipes (3+ slides ->
+    14, 16, 18) or >=2 distinct blocking structural findings (at least 16)
+    require multi-step XML extraction and visual re-verification.
+    """
+    budget = base_requests
+    wiped_slides = 0
+    distinct_structural_codes_and_paths: set[tuple[str, str]] = set()
+    structural_count = 0
+    for finding in blocking_findings:
+        if not bool(getattr(finding, "blocking", True)):
+            continue
+        code = str(getattr(finding, "code", "") or "")
+        if code in _ADAPTIVE_STRUCTURAL_CODES:
+            structural_count += 1
+            distinct_structural_codes_and_paths.add((code, str(getattr(finding, "path", "") or "")))
+        if code == "PPTX_TEMPLATE_WIPED":
+            wiped_slides += _wiped_slide_count(finding)
+
+    if wiped_slides >= 3:
+        budget = max(budget, min(max_requests, base_requests + 2 * (wiped_slides - 2)))
+    if len(distinct_structural_codes_and_paths) >= 2 or structural_count >= 2:
+        budget = max(budget, min(max_requests, base_requests + 4))
+    return budget
+
+
+def _xlsx_path_mentioned_in_texts(
+    resolved: Path,
+    *,
+    cwd: Path | None,
+    request_text: str,
+    final_text: str,
+) -> bool:
+    """Return True when ``resolved``'s basename or workspace-relative path appears in text."""
+    combined = f"{request_text or ''}\n{final_text or ''}".lower()
+    if not combined.strip():
+        return False
+    basename = resolved.name.lower()
+    if basename and basename in combined:
+        return True
+    if cwd is not None:
+        try:
+            real_base = Path(os.path.realpath(str(cwd.expanduser())))
+            real_path = Path(os.path.realpath(str(resolved)))
+            rel_posix = real_path.relative_to(real_base).as_posix().lower()
+            if rel_posix and (rel_posix in combined or rel_posix.replace("/", "\\") in combined):
+                return True
+        except (OSError, ValueError):
+            pass
+    return False
+
+
+def _matches_scratch_workbook_name_or_dir(resolved: Path, *, cwd: Path | None) -> bool:
+    """Return True when a brand-new workbook's stem or workspace-relative parent is scratch."""
+    stem_tokens = [tok for tok in re.split(r"[^a-z0-9]+", resolved.stem.lower()) if tok]
+    if any(_SCRATCH_WORKBOOK_TOKEN_RE.fullmatch(tok) for tok in stem_tokens):
+        return True
+    parent_segments: tuple[str, ...] = ()
+    if cwd is not None:
+        try:
+            real_base = Path(os.path.realpath(str(cwd.expanduser())))
+            real_path = Path(os.path.realpath(str(resolved)))
+            rel = real_path.relative_to(real_base)
+            parent_segments = rel.parts[:-1]
+        except (OSError, ValueError):
+            parent_segments = (resolved.parent.name,) if resolved.parent.name else ()
+    elif resolved.parent.name:
+        parent_segments = (resolved.parent.name,)
+    for segment in parent_segments:
+        seg_tokens = [tok for tok in re.split(r"[^a-z0-9]+", segment.lower()) if tok]
+        if any(_SCRATCH_WORKBOOK_TOKEN_RE.fullmatch(tok) for tok in seg_tokens):
+            return True
+    return False
+
+
+def is_scratch_xlsx_for_cache_check(
+    resolved: Path,
+    *,
+    cwd: Path | None = None,
+    request_text: str = "",
+    final_text: str = "",
+    has_other_primary_xlsx: bool = False,
+) -> bool:
+    """Return True when a brand-new (``pre_fp is None``) workbook is an intermediate scratch file.
+
+    Excludes unmentioned intermediate/staging ``.xlsx``/``.xlsm`` files (e.g.
+    ``x/out/stage1.xlsx`` created while repairing ``Desktop/Model.xlsx`` in
+    place) from blocking ``XLSX_FORMULA_CACHE_STALE`` while preserving blocking
+    coverage on every in-place edited workbook (caller only invokes this when
+    ``pre_fp is None``) and every newly created workbook named in the request or
+    final summary.
+    """
+    if resolved.suffix.lower() not in (".xlsx", ".xlsm"):
+        return False
+    if _xlsx_path_mentioned_in_texts(
+        resolved,
+        cwd=cwd,
+        request_text=request_text,
+        final_text=final_text,
+    ):
+        return False
+    return has_other_primary_xlsx or _matches_scratch_workbook_name_or_dir(resolved, cwd=cwd)
+
+
+# ---------------------------------------------------------------------------
+# Git-tracked credential leak scanner (GIT_CREDENTIAL_LEAK)
+# ---------------------------------------------------------------------------
+
+
+def _is_test_fixture_path(path_obj: Path) -> bool:
+    """Return True when ``path_obj`` identifies a test or test-fixture file."""
+    name_lower = path_obj.name.lower()
+    if name_lower.startswith("test_") or name_lower.endswith(
+        ("_test.py", ".test.ts", ".test.js", ".spec.ts", ".spec.js")
+    ):
+        return True
+    lower_parts = [part.lower() for part in path_obj.parts[:-1]]
+    return any(part in _TEST_FIXTURE_DIR_NAMES for part in lower_parts)
+
+
+def _is_env_filename(name: str) -> bool:
+    lower = name.lower()
+    return lower == ".env" or lower.startswith(".env.")
+
+
+def _is_placeholder_secret_value(value: str, line: str, *, label: str = "") -> bool:
+    """Return True when a matched candidate value is clearly a placeholder or env lookup."""
+    stripped = value.strip()
+    if not stripped:
+        return True
+    val_lower = stripped.lower()
+    # Stripe publishable client-side keys (pk_live_/pk_test_) are public by design;
+    # only secret/restricted keys (sk_live_/sk_test_/rk_live_/rk_test_) should block.
+    if val_lower.startswith(("pk_live_", "pk_test_")):
+        return True
+    # Reject filesystem paths and non-webhook HTTP(S) URLs so allowing `/+=` in
+    # base64/AWS secret values never false-positives on paths like `/path/to/file`.
+    if label != "slack-webhook-url" and val_lower.startswith(_NON_SECRET_PATH_OR_URL_PREFIXES):
+        return True
+    # Strip Stripe's own `sk_test_`/`rk_test_` issuer prefix before checking `"test_"`
+    # placeholder markers so real test-mode secret keys are still caught, while
+    # `sk_test_example...` or `WANDB_API_KEY = "test_key_..."` remain exempted.
+    marker_check_val = (
+        val_lower[8:] if val_lower.startswith(("sk_test_", "rk_test_")) else val_lower
+    )
+    if any(marker in marker_check_val for marker in _PLACEHOLDER_SECRET_SUBSTRINGS):
+        return True
+    if _TEMPLATE_VALUE_RE.search(stripped) is not None or stripped.startswith("$"):
+        return True
+    # Single/two-character repeated dummy strings (e.g. ``0000000000000000``, ``abababababababab``).
+    if len(set(val_lower)) <= 2:
+        return True
+    if label in ("dsn-password", "dsn-password-plain") and val_lower in _GENERIC_PLACEHOLDER_VALUES:
+        return True
+    line_lower = line.lower()
+    if ("os.environ" in line_lower or "os.getenv" in line_lower) and (
+        stripped in {"os.environ", "os.getenv"}
+        or (
+            _ENV_VAR_IDENT_RE.fullmatch(stripped) is not None
+            and re.search(
+                r"""os\.(?:getenv|environ(?:\.(?:get|pop|setdefault))?)"""
+                rf"""\s*[\[(]\s*["']{re.escape(stripped)}["']""",
+                line,
+            )
+            is not None
+        )
+    ):
+        return True
+    return False
+
+
+def check_text_for_credential_leaks(
+    path: Path | str,
+    content: str,
+    *,
+    max_bytes: int = DEFAULT_MAX_CREDENTIAL_FILE_BYTES,
+    allow_env_file: bool = False,
+) -> list[IntegrityFinding]:
+    """Scan ``content`` for high-confidence hardcoded credentials (zero secret echo).
+
+    Reuses high-precision shapes from :mod:`local_operator.redaction_shapes` plus
+    high-confidence key-assignment patterns while strictly excluding placeholders,
+    test fixtures, and (unless ``allow_env_file=True`` for git-tracked ``.env``
+    files) ``.env``/``.env.*`` filenames. Never prints the raw secret value.
+    """
+    path_obj = Path(path)
+    path_str = str(path_obj)
+    if _is_test_fixture_path(path_obj):
+        return []
+    if not allow_env_file and _is_env_filename(path_obj.name):
+        return []
+    if not content or "\x00" in content:
+        return []
+    if len(content) > max_bytes or len(content.encode("utf-8", errors="ignore")) > max_bytes:
+        return []
+
+    lines = content.splitlines()
+    # Map line number -> best redacted label (one finding sample per line).
+    line_hits: dict[int, str] = {}
+
+    def _line_text(line_no: int) -> str:
+        return lines[line_no - 1] if 1 <= line_no <= len(lines) else ""
+
+    # 1. High-precision shapes from redaction_shapes.CREDENTIAL_SHAPES.
+    if redaction_shapes.has_shape_anchor(content):
+        for shape in _HIGH_PRECISION_CREDENTIAL_SHAPES:
+            for match in shape.pattern.finditer(content):
+                if shape.guard is not None and not shape.guard(match):
+                    continue
+                try:
+                    raw_val = (
+                        match.group(shape.secret_group)
+                        if shape.secret_group is not None
+                        else match.group(0)
+                    )
+                except IndexError:
+                    raw_val = match.group(0)
+                if not raw_val:
+                    continue
+                line_no = content.count("\n", 0, match.start()) + 1
+                if _is_placeholder_secret_value(raw_val, _line_text(line_no), label=shape.label):
+                    continue
+                line_hits.setdefault(line_no, shape.label)
+
+    # 2. High-confidence key-assignment patterns (quoted + unquoted .env/shell/YAML).
+    for pattern in (_CREDENTIAL_KEY_ASSIGN_QUOTED_RE, _CREDENTIAL_KEY_ASSIGN_UNQUOTED_RE):
+        for match in pattern.finditer(content):
+            key_name = match.group("key").strip()
+            raw_val = match.group("val")
+            line_no = content.count("\n", 0, match.start()) + 1
+            if _is_placeholder_secret_value(raw_val, _line_text(line_no), label=key_name):
+                continue
+            # Prefer explicit key name (e.g. WANDB_API_KEY) on the line when both match.
+            line_hits[line_no] = key_name
+
+    if not line_hits:
+        return []
+
+    ordered_samples = [
+        f"line {ln} ({label})" for ln, label in sorted(line_hits.items())[:MAX_FINDING_SAMPLES]
+    ]
+    return [
+        IntegrityFinding(
+            code="GIT_CREDENTIAL_LEAK",
+            severity="error",
+            path=path_str,
+            location="; ".join(ordered_samples),
+            message=(  # i18n: ignore model-facing prompt
+                f"Hardcoded credential detected in {path_str} at "
+                f"{'; '.join(ordered_samples)} (values redacted)."
+            ),
+            remediation_hint=_GIT_CREDENTIAL_REMEDIATION_HINT,
+            blocking=True,
+        )
+    ]
+
+
+def _locate_git_root(path: Path) -> Path | None:
+    """Walk upward from ``path`` to locate enclosing ``.git`` without spawning git."""
+    try:
+        current = path.resolve()
+    except OSError:
+        return None
+    if current.is_file():
+        current = current.parent
+    for parent in (current, *current.parents):
+        if (parent / ".git").exists():
+            return parent
+    return None
+
+
+def _run_git_text(cwd: Path, args: Sequence[str], *, timeout_s: float = 2.0) -> str | None:
+    """Run one non-interactive git query with ``timeout_s`` and isolated git config."""
+    env = {
+        key: val
+        for key, val in os.environ.items()
+        if key in {"PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ", "TMPDIR"}
+    }
+    env["GIT_CONFIG_SYSTEM"] = "/dev/null"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_ASKPASS"] = "/bin/false"
+    try:
+        completed = subprocess.run(
+            ["git", "-c", "core.quotePath=false", *args],
+            cwd=str(cwd),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout_s,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    return completed.stdout.decode("utf-8", errors="replace")
+
+
+def _parse_porcelain_tracked_paths(raw: str) -> list[str]:
+    """Parse ``git status --porcelain -z`` returning tracked/staged paths (never ``??``/``!!``)."""
+    paths: list[str] = []
+    tokens = raw.split("\0")
+    idx = 0
+    while idx < len(tokens):
+        entry = tokens[idx]
+        idx += 1
+        if len(entry) < 4:
+            continue
+        status = entry[:2]
+        rel_path = entry[3:]
+        if "R" in status or "C" in status:
+            if idx < len(tokens):
+                idx += 1
+        # Skip untracked, ignored, staged-deleted (`D  .env` from `git rm --cached`),
+        # and worktree-deleted (` D .env`) entries.
+        if status in ("??", "!!") or "D" in status:
+            continue
+        if rel_path and not rel_path.endswith("/"):
+            paths.append(rel_path)
+    return paths
+
+
+def _normalize_git_relpath(rel: str) -> str:
+    """Normalize a git-relative POSIX path, returning empty string if invalid/escaping."""
+    norm = posixpath.normpath(rel.replace("\\", "/").lstrip("/"))
+    if not norm or norm == "." or norm.startswith(".."):
+        return ""
+    return norm
+
+
+def check_git_tracked_credentials(
+    repo_root: Path,
+    *,
+    git_start_head: str | None = None,
+    candidate_relpaths: Sequence[str] = (),
+    max_files: int = 64,
+    max_file_bytes: int = DEFAULT_MAX_CREDENTIAL_FILE_BYTES,
+    max_wall_ms: float = 150.0,
+) -> list[IntegrityFinding]:
+    """Scan git-tracked modified/staged/committed files for hardcoded credentials.
+
+    Excludes ``.gitignore``-ignored and untracked ``.env`` files while STILL
+    catching ``.env`` files that were force-staged (``git add -f .env``) or
+    committed into git. When ``git_start_head`` is valid and ``git diff`` succeeds,
+    restricts scanning to modified/staged/committed/candidate files currently in the
+    git index (``git ls-files``) so pre-existing untouched tracked files are not
+    flagged. Bounded by ``max_files``, ``max_file_bytes``, and ``max_wall_ms``.
+    """
+    git_root = _locate_git_root(Path(repo_root))
+    if git_root is None:
+        return []
+
+    ls_raw = _run_git_text(git_root, ("ls-files", "-z"), timeout_s=2.0)
+    tracked_list: list[str] = []
+    tracked_set: set[str] = set()
+    for p in ls_raw.split("\0") if ls_raw else []:
+        if not p:
+            continue
+        norm = _normalize_git_relpath(p)
+        if norm and norm not in tracked_set:
+            tracked_set.add(norm)
+            tracked_list.append(norm)
+
+    status_raw = _run_git_text(git_root, ("status", "--porcelain", "-z"), timeout_s=2.0)
+    status_tracked = _parse_porcelain_tracked_paths(status_raw) if status_raw else []
+
+    diff_committed: list[str] = []
+    diff_ok = False
+    if git_start_head and git_start_head.strip():
+        diff_raw = _run_git_text(
+            git_root,
+            ("diff", "--name-only", "--diff-filter=d", "-z", f"{git_start_head.strip()}..HEAD"),
+            timeout_s=2.0,
+        )
+        if diff_raw is not None:
+            diff_ok = True
+            diff_committed = [p for p in diff_raw.split("\0") if p]
+
+    # Start the file-scan wall budget AFTER the bounded git metadata queries so
+    # subprocess fork latency on loaded hosts never starves scanning changed files.
+    deadline = time.monotonic() + (max(0.0, float(max_wall_ms)) / 1000.0)
+
+    # Gate EVERY enqueued path on ``tracked_set`` (exact current git index from
+    # ``git ls-files -z``) so files removed via ``git rm --cached`` (staged or
+    # committed) while left on disk are never scanned with ``allow_env_file=True``.
+    ordered_relpaths: list[str] = []
+    seen_rel: set[str] = set()
+
+    def _enqueue(rel: str) -> None:
+        norm = _normalize_git_relpath(rel)
+        if not norm or norm not in tracked_set or norm in seen_rel:
+            return
+        seen_rel.add(norm)
+        ordered_relpaths.append(norm)
+
+    for rel in status_tracked:
+        _enqueue(rel)
+    for rel in diff_committed:
+        _enqueue(rel)
+    for rel in candidate_relpaths:
+        _enqueue(str(rel))
+
+    # Only fall back to scanning all tracked files when no valid ``git_start_head``
+    # diff is available (e.g., fresh ``git init``, mid-turn clone, or unborn/invalid ref).
+    if not diff_ok:
+        for rel in tracked_list:
+            if _is_env_filename(posixpath.basename(rel)):
+                _enqueue(rel)
+        for rel in tracked_list:
+            _enqueue(rel)
+
+    findings: list[IntegrityFinding] = []
+    scanned = 0
+    for rel in ordered_relpaths:
+        if scanned >= max_files:
+            break
+        if scanned > 0 and max_wall_ms > 0 and time.monotonic() >= deadline:
+            break
+        rel_path = Path(rel)
+        if _is_test_fixture_path(rel_path):
+            continue
+        if rel_path.suffix.lower() in _NON_TEXT_CREDENTIAL_EXTENSIONS:
+            continue
+        disk_path = git_root / rel_path
+        try:
+            if disk_path.is_symlink() or not disk_path.is_file():
+                continue
+            st = disk_path.stat()
+            if st.st_size <= 0 or st.st_size > max_file_bytes:
+                continue
+            raw = disk_path.read_bytes()
+        except OSError:
+            continue
+        scanned += 1
+        if b"\x00" in raw[:8192]:
+            continue
+        text = raw.decode("utf-8", errors="replace")
+        findings.extend(
+            check_text_for_credential_leaks(
+                rel_path,
+                text,
+                max_bytes=max_file_bytes,
+                allow_env_file=True,
+            )
+        )
+    return findings

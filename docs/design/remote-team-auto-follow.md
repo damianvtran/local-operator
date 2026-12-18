@@ -107,6 +107,10 @@ The ordinary desktop edit marks its existing CAS save as publication-eligible. W
 
 The production provider is not wired: approval of the design and existing onboarding/link proof do not supply positive owner-seed or checked bind receipts. An unmanaged save stays legacy; missing evidence for a known managed row refuses rather than constructing a new chain. Before activation, prove the production provider and its ordering, bounded retention/delivery, and safe behavior for non-participating writers (including disable/rollback and delete). The outbox is not a second attachment service or an authorization to execute.
 
+### Slice 1 PR B: enrolment, proof delivery and adoption (still off)
+
+Behind 1A's same hardcoded switch. A remote create whose frame carries a HEAD-signed grant (bound to the requester's reserved `create_key`, this home and the requesting link, verified against the HEAD key pinned by the home's own membership record) binds the signed baseline image and writes the receipt inside the same atomic binding write; any mismatch fails the create closed. Proofs travel in their own versioned `net_definitions` phase (`follow`), bounded per frame, sent on every reconcile regardless of row equality; the carrying link is never an input. The home records each verified observation before replying, accepts only `n+1` from the exact predecessor, buffers gaps, and durably denies siblings, wrong predecessors, frozen edit classes and an unpinned HEAD; unsigned or non-canonical input writes nothing. Warm and cold sessions restore the same stored accepted image through `restore_bound` + `attach_team(_verified_bound=True)`, CAS-replacing the binding and carrying `explicit_local` unchanged, with quiet typed status lines. **Execution remains denied:** no lifecycle/ordering primitive exists, so every managed turn (`Session.prompt` admission and `_prompt_messages`, which all wake, steer and scheduled paths enter) is refused before any provider send or child start. The production HEAD-side grant issuer and evidence provider are not wired.
+
 ### Defensive test matrix (disposable fixtures only)
 
 | Proof | Positive | Negative / observable invariant |

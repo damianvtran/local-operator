@@ -29,7 +29,10 @@ from local_operator.harness.types import (
 from local_operator.harness.wake import DueWake, WakeSchedule
 from local_operator.providers.clients import AnthropicClient, client_for_spec
 from local_operator.session.session import Session
-from local_operator.session.transcript import Transcript
+from local_operator.session.transcript import (
+    INLINE_UI_HEAD_LATCH_CUSTOM_TYPE,
+    Transcript,
+)
 
 from .bedrock import eventstream as bedrock_events
 
@@ -249,6 +252,13 @@ async def test_signed_tool_step_keeps_continuation_in_wire_prefix(tmp_path: Path
     )
     sent: list[dict[str, Any]] = []
     head_hint = "Synthetic fixed head hint"
+    # The fake stream below pins the hint at the head on every request, which in
+    # production is the conversation's persisted latch (``_inline_ui_head_hint``).
+    # Seed that row so the reopened session sees the same state its signed
+    # history was produced under instead of starting a latch over it.
+    await saved.append_custom(
+        INLINE_UI_HEAD_LATCH_CUSTOM_TYPE, {"text": head_hint, "compaction_id": None}
+    )
 
     async def lookup(call_id: str, *_args: Any) -> ToolResult:
         return ToolResult(

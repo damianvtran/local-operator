@@ -7,6 +7,7 @@ All probes are read-only and fail softly (returning ``None``, ``[]``, or
 from __future__ import annotations
 
 import ctypes
+import datetime as dt
 import logging
 import math
 import re
@@ -91,6 +92,69 @@ def get_hid_idle_seconds() -> float | None:
     if match:
         return round(int(match.group(1)) / 1e9, 2)
     return _get_coregraphics_idle_seconds()
+
+
+class _Timeval64(ctypes.Structure):
+    # ``struct timeval`` as XNU hands it to a 64-bit process: 64-bit seconds,
+    # 32-bit microseconds, 16 bytes with padding (macOS 27.2: a
+    # ``kern.waketime`` read returned size 16 and the same value as
+    # ``sysctl kern.waketime``).
+    _fields_ = [("tv_sec", ctypes.c_int64), ("tv_usec", ctypes.c_int32)]
+
+
+def _read_sysctl_timeval(name: bytes) -> tuple[int, int] | None:
+    """Read one ``struct timeval`` sysctl in-process as ``(sec, usec)``, or ``None``."""
+    try:
+        fn = ctypes.CDLL(None).sysctlbyname
+        fn.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        fn.restype = ctypes.c_int
+        tv = _Timeval64()
+        size = ctypes.c_size_t(ctypes.sizeof(tv))
+        if fn(name, ctypes.byref(tv), ctypes.byref(size), None, 0) != 0:
+            return None
+        if size.value != ctypes.sizeof(tv):
+            # A different layout than the one verified above: do not guess.
+            return None
+        return int(tv.tv_sec), int(tv.tv_usec)
+    except Exception:  # noqa: BLE001 — probe never raises
+        return None
+
+
+def get_last_wake_time() -> dt.datetime | None:
+    """Return when macOS last woke from sleep (``kern.waketime``), or ``None`` if unknown.
+
+    The coordinator compares this with the start of a sign-in it did not
+    begin: a sign-in older than the last wake was suspended by a system sleep,
+    so its browser hand-off may never have run (see
+    ``VpnCoordinator._unattended_evidence``). The kernel stamps it from
+    the same wall clock AWS VPN Client stamps its attempt with, so the two
+    compare directly.
+
+    Read in-process (no ``sysctl`` fork): the caller decides between a silent
+    retry and a needs-person alert on this value, and a fork that times out on
+    a loaded host would turn into that alert. ``None`` off macOS, on any read
+    failure, and for a stamp that is not a plausible time; callers treat
+    ``None`` as "no evidence".
+    """
+    if sys.platform != "darwin":
+        return None
+    raw = _read_sysctl_timeval(b"kern.waketime")
+    if raw is None:
+        return None
+    sec, usec = raw
+    # Only a positive, well-formed stamp counts as a wake time.
+    if sec <= 0 or not 0 <= usec < 1_000_000:
+        return None
+    try:
+        return dt.datetime.fromtimestamp(sec, dt.timezone.utc) + dt.timedelta(microseconds=usec)
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def get_aws_client_version(version_file: Path = AWS_APP_VERSION_FILE) -> str | None:

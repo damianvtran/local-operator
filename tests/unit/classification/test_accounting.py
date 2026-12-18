@@ -20,6 +20,7 @@ real ``Session`` and ``test_accounting_sdk.py`` drives a real ``sdk.open_session
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Any, Callable
 
 import httpx
@@ -187,6 +188,8 @@ async def test_a_radient_top_level_cost_object_records_a_server_reported_row(man
     await subject.recommend_resources(request())
 
     (row,) = rows
+    assert row.request_id == "a1b2c3d4e5f60718293a4b5c"
+    assert row.price_version == "decisions-rate@2026-09-19"
     assert row.amount_micro == 14, "13.692 micro-USD: the server's own exact figure"
     assert (row.billing_basis, row.cost_source, row.status) == (
         "billed",
@@ -199,6 +202,16 @@ async def test_a_radient_top_level_cost_object_records_a_server_reported_row(man
     assert published["total_micro"] == 14
     assert published["by_basis"]["billed"] == 14
     assert published["knowledge"] == "exact"
+
+
+@pytest.mark.parametrize("invalid", [False, 123, ["not-a-receipt"], "bad\nrow", "x" * 129])
+async def test_bad_receipt_labels_do_not_discard_the_amount_or_create_a_join(manager, invalid):
+    cost = {"amount_usd": 0.0005348, "usage_record_id": invalid, "price_version": invalid}
+    wire = Wire(lambda _: httpx.Response(200, json={**answer_body(cost=None), "cost": cost}))
+    subject, rows = build(manager, wire)
+    await subject.recommend_resources(request())
+    (row,) = rows
+    assert (row.amount_micro, row.request_id, row.price_version) == (535, "", "")
 
 
 async def test_a_quoted_radient_figure_is_estimated_on_the_row(manager) -> None:
@@ -293,11 +306,32 @@ async def test_the_third_party_legs_cost_is_provider_reported(manager) -> None:
 # -- failed / fallback / retry walk ------------------------------------------
 
 
+async def test_pinned_radient_correlation_never_follows_a_redirect(manager):
+    from tests.unit.classification.test_advisory import Auth
+
+    def redirect(req: httpx.Request) -> httpx.Response:
+        assert req.headers["X-Radient-Client-Request-Id"]
+        assert "X-Radient-Client-Session-Id" not in req.headers
+        return httpx.Response(307, headers={"Location": "https://example.invalid/other"})
+
+    wire = Wire(redirect)
+    subject, rows = build(manager, wire, settings={"classification": {"vendor": "radient"}})
+    subject.bind_advisory_route(Auth(), "not/a/session")
+    assert subject._http is not None
+    subject._http.follow_redirects = True
+    await subject.recommend_resources(request())
+    assert wire.hosts == ["api.radienthq.com"] and len(rows) == 1
+
+
 async def test_a_leg_fallback_records_the_failed_leg_and_the_answering_leg(manager) -> None:
     def handler(req: httpx.Request) -> httpx.Response:
         if req.url.host == "api.radienthq.com":
+            assert req.headers["X-Radient-Client-Request-Id"]
             return httpx.Response(503, json={"error": "overloaded"})
-        return httpx.Response(200, json=answer_body(cost=0.00002))
+        assert not any(name.startswith("x-radient-") for name in req.headers)
+        # A third-party lookalike object must not claim a Radient receipt.
+        cost = {"usage_record_id": "foreign", "price_version": "foreign"}
+        return httpx.Response(200, json={**answer_body(cost=0.00002), "cost": cost})
 
     wire = Wire(handler)
     subject, rows = build(manager, wire)
@@ -310,6 +344,7 @@ async def test_a_leg_fallback_records_the_failed_leg_and_the_answering_leg(manag
         ("typesafe", STATUS_OK),
     ]
     assert rows[0].amount_micro is None and rows[0].detail == "server"
+    assert not rows[1].request_id and not rows[1].price_version
     assert requests_counted(rows) == len(wire.hosts), "rows == requests that left the process"
 
 
@@ -334,11 +369,19 @@ async def test_every_request_of_a_failed_two_walk_pass_is_countable(
 
 async def test_a_401_re_send_inside_one_attempt_counts_both_requests(manager) -> None:
     """The 401 ladder re-sends inside ONE ``decide``; a per-attempt constant 1 would undercount."""
-    wire = Wire(lambda req: httpx.Response(401, json={"error": "no"}))
-    subject, rows = build(manager, wire)
+    client_ids = []
 
+    def refuse(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "api.radienthq.com":
+            client_ids.append(req.headers["X-Radient-Client-Request-Id"])
+        return httpx.Response(401, json={"error": "no"})
+
+    wire = Wire(refuse)
+    subject, rows = build(manager, wire)
     await subject.recommend_resources(request())
 
+    assert len(client_ids) > 1 and len(set(client_ids)) == 1
+    assert rows[0].record_id == f"classification:{client_ids[0]}"
     assert requests_counted(rows) == len(wire.hosts)
     assert any(row.units > 1 for row in rows), "the re-send is inside one attempt's row"
 
@@ -401,14 +444,50 @@ async def test_a_refused_connection_is_unbilled_but_a_lost_response_is_not(
 # -- timeout / cancel ---------------------------------------------------------
 
 
+@pytest.mark.parametrize("purpose", ["suggestions", "title_fit"])
+async def test_local_deadline_at_send_is_neither_a_post_nor_a_breaker_failure(
+    manager, monkeypatch, caplog, purpose
+):
+    from local_operator.classification import vendors
+    from local_operator.session.naming import title_fit_question
+
+    wire = Wire(lambda _: httpx.Response(200, json=answer_body()))
+    subject, rows = build(manager, wire)
+    assert await subject.provider_available()
+    loop = asyncio.get_running_loop()
+    clock, original = loop.time, vendors.request_body
+
+    def expire_while_building(*args):
+        # A synchronous build can cross the deadline before the timeout
+        # callback runs. The actual HTTP boundary must still refuse this POST.
+        monkeypatch.setattr(loop, "time", lambda: clock() + subject.timeout_s + 1)
+        return original(*args)
+
+    monkeypatch.setattr(vendors, "request_body", expire_while_building)
+    if purpose == "title_fit":
+        assert await subject.decide(state="private-text", question=title_fit_question()) is None
+    else:
+        assert (await subject.recommend_resources(request("private-text"))).skipped == "timeout"
+    assert not wire.hosts and not rows
+    assert subject._consecutive_failures == subject._structured_failures == 0
+    assert f"purpose={purpose} phase=preflight" in caplog.text
+    assert "private-text" not in caplog.text
+
+
 async def test_a_timeout_records_a_not_tracked_cancelled_row_so_the_attempt_is_countable(
     manager,
+    caplog,
 ) -> None:
+    from tests.unit.classification.test_advisory import Auth
+
     started = asyncio.Event()
+    client_ids = []
 
     async def hang(req: httpx.Request) -> httpx.Response:
+        assert req.headers["X-Radient-Client-Session-Id"] == "synthetic-test"
+        client_ids.append(req.headers["X-Radient-Client-Request-Id"])
         started.set()
-        await asyncio.sleep(30)
+        await asyncio.Event().wait()
         return httpx.Response(200, json=answer_body())
 
     wire = Wire(hang)
@@ -416,11 +495,18 @@ async def test_a_timeout_records_a_not_tracked_cancelled_row_so_the_attempt_is_c
         manager, wire, settings={"classification": {"auto": True, "timeoutMs": 80}}
     )
 
+    subject.bind_advisory_route(Auth(), "synthetic-test")
+    assert await subject.provider_available()
     recommendation = await subject.recommend_resources(request())
 
     assert recommendation.skipped == "timeout"
     assert started.is_set() and len(wire.hosts) == 1
     (row,) = rows
+    assert subject._consecutive_failures == 1
+    assert re.fullmatch(r"[0-9a-f]{32}", client_ids[0])
+    assert row.record_id == f"classification:{client_ids[0]}" and not row.request_id
+    assert "purpose=suggestions phase=post" in caplog.text
+    assert "synthetic-test" not in caplog.text and client_ids[0] not in caplog.text
     assert (row.status, row.amount_micro, row.billing_basis) == (
         STATUS_CANCELLED,
         None,

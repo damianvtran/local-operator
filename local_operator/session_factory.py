@@ -41,11 +41,11 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Coroutine, cast
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Coroutine, Literal, cast
 
 from local_operator.ansi import sanitize_prompt_line
 
@@ -201,6 +201,10 @@ _WARM_IMPORTS: tuple[str, ...] = (
     "local_operator.agents",
     "local_operator.classification",
     "local_operator.compaction.api",
+    # Cold spend reconstruction checks fork provenance before first paint, even
+    # for non-forks. Both fork and its SideSnapshot dependency (side_conversations)
+    # are light; neither reads session files at import time.
+    "local_operator.fork",
     "local_operator.mcp.manager",
     "local_operator.model.configure",
     "local_operator.model.discovery",
@@ -214,8 +218,12 @@ _WARM_IMPORTS: tuple[str, ...] = (
     "local_operator.network.move_team",
     "local_operator.providers.auth_store",
     "local_operator.session.session",
+    "local_operator.session.side_conversations",
     "local_operator.session.tail_anchor",
     "local_operator.skills.discovery",
+    # Cold goal reconciliation reads the attachment before first paint. Its
+    # skill manifest parser has only stdlib imports and no import-time I/O.
+    "local_operator.skills.manifest",
     "local_operator.teams",
     "local_operator.tools.registry",
 )
@@ -1075,6 +1083,7 @@ def _make_request_approval(
             # card must reach a person (``never_auto_approved``), so it takes
             # the interactive path — a y/N on a tty, a typed refusal without.
             from local_operator.harness.approval import (
+                MUSIC_UPLOAD_GATE,
                 ask_approval,
                 never_auto_approved,
             )
@@ -1096,6 +1105,10 @@ def _make_request_approval(
                 or (implicit_local_scope is not None and sensitive_reference)
                 or never_auto_approved(tool_name)
             ):
+                # A restricted implicit Auto grant cannot fall back to an
+                # interactive upload question, even with a tty attached.
+                if tool_name == MUSIC_UPLOAD_GATE:
+                    return False
                 return await ask_approval(
                     _make_request_approval(False),
                     tool_name,
@@ -1128,13 +1141,29 @@ def _make_request_approval(
         # emits. An absent stdin has to read the way a pipe does: nobody can be
         # asked. Same guard, and the same reason, as ``exec_startup``'s
         # declaration gate at its ``sys.stdin`` test.
+        from local_operator.harness.approval import (
+            COMMUNITY_POST_GATE,
+            CREDENTIAL_DELETE_GATE,
+            MUSIC_UPLOAD_GATE,
+            VAULT_SHARE_GATE,
+        )
+
         stdin_is_tty = sys.stdin is not None and sys.stdin.isatty()
         if not stdin_is_tty:
-            print(
-                f"approval required but no tty; run with --yolo to auto-approve "
-                f"(tool '{tool_name}')",
-                file=sys.stderr,
-            )
+            if tool_name == MUSIC_UPLOAD_GATE:
+                # An unattended Ask run cannot review the measured clip.
+                from local_operator.i18n.keys import wire_music_upload
+                from local_operator.i18n.messages import render_resolved
+
+                print(render_resolved(wire_music_upload.not_sent()), file=sys.stderr)
+            elif tool_name != CREDENTIAL_DELETE_GATE:
+                # The credential tool reports this refusal itself; --yolo is
+                # never a remedy for a one-time deletion decision.
+                print(
+                    f"approval required but no tty; run with --yolo to auto-approve "
+                    f"(tool '{tool_name}')",
+                    file=sys.stderr,
+                )
             # Then REFUSE IN A TYPED WAY rather than returning ``False``.
             # Every call site renders a ``False`` as "User denied approval ..."
             # — its copy for a person who answered, which is a lie here: this
@@ -1167,14 +1196,14 @@ def _make_request_approval(
                 tool_name,
             )
             return False
-        from local_operator.harness.approval import (
+        if tool_name in (
             COMMUNITY_POST_GATE,
+            CREDENTIAL_DELETE_GATE,
+            MUSIC_UPLOAD_GATE,
             VAULT_SHARE_GATE,
-        )
-
-        if tool_name in (COMMUNITY_POST_GATE, VAULT_SHARE_GATE):
-            # A community post or Vault share card is approved for its EXACT
-            # fields, so the one-line prompt below cannot carry it:
+        ):
+            # These cards are approved for their exact fields, so the one-line
+            # prompt below cannot carry them:
             # ``sanitize_prompt_line`` flattens and cuts at 500 characters with
             # no marker, and a ``y`` would then approve fields the person never
             # saw (review R2-1 for community posts, S-3 for Vault share
@@ -1187,13 +1216,22 @@ def _make_request_approval(
             # so a raw-length limit silently dropped the tail of any line with
             # a zero-width joiner, direction mark or soft hyphen (review R3-1).
             card_lines = [
-                sanitize_prompt_line(line, limit=sys.maxsize) for line in description.splitlines()
+                sanitize_prompt_line(
+                    line, limit=sys.maxsize, keep_isolates=tool_name == CREDENTIAL_DELETE_GATE
+                )
+                for line in description.splitlines()
             ]
-            question = (
-                "Publish the community post shown above in full? [y/N] "
-                if tool_name == COMMUNITY_POST_GATE
-                else "Share this secret to Radient Vault as shown above? [y/N] "
-            )
+            if tool_name == COMMUNITY_POST_GATE:
+                question = "Publish the community post shown above in full? [y/N] "
+            elif tool_name == VAULT_SHARE_GATE:
+                question = "Share this secret to Radient Vault as shown above? [y/N] "
+            elif tool_name == MUSIC_UPLOAD_GATE:
+                # The localized consent card itself asks the complete question.
+                question = "[y/N] "
+            else:
+                from local_operator.secrets.approval_copy import delete_confirmation
+
+                question = f"{delete_confirmation()} [y/N] "
             try:
                 await asyncio.to_thread(print, "\n".join(card_lines), flush=True)
                 answer = await asyncio.to_thread(
@@ -1261,6 +1299,17 @@ def _is_routing_chrome(payload: dict[str, Any], text: str) -> bool:
     )
 
 
+def _routing_user(transcript: Any) -> Any:
+    """Look behind a notice for the actual task owner, even before the anchor."""
+    from local_operator.session.transcript import user_entries_newest_first
+
+    for entry in user_entries_newest_first(transcript):
+        payload = entry.payload
+        if not _is_routing_chrome(payload, _payload_user_text(payload)):
+            return entry
+    return None
+
+
 def _knowledge_task_id(transcript: Any, indexed_user: Any) -> str | None:
     """Resolve advisory ownership without changing the transcript's raw user index."""
     if indexed_user is None:
@@ -1272,16 +1321,10 @@ def _knowledge_task_id(transcript: Any, indexed_user: Any) -> str | None:
         # The latest raw user row can be a durable continuation or notice. Look
         # behind it, not just at the last cached owner: a real user can have arrived
         # between provider steps before this chrome was appended.
-        from local_operator.session.transcript import entries_newest_first
-
-        for entry in entries_newest_first(transcript):
-            payload = getattr(entry, "payload", None) or {}
-            if getattr(entry, "type", None) == "message" and payload.get("role") == "user":
-                if not _is_routing_chrome(payload, _payload_user_text(payload)):
-                    return entry.id
+        owner = _routing_user(transcript)
+        return owner.id if owner is not None else None
     except Exception:  # noqa: BLE001 — a malformed journal falls back to the indexed identity
         return indexed_user.id
-    return None
 
 
 def _image_routing_context(transcript: Any) -> str | None:
@@ -1295,12 +1338,10 @@ def _image_routing_context(transcript: Any) -> str | None:
     """
     try:
         users = []
-        from local_operator.session.transcript import entries_newest_first
+        from local_operator.session.transcript import user_entries_newest_first
 
-        for entry in entries_newest_first(transcript):
-            payload = getattr(entry, "payload", None) or {}
-            if getattr(entry, "type", None) != "message" or payload.get("role") != "user":
-                continue
+        for entry in user_entries_newest_first(transcript):
+            payload = entry.payload
             text = _payload_user_text(payload)
             if is_harness_notice_row(payload) or is_harness_chrome(text):
                 continue
@@ -1352,25 +1393,30 @@ def _latest_user_query(transcript: Any) -> str:
         indexed = hasattr(transcript, "latest_user_entry")
         if indexed:
             newest_user = transcript.latest_user_entry()
-            candidates: Any = [transcript.latest_entry("compaction"), newest_user]
+            compaction = transcript.latest_entry("compaction")
             newest_payload = getattr(newest_user, "payload", None) or {}
             if newest_user is not None and _is_routing_chrome(
                 newest_payload, _payload_user_text(newest_payload)
             ):
-                # The indexed path names ONE user row, so a notice OR a chrome
-                # prompt there would end the scan with nothing to select on.
-                # Fall back to the journal and walk back to the newest row the
-                # operator wrote.
-                candidates = transcript.entries()
-            entries = [entry for entry in candidates if entry is not None]
-        else:
-            entries = transcript.entries()
+                # The old chrome fallback walked the whole journal for BOTH
+                # the newest real user and the newest nonempty summary. A blank
+                # marker can expose an older summary, so retain that lazy walk.
+                if compaction is None or not str(compaction.payload.get("summary", "")).strip():
+                    from local_operator.session.transcript import entries_newest_first
+
+                    return _query_from_newest(entries_newest_first(transcript), indexed=True)
+                newest_user = _routing_user(transcript)
+            return _query_from_newest((newest_user, compaction), indexed=True)
+        return _query_from_newest(reversed(transcript.entries()), indexed=False)
     except Exception:  # noqa: BLE001 — degradation is the contract
         return ""
+
+
+def _query_from_newest(entries: Iterable[Any], *, indexed: bool) -> str:
     user_text = ""
     found_user = False
     summary = ""
-    for entry in reversed(entries):
+    for entry in entries:
         entry_type = getattr(entry, "type", None)
         payload = getattr(entry, "payload", None) or {}
         if not summary and entry_type == "compaction":
@@ -2140,7 +2186,8 @@ class _KnowledgeHooks:
     #: transcript head is being rewritten anyway, so the prompt cache the
     #: freeze protects is already gone.
     frozen_compaction_id: str | None = None
-    #: The query ``frozen_block`` was selected with. Needed because the provider hands
+    #: The user query ``frozen_block`` was selected with; never a peer body.
+    #: Needed because the provider hands
     #: an EMPTY query to a render whose freeze it believes is unchanged (see its own
     #: comment), so a re-render that must supersede the block cannot re-derive it — and
     #: re-selecting with ``""`` would drop the skills the frozen block carried, which is
@@ -2154,7 +2201,7 @@ class _KnowledgeHooks:
     #: mid-turn invalidates it — so the skip of the classification leg keys on THIS rather
     #: than on ``frozen_block`` being present (review round 2, R2-2).
     classification_answered_task_id: str | None = None
-    # A new admitted user row is a task boundary, unlike tool continuations.
+    # A new admitted user or peer task is a boundary, unlike tool continuations.
     # Selection updates enter history as host state, so refreshing here no
     # longer rewrites the historical system prefix.
     frozen_task_id: str | None = None
@@ -2213,6 +2260,8 @@ class _KnowledgeHooks:
     #: default, and the answer for anyone signed out or outside a team-plan
     #: org — means the org-hub trigger never fires.
     org_hub_available: bool = False
+    #: Set by the actual chief-of-staff session, not by a model label or title.
+    aida_team_routing: bool = False
     #: Whether automatic interactive ``<guides>`` / ``<skills>`` /
     #: ``<resource_recommendations>`` catalogs are included in the system prompt.
     #: ``False`` suppresses them for headless/SDK workers while keeping deferred
@@ -2262,6 +2311,10 @@ class _KnowledgeHooks:
     #: cadences: the roster is per message, the block is frozen per task.
     skills_fingerprint: tuple[object, ...] | None = None
     knowledge_fingerprint: tuple[object, ...] | None = None
+    # The user roster can advance its fingerprint without rebuilding the
+    # primary vectors. Peer matches must instead reflect the actual live tree.
+    peer_index_fingerprint: tuple[object, ...] | None = None
+    peer_index: SkillIndex | None = None
     #: The block ``frozen_block`` held just before a skill-tree change invalidated it.
     #: Kept because a SUBAGENT's knowledge block is built synchronously from
     #: ``frozen_block``: without this, a child spawned in the window between the
@@ -2419,6 +2472,8 @@ class _RecommendationRequest:
     context: str | None
     candidates: tuple[_ClassificationCandidate, ...]
     max_recommendations: int
+    # Diagnostic clock only, never part of the wire request or the cache key.
+    admitted_at: float | None = None
 
 
 def _registered_agent_hints(agent_registry: AgentRegistry) -> list[Skill]:
@@ -2570,6 +2625,7 @@ async def _setup_knowledge(
         #: tree has just been walked: recording it at first use instead would make a
         #: session's first message look like a change and pay a second full scan.
         hooks.skills_fingerprint = _skills_fingerprint(hooks)
+        hooks.peer_index_fingerprint = hooks.skills_fingerprint
         skills, discovery_warnings = discover_skills(
             hooks.skill_roots, boundary=world_root, config_dir=config_dir
         )
@@ -3224,6 +3280,7 @@ _TOOL_ROSTER_NAMES: tuple[str, ...] = (
     "generate_music",
     "modify_music",
     "music_status",
+    "upload_music_reference",
 )
 
 #: One tool row's description bound — the same scannable-row precedent the
@@ -3319,6 +3376,10 @@ def _project_roster_rows_for_registry(registry: Any) -> list[_ClassificationCand
     except Exception:  # noqa: BLE001 — one unreadable store must not fail the roster
         logger.debug("classification: project roster read failed", exc_info=True)
         return []
+    return _project_candidates(projects)
+
+
+def _project_candidates(projects: Sequence[Any]) -> list[_ClassificationCandidate]:
     ordered = sorted(projects, key=lambda project: (-project.updated_at, project.name.casefold()))
     rows: list[_ClassificationCandidate] = []
     for project in ordered[:_PROJECT_ROSTER_LIMIT]:
@@ -3401,7 +3462,21 @@ def _prefetch_roster_io(
         skill_config_dir=skill_config_dir,
         world_root=world_root,
     )
-    projects_fp = _projects_fingerprint_for_registry(registry)
+    # A cold roster always needs the rows. Share its bounded project read
+    # with the fingerprint, but don't rebuild candidates on a warm cache hit.
+    project_rows = None
+    snapshot = getattr(registry, "project_roster_snapshot", None)
+    if not has_cached_roster and callable(snapshot):
+        try:
+            projects_fp, projects = cast(
+                tuple[tuple[int, float], list[Any]], snapshot(_PROJECT_ROSTER_LIMIT)
+            )
+            project_rows = tuple(_project_candidates(projects))
+        except Exception:  # noqa: BLE001 — an unreadable store must not fail the roster
+            logger.debug("classification: project snapshot failed", exc_info=True)
+            projects_fp, project_rows = None, ()
+    else:
+        projects_fp = _projects_fingerprint_for_registry(registry)
     expected_key: tuple[Any, ...] = (
         index,
         known_skills_len,
@@ -3430,7 +3505,8 @@ def _prefetch_roster_io(
             skill_config_dir=skill_config_dir,
             world_root=world_root,
         )
-    project_rows = tuple(_project_roster_rows_for_registry(registry))
+    if project_rows is None:
+        project_rows = tuple(_project_roster_rows_for_registry(registry))
     return _PrefetchedRosterIO(
         skill_roots=skill_roots,
         skill_config_dir=skill_config_dir,
@@ -3699,26 +3775,42 @@ async def _classification_recommendation(
     loop = asyncio.get_running_loop()
     # False still identifies the shipped routing seam: a tripped Vertex
     # breaker must not disable the foreground's Radient takeover fence.
+    admitted = loop.time()
     deadline = (
-        loop.time() + _classification_deadline_s(service)
-        if isinstance(vertex_enabled, bool)
-        else None
+        admitted + _classification_deadline_s(service) if isinstance(vertex_enabled, bool) else None
     )
+
+    def preflight_timeout(stage: str) -> None:
+        logger.warning(
+            "classification: timed out purpose=suggestions phase=preflight "
+            "stage=%s elapsed_ms=%.0f",
+            stage,
+            (loop.time() - admitted) * 1000,
+        )
 
     async def _recommend(*, vertex: bool = False) -> Any:
         if deadline is not None and loop.time() >= deadline:
+            preflight_timeout("roster")
             return None
         try:
-            # Prefetch disk/registry inputs off the event loop while keeping all
-            # ``_KnowledgeHooks`` reads and mutations on the event-loop thread.
-            request = await _classification_request_async(hooks, query)
+            # Expiry abandons only the worker's immutable result. No worker
+            # mutates hooks, and a late result must not start a vendor attempt.
+            async with asyncio.timeout_at(deadline):
+                request = await _classification_request_async(hooks, query)
+        except TimeoutError:
+            preflight_timeout("roster")
+            return None
         except Exception:  # noqa: BLE001 — a roster fault must not fail a turn
             logger.warning("classification: could not build the request", exc_info=True)
             return None
         if deadline is None:
             return await _classification_call(service, request)
+        # Synchronous candidate selection can outrun the timeout callback.
+        if loop.time() >= deadline:
+            preflight_timeout("roster")
+            return None
         recommendation = await service.recommend_resources(
-            request, automatic=vertex, deadline=deadline
+            replace(request, admitted_at=admitted), automatic=vertex, deadline=deadline
         )
         _log_classification_cost(recommendation)
         return recommendation
@@ -3734,10 +3826,12 @@ async def _classification_recommendation(
                         available = True
             except TimeoutError:
                 # No vendor attempt started; do not count discovery against its breaker.
+                preflight_timeout("probe")
                 return None
             if deadline is not None and loop.time() >= deadline:
                 # A worker can finish as the timeout callback becomes runnable.
                 # Neither a native hit nor a miss can start a new clock then.
+                preflight_timeout("probe")
                 return None
             if not available:
                 if vertex_enabled is True:
@@ -3772,8 +3866,9 @@ async def _classification_recommendation(
         # (review round 3, N1).
         logger.info(
             "classification: no recommendation within %.0f ms; the turn continues without "
-            "one (a late answer is only useful on a later step of the same task)",
+            "one (a late answer is only useful on a later step of the same task); elapsed_ms=%.0f",
             wait_s * 1000,
+            (loop.time() - admitted) * 1000,
         )
         return None
     except asyncio.CancelledError:
@@ -4166,10 +4261,18 @@ _ORG_HUB_INTENT = re.compile(
     r"(?i)(?:\b(?:our|team'?s|org'?s|organi[sz]ation'?s|company'?s|shared)\s+"
     r"(?:(?:latest|new|own)\s+)?(?:agents?|skills?|teams?)\b"
     r"|\bpull\s+(?:the\s+|our\s+)?latest\b"
-    r"|\bupdate\s+(?:all\s+|our\s+|my\s+|the\s+)?(?:skills|agents|teams)\b)"
+    r"|\bupdate\s+(?:all\s+|our\s+|my\s+|the\s+)?(?:skills|agents|teams)\b"
+    r"|\bprivate\s+agent\s+hub\b|\b(?:subscribe\s+to|auto[- ]import)\s+(?:new\s+)?teams\b)"
 )
 
 _ORG_HUB_RULE = "Your organization's shared agents, teams and skills: list, pull, stay subscribed."
+_AIDA_ORG_HUB_RULE = (
+    "Only if your installed teams don't fit substantial user-requested work: use "
+    "agent(op='org_list', kinds='team', uninstalled_only=true) to find an absent match. "
+    "Choose one useful exact ID and org, then org_pull with kinds='team' and the normal "
+    "consent flow before spawning it. Don't query when a local team fits or turn on "
+    "auto-import to satisfy a one-team request."
+)
 
 
 def _org_hub_recommendation(query: str, hooks: _KnowledgeHooks) -> _ClassificationCandidate | None:
@@ -4187,9 +4290,13 @@ def _org_hub_recommendation(query: str, hooks: _KnowledgeHooks) -> _Classificati
     """
     if not hooks.org_hub_available:
         return None
-    if _ORG_HUB_INTENT.search(query[:2048]) is None:
-        return None
-    return _ClassificationCandidate("guide", "org-hub", _ORG_HUB_RULE, "guide://org-hub")
+    if _ORG_HUB_INTENT.search(query[:2048]) is not None:
+        return _ClassificationCandidate("guide", "org-hub", _ORG_HUB_RULE, "guide://org-hub")
+    if hooks.aida_team_routing and query.strip():
+        # Aida cannot know whether a local team fits until she reads their
+        # inventory. Supply the conditional fallback, without probing the hub.
+        return _ClassificationCandidate("guide", "org-hub", _AIDA_ORG_HUB_RULE, "guide://org-hub")
+    return None
 
 
 #: Generated desktop-worker kickoff prefix (``evaluation/guest_worker.py``).
@@ -4344,7 +4451,17 @@ def _is_recommendation_eligible(
     if not name:
         return True
     user_intent = _strip_generated_worker_preamble(query)
+    if name == "plugins" and kind in {"guide", "tool"}:
+        from local_operator.classification.plugin_setup import requested_plugin_setup
+
+        return bool(requested_plugin_setup(user_intent)) and (
+            kind == "guide" or tool_names is None or "plugins" in tool_names
+        )
     if kind == "guide":
+        if name == "gcloud-setup":
+            # Semantic routing and the shared knowledge snapshot cannot witness
+            # local operator input. Session may attach a live request-only hint.
+            return False
         if name == "inline-ui":
             return inline_ui_eligible
         if name == "browser":
@@ -4510,9 +4627,8 @@ def _log_classification_cost(recommendation: Any) -> None:
     """
     vendor = getattr(recommendation, "vendor", None)
     if not vendor:
-        # No leg answered, so nothing was spent; the skip reason is the useful
-        # line and it is logged at debug because it is the ordinary state of a
-        # machine with no decision credential.
+        # No answer is not proof of no charge: a lost POST's receipt is
+        # unknown. Only the metered leg can distinguish that from no send.
         logger.debug(
             "classification: no recommendation (skipped=%s)",
             getattr(recommendation, "skipped", None),
@@ -4521,7 +4637,8 @@ def _log_classification_cost(recommendation: Any) -> None:
     cost = getattr(recommendation, "cost_usd", None)
     latency = getattr(recommendation, "latency_s", 0.0)
     logger.info(
-        "classification: vendor=%s model=%s tokens=%s/%s cost=%s latency=%.3fs resources=%d",
+        "classification: vendor=%s model=%s tokens=%s/%s cost=%s latency=%.3fs resources=%d "
+        "purpose=suggestions",
         vendor,
         getattr(recommendation, "model", "-"),
         _token_count(getattr(recommendation, "input_tokens", None)),
@@ -4553,6 +4670,86 @@ async def _empty_selection() -> list[Skill]:
     return []
 
 
+async def _peer_recommendation(
+    hooks: _KnowledgeHooks, body: str, fingerprint: tuple[object, ...] | None
+) -> _DeterministicRecommendation:
+    """Match a peer task locally. Only receiver-owned URLs can enter the advice.
+
+    Explicit references outrank guesses, including when none are available
+    here. Never use a vendor roster/shortlist, project data, the configured
+    embedding backend, or a trigger intended to infer *operator* intent.
+    """
+    from local_operator.skills.embeddings import LocalEmbedder
+    from local_operator.skills.index import SkillIndex
+    from local_operator.skills.protocol import resource_url
+
+    # Reuse the startup index until the tree moves, then replace (never union)
+    # the peer snapshot. Both URL and semantic matches must honor edits, hides
+    # and removals even after a normal classification warmed its own roster.
+    # A failed scan leaves packaged guides only and is retried next task.
+    if hooks.skill_roots and (fingerprint is None or fingerprint != hooks.peer_index_fingerprint):
+        discovered = await asyncio.to_thread(
+            _discover_skills_for_roots,
+            list(hooks.skill_roots),
+            skill_config_dir=hooks.skill_config_dir,
+            world_root=hooks.world_root,
+        )
+        hooks.peer_index = SkillIndex(
+            [*hooks.guides_by_name.values(), *(discovered or ())], LocalEmbedder()
+        )
+        hooks.peer_index_fingerprint = fingerprint if discovered is not None else None
+    index = hooks.peer_index or hooks.index
+    inline_ui_ok = _resolve_inline_ui_eligible(hooks)
+
+    def eligible(item: Skill) -> bool:
+        return (
+            not item.hide
+            and (item.resource_type == "guide" or hooks.pinned_skill_manifest is None)
+            and _is_recommendation_eligible(
+                item,
+                query=body,
+                tool_names=hooks.tool_names,
+                inline_ui_eligible=inline_ui_ok,
+                hooks=hooks,
+            )
+        )
+
+    def candidate(item: Skill) -> _ClassificationCandidate:
+        return _ClassificationCandidate(
+            item.resource_type,
+            item.name,
+            item.description,
+            resource_url(item.resource_type, item.name),
+        )
+
+    refs = dict.fromkeys(
+        ref.rstrip(".")
+        for ref in re.findall(r"(?<![\w+.-])(?:guide|skill|mcp|tool)://[\w.%~-]+", body)
+    )
+    if refs:
+        by_url = {
+            row.resource_url: row
+            for row in hooks.tool_roster
+            if row.name in (hooks.tool_names or ())
+        }
+        for name in hooks.mcp_server_names:
+            url = resource_url("mcp", name)
+            by_url[url] = _ClassificationCandidate("mcp", name, "", url)
+        for item in index.skills if index is not None else ():
+            url = resource_url(item.resource_type, item.name)
+            if url in refs and eligible(item):
+                by_url[url] = candidate(item)
+        resources = tuple(by_url[url] for url in refs if url in by_url)
+    elif isinstance(index, SkillIndex):
+        selected = await index.select_local(
+            body, k=hooks.classification_max_recommendations, eligible=eligible
+        )
+        resources = tuple(candidate(item) for item in selected)
+    else:
+        resources = ()
+    return _DeterministicRecommendation(resources=resources)
+
+
 async def _select_knowledge_block(
     hooks: _KnowledgeHooks,
     query: str,
@@ -4560,10 +4757,11 @@ async def _select_knowledge_block(
     compaction_id: str | None = None,
     cwd: str | None = None,
     task_id: str | None = None,
+    peer_query: str | None = None,
 ) -> str:
-    """Reuse routing within a task, refresh for a new user or compaction row.
+    """Reuse routing within a task, refresh for a new task or compaction row.
 
-    ``task_id`` is an admitted USER message identity, never a tool-step ID, so
+    ``task_id`` is an admitted user or peer row identity, never a tool-step ID, so
     long tool loops pay one selection while a new task can discover different
     guidance. Production Session appends changes after history instead of
     changing the system prefix. Legacy callers omitting task_id retain their
@@ -4617,7 +4815,10 @@ async def _select_knowledge_block(
 
     picked: list[Skill] = []
     recommendation: Any | None = None
-    query = query.strip()
+    # A peer is a separate advisory owner, NOT a user query. In particular
+    # the ordinary gather, catalogue callbacks and deterministic user-intent
+    # routes below must see neither peer text nor an old user query.
+    query = query.strip() if peer_query is None else ""
     routing_query = _strip_generated_worker_preamble(query)
     active_routing_query = (
         routing_query if routing_query and not _is_verifier_challenge_text(routing_query) else ""
@@ -4650,6 +4851,8 @@ async def _select_knowledge_block(
             hooks=hooks,
         )
 
+    if peer_query and hooks.classifier is not None and hooks.classification_max_recommendations > 0:
+        recommendation = await _peer_recommendation(hooks, peer_query, fingerprint)
     if active_routing_query:
         # cwd rides as a keyword ONLY when set: test doubles and alternate
         # index shapes in the wild implement ``select(query, ...)`` with the
@@ -4784,6 +4987,20 @@ async def _select_knowledge_block(
     # not starve the line the trigger exists to deliver. Vendor answers keep
     # their own late-first order after it.
     answers: list[Any] = []
+    # Offer the native setup guide even if the semantic classifier is disabled
+    # or times out. The shared eligibility predicate also keeps both the guide
+    # and deferred tool out of ordinary mail reads/sends/reauth suggestions.
+    plugins_guide = hooks.guides_by_name.get("plugins")
+    if plugins_guide is not None and _eligible_resource(plugins_guide):
+        answers.append(
+            _DeterministicRecommendation(
+                resources=(
+                    _ClassificationCandidate(
+                        "guide", "plugins", plugins_guide.description, "guide://plugins"
+                    ),
+                )
+            )
+        )
     # Deliberate memory intent has a zero-provider fallback: the first save has no
     # bank to match, and classification may be disabled or unavailable. It rides
     # the same cap/dedupe and append-only state tail as every resource suggestion.
@@ -4798,7 +5015,11 @@ async def _select_knowledge_block(
         _org_hub_recommendation(active_routing_query, hooks) if active_routing_query else None
     )
     if deterministic_org_hub is not None:
-        answers.append(_DeterministicRecommendation(resources=(deterministic_org_hub,)))
+        answers.append(
+            _DeterministicRecommendation(
+                resources=(deterministic_org_hub,), inline_description=hooks.aida_team_routing
+            )
+        )
     # Teammate coordination on a bridge-capable session: steer to ONE channel
     # (Team Bridge) before the model fans the same ask across Slack/email/send.
     deterministic_team_bridge = (
@@ -4810,9 +5031,10 @@ async def _select_knowledge_block(
                 resources=(deterministic_team_bridge,), inline_description=True
             )
         )
-    answers.extend(
-        answer for owner, answer in pending if _classification_owner_matches(owner, task_id)
-    )
+    if peer_query is None:
+        answers.extend(
+            answer for owner, answer in pending if _classification_owner_matches(owner, task_id)
+        )
     if recommendation is not None:
         answers.append(recommendation)
     carried: set[str] = set()
@@ -4826,7 +5048,7 @@ async def _select_knowledge_block(
             already=carried,
             limit=hooks.classification_max_recommendations - len(carried),
             rendered_urls=urls,
-            query=active_routing_query,
+            query=peer_query or active_routing_query,
         )
         if not block:
             # Nothing survived the dedupe or the cap: the prompt already carries
@@ -5004,10 +5226,10 @@ def _make_system_blocks_provider(
     cached_key: tuple[Any, ...] | None = None
     cached_blocks: list[str] = []
     indexed_user: Any = None
-    task_id: str | None = None
+    user_task_id: str | None = None
 
     async def provider(model_label: str = "") -> list[str]:
-        nonlocal cached_key, cached_blocks, identity_name, indexed_user, task_id
+        nonlocal cached_key, cached_blocks, identity_name, indexed_user, user_task_id
         # notify is wired only after Session construction. The factory's warm
         # roster lacks its door; inventory reconciliation cannot repair block
         # zero. Ask the owning Session, never infer from host type or a stub.
@@ -5049,6 +5271,7 @@ def _make_system_blocks_provider(
         from local_operator.prompts_api import (
             CHANNEL_ASK,
             CHANNEL_NONE,
+            COORDINATOR_ROLES,
             build_system_blocks,
         )
 
@@ -5060,7 +5283,10 @@ def _make_system_blocks_provider(
         # not rescan a long journal. A journal rewrite replaces its entries.
         if latest_user is not indexed_user:
             indexed_user = latest_user
-            task_id = _knowledge_task_id(transcript, indexed_user)
+            user_task_id = _knowledge_task_id(transcript, indexed_user)
+        peer_probe = getattr(provider, "peer_advice", None)
+        peer = cast("tuple[str, str] | None", peer_probe()) if callable(peer_probe) else None
+        task_id = peer[0] if peer is not None else user_task_id
         compaction_id = _latest_compaction_id(transcript)
         # BEFORE the freeze test, because this function is what decides whether
         # ``_select_knowledge_block`` is handed a QUERY at all: a frozen block means
@@ -5073,9 +5299,11 @@ def _make_system_blocks_provider(
             and hooks.frozen_task_id == task_id
             and hooks.frozen_compaction_id == compaction_id
         )
-        query = "" if unchanged else _latest_user_query(transcript)
+        query = "" if unchanged or peer is not None else _latest_user_query(transcript)
         if not unchanged:
-            hooks.image_routing_context = _image_routing_context(transcript)
+            hooks.image_routing_context = (
+                None if peer is not None else _image_routing_context(transcript)
+            )
         # Keep held/activatable tool inventory synced with live session tools so
         # eligibility gating sees the actual tool surface even before/without
         # ``set_knowledge_hooks``.
@@ -5089,6 +5317,7 @@ def _make_system_blocks_provider(
                 compaction_id=compaction_id,
                 cwd=cwd,
                 task_id=task_id,
+                peer_query=peer[1] if peer is not None else None,
             )
         except Exception:  # noqa: BLE001 — never break the turn
             knowledge_block = ""
@@ -5102,6 +5331,9 @@ def _make_system_blocks_provider(
         goal_status = goal_state.status if goal_state is not None else ""
         team_brief = goal_state.team_brief if goal_state is not None else ""
         agent_brief = goal_state.agent_brief if goal_state is not None else ""
+        coordinator = (
+            goal_state is not None and goal_state.agent_name.casefold() in COORDINATOR_ROLES
+        )
         run_brief = goal_state.run_brief if goal_state is not None else ""
         names = (
             variable_store.credential_names()
@@ -5157,6 +5389,7 @@ def _make_system_blocks_provider(
             goal_status,
             team_brief,
             agent_brief,
+            coordinator,
             run_brief,
             tuple(names),
             model_label,
@@ -5201,6 +5434,7 @@ def _make_system_blocks_provider(
             credentials=names,
             team_brief=team_brief,
             agent_brief=agent_brief,
+            coordinator=coordinator,
             run_brief=run_brief,
             model_label=model_label,
             # Read LIVE, at turn start. Absent a runtime probe this is ``None``
@@ -5235,6 +5469,7 @@ def _make_system_blocks_provider(
     setattr(provider, "session_notify_membership", True)
     # Asks the owning Session to install ``live_tools`` (see ``provider``).
     setattr(provider, "session_tool_membership", True)
+    setattr(provider, "session_peer_advice", True)
     # Asks the owning Session to install ``cos_display_name`` (see above).
     setattr(provider, "session_cos_identity", True)
     setattr(provider, "repo_guidance", repo_guidance)
@@ -5762,9 +5997,140 @@ def _store_maintenance_thread_main(
         # The launch pass is over: release anything awaiting it BEFORE the
         # sweeps below, which run for the life of the process.
         done_event.set()
+        compression_worker: threading.Thread | None = None
+        if not stop_event.is_set():
+            compression_worker = threading.Thread(
+                target=_run_compression_sweeps,
+                args=(config_manager, config_dir, live_dir, stop_event),
+                name="store-compression-sweeps",
+                daemon=True,
+            )
+            try:
+                compression_worker.start()
+            except RuntimeError:
+                compression_worker = None
+                logger.debug("compression sweep worker could not start", exc_info=True)
+        _run_storage_hygiene(config_dir, stop_event)
         _run_delegated_sweeps(config_manager, config_dir, live_dir, stop_event)
+        # When delegated retention is disabled, its loop returns immediately;
+        # continue running 6h attachment GC + hourly storage hygiene here.
+        _run_attachment_gc_sweeps(config_dir, live_dir, stop_event)
+        if compression_worker is not None and stop_event.is_set():
+            compression_worker.join(timeout=1.0)
     finally:
         done_event.set()
+
+
+def _run_storage_hygiene(config_dir: Path, stop_event: threading.Event) -> None:
+    """Run hourly auxiliary storage hygiene (caches, logs, browser, backups, DBs)."""
+    if stop_event.is_set():
+        return
+    try:
+        from local_operator.storage_hygiene import run_storage_hygiene
+
+        run_storage_hygiene(config_dir)
+    except Exception:  # noqa: BLE001 — housekeeping never fails a session
+        logger.debug("auxiliary storage hygiene failed", exc_info=True)
+
+
+def _run_attachment_gc_step(
+    config_dir: Path,
+    live_dir: Path | None,
+    stop_event: threading.Event,
+) -> bool:
+    """Run one locked, freshness-gated attachment GC pass; return whether backlog remains."""
+    if stop_event.is_set():
+        return False
+    try:
+        from local_operator.session.attachment_gc import run_attachment_gc_if_due
+
+        result = run_attachment_gc_if_due(
+            config_dir,
+            live_dir=live_dir,
+            should_stop=stop_event.is_set,
+        )
+        if result is None or not result.budget_exhausted:
+            return False
+        made_progress = (
+            result.blobs_examined > 0
+            or (
+                result.project_orphans_deleted
+                + result.project_images_transcoded
+                + result.project_text_compressed
+            )
+            > 0
+        )
+        return made_progress
+    except Exception:  # noqa: BLE001 — housekeeping never fails session start
+        logger.debug("attachment gc pass failed", exc_info=True)
+        return False
+
+
+def _run_attachment_gc_sweeps(
+    config_dir: Path,
+    live_dir: Path | None,
+    stop_event: threading.Event,
+) -> None:
+    """Recurring 6h attachment GC + hourly storage hygiene loop when delegated sweeps are off."""
+    if stop_event.is_set():
+        return
+    try:
+        from local_operator.session.attachment_gc import run_attachment_gc_sweeps
+
+        def _wait_with_hourly_hygiene(seconds: float) -> bool:
+            remaining = float(seconds)
+            while remaining > 3600.0 and not stop_event.is_set():
+                if stop_event.wait(3600.0):
+                    return True
+                remaining -= 3600.0
+                _run_storage_hygiene(config_dir, stop_event)
+            if stop_event.wait(max(0.0, remaining)):
+                return True
+            if seconds >= 3600.0:
+                _run_storage_hygiene(config_dir, stop_event)
+            return stop_event.is_set()
+
+        run_attachment_gc_sweeps(
+            config_dir,
+            live_dir=live_dir,
+            should_stop=stop_event.is_set,
+            wait=_wait_with_hourly_hygiene,
+        )
+    except Exception:  # noqa: BLE001 — housekeeping never fails session start
+        logger.debug("attachment gc sweeps failed", exc_info=True)
+
+
+def _run_compression_sweeps(
+    config_manager: ConfigManager,
+    config_dir: Path,
+    live_dir: Path | None,
+    stop_event: threading.Event,
+) -> None:
+    """Periodic hourly transcript-compression and roster-compaction sweeps.
+
+    Runs alongside :func:`_run_delegated_sweeps` sharing ``stop_event``, with its
+    own cross-process flock (``.compression-sweep.lock``) and freshness stamp
+    (1 h steady-state, 5 s drain resume while ``budget_exhausted=True``, 30 s
+    budget per pass). Never raises into session startup or runtime loops.
+    """
+    if stop_event.is_set():
+        return
+    try:
+        from local_operator.session.compression import (
+            live_policy_provider,
+            run_compression_sweeps,
+        )
+
+        run_compression_sweeps(
+            config_dir,
+            live_policy_provider(config_manager, config_dir),
+            live_dir=live_dir,
+            actor="periodic",
+            should_stop=stop_event.is_set,
+            wait=stop_event.wait,
+        )
+    except Exception:  # noqa: BLE001 — housekeeping never fails a session start
+        logger.debug("transcript compression sweeps failed", exc_info=True)
 
 
 def _run_delegated_sweeps(
@@ -5787,9 +6153,31 @@ def _run_delegated_sweeps(
         return
     try:
         from local_operator.session.delegated_retention import (
+            STEADY_SWEEP_S,
             live_policy_provider,
             run_sweeps,
         )
+
+        def _wait_with_housekeeping(seconds: float) -> bool:
+            if stop_event.is_set():
+                return True
+            if seconds >= STEADY_SWEEP_S:
+                # Piggyback hourly auxiliary storage hygiene + 6h attachment GC
+                # onto the steady-state wait so one maintenance thread serves all
+                # without spawning another.
+                _run_storage_hygiene(config_dir, stop_event)
+                needs_drain = _run_attachment_gc_step(config_dir, live_dir, stop_event)
+                if needs_drain and not stop_event.is_set():
+                    from local_operator.session.attachment_gc import DRAIN_RESUME_S
+
+                    remaining = float(seconds)
+                    while needs_drain and remaining > DRAIN_RESUME_S and not stop_event.is_set():
+                        if stop_event.wait(DRAIN_RESUME_S):
+                            return True
+                        remaining -= DRAIN_RESUME_S
+                        needs_drain = _run_attachment_gc_step(config_dir, live_dir, stop_event)
+                    return stop_event.wait(max(0.0, remaining))
+            return stop_event.wait(seconds)
 
         run_sweeps(
             config_dir,
@@ -5798,7 +6186,7 @@ def _run_delegated_sweeps(
             actor="startup",
             trigger="session-startup",
             should_stop=stop_event.is_set,
-            wait=stop_event.wait,
+            wait=_wait_with_housekeeping,
         )
     except Exception:  # noqa: BLE001 — housekeeping never fails session start
         logger.debug("delegated session sweeps failed", exc_info=True)
@@ -6105,6 +6493,11 @@ async def _prepare(
             # MODEL, not an effort, and the clamp makes it safe to keep the
             # configured level across that choice (design D3).
             reasoning_effort=effort_default,
+            # No per-launch pick means ``effort_default`` is the STANDING
+            # ``model_effort``, which yields to a route's sentinel seed (Radient
+            # ``auto``); a pick is honoured as chosen. See
+            # ``model.effort.resolve_configured_effort_in``.
+            reasoning_effort_is_default=not getattr(args, "birth_effort", None),
             **chat_kwargs,
         )
     )
@@ -6445,6 +6838,10 @@ async def _prepare(
         # Declared inventory omits ``jobs``: build ``bash`` without its
         # ``background`` parameter right from construction.
         tool_context.allow_background_jobs = False
+    if construction_tools is not None and "web_fetch" not in construction_tools:
+        # Declared inventory omits ``web_fetch``: disallow ``read <url>`` sugar
+        # on the construction context as well as per-turn contexts.
+        tool_context.allow_web_fetch = False
     # Filter the usual build order, not the declaration order (wire/cache
     # identity). An MCP-only declaration builds zero builtins, not defaults.
     # Pass include_intent only when opted out so tests patching create_tools
@@ -7266,26 +7663,36 @@ async def wire_mcp_into_session(
     # Once the manager exists, compaction-time reselection sees reloads. The
     # already frozen first-task block remains byte-stable until compaction.
     knowledge_hooks.mcp_catalogue = lambda query: render_mcp_catalogue(manager, query)
+
     # Same freshness, for the classification roster. ``_seed_mcp_routing`` fills
     # the names from the config before any connection work; the manager's own
     # list is the configured set as it stands NOW, so a reload between the two
     # cannot leave the catalogue naming a server the roster does not offer. The
     # roster's cache key includes these names, so the refresh is what rebuilds
     # it.
-    all_server_names = tuple(manager.get_all_server_names())
-    knowledge_hooks.mcp_server_names = all_server_names
-    get_server_cfg = getattr(manager, "get_server_config", None)
-    knowledge_hooks.deferred_mcp_server_names = tuple(
-        name
-        for name in all_server_names
-        if not bool(
-            getattr(
-                get_server_cfg(name) if callable(get_server_cfg) else None, "preload_tools", False
+    def refresh_catalogue_names() -> None:
+        # A native install can add a server name to a previously empty manager
+        # mid-turn. The live resolver sees it immediately; update future hints
+        # without reconnecting any transport or publishing extra schemas.
+        all_server_names = tuple(manager.get_all_server_names())
+        knowledge_hooks.mcp_server_names = all_server_names
+        get_server_cfg = getattr(manager, "get_server_config", None)
+        knowledge_hooks.deferred_mcp_server_names = tuple(
+            name
+            for name in all_server_names
+            if not bool(
+                getattr(
+                    get_server_cfg(name) if callable(get_server_cfg) else None,
+                    "preload_tools",
+                    False,
+                )
             )
         )
-    )
+
+    refresh_catalogue_names()
 
     def on_tools_changed(new_mcp_tools: list[AgentTool]) -> None:
+        refresh_catalogue_names()
         # Reconnects and tools/list_changed can replace AgentTool objects. Keep
         # the selected origins and swap in only their fresh schemas.
         # Preload FIRST, so a reconnect that brings a previously-deferred opted-in
@@ -7754,6 +8161,75 @@ def _warm_mcp_wiring_imports() -> None:
 _WARM_MCP_WIRING_IMPORTS_IMPL = _warm_mcp_wiring_imports
 
 
+def _normalize_config_completion_verification_mode(
+    raw_cv: Any,
+) -> Literal["off", "auto", "on"] | None:
+    """Normalize YAML 1.1 bools and string tokens for ``completion_verification``."""
+    if raw_cv is True:
+        return "on"
+    if raw_cv is False:
+        return "off"
+    if isinstance(raw_cv, str):
+        norm = raw_cv.strip().lower()
+        if norm == "off":
+            return "off"
+        if norm == "auto":
+            return "auto"
+        if norm == "on":
+            return "on"
+    return None
+
+
+def _config_completion_verification_strategy(
+    config_values: Any,
+) -> Literal["verified", "deterministic", "finisher", "critic"] | None:
+    """Resolve optional ``completion_verification_strategy`` from ``config.yml``."""
+    if not isinstance(config_values, Mapping):
+        return None
+    raw_strategy = config_values.get("completion_verification_strategy")
+    if isinstance(raw_strategy, str):
+        norm = raw_strategy.strip().lower()
+        if norm == "verified":
+            return "verified"
+        if norm == "deterministic":
+            return "deterministic"
+        if norm == "finisher":
+            return "finisher"
+        if norm == "critic":
+            return "critic"
+    return None
+
+
+def _config_completion_verification(
+    config_values: Any,
+) -> tuple[Literal["off", "auto", "on"], str | None] | None:
+    """Resolve optional ``completion_verification`` opt-in from ``config.yml``.
+
+    PyYAML implements YAML 1.1, which parses unquoted ``on`` / ``off`` scalars
+    as Python ``True`` / ``False``; normalize those back to ``"on"`` / ``"off"``
+    before validating against the supported mode literals.
+    """
+    if not isinstance(config_values, Mapping):
+        return None
+    mode = _normalize_config_completion_verification_mode(
+        config_values.get("completion_verification")
+    )
+    if mode is None:
+        # Allow users to configure ``completion_verification_effort`` in
+        # ``config.yml`` (e.g. for ``lop exec``) without explicitly overriding
+        # ``completion_verification`` mode.
+        if "completion_verification_effort" in config_values:
+            raw_effort = config_values.get("completion_verification_effort")
+            if isinstance(raw_effort, str) or raw_effort is None:
+                return "off", raw_effort
+        return None
+    raw_effort = config_values.get("completion_verification_effort", "adaptive")
+    effort: str | None = (
+        raw_effort if isinstance(raw_effort, str) or raw_effort is None else "adaptive"
+    )
+    return mode, effort
+
+
 async def create_session(
     args: argparse.Namespace,
     config_manager: ConfigManager,
@@ -7766,6 +8242,7 @@ async def create_session(
     defer_mcp_wiring: bool = False,
     mcp_publication_gate: "PublicationGate | None" = None,
     owner_prompt_consent: bool = False,
+    local_plugin_setup_host: bool = False,
     include_tool_intent: bool = True,
     include_resources_catalog: bool = True,
 ) -> "SessionProtocol":
@@ -7964,6 +8441,8 @@ async def create_session(
         # headless run, the runtime behind the TUI/desktop/phone) opt in; the
         # SDK keeps the ``no_seam`` refusal. See ``Session.__init__``.
         plan.session_kwargs["owner_prompt_consent"] = True
+    if local_plugin_setup_host:
+        plan.session_kwargs["local_plugin_setup_host"] = True
     try:
         session = Session(**plan.session_kwargs)
     except BaseException:
@@ -7995,6 +8474,35 @@ async def create_session(
     # anyway), and the preamble must be on the volatile tail before the first
     # frozen prefix is taken. See `apply_config_run_shape` for what it reads.
     apply_config_run_shape(session)
+
+    # Completion verification policy: for workspace sessions where config.yml
+    # does NOT explicitly override ``completion_verification``, default to
+    # Gen 16 deterministic gates (``mode="auto"``, ``strategy="deterministic"``).
+    # No-workspace sessions stay ``"off"``. The SDK applies its own policy;
+    # exec re-evaluates only the default after installing its final inventory.
+    config_values = getattr(config_manager.get_config(), "values", None)
+    cv_opt_in = _config_completion_verification(config_values)
+    cv_strategy = _config_completion_verification_strategy(config_values) or "deterministic"
+    explicit_cv_mode = (
+        _normalize_config_completion_verification_mode(config_values.get("completion_verification"))
+        if isinstance(config_values, Mapping)
+        else None
+    )
+    # The effective mode alone cannot distinguish YAML `off` from a default
+    # (including an effort-only config). Carry the normalized choice to exec.
+    setattr(session, "_configured_completion_verification", explicit_cv_mode)
+    if cv_opt_in is not None and explicit_cv_mode is not None:
+        cv_mode, cv_effort = cv_opt_in
+        session.set_completion_verification(cv_mode, effort=cv_effort, strategy=cv_strategy)
+    else:
+        default_cv_mode: Literal["off", "auto"] = "auto" if session.has_workspace_tools() else "off"
+        if cv_opt_in is not None:
+            _, cv_effort = cv_opt_in
+            session.set_completion_verification(
+                default_cv_mode, effort=cv_effort, strategy=cv_strategy
+            )
+        else:
+            session.set_completion_verification(default_cv_mode, strategy=cv_strategy)
 
     # Auth seam (CL-08): the AuthStore's SQLite connection is owned by this
     # session; fold its close into dispose so every front end releases the
@@ -8081,11 +8589,11 @@ async def create_session(
             # 10.4 s while publication gained 1.5 s). Warming the same chain in a
             # worker thread is what makes the saving reach the user. Skip the
             # thread hop altogether when every module is already resident.
-            if _warm_mcp_wiring_imports is not _WARM_MCP_WIRING_IMPORTS_IMPL or any(
-                name not in sys.modules for name in _MCP_WIRING_IMPORTS
-            ):
-                await asyncio.to_thread(_warm_mcp_wiring_imports)
             try:
+                if _warm_mcp_wiring_imports is not _WARM_MCP_WIRING_IMPORTS_IMPL or any(
+                    name not in sys.modules for name in _MCP_WIRING_IMPORTS
+                ):
+                    await asyncio.to_thread(_warm_mcp_wiring_imports)
                 manager = await wire_mcp_into_session(
                     session,
                     list(plan.session_kwargs["tools"]),
@@ -8105,6 +8613,8 @@ async def create_session(
                 logger.warning("background MCP wiring failed", exc_info=True)
 
         wiring_task = asyncio.get_running_loop().create_task(_wire_mcp_background())
+        if local_plugin_setup_host:
+            session.native_plugin_mcp_wiring = wiring_task
         # Dispose-during-wiring cancels the task. Folded as a hook rather than
         # tracking the task on the Session: every front end already calls
         # ``session.dispose()`` once, so this is the one place teardown can

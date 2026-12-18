@@ -60,7 +60,7 @@ conversations besides hers AND the greeting still owed".
 
 **With no provider configured** — she still has a view. `/aida` opens it with
 the provider cue as a system block, and sends are refused with the same cue
-(`/login openai to get started — no provider configured (/provider lists all)`)
+(`Connect an AI account first: type /login radient`)
 instead of a session-starting promise. Connecting a provider afterwards runs
 the same first-run routing.
 

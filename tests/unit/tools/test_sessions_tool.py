@@ -233,6 +233,102 @@ def test_a_launcher_context_builds_it() -> None:
     assert tool.call_interruptible is builtin._sessions_interruptible
 
 
+@pytest.mark.asyncio
+async def test_session_controls_are_only_offered_and_callable_when_held(root: Path) -> None:
+    control = AsyncMock()
+    assert build_sessions_tool(ToolContext(session_control=control)) is None
+    held = _context(root, session_control=control)
+    plain = _context(root)
+    # Alternate builds: pruning the schema for one context must not mutate another.
+    for context, enabled in ((plain, False), (held, True), (plain, False)):
+        (tool,) = create_tools(context, ["sessions"])
+        fields = tool.parameters["properties"]
+        result = await tool.execute("h", {"op": "help"}, None, None, context)
+        assert not result.is_error and result.text == render_sessions_reference(tool)
+        assert len(result.text.encode()) <= 8 * 1024
+        for op in ("goal", "loop"):
+            assert (op in fields["op"]["enum"]) is enabled
+            assert (op in fields["prompt"]["description"]) is enabled
+            assert (op in tool.description) is enabled
+            assert (f"`{op}` —" in result.text) is enabled
+            if not enabled:
+                denied = await tool.execute("x", {"op": op, "prompt": "go"}, None, None, context)
+                assert denied.is_error and "The ops are" in denied.text
+        for name in ("iterations", "stop"):
+            assert (name in fields) is enabled
+    control.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("args", "action", "summary"),
+    [
+        ({"op": "goal"}, "status", "goal · status"),
+        ({"op": "goal", "prompt": "Fix\n export ✓"}, "set", "goal · set · Fix export ✓"),
+        ({"op": "loop"}, "status", "loop · status"),
+        ({"op": "loop", "prompt": "--stop"}, "start", "loop · start · --stop"),
+        ({"op": "loop", "prompt": "123"}, "start", "loop · start · 123"),
+        ({"op": "loop", "iterations": 3}, "start", "loop · start · ×3"),
+        ({"op": "loop", "stop": True}, "stop", "loop · stop"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_session_control_dispatch_preserves_literal_intent_and_receipt(
+    root: Path, args: dict[str, Any], action: str, summary: str
+) -> None:
+    receipt = {"status": "accepted", "revision": 7}
+    control = AsyncMock(return_value=receipt)
+    context = _context(root, session_control=control)
+    (tool,) = create_tools(context, ["sessions"])
+    assert _sessions_tier(args) == ("read" if action == "status" else "write")
+    assert builtin._sessions_interruptible(args) is (action == "status")
+    assert _describe_sessions_approval(args, ".") == summary
+    result = await tool.execute("self", args, None, None, context)
+    control.assert_awaited_once_with(
+        args["op"], action, prompt=args.get("prompt"), iterations=args.get("iterations")
+    )
+    assert not result.is_error and result.details == receipt and json.loads(result.text) == receipt
+
+
+@pytest.mark.asyncio
+async def test_session_controls_refuse_mixed_empty_and_cross_session_inputs(root: Path) -> None:
+    control = AsyncMock(side_effect=ValueError("Set a standing goal first"))
+    context = _context(root, session_control=control)
+    for op in ("goal", "loop"):
+        for extra in (
+            {"target": "other"},
+            {"session": None},
+            {"pid": 12},
+            {"peer": "device"},
+            {"prompt": " \n"},
+            {"prompt": None},
+            {"force": False},
+            {"unknown": True},
+            {"prompt": "draft", "iterations": 3},
+            {"prompt": "draft", "stop": True},
+        ):
+            args = {"op": op, **extra}
+            assert (await execute_sessions("x", args, context=context)).is_error, args
+    for extra in (
+        {"stop": False},
+        {"stop": 1},
+        {"stop": "true"},
+        {"stop": True, "iterations": 2},
+        *(
+            {"iterations": value}
+            for value in (None, 0, -1, True, 1.0, "3", builtin.MAX_LOOP_ITERATIONS + 1)
+        ),
+    ):
+        args = {"op": "loop", **extra}
+        assert (await execute_sessions("x", args, context=context)).is_error, args
+    for op in ("goal", "list", "stop"):
+        for field in ({"iterations": 1}, {"stop": True}):
+            assert (await execute_sessions("x", {"op": op, **field}, context=context)).is_error
+    control.assert_not_awaited()
+    refused = await execute_sessions("x", {"op": "loop", "iterations": 1}, context=context)
+    assert refused.is_error and refused.text == "Set a standing goal first"
+    control.assert_awaited_once()
+
+
 def test_default_set_drops_sessions_without_a_launcher_and_appends_it_with_one() -> None:
     without = [tool.name for tool in create_tools(ToolContext(cwd="."))]
     assert "sessions" not in without
@@ -1280,7 +1376,15 @@ def test_schema_budget_is_measured_with_the_repos_own_ruler() -> None:
     # change of meaning: 1379 measured with this test's own ruler, pinned at
     # 1380, one-token headroom. What a cursor is and when it is refused lives
     # in op='help' and in the footer that mints it.
-    assert count_text_tokens(params) <= 1380
+    # RE-MEASURED for the peek search continuation (``scan_before``, #5064
+    # review F3): one optional string whose clause is the five words naming the
+    # value to paste ("peek: query's next_scan_before (search older).") — 1379
+    # -> 1428 measured with this test's own ruler (+49, almost all the
+    # name/title/anyOf/null/default plumbing every optional string pays; a
+    # longer first clause measured 1429). Pinned at 1429, one-token headroom.
+    # Its rules (needs `query`, a verbatim cursor) live in the validator's
+    # refusals and the miss sentence that mints the value.
+    assert count_text_tokens(params) <= 1429
     assert count_text_tokens(_SESSIONS_TOOL_DESCRIPTION) <= 273
 
 
@@ -2079,15 +2183,15 @@ def test_the_reference_is_deterministic_bounded_and_never_raises(
     """The renderer contract the audit lane's ``read tool://sessions`` serves:
     same bytes on every call, bounded, and a fallback instead of a raise."""
 
-    first = render_sessions_reference()
-    assert first == render_sessions_reference()
-    assert len(first) <= 8 * 1024, "the shared reference must stay under its 8 KiB cap"
+    first = render_sessions_reference(controls=True)
+    assert first == render_sessions_reference(controls=True)
+    assert len(first.encode()) <= 8 * 1024, "the shared reference must stay under its 8 KiB cap"
     for op in _SESSIONS_OP_FIELDS:
         assert f"`{op}` —" in first
 
     import local_operator.tools.builtin as builtin
 
-    def boom() -> str:
+    def boom(*, controls: bool) -> str:
         raise RuntimeError("boom")
 
     monkeypatch.setattr(builtin, "_sessions_reference_body", boom)
@@ -5280,8 +5384,14 @@ async def test_a_stored_remote_rows_team_state_reads_as_the_last_run(
 
 
 @pytest.mark.asyncio
-async def test_a_local_rows_team_text_ignores_the_team_state_record(root: Path) -> None:
-    """Local rows are unaffected: this slice reports what an OWNER said remotely."""
+async def test_a_local_rows_team_text_reports_its_own_team_state_record(root: Path) -> None:
+    """A local row reads its own runtime's record, as the relay does for a peer.
+
+    Until the local-row fix this pinned the opposite (local rows ignored the
+    record), which let a detached session list itself as plain ``team: lopdev``
+    while the Mac showed ``(detached)``. The full rule matrix lives in
+    ``test_sessions_local_team_attachment.py``.
+    """
     from local_operator.resume import write_session_attachment, write_team_state
 
     directory = _session(root, "aaaa33334444", "local detached")
@@ -5292,8 +5402,8 @@ async def test_a_local_rows_team_text_ignores_the_team_state_record(root: Path) 
     )
     assert not listed.is_error, listed.text
     line = next(line for line in listed.text.splitlines() if "aaaa33334444" in line)
-    assert "team: lopdev" in line and "attached" not in line, listed.text
-    assert "team_attachment" not in (listed.details or {})
+    assert "team: lopdev (detached at last run)" in line, listed.text
+    assert (listed.details or {})["team_attachment"] == {"aaaa33334444": "detached"}
 
 
 @pytest.mark.asyncio
@@ -5824,3 +5934,58 @@ async def test_a_mesh_peek_served_from_the_journal_after_a_display_size_verdict_
     details = result.details or {}
     assert details["display_fallback"] == "display_too_large"
     assert details["steps_shown"] == 2 and details["mode"] == "tail"
+
+
+@pytest.mark.asyncio
+async def test_peek_search_budget_miss_says_older_rows_exist_and_continues(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#5064 review: the LOCAL search's budget miss sent ``has_older: false``
+    though it stopped on its byte budget. It now says older rows exist and
+    returns the cursor that continues the same query further back."""
+    from local_operator.session import peek as peek_module
+
+    monkeypatch.setattr(peek_module, "_PEEK_SCAN_BYTES", 64 * 1024)
+    _, ids, _ = _big_journal(
+        root, "abab12121212", rows=400, pad=900, needle="needle-old", needle_row=3
+    )
+    case: dict[str, Any] = {"op": "peek", "session": "abab12121212", "query": "needle-old"}
+    calls = 0
+    while True:
+        calls += 1
+        result = await _peek(root, case)
+        assert not result.is_error, result.text
+        details = result.details or {}
+        if details.get("match_id"):
+            break
+        assert details["has_older"] is True
+        cursor = details["next_scan_before"]
+        assert f"scan_before={cursor}" in result.text
+        case = {**case, "scan_before": cursor}
+        assert calls < 20, "the walk never reached the needle"
+    assert details["match_id"] == ids[2]
+    # ~360 KB at 64 KiB per call: six continued calls, no rescans.
+    assert 5 <= calls <= 7
+
+    # The whole transcript searched: a miss there has nothing older.
+    monkeypatch.setattr(peek_module, "_PEEK_SCAN_BYTES", 16 << 20)
+    whole = await _peek(root, {"op": "peek", "session": "abab12121212", "query": "absent"})
+    assert (whole.details or {})["has_older"] is False
+    assert "next_scan_before" not in (whole.details or {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("extra", "words"),
+    [
+        ({"scan_before": "10:0123456789ab"}, "needs `query`"),
+        ({"scan_before": "10:0123456789ab", "head": 2}, "needs `query`"),
+        ({"scan_before": "ten", "query": "x"}, "cursor"),
+    ],
+)
+async def test_peek_scan_before_is_valid_only_with_a_query(
+    root: Path, extra: dict[str, Any], words: str
+) -> None:
+    _big_journal(root, "cdcd12121212", rows=5, pad=10)
+    result = await _peek(root, {"op": "peek", "session": "cdcd12121212", **extra})
+    assert result.is_error and words in result.text, result.text

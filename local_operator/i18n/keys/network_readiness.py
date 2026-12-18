@@ -9,5 +9,93 @@ from __future__ import annotations
 from ..messages import Msg
 
 
+def mcp_ref_other_network_remedy(*, peer: str, refs: str, owner: str) -> Msg:
+    return Msg(
+        "network.readiness.mcp.ref_other_network_remedy",
+        {"peer": peer, "refs": refs, "owner": owner},
+    )
+
+
+def mcp_ref_refused(*, peer: str, refs: str, server: str, owner: str, when: str) -> Msg:
+    return Msg(
+        "network.readiness.mcp.ref_refused",
+        {"peer": peer, "refs": refs, "server": server, "owner": owner, "when": when},
+    )
+
+
+def mcp_ref_refused_other_network(
+    *,
+    peer: str,
+    refs: str,
+    server: str,
+    owner: str,
+    when: str,
+) -> Msg:
+    return Msg(
+        "network.readiness.mcp.ref_refused_other_network",
+        {"peer": peer, "refs": refs, "server": server, "owner": owner, "when": when},
+    )
+
+
+def mcp_ref_refused_other_network_undated(*, peer: str, refs: str, server: str, owner: str) -> Msg:
+    return Msg(
+        "network.readiness.mcp.ref_refused_other_network_undated",
+        {"peer": peer, "refs": refs, "server": server, "owner": owner},
+    )
+
+
+def mcp_ref_refused_remedy(*, owner: str, refs: str, peer: str) -> Msg:
+    return Msg(
+        "network.readiness.mcp.ref_refused_remedy",
+        {"owner": owner, "refs": refs, "peer": peer},
+    )
+
+
+def mcp_ref_refused_stale(*, peer: str, refs: str, server: str, owner: str, when: str) -> Msg:
+    return Msg(
+        "network.readiness.mcp.ref_refused_stale",
+        {"peer": peer, "refs": refs, "server": server, "owner": owner, "when": when},
+    )
+
+
+def mcp_ref_refused_undated(*, peer: str, refs: str, server: str, owner: str) -> Msg:
+    return Msg(
+        "network.readiness.mcp.ref_refused_undated",
+        {"peer": peer, "refs": refs, "server": server, "owner": owner},
+    )
+
+
+def mcp_ref_retry_remedy(*, peer: str) -> Msg:
+    return Msg("network.readiness.mcp.ref_retry_remedy", {"peer": peer})
+
+
+def mcp_references_accepted(*, server: str, peer: str, refs: str, owner: str, when: str) -> Msg:
+    return Msg(
+        "network.readiness.mcp.references_accepted",
+        {"server": server, "peer": peer, "refs": refs, "owner": owner, "when": when},
+    )
+
+
+def mcp_references_accepted_stale(
+    *,
+    server: str,
+    peer: str,
+    refs: str,
+    owner: str,
+    when: str,
+) -> Msg:
+    return Msg(
+        "network.readiness.mcp.references_accepted_stale",
+        {"server": server, "peer": peer, "refs": refs, "owner": owner, "when": when},
+    )
+
+
+def mcp_references_accepted_undated(*, server: str, peer: str, refs: str, owner: str) -> Msg:
+    return Msg(
+        "network.readiness.mcp.references_accepted_undated",
+        {"server": server, "peer": peer, "refs": refs, "owner": owner},
+    )
+
+
 def mcp_references_present(*, server: str, peer: str) -> Msg:
     return Msg("network.readiness.mcp.references_present", {"server": server, "peer": peer})

@@ -2232,23 +2232,61 @@ def test_heavy_run_goes_outside_run_bounded_and_carries_the_budget(
     launched, out, err = _main_run(tree, monkeypatch, capsys, inherited="3926")
     argv = launched[0]
     assert argv[:5] == [str(lop), "services", "heavy", "run", "--"]
-    at = _bounded_at(argv)
-    assert Path(argv[5]).name == "env" and at == 9, argv
-    plugin_dir = str(affected_tests.PLUGIN_DIR)
-    assert argv[6:8] == [
-        f"PYTHONPATH={plugin_dir}{os.pathsep}{tree}",
-        f"PYTHONUSERBASE={tree / 'userbase'}",
-    ]
-    assert argv[at + 1] == "--contract=command-status"
+    # run_bounded (its interpreter, then the script) comes straight after
+    # heavy run's `--`: the scope runs run_bounded, not a wrapper.
+    assert _bounded_at(argv) == 6, argv
+    assert argv[7] == "--contract=command-status"
     lop_env = _FakePopen.envs[0]
     assert "PYTHONPATH" not in lop_env and "PYTHONUSERBASE" not in lop_env
     assert _after(argv, "--memory-mb") == "3926"
     assert _width(argv) == "2"  # (3926 - 500) // 1500
-    # run_bounded's own `--` still separates pytest from the guard.
+    # run_bounded's own `--` still separates the payload from the guard, and
+    # the payload gets the scrubbed variables back right after it (m2).
+    payload = argv[argv.index("--timeout") + 3 :]
     assert argv[argv.index("--timeout") + 2] == "--"
+    plugin_dir = str(affected_tests.PLUGIN_DIR)
+    assert Path(payload[0]).name == "env" and payload[1:3] == [
+        f"PYTHONPATH={plugin_dir}{os.pathsep}{tree}",
+        f"PYTHONUSERBASE={tree / 'userbase'}",
+    ], payload
+    # ...then pytest_command's own `env -u NO_COLOR …` and the same interpreter.
+    assert payload[3] == "env" and payload[payload.index("-m") - 1] == argv[5], payload
     assert _FakePopen.kwargs_seen[0]["pass_fds"] == ()
     line = f"under `lop services heavy run` ({lop}): takes the node's heavy-job slot"
     assert line in err and f"- {line}" in out
+
+
+def test_a_wrapped_run_keeps_run_bounded_the_scopes_program(
+    tree: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """M2 (review round 2): a real run always sets PYTHONPATH (record_env), so
+    the `env VAR=value` hop handing it back to the payload used to sit IN
+    FRONT of run_bounded: the scope's program was `env`, a wrapper heavy_scope
+    gives no headroom, and `--run` lost the guard's headroom (a 300 MiB budget
+    got MemoryMax 300, the kernel OOM'd before the guard could act). The argv
+    main() really launches, read the way heavy run reads it, must resolve to
+    run_bounded's headroom; the payload must still carry PYTHONPATH."""
+    from local_operator import heavy_scope
+
+    lop = _fake_lop(tree / "bin")
+    _wrap_with(monkeypatch, lop)
+    monkeypatch.setenv("PYTHONPATH", str(tree))
+    launched, _, _ = _main_run(tree, monkeypatch, capsys, "--memory-mb", "300")
+    heavy_prefix = [str(lop), "services", "heavy", "run", "--"]
+    assert launched[0][:5] == heavy_prefix
+    scope_argv = launched[0][5:]  # what `heavy run` runs in its scope
+    monkeypatch.setattr(heavy_scope, "_host_total_mb", lambda: 32768)
+    limits = heavy_scope.resolve_limits(scope_argv, _FakePopen.envs[0], cwd=str(tree))
+    assert (limits.memory_max_mb, limits.memory_budget_mb) == (812, 300), scope_argv
+    assert limits.memory_source in ("run_bounded", "run_bounded+inherited")
+    # argv[0] is the interpreter that runs run_bounded, its first argument the script.
+    assert Path(scope_argv[1]).name == "run_bounded.py"
+    assert heavy_scope.heavy_lease._PYTHON.fullmatch(Path(scope_argv[0]).name), scope_argv
+    payload = scope_argv[scope_argv.index("--") + 1 :]
+    assert Path(payload[0]).name == "env"
+    assert f"PYTHONPATH={affected_tests.PLUGIN_DIR}{os.pathsep}{tree}" in payload[1:3], payload
+    # ...and the payload's pytest runs under that same interpreter.
+    assert payload[payload.index("-m") - 1] == scope_argv[0], payload
 
 
 def test_dry_run_lists_the_wrapped_command(
@@ -2542,8 +2580,11 @@ def test_cli_runs_under_a_fake_lop_on_path_with_the_inherited_fd(tmp_path: Path)
     assert [c["argv"] for c in calls[:1]] == [["services", "heavy", "run", "--help"]]
     run = calls[1]["argv"]
     assert run[:4] == ["services", "heavy", "run", "--"]
-    assert Path(run[4]).name == "env"
-    assert f"PYTHONPATH={affected_tests.PLUGIN_DIR}{os.pathsep}{root}" in run[: _bounded_at(run)]
+    # run_bounded is the scope's program; the payload gets PYTHONPATH after its `--`.
+    assert _bounded_at(run) == 5
+    payload = run[run.index("--timeout") + 3 :]
+    assert Path(payload[0]).name == "env"
+    assert f"PYTHONPATH={affected_tests.PLUGIN_DIR}{os.pathsep}{root}" in payload[1:]
     assert _after(run, "--memory-mb") == "1024"
     assert calls[1]["lease_fd_open"] is True
     # Neither the probe nor the run's `lop` saw the worktree's PYTHONPATH.
@@ -2641,15 +2682,18 @@ def test_lop_never_inherits_interpreter_injection_but_the_payload_does() -> None
         affected_tests.NO_NOTIFICATIONS_ENV: affected_tests.NO_NOTIFICATIONS_VALUE,
     }
     wrapped = affected_tests.HeavyPlan(line="x", prefix=("lop", "services", "heavy", "run", "--"))
-    prefix, launch_env = affected_tests.launch_argv(wrapped, env)
-    assert prefix[:5] == list(wrapped.prefix) and Path(prefix[5]).name == "env"
-    assert prefix[6:] == ["PYTHONPATH=/wt", "PYTHONHOME=/h"]
+    prefix, restore, launch_env = affected_tests.launch_argv(wrapped, env)
+    # heavy run's argv alone goes before run_bounded; the `env` hop is the
+    # payload's, after run_bounded's `--` (see bounded_command).
+    assert prefix == list(wrapped.prefix)
+    assert Path(restore[0]).name == "env"
+    assert restore[1:] == ["PYTHONPATH=/wt", "PYTHONHOME=/h"]
     assert launch_env == affected_tests.lop_env(env)
     # Nothing to hand back: no `env` hop at all.
-    assert affected_tests.launch_argv(wrapped, {"PATH": "/bin"})[0] == list(wrapped.prefix)
+    assert affected_tests.launch_argv(wrapped, {"PATH": "/bin"})[:2] == (list(wrapped.prefix), [])
     # Not wrapped: the payload is the direct child and keeps everything.
     plain = affected_tests.HeavyPlan(line="x")
-    assert affected_tests.launch_argv(plain, env) == ([], env)
+    assert affected_tests.launch_argv(plain, env) == ([], [], env)
 
 
 def test_lop_env_always_gates_notifications_with_the_products_switch() -> None:
@@ -2667,7 +2711,7 @@ def test_lop_env_always_gates_notifications_with_the_products_switch() -> None:
         built = affected_tests.lop_env({"PATH": "/bin", **inherited})
         assert built[ENV_DISABLE] == ENV_DISABLE_VALUE, inherited
     wrapped = affected_tests.HeavyPlan(line="x", prefix=("lop", "services", "heavy", "run", "--"))
-    assert affected_tests.launch_argv(wrapped, {"PATH": "/bin"})[1][ENV_DISABLE] == "1"
+    assert affected_tests.launch_argv(wrapped, {"PATH": "/bin"}).env[ENV_DISABLE] == "1"
 
 
 def test_the_heavy_cli_probe_runs_gated_and_without_the_callers_pythonpath(

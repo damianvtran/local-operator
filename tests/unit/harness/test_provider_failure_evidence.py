@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import socket
 from collections.abc import AsyncIterator, Callable
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import pytest
@@ -23,15 +23,22 @@ from local_operator.harness.loop import AgentLoop, LoopContext
 from local_operator.harness.types import (
     AbortSignal,
     AgentEndEvent,
+    AgentTool,
     ChatRequest,
     LoopConfig,
     Message,
     ProviderTurnStartEvent,
+    ToolResult,
 )
+from local_operator.i18n.keys import providers_meta_model_api as meta_messages
+from local_operator.i18n.messages import render_resolved
 from local_operator.model.configure import build_model_spec
 from local_operator.providers.clients import client_for_spec
-from local_operator.providers.failover import stream_with_failover
-from local_operator.providers.failure_evidence import transport_phase_of
+from local_operator.providers.failover import ProviderError, stream_with_failover
+from local_operator.providers.failure_evidence import (
+    provider_failure_record,
+    transport_phase_of,
+)
 
 KEY = "LLM_1000000000000000_fixture_payg_key"
 MODEL_ID = "muse-ember-1.1"
@@ -64,11 +71,15 @@ async def _run(
     key: str = KEY,
     signal: AbortSignal | None = None,
     graceful_cancel_requested: Callable[[], bool] | None = None,
+    prompt: str = "Reply OK.",
+    spec_update: dict[str, Any] | None = None,
 ) -> tuple[AgentEndEvent, list[Any]]:
     """One real turn (``meta/muse-ember-1.1`` by default); retries off unless ``retry`` says."""
     spec = build_model_spec(provider, model_id)
     if base_url is not None:
         spec = spec.model_copy(update={"base_url": base_url})
+    if spec_update:
+        spec = spec.model_copy(update=spec_update)
     transport = httpx.MockTransport(handler) if handler is not None else None
     http = httpx.AsyncClient(transport=transport) if transport is not None else None
 
@@ -94,7 +105,7 @@ async def _run(
     events: list[Any] = []
     try:
         async for event in AgentLoop().run(
-            [Message.user("Reply OK.")], LoopContext(tools=[]), config, signal
+            [Message.user(prompt)], LoopContext(tools=[]), config, signal
         ):
             events.append(event)
     finally:
@@ -145,6 +156,59 @@ async def test_429_with_retry_after_is_a_typed_pre_acceptance_quota_refusal():
     # Typed fields only: no provider prose (or the echoed key) in the record.
     assert KEY not in json.dumps(record)
     assert not any(isinstance(event, ProviderTurnStartEvent) for event in events)
+    # A real 429 still renders as Meta's rate limit, never as a rejected request.
+    assert render_resolved(meta_messages.inference_rate_limited()) in end.error
+    assert render_resolved(meta_messages.inference_request_rejected()) not in end.error
+
+
+#: What Meta Model API answered in the Minerva benchmark on v0.118.43: HTTP 400
+#: ``invalid_request_error`` whose message ECHOES the rejected tool schema. A
+#: tool enum value (``insufficient_evidence``) matched the weak quota marker, so
+#: the schema defect rendered as "rate limit reached ... (HTTP 429)".
+_SCHEMA_ECHO = (
+    "Invalid JSON schema for function 'grade_claim': {'type': 'object', 'properties': "
+    "{'verdict': {'type': 'string', 'enum': ['supported', 'refuted', "
+    "'insufficient_evidence']}, 'citations': {'type': 'array', 'items': None}}}: "
+    "None is not of type 'array'"
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "echo",
+    [
+        pytest.param(_SCHEMA_ECHO, id="insufficient-enum-echo"),
+        pytest.param("Unknown enum 'over_quota' in tools[0].parameters", id="quota-echo"),
+        pytest.param("Invalid tool 'check_rate_limit': rate limit is not a type", id="rate-echo"),
+        pytest.param("tools[1].name 'usage_report' is invalid", id="usage-echo"),
+    ],
+)
+async def test_a_400_whose_body_echoes_quota_words_is_a_request_rejection(echo: str):
+    """Status and structured type decide the kind; the echoed body never does."""
+    sent: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return _error_response(
+            400, {"type": "invalid_request_error", "message": echo, "param": "tools"}
+        )
+
+    end, _ = await _run(handle)
+    assert len(sent) == 1
+    record = _dumped(end)["provider_failure"]
+    assert (record["status"], record["kind"], record["error_type"]) == (
+        400,
+        "request",
+        "invalid_request_error",
+    )
+    assert (record["request_sent"], record["accepted"]) == (True, False)
+    assert "retry_after_ms" not in record
+    error = end.error
+    assert error
+    assert render_resolved(meta_messages.inference_request_rejected()) in error
+    assert render_resolved(meta_messages.inference_rate_limited()) not in error
+    # The provider body (which echoes the request) is never surfaced.
+    assert echo not in error
 
 
 @pytest.mark.asyncio
@@ -252,6 +316,154 @@ async def test_a_local_refusal_before_dispatch_was_never_sent_or_accepted():
     record = _dumped(end)["provider_failure"]
     assert (record["request_sent"], record["accepted"]) == (False, False)
     # The 401 on the error is the harness's own, not one Meta sent.
+    assert "status" not in record
+    assert record["transport_phase"] == ""
+
+
+def _never_called(sent: list[httpx.Request]) -> Callable[[httpx.Request], httpx.Response]:
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(500)
+
+    return handle
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "model_id"), [("meta", MODEL_ID), ("deepseek", "deepseek-flash")]
+)
+async def test_a_prompt_too_large_for_the_window_is_refused_locally_and_never_sent(
+    provider: str, model_id: str
+):
+    """Release review O-1 (PR #5041): the context-window refusal never left the machine.
+
+    ``_effective_max_tokens`` refuses a prompt that leaves no room for a reply
+    while the body is being built, so no request exists. The record said
+    ``request_sent: true`` because the refusal carried the constructor's default;
+    it must read never sent, never accepted, no HTTP status, no socket phase.
+    """
+    sent: list[httpx.Request] = []
+    end, events = await _run(
+        _never_called(sent),
+        provider=provider,
+        model_id=model_id,
+        prompt="word " * 8000,
+        spec_update={"context_window": 4096},
+    )
+    assert sent == []
+    assert end.error
+    record = _dumped(end)["provider_failure"]
+    assert (record["provider"], record["model_id"], record["kind"]) == (
+        provider,
+        model_id,
+        "request",
+    )
+    assert (record["request_sent"], record["accepted"]) == (False, False)
+    assert "status" not in record
+    assert record["transport_phase"] == ""
+    assert not any(isinstance(event, ProviderTurnStartEvent) for event in events)
+
+
+async def _walk_record(
+    request: ChatRequest, *, key: str = KEY
+) -> tuple[dict[str, Any], list[httpx.Request], str]:
+    """Drive ONE request through the real failover walk; the record its error yields."""
+    sent: list[httpx.Request] = []
+    http = httpx.AsyncClient(transport=httpx.MockTransport(_never_called(sent)))
+
+    async def client_for(model: Any) -> Any:
+        return client_for_spec(model, http_client=http)
+
+    try:
+        with pytest.raises(ProviderError) as caught:
+            async for _event in stream_with_failover(
+                request, _OneKeyAuth(key), {"retry": {"enabled": False}}, client_for
+            ):
+                pass
+    finally:
+        await http.aclose()
+    record = provider_failure_record(caught.value)
+    assert record is not None
+    return json.loads(record.model_dump_json()), sent, str(caught.value)
+
+
+async def _no_op(*_args: Any) -> ToolResult:
+    raise AssertionError("a refused request never runs a tool")
+
+
+_TOOL = AgentTool(
+    name="lookup", description="lookup", parameters={"type": "object"}, execute=_no_op
+)
+
+
+def _request(
+    base: str,
+    model_id: str,
+    *,
+    tool_choice: Literal["auto", "none", "required"] = "required",
+    **update: Any,
+) -> ChatRequest:
+    """``base``'s spec for ``model_id``; ``update`` may re-point it (``provider=``)."""
+    spec = build_model_spec(base, model_id)
+    if update:
+        spec = spec.model_copy(update=update)
+    return ChatRequest(
+        model=spec, messages=[Message.user("Reply OK.")], tools=[_TOOL], tool_choice=tool_choice
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_for", "refusal"),
+    [
+        # Meta's dialect: required tool choice is refused while building the body.
+        pytest.param(
+            lambda: _request("meta", MODEL_ID),
+            "supports automatic tool selection only",
+            id="meta-tool-choice-required",
+        ),
+        # Muse Code without an ``LLM|`` key: refused while building headers. The
+        # tool choice is ``auto`` so the body (built first) is not refused before
+        # the headers are; the Muse wrapper re-words the 401 as a failed request.
+        pytest.param(
+            lambda: _request("meta-muse", "muse-spark-1.3", tool_choice="auto"),
+            "Unofficial Muse Code request failed (HTTP 401)",
+            id="meta-muse-key-unavailable",
+        ),
+        # OpenAI-compatible body: required tools on a model without tool support.
+        pytest.param(
+            lambda: _request("deepseek", "deepseek-flash", supports_tools=False),
+            "does not support required tool use",
+            id="chat-completions-required-tools-unsupported",
+        ),
+        # Ollama rejects tool_choice, so a required one is refused locally. The
+        # spec keeps Ollama's own (preset) endpoint, so the endpoint check passes.
+        pytest.param(
+            lambda: _request("ollama", "qwen3:8b"),
+            "Ollama does not support required tool choice",
+            id="ollama-required-tool-choice",
+        ),
+        # A local server whose endpoint no longer matches the configured one.
+        pytest.param(
+            lambda: _request("ollama", "qwen3:8b", base_url="http://127.0.0.1:9/v1"),
+            "Server endpoint changed",
+            id="local-server-endpoint-changed",
+        ),
+    ],
+)
+async def test_every_local_refusal_before_dispatch_reports_never_sent(
+    request_for: Callable[[], ChatRequest], refusal: str
+):
+    """The O-1 audit: each pre-dispatch refusal a client raises carries ``request_sent=False``.
+
+    Each one fabricates an HTTP-looking status (400/401) for its own refusal; the
+    record must not publish it as a status anyone received. ``refusal`` pins
+    WHICH refusal fired, so a case cannot pass on an earlier one (review m-1).
+    """
+    record, sent, error = await _walk_record(request_for())
+    assert refusal in error
+    assert sent == []
+    assert (record["request_sent"], record["accepted"]) == (False, False)
     assert "status" not in record
     assert record["transport_phase"] == ""
 

@@ -340,8 +340,18 @@ def provider_error_for(
         status = _DEFAULT_STATUS.get(kind_key)
     shown = f"{error_type.split(':', 1)[0] or 'Bedrock error'}: {message}".strip()
     if kind_key in _THROTTLE:
+        # The AWS exception NAME rides as the structured code: AWS documents
+        # ``ServiceQuotaExceededException`` as an HTTP 400 on the streaming
+        # invoke, and the usage-limit predicate reads a 4xx's typed code, never
+        # its words (``failover._USAGE_LIMIT_ERROR_CODES``; PR #5053 review M-1).
+        # Not published: ``failure_evidence``'s code allowlist does not name it.
         return ProviderError(
-            status or 429, shown, retryable=True, kind="quota", retry_after_ms=retry_after_ms
+            status or 429,
+            shown,
+            retryable=True,
+            kind="quota",
+            retry_after_ms=retry_after_ms,
+            error_code=kind_key,
         )
     if kind_key in _TRANSIENT:
         return ProviderError(status or 503, shown, retryable=True, kind="transient")

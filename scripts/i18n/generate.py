@@ -241,6 +241,13 @@ OWNED_SPA_NAMESPACES = (
     # folded "Other (n)" slice and the screen-reader position. Its own
     # namespace for the frozen-bytes reason above.
     "relay.chart",
+    # Inline session mentions (`[Name](session://<id>)`): accessible pill labels,
+    # remote-device attribution, id copy label, and fallback open hint in the
+    # hover card. Its own namespace for the frozen-bytes reason above.
+    "relay.session_mentions",
+    # The fork divider is shared with the TUI. Keep it separate so the audited
+    # relay.transcript source and its locale receipts stay valid.
+    "relay.fork_point",
 )
 
 # WHY A COMMENT HEADER, NOT A MODULE DOCSTRING (2026-11-15): the header is for

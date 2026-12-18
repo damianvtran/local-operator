@@ -270,3 +270,30 @@ def test_output_envelope_covers_hidden_signature():
             "contentBlockDelta",
             {"contentBlockIndex": 0, "delta": {"reasoningContent": {"signature": "x" * 129}}},
         )
+
+
+def test_a_body_refusal_was_never_sent_and_a_malformed_reply_was():
+    """``request_sent`` follows the wire: False only for a refusal made BUILDING the body.
+
+    ``agent_end.provider_failure`` publishes this flag (docs/EXEC.md). A model
+    without client-tool support refuses ``tools`` in ``build_converse_body``,
+    before any connection, so nothing was sent; a malformed RESPONSE frame is
+    the same ``Bedrock Converse:`` error shape but the request did leave
+    (PR #5041 release review O-1 audit).
+    """
+    seen: list[httpx.Request] = []
+
+    def handler(value: httpx.Request) -> httpx.Response:
+        seen.append(value)
+        return httpx.Response(200, content=b"not-a-valid-frame")
+
+    refused = request("deepseek.r1-v1:0", tools=[TOOL])
+    with pytest.raises(ProviderError, match="does not support client tools") as caught:
+        asyncio.run(collect(handler, refused))
+    assert seen == []
+    assert caught.value.request_sent is False
+
+    with pytest.raises(ProviderError, match="Bedrock Converse") as caught:
+        asyncio.run(collect(handler))
+    assert len(seen) == 1
+    assert caught.value.request_sent is True

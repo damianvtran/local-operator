@@ -25,6 +25,7 @@ from local_operator.mcp.virtual import (
     register_virtual_server_provider,
     unregister_virtual_server_provider,
 )
+from local_operator.plugins.store import PluginStore
 
 
 class FakeVirtualServer:
@@ -199,6 +200,11 @@ async def test_virtual_server_mounts_without_mcp_sdk_or_gate_wait_and_preserves_
         assert meta.get("mcp_tool_name") == "gmail_search"
         assert meta.get("virtual") is True
 
+        # Disabling the curated plugin cannot revoke an unrelated virtual
+        # provider that happens to own the same name.
+        PluginStore(tmp_path / "profile").set_enabled("google-workspace", False)
+        monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "profile"))
+        assert manager.native_plugin_mount("google-workspace") == "shadowed"
         # Execute tool directly and verify on_tool_called fires.
         called: list[tuple[str, str]] = []
         manager.on_tool_called = lambda srv, raw: called.append((srv, raw))

@@ -267,6 +267,28 @@ def localized_display(
     return Text(isolated_status_text(record, spans))
 
 
+def wrapped_display_rows(
+    record: RenderedMessage, cells: int, technical: Sequence[TechnicalSpan]
+) -> list[str]:
+    """Fit logical notice rows before introducing per-line bidi isolates."""
+    from local_operator.tui.widgets.transcript import _wrap_notice_atoms
+
+    painted: list[str] = []
+    offset = 0
+    for raw in _wrap_notice_atoms(record.text, cells, tuple(span.expected for span in technical)):
+        start = record.text.index(raw, offset)
+        offset = start + len(raw)
+        spans = []
+        for span in technical:
+            first, last = max(0, span.start - start), min(len(raw), span.end - start)
+            if first < last:
+                spans.append(TechnicalSpan(first, last, raw[first:last]))
+        painted.append(
+            localized_display(raw, source_locale=record.source_locale, technical=spans).plain
+        )
+    return painted
+
+
 def status_display(
     message: Msg,
     *,

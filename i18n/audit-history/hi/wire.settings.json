@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "wire.settings",
-  "history_sha256": "7d60a1370e1528ef3884d643e6b73eb2808a3634ba97945484bc452f8977965d",
+  "history_sha256": "3b49faab5c16bba90d8e420b94dd77e2a8941d43b293350ba26f51268d913ee0",
   "entries": [
     {
       "locale": "hi",
@@ -7902,6 +7902,161 @@
       },
       "status": "passed",
       "note": "PR #4290 hash-convergence receipt (not a new linguistic audit): en and target wire.settings.json verified byte-identical to origin/main (matching main's passed 2026-11-25 r2 receipt) after splitting pre-auth keys into wire.settings.network_preauth."
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.settings",
+      "source_sha256": "6eae0c2803476fa7cbddb8c0e5575ae5f4791ed7f1e9ceba7aaa14ae7447669d",
+      "context_sha256": "8ae319470f58210c1917333219389d1fd81e4fc6951d3db5fbccadc8ebc53c1b",
+      "target_sha256": "f134dddb5b8993db3d2fc2da76c4c477373acfdebe653d53411e7e30e76ca82d",
+      "translator": {
+        "agent": "i18n-translator (lopdev session d71e6c600033)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev session 95dcd50f5710)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Only the numeral in wire.settings.session_compression_after_days.help changed from 30 to 14. Current source and target differ from the prior passed namespace by exactly that numeric delta; unchanged audited context, key/ICU parity, idle-days bounds and enabled gating were verified independently."
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.settings",
+      "source_sha256": "59e8640a766518b5b0080d6b6830482d4b6dc54d30d31e4d892ea56db48ba9f9",
+      "context_sha256": "8ae319470f58210c1917333219389d1fd81e4fc6951d3db5fbccadc8ebc53c1b",
+      "target_sha256": "e7f55c2278851b23dae2d7c7c2398233e3ee61a1da0df6b7d94a06d44348a2cf",
+      "translator": {
+        "agent": "i18n-translator subagent (direct LLM translation, no MT service; conversation fad77821-5626-4bc4-b570-4bbcdc522d78; did not author English source at 1198c9ad4c70)",
+        "model": null,
+        "date": "2026-12-17",
+        "provenance": "Served model id not exposed in subagent context; left null rather than guessed (orchestrator/auditor may record actual served model from dispatch metadata)."
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "contribution_keys": [
+        "wire.settings.session_compression_after_days.help",
+        "wire.settings.session_compression_enabled.help"
+      ],
+      "contribution_key_count": 2,
+      "references": {
+        "base": "1198c9ad4c70774c86eae2fbf7b76ed00cac5188",
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "82292dc8d13fcc93dc752457719264aed3cc20bb65ecfaba0f0e5a31f4cb40d5"
+      },
+      "note": "Translator-only receipt for 2-key delta in wire.settings (session_compression_after_days.help: Default 14 -> 1 as 'डिफ़ॉल्ट 1।', 76 cells; session_compression_enabled.help: 'लॉन्च पर' -> 'अपने-आप', matching corpus adverb 'अपने-आप' (16 hits), 90 cells vs old 90 cells, within ~100-cell budget). Latin digits per hi guide, nukta preserved ('डिफ़ॉल्ट'), danda '।', glossary 'ट्रांसक्रिप्ट'/'सत्र', NFC clean, no Cf/bidi controls, 917 other keys byte-identical to prior audited file. Independent i18n-auditor pass required before shipping."
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.settings",
+      "source_sha256": "59e8640a766518b5b0080d6b6830482d4b6dc54d30d31e4d892ea56db48ba9f9",
+      "context_sha256": "8ae319470f58210c1917333219389d1fd81e4fc6951d3db5fbccadc8ebc53c1b",
+      "target_sha256": "e7f55c2278851b23dae2d7c7c2398233e3ee61a1da0df6b7d94a06d44348a2cf",
+      "translator": {
+        "agent": "i18n-translator subagent (direct LLM translation, no MT service; conversation fad77821-5626-4bc4-b570-4bbcdc522d78; did not author English source at 1198c9ad4c70)",
+        "model": null,
+        "date": "2026-12-17",
+        "provenance": "Served model id not exposed in translator subagent context; left null rather than guessed."
+      },
+      "auditor": {
+        "agent": "i18n-auditor subagent (lopdev independent read-only audit; conversation 66bdbaba-7635-4951-83bf-7240ee5ed866; distinct from translator fad77821-5626-4bc4-b570-4bbcdc522d78 and source author at 1198c9ad4c70)",
+        "model": null,
+        "date": "2026-12-17",
+        "provenance": "Served model id not exposed in auditor subagent context; left null rather than guessed.",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "audited_keys": [
+        "wire.settings.session_compression_after_days.help",
+        "wire.settings.session_compression_enabled.help"
+      ],
+      "head": "6b416f5d41153faa0ffbe566d453bdc9ef5f58e0",
+      "references": {
+        "base": "1198c9ad4c70774c86eae2fbf7b76ed00cac5188",
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "82292dc8d13fcc93dc752457719264aed3cc20bb65ecfaba0f0e5a31f4cb40d5"
+      },
+      "note": "Independent audit passed (2/2 delta keys at 6b416f5d41; 917 unchanged keys byte-identical): डिफ़ॉल्ट 1 & natural corpus 'अपने-आप कंप्रेस होती हैं' (90c), Latin digits, nukta & danda preserved, glossary ट्रांसक्रिप्ट/सत्र, NFC clean."
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.settings",
+      "source_sha256": "33e35a016b282d200cccd6fe15837769107aa8a9721895cf4881d77c2c2012b6",
+      "context_sha256": "8ae319470f58210c1917333219389d1fd81e4fc6951d3db5fbccadc8ebc53c1b",
+      "target_sha256": "8996360dd79993fb50a1652d734073f261fe7a25d2e0fefced8e04a9f264a36a",
+      "translator": {
+        "agent": "i18n-translator subagent (lopdev, direct LLM translation, no MT service; conversation 57b94469-5994-4702-9134-f724afdb5bbe; did not author English source at 2e6526c63e77 or merge 56e18c633e7d)",
+        "model": null,
+        "date": "2026-12-17",
+        "provenance": "Served model id not exposed in subagent context; left null rather than guessed (orchestrator/auditor may record actual served model from dispatch metadata)."
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "contribution_keys": [
+        "wire.settings.session_cleanup_delegated_max_age_hours.help"
+      ],
+      "contribution_key_count": 1,
+      "references": {
+        "base": "56e18c633e7dcde8b94d7ed6736bdbe307c8477e",
+        "prior_passed_source_sha256": "59e8640a766518b5b0080d6b6830482d4b6dc54d30d31e4d892ea56db48ba9f9",
+        "prior_passed_target_sha256": "e7f55c2278851b23dae2d7c7c2398233e3ee61a1da0df6b7d94a06d44348a2cf",
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "82292dc8d13fcc93dc752457719264aed3cc20bb65ecfaba0f0e5a31f4cb40d5"
+      },
+      "note": "Translator-only receipt for feat/activity-based-retention-scratchpads after merging origin/main (PR #5416) at 56e18c633e: 1 changed key vs origin/main wire.settings.session_cleanup_delegated_max_age_hours.help updated numeral 48 -> 24 ('हटाने से पहले कितने घंटे आइडल: 2 से 720 (30 दिन)। डिफ़ॉल्ट 24।'). Preserves nukta ('डिफ़ॉल्ट'), Devanagari danda (U+0964), Latin digits, NFC, no Cf controls, 48 cells (unchanged). All other keys (including PR #5416's 2 keys) byte-identical to origin/main's passed target. Independent i18n-auditor pass required before regenerating shipped.json."
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.settings",
+      "source_sha256": "33e35a016b282d200cccd6fe15837769107aa8a9721895cf4881d77c2c2012b6",
+      "context_sha256": "8ae319470f58210c1917333219389d1fd81e4fc6951d3db5fbccadc8ebc53c1b",
+      "target_sha256": "8996360dd79993fb50a1652d734073f261fe7a25d2e0fefced8e04a9f264a36a",
+      "translator": {
+        "agent": "i18n-translator subagent (lopdev, direct LLM translation, no MT service; conversation 57b94469-5994-4702-9134-f724afdb5bbe; did not author English source at 2e6526c63e77 or merge 56e18c633e7d)",
+        "model": null,
+        "date": "2026-12-17",
+        "provenance": "Served model id not exposed in subagent context; left null rather than guessed (orchestrator/auditor may record actual served model from dispatch metadata)."
+      },
+      "auditor": {
+        "agent": "i18n-auditor subagent (lopdev, independent read-only audit, no MT service; conversation 82784dc1-3794-4737-828d-e4f7c722c044; independent from translator 57b94469-5994-4702-9134-f724afdb5bbe)",
+        "model": null,
+        "date": "2026-12-17",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "independent_from_translator": true,
+        "provenance": "Served model id not exposed in subagent context; left null rather than guessed."
+      },
+      "status": "passed",
+      "keys_reviewed": [
+        "wire.settings.session_cleanup_delegated_max_age_hours.help"
+      ],
+      "references": {
+        "head_audited": "319d25662dc857d654183350c5aad2a40aa446e4",
+        "base": "56e18c633e7dcde8b94d7ed6736bdbe307c8477e",
+        "origin_main": "3dd01648a44a78b482b0254e22caea91756836bd",
+        "prior_passed_source_sha256": "59e8640a766518b5b0080d6b6830482d4b6dc54d30d31e4d892ea56db48ba9f9",
+        "prior_passed_target_sha256": "e7f55c2278851b23dae2d7c7c2398233e3ee61a1da0df6b7d94a06d44348a2cf",
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "82292dc8d13fcc93dc752457719264aed3cc20bb65ecfaba0f0e5a31f4cb40d5"
+      },
+      "note": "Post-merge independent audit passed (319d25662d vs origin/main 3dd01648a4): only wire.settings.session_cleanup_delegated_max_age_hours.help differs (48->24, byte-identical to audited 4521d6a453); other 918 keys byte-identical to origin/main, 919/919 parity."
     }
   ]
 }

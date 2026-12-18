@@ -17,9 +17,11 @@
   "cli.services_heavy.not_start_by": "{value} no son segundos epoch ni una hora ISO-8601 con desfase o Z",
   "cli.services_heavy.require_scope": "Negarse a ejecutar (estado de salida 69) salvo que el comando pueda ejecutarse dentro de un scope de usuario de systemd con sus propios límites de memoria y de tiempo de ejecución; equivale a {env_name}=require",
   "cli.services_heavy.uncontained": "uncontained: {reason}; esta ejecución no tiene límite de memoria ni de tiempo de ejecución de systemd, y la ranura sigue ocupada hasta que su grupo de procesos esté vacío",
+  "cli.services_heavy.uncontained_no_slot": "uncontained: {reason}; esta ejecución no tiene límite de memoria ni de tiempo de ejecución de systemd",
   "cli.services_heavy.scope_required": "rechazado: se exige una ejecución confinada (--require-scope o {env_name}=require), pero no hay ningún scope de usuario de systemd disponible ({reason}); el comando no se inició",
   "cli.services_heavy.runtime_max": "Tiempo máximo que puede ejecutarse el comando, en segundos enteros de {low} a {high} (predeterminado {default}, o el --timeout del run_bounded.py envuelto más su margen de gracia); pasado ese tiempo, systemd detiene la ejecución y el estado de salida es {code}",
   "cli.services_heavy.not_runtime_max": "{value} no es un número entero de segundos entre {low} y {high}",
   "cli.services_heavy.runtime_exceeded": "stopped: la ejecución superó su límite de tiempo de ejecución de {limit} s (estado de salida {code}); auméntalo con --runtime-max SECONDS, o con --timeout en el run_bounded.py que envuelve",
-  "cli.services_heavy.teardown_unproven": "teardown unproven: parte de la ejecución seguía presente {wait} s después de SIGKILL; la ranura se libera de todos modos (estado de salida {code})"
+  "cli.services_heavy.teardown_unproven": "teardown unproven: parte de la ejecución seguía presente {wait} s después de SIGKILL; la ranura se libera de todos modos (estado de salida {code})",
+  "cli.services_heavy.start_unconfirmed": "stopped: no se pudo confirmar el inicio del scope de systemd ({reason}); el comando puede haberse ejecutado en parte, se detuvo y no se volvió a ejecutar; comprueba si hubo efectos secundarios antes de reintentar"
 }

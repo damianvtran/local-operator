@@ -52,6 +52,7 @@ from local_operator.guardrails.check import (
     CallContext,
     GuardSettings,
     _critical_text,
+    _output_redactor,
     _safe_text,
     _targets_text,
     _vanished_delete_text,
@@ -60,7 +61,6 @@ from local_operator.guardrails.check import (
     builtin_branch,
     cleanup_consent_fresh,
     cleanup_hold_text,
-    credential_path_masks,
     credential_refusal_text,
     escalate_asked_targets,
     eval_cwd_refusal,
@@ -68,8 +68,8 @@ from local_operator.guardrails.check import (
     eval_delete_verdict,
     evidence_write_verdict,
     guard_version,
+    incomplete_delete_review,
     lapsed_refusal_reason,
-    mask_credential_paths,
     read_settings,
     review_text,
     rule_block_text,
@@ -80,6 +80,10 @@ from local_operator.guardrails.check import (
 from local_operator.guardrails.classify import Verdict, classify_bash
 from local_operator.guardrails.policy import hit_facts, hits_text, policy_hits
 from local_operator.guardrails.rules import call_text, load_rules
+from local_operator.guardrails.secret_transform import (
+    SECRET_TRANSFORM_RULE,
+    check_secret_transform_leak,
+)
 
 #: ``""`` means the built-in layer does not apply (not bash, or no command text)
 #: and is the only value a *rule* decision can report; every other value is the
@@ -89,13 +93,17 @@ from local_operator.guardrails.rules import call_text, load_rules
 #: ``builtin_branch`` says "judge", but the checkpoint refuses these paths
 #: before any model when only a non-consenting ask points at them.
 BUILTIN_REFUSE_LAPSED = "refuse-lapsed-ask"
+BUILTIN_REFUSE_INCOMPLETE = "refuse-incomplete-review"
+BUILTIN_REFUSE_SECRET_TRANSFORM = "refuse-secret-transform"
 _REFUSING = frozenset(
     {
         BUILTIN_REFUSE_CRITICAL,
         BUILTIN_REFUSE_CREDENTIAL,
         BUILTIN_REFUSE_LAPSED,
+        BUILTIN_REFUSE_INCOMPLETE,
         BUILTIN_REFUSE_VANISHED,
         BUILTIN_HOLD_CLEANUP,
+        BUILTIN_REFUSE_SECRET_TRANSFORM,
     }
 )
 
@@ -309,18 +317,19 @@ _EFFECT_WORDS = {
     BUILTIN_REFUSE_LAPSED: (
         "refused outright, no model call — an ask names it and no operator answer approves it"
     ),
+    BUILTIN_REFUSE_INCOMPLETE: "refused outright, no model call — incomplete bash review",
     BUILTIN_HOLD_CLEANUP: "refused outright, no model call — worktree cleanup not verified",
     BUILTIN_REFUSE_VANISHED: "refused outright, no model call — no deletion operand remains",
+    BUILTIN_REFUSE_SECRET_TRANSFORM: (
+        "refused outright, no model call — secret flows into a fail-open "
+        "text transform or print sink"
+    ),
 }
 
 
 def _one_line(text: str, limit: int = 160) -> str:
     flat = " ".join(text.split())
     return flat if len(flat) <= limit else flat[:limit] + " …"
-
-
-def _ranked_targets(verdict: Verdict | None) -> str:
-    return _targets_text(verdict) if verdict is not None else ""
 
 
 def preview_tool_call(
@@ -357,17 +366,20 @@ def preview_tool_call(
     rules when it allows — so a ``block`` after a review is reported as reachable.
     """
     context = ctx or CallContext(cwd=None, env={}, scratchpad=None)
+    private = _output_redactor(context.env)
     live = settings if settings is not None else read_settings(authorised=authorised)
     rules = load_rules(*live.rules_dirs) if live.enabled else load_rules(None)
+    # Match ``check._check_tool_call`` byte-for-byte: a matching user ``block``
+    # rule suppresses ``(busy hold)`` so preview never advertises a retry that
+    # a user block rule forbids.
+    user_block_matches = any(r.action == "block" and r.matches(tool_name, args) for r in rules.user)
 
     verdict: Verdict | None = None
     effect = ""
     builtin_text = ""
     builtin_facts: tuple[str, ...] = ()
     builtin_rule = DANGEROUS_DELETE_RULE
-    #: Set only by the policy-write layer, whose risk and targets are not a
-    #: ``Verdict``'s.
-    policy_targets = ""
+    builtin_targets = ""
     # The same forge auth the checkpoint gives its PR-state lookups (QA Q1,
     # PR #4161): without it a preview on a gh-borrowing node read "PR state
     # unknown" where ``check_tool_call`` read the merged PR, and refusal text
@@ -411,20 +423,23 @@ def preview_tool_call(
                 verdict = escalate_asked_targets(verdict, context)
                 before_consent = verdict
                 verdict = apply_cleanup_consent(verdict, context)
+                builtin_targets = _targets_text(verdict, redact=private)
                 effect = builtin_branch(verdict, critical_override=live.critical_override)
                 if effect == BUILTIN_REFUSE_CRITICAL:
                     builtin_text = _critical_text(verdict)
                 elif effect == BUILTIN_REFUSE_CREDENTIAL:
                     builtin_text = credential_refusal_text(command)
                 elif effect == BUILTIN_HOLD_CLEANUP:
-                    builtin_text = cleanup_hold_text(verdict)
+                    builtin_text = cleanup_hold_text(
+                        verdict, allow_busy_hold=not user_block_matches
+                    )
                 elif effect == BUILTIN_REFUSE_VANISHED:
                     builtin_text = _vanished_delete_text()
                 elif effect == BUILTIN_JUDGE and not cleanup_consent_fresh(
                     before_consent, verdict, context
                 ):
                     effect = BUILTIN_HOLD_CLEANUP
-                    builtin_text = cleanup_hold_text(verdict)
+                    builtin_text = cleanup_hold_text(verdict, allow_busy_hold=False)
                 elif effect == BUILTIN_JUDGE:
                     case = build_delete_case(verdict, context)
                     builtin_facts = (*case.facts, *case.evidence.describe())
@@ -442,7 +457,7 @@ def preview_tool_call(
                     )
                     if proven and not cleanup_consent_fresh(before_consent, verdict, context):
                         effect = BUILTIN_HOLD_CLEANUP
-                        builtin_text = cleanup_hold_text(verdict)
+                        builtin_text = cleanup_hold_text(verdict, allow_busy_hold=False)
                     elif proven:
                         # The checkpoint allows this without the judge
                         # (``DeleteCase.evidence_basis``); report that branch.
@@ -456,16 +471,30 @@ def preview_tool_call(
                         builtin_text = review_text(
                             DANGEROUS_DELETE_RULE,
                             lapsed_refusal_reason(case),
-                            _targets_text(verdict),
+                            builtin_targets,
                             worktree=worktree_flagged(verdict),
                         )
+                    elif tool_name == "bash" and (
+                        refusal := incomplete_delete_review(
+                            command, builtin_targets, redact=private
+                        )
+                    ):
+                        effect = BUILTIN_REFUSE_INCOMPLETE
+                        builtin_text = refusal
                     else:
                         builtin_text = review_text(
                             DANGEROUS_DELETE_RULE,
                             "<judge reason>",
-                            _targets_text(verdict),
+                            builtin_targets,
                             worktree=worktree_flagged(verdict),
                         )
+            if tool_name == "bash" and command.strip() and effect not in _REFUSING:
+                transform_hit = check_secret_transform_leak(command)
+                if transform_hit is not None:
+                    builtin_text, builtin_targets = transform_hit
+                    effect = BUILTIN_REFUSE_SECRET_TRANSFORM
+                    builtin_rule = SECRET_TRANSFORM_RULE
+                    builtin_facts = ()
 
         elif tool_name != "bash" and not effect:
             if tool_name in FILE_DESTINATION_TOOLS:
@@ -473,6 +502,7 @@ def preview_tool_call(
                 # before any rule; report that same branch and text.
                 verdict = evidence_write_verdict(tool_name, args, context)
                 if verdict is not None:
+                    builtin_targets = _targets_text(verdict, redact=private)
                     effect = BUILTIN_REFUSE_CRITICAL
                     builtin_text = _critical_text(verdict)
             if verdict is None:
@@ -487,31 +517,26 @@ def preview_tool_call(
                 if hits:
                     effect = BUILTIN_JUDGE
                     builtin_rule = POLICY_WRITE_RULE
-                    policy_targets = hits_text(hits)
+                    builtin_targets = hits_text(hits)
                     builtin_facts = (
                         *hit_facts(tool_name, args, hits),
                         "refused without the judge when the session has no trusted operator "
                         "words (a subagent or an agent-opened session): the operator's typed "
                         "request or an approved `ask` answer settles it",
                     )
-                    builtin_text = review_text(POLICY_WRITE_RULE, "<judge reason>", policy_targets)
+                    builtin_text = review_text(POLICY_WRITE_RULE, "<judge reason>", builtin_targets)
     finally:
         prov.FORGE_AUTH.reset(forge_token)
 
-    # Item C: a credential variable's path value resolves like a literal, so
-    # the preview hides it exactly as the checkpoint's carriers do.
-    masks = credential_path_masks(context.env)
-
-    def private(text: str) -> str:
-        return _safe_text(mask_credential_paths(text, masks))
-
     base: dict[str, Any] = {
         "tool": tool_name,
-        "call_text": call_text(tool_name, args),
+        "call_text": private(call_text(tool_name, args)),
         "builtin_risk": (
-            verdict.risk.name if verdict is not None else ("HIGH" if policy_targets else "")
+            "HIGH"
+            if effect == BUILTIN_REFUSE_SECRET_TRANSFORM
+            else (verdict.risk.name if verdict is not None else ("HIGH" if builtin_targets else ""))
         ),
-        "builtin_targets": private(policy_targets or _ranked_targets(verdict)),
+        "builtin_targets": private(builtin_targets),
         "builtin_effect": effect,
         "builtin_rule": builtin_rule,
         # Stamped like the checkpoint's result so the preview stays byte-equal.
@@ -521,7 +546,7 @@ def preview_tool_call(
         "guard_version": guard_version(),
     }
     if effect in _REFUSING:
-        return PreviewReport(**base, action="refuse", rule=DANGEROUS_DELETE_RULE)
+        return PreviewReport(**base, action="refuse", rule=builtin_rule)
 
     matched: list[RulePreview] = []
     collected: list[str] = []
@@ -606,6 +631,7 @@ __all__ = [
     "BUILTIN_REFUSE_CREDENTIAL",
     "BUILTIN_REFUSE_CRITICAL",
     "BUILTIN_REFUSE_LAPSED",
+    "BUILTIN_REFUSE_SECRET_TRANSFORM",
     "PreviewReport",
     "RulePreview",
     "preview_tool_call",

@@ -241,6 +241,45 @@ async def test_the_initial_read_never_fetches_even_a_document_past_the_cadence(
     assert body["source"] == "initial"
 
 
+@pytest.mark.parametrize("rungs", [[], ["minimal", "low", "medium", "high", "xhigh", "max"]])
+async def test_the_desktop_router_ladder_preserves_listing_depths_and_restores_auto(
+    catalogue, fetched: _Fetches, monkeypatch: pytest.MonkeyPatch, rungs: list[str]
+) -> None:
+    client, root = catalogue
+    monkeypatch.setenv("RADIENT_API_KEY", "fixture-not-a-real-key")
+    cache = root / ".local-operator" / "cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    for provider, ids in {
+        "radient": ["auto", "fixture-unknown"],
+        "anthropic": ["auto"],
+    }.items():
+        (cache / f"{provider}.listing.json").write_text(
+            json.dumps(
+                {
+                    "fetched_at": time.time(),
+                    "payload": {
+                        "capture": discovery.listing_capture_version(provider),
+                        "models": [
+                            {"id": model_id, "context_window": 128_000, "reasoning_efforts": rungs}
+                            for model_id in ids
+                        ],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    response = await client.get("/v1/desktop/models?scope=usable&live=false")
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    assert result["source"] == "initial"
+    assert fetched.calls == []
+    rows = {row["selector"]: row for row in result["models"]}
+    assert rows["radient/auto"]["reasoning_efforts"] == (["auto", *rungs] if rungs else [])
+    assert rows["radient/fixture-unknown"]["reasoning_efforts"] == rungs
+    assert rows["anthropic/auto"]["reasoning_efforts"] == rungs
+
+
 async def test_the_fetch_only_sentinel_is_not_a_shipped_registry_row() -> None:
     """The sentinel must stay unshipped, or two assertions above go vacuous.
 

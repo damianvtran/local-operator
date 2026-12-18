@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import tomllib
@@ -388,13 +389,52 @@ class TestCuratedCatalog:
             "courtlistener",
             "harvey",
             "zoho-crm",
+            "salesforce",
+            "fireflies",
+            "miro",
+            "docusign",
+            "plaid",
+            "webflow",
+            "pagerduty",
+            "snowflake",
+            "databricks",
+            "amplitude",
+            "pergamon",
         ):
             assert get_curated_plugin(expected_id) is not None, f"missing {expected_id}"
+
+        pergamon = get_curated_plugin("pergamon")
+        assert pergamon is not None and pergamon.mcp is not None
+        assert pergamon.verified == "official"
+        assert pergamon.category == "data_analytics"
+        assert pergamon.featured is True
+        assert pergamon.auth_mode == "mcp_oauth"
+        assert pergamon.homepage == "https://www.pergamonhq.com"
+        assert pergamon.docs_url == "https://docs.pergamonhq.com/mcp"
+        assert pergamon.mcp.server_name == "pergamon"
+        assert pergamon.mcp.transport == "http"
+        assert pergamon.mcp.url == "https://mcp.pergamonhq.com/mcp"
+        assert pergamon.mcp.oauth is True
+        assert pergamon.match_hosts == ["mcp.pergamonhq.com"]
 
         paypal = get_curated_plugin("paypal")
         assert paypal is not None and paypal.mcp is not None
         assert paypal.mcp.transport == "sse"
         assert paypal.mcp.oauth is True
+
+        for provider_setup_id in (
+            "salesforce",
+            "docusign",
+            "plaid",
+            "pagerduty",
+            "snowflake",
+            "databricks",
+        ):
+            plugin = get_curated_plugin(provider_setup_id)
+            assert plugin is not None and plugin.mcp is not None
+            assert plugin.auth_mode == "provider_setup"
+            assert plugin.mcp.oauth is False
+            assert plugin.docs_url and plugin.docs_url.startswith("https://")
 
     def test_search_curated_catalog_filters_and_ranks(self) -> None:
         featured = search_curated_catalog(featured=True)
@@ -411,8 +451,20 @@ class TestCuratedCatalog:
         notion_hits = search_curated_catalog(query="notion")
         assert notion_hits and notion_hits[0].id == "notion"
 
+        pergamon_hits = search_curated_catalog(query="pergamon")
+        assert pergamon_hits and pergamon_hits[0].id == "pergamon"
+
         outlook_hits = search_curated_catalog(query="outlook")
         assert any(p.id == "microsoft-365" for p in outlook_hits)
+
+        teams_hits = search_curated_catalog(query="teams")
+        assert any(p.id == "microsoft-365" for p in teams_hits)
+        ms_teams_hits = search_curated_catalog(query="microsoft teams")
+        assert any(p.id == "microsoft-365" for p in ms_teams_hits)
+        ms = get_curated_plugin("microsoft-365")
+        assert ms is not None
+        assert {"teams", "microsoft teams"}.issubset(ms.tags)
+        assert {"teams", "microsoft teams"}.issubset(ms.routing_objects)
 
     def test_match_server_to_catalog_by_host_package_and_name(self) -> None:
         linear = match_server_to_catalog(url="https://mcp.linear.app/mcp")
@@ -427,7 +479,22 @@ class TestCuratedCatalog:
         assert gw is not None and gw.id == "google-workspace"
         ms = match_server_to_catalog(name="microsoft_365")
         assert ms is not None and ms.id == "microsoft-365"
+        miro = match_server_to_catalog(url="https://mcp.miro.com/")
+        assert miro is not None and miro.id == "miro"
+        sf = match_server_to_catalog(
+            url="https://org-acct.snowflakecomputing.com/api/v2/databases/d/schemas/s/mcp-servers/m"
+        )
+        assert sf is not None and sf.id == "snowflake"
+        dbx = match_server_to_catalog(url="https://ws.cloud.databricks.com/api/2.0/mcp/sql")
+        assert dbx is not None and dbx.id == "databricks"
+        pergamon = match_server_to_catalog(url="https://mcp.pergamonhq.com/mcp")
+        assert pergamon is not None and pergamon.id == "pergamon"
         assert match_server_to_catalog(name="totally-unknown-xyz") is None
+
+    def test_gitlab_matches_its_mcp_endpoint_not_the_public_site(self) -> None:
+        gitlab = match_server_to_catalog(url="https://gitlab.com/api/v4/mcp/")
+        assert gitlab is not None and gitlab.id == "gitlab"
+        assert match_server_to_catalog(name="gitlab", url="https://gitlab.com/other/mcp") is None
 
     def test_catalog_package_data_ships_in_pyproject_and_resources(self) -> None:
         pyproject = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
@@ -449,6 +516,52 @@ class TestCuratedCatalog:
         )
         assert proc.returncode == 0, proc.stderr or proc.stdout
         assert "Catalog OK:" in proc.stdout
+
+    def test_all_curated_and_shelf_plugins_have_concise_single_sentence_descriptions(self) -> None:
+        from local_operator.server.plugin_catalog import _SETUP, _spec
+
+        catalog = load_curated_catalog()
+        by_id = {plugin.id: plugin for plugin in catalog}
+        # Strip dotted initialisms such as "U.S." before checking for sentence breaks.
+        initialism_re = re.compile(r"\b(?:[A-Z]\.){2,}")
+        sentence_break_re = re.compile(r"[.!?]\s+")
+        placeholder_re = re.compile(
+            r"\b(?:setup instructions for|documentation for)\b", re.IGNORECASE
+        )
+
+        for plugin in catalog:
+            desc = plugin.description
+            assert desc and desc == desc.strip(), f"{plugin.id}: description must be trimmed"
+            assert "\n" not in desc and "\r" not in desc, f"{plugin.id}: multiline description"
+            assert (
+                len(desc) <= 90
+            ), f"{plugin.id}: description too long ({len(desc)} > 90): {desc!r}"
+            assert desc.endswith("."), f"{plugin.id}: description must end with '.': {desc!r}"
+            cleaned = initialism_re.sub("INIT", desc)
+            assert not sentence_break_re.search(
+                cleaned
+            ), f"{plugin.id}: description must be a single sentence: {desc!r}"
+            assert not placeholder_re.search(
+                desc
+            ), f"{plugin.id}: placeholder description wording: {desc!r}"
+
+        # Every desktop shelf entry must expose the same concise one-line description.
+        for plugin_id in _SETUP:
+            shelf_manifest = _spec(plugin_id)
+            assert shelf_manifest.description == by_id[plugin_id].description
+
+        minerva = get_curated_plugin("minerva")
+        assert minerva is not None
+        assert minerva.description == (
+            "Compliance operating system for AML and fraud risk detection and prevention."
+        )
+
+        pergamon = get_curated_plugin("pergamon")
+        assert pergamon is not None
+        assert _SETUP["pergamon"] == "oauth"
+        assert pergamon.description == (
+            "Query Pergamon datasets, releases, webhooks, applications, and API keys via MCP."
+        )
 
     @pytest.mark.parametrize(
         "target",

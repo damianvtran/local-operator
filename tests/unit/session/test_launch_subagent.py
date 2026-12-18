@@ -2431,6 +2431,68 @@ async def test_a_stale_role_allowlist_still_gets_the_network_floor(tmp_path, mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False], ids=["enabled", "disabled"])
+async def test_delegated_network_pin_does_not_change_launch_or_resume_tools(
+    tmp_path, monkeypatch, enabled
+):
+    """Prove the effective capability assumed by move_team._launch_floor_pins.
+
+    Pinning an enabled floor tool doesn't grant it, nor does pinning a disabled
+    one switch it on. Check the actual child inventory and approval tiers.
+    """
+    from local_operator.agent_profiles import AgentProfile
+    from local_operator.harness.subagent import _build_child_session
+
+    config = tmp_path / "config"
+    config.mkdir(exist_ok=True)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config))
+    if not enabled:
+        (config / "config.yml").write_text(
+            "version: '1.0'\nvalues:\n  web_search:\n    enabled: false\n"
+            "  web_fetch:\n    enabled: false\n"
+        )
+    stale = (
+        "bash",
+        "glob",
+        "grep",
+        "list_variables",
+        "read",
+        "read_variable",
+        "todo",
+        "web_search",
+        "write",
+    )
+    parent = make_session(tmp_path, OneShotStream())
+    surfaces = []
+    try:
+        for job, tools in (("prior", stale), ("current", (*stale, "web_fetch"))):
+            resume_dir = None
+            for _ in range(2):
+                child = await _build_child_session(
+                    label="plan",
+                    prompt="Plan a change",
+                    parent_session=parent,
+                    model_spec=None,
+                    job_id=job,
+                    agent="architect",
+                    profile=AgentProfile(name="architect", tools=tools),
+                    resume_dir=resume_dir,
+                    restricted=True,
+                )
+                try:
+                    surfaces.append(_surface(child))
+                    resume_dir = child.transcript.directory
+                finally:
+                    await child.dispose()
+    finally:
+        await parent.dispose()
+    assert all(surface == surfaces[0] for surface in surfaces)
+    for name in ("web_search", "web_fetch"):
+        assert surfaces[0].get(name) == ("read" if enabled else None)
+    assert {"edit", "browser", "task"}.isdisjoint(surfaces[0])
+
+
+@pytest.mark.asyncio
 async def test_the_network_floor_stays_empty_when_web_tools_are_disabled(tmp_path, monkeypatch):
     """The floor re-admits tools from the session's OWN inventory, so a machine
     with web search/fetch turned off in config contributes nothing to floor and
@@ -3947,6 +4009,101 @@ async def test_a_top_level_scout_whose_session_holds_no_bash_declares_none(tmp_p
     names = session.attached_profile_tools
     assert "bash" not in names and not {"jobs", "wait"} & set(names)
     await session.dispose()
+
+
+def _surface(session) -> dict[str, str]:
+    """Tool name -> approval tier, plus the shell root and the confinement flag."""
+    return {
+        **{tool.name: str(tool.approval_tier) for tool in session._tools},
+        "<shell_root>": "set" if session._build_tool_context().shell_write_root else "none",
+        "<readonly_shell>": str(bool(getattr(session, "_readonly_shell", False))),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("available", [True, False], ids=["sandbox", "no-sandbox"])
+async def test_the_pre_shell_and_bash_pinned_scout_get_the_same_surface(
+    tmp_path, monkeypatch, available
+):
+    """``move_team._launch_floor_pins`` restores a binding whose scout
+    gained ONLY the ``bash`` pin, on the claim that the floor already granted
+    exactly that shell. Prove the claim both ways on every runtime path a
+    restored team's scout takes -- spawn, a resumed existing child (the same
+    builder, with ``resume_dir`` and the carried ``restricted``), a
+    descendant, and a top-level attach: the 1.2.0 allowlist (no ``bash``) and
+    the 1.3.0 one (``bash`` pinned) give IDENTICAL tool names and approval
+    tiers, a ``read``-tier sandboxed shell when the host can enforce it, NO
+    shell when it cannot, and never a write, edit, eval or delegation tool."""
+    from local_operator.agent_profiles import AgentProfile
+    from local_operator.harness import subagent as subagent_mod
+
+    _sandbox(monkeypatch, available=available)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
+    pre = tuple(_PRE_SHELL_SCOUT_TOOLS.split(","))
+    surfaces: dict[str, list[dict[str, str]]] = {}
+    for label, tools in (("pre-shell", pre), ("bash-pinned", (*pre[:3], "bash", *pre[3:]))):
+        base = tmp_path / label
+        parent = make_session(base, OneShotStream())
+        profile = AgentProfile(name="scout", tools=tools)
+
+        async def build(
+            parent_session, job_id, *, agent="scout", prof: AgentProfile | None = profile, **extra
+        ):
+            return await subagent_mod._build_child_session(
+                label="research",
+                prompt="p",
+                parent_session=parent_session,
+                model_spec=None,
+                job_id=job_id,
+                agent=agent,
+                profile=prof,
+                **extra,
+            )
+
+        spawned = await build(parent, "job-spawn")
+        spawned_surface = _surface(spawned)
+        resume_dir = spawned.transcript.directory
+        await spawned.dispose()
+        resumed = await build(parent, "job-spawn", resume_dir=resume_dir, restricted=True)
+        descendant = await build(resumed, "job-grandchild", agent="task", prof=None)
+        surfaces[label] = [spawned_surface, _surface(resumed), _surface(descendant)]
+        for session in (descendant, resumed):
+            await session.dispose()
+        await parent.dispose()
+    assert surfaces["pre-shell"] == surfaces["bash-pinned"]
+    for surface in surfaces["pre-shell"]:
+        if available:
+            assert surface.get("bash") == "read" and surface["<shell_root>"] == "set", surface
+        else:
+            assert "bash" not in surface and surface["<shell_root>"] == "none", surface
+    # The scout itself, spawned or resumed: no write, edit, eval, browser or
+    # delegation tool at either pin list. It holds no ``task``, so the
+    # descendant above is reachable only by direct construction; it is
+    # compared for the shell rule only (a plain child's own inventory is not
+    # this role's and is unchanged by the pin).
+    for surface in surfaces["pre-shell"][:2]:
+        assert {"write", "edit", "eval", "browser", "task"}.isdisjoint(surface), surface
+
+    # Top-level attach of the installed row, at each tag.
+    top: dict[bool, dict[str, str]] = {}
+    for pre_shell_row in (True, False):
+        session = _session_with_bash(
+            tmp_path / f"top-{pre_shell_row}",
+            monkeypatch,
+            available=available,
+            pre_shell_row=pre_shell_row,
+        )
+        assert session.attach_agent_profile("scout")
+        top[pre_shell_row] = {
+            **_surface(session),
+            "<declared>": ",".join(sorted(session.attached_profile_tools)),
+        }
+        await session.dispose()
+    assert top[True] == top[False]
+    assert ("bash" in top[True]["<declared>"].split(",")) is available
+    if available:
+        assert top[True]["bash"] == "read"
+    assert {"write", "edit", "eval", "task"}.isdisjoint(top[True]["<declared>"].split(","))
 
 
 def test_the_shell_floor_names_rule() -> None:

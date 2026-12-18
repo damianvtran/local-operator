@@ -68,9 +68,15 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     # import-cheap contract above governs the RUNTIME import surface (the
     # fresh-interpreter probe is its guard). Imported rather than respelled
     # so this spec's schema vocabulary cannot drift from ``OutputContract``'s.
+    from local_operator.harness.types import ImageContent
     from local_operator.i18n.messages import Msg
     from local_operator.output_contract import OutputSchemaValue
     from local_operator.research_evidence import PublicResearchPolicy
+
+    CompletionScreenshotResult = ImageContent | bytes | str | Path | None
+    CompletionScreenshotProvider = Callable[
+        [], Awaitable[CompletionScreenshotResult] | CompletionScreenshotResult
+    ]
 
 __all__ = [
     "ApprovalPolicy",
@@ -145,6 +151,65 @@ class SessionIsolationError(SessionSpecError):
 #: ``tests/unit/session/test_spec.py`` pins the two tuples together, so the
 #: duplication cannot drift.
 _OUTPUT_FORMATS: tuple[str, ...] = ("markdown", "json", "yaml", "toml")
+_COMPLETION_VERIFICATION_MODES: tuple[str, ...] = ("off", "auto", "on")
+_COMPLETION_VERIFICATION_STRATEGIES: tuple[str, ...] = (
+    "verified",
+    "deterministic",
+    "finisher",
+    "critic",
+)
+_COMPLETION_VERIFICATION_EFFORTS: tuple[str, ...] = (
+    "adaptive",
+    "inherit",
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+)
+
+
+def _validate_completion_verification(mode: object) -> None:
+    """Fail-fast stdlib-only validation for ``SessionSpec.completion_verification``.
+
+    Kept as a module-level helper called from ``SessionSpec.__post_init__`` so
+    invalid modes fail at spec construction without disturbing the 22-site
+    keyed-i18n AST inventory on ``__post_init__`` itself.
+    """
+    if mode not in _COMPLETION_VERIFICATION_MODES:
+        allowed = ", ".join(_COMPLETION_VERIFICATION_MODES)
+        msg = f"completion_verification must be one of {allowed} (got {mode!r})"  # i18n: ignore
+        raise SessionSpecError(msg)  # i18n: ignore sdk mode validation
+
+
+def _validate_completion_verification_effort(effort: object) -> None:
+    """Fail-fast stdlib-only validation for ``SessionSpec.completion_verification_effort``."""
+    if effort is None:
+        return
+    if not isinstance(effort, str):
+        msg = (  # i18n: ignore
+            "completion_verification_effort must be a string or None " f"(got {effort!r})"
+        )
+        raise SessionSpecError(msg)  # i18n: ignore sdk effort validation
+    stripped = effort.strip().lower()
+    if stripped and stripped not in _COMPLETION_VERIFICATION_EFFORTS:
+        allowed = ", ".join(_COMPLETION_VERIFICATION_EFFORTS)
+        msg = (  # i18n: ignore
+            f"completion_verification_effort must be one of {allowed} or None " f"(got {effort!r})"
+        )
+        raise SessionSpecError(msg)  # i18n: ignore sdk effort validation
+
+
+def _validate_completion_verification_strategy(strategy: object) -> None:
+    """Fail-fast stdlib-only validation for ``SessionSpec.completion_verification_strategy``."""
+    if strategy not in _COMPLETION_VERIFICATION_STRATEGIES:
+        allowed = ", ".join(_COMPLETION_VERIFICATION_STRATEGIES)
+        msg = (  # i18n: ignore
+            f"completion_verification_strategy must be one of {allowed} (got {strategy!r})"
+        )
+        raise SessionSpecError(msg)  # i18n: ignore sdk strategy validation
 
 
 # ---------------------------------------------------------------------------
@@ -571,6 +636,33 @@ class SessionSpec:
     #: ``read('scratchpad://...')``, ``read('tool://...')``, and deferred
     #: ``<mcps>`` discovery functional.
     include_resources_catalog: bool = True
+    #: Completion verification policy at turn yield: ``"off"``
+    #: (default — zero ledger scans and zero auxiliary calls, preserving 100%
+    #: backwards compatibility for SDK and no-workspace workers), ``"auto"``
+    #: (run zero-cost deterministic gates and, for ``finisher``/``critic``
+    #: strategies, fresh-context verification on substantive mutations), or
+    #: ``"on"`` (always run active verification gates when budget permits).
+    completion_verification: Literal["off", "auto", "on"] = "off"
+    #: Completion verification strategy: ``"deterministic"`` (default —
+    #: zero-cost machine-verified Step 2.25 integrity + structural preservation
+    #: + orphan-rename + git credential gate and Step 2.30 visual inspection
+    #: gate only, skipping prose Step 2.5, Step 2.75, and Step 3),
+    #: ``"verified"`` (opt-in Steps 2.25/2.30/2.5 + gated Step 2.75 warm
+    #: adversarial verification), ``"finisher"`` (opt-in Independent Finisher),
+    #: or ``"critic"`` (opt-in Critic v5).
+    completion_verification_strategy: Literal["verified", "deterministic", "finisher", "critic"] = (
+        "deterministic"
+    )
+    #: Reasoning effort passed to the fresh-context completion verifier child
+    #: (defaults to ``"adaptive"``: ``"medium"`` on simple turns, escalating to
+    #: inherit the parent model's effort on complex/recovered turns; explicit
+    #: rungs like ``"low"``/``"medium"``/``"high"`` pin that rung, while
+    #: ``None``/``"inherit"`` always inherit the parent model's effort).
+    completion_verification_effort: str | None = "adaptive"
+    #: Optional lazy callback supplying a fresh screenshot (file path, bytes,
+    #: data URI, or ``ImageContent``) ONLY when completion verification reports
+    #: a ``FAIL`` verdict with a visual ``UNMET`` finding.
+    completion_screenshot_provider: CompletionScreenshotProvider | None = None
 
     def __post_init__(self) -> None:
         if self.agent_name and self.agent_id:
@@ -669,6 +761,9 @@ class SessionSpec:
             raise SessionSpecError(
                 spec_refusal_text(wire_errors_sdk_spec.mcp_ready_timeout_invalid())
             )
+        _validate_completion_verification(self.completion_verification)
+        _validate_completion_verification_strategy(self.completion_verification_strategy)
+        _validate_completion_verification_effort(self.completion_verification_effort)
 
     def to_namespace(self) -> argparse.Namespace:
         """The narrow session-factory namespace, field-for-field as exec builds it.

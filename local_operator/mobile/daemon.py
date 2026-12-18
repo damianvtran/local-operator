@@ -37,6 +37,7 @@ import hashlib
 import hmac
 import html
 import inspect
+import io
 import json
 import logging
 import math
@@ -72,6 +73,7 @@ if TYPE_CHECKING:
     # and `JSONResponse` for the rest of the module.
     from starlette.responses import JSONResponse, Response
 
+    from local_operator.clients._http import APIError
     from local_operator.mobile.attach_client import AttachClient
     from local_operator.mobile.projection import LiveInlineUiEnvelope
     from local_operator.mobile.push_transport import PushLane
@@ -126,9 +128,11 @@ from local_operator.mobile.types import (
     CHILD_OPS,
     PROJECTION_TRANSCRIPT_LIMIT,
     PROTOCOL_VERSION,
+    ImageRefsUnsupported,
     SessionProjection,
     SessionRecord,
     SubagentRow,
+    has_image_refs,
 )
 from local_operator.network.types import MeshRefusal
 from local_operator.session.creation import session_created_at
@@ -152,6 +156,7 @@ from local_operator.session.runtime.types import (
     ASK_ATTACHMENTS_UNSUPPORTED,
     BUSY_DELIVERY_CAPABILITY,
     BUSY_DELIVERY_UNSUPPORTED,
+    IMAGE_REFS_CAPABILITY,
 )
 from local_operator.session.store_failures import store_failure
 from local_operator.tui.sidebar_pins import PINS_FILE, read_pins, set_pin
@@ -426,6 +431,297 @@ STT_TOO_LARGE_ERROR = (
     "Try a shorter clip."
 )
 
+#: Per-file RAM ceiling for mobile Voice Lock calibration samples (RFC §5.2 B4).
+#: Matches ``agent-server`` and ``server/routes/stt.py``'s 10 MiB cap; clips are
+#: parsed strictly in memory so biometric audio never spills to ``/tmp``.
+VOICE_PROFILE_MAX_FILE_BYTES = 10 * 1024 * 1024
+#: Multipart framing/field overhead slack above the per-file audio budget.
+VOICE_PROFILE_MULTIPART_SLACK = 256 * 1024
+#: Default max calibration samples per profile when Radient omits the ceiling.
+VOICE_PROFILE_DEFAULT_MAX_SAMPLES = 8
+#: Strict profile_id pattern preventing path traversal before calling Radient.
+VOICE_PROFILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+#: Upstream Radient statuses preserved verbatim so mobile clients can react to
+#: auth, profile state, quality rejections, rate limits, and outages.
+_VOICE_PROFILE_PASSTHROUGH_STATUSES = frozenset({400, 401, 403, 404, 409, 413, 422, 429, 503})
+_VOICE_PROFILE_DEFAULT_EXT_BY_MIME: dict[str, str] = {
+    "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/aac": ".aac",
+    "audio/webm": ".webm",
+    "audio/ogg": ".ogg",
+    "audio/mpeg": ".mp3",
+    "audio/wav": ".wav",
+}
+
+
+class _VoiceProfileBodyTooLarge(Exception):
+    """Raised when a voice-profile multipart upload exceeds the RAM ceiling."""
+
+
+class _BoundedMemoryFile(io.BytesIO):
+    """Strict in-memory buffer for voice-profile audio clips (RFC §5.2 B4).
+
+    Biometric calibration clips up to 10 MiB must never roll over to ``/tmp``.
+    Setting ``_rolled = False`` and ``_max_size = 0`` keeps Starlette's
+    ``UploadFile._in_memory`` true (zero temp files, zero threadpool rollover)
+    and aborts immediately if the uploaded audio crosses ``max_bytes``.
+    """
+
+    _rolled = False
+    _max_size = 0
+
+    def __init__(self, max_bytes: int) -> None:
+        super().__init__()
+        self._limit = max_bytes
+
+    def write(self, b: Any) -> int:
+        with memoryview(b) as view:
+            nbytes = view.nbytes
+        if self.tell() + nbytes > self._limit:
+            raise _VoiceProfileBodyTooLarge
+        return super().write(b)
+
+
+def _upstream_voice_profile_error_message(exc: APIError) -> str:
+    """Extract a clean human error sentence from a Radient error response."""
+    if exc.body:
+        try:
+            parsed = json.loads(exc.body)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            for key in ("error", "msg", "message"):
+                val = parsed.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+            detail = parsed.get("detail")
+            if isinstance(detail, str) and detail.strip():
+                return detail.strip()
+            if isinstance(detail, dict):
+                for key in ("message", "error", "detail"):
+                    val = detail.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+    return str(exc).strip() or "Voice profile request failed."
+
+
+def _voice_profile_api_error_response(exc: APIError) -> tuple[int, str, dict[str, Any]]:
+    """Map an upstream Radient voice-profile ``APIError`` onto ``(status, code, body)``.
+
+    Mirrors ``server/routes/stt.py::_raise_voice_profile_api_error`` so mobile
+    receives the exact promoted quality codes (``enrollment_too_short``,
+    ``enrollment_low_snr``, ``enrollment_clipped``,
+    ``enrollment_multi_speaker_detected``, ``sample_limit_reached``,
+    ``voice_profile_not_found``, ``personal_auth_required``,
+    ``isolation_unavailable``) and optional ``sample_index``.
+    """
+    from local_operator.stt.voice_lock import (
+        CODE_ISOLATION_UNAVAILABLE,
+        extract_radient_enrollment_error,
+    )
+
+    code, sample_index = extract_radient_enrollment_error(exc)
+    raw_status = exc.status_code
+    if raw_status in _VOICE_PROFILE_PASSTHROUGH_STATUSES:
+        status_code = raw_status
+    elif raw_status is None or code == CODE_ISOLATION_UNAVAILABLE:
+        status_code = 503
+    else:
+        status_code = 502
+    effective_code = code or (
+        CODE_ISOLATION_UNAVAILABLE if status_code == 503 else "voice_profile_upstream"
+    )
+    body: dict[str, Any] = {
+        "error": _upstream_voice_profile_error_message(exc),
+        "code": effective_code,
+    }
+    if sample_index is not None:
+        body["sample_index"] = sample_index
+    return status_code, effective_code, body
+
+
+async def _mobile_voice_lock_radient_client(
+    cfg_dir: Path,
+) -> tuple[Any | None, tuple[int, str, dict[str, Any]] | None]:
+    """Resolve a strictly personal-OAuth ``RadientClient`` for mobile Voice Lock routes.
+
+    Enforces RFC §5.1 / B1: biometric voice-profile calls require a personal
+    Radient OAuth session and never fall back to org/tenant API keys or ambient
+    ``RADIENT_API_KEY``.
+    """
+    from pydantic import SecretStr
+
+    from local_operator.clients.radient import RadientClient
+    from local_operator.env import (
+        DEFAULT_RADIENT_API_BASE_URL,
+        resolve_radient_api_base_url,
+    )
+    from local_operator.providers.radient_credentials import (
+        org_destination_refused_sentence,
+        org_oauth_destination_allowed,
+        resolve_radient_oauth_access,
+    )
+    from local_operator.stt.voice_lock import CODE_PERSONAL_AUTH_REQUIRED
+
+    base_url = resolve_radient_api_base_url()
+    access = await resolve_radient_oauth_access(cfg_dir, base_url)
+    if access is None:
+        if not org_oauth_destination_allowed(base_url):
+            return None, (
+                400,
+                CODE_PERSONAL_AUTH_REQUIRED,
+                {
+                    "error": org_destination_refused_sentence(
+                        base_url, DEFAULT_RADIENT_API_BASE_URL
+                    ),
+                    "code": CODE_PERSONAL_AUTH_REQUIRED,
+                },
+            )
+        return None, (
+            403,
+            CODE_PERSONAL_AUTH_REQUIRED,
+            {
+                "error": (
+                    "Voice Lock requires a signed-in personal Radient account "
+                    "(organization API keys are not permitted). Run `lop login radient`."
+                ),
+                "code": CODE_PERSONAL_AUTH_REQUIRED,
+            },
+        )
+    return RadientClient(api_key=SecretStr(access.access_token), base_url=base_url), None
+
+
+async def _read_voice_profile_sample_upload(
+    request: Request,
+) -> tuple[tuple[str, bytes, str] | None, tuple[int, str, dict[str, Any]] | None]:
+    """Read one voice-profile calibration audio clip strictly in bounded RAM.
+
+    Enforces a two-layer 10 MiB hard ceiling (declared ``Content-Length``
+    pre-check + counted ``request.stream()`` + :class:`_BoundedMemoryFile`
+    replacing Starlette's ``SpooledTemporaryFile``) so biometric audio never
+    rolls over to ``/tmp`` (RFC §5.2 B4). Accepts multipart audio field
+    ``audio`` or ``file`` and validates normalized MIME type against
+    :data:`STT_MIME_ALLOWLIST`.
+    """
+    from starlette.datastructures import UploadFile as StarletteUploadFile
+    from starlette.formparsers import MultiPartException, MultiPartParser
+
+    max_bytes = VOICE_PROFILE_MAX_FILE_BYTES
+    limit = max_bytes + VOICE_PROFILE_MULTIPART_SLACK
+
+    def _too_large() -> tuple[int, str, dict[str, Any]]:
+        msg = (
+            f"Audio file exceeds the {max_bytes // (1024 * 1024)} MiB limit."
+            if max_bytes >= 1024 * 1024
+            else f"Audio file exceeds the {max_bytes} byte limit."
+        )
+        return 413, "payload_too_large", {"error": msg, "code": "payload_too_large"}
+
+    declared = (request.headers.get("content-length") or "").strip()
+    # RFC 9110 Content-Length is ASCII digits only; ``str.isdigit()`` accepts
+    # Unicode superscripts like ``²`` that raise ``ValueError`` in ``int()``.
+    if declared.isascii() and declared.isdigit() and int(declared) > limit:
+        return None, _too_large()
+    if not request.headers.get("content-type", "").lower().startswith("multipart/form-data"):
+        return None, (
+            422,
+            "invalid_multipart",
+            {
+                "error": "Request Content-Type must be multipart/form-data.",
+                "code": "invalid_multipart",
+            },
+        )
+
+    async def counted():  # type: ignore[no-untyped-def]
+        size = 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > limit:
+                raise _VoiceProfileBodyTooLarge
+            yield chunk
+
+    class _InMemoryMultiPartParser(MultiPartParser):
+        spool_max_size = max_bytes + 1
+
+        def on_headers_finished(self) -> None:
+            super().on_headers_finished()
+            upload = self._current_part.file
+            if upload is not None:
+                old_file = upload.file
+                bounded = _BoundedMemoryFile(max_bytes)
+                upload.file = bounded  # type: ignore[assignment]
+                upload._max_mem_size = 0
+                if self._files_to_close_on_error and self._files_to_close_on_error[-1] is old_file:
+                    self._files_to_close_on_error[-1] = bounded  # type: ignore[assignment]
+                else:
+                    self._files_to_close_on_error.append(bounded)  # type: ignore[arg-type]
+                old_file.close()
+
+    parser = _InMemoryMultiPartParser(
+        request.headers,
+        counted(),
+        max_files=1,
+        max_fields=16,
+        max_part_size=65536,
+    )
+    try:
+        form = await parser.parse()
+    except _VoiceProfileBodyTooLarge:
+        for open_file in getattr(parser, "_files_to_close_on_error", ()):
+            with contextlib.suppress(Exception):
+                open_file.close()
+        return None, _too_large()
+    except MultiPartException as exc:
+        return None, (
+            422,
+            "invalid_multipart",
+            {
+                "error": str(exc) or "Malformed multipart upload.",
+                "code": "invalid_multipart",
+            },
+        )
+
+    try:
+        upload: StarletteUploadFile | None = None
+        for field_name in ("audio", "file"):
+            candidate = form.get(field_name)
+            if isinstance(candidate, StarletteUploadFile):
+                upload = candidate
+                break
+        if upload is None:
+            return None, (
+                422,
+                "audio_missing",
+                {"error": "audio file is required", "code": "audio_missing"},
+            )
+        payload = await upload.read(max_bytes + 1)
+        if len(payload) > max_bytes:
+            return None, _too_large()
+        if not payload:
+            return None, (
+                422,
+                "audio_empty",
+                {"error": "audio file is empty", "code": "audio_empty"},
+            )
+        media_type = str(upload.content_type or "").split(";", 1)[0].strip().lower()
+        if media_type not in STT_MIME_ALLOWLIST:
+            return None, (
+                422,
+                "unsupported_media_type",
+                {
+                    "error": f"Unsupported audio format: {media_type or 'unknown'}.",
+                    "code": "unsupported_media_type",
+                },
+            )
+        raw_name = os.path.basename((upload.filename or "").replace("\\", "/"))
+        default_name = f"sample{_VOICE_PROFILE_DEFAULT_EXT_BY_MIME.get(media_type, '.wav')}"
+        filename = raw_name if raw_name and raw_name not in (".", "..") else default_name
+        return (filename, payload, media_type), None
+    finally:
+        await form.close()
+
+
 #: The client classes the transcribe log line may name. The web client and the
 #: phone app declare themselves with a multipart ``client`` field; anything else
 #: (an older client, a probe, a hand-rolled curl) is classified coarsely from
@@ -626,6 +922,13 @@ def _query_flag(request: Request, name: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class _StatusAsks:
+    # Only the last successful index reading since THIS full projection. A
+    # replacement frame (even a zero) must retire the old fallback atomically.
+    latest: tuple[int, int] | None = None
+
+
 class SessionEntry:
     """One phone-visible session: its latest projection plus the dial state.
 
@@ -635,7 +938,8 @@ class SessionEntry:
 
     def __init__(self, record: SessionRecord) -> None:
         self.record = record
-        self.projection: SessionProjection | None = None
+        self._projection: SessionProjection | None = None
+        self.status_asks: _StatusAsks | None = None
         # Runtime frames carry row deltas, not replacement snapshots. Keep
         # them beside the projection: a row and its sidecar can arrive in either
         # order, and neither changes the installed-client transcript shape.
@@ -670,6 +974,17 @@ class SessionEntry:
         # ``_connect_phone``, so pure token streaming never calls
         # ``notify_list_changed()``.
         self._last_list_sig: tuple[Any, ...] | None = None
+
+    @property
+    def projection(self) -> SessionProjection | None:
+        return self._projection
+
+    @projection.setter
+    def projection(self, projection: SessionProjection | None) -> None:
+        # Either full-frame source restores authoritative counts, including 0.
+        # Lightweight status updates mutate the existing projection in place.
+        self._projection = projection
+        self.status_asks = None
 
     def live_inline_ui(self) -> dict[str, LiveInlineUiEnvelope]:
         from local_operator.mobile.projection import project_live_inline_ui
@@ -752,6 +1067,27 @@ class SessionEntry:
         return self._req_seq
 
 
+def _live_state_of(entry: SessionEntry | None, *, provisional: bool = False) -> str:
+    """Resolve the catalogue ``live_state`` token for a local session entry."""
+    if entry is not None:
+        record = entry.record
+        # The catalogue's own mapping, so the two surfaces cannot disagree about
+        # what a record means. ``wedged`` first: a stopped owner outranks the
+        # busy flag, which may be a stale True from before the beat went quiet.
+        heartbeat = float(getattr(record, "heartbeat_at", 0.0) or 0.0)
+        if heartbeat > 0.0 and time.time() - heartbeat > registry.HEARTBEAT_TIMEOUT_S:
+            return "wedged"
+        if getattr(record, "busy", False):
+            return "busy"
+        if not getattr(record, "detached", False):
+            return "attached"
+        return "idle"
+    if provisional:
+        # The phone-woken window: ranked as the live idle row it is becoming.
+        return "idle"
+    return ""
+
+
 def _rank_row(
     session_id: str,
     *,
@@ -762,8 +1098,8 @@ def _rank_row(
     attention: dict[str, Any],
     pending_kind: str,
     provisional: bool = False,
-) -> tuple[tuple[int, int, float, str], bool]:
-    """``(rank, active)`` for one merged summary, taken from the SHARED home.
+) -> tuple[tuple[int, int, float, str], bool, bool]:
+    """``(rank, active, running)`` for one merged summary, taken from the SHARED home.
 
     WHY THIS EXISTS AT ALL — the jitter it removes. The phone used to sort on a
     key it derived here, out of whatever the merge happened to hold, while the
@@ -829,32 +1165,25 @@ def _rank_row(
     from local_operator.resume import SessionRow
     from local_operator.session.catalog import entry_for
 
-    live_state = ""
-    pending: str | None = None
-    if entry is not None:
-        record = entry.record
-        # The catalogue's own mapping, so the two surfaces cannot disagree about
-        # what a record means. ``wedged`` first: a stopped owner outranks the
-        # busy flag, which may be a stale True from before the beat went quiet.
-        heartbeat = float(getattr(record, "heartbeat_at", 0.0) or 0.0)
-        if heartbeat > 0.0 and time.time() - heartbeat > registry.HEARTBEAT_TIMEOUT_S:
-            live_state = "wedged"
-        elif getattr(record, "busy", False):
-            live_state = "busy"
-        elif not getattr(record, "detached", False):
-            live_state = "attached"
-        else:
-            live_state = "idle"
-        pending = getattr(record, "pending", None) or None
-    if entry is None and provisional:
-        # The phone-woken window: ranked as the live idle row it is becoming.
-        live_state = "idle"
+    live_state = _live_state_of(entry, provisional=provisional)
+    pending: str | None = (
+        getattr(entry.record, "pending", None) or None if entry is not None else None
+    )
     if pending is None and pending_kind:
         # The record has not carried the gate yet (the live projection saw it
         # first). Same vocabulary the catalogue ranks on, so the row is ranked
         # rather than left in the idle band for a poll.
         pending = "approval" if pending_kind == "approval" else "answer"
 
+    # A legacy queued question mirror is not a gate. Prefer the explicit
+    # owner bit; the live projection may reach us before the registry update.
+    queued = bool(entry and getattr(entry.record, "pending_queued", False))
+    if entry is not None and entry.projection is not None:
+        p = entry.projection
+        if p.pending_count or pending_kind == "approval":
+            queued = False
+        elif pending_kind == "ask" and p.asks_open is not None:
+            queued = True
     shared = SessionRow(
         session_id,
         mtime,
@@ -862,9 +1191,10 @@ def _rank_row(
         created_at=created_at,
         live_state=live_state,
         pending=pending,
+        pending_queued=queued,
     )
     built = entry_for(shared, attention)
-    return built.rank, built.active
+    return built.rank, built.active, built.for_sidebar().running
 
 
 def _advertisable_counts(entry: SessionEntry | None) -> tuple[int | None, int | None]:
@@ -1878,6 +2208,7 @@ class SessionTable:
                 degraded = bool(entry.degraded)
             counts = _advertisable_counts(entry)
             p = entry.projection if entry else None
+            opened = _open_ask_time(p)
             row = durable.get(session_id)
             identity = self._durable_identities.get(session_id) or _DurableIdentity()
             live_model = p.model_label if p else (entry.record.model_label if entry else "")
@@ -1904,7 +2235,10 @@ class SessionTable:
                 or (float(getattr(entry.record, "started_at", 0.0) or 0.0) if entry else 0.0)
             )
             mtime = row.mtime if row else entry.record.started_at if entry else 0
-            rank, is_active = _rank_row(
+            background = _advertisable_background(entry)
+            provisional = session_id in self.provisional_active
+            live_state = _live_state_of(entry, provisional=provisional)
+            rank, is_active, running = _rank_row(
                 session_id,
                 entry=entry,
                 row=row,
@@ -1916,7 +2250,7 @@ class SessionTable:
                 # accepted but has not yet seen register a record. Ranking it as a
                 # live row is what makes it land in Active at once instead of
                 # flashing under Previous until the runtime publishes.
-                provisional=session_id in self.provisional_active,
+                provisional=provisional,
             )
             ranks[session_id] = (rank, is_active)
             out.append(
@@ -2003,9 +2337,15 @@ class SessionTable:
                     "subagents_queued": counts[1],
                     # The orthogonal Running fact and the two counts the pair
                     # above does not carry; see ``_advertisable_background``.
-                    **_advertisable_background(entry),
+                    **background,
+                    "running": bool(
+                        running or background["background_work"] or (p and p.streaming)
+                    ),
                     "ended": ended,
                     "degraded": degraded,
+                    # Additive local liveness state (matching remote summaries)
+                    # so Relay Web and Mobile App detect wedged local sessions.
+                    "live_state": live_state,
                     # WHO opened this conversation, when an agent did — the
                     # frozen three-key object the desktop wire publishes
                     # (``resume.OPENED_BY_KEYS``), or None on every ordinary
@@ -2056,6 +2396,14 @@ class SessionTable:
                         self._last_user_times.get(session_id) if entry is not None else None
                     ),
                     "completion_kind": attention.get("kind") or "",
+                    "human_unread": attention.get("human_unread"),
+                    # Bind explicit broad reads to the rendered head even when
+                    # the row had no human token. A later badge is not a view.
+                    **(
+                        {"completion_revision": attention["revision"]}
+                        if attention.get("unseen") and "revision" in attention
+                        else {}
+                    ),
                     # Shared completion receipts, not transcript activity or
                     # heartbeat freshness, decide whether an outcome is unread.
                     "unseen": self._is_unseen(session_id, row, entry),
@@ -2076,6 +2424,10 @@ class SessionTable:
                     # the APPROVAL signals, and an ask is a question the agent
                     # can keep working through rather than a run held hostage.
                     "asks_open": (p.asks_open if p is not None else None),
+                    **({"ask_opened_at_ms": opened} if opened else {}),
+                    # Cache-only provenance, removed by _list_frame. Tie it to
+                    # THIS row, not a later poll or a namesake generation.
+                    **({"_status_only": entry.status_asks} if entry and entry.status_asks else {}),
                 }
             )
         # THE SHARED RANK, straight from ``_rank_row`` — not a key re-derived
@@ -3014,6 +3366,7 @@ def _durable_projection(
             state.capped_has_older = projection.transcript_has_older
             state.capped_head_pinned = projection.transcript_head_pinned
             state.capped_opener_absent = projection.transcript_opener_absent
+    _mark_local_fork_point(directory, projection.transcript)
     #: Turn supplements (memo §3.1 row 18): the durable rows are CUSTOM entries,
     #: which fold_history (messages only) never sees, so the sibling map is
     #: copied from the durable fold's own per-anchor collection. Old app builds
@@ -3341,7 +3694,9 @@ def _lapsed_window(config_dir: Path) -> int:
     return lapsed_visible_ms(config_dir, poll_now=True)
 
 
-def _notifications_block() -> dict[str, Any] | None:
+def _notifications_block(
+    sessions: list[dict[str, Any]] | None = None, status_only: dict[str, _StatusAsks] | None = None
+) -> dict[str, Any] | None:
     """The list payload's ``notifications`` block: the inbox badge, one read.
 
     A SIBLING of ``unread`` on the list payload, for that block's own reason: a
@@ -3359,19 +3714,55 @@ def _notifications_block() -> dict[str, Any] | None:
     ``waiting_count`` is every pending ask, and a second implementation of that
     split is a second thing that can disagree with the reel.
     """
-    from local_operator.notifications.items import counts as inbox_counts
+    from local_operator.notifications import items as inbox
     from local_operator.paths import config_dir
 
     try:
-        return dict(inbox_counts(config_dir()))
+        root = config_dir()
+        unreadable: set[str] = set()
+        asks = inbox.open_asks(root, unreadable=unreadable)
+        block = dict(inbox.counts(root, asks=asks))
+        if sessions is not None:
+            # Enrich the frame's copies, not the cached list or badge aggregate.
+            # A lost notification decoration cannot suppress a valid badge.
+            try:
+                counts, opened, notified, urgent = inbox.session_attention_with_urgent(root, asks)
+                for row in sessions:
+                    if row.get("locality") == "remote":
+                        continue
+                    sid = row["session_id"]
+                    if sid in notified:
+                        row["agent_unread_at_ms"] = notified[sid]
+                    if sid in urgent:
+                        row["agent_urgent_at_ms"] = urgent[sid]
+                    if sid in unreadable:
+                        continue
+                    if status_only and sid in status_only and "asks_open" in row:
+                        # The unwatched projection's tally and clock are frozen
+                        # at its last full frame. The same index read that feeds
+                        # the badge knows about arrivals, answers and deadlines.
+                        row["asks_open"] = counts.get(sid, 0)
+                        row.pop("ask_opened_at_ms", None)
+                        status_only[sid].latest = (row["asks_open"], opened.get(sid, 0))
+                    elif sid in counts and row.get("asks_open") is None:
+                        # A cold conversation can still own a durable ask. Live
+                        # counts (including zero) are authoritative when present.
+                        row["asks_open"] = counts[sid]
+                    if sid in opened and row.get("asks_open"):
+                        row["ask_opened_at_ms"] = max(row.get("ask_opened_at_ms", 0), opened[sid])
+            except Exception:  # noqa: BLE001 -- return the independent badge
+                logger.debug("relay: sidebar attention unavailable", exc_info=True)
+        return block
     except Exception:  # noqa: BLE001 -- absent means unknown, never zero
         logger.debug("relay: notifications block unavailable", exc_info=True)
         return None
 
 
-def _notifications_frame() -> dict[str, dict[str, Any]]:
+def _notifications_frame(
+    sessions: list[dict[str, Any]] | None = None, status_only: dict[str, _StatusAsks] | None = None
+) -> dict[str, dict[str, Any]]:
     """The frame's inbox key, present only when the store could be read."""
-    block = _notifications_block()
+    block = _notifications_block(sessions, status_only)
     return {} if block is None else {"notifications": block}
 
 
@@ -3436,6 +3827,24 @@ class _CapabilityCarrier(Protocol):
     capabilities: list[str]
 
 
+def _prepare_continuation_frame(record: _CapabilityCarrier, frame: dict[str, Any]) -> None:
+    """Apply the same capability gates at photo preflight and final socket write."""
+    # Refuse, never strip: neither a caption alone nor an urgent steer is equivalent.
+    if has_image_refs(frame.get("images")) and IMAGE_REFS_CAPABILITY not in record.capabilities:
+        raise ImageRefsUnsupported()
+    if (
+        (delivery := frame.get("delivery"))
+        and delivery != "steer"
+        and BUSY_DELIVERY_CAPABILITY not in record.capabilities
+    ):
+        raise ValueError(BUSY_DELIVERY_UNSUPPORTED)
+    # Unlike content and delivery, metadata is additive. Only the selected
+    # owner can accept a viewer declaration on a negotiated connection.
+    _strip_unsupported_annotation(record, frame)
+    if frame.get("inline_ui") is not True or INLINE_UI_V1 not in record.capabilities:
+        frame.pop("inline_ui", None)
+
+
 def _strip_unsupported_annotation(record: _CapabilityCarrier, frame: dict[str, Any]) -> None:
     """Drop the input-mode annotation for an owner that cannot store it.
 
@@ -3456,6 +3865,13 @@ def _strip_unsupported_annotation(record: _CapabilityCarrier, frame: dict[str, A
     frame.pop("input_path", None)
 
 
+def _open_ask_time(projection: SessionProjection | None) -> int:
+    """The newest open question may precede the next fleet-index write."""
+    if not projection or not projection.asks_open:
+        return 0
+    return max((ask.created_at for ask in projection.asks or () if ask.status == "open"), default=0)
+
+
 def _entry_list_sig(entry: SessionEntry) -> tuple[Any, ...]:
     """Compact signature of every field ``_merge_summaries`` reads from ``entry``.
 
@@ -3467,6 +3883,11 @@ def _entry_list_sig(entry: SessionEntry) -> tuple[Any, ...]:
     rec = entry.record
     counts = _advertisable_counts(entry)
     bg = tuple(sorted(_advertisable_background(entry).items()))
+    work = (
+        getattr(rec, "busy", False),
+        getattr(rec, "pending", None),
+        getattr(rec, "pending_queued", False),
+    )
     if p is None:
         return (
             entry.ended,
@@ -3478,6 +3899,7 @@ def _entry_list_sig(entry: SessionEntry) -> tuple[Any, ...]:
             str(getattr(rec, "updating", "") or ""),
             counts,
             bg,
+            work,
             None,
         )
     todos_open = sum(
@@ -3493,6 +3915,7 @@ def _entry_list_sig(entry: SessionEntry) -> tuple[Any, ...]:
         str(getattr(rec, "updating", "") or ""),
         counts,
         bg,
+        work,
         p.conversation_name,
         p.cwd,
         p.model_label,
@@ -3501,7 +3924,9 @@ def _entry_list_sig(entry: SessionEntry) -> tuple[Any, ...]:
         bool(p.pending),
         p.pending.kind if p.pending else "",
         p.pending_count,
+        entry.status_asks is not None,
         p.asks_open,
+        _open_ask_time(p),
         bool(p.asks),
         p.ended,
         p.degraded,
@@ -3732,6 +4157,8 @@ def _apply_status_meta(entry: Any, meta: Any) -> bool:
     if not isinstance(meta, dict) or entry.projection is None:
         return False
     entry.last_frame_at = time.monotonic()
+    if getattr(entry, "status_asks", None) is None:
+        entry.status_asks = _StatusAsks()
     proj = entry.projection
     proj.heartbeat_stale = False
     if "streaming" in meta:
@@ -3761,13 +4188,76 @@ def _apply_status_meta(entry: Any, meta: Any) -> bool:
 
 
 def _projection_from_json(data: dict[str, Any], record: SessionRecord) -> SessionProjection:
-    """The daemon's rebuild seam: the shared wire-types rebuild, plus the
-    opening-user-message pin (a DAEMON-side repair for older sessions — see
-    :func:`_pin_opening_user_message`), which no other consumer wants."""
+    """Rebuild a local dial frame with daemon-only repairs for older senders."""
+    from local_operator.mobile.projection import (
+        projected_job_result,
+        visible_projected_rows,
+    )
     from local_operator.mobile.types import _projection_from_json as _rebuild
 
+    # Only the local dial's worker thread may reconcile with local history. An
+    # older runtime stripped receipt metadata from *all* job notices, including
+    # media. Match stable IDs in one cached display tail, never by position,
+    # preview text or a scan per notice. Keep live-only invocation stamps.
+    rows = data.get("transcript")
+    if (
+        data.get("session_id") == record.session_id
+        and isinstance(rows, list)
+        and any(projected_job_result(row) for row in rows)
+    ):
+        from local_operator.mobile.remote_sessions import (
+            _legacy_seed_anchor,
+            _seed_cursor,
+            _splice_seed_history,
+        )
+
+        facts = {"job_status", "job_held", "media_result", "material", "content_type"}
+        stripped = {
+            index: cursor
+            for index, row in enumerate(rows)
+            if projected_job_result(row)
+            and facts.isdisjoint(row.get("details") or {})
+            and (cursor := _seed_cursor(row))
+        }
+        if stripped:
+            tail, _ = _history_page(
+                record.session_id, None, PROJECTION_TRANSCRIPT_LIMIT, durable_only=False
+            )
+            receipts = {entry.id: entry for entry in tail if projected_job_result(vars(entry))}
+            rows = list(rows)
+            for index, cursor in stripped.items():
+                if receipt := receipts.get(cursor):
+                    recovered = receipt.to_json()
+                    if rows[index].get("invocation_start") is True:
+                        recovered["invocation_start"] = True
+                    rows[index] = recovered
+
+        # A pin predates has_older and isn't itself a usable tail cursor. If
+        # filtering stranded it, page from the raw window, as on a mesh owner.
+        visible = visible_projected_rows(rows)
+        data = {**data, "transcript": visible}
+        pinned = data.get("transcript_head_pinned")
+        anchor = _legacy_seed_anchor(rows, visible, head_pinned=pinned)
+        if anchor is not None and (pinned or data.get("transcript_has_older")):
+            page, more = _history_page(
+                record.session_id, anchor.before, anchor.limit, durable_only=False
+            )
+            if page:
+                data = _splice_seed_history(
+                    data,
+                    _history_response(page, more),
+                    pinned=anchor.pinned,
+                    limit=anchor.limit,
+                )
     projection = _rebuild(data, record)
     _pin_opening_user_message(projection, record)
+    # A still-running older owner has no stamp. Repair only the LOCAL dial,
+    # after pinning; mesh frames share the serializer but not our provenance.
+    sid = record.session_id
+    if projection.session_id == sid and sid not in ("", ".", "..") and Path(sid).name == sid:
+        from local_operator.paths import config_dir
+
+        _mark_local_fork_point(config_dir() / "sessions" / sid, projection.transcript)
     return projection
 
 
@@ -3869,6 +4359,25 @@ def _pin_opening_user_message(projection: SessionProjection, record: SessionReco
         return
 
 
+def _mark_local_fork_point(directory: Path, rows: list[Any]) -> None:
+    """Apply owner evidence on a worker, before capping, digesting or diffing.
+
+    The list belongs to this response, but its entries can be shared with the
+    durable fold. Replace only changed rows, retaining verified page cuts.
+    """
+    from dataclasses import replace
+
+    from local_operator.session.fork_point import fork_point_id
+
+    if not rows:
+        return
+    anchor = fork_point_id(directory)
+    for index, row in enumerate(rows):
+        marked = anchor is not None and row.kind == "user" and row.id == anchor
+        if row.fork_point is not marked:
+            rows[index] = replace(row, fork_point=marked)
+
+
 def _transcript_entry_json(entry: Any) -> dict[str, Any]:
     """Serialize one mobile TranscriptEntry for the history payload."""
     return entry.to_json()
@@ -3885,10 +4394,10 @@ def _projection_frame(projection: SessionProjection) -> dict[str, Any]:
     whole. Degradation is tiered and lossless for the collapsed view (see
     ``cap_projection_frame``); the retained projection object is untouched.
     """
-    from local_operator.harness.rows import completion_notice
+    from local_operator.harness.rows import completion_notice, retained_failure_notice
     from local_operator.mobile.projection import (
         cap_projection_frame,
-        is_mcp_guidance_notice,
+        visible_projected_rows,
     )
     from local_operator.mobile.types import TranscriptEntry, advance_received_age
 
@@ -3905,17 +4414,26 @@ def _projection_frame(projection: SessionProjection) -> dict[str, Any]:
     # A relay can attach to a runtime that folded its window before this rule
     # existed. Put the same display filter on its way out, before frame budgeting
     # and SSE digesting, without changing the retained upstream projection.
-    visible = [
-        row
-        for row in projection.transcript
-        if not is_mcp_guidance_notice(row.kind, row.custom_type, row.details)
-    ]
-    if len(visible) != len(projection.transcript):
+    historical = None if projection.streaming else retained_failure_notice(projection.attention)
+    visible = visible_projected_rows(projection.transcript)
+    if historical is not None and any(row.id == historical[0] for row in visible):
+        historical = None
+    if historical is not None:
+        earlier_anchor, label = historical
+        visible.append(
+            TranscriptEntry(
+                id=earlier_anchor, kind="notice", text=label, details={"severity": "error"}
+            )
+        )
+    if visible != projection.transcript:
         projection = copy.copy(projection)
         projection.transcript = visible
     data, degraded = cap_projection_frame(projection)
     attention = projection.attention
-    data["attention"] = attention
+    # A projection can be the first frame of a deep link. Older relays already
+    # passed through human_unread without supporting a retained-token receipt;
+    # advertise that distinction here, never on the shared attach projection.
+    data["attention"] = {**attention, "human_unread_supported": True} if attention else attention
     # A CUT-OFF'S END REACHES THE PHONE HERE OR NOWHERE. ``ProjectionFold``
     # learns ``stop_reason``/``cut_off`` from a folded ``AgentEndEvent``, and a
     # runtime that dies mid-turn never emits one — the follower's socket simply
@@ -4242,8 +4760,17 @@ def _is_turn_in_flight(exc: BaseException) -> bool:
     )
 
 
+def _check_photo_owner(daemon: "MobileDaemon", entry: SessionEntry, fields: dict[str, Any]) -> None:
+    # A TUI's PID and socket survive /new and /resume. Neither a rebound
+    # entry nor a replacement generation may inherit an in-flight upload.
+    if has_image_refs(fields.get("images")):
+        session_id = fields["session_id"]
+        if entry.writer is None or _entry_for_session(daemon, session_id) is not entry:
+            raise KeyError(session_id)
+
+
 async def _deliver_continuation(
-    daemon: "MobileDaemon", pid: int, op: str, body: dict[str, Any]
+    daemon: "MobileDaemon", entry: SessionEntry, op: str, body: dict[str, Any]
 ) -> tuple[dict[str, Any], str]:
     """Deliver a live prompt/steer, steering a prompt that meets a running turn.
 
@@ -4271,6 +4798,10 @@ async def _deliver_continuation(
     already starts a turn). An owner that predates the field ignores it and
     keeps its old wait, which is the pre-change behaviour, not a regression.
     """
+    # Check after publication and again after a busy refusal, before even
+    # negotiating capabilities (a different owner must not invite inline retry).
+    _check_photo_owner(daemon, entry, body)
+    pid = entry.record.pid
     if op != "prompt":
         return await daemon.request(pid, op, **body), op
     try:
@@ -4278,6 +4809,7 @@ async def _deliver_continuation(
     except RuntimeError as exc:
         if not _is_turn_in_flight(exc):
             raise
+    _check_photo_owner(daemon, entry, body)
     return await daemon.request(pid, "steer", **body), "steer"
 
 
@@ -4966,7 +5498,10 @@ def _history_page(
             from local_operator.mobile.durable import journal_rows_page
 
             canonical = journal_rows_page(directory, before_id=before, limit=limit)
-            return canonical if canonical is not None else (_ResetPage("cursor not found"), False)
+            if canonical is None:
+                return _ResetPage("cursor not found"), False
+            _mark_local_fork_point(directory, canonical[0])
+            return canonical
         state = _durable_fold_cache().load(directory)
     except compression.ArchiveError as exc:
         # NOT AN EMPTY CONVERSATION: the transcript exists, it just could not be
@@ -4988,15 +5523,20 @@ def _history_page(
 
     if after:
         forward = _forward_page(state, after, limit)
-        return forward if forward is not None else (_ResetPage("cursor not found"), False)
-    if before:
+        if forward is None:
+            return _ResetPage("cursor not found"), False
+        page, more = forward
+    elif before:
         # Every cursor page comes from the journal: the render's order is not the
         # journal's, and its head re-serves rows whose originals sit below the
         # cut. See this function's docstring for the measurement.
-        return _journal_page(directory, state, before=before, limit=limit)
-    entries = state.render
-    page = entries[-limit:] if len(entries) > limit else list(entries)
-    return page, len(entries) > len(page)
+        page, more = _journal_page(directory, state, before=before, limit=limit)
+    else:
+        entries = state.render
+        page = entries[-limit:] if len(entries) > limit else list(entries)
+        more = len(entries) > len(page)
+    _mark_local_fork_point(directory, page)
+    return page, more
 
 
 def _image_bytes(record: SessionRecord, entry_id: str, index: int) -> tuple[bytes, str] | None:
@@ -5138,11 +5678,15 @@ def _attachment_bytes(
         # moved without it) is an ordinary 404, never an exception.
         if not block.attachment:
             return None
-        resolved = AttachmentStore().get_bytes(block.attachment)
+        store = AttachmentStore()
+        desc = store.describe_blob(block.attachment)
+        resolved = store.get_bytes(block.attachment)
         if resolved is None:
             return None
         raw, sidecar_mime = resolved
         fallback = "image/png" if kind == "image" else "video/mp4"
+        if desc is not None and desc.tier == "lossy":
+            return raw, sidecar_mime or fallback
         return raw, block.content_type or sidecar_mime or fallback
     data = block.data
     if not data:
@@ -6915,21 +7459,6 @@ class MobileDaemon:
 
         frame: dict[str, Any] = {"op": op, "req": req, **fields}
         if (
-            op in ("prompt", "steer")
-            and (delivery := frame.get("delivery"))
-            and delivery not in ("steer", "")
-            and BUSY_DELIVERY_CAPABILITY not in entry.record.capabilities
-        ):
-            # REFUSE, NEVER STRIP — the relay's half of the gate the attach
-            # client enforces on its own connections (``AttachClient.
-            # _delivery_fields``). A ``queue``/``both`` mode is a promise
-            # about WHEN the owner's running tool may be cancelled; an owner
-            # without ``busy-delivery-v1`` would silently drop the key and
-            # deliver an urgent steer the user explicitly did not ask for.
-            # Raised before a future is registered, as a ``ValueError`` the
-            # HTTP layer already renders as a 422 carrying this sentence.
-            raise ValueError(BUSY_DELIVERY_UNSUPPORTED)
-        if (
             op == "ask_respond"
             and frame.get("images")
             and ASK_ATTACHMENTS_CAPABILITY not in entry.record.capabilities
@@ -6943,21 +7472,10 @@ class MobileDaemon:
             # already renders as a 422 carrying this sentence.
             raise ValueError(ASK_ATTACHMENTS_UNSUPPORTED)
         if op in ("prompt", "steer"):
-            # THE STRIP-GATE (mobile STT — see _strip_unsupported_annotation): the
-            # phone sends its provenance, the relay forwards it only to an owner
-            # that advertised the capability. Placed here, in the relay's own
-            # hand-written writer, beside where the operator signature is attached
-            # — the same seam, because this is the one place a phone-shaped frame
-            # becomes a control frame.
-            _strip_unsupported_annotation(entry.record, frame)
-        # The declaration is per send and is not authority. Only the selected
-        # owner can accept it, on a connection that negotiated this capability.
-        # A busy prompt and its same-id steer fallback keep the same declaration.
-        if (
-            op not in ("prompt", "steer")
-            or frame.get("inline_ui") is not True
-            or INLINE_UI_V1 not in entry.record.capabilities
-        ):
+            # Recheck at send time, including the same-id busy fallback: the
+            # owner may have changed since the phone's upload preflight.
+            _prepare_continuation_frame(entry.record, frame)
+        else:
             frame.pop("inline_ui", None)
         proof = _operator_request_proof(entry, op, fields)
         if proof is not None:
@@ -6975,6 +7493,8 @@ class MobileDaemon:
         if handshake is not None:
             frame["operator_handshake"] = handshake
         frame = await fit_request_frame(frame)
+        if op in ("prompt", "steer"):
+            _check_photo_owner(self, entry, frame)
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending_reqs[(pid, req)] = future
         try:
@@ -8035,6 +8555,7 @@ def build_app(daemon: MobileDaemon):
                 await _cleanup_stream(getattr(self.body_iterator, "aclose", None))
                 await _cleanup_stream(self._release)
 
+    from local_operator.mobile import image_uploads
     from local_operator.mobile.remote_sessions import RemoteSessionError, RemoteViews
     from local_operator.mobile.remote_sessions import (
         admit_command as admit_remote_command,
@@ -8052,6 +8573,8 @@ def build_app(daemon: MobileDaemon):
     )
     from local_operator.paths import config_dir as _relay_config_dir
 
+    # Hold retry receipts for the same interval as a cold mobile wake.
+    uploads = image_uploads.ImageUploads(PROMPT_WAKE_DEADLINE_S)
     relay_root = _relay_config_dir()
     remote_views = RemoteViews()
 
@@ -8402,6 +8925,8 @@ def build_app(daemon: MobileDaemon):
         return response
 
     async def logout(request: Request) -> Response:
+        if authed(request) and cross_origin_mutation(request) is None:
+            await uploads.logout(request, daemon.password or "")
         response = RedirectResponse("/login", status_code=303)
         response.delete_cookie(COOKIE_NAME)
         # Drafts and uncertain command bodies are private authenticated state.
@@ -8508,7 +9033,20 @@ def build_app(daemon: MobileDaemon):
 
         # A copy: ``summaries()`` hands out the cache, and the appends below are
         # this request's answer, not the table's state.
-        sessions = list(await daemon.table.summaries())
+        sessions = [dict(row) for row in await daemon.table.summaries()]
+        # Strip the internal marker before peer merging or any fallible enrichment.
+        status_only = {}
+        for row in sessions:
+            state = row.pop("_status_only", None)
+            if state is not None:
+                status_only[row["session_id"]] = state
+                # A failed read must not clear a new question or resurrect an
+                # old one by reverting to the unwatched, frozen projection.
+                if state.latest is not None:
+                    row["asks_open"], opened = state.latest
+                    row.pop("ask_opened_at_ms", None)
+                    if opened:
+                        row["ask_opened_at_ms"] = opened
         # TEMPORARY CHATS only for a client that asked (``include_temporary``,
         # gated on ``features.temporary_chats``): both transports take the flag,
         # for the reason ``include_peers`` does — the home screen reads the SSE
@@ -8528,9 +9066,13 @@ def build_app(daemon: MobileDaemon):
                 # refuses a remote id with 404 rather than needing a flag.
                 row["tags"] = []
                 row["primary"] = None
-            sessions.extend(peers)
+            sessions.extend(dict(row) for row in peers)
+        pin_order = {sid: i for i, sid in enumerate(daemon.table.pins)}
+        for row in sessions:
+            if row.get("pinned") and row["session_id"] in pin_order:
+                row["pin_order"] = pin_order[row["session_id"]]
         notifications_frame, feature_flags = await asyncio.to_thread(
-            lambda: (_notifications_frame(), _feature_flags())
+            lambda: (_notifications_frame(sessions, status_only), _feature_flags())
         )
         return {
             "sessions": sessions,
@@ -8552,8 +9094,14 @@ def build_app(daemon: MobileDaemon):
                 # Sourced from core's feature registry (`notifications_seen`), so
                 # the phone keys on ONE fact rather than a relay-side literal.
                 "features": feature_flags,
+                "human_unread": 1,
                 "i18n": {"catalogues": 1},
                 "stt": await stt_availability(),
+                # Relay capability advertising ``GET /api/voice-profiles`` and
+                # ``POST /api/voice-profiles/{profile_id}/samples`` so mobile
+                # clients can inspect Voice Lock profiles and upload phone
+                # microphone calibration samples without probing older relays.
+                "voice_profiles": 1,
                 # A RELAY capability, like ``i18n``: it says this build actually
                 # serves ``GET /api/tags`` and ``PUT /api/sessions/{id}/tags``,
                 # so a client may render assignment controls only when the
@@ -8562,6 +9110,7 @@ def build_app(daemon: MobileDaemon):
                 # contract, not this app's routing table (see the i18n note
                 # above), and the two must not be conflated.
                 "session_tags": {"available": True},
+                "image_uploads": dict(image_uploads.CAPABILITY),
                 # Rollout requires the complete remote baseline. Partial backend
                 # builds explicitly declare their operations; old phones ignore
                 # this object, new ones do not mistake local support for mesh.
@@ -9556,9 +10105,13 @@ def build_app(daemon: MobileDaemon):
         # not need; what IS checked is the value's shape and whether it names a
         # device of this computer (see ``known_device_id``).
         device_id = body.get("device_id") if isinstance(body, dict) else None
+        if "target" in body and body["target"] != "human_unread":
+            return JSONResponse({"error": "unknown receipt target"}, status_code=422)
+        # Unadvertised, legacy `human: true` was ignored. Preserve that refusal:
+        # only the new discriminator allows a read below the broad head.
         try:
             state = await asyncio.to_thread(
-                AttentionStore().acknowledge, f"session/{session_id}", token
+                AttentionStore().acknowledge, f"session/{session_id}", token, human="target" in body
             )
         except SupersededCompletionToken:
             # A REAL token that a newer completion has replaced. Its own 409
@@ -9662,6 +10215,8 @@ def build_app(daemon: MobileDaemon):
             body = await request.json()
         except (ValueError, UnicodeDecodeError):
             return JSONResponse({"error": "items is required; update the client"}, status_code=422)
+        if isinstance(body, dict) and "target" in body:
+            return JSONResponse({"error": "receipt target belongs on each item"}, status_code=422)
         items = body.get("items") if isinstance(body, dict) else None
         if not isinstance(items, list) or not items:
             return JSONResponse(
@@ -9677,7 +10232,7 @@ def build_app(daemon: MobileDaemon):
         # copy cannot drift (``local_operator.session.attention``'s own note).
         from local_operator.session.attention import _SESSION_ID_RE
 
-        receipts: list[tuple[str, str]] = []
+        receipts: list[tuple[str, str, bool]] = []
         for item in items:
             session_id = item.get("session_id") if isinstance(item, dict) else None
             token = item.get("completion_token") if isinstance(item, dict) else None
@@ -9698,7 +10253,9 @@ def build_app(daemon: MobileDaemon):
                     },
                     status_code=422,
                 )
-            receipts.append((session_id, token))
+            if "target" in item and item["target"] != "human_unread":
+                return JSONResponse({"error": "unknown receipt target"}, status_code=422)
+            receipts.append((session_id, token, "target" in item))
         # The known-session check runs in the worker with the write: it stats
         # the durable directory, and the single route's own contract is the bar
         # (a live generation OR a durable user conversation; everything else is
@@ -9713,17 +10270,17 @@ def build_app(daemon: MobileDaemon):
                 ("unknown", None) for _ in receipts
             ]
             batched: list[int] = []
-            for index, (session_id, _token) in enumerate(receipts):
+            for index, (session_id, _, _) in enumerate(receipts):
                 if session_id not in entry_ids and _durable_user_session_dir(session_id) is None:
                     continue
                 batched.append(index)
             verdicts = store.acknowledge_many(
-                [(f"session/{receipts[index][0]}", receipts[index][1]) for index in batched]
+                [(f"session/{receipts[i][0]}", receipts[i][1], receipts[i][2]) for i in batched]
             )
             for index, verdict in zip(batched, verdicts):
                 outcomes[index] = (verdict["status"], verdict["state"])
             result: dict[str, Any] = {"read": [], "superseded": [], "unknown": []}
-            for (session_id, _token), (status, state) in zip(receipts, outcomes):
+            for (session_id, _, _), (status, state) in zip(receipts, outcomes):
                 if status == "read":
                     result["read"].append(state)
                 else:
@@ -9918,6 +10475,37 @@ def build_app(daemon: MobileDaemon):
             }
 
         return _etag_json_response(request, await asyncio.to_thread(read))
+
+    async def api_checklist(request: Request) -> Response:
+        """Read or replace one item without mutating the live projection or its ETag."""
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        from local_operator.session import checklist, compression
+
+        sid = str(request.path_params["session_id"])
+        directory = (
+            await asyncio.to_thread(_durable_user_session_dir, sid)
+            if re.fullmatch(r"[a-f0-9]{12}", sid)
+            else None
+        )
+        if directory is None:
+            return JSONResponse({"error": "unknown session"}, status_code=404)
+        try:
+            if request.method == "PUT":
+                change = checklist.Change.model_validate(await request.json())
+                state = await asyncio.to_thread(checklist.update, directory, change)
+            else:
+                state = await asyncio.to_thread(checklist.read, directory)
+        except ValueError:
+            return JSONResponse({"error": "invalid_checklist"}, status_code=422)
+        except KeyError:
+            return JSONResponse({"error": "unknown_message"}, status_code=404)
+        except checklist.Conflict:
+            return JSONResponse({"error": "checklist_conflict"}, status_code=409)
+        except (OSError, compression.ArchiveError):
+            return JSONResponse({"error": "checklist_unavailable"}, status_code=503)
+        return JSONResponse(state.model_dump(), headers={"Cache-Control": "no-store"})
 
     async def api_session_tags(request: Request) -> Response:
         """``PUT /api/sessions/{session_id}/tags`` -- set ONE conversation's tags.
@@ -10547,17 +11135,12 @@ def build_app(daemon: MobileDaemon):
 
         The projection carries only lightweight image REFERENCES (entry id +
         block index + mime) so a per-token repaint stays small; the pixels are
-        served here on demand. The cached replay handles the tail; on a row
-        miss, the retained journal can still resolve images that cursor pages
-        expose from before compaction.
+        served here on demand. Live sessions use the cached replay for the
+        tail. The retained journal resolves older rows from before compaction
+        and all rows of ended conversations, without resuming a runtime.
 
-        Cacheable and immutable: the true content key is the ``entry`` id — a
-        globally-unique message uuid — plus the image-only ``i``. The ``pid``
-        in the path only routes to a live session; pids recycle, but a
-        recycled pid maps to a DIFFERENT session whose transcript does not
-        contain this message uuid, so it 404s rather than serving another
-        session's cached bytes. The uuid content key is what makes ``immutable``
-        safe despite the mutable pid in the URL.
+        The session id, transcript row id and image-only index address the
+        same image across runtime generations, so the response is immutable.
         """
         denied = gate(request)
         if denied is not None:
@@ -10571,7 +11154,13 @@ def build_app(daemon: MobileDaemon):
                     return await remote_media_response(request, owner_row, "image")
             except (RemoteSessionError, MeshRefusal) as exc:
                 return remote_failure(exc)
-            return JSONResponse({"error": "unknown session"}, status_code=404)
+            # No remote owner can mean either a local conversation or an
+            # unknown id. Apply history's user-session guard before parsing.
+            directory = await asyncio.to_thread(
+                _durable_user_session_dir, session_id, root=relay_root
+            )
+            if directory is None:
+                return JSONResponse({"error": "unknown session"}, status_code=404)
         entry_id = request.query_params.get("entry", "")
         try:
             index = int(request.query_params.get("i", "0"))
@@ -10579,18 +11168,31 @@ def build_app(daemon: MobileDaemon):
             return JSONResponse({"error": "bad image index"}, status_code=400)
         if not entry_id:
             return JSONResponse({"error": "entry id is required"}, status_code=400)
-        found = await asyncio.to_thread(_image_bytes, entry.record, entry_id, index)
+        if entry is None:
+            found = await asyncio.to_thread(
+                _retained_image_bytes, relay_root, session_id, entry_id, index
+            )
+        else:
+            found = await asyncio.to_thread(_image_bytes, entry.record, entry_id, index)
         if found is None:
             return JSONResponse({"error": "no such image"}, status_code=404)
         data, mime_type = found
+        etag = f'"{hashlib.sha256(data).hexdigest()}"'
+        # Compressible image attachments may be transcoded (e.g. PNG -> WebP)
+        # under the same logical digest, so revalidate via ETag instead of
+        # caching a stale Content-Type under ``immutable``.
+        headers = {
+            "ETag": etag,
+            "Cache-Control": "private, max-age=86400, must-revalidate",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        }
+        if _weak_etag_matches(request.headers.get("if-none-match", ""), etag):
+            return Response(status_code=304, headers=headers)
         return Response(
             content=data,
             media_type=mime_type,
-            headers={
-                "Cache-Control": "public, max-age=31536000, immutable",
-                "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": "default-src 'none'; sandbox",
-            },
+            headers=headers,
         )
 
     async def api_session_bridge_card_body(request: Request) -> Response:
@@ -10669,13 +11271,31 @@ def build_app(daemon: MobileDaemon):
                 )
                 if source is None:
                     return JSONResponse({"error": "media_missing"}, status_code=404)
+                base_mime = source.mime.split(";", 1)[0].strip().lower()
+                is_compressible_image = base_mime in {
+                    "image/png",
+                    "image/bmp",
+                    "image/jpeg",
+                    "image/webp",
+                }
                 headers = {
-                    "Cache-Control": "private, max-age=31536000, immutable",
+                    "Cache-Control": (
+                        "private, max-age=86400, must-revalidate"
+                        if is_compressible_image
+                        else "private, max-age=31536000, immutable"
+                    ),
                     "X-Content-Type-Options": "nosniff",
                     "Content-Disposition": "attachment",
                 }
                 if source.path is not None:
                     return FileResponse(source.path, media_type=source.mime, headers=headers)
+                if is_compressible_image and source.data is not None:
+                    etag = f'"{hashlib.sha256(source.data).hexdigest()}"'
+                    headers["ETag"] = etag
+                    if not request.headers.get("range") and _weak_etag_matches(
+                        request.headers.get("if-none-match", ""), etag
+                    ):
+                        return Response(status_code=304, headers=headers)
                 return _ranged_media_response(request, source.data or b"", source.mime, headers)
         if entry is None:
             try:
@@ -10701,7 +11321,18 @@ def build_app(daemon: MobileDaemon):
         if found is None:
             return JSONResponse({"error": "no such attachment"}, status_code=404)
         data, mime_type = found
-        headers = {"Cache-Control": "public, max-age=31536000, immutable"}
+        if kind == "image":
+            etag = f'"{hashlib.sha256(data).hexdigest()}"'
+            headers = {
+                "ETag": etag,
+                "Cache-Control": "private, max-age=86400, must-revalidate",
+            }
+            if not request.headers.get("range") and _weak_etag_matches(
+                request.headers.get("if-none-match", ""), etag
+            ):
+                return Response(status_code=304, headers=headers)
+        else:
+            headers = {"Cache-Control": "public, max-age=31536000, immutable"}
         return _ranged_media_response(request, data, mime_type, headers)
 
     async def api_session_sound(request: Request) -> Response:
@@ -10773,7 +11404,10 @@ def build_app(daemon: MobileDaemon):
                 return None
             if not referenced:
                 return None
-            return AttachmentStore().get_bytes(digest)
+            store = AttachmentStore()
+            if store.describe_blob(digest) is None:
+                return None
+            return store.get_bytes(digest)
 
         found = await asyncio.to_thread(load)
         if found is None:
@@ -11091,17 +11725,47 @@ def build_app(daemon: MobileDaemon):
             headers["Content-Disposition"] = "attachment"
         return Response(content=data, media_type=mime, headers=headers)
 
-    async def api_command(request: Request) -> Response:
-        """The one mutation endpoint: {op, ...} → control frame. Keeping
-        mutations on one route mirrors the registrant's dispatch and keeps
-        the auth gate in one place."""
+    async def api_image_chunk(request: Request) -> Response:
         denied = gate(request)
         if denied is not None:
             return denied
         session_id = str(request.path_params["session_id"])
+        if (
+            _entry_for_session(daemon, session_id) is None
+            and await asyncio.to_thread(_durable_user_session_dir, session_id) is None
+        ):
+            return JSONResponse({"error": "session not connected"}, status_code=409)
+        if request.headers.get("content-type", "").lower() != "application/octet-stream":
+            return JSONResponse({"error": "invalid_image_chunk"}, status_code=415)
         try:
-            body = await request.json()
-        except ValueError:
+            await uploads.chunk(request, daemon.password or "")
+        except OverflowError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=413)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        return JSONResponse({"ok": True})
+
+    async def api_image_command(request: Request) -> Response:
+        # An old relay must refuse this route, never accept a bare caption.
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        return await _command(request, binary=True)
+
+    async def api_command(request: Request) -> Response:
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        return await _command(request, binary=False)
+
+    async def _command(request: Request, *, binary: bool) -> Response:
+        """Shared mutation endpoint: {op, ...} → control frame."""
+        session_id = str(request.path_params["session_id"])
+        try:
+            body = await image_uploads.command_body(request) if binary else await request.json()
+        except OverflowError:
+            return JSONResponse({"error": "image_command_too_large"}, status_code=413)
+        except (ValueError, RecursionError):
             return JSONResponse({"error": "invalid JSON"}, status_code=400)
         if not isinstance(body, dict):
             return JSONResponse({"error": "request body must be an object"}, status_code=400)
@@ -11114,11 +11778,24 @@ def build_app(daemon: MobileDaemon):
         # sends one learns nothing about the field's shape — and so the
         # endpoint's error surface is unchanged for every ordinary request.
         body.pop("operator_cap", None)
+        # Neither HTTP dialect is a general-purpose attachment lookup. Only
+        # successful, scoped uploads below can introduce runtime image refs.
+        if has_image_refs(body.get("images")) or (not binary and "image_uploads" in body):
+            return JSONResponse({"error": "invalid_image_uploads"}, status_code=422)
+        if binary:
+            if (
+                body.get("op") not in ("prompt", "steer")
+                or body.pop("session_id", session_id) != session_id
+                or not body.keys() <= image_uploads.COMMAND_FIELDS
+            ):
+                return JSONResponse({"error": "invalid_image_command"}, status_code=422)
         # Remote commands go to the resolved owner before any local continuation
         # admission. In particular an unresolved mesh id can NEVER enter spawn.
         try:
             owner_row = await remote_row(session_id)
             if owner_row is not None:
+                if binary:
+                    return JSONResponse({"error": "remote_unsupported"}, status_code=409)
                 remote_op = body.pop("op", None)
                 # Mesh has not negotiated the phone's widget egress contract.
                 body.pop("inline_ui", None)
@@ -11144,6 +11821,69 @@ def build_app(daemon: MobileDaemon):
                 return JSONResponse(answer)
         except (RemoteSessionError, MeshRefusal) as exc:
             return remote_failure(exc, command=True)
+        return await _local_command(session_id, body, request if binary else None)
+
+    async def _resolve_photo(
+        upload: Request | None,
+        session_id: str,
+        entry: SessionEntry | None,
+        op: str,
+        body: dict[str, Any],
+        expand_skills: bool,
+    ) -> image_uploads.ResolvedUpload | None:
+        """Substitute scoped refs only after the local admission gates pass."""
+        if upload is None:
+            return None
+        if op == "steer" and entry is None:
+            raise KeyError(session_id)
+        from local_operator.mobile.types import validate_control_frame
+
+        resolved = await uploads.resolve(
+            upload,
+            daemon.password or "",
+            {"op": op, "expand_skills": expand_skills, **body},
+        )
+        body["images"] = resolved.images
+        body.pop("image_uploads")
+        # Bind the digest frame to the HTTP route, never a body field or the
+        # mutable record returned by discovery. Keep it out of the upload hash.
+        body["session_id"] = session_id
+        validate_control_frame({"op": op, **body})
+        return resolved
+
+    async def _preflight_photo(
+        session_id: str, op: str, body: dict[str, Any]
+    ) -> SessionEntry | None:
+        """Fit the digest frame against the owner still live after skill expansion."""
+        from local_operator.mobile.attach_client import fit_request_frame
+
+        entry = _entry_for_session(daemon, session_id)
+        if entry is None:
+            if op == "steer":
+                raise KeyError(session_id)
+            # The winner is unknown until engage. At minimum, the mandatory
+            # fields of the cold errand must fit the socket.
+            frame = {
+                "op": op,
+                "req": 1,
+                "session_id": session_id,
+                "command_id": body["command_id"],
+                "text": body["text"],
+                "images": body["images"],
+            }
+        else:
+            if entry.writer is None:
+                raise KeyError(session_id)
+            frame = {"op": op, "req": entry._req_seq + 1, **body}
+            if op == "prompt":
+                frame["wait_for_turn"] = False
+            _prepare_continuation_frame(entry.record, frame)
+        await fit_request_frame(frame)
+        return entry
+
+    async def _local_command(
+        session_id: str, body: dict[str, Any], upload: Request | None
+    ) -> Response:
         # ...AND THE SIGNATURE FIELDS ARE ADMITTED (stage D, revision 2 §2.4,
         # §4.2). This is the NARROWING the earlier revision's comment marked as
         # its own reversal point, and the direction is the whole design: the
@@ -11231,7 +11971,8 @@ def build_app(daemon: MobileDaemon):
                 and await asyncio.to_thread(_durable_user_session_dir, session_id) is None
             ):
                 raise KeyError(session_id)
-            validate_control_frame({"op": op, "session_id": session_id, **body})
+            if upload is None:
+                validate_control_frame({"op": op, "session_id": session_id, **body})
             if op not in (
                 "child_status",
                 "interrupt",
@@ -11254,6 +11995,7 @@ def build_app(daemon: MobileDaemon):
                         },
                         status_code=409,
                     )
+            resolved = await _resolve_photo(upload, session_id, entry, op, body, expand_skills)
             if op in CHILD_OPS:
                 # THE OPERATOR→SUBAGENT FAMILY rides this route as its OWN ops
                 # (docs/SUBAGENT_COMPOSER.md §3.7), never as a ``job_id`` on
@@ -11328,6 +12070,8 @@ def build_app(daemon: MobileDaemon):
                         "attached": list(expansion.attached),
                         "skipped": [skipped.name for skipped in expansion.skipped],
                     }
+            if resolved is not None:
+                entry = await _preflight_photo(session_id, op, body)
             # ONE import for BOTH engage branches below: the prompt wake and the
             # queued-ask cold answer each need the resolved root, and two
             # function-local imports of the same name in one scope is an F811.
@@ -11348,6 +12092,9 @@ def build_app(daemon: MobileDaemon):
                 command = ContinuationCommand.from_json(
                     {**body, "session_id": session_id, "images": body.get("images", [])}
                 )
+
+                if resolved is not None:
+                    await uploads.publish(resolved)
 
                 async def _deliver_prompt(on_constructing: Callable[[], None]) -> str:
                     # ADR 0009: a phone prompt that wakes a cold conversation
@@ -11535,7 +12282,9 @@ def build_app(daemon: MobileDaemon):
                 return JSONResponse({"ok": True, "detail": detail})
             if entry is None:
                 raise KeyError(session_id)
-            reply, delivered_as = await _deliver_continuation(daemon, entry.record.pid, op, body)
+            if resolved is not None:
+                await uploads.publish(resolved)
+            reply, delivered_as = await _deliver_continuation(daemon, entry, op, body)
         except KeyError:
             return JSONResponse({"error": "session not connected"}, status_code=409)
         except TimeoutError:
@@ -11555,18 +12304,18 @@ def build_app(daemon: MobileDaemon):
             # every client that exists today; `code` is additive and carries the
             # category alone, which is the same rule the module boundary states for
             # frames: an enumerated token, never prose this side composed.
-            body: dict[str, Any] = {"error": str(exc)}
+            error_body: dict[str, Any] = {"error": str(exc)}
             code = getattr(exc, "code", "")
             if isinstance(code, str) and code:
-                body["code"] = code
+                error_body["code"] = code
             # The child-op family's one extra fact (§3.3): a settled child's
             # refusal says whether a ``resume: true`` resend would land.
             if code in ("child_not_live",) and hasattr(exc, "resumable"):
-                body["resumable"] = bool(getattr(exc, "resumable", False))
+                error_body["resumable"] = bool(getattr(exc, "resumable", False))
             status = 404 if code in ("unknown_job", "foreign_job") else 422
             if code == "child_not_live":
                 status = 409
-            return JSONResponse(body, status_code=status)
+            return JSONResponse(error_body, status_code=status)
         except RuntimeError as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
         if op == "slash_result" and reply.get("op") == "result":
@@ -13415,6 +14164,11 @@ def build_app(daemon: MobileDaemon):
         )
         from local_operator.paths import config_dir
         from local_operator.stt.cleanup import configured_cleanup
+        from local_operator.stt.voice_lock import (
+            VoiceLockRejection,
+            configured_voice_lock,
+            resolve_voice_lock_config,
+        )
 
         # The /settings key supplies the mode when the request names none; the
         # request field wins, so the YAML read is skipped entirely when one is
@@ -13425,21 +14179,56 @@ def build_app(daemon: MobileDaemon):
             if requested_cleanup is not None
             else await asyncio.to_thread(configured_cleanup, config_dir())
         )
+        base_voice_lock = await asyncio.to_thread(configured_voice_lock, config_dir())
+        try:
+            effective_voice_lock = resolve_voice_lock_config(
+                base_voice_lock,
+                mode=_optional_field("speaker_isolation"),
+                profile_id=_optional_field("voice_profile_id"),
+                sensitivity=_optional_field("isolation_sensitivity"),
+                fail_mode=_optional_field("isolation_fail_mode"),
+            )
+        except ValueError as exc:
+            return refusal(
+                422,
+                "stt_invalid_request",
+                {"error": str(exc)},
+                upstream=type(exc).__name__,
+            )
 
         # Read availability HERE and hand it to the dispatch, so the answer the
         # provider label and the dispatch both use is the SAME read (the module
         # caches anyway; passing it makes the route's view internally coherent).
         answer = await stt_availability()
-        provider = path_provider_label(answer.get("path"))
+        provider = path_provider_label(
+            "provider_stt_radient"
+            if effective_voice_lock.mode == "voiceprint"
+            else answer.get("path")
+        )
+        transcribe_kwargs: dict[str, Any] = {
+            "language": _optional_field("language"),
+            "prompt": _optional_field("prompt"),
+            "model": _optional_field("model"),
+            "cleanup": requested_cleanup or default_cleanup,
+            "availability": answer,
+            "radient_transport": getattr(request.state, "radient_stt", None),
+        }
+        if effective_voice_lock.mode != "off":
+            transcribe_kwargs["voice_lock"] = effective_voice_lock
+            # `/api/transcribe` serves the attended mobile composer mic button.
+            transcribe_kwargs["attended_composer"] = True
         try:
             outcome = await transcribe_audio(
                 payload,
                 media_type,
-                language=_optional_field("language"),
-                prompt=_optional_field("prompt"),
-                model=_optional_field("model"),
-                cleanup=requested_cleanup or default_cleanup,
-                availability=answer,
+                **transcribe_kwargs,
+            )
+        except VoiceLockRejection as exc:
+            return refusal(
+                exc.status_code,
+                exc.code,
+                {"error": exc.detail, "code": exc.code},
+                upstream=type(exc).__name__,
             )
         except SttBackendUnavailable as exc:
             # Defence in depth: availability said available a moment ago (or the
@@ -13455,7 +14244,11 @@ def build_app(daemon: MobileDaemon):
                 upstream=type(exc).__name__,
             )
         except APIError as exc:
-            status, body = describe_stt_failure(exc, provider=provider)
+            status, body = (
+                describe_stt_failure(exc, provider=provider, voiceprint=True)
+                if effective_voice_lock.mode == "voiceprint"
+                else describe_stt_failure(exc, provider=provider)
+            )
             # A transport failure (no status) never reached the upstream: its own
             # sentence is the diagnostic and carries no body. A statused refusal
             # is named by the NUMBER only — its body can carry an account name.
@@ -13494,27 +14287,222 @@ def build_app(daemon: MobileDaemon):
                 {"error": "Voice input failed unexpectedly."},
                 upstream=type(exc).__name__,
             )
+        response_body: dict[str, Any] = {
+            "text": outcome.text,
+            "provider": outcome.provider,
+            "model": outcome.model,
+            "path": outcome.path,
+            "cleanup": outcome.cleanup,
+            "raw_text": outcome.raw_text,
+            "raw_unavailable": outcome.raw_unavailable,
+            "language": outcome.language,
+            "removed": [
+                {
+                    "start": span.start,
+                    "end": span.end,
+                    "kind": span.kind,
+                    "token": span.token,
+                }
+                for span in outcome.removed
+            ],
+        }
+        speaker_isolation = getattr(outcome, "speaker_isolation", None)
+        if speaker_isolation is not None:
+            response_body["speaker_isolation"] = speaker_isolation.to_dict()
+        return JSONResponse(response_body)
+
+    async def api_voice_profiles_list(request: Request) -> Response:
+        """List enrolled Radient Voice Lock profiles alongside live ``stt.voice_lock.*`` state.
+
+        Strictly person-scoped (RFC §5.1 / B1): resolves a personal OAuth token
+        via :func:`_mobile_voice_lock_radient_client` and never accepts org API
+        keys. Mobile clients use this to check whether a profile exists, read
+        sample count/limits, and offer adding a phone-microphone sample.
+        """
+        denied = gate(request)
+        if denied is not None:
+            return denied
+
+        from local_operator.clients._http import APIError
+        from local_operator.paths import config_dir
+        from local_operator.stt.voice_lock import (
+            CODE_PERSONAL_AUTH_REQUIRED,
+            configured_voice_lock,
+        )
+
+        cfg_dir = config_dir()
+        voice_lock = await asyncio.to_thread(configured_voice_lock, cfg_dir)
+        client, auth_refusal = await _mobile_voice_lock_radient_client(cfg_dir)
+        if auth_refusal is not None or client is None:
+            status, code, body = auth_refusal or (
+                403,
+                CODE_PERSONAL_AUTH_REQUIRED,
+                {
+                    "error": "Personal Radient authentication is required.",
+                    "code": CODE_PERSONAL_AUTH_REQUIRED,
+                },
+            )
+            note_reason(request.scope, code)
+            logger.warning(
+                "mobile voice-profiles list refused: status=%s code=%s",
+                status,
+                code,
+            )
+            return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
+
+        try:
+            result = await asyncio.to_thread(client.list_voice_profiles)
+        except APIError as exc:
+            status, code, body = _voice_profile_api_error_response(exc)
+            safe_code = _stt_log_text(code, limit=80) or "voice_profile_upstream"
+            note_reason(request.scope, safe_code)
+            logger.warning(
+                "mobile voice-profiles list upstream refusal: status=%s code=%s upstream=%s",
+                status,
+                safe_code,
+                exc.status_code if exc.status_code is not None else type(exc).__name__,
+            )
+            return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
+        except Exception:  # noqa: BLE001 — unforeseen faults stay structured 500s
+            logger.exception("mobile voice-profiles list failed unexpectedly")
+            note_reason(request.scope, "voice_profile_internal")
+            return JSONResponse(
+                {
+                    "error": "Failed to load voice profiles.",
+                    "code": "voice_profile_internal",
+                },
+                status_code=500,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        raw_profiles = result.get("profiles") if isinstance(result, dict) else None
+        profiles = list(raw_profiles) if isinstance(raw_profiles, list) else []
+        raw_max = result.get("max_samples_per_profile") if isinstance(result, dict) else None
+        max_samples = (
+            raw_max
+            if isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max > 0
+            else VOICE_PROFILE_DEFAULT_MAX_SAMPLES
+        )
         return JSONResponse(
             {
-                "text": outcome.text,
-                "provider": outcome.provider,
-                "model": outcome.model,
-                "path": outcome.path,
-                "cleanup": outcome.cleanup,
-                "raw_text": outcome.raw_text,
-                "raw_unavailable": outcome.raw_unavailable,
-                "language": outcome.language,
-                "removed": [
-                    {
-                        "start": span.start,
-                        "end": span.end,
-                        "kind": span.kind,
-                        "token": span.token,
-                    }
-                    for span in outcome.removed
-                ],
-            }
+                "profiles": profiles,
+                "voice_lock": {
+                    "mode": voice_lock.mode,
+                    "profile_id": voice_lock.profile_id,
+                    "sensitivity": voice_lock.sensitivity,
+                },
+                "max_samples_per_profile": max_samples,
+            },
+            headers={"Cache-Control": "no-store"},
         )
+
+    async def api_voice_profile_add_sample(request: Request) -> Response:
+        """Append one phone-microphone calibration clip to a Radient Voice Lock profile.
+
+        Validates ``profile_id`` strictly (preventing path traversal), parses a
+        single audio part strictly in bounded RAM (10 MiB hard ceiling, zero
+        ``/tmp`` rollover per RFC §5.2 B4), verifies normalized MIME type against
+        :data:`STT_MIME_ALLOWLIST`, resolves personal OAuth (never org API keys),
+        and forwards to ``RadientClient.add_voice_profile_sample``.
+        """
+        denied = gate(request)
+        if denied is not None:
+            return denied
+
+        profile_id = str(request.path_params.get("profile_id") or "")
+        if not VOICE_PROFILE_ID_RE.fullmatch(profile_id):
+            note_reason(request.scope, "invalid_profile_id")
+            return JSONResponse(
+                {
+                    "error": "Invalid voice profile identifier.",
+                    "code": "invalid_profile_id",
+                },
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        upload_result, upload_refusal = await _read_voice_profile_sample_upload(request)
+        if upload_refusal is not None or upload_result is None:
+            status, code, body = upload_refusal or (
+                422,
+                "audio_missing",
+                {"error": "audio file is required", "code": "audio_missing"},
+            )
+            note_reason(request.scope, code)
+            logger.warning(
+                "mobile voice-profile sample upload refused: status=%s code=%s",
+                status,
+                code,
+            )
+            return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
+
+        filename, payload, media_type = upload_result
+
+        from local_operator.clients._http import APIError
+        from local_operator.paths import config_dir
+        from local_operator.stt.voice_lock import CODE_PERSONAL_AUTH_REQUIRED
+
+        cfg_dir = config_dir()
+        client, auth_refusal = await _mobile_voice_lock_radient_client(cfg_dir)
+        if auth_refusal is not None or client is None:
+            status, code, body = auth_refusal or (
+                403,
+                CODE_PERSONAL_AUTH_REQUIRED,
+                {
+                    "error": "Personal Radient authentication is required.",
+                    "code": CODE_PERSONAL_AUTH_REQUIRED,
+                },
+            )
+            note_reason(request.scope, code)
+            logger.warning(
+                "mobile voice-profile sample auth refused: status=%s code=%s",
+                status,
+                code,
+            )
+            return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
+
+        try:
+            result = await asyncio.to_thread(
+                client.add_voice_profile_sample,
+                profile_id,
+                filename=filename,
+                audio_bytes=payload,
+                content_type=media_type,
+            )
+        except ValueError as exc:
+            note_reason(request.scope, "invalid_profile_id")
+            return JSONResponse(
+                {"error": str(exc), "code": "invalid_profile_id"},
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
+        except APIError as exc:
+            status, code, body = _voice_profile_api_error_response(exc)
+            safe_code = _stt_log_text(code, limit=80) or "voice_profile_upstream"
+            note_reason(request.scope, safe_code)
+            logger.warning(
+                "mobile voice-profile sample upstream refusal: status=%s code=%s "
+                "upstream=%s bytes=%s media=%s",
+                status,
+                safe_code,
+                exc.status_code if exc.status_code is not None else type(exc).__name__,
+                len(payload),
+                media_type,
+            )
+            return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
+        except Exception:  # noqa: BLE001 — unforeseen faults stay structured 500s
+            logger.exception("mobile voice-profile sample upload failed unexpectedly")
+            note_reason(request.scope, "voice_profile_internal")
+            return JSONResponse(
+                {
+                    "error": "Failed to add voice profile sample.",
+                    "code": "voice_profile_internal",
+                },
+                status_code=500,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        return JSONResponse({"profile": result}, headers={"Cache-Control": "no-store"})
 
     # --- projects ---------------------------------------------------------
     #
@@ -14403,10 +15391,26 @@ def build_app(daemon: MobileDaemon):
                 )
             raise
         download = _query_flag(request, "download")
+        headers = _library_response_headers(ref, download=download)
+        if getattr(ref, "etag", None):
+            etag = f'"{ref.etag}"'
+            headers["ETag"] = etag
+            if not request.headers.get("range") and _weak_etag_matches(
+                request.headers.get("if-none-match", ""), etag
+            ):
+                return Response(status_code=304, headers=headers)
+        ref_data: bytes | None = getattr(ref, "data", None)
+        if ref_data is not None:
+            return _ranged_media_response(
+                request,
+                ref_data,
+                ref.content_type or "application/octet-stream",
+                headers,
+            )
         return FileResponse(
             ref.path,
             media_type=ref.content_type or "application/octet-stream",
-            headers=_library_response_headers(ref, download=download),
+            headers=headers,
         )
 
     async def api_library_thumb(request: Request) -> Response:
@@ -14443,6 +15447,9 @@ def build_app(daemon: MobileDaemon):
         # served original by the service, so it needs the same sandbox header.
         headers = _library_response_headers(ref, download=False)
         headers["Cache-Control"] = "private, max-age=3600"
+        thumb_data: bytes | None = getattr(ref, "data", None)
+        if thumb_data is not None:
+            return Response(content=thumb_data, media_type=ref.content_type, headers=headers)
         return FileResponse(ref.path, media_type=ref.content_type, headers=headers)
 
     routes: list[BaseRoute] = [
@@ -14484,6 +15491,7 @@ def build_app(daemon: MobileDaemon):
         # Read-only catalogue + per-conversation desired-state assignment; see
         # the handlers for why creation/rename does not exist on this surface.
         Route("/api/tags", api_tags),
+        Route("/api/sessions/{session_id:str}/checklist", api_checklist, methods=["GET", "PUT"]),
         Route("/api/sessions/{session_id:str}/tags", api_session_tags, methods=["PUT"]),
         Route("/api/sessions/{session_id:str}/agents/{job_id:str}", api_subagent_detail),
         Route(
@@ -14537,6 +15545,8 @@ def build_app(daemon: MobileDaemon):
             api_session_supplement_file,
         ),
         Route("/api/sessions/{session_id:str}/command", api_command, methods=["POST"]),
+        Route("/api/sessions/{session_id:str}/image-chunk", api_image_chunk, methods=["POST"]),
+        Route("/api/sessions/{session_id:str}/image-command", api_image_command, methods=["POST"]),
         Route(
             "/api/sessions/{session_id:str}/operator/challenge",
             api_operator_challenge,
@@ -14595,6 +15605,12 @@ def build_app(daemon: MobileDaemon):
         Route("/api/settings/account-routing", api_account_routing, methods=["GET", "PATCH"]),
         Route("/api/settings/phone-away-after", api_phone_away_after, methods=["GET", "PATCH"]),
         Route("/api/transcribe", api_transcribe, methods=["POST"]),
+        Route("/api/voice-profiles", api_voice_profiles_list),
+        Route(
+            "/api/voice-profiles/{profile_id}/samples",
+            api_voice_profile_add_sample,
+            methods=["POST"],
+        ),
         Route("/api/projects", api_projects),
         Route("/api/projects", api_project_create, methods=["POST"]),
         Route("/api/projects/{key:str}", api_project),
@@ -14743,6 +15759,8 @@ def build_app(daemon: MobileDaemon):
 
     @contextlib.asynccontextmanager
     async def lifespan(_app):
+        from local_operator.clients.stt import RadientSttTransport
+
         # The temporary-chat sweeper (``session.cleanup``), hosted by the phone
         # daemon too so a chat started from the phone still expires when no
         # session process is left. Idempotent per process; never fails startup.
@@ -14757,7 +15775,8 @@ def build_app(daemon: MobileDaemon):
         except Exception:  # noqa: BLE001 — housekeeping never fails the daemon
             logger.debug("temporary sweeper could not start", exc_info=True)
         try:
-            yield
+            with contextlib.closing(RadientSttTransport()) as transport:
+                yield {"radient_stt": transport}
         finally:
             if sweeper:
                 from local_operator.session.cleanup import stop_temporary_sweeper
@@ -16519,7 +17538,7 @@ def _configured_default() -> dict[str, Any] | None:
     ``efforts`` publishes:
 
     * a known ladder: the configured ``model_effort`` CLAMPED to it
-      (``model.effort.resolve_effort_in`` against the spec's ladder and
+      (``model.effort.resolve_configured_effort_in`` against the spec's ladder and
       ``reasoning_default_effort`` -- the call the child's configure path
       makes), i.e. the level the turn will actually send, or the spec's
       default when nothing is configured;
@@ -16535,19 +17554,23 @@ def _configured_default() -> dict[str, Any] | None:
     """
     try:
         from local_operator.config import ConfigManager
-        from local_operator.model.effort import configured_effort, resolve_effort_in
+        from local_operator.model.effort import (
+            configured_effort,
+            resolve_configured_effort_in,
+        )
         from local_operator.paths import config_dir
 
         provider, model_id = _resolve_start_model(None, None)
         configured = configured_effort(ConfigManager(config_dir()))
         ladder, spec_default = _effort_ladder(provider, model_id)
-        # ``resolve_effort_in``, not the table-backed ``resolve_effort``: the
+        # ``resolve_configured_effort_in`` (a sentinel seed such as Radient
+        # ``auto`` outranks the standing level), not the table-backed ``resolve_effort``: the
         # ladder is the spec's, and clamping it against the table is the split
         # brain ``resolve_effort``'s docstring warns about.
         effort = (
             configured
             if ladder is None
-            else resolve_effort_in(tuple(ladder), spec_default, configured)
+            else resolve_configured_effort_in(tuple(ladder), spec_default, configured)
         )
     except Exception:  # noqa: BLE001 -- no default is an answer, not a fault
         logger.debug("mobile models: no configured default", exc_info=True)

@@ -1060,16 +1060,27 @@ def apply_bundle(root: Path, bundle: Mapping[str, Any], *, origin_device: str) -
     read, every row decision, the document write and the index write-back —
     through the definitions module's own re-entrant lock, because two peers'
     applies interleave otherwise and both ends of a read-modify-write can lose
-    (the measured race ``definitions.definition_lock`` records).
+    (the measured race ``definitions.definition_lock`` records). Take the
+    profile config lock SECOND, as skills/definitions sync do: its fresh read
+    and publish must serialize with local MCP writes, not just other peers.
+    This runs in the relay's disk worker and does not call back over the link.
     """
-    with definitions.definition_lock(root):
-        return _apply_bundle_locked(root, bundle, origin_device=origin_device)
+    from local_operator.mcp.config import (
+        MCPConfigWriteError,
+        mcp_config_write_transaction,
+    )
+
+    try:
+        with definitions.definition_lock(root), mcp_config_write_transaction(root):
+            return _apply_bundle_locked(root, bundle, origin_device=origin_device)
+    except MCPConfigWriteError as exc:
+        raise MeshRefusal("write_failed", "this device's MCP config could not be updated") from exc
 
 
 def _apply_bundle_locked(
     root: Path, bundle: Mapping[str, Any], *, origin_device: str
 ) -> dict[str, Any]:
-    """``apply_bundle``'s body. The caller holds this root's definition lock."""
+    """``apply_bundle``'s body. The caller holds both locks for this root."""
     from local_operator.mcp import config as mcp_config  # SERVER_NAME_RE: the name rule
 
     rows, refused = bundle_rows(bundle)

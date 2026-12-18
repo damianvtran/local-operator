@@ -392,8 +392,8 @@ def test_a_forked_journal_keeps_facts_but_not_the_parents_identity(tmp_path) -> 
 
     The runtime restores the parent's durable facts into the fork and
     re-stamps identity (``_inherited_identity_fixups``), so the bound frame
-    paints the parent's title/cost — and the last-known frame must paint the
-    same, or the bind reflows for unchanged data. The parent's id never leaks.
+    paints the parent's title but not its spend. The last-known frame must
+    agree before bind; the parent's id and charges never leak.
     """
     from local_operator.tui.app import _read_stored_frontend_state
 
@@ -403,6 +403,8 @@ def test_a_forked_journal_keeps_facts_but_not_the_parents_identity(tmp_path) -> 
     assert state is not None
     assert state.session_id == "fork-session"
     assert state.conversation_title == "Parent title"
+    assert state.cumulative_parent_cost is None
+    assert state.active_duration_s == 0
     assert state.jobs == []
 
 

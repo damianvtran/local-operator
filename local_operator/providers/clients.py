@@ -61,6 +61,7 @@ from local_operator.harness.types import (
     ModelSpec,
     StreamEndEvent,
     StreamEvent,
+    StreamProseEndEvent,
     StreamReasoningDelta,
     StreamStartEvent,
     StreamTextDelta,
@@ -108,6 +109,7 @@ from local_operator.providers.failover import (
     ProviderError,
     extract_radient_promo_code,
     is_radient_provider,
+    is_successful_terminal,
 )
 from local_operator.providers.image_rejection import stream_with_rejected_image_retry
 from local_operator.providers.replay import (
@@ -122,6 +124,7 @@ from local_operator.stt import audio as stt_audio
 
 if TYPE_CHECKING:
     from local_operator.providers.auth_store import OAuthAccess
+    from local_operator.providers.codex_funding import CodexFunding, CreditHistory
 
 
 #: "no payload supplied" — distinct from ``None``, which is the legitimate
@@ -200,7 +203,7 @@ class _StreamOutputEnvelope:
             raise StreamOutputEnvelopeExceeded(self.limit)
 
     def charge(self, delta: str) -> None:
-        size = self.bytes + len(delta.encode("utf-8"))
+        size = self.bytes + len(delta.encode("utf-8", errors="surrogatepass"))
         self.check(size)
         self.bytes = size
 
@@ -413,6 +416,29 @@ def _reported_token_count(raw: Mapping[str, Any], key: str) -> bool:
     """A missing or malformed counter is not an explicitly reported zero."""
     value = raw.get(key)
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _metered_success(usage: Usage, stop_reason: str, error: str | None) -> bool:
+    """Keep partial counters as usage, but never treat them as proof of a draw."""
+    return (
+        is_successful_terminal(stop_reason, error)
+        and usage._token_counts_reported is True
+        and (usage.input_tokens > 0 or usage.output_tokens > 0)
+    )
+
+
+def _parse_reasoning_tokens(details: Any) -> tuple[int, bool]:
+    """Extract ``reasoning_tokens`` while preserving explicit zero vs absent.
+
+    Returns ``(tokens, reported)``. Missing, ``None``, booleans, non-integers,
+    and negative counts are rejected as unreported ``(0, False)`` so callers
+    never mistake absent or malformed telemetry for a measured zero.
+    """
+    if not isinstance(details, Mapping):
+        return 0, False
+    if not _reported_token_count(details, "reasoning_tokens"):
+        return 0, False
+    return int(details["reasoning_tokens"]), True
 
 
 def _compat_cache_usage(raw_usage: Mapping[str, Any]) -> tuple[int | None, int]:
@@ -2228,6 +2254,12 @@ def _effective_max_tokens(request: ChatRequest) -> int:
                 f"reply. {advice}"
             ),
             kind="request",
+            # Raised while BUILDING the body, before any client opens a
+            # connection: the provider never saw this prompt. Without the flag
+            # ``agent_end.provider_failure`` published ``request_sent: true``
+            # for a turn that never left the machine (release review O-1, PR
+            # #5041), which tells a supervisor work may have started upstream.
+            request_sent=False,
         )
     return available
 
@@ -2304,6 +2336,34 @@ def _inline_ui_hint_tokens(request: ChatRequest) -> int:
     return (len(hint) + 3) // 4 if hint is not None else 0
 
 
+def _fold_radient_inline_ui_hint(messages: list[dict[str, Any]], hint: str) -> None:
+    """Fold ``hint`` into the leading system message for Radient Chat Completions.
+
+    Preserves strict ``system -> user`` role alternation (no trailing user row,
+    no mid-thread developer role) and leaves ``cache_control`` markers on
+    earlier cached system blocks intact. Combined with
+    :func:`inline_ui_hint_binds_head`, the system prefix stays byte-stable
+    across turns for upstream Anthropic prompt caching and signed thinking.
+    """
+    last_system_idx = -1
+    for idx, entry in enumerate(messages):
+        if entry.get("role") == "system":
+            last_system_idx = idx
+        else:
+            break
+    if last_system_idx < 0:
+        messages.insert(0, {"role": "system", "content": hint})
+        return
+    target = messages[last_system_idx]
+    content = target.get("content")
+    if isinstance(content, list):
+        target["content"] = [*content, {"type": "text", "text": f"\n\n{hint}"}]
+    elif isinstance(content, str) and content:
+        target["content"] = f"{content}\n\n{hint}"
+    else:
+        target["content"] = hint
+
+
 def thinking_binds_prefix(model: ModelSpec) -> bool:
     """Whether a request for ``model`` turns thinking on (signed blocks follow).
 
@@ -2319,14 +2379,22 @@ def thinking_binds_prefix(model: ModelSpec) -> bool:
 def inline_ui_hint_binds_head(model: ModelSpec) -> bool:
     """Whether the inline-UI hint must ride a FIXED head row for ``model``.
 
-    True on the Anthropic Messages body (first party and Bedrock invoke) with
-    thinking on: there :meth:`AnthropicClient._build_body` pins the hint at
-    ``messages[0]``, and every signed thinking block is bound to all content
-    before it, so the head row is part of each signature's prefix. The session
-    therefore latches the hint per conversation for these models
+    True on:
+    - the Anthropic Messages body (first party and Bedrock invoke) with
+      thinking on: there :meth:`AnthropicClient._build_body` pins the hint at
+      ``messages[0]``, and every signed thinking block is bound to all content
+      before it, so the head row is part of each signature's prefix.
+    - Radient (``model.provider == "radient"``): ``OpenAICompatClient`` folds
+      the hint into the initial system message so strict chat templates keep
+      ``["system", "user", ...]`` alternation and upstream prompt caches and
+      Anthropic signed thinking stay byte-stable across turns.
+
+    The session therefore latches the hint per conversation for these models
     (``Session._inline_ui_head_hint``). Bedrock Converse never encodes the hint
     (``bedrock/converse.py``), so a latched hint reaching it is inert.
     """
+    if model.provider == "radient":
+        return True
     from local_operator.providers.registry import (
         get_provider_definition,
         is_anthropic_messages_wire,
@@ -2374,6 +2442,45 @@ def _reasoning_effort(request: ChatRequest) -> str | None:
     if not level or level not in request.model.reasoning_efforts:
         return None
     return level
+
+
+def _together_map_effort(effort: str) -> str:
+    """Map a caller effort spelling to one Together AI accepts.
+
+    Ported from Radient agent-server ``togetherMapEffort`` (measured
+    2026-10-16, poc A3): Together direct answers HTTP 400 to ``minimal`` and
+    ``medium`` while accepting ``low`` | ``high`` | ``xhigh`` | ``max``
+    (``none`` is translated separately into ``reasoning: {"enabled": False}``).
+    Unknown spellings pass through unchanged (fail-open).
+    """
+    if effort == "minimal":
+        return "low"
+    if effort == "medium":
+        return "high"
+    if effort == "auto":
+        return "max"
+    return effort
+
+
+def _together_effort(request: ChatRequest) -> str | None:
+    """The effort level to translate onto the Together AI wire, or ``None``.
+
+    Accepts rungs directly on ``request.model.reasoning_efforts`` as well as
+    caller spellings (``minimal`` / ``medium`` / ``auto``) whose Together-mapped
+    rung lies on that ladder, so a caller or failover carrying ``minimal`` or
+    ``medium`` onto Together translates monotonically (``low`` / ``high``)
+    instead of silently dropping reasoning effort or 400ing. Non-reasoning
+    models (empty ``reasoning_efforts``) still return ``None``.
+    """
+    level = request.model.reasoning_effort
+    ladder = request.model.reasoning_efforts
+    if not level or not ladder:
+        return None
+    if level in ladder:
+        return level
+    if _together_map_effort(level) in ladder:
+        return level
+    return None
 
 
 def _fast_mode_support(request: ChatRequest) -> "FastModeSupport | None":
@@ -2508,7 +2615,11 @@ class WireCannotCarryAudio(ProviderError):
     """
 
     def __init__(self, sentence: str) -> None:
-        super().__init__(400, sentence, retryable=False)
+        # Raised by the renderers, so before any HTTP call: the 400 is the
+        # harness's own classification, never a status the provider sent, and
+        # ``request_sent=False`` keeps ``agent_end.provider_failure`` from
+        # reporting either as received.
+        super().__init__(400, sentence, retryable=False, request_sent=False)
 
 
 def audio_format_refusal(model: ModelSpec, mime: str) -> str | None:
@@ -2683,6 +2794,27 @@ _RADIENT_VERTEX_SERVED_PROVIDERS = frozenset({"vertexai", "Google Vertex"})
 # Synthetic Vertex sentinel stamped server-side only; ``agent-server`` rejects
 # literal client-supplied values with HTTP 400 ``invalid_thought_signature``.
 _SKIP_THOUGHT_SIGNATURE_SENTINEL = "skip_thought_signature_validator"
+
+# Direct Meta Responses replay over Radient Chat Completions. Authorized ONLY
+# for the registered direct Meta binding; any additional gateway Muse model
+# requires its own explicit binding/format rather than enabling
+# ``meta-responses-v1`` across arbitrary ``meta/*`` slugs.
+_RADIENT_META_PROVIDER = "meta"
+_RADIENT_META_FORMAT = "meta-responses-v1"
+_RADIENT_META_BLOCK_TYPE = "reasoning.encrypted"
+_RADIENT_META_REGISTERED_MODELS: dict[str, str] = {
+    "meta/muse-ember-1.1": "muse-ember-1.1",
+}
+_RADIENT_META_MODEL_CANONICAL: dict[str, str] = {
+    canonical: canonical for canonical in _RADIENT_META_REGISTERED_MODELS
+} | {bare: canonical for canonical, bare in _RADIENT_META_REGISTERED_MODELS.items()}
+_RADIENT_META_BLOCK_KEYS = frozenset({"type", "format", "id", "data", "index"})
+_RADIENT_META_MAX_BLOCK_BYTES = 64 * 1024
+_RADIENT_META_MAX_MESSAGE_BYTES = 512 * 1024
+_RADIENT_META_MAX_REQUEST_BYTES = 2 * 1024 * 1024
+_RADIENT_META_MAX_INDEX = (1 << 31) - 1
+_RADIENT_ROUTING_HEADER_RE = re.compile(r"^[A-Za-z0-9._/:@-]+$")
+_RADIENT_META_UNPLANNED: Any = object()
 
 _CLAUDE_RELAY_ENDPOINTS = {
     "openrouter": _OPENROUTER_CHAT_ENDPOINT,
@@ -3022,6 +3154,34 @@ def _tool_output_to_openai_responses(
     return blocks
 
 
+def _normalize_meta_responses_native_items(
+    native: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]] | None:
+    """Deep-copy Meta Responses replay items and guarantee ``summary: []`` on reasoning.
+
+    Meta's Responses input contract requires ``summary`` on every replayed
+    ``type: "reasoning"`` item (empty list when absent), never omitted or null.
+    Existing valid summaries and complete ``encrypted_content`` are preserved
+    verbatim; a reasoning item missing non-empty ``encrypted_content`` or
+    carrying a malformed ``summary`` rejects native replay so the caller falls
+    back cleanly to visible history.
+    """
+    normalized: list[dict[str, Any]] = []
+    for raw_item in native:
+        item = copy.deepcopy(raw_item)
+        if item.get("type") == "reasoning":
+            encrypted = item.get("encrypted_content")
+            if not isinstance(encrypted, str) or not encrypted.strip():
+                return None
+            summary = item.get("summary")
+            if summary is None:
+                item["summary"] = []
+            elif not isinstance(summary, list):
+                return None
+        normalized.append(item)
+    return normalized
+
+
 def _messages_to_openai_responses(
     messages: Sequence[Message],
     model: ModelSpec | None = None,
@@ -3029,6 +3189,7 @@ def _messages_to_openai_responses(
     scope: str | None = None,
     *,
     request: ChatRequest | None = None,
+    meta_responses_dialect: bool = False,
 ) -> list[dict[str, Any]]:
     """Render harness history as Responses input items, including tool turns."""
     # Request-time document policy: the same provider id reaches Chat OR
@@ -3059,8 +3220,14 @@ def _messages_to_openai_responses(
         if model is not None:
             native = replay_items(message, model, endpoint, "openai-responses", scope)
             if native is not None:
-                items.extend(native)
-                continue
+                if meta_responses_dialect:
+                    normalized = _normalize_meta_responses_native_items(native)
+                    if normalized is not None:
+                        items.extend(normalized)
+                        continue
+                else:
+                    items.extend(native)
+                    continue
         # Same normalization as chat/completions: an errored/aborted turn's
         # empty assistant message is dead weight a strict provider rejects.
         if _is_empty_assistant(message):
@@ -3069,7 +3236,21 @@ def _messages_to_openai_responses(
             # Whitespace-only text is dropped for the same reason
             # `_is_empty_assistant` treats it as empty — see that predicate.
             if message.text.strip():
-                items.append({"role": "assistant", "content": message.text})
+                if meta_responses_dialect:
+                    # Meta documents that unlabeled assistant text replayed
+                    # immediately before a function_call may 400; stamp
+                    # commentary phase only on known Meta Responses hosts in the
+                    # visible fallback path (never unknown compatible hosts).
+                    items.append(
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "phase": "commentary",
+                            "content": message.text,
+                        }
+                    )
+                else:
+                    items.append({"role": "assistant", "content": message.text})
             for call in message.tool_calls:
                 items.append(
                     {
@@ -3839,6 +4020,297 @@ def _can_replay_radient_vertex_extra_content(model: ModelSpec, item: Mapping[str
     return recorded_model is not None and is_gemini_model(recorded_model)
 
 
+def _is_disallowed_meta_unicode(ch: str) -> bool:
+    """Reject Unicode control/format/surrogate/private/unassigned (``C*``) and Zl/Zp."""
+    cat = unicodedata.category(ch)
+    return cat[0] == "C" or cat in ("Zl", "Zp")
+
+
+def _parse_radient_routing_header(
+    headers: httpx.Headers, name: str, limit: int
+) -> tuple[bool, str | None]:
+    """Validate a Radient ``X-Radient-Routed-*`` header separately from broker host labels.
+
+    Returns ``(present, value)``. Any over-length raw header, control/format/
+    surrogate/separator character (including edge ``\\x0b``/``\\x0c``/``\\x1f``
+    checked before stripping RFC 9110 OWS), empty/whitespace/comma-bearing
+    token, or conflicting duplicate header returns ``(True, None)`` so Meta
+    verification fails closed.
+    """
+    raw_values = headers.get_list(name)
+    if not raw_values:
+        return False, None
+    valid_values: list[str] = []
+    for raw in raw_values:
+        if not isinstance(raw, str) or len(raw) > limit:
+            return True, None
+        # Reject control/format/surrogate/separator characters BEFORE stripping
+        # RFC 9110 OWS (" " / "\t") so Python's str.strip() cannot hide edge
+        # control chars (\x0b, \x0c, \x1c-\x1f, \r, \n, \x85, \u2028) or
+        # unbounded whitespace padding.
+        if any(
+            ch not in (" ", "\t")
+            and (ord(ch) < 0x20 or ord(ch) == 0x7F or _is_disallowed_meta_unicode(ch))
+            for ch in raw
+        ):
+            return True, None
+        trimmed = raw.strip(" \t")
+        if not trimmed or not _RADIENT_ROUTING_HEADER_RE.fullmatch(trimmed):
+            return True, None
+        valid_values.append(trimmed)
+    if len(set(valid_values)) != 1:
+        return True, None
+    return True, valid_values[0]
+
+
+def _claims_meta_reasoning_format(value: Any) -> bool:
+    """Whether a block's ``format`` claims any Meta Responses reasoning namespace."""
+    if not isinstance(value, str):
+        return False
+    normalized = value.strip().lower()
+    return normalized == _RADIENT_META_FORMAT or normalized.startswith("meta-responses")
+
+
+def _has_claimed_meta_reasoning_details(details: Any) -> bool:
+    """Whether ``details`` contains any block claiming a Meta Responses format."""
+    return isinstance(details, list) and any(
+        isinstance(block, Mapping) and _claims_meta_reasoning_format(block.get("format"))
+        for block in details
+    )
+
+
+def _has_unformatted_encrypted_reasoning_details(details: Any) -> bool:
+    """Whether ``details`` contains an opaque ``reasoning.encrypted`` block missing ``format``."""
+    return isinstance(details, list) and any(
+        isinstance(block, Mapping)
+        and block.get("type") == _RADIENT_META_BLOCK_TYPE
+        and not (isinstance(block.get("format"), str) and block["format"].strip())
+        for block in details
+    )
+
+
+def _load_radient_sse_json(data: str) -> tuple[Any, bool]:
+    """Parse one Radient SSE JSON frame and flag duplicate keys in any JSON object.
+
+    Duplicate keys (e.g. ``{"provider":"togetherai","provider":"meta"}`` or
+    duplicate ``id``/``data`` inside a ``reasoning_details`` block) poison Meta
+    verification instead of resolving silently last-wins.
+    """
+    has_duplicate_key = False
+
+    def _pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        nonlocal has_duplicate_key
+        obj: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in obj:
+                has_duplicate_key = True
+            obj[key] = value
+        return obj
+
+    return json.loads(data, object_pairs_hook=_pairs_hook), has_duplicate_key
+
+
+def _is_safe_printable_meta_text(value: str, *, allow_whitespace: bool) -> bool:
+    for ch in value:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or _is_disallowed_meta_unicode(ch):
+            return False
+        if not allow_whitespace and ch.isspace():
+            return False
+    return True
+
+
+def _validate_radient_meta_reasoning_block(block: Any) -> tuple[dict[str, Any], int] | None:
+    """Validate one canonical 5-field ``meta-responses-v1`` reasoning block under SEC-9 bounds."""
+    if not isinstance(block, Mapping):
+        return None
+    if set(block.keys()) != _RADIENT_META_BLOCK_KEYS:
+        return None
+    if block.get("type") != _RADIENT_META_BLOCK_TYPE:
+        return None
+    if block.get("format") != _RADIENT_META_FORMAT:
+        return None
+    block_id = block.get("id")
+    if (
+        not isinstance(block_id, str)
+        or not block_id.startswith("rs_")
+        or len(block_id) <= 3
+        or not _is_safe_printable_meta_text(block_id, allow_whitespace=False)
+    ):
+        return None
+    data = block.get("data")
+    if (
+        not isinstance(data, str)
+        or not data.strip()
+        or data == _SKIP_THOUGHT_SIGNATURE_SENTINEL
+        or not _is_safe_printable_meta_text(data, allow_whitespace=True)
+    ):
+        return None
+    index = block.get("index")
+    if type(index) is not int or index < 0 or index > _RADIENT_META_MAX_INDEX:
+        return None
+    canonical = {
+        "type": _RADIENT_META_BLOCK_TYPE,
+        "format": _RADIENT_META_FORMAT,
+        "id": block_id,
+        "data": data,
+        "index": index,
+    }
+    try:
+        encoded_bytes = len(
+            json.dumps(canonical, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        )
+    except UnicodeEncodeError:
+        return None
+    if encoded_bytes > _RADIENT_META_MAX_BLOCK_BYTES:
+        return None
+    return canonical, encoded_bytes
+
+
+def _validate_radient_meta_reasoning_details(
+    raw_details: Any,
+) -> tuple[list[dict[str, Any]], int] | None:
+    """Validate a turn's ``meta-responses-v1`` blocks under per-block and per-message bounds."""
+    if not isinstance(raw_details, list) or not raw_details:
+        return None
+    canonical_blocks: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    seen_indexes: set[int] = set()
+    for raw_block in raw_details:
+        validated = _validate_radient_meta_reasoning_block(raw_block)
+        if validated is None:
+            return None
+        canonical, _ = validated
+        block_id = canonical["id"]
+        block_index = canonical["index"]
+        if block_id in seen_ids or block_index in seen_indexes:
+            return None
+        seen_ids.add(block_id)
+        seen_indexes.add(block_index)
+        canonical_blocks.append(canonical)
+    try:
+        total_bytes = len(
+            json.dumps(canonical_blocks, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        )
+    except UnicodeEncodeError:
+        return None
+    if total_bytes > _RADIENT_META_MAX_MESSAGE_BYTES:
+        return None
+    return canonical_blocks, total_bytes
+
+
+def _extract_radient_meta_replay_item(
+    model: ModelSpec, message: Message, item: Mapping[str, Any]
+) -> tuple[list[dict[str, Any]] | None, int, str | None] | None:
+    """Validate one persisted Radient Meta replay item and return ``(blocks, bytes, phase)``."""
+    if model.provider not in _RADIENT_REPLAY_PROVIDERS:
+        return None
+    if message.role != "assistant" or message.stop_reason not in ("stop", "toolUse"):
+        return None
+    routed_provider = item.get("radient_routed_provider")
+    routed_model = item.get("radient_routed_model")
+    if (
+        routed_provider != _RADIENT_META_PROVIDER
+        or not isinstance(routed_model, str)
+        or routed_model not in _RADIENT_META_REGISTERED_MODELS
+    ):
+        return None
+    if _recorded_served_provider(item) != _RADIENT_META_PROVIDER:
+        return None
+    recorded_model = _recorded_served_model(item)
+    if recorded_model is None or _RADIENT_META_MODEL_CANONICAL.get(recorded_model) != routed_model:
+        return None
+    # Never mix Google extra_content and Meta reasoning_details on one turn.
+    if _extract_google_thought_signature(item.get("extra_content")) is not None:
+        return None
+    raw_call_extras = item.get("tool_call_extra_content")
+    if isinstance(raw_call_extras, list) and any(
+        _extract_google_thought_signature(extra) is not None for extra in raw_call_extras
+    ):
+        return None
+    raw_phase = item.get("phase")
+    if raw_phase is None:
+        phase: str | None = None
+    elif raw_phase == "commentary":
+        phase = "commentary"
+    else:
+        return None
+    raw_details = item.get("reasoning_details")
+    if raw_details is None:
+        return None, 0, phase
+    validated = _validate_radient_meta_reasoning_details(raw_details)
+    if validated is None:
+        return None
+    blocks, msg_bytes = validated
+    return blocks, msg_bytes, phase
+
+
+def _can_replay_radient_meta_reasoning(
+    model: ModelSpec, message: Message, item: Mapping[str, Any]
+) -> bool:
+    """Whether ``item`` is a verified Radient Meta replay turn eligible for ``model``."""
+    return _extract_radient_meta_replay_item(model, message, item) is not None
+
+
+def _plan_radient_meta_replay(
+    renderable_messages: Sequence[Message],
+    model: ModelSpec,
+    endpoint: str,
+    scope: str | None,
+) -> dict[int, tuple[list[dict[str, Any]] | None, str | None]]:
+    """Select Radient Meta replay groups on the contiguous compatible suffix under SEC-9 bounds.
+
+    Walks assistant turns newest-first so the current tool loop budgets first,
+    stops at the first foreign/unattributed/invalid assistant turn (never
+    resuming old Meta continuity across a provider or model switch), rejects
+    cross-turn duplicate replay IDs, and omits older whole replay groups once
+    the 2 MiB per-request ceiling would be exceeded. User and tool messages
+    inside the suffix do not clear continuity.
+    """
+    if model.provider not in _RADIENT_REPLAY_PROVIDERS:
+        return {}
+    planned: dict[int, tuple[list[dict[str, Any]] | None, str | None]] = {}
+    remaining_bytes = _RADIENT_META_MAX_REQUEST_BYTES
+    seen_ids: set[str] = set()
+    for idx in range(len(renderable_messages) - 1, -1, -1):
+        message = renderable_messages[idx]
+        if message.role != "assistant":
+            continue
+        native = replay_items(message, model, endpoint, "openai-chat", scope)
+        if not native or len(native) != 1:
+            break
+        extracted = _extract_radient_meta_replay_item(model, message, native[0])
+        if extracted is None:
+            break
+        blocks, msg_bytes, phase = extracted
+        if blocks is not None:
+            block_ids = {block["id"] for block in blocks}
+            if block_ids & seen_ids:
+                logger.debug(
+                    "radient meta replay dropped: phase=%s blocks=%d bytes=%d "
+                    "reason=duplicate_replay_id",
+                    phase,
+                    len(blocks),
+                    msg_bytes,
+                )
+                break
+            if msg_bytes > remaining_bytes:
+                logger.debug(
+                    "radient meta replay dropped: phase=%s blocks=%d bytes=%d "
+                    "reason=request_byte_budget_exceeded",
+                    phase,
+                    len(blocks),
+                    msg_bytes,
+                )
+                break
+            remaining_bytes -= msg_bytes
+            seen_ids.update(block_ids)
+            planned[idx] = (blocks, phase)
+        elif phase == "commentary":
+            planned[idx] = (None, "commentary")
+    return planned
+
+
 def _effective_single_upstream(
     provider_obj: Mapping[str, Any],
     *,
@@ -4096,6 +4568,11 @@ class OpenAICompatClient:
     # (Radient, OpenRouter) enforce Anthropic's 4-breakpoint limit per request.
     MAX_CACHE_BREAKPOINTS = 4
 
+    #: True only on ``MetaResponsesClient`` subclasses (``meta``/``meta-muse``).
+    #: Gates Meta-specific Responses replay rules without affecting unknown
+    #: OpenAI-compatible hosts.
+    _meta_responses_dialect: bool = False
+
     #: Whether this wire's request bodies must grow APPEND-ONLY: each body the
     #: Session sends has to extend the previous one byte for byte. That is the
     #: Session's own persisted-prefix protocol (``append_only_state``, opted into
@@ -4130,9 +4607,11 @@ class OpenAICompatClient:
         oauth_base_url: str | None = None,
         openrouter_provider_preferences: Mapping[str, Any] | None = None,
         provider: str | None = None,
+        codex_credits: CreditHistory | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._provider = provider
+        self._codex_credits: CreditHistory = codex_credits if codex_credits is not None else {}
         # The OpenRouter `provider` routing object, resolved by the CALLER from
         # settings (this class is deliberately settings-free) and stored as a
         # private copy: `_build_body` assigns it onto the request body
@@ -4368,7 +4847,11 @@ class OpenAICompatClient:
         self, request: ChatRequest, *, scope: str | None = None, wire_endpoint: str | None = None
     ) -> dict[str, Any]:
         endpoint = f"{self._base_url}/chat/completions"
+        actual_endpoint = wire_endpoint or endpoint
         direct_deepseek = request.model.provider == "deepseek"
+        is_together = request.model.provider == "together"
+        effort = _together_effort(request) if is_together else _reasoning_effort(request)
+        together_reasoning_disabled = is_together and effort == "none"
         # ONE budget for the whole request: the provider ceilings are per
         # request/combined, so documents must be summed across messages AND
         # the body's other bytes reserved first (agent review round 1 M1 /
@@ -4381,6 +4864,16 @@ class OpenAICompatClient:
         )
         chat_document_budget = document_budget_for_request(chat_document_form, request)
         messages = self._system_messages(request)
+        # Radient routes over Chat Completions; folding the latched inline-UI
+        # discovery hint into the leading system block preserves strict
+        # ``system -> user`` alternation and leaves existing ``cache_control``
+        # markers on earlier system blocks untouched. Non-Radient Chat
+        # Completions gateways keep their wire body unchanged.
+        radient_inline_ui = (
+            request.model.provider == "radient" and request.inline_ui_hint is not None
+        )
+        if radient_inline_ui and request.inline_ui_hint is not None:
+            _fold_radient_inline_ui_hint(messages, request.inline_ui_hint)
         wire_messages = request.wire_messages()
         renderable_messages = _without_unrenderable_tool_calls(wire_messages)
 
@@ -4406,7 +4899,10 @@ class OpenAICompatClient:
         # `_openrouter_provider_preferences` (review round 1, m1); the copy
         # also keeps the `order` list we may append below from being a live
         # alias of the caller's configuration.
-        user_prefs = self._openrouter_provider_preferences or {}
+        # Together AI does not honour OpenRouter's `provider` routing preferences
+        # (Radient together.go: forwarding them names OpenRouter hosts to a
+        # single-host vendor).
+        user_prefs = {} if is_together else (self._openrouter_provider_preferences or {})
         provider_obj: dict[str, Any] = copy.deepcopy(dict(user_prefs)) if user_prefs else {}
         user_has_routing = bool(user_prefs.keys() & {"order", "only", "ignore", "sort"})
         user_has_fallbacks = "allow_fallbacks" in user_prefs
@@ -4462,7 +4958,7 @@ class OpenAICompatClient:
             for message in renderable_messages:
                 if message.role != "assistant" or _is_empty_assistant(message):
                     continue
-                native = replay_items(message, request.model, endpoint, "openai-chat", scope)
+                native = replay_items(message, request.model, actual_endpoint, "openai-chat", scope)
                 if not native:
                     continue
                 for item in native:
@@ -4471,6 +4967,8 @@ class OpenAICompatClient:
                     if (
                         isinstance(details, list)
                         and details
+                        and item.get("radient_routed_provider") != _RADIENT_META_PROVIDER
+                        and not _has_claimed_meta_reasoning_details(details)
                         and all(isinstance(block, dict) for block in details)
                         and recorded_provider is not None
                     ):
@@ -4507,17 +5005,23 @@ class OpenAICompatClient:
         echo_turns = 0
         # Radient Saver (contract §4): the rendered entry that ends the frozen
         # prefix, captured as rendered (one entry per message on this wire).
+        radient_meta_plan = (
+            _plan_radient_meta_replay(renderable_messages, request.model, actual_endpoint, scope)
+            if request.model.provider in _RADIENT_REPLAY_PROVIDERS
+            else {}
+        )
         epoch_ids = _frozen_prefix_ids(request)
         epoch_entry: dict[str, Any] | None = None
         ephemeral_indices: set[int] = set()
-        for message in renderable_messages:
+        for msg_idx, message in enumerate(renderable_messages):
             entry = self._replay_chat_message(
                 message,
                 request.model,
-                endpoint,
+                actual_endpoint,
                 scope,
                 chat_document_budget,
                 effective_single_upstream=effective_single_upstream,
+                radient_meta_replay=radient_meta_plan.get(msg_idx),
             )
             # DeepSeek tool requests replay ALL prior native reasoning, even a
             # reasoning-only turn. Validate provenance before retaining it: a
@@ -4529,7 +5033,14 @@ class OpenAICompatClient:
             )
             if _is_empty_assistant(message) and not native_reasoning:
                 continue
-            if request.model.requires_reasoning_echo and _echo_reasoning_content(entry):
+            if together_reasoning_disabled:
+                # Ported from Radient togetherStripReasoningContent (security
+                # S-5): when thinking is explicitly disabled ("none"), drop
+                # replayed reasoning_content and skip the thinking-mode echo
+                # placeholder so disabled reasoning is not shipped back.
+                entry.pop("reasoning_content", None)
+                entry.pop("reasoning", None)
+            elif request.model.requires_reasoning_echo and _echo_reasoning_content(entry):
                 echo_turns += 1
             messages.append(entry)
             if getattr(message, "_ephemeral", False):
@@ -4565,7 +5076,8 @@ class OpenAICompatClient:
             _estimate_slope(request.model),
             extra_native_tokens=echo_turns * reasoning_echo_placeholder_tokens()
             + google_boundary_tokens
-            + (_continuation_tokens() if relay_continuation else 0),
+            + (_continuation_tokens() if relay_continuation else 0)
+            + (_inline_ui_hint_tokens(request) if radient_inline_ui else 0),
         )
         if direct_deepseek:
             messages = _deepseek_tool_images(messages)
@@ -4588,7 +5100,11 @@ class OpenAICompatClient:
             "messages": messages,
         }
         if request.tools and request.tool_choice == "required" and not request.model.supports_tools:
-            raise ProviderError(400, "The selected model does not support required tool use.")
+            # Local refusals while building the body: the 400 is ours and
+            # nothing was sent (``agent_end.provider_failure`` reads the flag).
+            raise ProviderError(
+                400, "The selected model does not support required tool use.", request_sent=False
+            )
         if request.tools and request.model.supports_tools:
             if request.model.provider == "ollama":
                 # Ollama rejects tool_choice. Dropping only the control for
@@ -4598,6 +5114,7 @@ class OpenAICompatClient:
                         400,
                         "Ollama does not support required tool choice; use auto or another server.",
                         retryable=False,
+                        request_sent=False,
                     )
                 if request.tool_choice != "none":
                     body["tools"] = _tools_to_openai(request.tools)
@@ -4624,7 +5141,6 @@ class OpenAICompatClient:
         if max_tokens and max_tokens > 0:
             body["max_tokens"] = max_tokens
         body.update(_sampling_params(request))
-        effort = _reasoning_effort(request)
         if effort is not None:
             # Chat-completions spells it flat and top-level; the Responses body
             # below nests the same value under `reasoning`. Aggregators fronting
@@ -4634,7 +5150,17 @@ class OpenAICompatClient:
             # the extent of what was measured — an Anthropic model reached
             # through an aggregator, and the top rungs (`xhigh`/`max`), were not
             # exercised, so treat those as expected-to-work rather than proven.
-            if direct_deepseek:
+            if is_together:
+                # Ported from Radient togetherTranslateReasoning (poc A3/A4):
+                # Together disables thinking with `reasoning: {"enabled": false}`
+                # (omitting `reasoning_effort`), and accepts flat
+                # `reasoning_effort` in low|high|xhigh|max while 400ing on
+                # minimal/medium (mapped monotonically via _together_map_effort).
+                if effort == "none":
+                    body["reasoning"] = {"enabled": False}
+                else:
+                    body["reasoning_effort"] = _together_map_effort(effort)
+            elif direct_deepseek:
                 # Native Chat uses a separate toggle; 'none' is NOT a valid
                 # reasoning_effort. Never leak this dialect onto OpenRouter.
                 body["thinking"] = {"type": "disabled" if effort == "none" else "enabled"}
@@ -4658,6 +5184,7 @@ class OpenAICompatClient:
             )
             and request.prompt_cache_key
             and not direct_deepseek
+            and not is_together
         ):
             # Radient is exempt from the listing-price gate. ``supports_prompt_cache``
             # is derived from a listed cache-READ price, and Radient lists none for
@@ -4695,7 +5222,7 @@ class OpenAICompatClient:
                 # DeepSeek, Ollama, or custom OpenAI-compatible gateways
                 # (including ``provider="openrouter"`` with a custom ``base_url``).
                 body["session_id"] = _openrouter_session_id(request.prompt_cache_key)
-        if provider_obj:
+        if provider_obj and not is_together:
             body["provider"] = provider_obj
         if self._base_url == "https://api.openai.com/v1" and body.get("prompt_cache_key"):
             # Legacy public chat caching has no universal guaranteed retention;
@@ -4712,6 +5239,9 @@ class OpenAICompatClient:
         - Models with ``supports_prompt_cache=False``.
         - Direct DeepSeek: caches persisted prefixes automatically; moving
           ephemeral markers rewrites old prefixes.
+        - Together AI: caches persisted prefixes automatically; Together does not
+          honour Anthropic/OpenRouter ``cache_control`` markers (Radient
+          ``together.go`` strips ``cache_control``).
         - Direct public OpenAI Chat Completions: caches implicitly;
           ``cache_control`` is not a Chat API field.
         - Known Gemini models across ALL OpenAI-compatible wires (OpenRouter,
@@ -4731,7 +5261,7 @@ class OpenAICompatClient:
         """
         if not request.model.supports_prompt_cache:
             return False
-        if request.model.provider == "deepseek":
+        if request.model.provider in ("deepseek", "together"):
             return False
         if is_gemini_model(request.model.model_id):
             return False
@@ -4751,6 +5281,9 @@ class OpenAICompatClient:
         document_budget_: DocumentBudget | None = None,
         *,
         effective_single_upstream: str | None = None,
+        radient_meta_replay: tuple[list[dict[str, Any]] | None, str | None] | None = (
+            _RADIENT_META_UNPLANNED
+        ),
     ) -> dict[str, Any]:
         entry = _message_to_openai(
             message,
@@ -4794,9 +5327,41 @@ class OpenAICompatClient:
                         # ``extra_content`` and ``reasoning_details`` with 400
                         # ``invalid_thought_signature``.
                         entry.pop("reasoning_details", None)
+                handled_radient_meta = False
+                if not attached_extra_content:
+                    selected_meta: tuple[list[dict[str, Any]] | None, str | None] | None = None
+                    if radient_meta_replay is _RADIENT_META_UNPLANNED:
+                        extracted_meta = _extract_radient_meta_replay_item(model, message, item)
+                        if extracted_meta is not None:
+                            selected_meta = (extracted_meta[0], extracted_meta[2])
+                    elif radient_meta_replay is not None:
+                        selected_meta = radient_meta_replay
+                    if selected_meta is not None:
+                        meta_blocks, meta_phase = selected_meta
+                        if meta_blocks:
+                            entry["reasoning_details"] = copy.deepcopy(meta_blocks)
+                            handled_radient_meta = True
+                        if (
+                            meta_phase == "commentary"
+                            and entry.get("role") == "assistant"
+                            and isinstance(entry.get("content"), str)
+                            and entry["content"].strip()
+                        ):
+                            entry["phase"] = "commentary"
+                    # Keep Meta-attributed items strictly isolated from generic
+                    # aggregator replay even when evicted/rejected (selected_meta
+                    # is None) and even when openrouter_provider_preferences
+                    # pins ``only: ["meta"]``.
+                    if item.get("radient_routed_provider") == _RADIENT_META_PROVIDER or (
+                        model.provider in _RADIENT_REPLAY_PROVIDERS
+                        and _recorded_served_provider(item) == _RADIENT_META_PROVIDER
+                    ):
+                        handled_radient_meta = True
                 details = item.get("reasoning_details")
                 if (
                     not attached_extra_content
+                    and not handled_radient_meta
+                    and not _has_claimed_meta_reasoning_details(details)
                     and isinstance(details, list)
                     and details
                     and all(isinstance(block, dict) for block in details)
@@ -5119,6 +5684,7 @@ class OpenAICompatClient:
                 actual_endpoint,
                 scope,
                 request=request,
+                meta_responses_dialect=self._meta_responses_dialect,
             ),
         }
         if request.system_blocks:
@@ -5304,6 +5870,7 @@ class OpenAICompatClient:
                     400,
                     "Server endpoint changed. Select the model again with "
                     "/model saved before continuing.",
+                    request_sent=False,
                 )
         url = f"{self._request_base_url(oauth_access)}/chat/completions"
         scope = credential_scope(api_key, oauth_access)
@@ -5345,6 +5912,19 @@ class OpenAICompatClient:
         #: with the same rules as ``served_provider``: last carrier wins, a refused
         #: value leaves the previous one standing, ``None`` when never sent.
         served_model: str | None = None
+        is_radient_provider = request.model.provider in _RADIENT_REPLAY_PROVIDERS
+        meta_header_canonical_model: str | None = None
+        meta_header_provider_meta = False
+        meta_header_invalid = False
+        meta_body_provider_seen = False
+        meta_body_model_seen = False
+        meta_body_canonical_model: str | None = None
+        meta_identity_poisoned = False
+        meta_stream_malformed = False
+        meta_poison_reason: str | None = None
+        meta_blocks_poisoned = False
+        assistant_phase_seen: str | None = None
+        assistant_phase_poisoned = False
         direct_deepseek = request.model.provider == "deepseek"
         done_received = False
         # Only a finish chunk or its later usage trailer can identify the
@@ -5382,6 +5962,48 @@ class OpenAICompatClient:
                 if response.status_code >= 400:
                     await response.aread()
                     raise_for_status(response, provider=request.model.provider)
+                record_inline_ui_wire_receipt(
+                    1
+                    if (request.model.provider == "radient" and request.inline_ui_hint is not None)
+                    else None
+                )
+                if is_radient_provider:
+                    if response.status_code != 200:
+                        meta_header_invalid = True
+                        meta_poison_reason = "non_200_status"
+                        if any(
+                            isinstance(raw_v, str)
+                            and raw_v.strip().lower() == _RADIENT_META_PROVIDER
+                            for raw_v in response.headers.get_list("X-Radient-Routed-Provider")
+                        ):
+                            meta_header_provider_meta = True
+                    else:
+                        hdr_prov_present, hdr_prov = _parse_radient_routing_header(
+                            response.headers,
+                            "X-Radient-Routed-Provider",
+                            _MAX_SERVED_PROVIDER_CHARS,
+                        )
+                        hdr_model_present, hdr_model = _parse_radient_routing_header(
+                            response.headers,
+                            "X-Radient-Routed-Model",
+                            _MAX_SERVED_MODEL_CHARS,
+                        )
+                        if hdr_prov == _RADIENT_META_PROVIDER:
+                            meta_header_provider_meta = True
+                        if (
+                            hdr_prov == _RADIENT_META_PROVIDER
+                            and hdr_model in _RADIENT_META_REGISTERED_MODELS
+                        ):
+                            meta_header_canonical_model = hdr_model
+                        elif (hdr_prov_present and hdr_prov is None) or (
+                            hdr_model_present and hdr_model is None
+                        ):
+                            meta_header_invalid = True
+                            meta_poison_reason = "invalid_routing_header"
+                        elif hdr_prov_present or hdr_model_present:
+                            meta_poison_reason = "non_meta_routing_header"
+                        else:
+                            meta_poison_reason = "missing_routing_headers"
                 payloads = (
                     _iter_deepseek_sse_events(response)
                     if direct_deepseek
@@ -5392,21 +6014,33 @@ class OpenAICompatClient:
                         done_received = True
                         break
                     try:
-                        chunk = (
-                            json.loads(data, parse_constant=_reject_json_constant)
-                            if direct_deepseek
-                            else json.loads(data)
-                        )
+                        if direct_deepseek:
+                            chunk = json.loads(data, parse_constant=_reject_json_constant)
+                        elif is_radient_provider:
+                            chunk, has_duplicate_key = _load_radient_sse_json(data)
+                            if has_duplicate_key:
+                                meta_identity_poisoned = True
+                                meta_poison_reason = meta_poison_reason or "duplicate_json_key"
+                        else:
+                            chunk = json.loads(data)
                     except ValueError as exc:
                         if direct_deepseek:
                             raise ProviderError(
                                 502, "DeepSeek returned malformed SSE JSON", retryable=True
                             ) from exc
+                        if is_radient_provider:
+                            meta_stream_malformed = True
+                            meta_poison_reason = meta_poison_reason or "malformed_sse_frame"
                         continue
                     if direct_deepseek and not isinstance(chunk, Mapping):
                         raise ProviderError(
                             502, "DeepSeek returned a non-object SSE chunk", retryable=True
                         )
+                    if not isinstance(chunk, Mapping):
+                        if is_radient_provider:
+                            meta_stream_malformed = True
+                            meta_poison_reason = meta_poison_reason or "malformed_sse_frame"
+                        continue
                     if isinstance(chunk.get("error"), (Mapping, str)):
                         # In-band mid-stream failure: the status line already said
                         # 200, so this chunk is the only channel the failure has.
@@ -5458,6 +6092,9 @@ class OpenAICompatClient:
                             terminal_tier = None
                         cache_read, cache_write = _compat_cache_usage(raw)
                         completion_details = raw.get("completion_tokens_details") or {}
+                        reasoning_tokens, reasoning_tokens_reported = _parse_reasoning_tokens(
+                            completion_details
+                        )
                         usage = Usage(
                             input_tokens=int(raw.get("prompt_tokens", 0)),
                             openai_long_context=_openai_long_context_receipt(
@@ -5473,11 +6110,8 @@ class OpenAICompatClient:
                             # separates it. A SUBSET of ``completion_tokens`` (see
                             # ``Usage.reasoning_tokens``), so analytics can split
                             # output into thinking vs generation.
-                            reasoning_tokens=int(
-                                completion_details.get("reasoning_tokens", 0)
-                                if isinstance(completion_details, Mapping)
-                                else 0
-                            ),
+                            reasoning_tokens=reasoning_tokens,
+                            reasoning_tokens_reported=reasoning_tokens_reported,
                             # Prompt tokens ARE the context the provider just read:
                             # this is the authoritative context size the compaction
                             # trigger prefers over its own estimate, and what the
@@ -5502,6 +6136,52 @@ class OpenAICompatClient:
                             raw, "prompt_tokens"
                         ) and _reported_token_count(raw, "completion_tokens")
                         yield StreamUsageEvent(usage=usage)
+                    # Observe chunk provider/model across ALL SSE frames,
+                    # including usage-only frames with empty choices. General
+                    # last-carrier telemetry stays independent of Radient Meta's
+                    # strict fail-closed identity check.
+                    candidate = _served_provider_name(chunk.get("provider"))
+                    if candidate:
+                        served_provider = candidate
+                    model_candidate = _served_model_slug(chunk.get("model"))
+                    if model_candidate:
+                        served_model = model_candidate
+                    if is_radient_provider:
+                        if "provider" in chunk and chunk["provider"] is not None:
+                            if chunk["provider"] == _RADIENT_META_PROVIDER:
+                                meta_body_provider_seen = True
+                            else:
+                                meta_identity_poisoned = True
+                                meta_poison_reason = (
+                                    meta_poison_reason or "conflicting_chunk_provider"
+                                )
+                        if "model" in chunk and chunk["model"] is not None:
+                            raw_chunk_model = chunk["model"]
+                            canonical_chunk_model = (
+                                _RADIENT_META_MODEL_CANONICAL.get(raw_chunk_model)
+                                if isinstance(raw_chunk_model, str)
+                                else None
+                            )
+                            if canonical_chunk_model is None:
+                                meta_identity_poisoned = True
+                                meta_poison_reason = meta_poison_reason or "conflicting_chunk_model"
+                            elif (
+                                meta_header_canonical_model is not None
+                                and canonical_chunk_model != meta_header_canonical_model
+                            ):
+                                meta_identity_poisoned = True
+                                meta_poison_reason = (
+                                    meta_poison_reason or "header_body_model_mismatch"
+                                )
+                            elif (
+                                meta_body_canonical_model is not None
+                                and canonical_chunk_model != meta_body_canonical_model
+                            ):
+                                meta_identity_poisoned = True
+                                meta_poison_reason = meta_poison_reason or "conflicting_chunk_model"
+                            else:
+                                meta_body_model_seen = True
+                                meta_body_canonical_model = canonical_chunk_model
                     choices = chunk.get("choices") or []
                     if not choices:
                         continue
@@ -5552,12 +6232,34 @@ class OpenAICompatClient:
                         detail_deltas = _accumulate_reasoning_details(
                             reasoning_details, raw_details, envelope=envelope
                         )
+                        if is_radient_provider:
+                            if not isinstance(raw_details, list) or any(
+                                _validate_radient_meta_reasoning_block(raw_block) is None
+                                for raw_block in raw_details
+                            ):
+                                meta_blocks_poisoned = True
                         # Avoid double UI rendering when the same chunk already
                         # surfaced readable reasoning via ``delta.reasoning`` /
                         # ``delta.reasoning_content``.
                         if not emitted_chunk_reasoning:
                             for detail_text in detail_deltas:
                                 yield StreamReasoningDelta(delta=detail_text)
+                    if "phase" in delta and delta["phase"] is not None:
+                        raw_phase = delta["phase"]
+                        if isinstance(raw_phase, str):
+                            envelope.charge(raw_phase)
+                        if raw_phase == "commentary":
+                            if assistant_phase_seen in (None, "commentary"):
+                                assistant_phase_seen = "commentary"
+                            else:
+                                assistant_phase_poisoned = True
+                        elif raw_phase == "final_answer":
+                            if assistant_phase_seen in (None, "final_answer"):
+                                assistant_phase_seen = "final_answer"
+                            else:
+                                assistant_phase_poisoned = True
+                        else:
+                            assistant_phase_poisoned = True
                     text = delta.get("content")
                     if text:
                         # The envelope bounds what the WIRE sent, so it is charged
@@ -5616,7 +6318,15 @@ class OpenAICompatClient:
                         if argument_delta:
                             yield StreamToolCallDelta(index=index, argument_delta=argument_delta)
                     if choice.get("finish_reason"):
-                        finish_reason = str(choice["finish_reason"])
+                        incoming_finish = str(choice["finish_reason"])
+                        if (
+                            is_radient_provider
+                            and finish_reason is not None
+                            and incoming_finish != finish_reason
+                        ):
+                            meta_stream_malformed = True
+                            meta_poison_reason = meta_poison_reason or "conflicting_finish_reason"
+                        finish_reason = incoming_finish
                         if direct_deepseek and finish_reason == "insufficient_system_resource":
                             raise ProviderError(
                                 503,
@@ -5630,23 +6340,6 @@ class OpenAICompatClient:
                         }
                         if not response_id:
                             response_id = _stream_id(chunk.get("id"))
-                    # Overwritten by every chunk that carries it rather than being
-                    # read once: the field is repeated on every chunk, and the LAST
-                    # one is the host that finished the turn. Non-aggregator wires
-                    # simply never send it, so this stays None and nothing pins.
-                    # Bounded and control-character-free or not taken at all — see
-                    # ``_served_provider_name``. A refused name leaves the previous
-                    # chunk's value standing rather than clearing it: the turn was
-                    # still served by whoever the earlier chunks named.
-                    candidate = _served_provider_name(chunk.get("provider"))
-                    if candidate:
-                        served_provider = candidate
-                    # Same discipline for the served MODEL: a non-aggregator wire
-                    # repeats the same slug on every chunk, an aggregator's last
-                    # chunk names the upstream checkpoint that finished the turn.
-                    model_candidate = _served_model_slug(chunk.get("model"))
-                    if model_candidate:
-                        served_model = model_candidate
         except Exception:
             # A provider error or a dropped connection ends the turn here:
             # release what is still held before the error, or the partial prose
@@ -5731,11 +6424,107 @@ class OpenAICompatClient:
             isinstance(saved.get("thought_signature"), str) and saved["thought_signature"]
             for saved in replay_calls.values()
         )
+        has_google_extra = message_thought_signature is not None or has_tool_thought_signatures
+        captured_phase = (
+            "commentary"
+            if (not assistant_phase_poisoned and assistant_phase_seen == "commentary")
+            else None
+        )
+        meta_turn_candidate = is_radient_provider and (
+            meta_header_canonical_model is not None
+            or meta_header_provider_meta
+            or meta_body_provider_seen
+            or served_provider == _RADIENT_META_PROVIDER
+            or _has_claimed_meta_reasoning_details(reasoning_details)
+            or captured_phase is not None
+            or assistant_phase_poisoned
+        )
+        validated_meta_blocks: list[dict[str, Any]] | None = None
+        validated_meta_bytes = 0
+        meta_route_verified = False
+        meta_drop_reason: str | None = None
+        if is_radient_provider:
+            if meta_header_canonical_model is None:
+                meta_drop_reason = meta_poison_reason or "missing_routing_headers"
+            elif meta_header_invalid or meta_identity_poisoned:
+                meta_drop_reason = meta_poison_reason or "identity_conflict"
+            elif meta_stream_malformed:
+                meta_drop_reason = meta_poison_reason or "malformed_sse_frame"
+            elif not (meta_body_provider_seen and meta_body_model_seen):
+                meta_drop_reason = "missing_body_identity"
+            elif (
+                not done_received
+                or finish_reason not in ("stop", "tool_calls")
+                or stop_reason not in ("stop", "toolUse")
+                or error is not None
+            ):
+                meta_drop_reason = "invalid_terminal"
+            elif has_google_extra:
+                meta_drop_reason = "mixed_namespace"
+            elif assistant_phase_poisoned:
+                meta_drop_reason = "conflicting_phase"
+            elif meta_blocks_poisoned:
+                meta_drop_reason = "invalid_blocks"
+            elif reasoning_details:
+                validated = _validate_radient_meta_reasoning_details(reasoning_details)
+                if validated is None:
+                    meta_drop_reason = "invalid_blocks"
+                else:
+                    validated_meta_blocks, validated_meta_bytes = validated
+                    meta_route_verified = True
+            else:
+                meta_route_verified = True
+
+        # Never persist unvalidated/malformed Meta blocks or spoofed
+        # ``meta-responses-*`` payloads into ``native_replay`` (on Radient OR
+        # non-Radient upstreams), and drop ambiguous unformatted
+        # ``reasoning.encrypted`` blocks on Radient.
+        drop_unverified_meta_details = _has_claimed_meta_reasoning_details(reasoning_details) or (
+            is_radient_provider
+            and (
+                meta_header_canonical_model is not None
+                or meta_header_provider_meta
+                or meta_body_provider_seen
+                or served_provider == _RADIENT_META_PROVIDER
+                or _has_unformatted_encrypted_reasoning_details(reasoning_details)
+            )
+        )
+        persisted_reasoning_details = (
+            validated_meta_blocks
+            if meta_route_verified
+            else ([] if drop_unverified_meta_details else reasoning_details)
+        )
+        visible_text = "".join(replay_text)
+        has_visible_output = bool(visible_text.strip() or replay_calls)
+        if meta_route_verified and not has_visible_output:
+            meta_route_verified = False
+            validated_meta_blocks = None
+            validated_meta_bytes = 0
+            persisted_reasoning_details = []
+            meta_drop_reason = "no_visible_output"
+
+        if meta_turn_candidate:
+            if meta_route_verified:
+                logger.debug(
+                    "radient meta replay accepted: phase=%s blocks=%d bytes=%d reason=ok",
+                    captured_phase if visible_text.strip() else None,
+                    len(validated_meta_blocks or ()),
+                    validated_meta_bytes,
+                )
+            else:
+                logger.debug(
+                    "radient meta replay dropped: phase=%s blocks=%d bytes=0 reason=%s",
+                    captured_phase,
+                    len(reasoning_details),
+                    meta_drop_reason or "unverified",
+                )
+
         if (
             reasoning_parts
-            or reasoning_details
+            or persisted_reasoning_details
             or message_thought_signature is not None
             or has_tool_thought_signatures
+            or meta_route_verified
         ):
             calls = []
             tool_call_extra_content: list[dict[str, Any] | None] = []
@@ -5760,16 +6549,25 @@ class OpenAICompatClient:
                 replay_item: dict[str, Any] = {
                     key: "".join(parts) for key, parts in reasoning_parts.items()
                 }
-                if reasoning_details:
-                    replay_item["reasoning_details"] = reasoning_details
+                if persisted_reasoning_details:
+                    replay_item["reasoning_details"] = persisted_reasoning_details
                 if message_thought_signature is not None:
                     replay_item["extra_content"] = {
                         "google": {"thought_signature": message_thought_signature}
                     }
                 if has_tool_thought_signatures:
                     replay_item["tool_call_extra_content"] = tool_call_extra_content
-                if (
-                    reasoning_details
+                if meta_route_verified and meta_header_canonical_model is not None:
+                    replay_item["served_provider"] = _RADIENT_META_PROVIDER
+                    replay_item["served_model"] = (
+                        served_model or _RADIENT_META_REGISTERED_MODELS[meta_header_canonical_model]
+                    )
+                    replay_item["radient_routed_provider"] = _RADIENT_META_PROVIDER
+                    replay_item["radient_routed_model"] = meta_header_canonical_model
+                    if captured_phase == "commentary" and visible_text.strip():
+                        replay_item["phase"] = "commentary"
+                elif (
+                    persisted_reasoning_details
                     or message_thought_signature is not None
                     or has_tool_thought_signatures
                 ):
@@ -5784,7 +6582,7 @@ class OpenAICompatClient:
                         url,
                         "openai-chat",
                         [replay_item],
-                        "".join(replay_text),
+                        visible_text,
                         calls,
                         scope,
                     ),
@@ -5821,8 +6619,58 @@ class OpenAICompatClient:
         codex: bool,
     ) -> AsyncIterator[StreamEvent]:
         """Normalize public OpenAI and private ChatGPT Responses SSE."""
-        url = CODEX_RESPONSES_URL if codex else f"{self._base_url}/responses"
         scope = credential_scope(api_key, oauth_access)
+        credit = None
+        if (
+            codex
+            and oauth_access is not None
+            and self.codex_turn_state_scope(request, api_key, oauth_access) is not None
+        ):
+            from local_operator.providers.codex_funding import CodexFunding
+
+            credit = CodexFunding(
+                self._codex_credits, scope, oauth_access.org_id or "", request.model.model_id
+            )
+
+        # Codex can send rate_limits AFTER the terminal. Defer publication, not
+        # collection: a failed tail still owes the ledger the original receipt,
+        # but cannot draw credits or establish a baseline for the next attempt.
+        pending = None
+        try:
+            async for event in self._response_events(
+                request, api_key, oauth_access, codex=codex, scope=scope, credit=credit
+            ):
+                if credit is not None and isinstance(event, StreamUsageEvent):
+                    pending = event
+                    continue
+                if pending is not None and isinstance(event, StreamEndEvent):
+                    if (
+                        credit is not None
+                        and _metered_success(pending.usage, event.stop_reason, event.error)
+                        and credit.draw(event.served_model or request.model.model_id)
+                    ):
+                        pending.usage.funding = "extra_credits"
+                    receipt, pending = pending, None
+                    yield receipt
+                yield event
+        except (Exception, asyncio.CancelledError):
+            # Abort cancels the pump in the tail read. It still drains usage
+            # before cancellation propagates; GeneratorExit must never yield.
+            if pending is not None:
+                yield pending
+            raise
+
+    async def _response_events(
+        self,
+        request: ChatRequest,
+        api_key: str | None,
+        oauth_access: "OAuthAccess | None",
+        *,
+        codex: bool,
+        scope: str,
+        credit: CodexFunding | None,
+    ) -> AsyncIterator[StreamEvent]:
+        url = CODEX_RESPONSES_URL if codex else f"{self._base_url}/responses"
         body = (
             self._build_codex_responses_body(request, scope=scope)
             if codex
@@ -5867,6 +6715,10 @@ class OpenAICompatClient:
         # transcript must not read as if the model replied normally.
         refusal_parts: list[str] = []
         streamed_text = False
+        # Unlike streamed_text (ever sent, for terminal reconciliation), this
+        # latch re-arms for each burst of prose in the same Responses call.
+        prose_open = False
+        prose_item_id: str | None = None
         # Output item/call ids -> normalized tool-call index.
         call_indexes: dict[str, int] = {}
         output_items: dict[int, dict[str, Any]] = {}
@@ -5982,6 +6834,17 @@ class OpenAICompatClient:
             if turn_state is not None and turn_generation is not None:
                 turn_state.receive(turn_generation, response.headers.get("x-codex-turn-state"))
             self._observe_responses_headers(response.headers)
+            # Reject both headers and SSE evidence from a redirected response.
+            # The attempt already consumed the previous sample at dispatch.
+            if credit is not None:
+                if (
+                    response.is_success
+                    and not response.history
+                    and response.url == CODEX_RESPONSES_URL
+                ):
+                    credit.headers(response.headers)
+                else:
+                    credit = None
             record_inline_ui_wire_receipt(1 if request.inline_ui_hint is not None else None)
             async for data in _iter_sse_lines(response):
                 if data == "[DONE]":
@@ -5993,6 +6856,8 @@ class OpenAICompatClient:
                 if not isinstance(payload, dict):
                     continue
                 self._observe_responses_event(payload)
+                if credit is not None and payload.get("type") == "codex.rate_limits":
+                    credit.event(payload)
                 provider_candidate = _served_provider_name(payload.get("provider"))
                 if provider_candidate:
                     served_provider = provider_candidate
@@ -6034,10 +6899,18 @@ class OpenAICompatClient:
                         delta = payload.get("delta")
                         if delta:
                             envelope.charge(delta)
+                            # Some compatible streams omit the item opener. Only
+                            # the edge crosses this seam, never the reasoning.
+                            if prose_open:
+                                prose_open = False
+                                yield StreamProseEndEvent()
                     continue
                 if event_type == "response.output_item.added":
                     item = payload.get("item") or {}
                     if item.get("type") == "reasoning":
+                        if prose_open:
+                            prose_open = False
+                            yield StreamProseEndEvent()
                         continue
                     for event in reconcile_item(
                         item, int(payload.get("output_index", tool_call_count))
@@ -6054,6 +6927,17 @@ class OpenAICompatClient:
                             )
                         )
                         output_items[index] = item
+                        # Only commentary promises a mid-call handoff. A final
+                        # answer (or an unphased item) must not flash thinking
+                        # while the provider sends its terminal metadata.
+                        if (
+                            prose_open
+                            and item.get("type") == "message"
+                            and item.get("phase") == "commentary"
+                            and (not prose_item_id or item.get("id") in (None, prose_item_id))
+                        ):
+                            prose_open = False
+                            yield StreamProseEndEvent()
                         for event in reconcile_item(item, index, final=True):
                             yield event
                 elif event_type == "response.function_call_arguments.done":
@@ -6083,6 +6967,8 @@ class OpenAICompatClient:
                     if delta:
                         envelope.charge(delta)
                         streamed_text = True
+                        prose_open = True
+                        prose_item_id = payload.get("item_id")
                         yield StreamTextDelta(delta=delta)
                 elif event_type == "response.refusal.delta":
                     delta = payload.get("delta")
@@ -6203,6 +7089,9 @@ class OpenAICompatClient:
                         if not isinstance(details, Mapping):
                             details = {}
                         output_details = raw.get("output_tokens_details") or {}
+                        reasoning_tokens, reasoning_tokens_reported = _parse_reasoning_tokens(
+                            output_details
+                        )
                         usage = Usage(
                             input_tokens=int(raw.get("input_tokens", 0)),
                             openai_long_context=_openai_long_context_receipt(
@@ -6220,11 +7109,8 @@ class OpenAICompatClient:
                             # Responses breaks reasoning out under
                             # ``output_tokens_details``. A SUBSET of
                             # ``output_tokens`` (see ``Usage.reasoning_tokens``).
-                            reasoning_tokens=int(
-                                output_details.get("reasoning_tokens", 0)
-                                if isinstance(output_details, Mapping)
-                                else 0
-                            ),
+                            reasoning_tokens=reasoning_tokens,
+                            reasoning_tokens_reported=reasoning_tokens_reported,
                             context_tokens=int(raw.get("input_tokens", 0)) or None,
                             # The window a time-of-use row is priced in is the
                             # call's own (see ``model/tariff.moment_for``).
@@ -7304,10 +8190,35 @@ class AnthropicClient:
         Uses the message's content blocks (never ``message.text``) so
         image-only results survive; an empty result is backfilled because
         Anthropic 400s on empty ``tool_result`` content.
+
+        When ``message.is_error`` is true, Anthropic's ``/v1/messages`` schema
+        strictly requires EVERY block in ``tool_result.content`` to have
+        ``type == "text"`` (HTTP 400: ``all content must be type 'text' if
+        'is_error' is true``). Defense-in-depth guard: disable native PDF
+        promotion (preserving extracted text without consuming document budget)
+        and coerce any remaining non-text blocks (e.g. ``image`` or ``document``)
+        into a concise text note so no tool can ever trigger this 400, while
+        leaving ``is_error=False`` multimodal results untouched.
         """
+        effective_doc_form = None if message.is_error else document_form_
+        effective_doc_budget = None if message.is_error else document_budget_
         blocks = AnthropicClient._message_blocks(
-            message, document_form_, document_budget_, document_text_cap_
+            message, effective_doc_form, effective_doc_budget, document_text_cap_
         )
+        if message.is_error:
+            sanitized: list[dict[str, Any]] = []
+            omitted_non_text = 0
+            for block in blocks:
+                if block.get("type") == "text":
+                    if str(block.get("text") or "").strip():
+                        sanitized.append(block)
+                else:
+                    omitted_non_text += 1
+            if omitted_non_text:
+                noun = "block" if omitted_non_text == 1 else "blocks"
+                note = f"[omitted {omitted_non_text} non-text {noun} on error tool_result]"
+                sanitized.append({"type": "text", "text": note})
+            blocks = sanitized
         if not blocks:
             return [{"type": "text", "text": EMPTY_TOOL_RESULT_TEXT}]
         return blocks
@@ -7498,11 +8409,34 @@ class AnthropicClient:
         doc_text_cap = document_text_cap(request.model.context_window)
         messages: list[dict[str, Any]] = []
         wire_messages = _without_unrenderable_tool_calls(request.wire_messages())
+        # The inline-UI replay floor: native signed thinking may replay only at
+        # or after the floor message (the turn the latched head row first rode).
+        # Earlier blocks were signed WITHOUT that row; replaying them under it
+        # rewrites their prefix (HTTP 400). The floor only matters when the
+        # request actually carries the head hint; without it there is no head
+        # row to protect. A floor message that is GONE (compaction summarized
+        # it away once its cut passed it, keeping its signed tail verbatim)
+        # means every remaining message is at or after the floor: index 0.
+        # Defaulting to ``len(wire_messages)`` would drop native replay for
+        # the whole request, stripping the in-flight tool turn's thinking and
+        # 400ing a thinking-on request.
+        floor_index: int | None = None
+        if request.native_replay_floor is not None and request.inline_ui_hint is not None:
+            floor_index = next(
+                (
+                    index
+                    for index, message in enumerate(wire_messages)
+                    if getattr(message, "id", None) == request.native_replay_floor
+                ),
+                0,
+            )
         recovery_claims: dict[str, int] = {}
         if can_continue and recover_anchors:
             for position, message in enumerate(wire_messages):
                 if unsafe_from is not None and position >= unsafe_from:
                     break
+                if floor_index is not None and position < floor_index:
+                    continue
                 replay = (message.provider_payload or {}).get("native_replay")
                 if (
                     not isinstance(replay, dict)
@@ -7548,7 +8482,11 @@ class AnthropicClient:
             )
             if is_first_persistent_user:
                 seen_first_persistent_user = True
-            native = _anthropic_native_blocks(message, request.model, self._base_url, scope)
+            native = (
+                _anthropic_native_blocks(message, request.model, self._base_url, scope)
+                if floor_index is None or position >= floor_index
+                else None
+            )
             if (
                 native is None
                 and message.role == "assistant"
@@ -7823,6 +8761,7 @@ class AnthropicClient:
             _ANTHROPIC_NATIVE_PROTOCOL,
             scope,
             _estimate_slope(request.model),
+            replay_floor=request.native_replay_floor,
             extra_native_tokens=_inline_ui_hint_tokens(request)
             + (
                 len(rendered.continuation_ids) * _continuation_tokens()
@@ -8213,6 +9152,7 @@ class AnthropicClient:
         block_index_to_call: dict[int, tuple[str, str]] = {}
         oauth = self._is_oauth(oauth_access)
         overage_account = _overage_account(oauth_access) if oauth else ""
+        extra_credits = False
         # Thinking signatures are bound to the credential that produced them;
         # the scope is the opaque identity both the capture below and the
         # replay gate in ``_build_body`` compare.
@@ -8277,9 +9217,20 @@ class AnthropicClient:
                 # request's TTL must know. See ``anthropic_cache_ttl``.
                 from local_operator.providers.anthropic_cache_ttl import (
                     observe_unified_headers,
+                    unified_overage,
                 )
 
                 observe_unified_headers(overage_account, response.headers)
+                # TTL policy observes errors too; billing must only use this
+                # successful first-party response, never last account state.
+                extra_credits = (
+                    request.model.provider == "anthropic"
+                    and self._base_url == ANTHROPIC_API_URL
+                    and response.is_success
+                    and not response.history
+                    and response.url == f"{ANTHROPIC_API_URL}/v1/messages"
+                    and unified_overage(response.headers)
+                )
             if response.status_code >= 400:
                 await response.aread()
                 self._raise_for_status(response)
@@ -8486,6 +9437,8 @@ class AnthropicClient:
             # partially-streamed answer or produced nothing at all (D1).
             error = _refusal_error("stop_reason=refusal", "", streamed_text=streamed_text)
         usage._token_counts_reported = input_reported and output_reported
+        if extra_credits and terminal and _metered_success(usage, mapped, error):
+            usage.funding = "extra_credits"
         yield StreamUsageEvent(usage=usage)
         yield StreamEndEvent(
             stop_reason=mapped,
@@ -9380,12 +10333,15 @@ class GoogleClient:
                 or (os.environ.get("VERTEX_PROJECT") or "").strip()
             )
             if not project_id:
+                # Configuration refusals while building the URL, before any
+                # request: the 400s here are ours, never Vertex's.
                 raise ProviderError(
                     400,
                     "Google Vertex AI OAuth/service-account credentials require a GCP project ID. "
                     "Set GOOGLE_CLOUD_PROJECT (or VERTEX_PROJECT) or re-run "
                     "`/login google-vertex`.",
                     retryable=False,
+                    request_sent=False,
                 )
             location = vertex_location(str(raw.get("location") or ""))
             if not PROJECT_ID_RE.fullmatch(project_id) or ".." in project_id:
@@ -9393,6 +10349,7 @@ class GoogleClient:
                     400,
                     f"Invalid Google Vertex AI project ID {project_id[:80]!r}.",
                     retryable=False,
+                    request_sent=False,
                 )
             if not LOCATION_RE.fullmatch(location):
                 raise ProviderError(
@@ -9400,6 +10357,7 @@ class GoogleClient:
                     f"Invalid Google Vertex AI location {location[:80]!r} "
                     "(expected 'global' or a region such as 'us-central1').",
                     retryable=False,
+                    request_sent=False,
                 )
             # Only synthesize the regional host when the client is on Vertex's
             # default global host; preserve an explicit custom base URL override
@@ -9610,6 +10568,13 @@ class GoogleClient:
                         or _reported_token_count(raw_usage, "thoughtsTokenCount")
                     )
 
+        if stop_reason == "stop" and replay_calls:
+            # Gemini returns finishReason="STOP" even on functionCall turns. Match
+            # AnthropicClient, OpenAICompatClient, OpenAIResponsesClient, and
+            # GoogleAIUltraClient so tool-calling turns carry stop_reason="toolUse"
+            # and downstream UI condensation does not misclassify mid-turn narration
+            # as a completed-thought handover.
+            stop_reason = "toolUse"
         if usage is not None:
             yield StreamUsageEvent(usage=usage)
         error: str | None = None
@@ -9868,6 +10833,7 @@ def client_for_spec(
     http_client: httpx.AsyncClient | None = None,
     openai_api: str = "responses",
     openrouter_api: str = "chat_completions",
+    codex_credits: CreditHistory | None = None,
     anthropic_cache_ttl_1h_min_context_tokens: int = 0,
     anthropic_subagent_cache_ttl_1h_min_context_tokens: int = 0,
     openrouter_provider_preferences: Mapping[str, Any] | None = None,
@@ -10001,6 +10967,7 @@ def client_for_spec(
             else (openrouter_api if spec.provider == "openrouter" else "chat_completions")
         ),
         openrouter_provider_preferences=routed_preferences,
+        codex_credits=codex_credits,
         provider=spec.provider,
         # Suppressed only when the spec names a base the registry did NOT
         # supply, which is a deliberate endpoint override (a gateway, a proxy)

@@ -96,13 +96,13 @@ _DB_TIMEOUT_S = 2.0
 #: ~1.3 s to report "locked" on a loaded box). Still bounded, and well under
 #: the 2 s path.
 _DB_READ_TIMEOUT_S = 0.25
-#: Bound on every git probe. Measured on this machine's worktrees (n=12,
+#: Default bound on git probes. Measured on this machine's worktrees (n=12,
 #: ``git status --porcelain --untracked-files=all`` on local-operator linked
 #: worktrees, 2026-11-07): median 0.015 s, max 0.86 s. 10 s is far above that and still
 #: short enough that a hung filesystem cannot hold the turn.
 _GIT_TIMEOUT_S = 10.0
-#: Bound on the ONE ``git status --porcelain --ignored`` that ``worktree_state``
-#: runs. The 10 s probe bound above was measured on an idle machine; under the
+#: Bound per worktree status walk, including strict ignored-file inventories.
+#: The 10 s probe bound above was measured on an idle machine; under the
 #: disk pressure of ~25 concurrent sessions (2026-11-09, ~4 GiB free) the same
 #: status calls on the operator's real linked worktrees measured n=6, median
 #: ~21 s, max 34.3 s (``lo-i18n-es`` 20.4/28.9 s, ``.worktrees/durable-write``
@@ -133,9 +133,14 @@ _ASK_ID_RE = re.compile(r"(?<![\w-])(a-[0-9a-f]{4,12})(?![\w-])")
 #: Where a free-text answer's first clause ends ("Go ahead and copy | but …").
 _CLAUSE_BREAK_RE = re.compile(r"(?i)\s*(?:\bbut\b|\bhowever\b|;|\.(?:\s|$)|\s[—–-]\s)\s*")
 #: Words AFTER the first clause that narrow or delay the approval.
+#: ``(?<!\bread[- ])only`` keeps the access-mode phrase "read-only"/"read only"
+#: from dropping a read approval as a subset carve-out, while still catching
+#: subset narrowing ("only es", "read-only for es only"). A typed "read-only"
+#: answer still never matches ``_BARE_AFFIRM_RE``/``_typed_whole_set``, so it
+#: never settles a delete without the judge.
 _CARVE_OUT_RE = re.compile(
-    r"(?i)\b(except|excluding|keep|leave|skip|only|cancel|stop|wait|hold off|not yet|not now"
-    r"|later|instead)\b"
+    r"(?i)\b(except|excluding|keep|leave|skip|(?<!\bread[- ])only|cancel|stop|wait|hold off"
+    r"|not yet|not now|later|instead)\b"
     r"|\b(?:don'?t|do not|never|no)\s+"
     r"(?:delete|remove|copy|overwrite|touch|move|rm|run|do|change)\b"
     r"|\bnot\s+(?:the|that|those|this|these|any|all)\b"
@@ -146,8 +151,8 @@ _CARVE_OUT_RE = re.compile(
 #: "minus", "stays" — is not settled here; the judge reads its text. A prefix
 #: match let "Yes for es; no for fr" approve all three files.
 _BARE_AFFIRM_RE = re.compile(
-    r"(?i)\W*(?:yes|yep|yeah|ok|okay|sure|go ahead|go for it|approved?|proceed|do it|please do"
-    r"|confirm(?:ed)?|sounds good|lgtm)"
+    r"(?i)\W*(?:yes|yep|yeah|ok|okay|sure|go ahead|go for it|approved?|proceed|do it"
+    r"|please do|confirm(?:ed)?|sounds good|lgtm)"
     r"(?:[\s,]+(?:and\s+)?(?:copy|delete|remove|move|proceed|do it|go ahead)"
     r"(?:\s+(?:it|them|those|these|all|all of them|everything|the files))?)?"
     r"(?:[\s,]+please)?\W*"
@@ -170,6 +175,32 @@ _AFFIRM_OPTION_RE = re.compile(
     r"(?i)^\W*(?:yes|ok|okay|sure|approve[ds]?|go ahead|proceed|confirm|do it"
     r"|delete|remove|copy|move|overwrite|replace|clean ?up)\b"
 )
+#: A question or picked label asking ONLY to read/inspect without mutating.
+#: Never populates ``OperatorWords.approved`` / ``.firm`` so a read approval
+#: cannot settle a later ``rm -rf`` deterministically without the judge
+#: (review R2-BLOCKER-1): read approvals still reach the judge via ``text``
+#: and ``picked``.
+_READ_ONLY_ASK_RE = re.compile(
+    r"(?i)\b(?:read[- ]only|without\s+(?:changing|modifying|mutating|writing|deleting)"
+    r"|(?:allow|approve)\s+reading|read\s+access)\b"
+)
+_READ_VERB_RE = re.compile(
+    r"(?i)\b(?:read|reading|inspect|inspecting|hash|hashing|checksum|view|list)\b"
+)
+_MUTATING_VERB_RE = re.compile(
+    r"(?i)\b(?:delete|remove|rm|purge|prune|clean|wipe|destroy|overwrite|replace"
+    r"|copy|move|mv|write|modify|edit|update|patch|append|import|merge|drop|reset|clear|truncate)\b"
+)
+
+
+def _is_read_only_proposition(text: str) -> bool:
+    """True when ``text`` describes a read/inspect-only action, never a mutation."""
+    if _READ_ONLY_ASK_RE.search(text):
+        return True
+    prose = _PATHISH.sub(" ", text)
+    return bool(_READ_VERB_RE.search(prose)) and not _MUTATING_VERB_RE.search(prose)
+
+
 #: Pointer-less ask lookup in the lineage (``lineage_asks``): recent only.
 _LINEAGE_ASK_WINDOW_MS = 24 * 3600 * 1000
 _LINEAGE_ASKS_PER_SESSION = 8
@@ -186,6 +217,7 @@ _LINEAGE_ASKS_PER_SESSION = 8
 #: (CRITICAL), so "who is whose child" no longer rests on ``origin.json``,
 #: which the session's own shell could once reach with ``ln``/``rsync``.
 LINEAGE_FILENAME = "lineage.jsonl"
+_LINEAGE_SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 #: Origins that are NOT agent-opened: an operator's fork of their own
 #: conversation is theirs (``resume.USER_ORIGINS`` lists it as a user origin).
 _HUMAN_ORIGINS = frozenset({"fork"})
@@ -198,12 +230,73 @@ def lineage_path(state_root: str | os.PathLike[str] | None = None) -> Path:
     return root / LEDGER_DIRNAME / LINEAGE_FILENAME
 
 
+def open_regular_nofollow(path: str | os.PathLike[str]) -> int:
+    """Read-only binary descriptor for a regular file, never a link or a FIFO.
+
+    Guard evidence and durable audit receipts must check the *opened* object.
+    In particular a dangling link at origin.json must not raise FileNotFoundError:
+    only a genuinely absent marker can mean an operator opened the session.
+    """
+    from local_operator.procstate import O_BINARY
+
+    before = None
+    if sys.platform == "win32":
+        import msvcrt
+
+        import _winapi
+
+        # OPEN_REPARSE_POINT opens the link itself, not its target. fstat below
+        # must check the attribute: a reparse handle can report S_IFREG.
+        # Evidence may be collected while another handle appends to the log.
+        share_read_write_delete = 0x7
+        open_reparse_point = 0x00200000
+        handle = _winapi.CreateFile(
+            os.fspath(path),
+            _winapi.GENERIC_READ,
+            share_read_write_delete,
+            _winapi.NULL,
+            _winapi.OPEN_EXISTING,
+            open_reparse_point,
+            _winapi.NULL,
+        )
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | O_BINARY)
+        except BaseException:
+            _winapi.CloseHandle(handle)
+            raise
+    else:
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        nonblock = getattr(os, "O_NONBLOCK", 0)
+        if not nofollow or not nonblock:
+            before = os.lstat(path)
+            if not stat.S_ISREG(before.st_mode):
+                raise OSError(errno.EINVAL, "not a regular file", os.fspath(path))
+        try:
+            fd = os.open(path, os.O_RDONLY | nofollow | nonblock | O_BINARY)
+        except FileNotFoundError as exc:
+            if before is None:
+                raise
+            raise OSError(errno.EINVAL, "file changed while opening", os.fspath(path)) from exc
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or (before is not None and not os.path.samestat(before, info))
+        ):
+            raise OSError(errno.EINVAL, "not a regular file", os.fspath(path))
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def _open_lineage_nofollow(path: str | os.PathLike[str], flags: int, mode: int = 0o600) -> int:
     """``os.open`` that refuses a symlinked final component on every platform.
 
-    WHY. The registry must never be written or read THROUGH a link: a link
-    planted at ``lineage.jsonl`` would let an append land in, or rows be read
-    from, a file the harness does not own. POSIX enforces that atomically
+    WHY. The registry must never be written THROUGH a link: a link planted
+    at ``lineage.jsonl`` would let an append land in a file the harness
+    does not own. POSIX enforces that atomically
     with ``O_NOFOLLOW``. Windows has no ``os.O_NOFOLLOW`` at all, and touching
     the bare attribute raised ``AttributeError`` — which escaped
     ``record_lineage``'s ``OSError`` handler and failed every subagent launch
@@ -220,6 +313,8 @@ def _open_lineage_nofollow(path: str | os.PathLike[str], flags: int, mode: int =
     already has the state root; and Windows symlink creation itself needs
     elevation or Developer Mode. It is strictly better than following links
     unconditionally, and better than crashing the spawn.
+
+    Readers use :func:`open_regular_nofollow`, which also refuses special files.
     """
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     if not nofollow:
@@ -358,7 +453,7 @@ def read_lineage(
     out: dict[str, dict[str, Any]] = {}
     try:
         try:
-            fd = _open_lineage_nofollow(lineage_path(state_root), os.O_RDONLY)
+            fd = open_regular_nofollow(lineage_path(state_root))
         except FileNotFoundError:
             return out
         with os.fdopen(fd, encoding="utf-8", errors="strict" if strict else "replace") as fh:
@@ -373,7 +468,16 @@ def read_lineage(
                 if not isinstance(child, str) or not child:
                     if strict:
                         raise ValueError("lineage row has no child session id")
-                elif child not in out:
+                    continue
+                if strict:
+                    origin = row.get("origin")
+                    if (
+                        not _LINEAGE_SESSION_ID.fullmatch(child)
+                        or not isinstance(origin, str)
+                        or not origin
+                    ):
+                        raise ValueError("lineage row has an invalid child or origin")
+                if child not in out:
                     out[child] = row
     except OSError:
         if strict:
@@ -463,6 +567,24 @@ class CreationRecord:
         return (
             f"ledger: created by {self.creator} ({_RELATION_WORDS[self.relation]}), "
             f"kind {self.kind}, at {when}, via <command>{command}</command>"
+        )
+
+    def voided_fact(self) -> str:
+        """The fact for a row ``owned_record`` found but did not count.
+
+        WHY (field case 2026-12-16, session 034140b0800c, guard 0.126.5): the
+        brief said "no row for this session" while this session's exact row
+        sat in the ledger, voided only because the content walk ran out. The
+        judge must not read that as "someone else's tree", nor as ownership.
+        Only for a row recording EXACTLY the target (:func:`exact_record`):
+        a container row (``.worktrees``) never vouches for a checkout inside it
+        (QA Q7, #3964), so it is never named here (review MAJOR-1, PR #5396).
+        """
+        what = "this worktree's .git file" if self.kind == WORKTREE_GITFILE_KIND else "this path"
+        return (
+            f"ledger: a row by {_RELATION_WORDS[self.relation]} records {what} but is "
+            "not counted (the tree holds content the ledger cannot vouch for, "
+            "or that check could not finish)"
         )
 
 
@@ -584,6 +706,7 @@ def owned_record(
     state_root: str | os.PathLike[str] | None = None,
     kin: bool = False,
     family: bool = True,
+    contents: bool = True,
 ) -> CreationRecord | None:
     """The ledger row covering ``path`` for ``session_id``'s family, or ``None``.
 
@@ -618,6 +741,11 @@ def owned_record(
     filed under it). ``check.escalate_asked_targets`` needs exactly that
     (QA Q1, PR #3964): an ancestor's row must not lift the refusal of an
     unanswered ask naming the path, which binds the whole family (#3966).
+
+    ``contents=False`` skips the last check (:func:`_foreign_inside`). It
+    proves nothing and grants nothing: ``check`` uses it only to tell the
+    judge that a row exists but was voided by that check, instead of "no row"
+    (field case 2026-12-16, session 034140b0800c, guard 0.126.5).
     """
     if not session_id or not path:
         return None
@@ -685,11 +813,79 @@ def owned_record(
             or (len(rec.path) == len(best.path) and rank[relation] < rank[best.relation])
         ):
             best = rec
-    if best is not None and _foreign_inside(
-        real, session_id, state_root=state_root, relation_of=relation_of if family else None
+    if (
+        contents
+        and best is not None
+        and _foreign_inside(
+            real, session_id, state_root=state_root, relation_of=relation_of if family else None
+        )
     ):
         return None
     return best
+
+
+def exact_record(
+    path: str, session_id: str, *, state_root: str | os.PathLike[str] | None = None
+) -> CreationRecord | None:
+    """A family row recording EXACTLY ``path``, or its worktree ``.git`` file.
+
+    Display only (the judge's voided-row fact, ``check._no_ledger_fact``);
+    it proves and grants nothing. WHY (review MAJOR-1, PR #5396): the row
+    ``owned_record(contents=False)`` returns is often the ``.worktrees``
+    container a first ``git worktree add`` records, which never vouches for a
+    checkout inside it (QA Q7, #3964); naming it as "a row by this session"
+    told the judge a peer's tree was this session's. Same family rule as
+    ``owned_record`` (no kin), same generation proof: the directory's dev,
+    ino and stamp (or its ``.git`` companion), or the ``.git`` file's own.
+    """
+    if not session_id or not path:
+        return None
+    try:
+        real = os.path.realpath(path)
+        gitfile = os.path.join(real, ".git")
+        conn = _connect(ledger_path(state_root), create=False)
+        if conn is None:
+            return None
+        try:
+            rows = conn.execute(
+                "SELECT path, dev, ino, created_at, creator, kind, command, stamp, owner"
+                " FROM created WHERE path IN (?, ?)",
+                (real, gitfile),
+            ).fetchall()
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error):
+        return None
+    relation_of = _family(session_id, state_root=state_root, kin=False)
+    gitfiles: dict[str, dict[str, CreationRecord]] = {}
+    for row in rows:
+        if row[0] == gitfile and row[5] == WORKTREE_GITFILE_KIND:
+            gitfiles.setdefault(row[8], {})[row[0]] = CreationRecord(*row[:8])
+    for row in rows:
+        relation = relation_of(row[8], row[4])
+        if relation is None:
+            continue
+        rec = CreationRecord(*row[:8], relation=relation)
+        try:
+            if rec.path == gitfile and rec.kind == WORKTREE_GITFILE_KIND:
+                st = os.lstat(gitfile)
+                if stat.S_ISREG(st.st_mode) and rec.stamp is not None:
+                    if (st.st_dev, st.st_ino, creation_stamp(st)) == (
+                        rec.dev,
+                        rec.ino,
+                        rec.stamp,
+                    ):
+                        return rec
+            elif rec.path == real and rec.kind not in ("symlink", WORKTREE_GITFILE_KIND):
+                st = os.stat(real)
+                if (st.st_dev, st.st_ino) == (rec.dev, rec.ino) and (
+                    (rec.stamp is not None and creation_stamp(st) == rec.stamp)
+                    or _gitfile_generation_holds(rec, gitfiles.get(row[8], {}))
+                ):
+                    return rec
+        except OSError:
+            continue
+    return None
 
 
 def _covering_paths(real: str) -> list[str]:
@@ -1303,7 +1499,9 @@ def _git_inside(directory: str) -> GitInside | None:
 
 
 #: Bounds on the work-tree walks (``_foreign_inside``, ``_holds_git``). Hitting either fails
-#: closed (not owned → the normal ranking/judge), never open.
+#: closed (not owned → the normal ranking/judge), never open. ``_foreign_inside``
+#: re-decides an exhausted walk with :func:`_foreign_repository_below`, which
+#: is stricter still (full depth, unreadable or overflow → foreign).
 _WALK_DEPTH = 4
 _WALK_ENTRIES = 20_000
 
@@ -1362,7 +1560,8 @@ def _foreign_inside(
             continue
         seen += len(entries)
         if seen > _WALK_ENTRIES:
-            return True
+            # Ran out: re-decide with the strict full walk, never "own" by default.
+            return _foreign_repository_below(real, own)
         for entry in entries:
             if entry.name == ".git":
                 if os.path.realpath(directory) not in own:
@@ -1370,6 +1569,57 @@ def _foreign_inside(
                 continue
             if depth < _WALK_DEPTH and entry.is_dir(follow_symlinks=False):
                 stack.append((entry.path, depth + 1))
+    return False
+
+
+def _foreign_repository_below(real: str, own: set[str]) -> bool:
+    """:func:`_foreign_inside`'s answer once its fast walk has run out.
+
+    Field case (guard 0.126.5, 2026-12-16, session 034140b0800c): the
+    session's own merged ``local-operator-ui`` worktree matched its ledger row
+    exactly (owner, path, dev, ino, birth stamp), yet ``owned_record`` returned
+    ``None``: 13,571 tracked files plus a pnpm ``node_modules`` pushed the fast
+    walk past :data:`_WALK_ENTRIES`, and an exhausted walk counted as
+    "something foreign inside". Every large own tree lost its ownership and
+    went to the judge on a plain ``git worktree remove``.
+
+    Constraint: only an exhausted fast walk is re-asked; a completed one
+    answers as before. This is :func:`_no_repository_below`'s
+    full-depth walk (bounded at :data:`_MERGED_WALK_ENTRIES`, never follows
+    links) with ``own`` as the one exemption: a ``.git`` entry (file or
+    directory) or a bare layout (:data:`_BARE_REPO_MARKERS`) is foreign unless
+    its directory's realpath is a path this session's ledger records, the
+    same rule the fast walk applies to ``.git`` (so the root's own ``.git``
+    file is exempt exactly as before). Names compare casefolded, as a
+    case-insensitive volume resolves them. An unreadable directory or
+    overflow is foreign (fail closed).
+    """
+    bare_markers = frozenset(marker.casefold() for marker in _BARE_REPO_MARKERS)
+    seen = 0
+    stack = [real]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = list(os.scandir(current))
+        except OSError:
+            return True
+        seen += len(entries)
+        if seen > _MERGED_WALK_ENTRIES:
+            return True
+        names = {child.name.casefold() for child in entries}
+        if (".git" in names or bare_markers <= names) and os.path.realpath(current) not in own:
+            return True
+        for child in entries:
+            if child.name.casefold() == ".git":
+                # Reached only when the ledger records this directory: like
+                # the fast walk, an own repository's metadata is not entered
+                # (its HEAD/objects/refs would read as a bare layout).
+                continue
+            try:
+                if child.is_dir(follow_symlinks=False):
+                    stack.append(child.path)
+            except OSError:
+                return True
     return False
 
 
@@ -1691,7 +1941,8 @@ def _merged_tree_sheds(real: str, entry: str, *, tool_shaped: bool = False) -> b
     merged tree are by construction outside the work the merge shipped.
     ``--force`` never reaches this function."""
     parts = [p for p in entry.rstrip("/").split("/") if p]
-    if any(_is_sensitive_ignored_name(p) for p in parts):
+    # Path-aware (2026-12-16): inside ``.terraform/`` only the base patterns count.
+    if _sensitive_ignored_parts(parts):
         return False
     physical = os.path.join(real, entry.rstrip("/"))
     try:
@@ -1728,7 +1979,8 @@ def _merged_tree_sheds(real: str, entry: str, *, tool_shaped: bool = False) -> b
     # non-sensitive ignored entry (``_regenerable`` gating belongs to the routes
     # WITHOUT that proof: ``--force`` and plain removal of a not-provably-finished
     # tree). Sensitive credential/env files (``.env*``, ``*.pem``, ``*.key``,
-    # ``*credentials*.json``, ``*secret*``) are never shed automatically so they
+    # ``*credentials*.json``, ``*secret*``, Terraform state and private keys:
+    # :data:`_SENSITIVE_IGNORED_PATTERNS`) are never shed automatically so they
     # still route to Risk.HIGH (judge) instead of silent LOW deletion.
     # #4590, type-bound like ``next-env.d.ts`` above: a FILE named like a tool
     # cache directory (``.ruff_cache`` as notes) is not the tool's output —
@@ -1740,7 +1992,7 @@ def _merged_tree_sheds(real: str, entry: str, *, tool_shaped: bool = False) -> b
             return False
         if name in _REGENERABLE:
             return True
-        return _no_sensitive_below(physical)
+        return _no_sensitive_below(physical, in_terraform=_TERRAFORM_DATA_DIR in parts)
     return stat.S_ISREG(st.st_mode)
 
 
@@ -2209,6 +2461,11 @@ def _session_pids(session_id: str) -> tuple[dict[int, str], dict[int, str]]:
     return family, others
 
 
+#: Owner label attached to a pid whose cwd could not be inspected when
+#: ``hidden_blocks=True`` (fail-closed placeholder, never transient).
+_HIDDEN_HOLDER_OWNER = "cwd unreadable; may hold the tree"
+
+
 def cwd_holders(
     real: str, session_id: str, *, hidden_blocks: bool = False
 ) -> tuple[CwdHolder, ...] | None:
@@ -2293,7 +2550,7 @@ def cwd_holders(
     if hidden:
         definite_pids = {holder.pid for holder in holders}
         holders.extend(
-            CwdHolder(pid, "?", "cwd unreadable; may hold the tree", False)
+            CwdHolder(pid, "?", _HIDDEN_HOLDER_OWNER, False)
             for pid in hidden
             if pid not in definite_pids
         )
@@ -2354,12 +2611,19 @@ def _spawner_owner(session_id: str, spawner: str) -> tuple[str, bool]:
     return f"session {spawner}, another session in this harness process", False
 
 
-def busy_phrase(path: str, session_id: str = "", *, hidden_blocks: bool = False) -> str:
-    """The judge-facing account of WHY a tree reads busy: holders, or why unknown.
+def busy_detail(
+    path: str, session_id: str = "", *, hidden_blocks: bool = False
+) -> tuple[str, bool]:
+    """Return ``(explanation, transient_busy)`` for a ``busy`` worktree state.
 
     Never a bare "busy" (operator directive 2026-11-14): the field refusal
     named "busy" with no process, so nobody could tell an agent's own shell
     from another session's work.
+
+    ``transient_busy`` is ``True`` only when the process inventory was readable
+    and every observed holder (if any remain) has a readable cwd (no
+    :data:`_HIDDEN_HOLDER_OWNER` placeholder). ``busy=unknown`` and unreadable-
+    cwd hidden pids return ``False`` so their refusals stay final.
     """
     real = os.path.realpath(path)
     # The same rule as the ``worktree_state`` call that read ``busy``, or a
@@ -2369,11 +2633,18 @@ def busy_phrase(path: str, session_id: str = "", *, hidden_blocks: bool = False)
         reason = _cwd_inventory_error or "process table unreadable"
         return (
             f"busy=unknown: process inventory unreadable ({reason}); "
-            "a live process inside cannot be ruled out"
+            "a live process inside cannot be ruled out",
+            False,
         )
     if not holders:
-        return "busy: the holder exited before it could be named"
-    return "busy: cwd held by " + ", ".join(h.describe() for h in holders)
+        return ("busy: the holder exited before it could be named", True)
+    has_hidden = any(h.owner == _HIDDEN_HOLDER_OWNER for h in holders)
+    return ("busy: cwd held by " + ", ".join(h.describe() for h in holders), not has_hidden)
+
+
+def busy_phrase(path: str, session_id: str = "", *, hidden_blocks: bool = False) -> str:
+    """The judge-facing account of WHY a tree reads busy: holders, or why unknown."""
+    return busy_detail(path, session_id, hidden_blocks=hidden_blocks)[0]
 
 
 def state_phrase(
@@ -2431,6 +2702,7 @@ def worktree_state(
     hidden_blocks: bool = False,
     interrupted_cleanup: bool = False,
     ignored_payload_verified: bool = False,
+    delegated_deletions: bool = False,
 ) -> str:
     """The removal-relevant state of a worktree path.
 
@@ -2445,6 +2717,8 @@ def worktree_state(
     ``interrupted_cleanup`` is the stricter payload inventory for an exact
     removal with separate commit-preservation proof. It accepts deletions of
     tracked files and independently verified disposable links, not ignored file data.
+    ``delegated_deletions`` narrows that route to absent, unstaged deletions
+    and a verified shared dependency link. No family cwd exemption applies.
 
     ``own``: the caller proved (creation ledger) that this session or its
     subagent created the tree. Then IGNORED entries never make it dirty —
@@ -2503,7 +2777,7 @@ def worktree_state(
             return "not-linked"
     except OSError:
         return "unknown"
-    if interrupted_cleanup:
+    if interrupted_cleanup or delegated_deletions:
         top = _git(["rev-parse", "--show-toplevel"], real)
         if not top or top.rstrip("\n") != real:
             return "unknown"
@@ -2521,15 +2795,69 @@ def worktree_state(
         with open(os.path.join(git_dir, "gitdir"), encoding="utf-8") as fh:
             back = fh.read().strip()
     except (OSError, UnicodeError):
-        return "unknown" if interrupted_cleanup else "not-linked"
+        return "unknown" if interrupted_cleanup or delegated_deletions else "not-linked"
     # Relative when ``worktree.useRelativePaths`` is set (git >= 2.48):
     # relative to the registration directory itself.
     back = os.path.join(git_dir, back)
     if os.path.realpath(os.path.dirname(back)) != real:
         # Registered for another path (a moved or copied tree): not this one.
         return "not-linked"
-    stale_initializing = False
     lock = os.path.join(git_dir, "locked")
+    if delegated_deletions:
+        state = _interrupted_cleanup_state(real, facts, delegated_deletions=True)
+        if state != "deletions-only":
+            return state  # no new clearance; keep the old clean policy
+        # A paused detached Git operation may have a clean index but valuable
+        # per-worktree state. The filesystem markers below are not a complete
+        # proof for other ref backends (e.g. reftable). Require an affirmative
+        # answer from Git, not an unset config key or an echoed unknown option.
+        ref_format = _git_proc(["rev-parse", "--show-ref-format"], real)
+        if (
+            ref_format is None
+            or ref_format.returncode != 0
+            or ref_format.stdout != "files\n"
+            or ref_format.stderr
+        ):
+            return "unknown"
+        for name in (
+            "locked",
+            "index.lock",
+            "HEAD.lock",
+            "rebase-merge",
+            "rebase-apply",
+            "sequencer",
+            "CHERRY_PICK_HEAD",
+            "MERGE_HEAD",
+            "REVERT_HEAD",
+            "REBASE_HEAD",
+            "AUTO_MERGE",
+            "MERGE_AUTOSTASH",
+            "BISECT_START",
+            "BISECT_LOG",
+        ):
+            try:
+                os.lstat(os.path.join(git_dir, name))
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return "unknown"
+            return (
+                "locked" if name == "locked" or name.endswith(".lock") else "Git operation pending"
+            )
+        # Git itself checks these refs for a paused cherry-pick/revert. Use
+        # its exact lookup, not rev-parse --verify, which conflates a missing
+        # ref with a failed resolution. Only the documented absent code passes.
+        for ref in ("CHERRY_PICK_HEAD", "REVERT_HEAD"):
+            lookup = _git_proc(["show-ref", "--exists", ref], real)
+            if lookup is None or lookup.returncode not in (0, 2):
+                return "unknown"
+            if lookup.returncode == 0:
+                return "Git operation pending"
+        # Every cwd holder counts; refresh even on a prior miss.
+        return (
+            "busy" if _live_cwd_inside(real, hidden_blocks=True, fresh=True) is not False else state
+        )
+    stale_initializing = False
     try:
         with open(lock, encoding="utf-8") as fh:
             reason = fh.read().strip()
@@ -2594,6 +2922,7 @@ def worktree_state(
     lines = ignored.splitlines()
     if facts is not None and any(ln.startswith(("D  ", " D ")) for ln in lines):
         facts["tracked_deletions"] = True
+        facts["unstaged_deletions_only"] = all(ln.startswith((" D ", "!! ")) for ln in lines)
     if any(ln and not ln.startswith("!! ") for ln in lines):
         return "dirty"  # a tracked change or an untracked (``??``) entry
     if facts is not None:
@@ -3132,10 +3461,8 @@ def _verified_cache_root(real: str, entry: str) -> bool:
             return False
         # Non-blocking open plus fstat: a tag swapped for a FIFO after the
         # lstat must not hang the guard (#4528 R1-m1).
-        fd = os.open(tag, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+        fd = open_regular_nofollow(tag)
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                return False
             if os.read(fd, len(_CACHEDIR_TAG_SIGNATURE)) != _CACHEDIR_TAG_SIGNATURE:
                 return False
         finally:
@@ -3278,8 +3605,15 @@ _CLEANUP_STATUS_ARGS = (
 )
 
 
-def _strict_cleanup_status(real: str) -> str | None:
-    return _git_quiet([*_CLEANUP_STATUS_ARGS, "--ignored=matching"], real)
+def _strict_cleanup_status(real: str, *, fresh: bool = False) -> str | None:
+    # The delegated force proof cannot rely on cached untracked information
+    # or a repository setting that hides an executable-bit edit.
+    direct = ["-c", "core.untrackedCache=false", "-c", "core.fileMode=true"] if fresh else []
+    return _git_quiet(
+        [*direct, *_CLEANUP_STATUS_ARGS, "--ignored=matching"],
+        real,
+        timeout=_WORKTREE_STATUS_TIMEOUT_S,
+    )
 
 
 def _cleanup_status_path(row: str) -> str | None:
@@ -3310,38 +3644,108 @@ class IgnoredInventory:
 #: Filename globs (case-insensitive) that plain ``git worktree remove`` never
 #: sheds automatically even on a clean idle or merged worktree: they may hold
 #: the only copy of local secrets or credentials.
-_SENSITIVE_IGNORED_PATTERNS: tuple[str, ...] = (
+_SENSITIVE_BASE_PATTERNS: tuple[str, ...] = (
     ".env*",
     "*.pem",
     "*.key",
     "*credentials*.json",
     "*secret*",
 )
+#: Added 2026-12-16 (field case 0e565f3fa834, a Terraform worktree, guard
+#: 0.126.5): plain removal of an UNOWNED detached tree at origin/main went LOW
+#: with no judge while it held an ignored ``env/qa/terraform.tfstate`` and
+#: ``.tfstate.backup``: irreplaceable local-backend state that stores secrets
+#: in plaintext. Same class: variable files with credentials, SSH and other
+#: private keys, key stores, password databases and registry credential files.
+#: Constraint: inside a ``.terraform/`` data dir THESE names are not sensitive
+#: (its ``terraform.tfstate`` is only the backend pointer ``terraform init``
+#: rebuilds; downloaded modules ship example ``*.tfvars``), so that dir reads
+#: exactly as on base; :data:`_SENSITIVE_BASE_PATTERNS` still hold there.
+_SENSITIVE_LOCAL_STATE_PATTERNS: tuple[str, ...] = (
+    "*.tfstate",
+    "*.tfstate.*",
+    "*.tfvars",
+    "*.tfvars.json",
+    "id_rsa",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519",
+    "id_ecdsa_sk",
+    "id_ed25519_sk",
+    "*.ppk",
+    "*.p12",
+    "*.pfx",
+    "*.jks",
+    "*.keystore",
+    "*.kdbx",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+)
+_SENSITIVE_IGNORED_PATTERNS: tuple[str, ...] = (
+    *_SENSITIVE_BASE_PATTERNS,
+    *_SENSITIVE_LOCAL_STATE_PATTERNS,
+)
+
+#: Terraform's per-directory data dir: providers, modules and the backend
+#: pointer, all rebuilt by ``terraform init``. Exact name, never casefolded,
+#: so the exemption cannot widen to look-alikes.
+_TERRAFORM_DATA_DIR = ".terraform"
 
 
-def _is_sensitive_ignored_name(name: str) -> bool:
-    """True when a basename matches :data:`_SENSITIVE_IGNORED_PATTERNS`."""
+def _is_sensitive_ignored_name(name: str, *, in_terraform: bool = False) -> bool:
+    """True when a basename matches :data:`_SENSITIVE_IGNORED_PATTERNS`;
+    with ``in_terraform`` (below a ``.terraform`` component) only
+    :data:`_SENSITIVE_BASE_PATTERNS` count."""
     low = name.lower()
-    return any(fnmatch.fnmatchcase(low, pat) for pat in _SENSITIVE_IGNORED_PATTERNS)
+    patterns = _SENSITIVE_BASE_PATTERNS if in_terraform else _SENSITIVE_IGNORED_PATTERNS
+    return any(fnmatch.fnmatchcase(low, pat) for pat in patterns)
 
 
-def _no_sensitive_below(physical: str) -> bool:
+def _sensitive_ignored_parts(parts: Sequence[str]) -> bool:
+    """Is a checkout-relative path (its components, root first) sensitive?
+
+    Any component matching :data:`_SENSITIVE_IGNORED_PATTERNS` makes it so;
+    below a :data:`_TERRAFORM_DATA_DIR` component only
+    :data:`_SENSITIVE_BASE_PATTERNS` do (2026-12-16, see the pattern lists).
+    A sensitive component ABOVE ``.terraform`` (``secrets/.terraform/...``)
+    still counts.
+    """
+    in_terraform = False
+    for part in parts:
+        if _is_sensitive_ignored_name(part, in_terraform=in_terraform):
+            return True
+        in_terraform = in_terraform or part == _TERRAFORM_DATA_DIR
+    return False
+
+
+def _no_sensitive_below(physical: str, *, in_terraform: bool = False) -> bool:
     """Bounded walk: ``False`` if any descendant dir/file matches
-    :data:`_SENSITIVE_IGNORED_PATTERNS`, or on read error / scan overflow."""
+    :data:`_SENSITIVE_IGNORED_PATTERNS`, or on read error / scan overflow.
+    Below a ``.terraform`` directory (or everywhere, with ``in_terraform``:
+    ``physical`` is at or inside one) only :data:`_SENSITIVE_BASE_PATTERNS`
+    count, as in :func:`_sensitive_ignored_parts`."""
     seen = 0
 
     def _fail(err: OSError) -> None:
         raise err
 
     try:
-        for _root, dirs, files in os.walk(physical, onerror=_fail):
+        for root, dirs, files in os.walk(physical, onerror=_fail):
+            terraform = in_terraform or (
+                _TERRAFORM_DATA_DIR in os.path.relpath(root, physical).split(os.sep)
+            )
             for dname in dirs:
                 seen += 1
-                if seen > _PYCACHE_SCAN_LIMIT or _is_sensitive_ignored_name(dname):
+                if seen > _PYCACHE_SCAN_LIMIT or _is_sensitive_ignored_name(
+                    dname, in_terraform=terraform
+                ):
                     return False
             for fname in files:
                 seen += 1
-                if seen > _PYCACHE_SCAN_LIMIT or _is_sensitive_ignored_name(fname):
+                if seen > _PYCACHE_SCAN_LIMIT or _is_sensitive_ignored_name(
+                    fname, in_terraform=terraform
+                ):
                     return False
     except OSError:
         return False
@@ -3360,7 +3764,10 @@ def registered_plain_payload(real: str, *, own: Callable[[], bool]) -> str:
     status = _git_quiet(_CLEANUP_STATUS_ARGS, real, timeout=_WORKTREE_STATUS_TIMEOUT_S)
     if status is None:
         return "Git cleanliness could not be verified"
-    if any(row.startswith(("D  ", " D ")) for row in status.split("\0")):
+    rows = [row for row in status.split("\0") if row]
+    if any(row.startswith(("D  ", " D ")) for row in rows):
+        if all(row.startswith(" D ") for row in rows):
+            return "unstaged tracked deletions only"
         return "tracked deletions remain"
     if status:
         return "dirty"
@@ -3380,8 +3787,165 @@ def registered_plain_payload(real: str, *, own: Callable[[], bool]) -> str:
     return _registered_plain_disk_payload(real, tracked, own=own)
 
 
+_PNPM_NAME = r"[a-zA-Z0-9][a-zA-Z0-9._-]*"
+# A ``pnpm patch``-ed package's slot ends in its patch hash (field case
+# 2026-12-16, session 034140b0800c, guard 0.126.5:
+# ``electron-chrome-extensions@4.10.0_patch_hash=<64 hex>``): pnpm 8 spells
+# it ``_patch_hash=<hex>``, pnpm 9 ``(patch_hash=<hex>)``. Only these two
+# exact markers may carry ``=``; the suffix class itself never does.
+_PNPM_PATCH_HASH = r"(?:_patch_hash=[0-9a-f]{64}|\(patch_hash=[0-9a-f]{64}\))"
+# Local tarballs also land in physical store slots (file+fixture-0.tgz).
+# This is a directory name, never a file: URL or a workspace link to follow.
+_PNPM_SLOT = (
+    rf"(?:@{_PNPM_NAME}\+)?{_PNPM_NAME}@"
+    r"(?:[0-9]+\.[0-9]+\.[0-9]+(?:[-+_][a-zA-Z0-9@+_.()-]+)?"
+    rf"{_PNPM_PATCH_HASH}?"
+    r"|file\+[a-zA-Z0-9][a-zA-Z0-9._+-]*\.tgz)"
+)
+_PNPM_PACKAGE = rf"(?:@{_PNPM_NAME}/)?{_PNPM_NAME}"
+_PNPM_LINK = re.compile(
+    rf"(?:(?P<store>\.pnpm/)(?:(?P<host>{_PNPM_SLOT})/)?node_modules/)?"
+    rf"(?P<package>(?P<scope>@{_PNPM_NAME}/)?{_PNPM_NAME})"
+)
+#: Below the first ``node_modules/``: a path INSIDE the physical directory of
+#: the package a virtual-store slot holds (``.pnpm/<slot>/node_modules/<pkg>/…``).
+_PNPM_STORE_PACKAGE_ENTRY = re.compile(
+    rf"\.pnpm/(?P<slot>{_PNPM_SLOT})/node_modules/(?P<package>{_PNPM_PACKAGE})/.+"
+)
+
+
+def _inside_pnpm_store_package(key: str) -> bool:
+    """Is checkout-relative ``key`` inside a pnpm virtual-store package directory?
+
+    WHY (field case 2026-12-16, session 034140b0800c, guard 0.126.5): the
+    only sensitive-named entries holding that own tree were published package
+    files, ``.pnpm/dotenv-cli@8.0.0/node_modules/dotenv-cli/.env`` and
+    ``prop-types``' ``lib/ReactPropTypesSecret.js``. Constraint: the slot must
+    match :data:`_PNPM_SLOT` and name that same package (as pnpm lays it
+    out); the payload walk never follows links, so such an entry is physical.
+    ``node_modules/.env``, a non-store ``node_modules/<pkg>/.env`` or the tree
+    root are never inside one.
+    """
+    return _pnpm_store_package_dir(key) is not None
+
+
+def _pnpm_store_package_dir(key: str) -> str | None:
+    """The checkout-relative store package directory strictly containing ``key``."""
+    parent, sep, below = f"/{key}".partition("/node_modules/")
+    match = _PNPM_STORE_PACKAGE_ENTRY.fullmatch(below) if sep else None
+    if match is None or not match["slot"].startswith(match["package"].replace("/", "+") + "@"):
+        return None
+    return f"{parent}/node_modules/.pnpm/{match['slot']}/node_modules/{match['package']}".lstrip(
+        "/"
+    )
+
+
+def _store_package_internal_link(key: str, raw: str) -> bool:
+    """Is the link at ``key`` (raw target ``raw``) package content of its store package?
+
+    WHY (field case 2026-12-16, session d1a73f9c6ba2, guard 0.126.4,
+    ``local-operator-ui/.worktrees/voice-lock-step-label``): Electron's store
+    package ships macOS framework links such as
+    ``dist/Electron.app/Contents/Frameworks/Mantle.framework/Mantle ->
+    Versions/Current/Mantle`` and ``Versions/Current -> A``. Every
+    local-operator-ui tree with a real ``node_modules`` holds them, and each
+    read as "unverified local payload".
+
+    Constraints: ``key`` must lie inside a store package directory
+    (:func:`_pnpm_store_package_dir`, the F4 predicate); ``raw`` must be
+    relative; it is resolved LEXICALLY from the link's own directory (never
+    followed) and must end strictly inside that same package directory. A
+    ``..`` may appear only as a leading run: the link's own directory is
+    physical (the walk never descends links), so leading hops are exact, while
+    a ``..`` after another component could climb out of a linked directory
+    physically even where the lexical path stays inside. Never a
+    ``required_packages`` witness: the link vouches for nothing but itself.
+    """
+    package = _pnpm_store_package_dir(key)
+    if package is None or not raw or raw.startswith("/"):
+        return False
+    # Levels below the package directory: the link's own directory, then raw.
+    depth = key.count("/") - package.count("/") - 1
+    leading = True
+    for part in raw.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not leading:
+                return False
+            depth -= 1
+            if depth < 0:
+                return False
+        else:
+            leading = False
+            depth += 1
+    return depth > 0
+
+
+def _pnpm_link_target(link: str, raw: str) -> str | None:
+    """Return the package directory required by this link, relative to node_modules.
+
+    Accept only pnpm's literal relative spellings. Normalizing even one extra
+    ``segment/..`` could hide a symlink hop outside the physical inventory.
+
+    The target package may differ from the link name: an ``npm:`` alias
+    (field case 2026-12-16, session 034140b0800c, guard 0.126.5:
+    ``.pnpm/node_modules/strip-ansi-cjs`` -> ``../strip-ansi@6.0.1/
+    node_modules/strip-ansi``, from ``@isaacs/cliui``, in most Node trees).
+    The prefix still comes from the LINK's own location and scope, and the
+    slot must still be named for the TARGET package; the physical witness
+    (``required_packages <= package_dirs``) is unchanged.
+    """
+    match = _PNPM_LINK.fullmatch(link)
+    if not match:
+        return None
+    # Scoped links climb out of @scope first. Hoisted and transitive links
+    # start within .pnpm, one or two levels below the virtual store root.
+    prefix = "../" if match["scope"] else ""
+    if match["store"]:
+        prefix += "../../" if match["host"] else "../"
+    else:
+        prefix += ".pnpm/"
+    if not raw.startswith(prefix):
+        return None
+    slot, _, rest = raw[len(prefix) :].partition("/")
+    target = re.fullmatch(rf"node_modules/(?P<package>{_PNPM_PACKAGE})", rest)
+    if (
+        target is None
+        or not re.fullmatch(_PNPM_SLOT, slot)
+        or not slot.startswith(target["package"].replace("/", "+") + "@")
+    ):
+        return None
+    return f".pnpm/{slot}/{rest}"
+
+
+def _bin_link_target(link: str, raw: str) -> tuple[str, str] | None:
+    """A same-name .bin command and its literal path inside a sibling package.
+
+    Don't normalize extra hops, cross another dependency tree or infer aliases
+    from manifest contents. Both the package and file still need disk witnesses.
+    """
+    match = re.fullmatch(
+        rf"\.\./(?P<package>(?:@{_PNPM_NAME}/)?(?P<name>{_PNPM_NAME}))/"
+        rf"(?P<file>{_PNPM_NAME}(?:/{_PNPM_NAME})*)",
+        raw,
+    )
+    if (
+        not match
+        or link != f".bin/{match['name']}"
+        or "node_modules" in raw.split("/")
+        or match["file"] == "package.json"
+    ):
+        return None
+    return match["package"], raw[3:]
+
+
 def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callable[[], bool]) -> str:
     tracked_dirs = {os.fspath(p) for name in tracked for p in Path(name).parents}
+    required_packages: set[str] = set()
+    pending_bins: set[str] = set()
+    package_dirs: set[str] = set()
+    sensitive_ignored = False
     stack: list[tuple[str, str, bool, bool, str | None]] = [(real, "", False, False, None)]
     off_list_counts: dict[str, int] = {}
     seen = 0
@@ -3389,10 +3953,14 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
         dev = os.lstat(real).st_dev
         while stack:
             current, relative, sensitive_parent, regenerable_parent, off_list_root = stack.pop()
+            # Inside ``.terraform/`` only the base patterns are sensitive
+            # (``_sensitive_ignored_parts``).
+            terraform = _TERRAFORM_DATA_DIR in relative.split("/")
             current_stat = os.lstat(current)
             if current_stat.st_dev != dev or not stat.S_ISDIR(current_stat.st_mode):
                 return "local payload could not be verified"
             markers: set[str] = set()
+            bin_dir = None
             with os.scandir(current) as entries:
                 for child in entries:
                     seen += 1
@@ -3411,9 +3979,38 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                     if name in ("head", "objects", "refs"):
                         markers.add(name)
                     key = os.path.join(relative, child.name)
-                    sensitive = sensitive_parent or _is_sensitive_ignored_name(name)
+                    sensitive = sensitive_parent or _is_sensitive_ignored_name(
+                        name, in_terraform=terraform
+                    )
                     if child.is_symlink() and key not in tracked:
                         if _shared_dependencies_link(real, key, own=own):
+                            continue
+                        parent, sep, link = f"/{key}".partition("/node_modules/")
+                        if sep:
+                            # A local install must be wholly ignored. Never let
+                            # an invalid package link fall through to a target
+                            # probe, not even for a dangling or indirect link.
+                            modules = (parent + "/node_modules").lstrip("/")
+                            if modules in tracked_dirs or not own() or sensitive:
+                                return "unverified local payload"
+                            raw = os.readlink(child.path)
+                            if link.startswith(".bin/"):
+                                command = _bin_link_target(link, raw)
+                                if command is None:
+                                    return "unverified local payload"
+                                package, executable = command
+                                required_packages.add(f"{modules}/{package}")
+                                pending_bins.add(f"{modules}/{executable}")
+                            elif _pnpm_store_package_dir(key) is not None:
+                                # Package content (framework links): it must
+                                # stay inside its own package; no witness.
+                                if not _store_package_internal_link(key, raw):
+                                    return "unverified local payload"
+                            else:
+                                target = _pnpm_link_target(link, raw)
+                                if target is None:
+                                    return "unverified local payload"
+                                required_packages.add(f"{modules}/{target}")
                             continue
                         # Unlinking an ignored file link (even .env or a
                         # dangling link) removes no target bytes. Do not use
@@ -3429,6 +4026,13 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                         if stat.S_ISDIR(target_stat.st_mode):
                             return "unverified local payload"
                         continue
+                    if (
+                        sensitive
+                        and key not in tracked
+                        and key not in tracked_dirs
+                        and not _inside_pnpm_store_package(key)
+                    ):
+                        sensitive_ignored = True
                     if child.is_dir(follow_symlinks=False):
                         if (
                             child.name in _OS_METADATA_FILES
@@ -3448,13 +4052,49 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                         if child_root is None and ignored and not regenerable:
                             child_root = key
                             off_list_counts[key] = 0
-                        stack.append((child.path, key, sensitive, regenerable, child_root))
+                        subtree = (child.path, key, sensitive, regenerable, child_root)
+                        if child.name == ".bin" and os.path.basename(relative) == "node_modules":
+                            bin_dir = subtree
+                        else:
+                            stack.append(subtree)
                     elif sensitive and key not in tracked and not own():
                         return "sensitive ignored payload"
+                    elif key in pending_bins:
+                        # Only stat an exact match reached by the physical walk,
+                        # never an operand constructed from readlink's result.
+                        info = child.stat(follow_symlinks=False)
+                        if (
+                            not stat.S_ISREG(info.st_mode)
+                            or not info.st_mode & 0o111
+                            or info.st_dev != dev
+                        ):
+                            return "unverified local payload"
+                        pending_bins.discard(key)
+                    elif child.name == "package.json" and child.is_file(follow_symlinks=False):
+                        # Only the physical walk can witness the directory and
+                        # a regular manifest. The link itself proves neither.
+                        package_dirs.add(relative)
             if {"head", "objects", "refs"} <= markers:
                 return "nested Git repository"
+            if bin_dir is not None:
+                # Visit .bin before sibling packages regardless of scandir order:
+                # no second walk or stat of every file in a large installation.
+                stack.append(bin_dir)
     except OSError:
         return "local payload could not be verified"
+    # Link order is arbitrary. Require the same full checkout-relative path
+    # after the entire bounded walk, including repository and device checks.
+    if pending_bins or not required_packages <= package_dirs:
+        return "unverified local payload"
+    # Do not combine the new witness with an own-tree sensitive-file exception
+    # (#5370 security review): with package links, a sensitive-named ignored
+    # entry anywhere holds the tree. One exemption (2026-12-16, guard 0.126.5,
+    # session 034140b0800c): files inside a virtual-store package directory
+    # (``_inside_pnpm_store_package``) are published package content such as
+    # ``dotenv-cli/.env``, not local secrets, so they never set the flag. The
+    # tree root, ``node_modules/`` itself and non-store packages stay held.
+    if required_packages and sensitive_ignored:
+        return "sensitive ignored payload"
     return "clean"
 
 
@@ -3468,7 +4108,8 @@ def _plain_non_sensitive_sheds(real: str, entry: str) -> bool:
     matching :data:`_SENSITIVE_IGNORED_PATTERNS`. Fails closed on any read error.
     """
     parts = [p for p in entry.rstrip("/").split("/") if p]
-    if any(_is_sensitive_ignored_name(p) for p in parts):
+    # Path-aware (2026-12-16): inside ``.terraform/`` only the base patterns count.
+    if _sensitive_ignored_parts(parts):
         return False
     physical = os.path.join(real, entry.rstrip("/"))
     try:
@@ -3497,7 +4138,7 @@ def _plain_non_sensitive_sheds(real: str, entry: str) -> bool:
     # ``secret.py``) and were already checked for nested repos & readability above.
     if name in _REGENERABLE:
         return True
-    return _no_sensitive_below(physical)
+    return _no_sensitive_below(physical, in_terraform=_TERRAFORM_DATA_DIR in parts)
 
 
 def plain_cleanup_ignored_inventory(
@@ -3582,8 +4223,19 @@ def plain_cleanup_ignored_preserved(real: str) -> bool | None:
     return inventory.unverified_ignored == 0
 
 
+def _delegated_ignored_witness(real: str, entry: str) -> bool:
+    """Only unlink a verified dependency link; its referent is retained."""
+    # File names, cache tags and cache layouts do not identify every file's
+    # contents. The legacy creator waiver does not transfer to a child.
+    return _shared_dependencies_link(real, entry)
+
+
 def _interrupted_cleanup_state(
-    real: str, facts: dict[str, bool] | None, *, own_regenerable: bool = False
+    real: str,
+    facts: dict[str, bool] | None,
+    *,
+    own_regenerable: bool = False,
+    delegated_deletions: bool = False,
 ) -> str:
     """The payload state for the exact-removal (``--force``) route.
 
@@ -3601,32 +4253,51 @@ def _interrupted_cleanup_state(
     index = _git_quiet(["ls-files", "-v", "--stage", "-z"], real)
     if index is None:
         return "unknown"
-    status = _strict_cleanup_status(real)
+    status = (
+        _strict_cleanup_status(real, fresh=True)
+        if delegated_deletions
+        else _strict_cleanup_status(real)
+    )
     if status is None:
         return "unknown"
     deleted = False
     rows = status.split("\0")
+    if delegated_deletions and not any(row.startswith((" D ", "D  ")) for row in rows):
+        return "not-deletions"
     if facts is not None:
         facts["ignored"] = any(row.startswith("!! ") for row in rows)
     if any(
         not row.startswith("H ") or row.startswith("H 160000 ") for row in index.split("\0") if row
     ):
         return "dirty"
+    allowed = (" D ", "!! ") if delegated_deletions else (" D ", "D  ", "!! ")
     for row in rows:
         if not row:
             continue
-        if row[:3] not in (" D ", "D  ", "!! "):
+        if row[:3] not in allowed:
             return "dirty"
         entry = _cleanup_status_path(row)
         if entry is None:
             return "unknown"
         physical = os.path.join(real, entry)
         if row[:3] != "!! ":
-            # A staged deletion may leave a replacement ignored at the same path.
-            if os.path.lexists(physical):
-                return "dirty"
+            if delegated_deletions:
+                try:
+                    os.lstat(physical)
+                except FileNotFoundError:
+                    pass  # Unlike lexists(), only actual absence counts.
+                except OSError:
+                    return "unknown"
+                else:
+                    return "dirty"
+            elif os.path.lexists(physical):
+                return "dirty"  # a staged deletion may have an ignored replacement
             deleted = True
             continue
+        if delegated_deletions:
+            if _delegated_ignored_witness(real, entry):
+                continue
+            return "dirty"
         # A name or package manifest cannot account for the bytes under an
         # ignored directory. The only supported witness is a shared dependency
         # link: Git removes the reproducible link entry, not its referent.
@@ -3648,7 +4319,10 @@ def _interrupted_cleanup_state(
         if own_regenerable and _own_tree_sheds(physical):
             continue
         return "dirty"
-    if _nested_repository(real, worktrees=True, linked_root=True) is not None:
+    if (
+        _nested_repository(real, worktrees=True, linked_root=True, bare_repos=delegated_deletions)
+        is not None
+    ):
         return "dirty"
     return "deletions-only" if deleted else "clean"
 
@@ -5816,6 +6490,9 @@ class OperatorBrief:
     words: list[OperatorWords] = field(default_factory=list)
     #: kind -> count of untrusted rows deliberately left out (never their text).
     excluded: dict[str, int] = field(default_factory=dict)
+    # A pointer only, never a consent row. A selected imperative can look like
+    # a veto to the file guard; only non-file review may consult its source.
+    response_id: str = ""
 
     @property
     def latest_direct(self) -> str:
@@ -5892,17 +6569,91 @@ def _answer_declines(answer: str, labels: Sequence[str]) -> bool:
     return bool(_DECLINE_RE.search(head)) or bool(_CARVE_OUT_RE.search(answer))
 
 
+def _trusted_questions(record: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """Shared human-surface and origin checks, independent of the decision."""
+    if str(record.get("status") or "") not in ("answered", "late"):
+        return []
+    surface = str((record.get("answered_by") or {}).get("surface") or "")
+    if surface not in TRUSTED_ASK_SURFACES:
+        return []
+    questions = [q for q in record.get("questions") or [] if isinstance(q, Mapping)]
+    if any(str(q.get("question_id") or "") for q in questions):
+        return []
+    return questions
+
+
+@dataclass(frozen=True)
+class ForwardedSelection:
+    """Non-file review input only. Not OperatorWords and never a grant."""
+
+    ask_id: str
+    text: str
+
+
+def forwarded_selection(session_id: str, response_id: str) -> ForwardedSelection | None:
+    """The current session's latest single, explicit pick, not a cited/relayed id."""
+    from local_operator.asks import store
+    from local_operator.paths import config_dir
+
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", session_id) or not _ASK_ID_RE.fullmatch(
+        response_id
+    ):
+        return None
+    events = store.read_complete_events(store.session_dir(config_dir(), session_id))
+    now = store.now_ms()
+    records = store.fold(events, now) if events else []
+    if not records or records[-1]["ask_id"] != response_id:
+        return None
+    record = records[-1]
+    questions = _trusted_questions(record)
+    if (
+        len(questions) != 1
+        or questions[0].get("secret")
+        or not 0 <= now - int(record.get("answered_at") or 0) <= _LINEAGE_ASK_WINDOW_MS
+    ):
+        return None
+    q = questions[0]
+    labels = [o.get("label") for o in q.get("options") or []]
+    answers = (record.get("answers") or {}).get(q.get("id"))
+    if (
+        not isinstance(answers, list)
+        or len(answers) != 1
+        or not isinstance(answers[0], str)
+        or not answers[0].strip()
+        or labels.count(answers[0]) != 1
+    ):
+        return None
+    pick = answers[0]
+    # A bare affirmative would make the agent's proposal, not the selected
+    # action, the entire source of the scope.
+    if _BARE_AFFIRM_RE.fullmatch(pick):
+        return None
+    # Only the transitive process imperative is ambiguous for the file veto.
+    # Never reinterpret a bare stop, a typed refusal or another negative clause.
+    if _answer_declines(pick, labels):
+        action = re.fullmatch(
+            r"(?i)stop ((?:[\w-]+ )+process(?:es| groups?)?)(?: now)?[.!]?", pick.strip()
+        )
+        if (
+            not action
+            or _DECLINE_RE.search(action[1])
+            or _CARVE_OUT_RE.search(action[1])
+            or re.search(
+                r"(?i)\b(?:and|or|but|if|unless|not|never|without|then|however)\b", action[1]
+            )
+        ):
+            return None
+    # Keep agent-authored questions and alternatives distinct from the pick.
+    text = json.dumps(
+        {"question": q.get("question"), "options": labels, "selected": pick}, ensure_ascii=False
+    )
+    return ForwardedSelection(response_id, text.replace("<", r"\u003c"))
+
+
 def _ask_words(record: Mapping[str, Any], session_id: str) -> OperatorWords | None:
     """One folded ask record as consent (see :func:`verified_ask` for the bar)."""
     ask_id = str(record.get("ask_id") or "")
-    if str(record.get("status") or "") not in ("answered", "late"):
-        return None
-    surface = str((record.get("answered_by") or {}).get("surface") or "")
-    if surface not in TRUSTED_ASK_SURFACES:
-        return None
-    questions = [q for q in record.get("questions") or [] if isinstance(q, Mapping)]
-    if any(str(q.get("question_id") or "") for q in questions):
-        return None
+    questions = _trusted_questions(record)
     answers = record.get("answers") or {}
     parts: list[str] = []
     approved: list[str] = []
@@ -6304,6 +7055,14 @@ def _approved_text(
         # A qualified typed answer is the judge's to read (R1-B2); the
         # question text is never approved by it, nor are picks beside it.
         return []
+    question_text = str(q.get("question") or "")
+    # A read-only / non-mutating ask never grants judge-free deterministic
+    # settlement for destructive calls (review R2-BLOCKER-1): its text and
+    # picked option still reach the judge, which verifies non-mutating use.
+    if _is_read_only_proposition(question_text) or any(
+        _is_read_only_proposition(str(o.get("label") or "")) for o in affirmed
+    ):
+        return []
     # Only the label: it is what the operator read and chose. The label's own
     # paths are approved; a description is context, never consent (R2-M1).
     out.extend(str(o.get("label") or "") for o in affirmed)
@@ -6311,7 +7070,7 @@ def _approved_text(
     yes_no = bool(picked) and bool(others) and all(_DECLINE_RE.search(lbl) for lbl in others)
     whole = all(_WHOLE_SET_OPTION_RE.fullmatch(str(o.get("label") or "")) for o in affirmed)
     if (yes_no and whole) or (typed and not picked):
-        out.append(str(q.get("question") or ""))
+        out.append(question_text)
     return out
 
 
@@ -6420,6 +7179,26 @@ class UnansweredAsk:
     #: An expired folded record can still contain a late answer or a decline.
     has_answer: bool = False
     expires_at: int = 0
+    #: Diagnostic only: real single-choice labels recorded with native proof.
+    #: The signature attests the answer, not the meaning of the question.
+    signed_picks: tuple[str, ...] = ()
+
+
+def _single_option_picks(
+    questions: Sequence[Mapping[str, Any]], answers: Mapping[str, Any]
+) -> Iterable[str]:
+    """Surface actual picks for diagnostics, never a typed restatement."""
+    for q in questions:
+        chosen = _kept_answer(q, answers)
+        if (
+            chosen
+            and len(chosen) == 1
+            and any(
+                isinstance(o, Mapping) and o.get("label") == chosen[0]
+                for o in q.get("options") or []
+            )
+        ):
+            yield chosen[0]
 
 
 #: Statuses that mean "the operator never answered".
@@ -6512,6 +7291,7 @@ def unanswered_asks(
     """
     try:
         from local_operator.asks import store
+        from local_operator.asks.surfaces import APP_SIGNATURE_PROOF
         from local_operator.paths import config_dir
 
         root = Path(state_root) if state_root is not None else config_dir()
@@ -6534,6 +7314,7 @@ def unanswered_asks(
             questions = [q for q in record.get("questions") or [] if isinstance(q, Mapping)]
             words = _ask_words(record, sid)
             answers = record.get("answers") or {}
+            answered_by = record.get("answered_by") or {}
             # One parser for consent and refusal (review R2-M3): a question
             # the operator's trusted answer kept is read exactly as consent
             # reads it (question + labels), so a path named only in its
@@ -6572,12 +7353,18 @@ def unanswered_asks(
                     untrusted_yes=words is None and _untrusted_yes(record, status, questions),
                     answered_at=int(record.get("revised_at") or record.get("answered_at") or 0),
                     trusted_answer=(
-                        str((record.get("answered_by") or {}).get("surface") or "")
-                        in TRUSTED_ASK_SURFACES
+                        str(answered_by.get("surface") or "") in TRUSTED_ASK_SURFACES
                         and not any(q.get("question_id") for q in questions)
                     ),
                     has_answer=bool(record.get("answered_at") or record.get("answers")),
                     expires_at=int(record.get("expires_at") or 0),
+                    signed_picks=(
+                        tuple(_single_option_picks(questions, answers))
+                        if words is not None
+                        and answered_by.get("surface") == "desktop"
+                        and answered_by.get("proof") == APP_SIGNATURE_PROOF
+                        else ()
+                    ),
                 )
             )
     return out
@@ -6633,29 +7420,49 @@ def _text_of(message: Any) -> str:
     return str(details.get("body") or details.get("text") or "")
 
 
-def read_origin(root: Path, session_id: str) -> dict[str, Any] | None:
+def read_origin(root: Path, session_id: str, *, strict: bool = False) -> dict[str, Any] | None:
     """``origin.json`` of a session; ``{}`` when it has none.
 
-    Opened with ``O_NOFOLLOW`` and refused when the session directory itself
+    In strict mode, an empty on-disk object is malformed, not absent.
+
+    Opened without following links and refused when the session directory itself
     is a symlink: a dangling ``ln -sf`` raised ``FileNotFoundError`` and so
     read as "operator-opened" (review R2-MAJOR-2). A symlink is unreadable
     here — neither human nor a lineage pointer.
+
+    Opened non-blocking where supported and read only for a REGULAR file of at
+    most :data:`_ORIGIN_MAX_BYTES`: the heavy lease reads this marker while a
+    caller waits on the slot (PR #5071 S-4), and a FIFO planted as
+    ``origin.json`` blocked the open (and so the whole queue) forever, while an
+    unbounded file had no read cap. Either is unreadable here, like a symlink.
     """
     directory = root / "sessions" / session_id
-    if os.path.islink(directory):
+    if os.path.islink(directory) or os.path.isjunction(directory):
         return None
+    path = directory / "origin.json"
     try:
-        fd = os.open(directory / "origin.json", os.O_RDONLY | os.O_NOFOLLOW)
+        fd = open_regular_nofollow(path)
     except FileNotFoundError:
         return {} if os.path.isdir(directory) else None
     except OSError:
         return None
     try:
-        with os.fdopen(fd, encoding="utf-8") as fh:
-            value = json.load(fh)
+        with os.fdopen(fd, "rb") as fh:
+            info = os.fstat(fh.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _ORIGIN_MAX_BYTES:
+                return None
+            data = fh.read(_ORIGIN_MAX_BYTES + 1)
+        if len(data) > _ORIGIN_MAX_BYTES:
+            return None  # grew past the cap between fstat and read
+        value = json.loads(data.decode("utf-8"))
     except (OSError, ValueError):
         return None
-    return value if isinstance(value, dict) else None
+    return value if isinstance(value, dict) and (value or not strict) else None
+
+
+#: :func:`read_origin`'s size cap. A real marker is a few hundred bytes
+#: (origin, label, parent, a timestamp); 64 KiB is two orders above that.
+_ORIGIN_MAX_BYTES = 64 * 1024
 
 
 def session_lineage(
@@ -6663,6 +7470,7 @@ def session_lineage(
     ancestors: Sequence[str] = (),
     *,
     state_root: str | os.PathLike[str] | None = None,
+    strict: bool = False,
 ) -> tuple[list[str], bool]:
     """``(lineage, operator_opened)`` for ``session_id``.
 
@@ -6680,22 +7488,25 @@ def session_lineage(
     row, and an ``origin.json`` that is genuinely absent from a real session
     directory — how every session a person opened (terminal, desktop, phone)
     is stored. A missing ``origin.json`` alone is never enough.
+
+    Authority callers can opt in to ``strict``: an unreadable or unparseable
+    registry raises, and only a genuinely absent origin sidecar counts as absent.
+    Evidence callers keep the best-effort defaults.
     """
     from local_operator.paths import config_dir
 
     root = Path(state_root) if state_root is not None else config_dir()
-    valid = re.compile(r"[A-Za-z0-9_-]{1,64}")
-    registry = read_lineage(root)
+    registry = read_lineage(root, strict=strict)
     lineage: list[str] = []
     queue = [session_id, *ancestors]
     operator_opened = False
     while queue and len(lineage) < 32:
         sid = queue.pop(0)
-        if not sid or sid in lineage or not valid.fullmatch(sid):
+        if not sid or sid in lineage or not _LINEAGE_SESSION_ID.fullmatch(sid):
             continue
         lineage.append(sid)
         row = registry.get(sid)
-        origin = read_origin(root, sid)
+        origin = read_origin(root, sid, strict=strict)
         if sid == session_id:
             operator_opened = not ancestors and row is None and origin == {}
         pointers: list[object] = []
@@ -6883,6 +7694,8 @@ def operator_brief(
                 if custom_type == ASK_RESPONSE_MESSAGE_TYPE:
                     ask_id = str((getattr(message, "details", None) or {}).get("ask_id") or "")
                     if ask_id:
+                        if not direct and not brief.response_id:
+                            brief.response_id = ask_id
                         pointers.append((ask_id, ""))
                     continue
                 kind = _custom_kind(str(custom_type))

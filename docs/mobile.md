@@ -263,25 +263,22 @@ Screens, following branding.md §7's agent-output hierarchy:
   tag/state/task/agent metadata and last folder segment (not an absolute path
   or repeated model label). New starts directly with the daemon-resolved
   directory. With the Unread filter selected, **Mark all read** rides above
-  its sections and clears the pile in one write (`POST /api/attention/seen`),
-  answering the store's per-item verdicts.
+  its sections and posts the listed receipts in one write (`POST /api/attention/seen`).
+  It targets each displayed direct reply, not a newer result delivered between
+  paint and press. For broad-only rows the badge supplies the current token.
+  A later ambient result may therefore remain in the filter after reading the
+  retained reply. A later direct reply supersedes it and stays unread.
 
-  Rows are drawn in the SAME order the terminal sidebar and the desktop app use:
-  the daemon sorts every row on the shared catalogue key
-  (`session.catalog.CatalogEntry.rank` — the tier from `session_category`, the
-  wake band, birth, id) and marks each row active/previous with the shared
-  `active` rule, so the three surfaces agree about a row's tier (within a
-  section) and about which list a conversation is in, and the phone's list is
-  STABLE across activity refreshes (an early version re-derived the key from
-  live state and moved rows as sessions streamed). Two asymmetries, both
-  deliberate: the wake band (the phone's session rows carry no wake data, so
-  `wake_rank` is a constant here; wakes and monitors are a separate,
-  machine-wide read — "The armed index" below), and the phone-woken window (a
-  `/wake` accepted but not yet
-  discovered is ranked as a live `idle` row so it lands in Active at once — the
-  sidebar has no equivalent window, so no equivalent tier). The screen only
-  GROUPS what it is sent:
-  **Pinned**, **Active**, **Previous**.
+  The list groups conversations under **Pinned**, **Unread**, **Running**,
+  **Today**, **Yesterday**, **This week** and **Older**. Pins appear once, in
+  pin order. Work in progress or awaiting a blocking decision stays in Running.
+  A dot indicates a direct reply or agent notification, even while a turn is
+  running. A question count remains until those questions are settled. The
+  Unread *section* follows those three facts, not broad activity. The Unread
+  *filter*, Mark all read and the app badge keep the broader completion count.
+  Date groups use local calendar boundaries, with This week covering the five
+  dates before yesterday. The relay still provides the legacy `section` field
+  for older clients. See [attention receipts](ATTENTION.md) for target negotiation.
 
   A conversation is pinned with a long-press on its row or from the ☆/★ control
   in the session view's header; either way the row ends up under **★ Pinned**,
@@ -330,6 +327,15 @@ Screens, following branding.md §7's agent-output hierarchy:
   projection's arrival is a content fill and not a full-layout swap. The
   composer is deliberately not live there — there is no session to send to and
   a control that silently drops a typed sentence is worse than a reserved box.
+
+  **Fork point.** On the new branch only, the first visible user message written
+  after the fork carries `fork_point: true` at the top level of its existing
+  transcript entry. Render “Forked here” above that bubble only when
+  `kind === "user" && fork_point === true`. This optional display hint travels
+  with the same journal ID through live projections, deltas and history pages.
+  It adds no message, prompt text or parent ID. A page that misses the row has
+  no marker; neither a pinned opener nor a renamed conversation moves it.
+  Older owners may omit the hint. Peers never infer it from the viewer's disk.
 
   Older history is paged in as the reader scrolls: the transcript asks for the
   rows below the oldest row it HOLDS, and the daemon answers from the JOURNAL,
@@ -924,6 +930,38 @@ JSON file under the config root (`mobile-transfer-receipts.json`); an
 unreadable journal refuses with a named 503 rather than resetting, because a
 reset would silently re-open every recorded id.
 
+### Assistant Markdown checklists
+
+An authenticated **GET or PUT `/api/sessions/{id}/checklist`** addresses the
+conversation's local owner, including saved conversations. The desktop peer
+is `/v1/desktop/sessions/{id}/checklist` (same body, response in `result`).
+Neither route wakes a runtime, edits Markdown/model history or starts a turn.
+The TUI uses the same store directly: click the item, or use **Alt+L** for the
+latest checklist, **↑/↓** to move, **Space/Enter** to check or uncheck and
+**Tab** to return to the composer. This is separate from the todo tool.
+
+* GET returns `{revision, items: {<message_id>: {<index>: {source, checked,
+  revision}}}}`. Missing or `checked: null` means the original `[ ]`, `[x]`
+  or `[X]` state. A cleared override retains its revision to reject late retries.
+* PUT takes `{message_id, index, source, checked, expected_revision}`. Send the
+  **desired boolean**, not a toggle; use the item's own last revision (0 if
+  absent). A repeat is a no-op; a stale contrary edit or source returns 409.
+  Success returns the complete GET shape. Missing messages and non-assistant
+  rows return 404; malformed input returns 422. Older hosts without the route
+  keep the authored state read-only. No peer row is saved on a viewing device.
+* Use the durable **assistant entry id**, not a label or turn id. `index` is
+  zero-based across all physical marker candidates in the message's projected
+  Markdown, before splitting around widgets. Include examples in this count
+  so differing renderers cannot silently retarget a click; only actual list
+  items are mutable. See `session/checklist.py` for the grammar. `source` is
+  the lowercase eight-hex FNV-1a stamp of the candidate lines (outer spaces
+  and tabs removed, LF appended to each, UTF-16LE bytes without BOM). It
+  guards against stale projections, not access. Neither labels nor message
+  text are stored in the sidecar.
+* Visible lists refresh independently of transcript SSE: a checklist-only
+  write does not change that feed. Clients ignore older snapshots, retain
+  local pending choices during a write, and reconcile on failure.
+
 ### Conversation tags — central registry, rendered on the phone
 
 Tags are a CROSS-SURFACE contract, not a phone feature: the categories and the
@@ -1040,6 +1078,13 @@ waiting_count, high_water}` is a SIBLING of `unread` on `/api/sessions` and on
 no inbox or the store cannot be read. One fingerprint per scan tick over
 `notifications.db` and its `-wal` wakes that stream, so a write from any process
 reaches the phone within one scan interval without a second timer.
+
+## Voice Lock profiles (`GET /api/voice-profiles`, `POST /api/voice-profiles/{id}/samples`)
+
+Mobile dictation (`POST /api/transcribe`) runs against the operator's Radient Voice Lock profile (`stt.voice_lock.*`), but phone microphones have different acoustic signatures than desktop microphones. The relay advertises `capabilities.voice_profiles = 1` on the list frame and exposes two thin, personal-OAuth-only routes so mobile clients can inspect enrollment status and add phone-microphone calibration samples:
+
+- **`GET /api/voice-profiles`** → `{profiles, voice_lock: {mode, profile_id, sensitivity}, max_samples_per_profile}`. Strictly person-scoped (uses `resolve_radient_oauth_access`; org API keys and signed-out sessions return `403 {code: "personal_auth_required"}`, and non-canonical hubs without opt-in return `400 {code: "personal_auth_required"}`).
+- **`POST /api/voice-profiles/{profile_id}/samples`** → `{profile}`. Validates `profile_id` against `^[A-Za-z0-9_-]{1,128}$` (`400 invalid_profile_id`), parses one multipart audio part (`audio` or `file`) strictly in bounded RAM up to 10 MiB (`413 payload_too_large`, zero `/tmp` rollover per RFC §5.2 B4), validates the normalized MIME type against `STT_MIME_ALLOWLIST` (`422 unsupported_media_type`), and forwards to Radient with personal OAuth. Upstream Radient `APIError`s preserve passthrough statuses and promote enrollment quality reasons (`enrollment_too_short`, `enrollment_low_snr`, `enrollment_clipped`, `enrollment_multi_speaker_detected`, `sample_limit_reached`, `voice_profile_not_found`, `personal_auth_required`, `isolation_unavailable`) into `{error, code}`.
 
 ## Failure modes and rules
 

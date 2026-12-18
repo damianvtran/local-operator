@@ -642,6 +642,82 @@ async def test_sleep_poll_streak_injects_strategy_pivot_and_ignores_non_polling(
 
 
 @pytest.mark.asyncio
+async def test_gen15_long_sleep_and_compound_polling_triggers_nudge_at_3_turns():
+    """Compound ``sleep <N> ; ...`` / ``sleep <N> && ...`` long sleeps (>= 30s)
+    trigger ``SLEEP_POLL_PIVOT_PROMPT`` (nudging ``bash(timeout=600)`` or
+    ``wait <pid>``) at turn 3 while 2 long-sleep turns stay clean."""
+    from local_operator.harness.loop import (
+        _SLEEP_POLL_CMD_RE,
+        LONG_SLEEP_POLL_MIN_SECONDS,
+        LONG_SLEEP_POLL_WARNING,
+        MAX_SLEEP_POLL_NUDGES,
+        SLEEP_POLL_PIVOT_PROMPT,
+    )
+
+    assert LONG_SLEEP_POLL_MIN_SECONDS == 30.0
+    assert LONG_SLEEP_POLL_WARNING == 3
+    assert "bash(timeout=600)" in SLEEP_POLL_PIVOT_PROMPT
+    assert "wait <pid>" in SLEEP_POLL_PIVOT_PROMPT
+    assert _SLEEP_POLL_CMD_RE.search("sleep 100; wc -l out.log") is not None
+    assert _SLEEP_POLL_CMD_RE.search("sleep 110 && wc -l out.log") is not None
+    assert _SLEEP_POLL_CMD_RE.search("while true; do sleep 30; wc -l log; done") is not None
+    assert _SLEEP_POLL_CMD_RE.search('grep "sleep 100; wc" run.sh') is None
+
+    # 1. 2 consecutive long sleeps -> below boundary (0 nudges).
+    calls_2 = [
+        ("bash", {"command": "sleep 100; wc -l render.log"}),
+        ("bash", {"command": "sleep 110; wc -l render.log"}),
+    ]
+    _, _, _, end_2 = await run_calls(
+        calls_2, results=[[TextContent(text=f"lines {i}")] for i in range(2)]
+    )
+    assert not any(
+        isinstance(m, Message) and m.text == SLEEP_POLL_PIVOT_PROMPT for m in end_2.messages
+    )
+
+    # 2. 7 consecutive long sleeps (>= 30s, mixing `;`, `&&`, and `1m`) ->
+    #    fires at turn 3 and turn 6 (capped at MAX_SLEEP_POLL_NUDGES=2).
+    long_cmds = [
+        "sleep 100; wc -l render.log",
+        "sleep 110 && wc -l render.log",
+        "sleep 115 ; wc -l render.log",
+        "sleep 1m; tail -n 5 render.log",
+        "sleep 45 && ps aux | grep ffmpeg",
+        "sleep 60; wc -l render.log",
+        "sleep 90; wc -l render.log",
+    ]
+    calls_7 = [("bash", {"command": cmd}) for cmd in long_cmds]
+    stream_7, _, _, end_7 = await run_calls(
+        calls_7, results=[[TextContent(text=f"progress {i}")] for i in range(7)]
+    )
+    assert end_7.error is None
+    nudges = [
+        m for m in end_7.messages if isinstance(m, Message) and m.text == SLEEP_POLL_PIVOT_PROMPT
+    ]
+    assert len(nudges) == MAX_SLEEP_POLL_NUDGES
+    first_req = next(
+        idx
+        for idx, req in enumerate(stream_7.requests)
+        if any(m.text == SLEEP_POLL_PIVOT_PROMPT for m in req.messages)
+    )
+    assert first_req == LONG_SLEEP_POLL_WARNING
+
+    # 3. Compound `;` and `&&` equivalence on short sleeps still triggers at turn 4.
+    short_mixed = [
+        ("bash", {"command": "sleep 2; ps aux"}),
+        ("bash", {"command": "sleep 3 && ps aux"}),
+        ("bash", {"command": "sleep 4 ; ps aux"}),
+        ("bash", {"command": "sleep 5 && ps aux"}),
+    ]
+    _, _, _, end_short = await run_calls(
+        short_mixed, results=[[TextContent(text=f"s-{i}")] for i in range(4)]
+    )
+    assert any(
+        isinstance(m, Message) and m.text == SLEEP_POLL_PIVOT_PROMPT for m in end_short.messages
+    )
+
+
+@pytest.mark.asyncio
 async def test_stepper_counter_25_clicks_no_false_stagnation_while_frozen_clock_aborts():
     """BLOCKER-2 regression: clicking a ``+`` stepper button 25 times while a
     14pt counter increments ``1..25`` on a 1280x720 desktop canvas must produce

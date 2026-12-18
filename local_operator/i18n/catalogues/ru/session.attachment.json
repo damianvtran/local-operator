@@ -8,5 +8,10 @@
   "session.attachment.team_definition_changed_here": "Команда {team} не активна: её определение изменилось (версия применена на этом устройстве {updated_at}). Только оператор может подключить её заново: сначала проверить определение, затем выполнить /team {team}.",
   "session.attachment.team_definition_missing": "Команда {team} пока недоступна здесь. Дождитесь синхронизации определений и повторите попытку.",
   "session.attachment.team_authority_missing": "Команда {team} здесь не активна: не удалось проверить сохранённое разрешение для этой сессии. Только оператор может подключить её заново командой /team {team}.",
-  "session.attachment.team_restore_unverified": "Команда этой сессии здесь не активна: не удалось проверить её подключение. Только оператор может подключить её заново командой /team."
+  "session.attachment.team_restore_unverified": "Команда этой сессии здесь не активна: не удалось проверить её подключение. Только оператор может подключить её заново командой /team.",
+  "session.attachment.team_follow_pending": "Команда {team} здесь пока не активна: ожидается проверенное обновление.",
+  "session.attachment.team_follow_updated": "Команда {team} обновлена автоматически.",
+  "session.attachment.team_follow_reattached": "Команда {team} автоматически обновлена и подключена заново.",
+  "session.attachment.team_follow_refused": "Здесь не удалось проверить команду {team}: новые задачи заблокированы.",
+  "session.attachment.team_follow_execution_blocked": "Команда {team} обновляется вслед за правками своего владельца, но новые задачи в ней на этом устройстве пока заблокированы."
 }

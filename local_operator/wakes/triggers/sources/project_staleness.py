@@ -1,10 +1,10 @@
 """Project staleness: a tracked project going quiet earns a check-in.
 
 THE RULE, and it is deliberately a MIRROR of the one authority rather than a
-second opinion: a row is stale iff its status is one of the LIVE statuses —
-``planning``/``active``/``qa``/``validation`` — and it has no progress text, or
-no ``progress_updated_at``, or its progress is older than the configured
-window. The store's own ``progress_is_stale`` (``local_operator/projects.py``)
+second opinion: only LIVE rows (``planning``/``active``/``qa``/``validation``)
+can be stale. The configured window runs from ``progress_updated_at`` with
+report text, otherwise from ``created_at`` if known. A recent refresh quiets
+this trigger without making the report fresh. The store's ``progress_is_stale``
 is the authority and re-verifies at consume; this copy exists because the
 supervisor must not import the harness, and the copy reads THE SAME threshold
 from the published settings snapshot (``projects.stale_after_hours``), so the

@@ -208,5 +208,20 @@
     "role": "TUI warning line",
     "tone": "plain",
     "note": "EN-only context sidecar; {reason} is a refusal sentence from the server catalogue (already translated)."
+  },
+  "tui.notices.plugin_oauth_waiting_desktop": {
+    "role": "Desktop transcript notice shown immediately after the local browser opens",
+    "tone": "direct and reassuring",
+    "note": "{provider} is the unchanged product name Gmail or Outlook. Stop is the current-turn interrupt control in the chat composer, not a browser button. Use the equivalent label where localized."
+  },
+  "tui.notices.plugin_oauth_waiting_tui": {
+    "role": "TUI transcript notice shown immediately after the local browser opens",
+    "tone": "direct and reassuring",
+    "note": "{provider} is the unchanged product name Gmail or Outlook. Ctrl+C is the actual terminal shortcut to interrupt the waiting tool."
+  },
+  "tui.notices.plugin_oauth_not_completed": {
+    "role": "Native account sign-in failure detail on the browser callback page",
+    "tone": "neutral and actionable",
+    "note": "Shown for OAuth denial or an invalid callback without echoing provider details. Local Operator is the app name; return to the chat for its actual outcome."
   }
 }

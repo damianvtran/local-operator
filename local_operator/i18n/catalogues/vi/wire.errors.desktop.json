@@ -1,10 +1,11 @@
 {
+  "wire.errors.desktop.side_conversation_unavailable": "Phiên này không hỗ trợ cuộc trò chuyện phụ.",
   "wire.errors.desktop.agents_config_client_fields": "Lần chạy cấu hình tự chọn thư mục làm việc và mô hình của nó, nên không thể gửi {fields} kèm theo.",
   "wire.errors.desktop.agents_config_local_only": "Lần chạy cấu hình sửa các tác nhân và nhóm của thiết bị này, nên không thể khởi chạy trên thiết bị khác.",
   "wire.errors.desktop.agents_config_running": "Đang có một lần chạy cấu hình. Hãy mở nó để theo dõi, hoặc dừng nó trước.",
-  "wire.errors.desktop.aida_bootstrap_failed": "Không thể tạo phiên của {name}; hãy thử lại (xem nhật ký).",
+  "wire.errors.desktop.aida_bootstrap_failed": "Không thể tạo phiên của {name}. Hãy kiểm tra quyền ghi trên thư mục Local Operator của bạn và xem nhật ký, rồi thử lại.",
   "wire.errors.desktop.aida_disabled": "{name} đang bị tắt trên phần phụ trợ này, nên {op} không làm gì. Bật cô ấy bằng aida.enabled (hoặc bỏ đặt LOCAL_OPERATOR_NO_AIDA) rồi thử lại.",
-  "wire.errors.desktop.aida_greet_failed": "Không thể lên lịch lời chào; hãy thử lại (xem nhật ký).",
+  "wire.errors.desktop.aida_greet_failed": "Không thể lên lịch lời chào. Hãy đảm bảo đã kết nối một nhà cung cấp AI và kiểm tra nhật ký, rồi thử lại.",
   "wire.errors.desktop.aida_no_provider": "Chưa cấu hình nhà cung cấp nào, nên {name} không có gì để chào bạn. Hãy kết nối một nhà cung cấp rồi thử lại.",
   "wire.errors.desktop.answer_epoch_mismatch": "Câu trả lời này thuộc về chủ sở hữu phiên trước đó",
   "wire.errors.desktop.aside_adopt_unconfirmed": "Xác nhận thêm ghi chú này vào cuộc trò chuyện",

@@ -12,12 +12,11 @@ its ``target_date`` has passed, else ``upcoming``. The derivation is
 and every other reader calls — so a chip on a card and a line in a tool result
 cannot disagree about which milestone is late.
 
-**``progress_stale`` is server-computed**, from the staleness window in
-:mod:`local_operator.projects` (``projects.stale_after_hours``, four hours by
-default, and only for the in-flight rows (``planning``/``active``/``qa``/
-``validation``; settled records never read stale) — so the UI's stale badge and
-the completion check can never disagree about one record. The refresher side of
-the same pair (``progress_refreshed_at``/``progress_refreshed_by``) crosses for
+**``progress_stale`` is server-computed**. The configured window
+(``projects.stale_after_hours``, four hours by default) runs from the report's
+content timestamp, or from creation until a report is present. Only in-flight
+rows (``planning``/``active``/``qa``/``validation``) can read stale. The refresh
+assertion pair (``progress_refreshed_at``/``progress_refreshed_by``) crosses for
 the "refreshed … — no new content since …" annotation; ``progress_stale`` does
 NOT clear on a refresh (the badge tells the truth about content age).
 
@@ -168,7 +167,7 @@ class ProjectSummary(BaseModel):
     live_sessions: int = 0
     #: Filing count only — never added to ``sessions``/``live_sessions``.
     coordination_sessions: int = 0
-    progress_stale: bool = True
+    progress_stale: bool = False
     progress_updated_at: float | None = None
     progress_refreshed_at: float | None = None
     progress_refreshed_by: str = ""

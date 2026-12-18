@@ -11,6 +11,7 @@ file never exists in memory whole.
 
 from __future__ import annotations
 
+import io
 import os
 from pathlib import Path
 from typing import BinaryIO, Iterator
@@ -85,7 +86,12 @@ def handle_response(
     range_header: str | None,
 ) -> StreamingResponse:
     """200 with ``Accept-Ranges``, 206 for a satisfiable ``Range``, 416 otherwise."""
-    size = os.fstat(handle.fileno()).st_size
+    try:
+        size = os.fstat(handle.fileno()).st_size
+    except (AttributeError, OSError, io.UnsupportedOperation):
+        handle.seek(0, os.SEEK_END)
+        size = handle.tell()
+        handle.seek(0)
     headers = {**headers, "Accept-Ranges": "bytes"}
     if range_header:
         span = parse_range(range_header, size)

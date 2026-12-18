@@ -1,0 +1,9 @@
+{
+  "cli.login.unknown_provider": "نامعلوم فراہم کنندہ: {provider}۔ تمام معاون فراہم کنندگان دیکھنے کے لیے `lop login` یا آغاز کے لیے `lop login radient` چلائیں۔",
+  "cli.login.no_interactive": "فراہم کنندہ “{provider}” میں انٹرایکٹو لاگ اِن موجود نہیں۔ اس کی API کلید اپنے ماحول میں سیٹ کریں، یا کوئی اور فراہم کنندہ چننے کے لیے `lop login` چلائیں۔",
+  "cli.login.failed_cta": "لاگ اِن ناکام: {error}\nاپنے کریڈینشلز یا نیٹ ورک کنکشن کی جانچ کریں اور اس کمانڈ سے دوبارہ کوشش کریں: lop login {provider}",
+  "cli.login.local_setup_failed_cta": "{label} کے لیے مقامی سیٹ اپ ناکام: {error}\nاس کمانڈ سے دوبارہ کوشش کریں: lop login {provider}",
+  "cli.login.unavailable_build": "خرابی: اس بلڈ میں فراہم کنندہ لاگ اِن کی سہولت دستیاب نہیں۔ `lop-update` یا `pip install -e '.[all]'` سے دوبارہ انسٹال کریں اور پھر کوشش کریں۔",
+  "cli.login.non_chat_unchanged": "کچھ نہیں بدلا — `lop login <provider>` یا `lop config edit hosting <provider>` کے ذریعے کوئی چیٹ فراہم کنندہ جوڑیں۔",
+  "cli.login.not_chat_hint": "چیٹ فراہم کنندہ جوڑنے کے لیے `lop login radient` چلائیں، یا `lop config edit hosting <provider>` استعمال کریں۔"
+}

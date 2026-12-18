@@ -116,13 +116,15 @@ DEFAULT_WIRE_BYTES_TRIGGER = 16_000_000
 LARGE_WINDOW_WIRE_BYTES_TRIGGER = 20_000_000
 
 #: Hard wire-byte ceiling for verified >=10x cache-discount large-window
-#: first-party OpenAI routes (``context_window >= 400_000``, e.g. GPT-6.2 Sol
-#: on OpenAI's 50 MB Responses API cap). Leaves 14 MB under the 50 MB cap.
+#: OpenAI routes (direct or aggregator ``openai/*``, ``context_window >= 400_000``,
+#: e.g. GPT-6.2 Sol under OpenAI's 50 MB Responses API cap). Leaves 14 MB under
+#: the 50 MB cap.
 OPENAI_LARGE_WINDOW_WIRE_BYTES_BUDGET = 36_000_000
 
 #: Soft wire-byte trigger for verified >=10x cache-discount large-window
-#: first-party OpenAI routes. Paired with the 0.85 stale-flush share (23.8 MB),
-#: this leaves 26 MB under OpenAI's 50 MB cap and 8 MB under the 36 MB budget.
+#: OpenAI routes (direct or aggregator ``openai/*``). Paired with the 0.85
+#: stale-flush share (23.8 MB), this leaves 26 MB under OpenAI's 50 MB cap and
+#: 8 MB under the 36 MB budget.
 OPENAI_LARGE_WINDOW_WIRE_BYTES_TRIGGER = 28_000_000
 
 #: Route-classification thresholds mirroring ``pruning.stale_flush_ceilings_for_route``
@@ -719,6 +721,16 @@ def _is_openai_provider(model: Any | None) -> bool:
     return provider in _WIRE_OPENAI_PROVIDERS
 
 
+def _is_openai_model_route(model: Any | None) -> bool:
+    """Whether ``model`` targets an OpenAI model (first-party or aggregator ``openai/*``)."""
+    if _is_openai_provider(model):
+        return True
+    if model is None:
+        return False
+    model_id = str(getattr(model, "model_id", "") or "").strip().casefold()
+    return model_id.startswith("openai/")
+
+
 def _is_verified_high_discount_large_window_route(
     *,
     model: Any | None = None,
@@ -728,10 +740,11 @@ def _is_verified_high_discount_large_window_route(
     """Return ``(is_large_high_discount, is_openai)`` using the verified route gate.
 
     Mirrors :func:`~local_operator.compaction.pruning.stale_flush_ceilings_for_route`:
-    requires finite ``0.0 < cache_read_to_write_ratio <= 0.10`` plus either a
-    first-party OpenAI route with ``context_window >= 400_000`` or any route
-    with ``context_window >= 1_000_000``. Unverified, unpriced, small-window,
-    or low-discount routes fail closed to ``(False, False)``.
+    requires finite ``0.0 < cache_read_to_write_ratio <= 0.10`` plus either an
+    OpenAI model route (first-party or aggregator ``openai/*``) with
+    ``context_window >= 400_000`` or any route with ``context_window >= 1_000_000``.
+    Unverified, unpriced, small-window, or low-discount routes fail closed to
+    ``(False, False)``.
     """
     if (
         context_window is None
@@ -744,7 +757,7 @@ def _is_verified_high_discount_large_window_route(
         )
     ):
         return (False, False)
-    if _is_openai_provider(model) and context_window >= _WIRE_OPENAI_LARGE_WINDOW_MIN:
+    if _is_openai_model_route(model) and context_window >= _WIRE_OPENAI_LARGE_WINDOW_MIN:
         return (True, True)
     if context_window >= _WIRE_LARGE_WINDOW_MIN:
         return (True, False)
@@ -794,8 +807,8 @@ def resolve_wire_bytes_budget(
     between a session that recovers and one that 413s forever.
 
     When ``wire_bytes_budget`` is left at its unset default and the caller
-    supplies a verified >=10x cache-discount large-window first-party OpenAI
-    route (``context_window >= 400_000``), resolves to
+    supplies a verified >=10x cache-discount large-window OpenAI route (direct
+    or aggregator ``openai/*``, ``context_window >= 400_000``), resolves to
     :data:`OPENAI_LARGE_WINDOW_WIRE_BYTES_BUDGET` (36 MB under OpenAI's 50 MB
     cap). Every other route — and every explicit user override — stays on
     :data:`DEFAULT_WIRE_BYTES_BUDGET` (24 MB) or the configured value.
@@ -838,8 +851,8 @@ def resolve_wire_bytes_trigger(
     When ``wire_bytes_trigger`` is left at its unset default and the caller
     supplies a verified >=10x cache-discount large-window route:
 
-    - first-party OpenAI (``context_window >= 400_000``) resolves up to
-      :data:`OPENAI_LARGE_WINDOW_WIRE_BYTES_TRIGGER` (28 MB);
+    - OpenAI routes (direct or aggregator ``openai/*``, ``context_window >= 400_000``)
+      resolve up to :data:`OPENAI_LARGE_WINDOW_WIRE_BYTES_TRIGGER` (28 MB);
     - non-OpenAI large windows (``context_window >= 1_000_000``) resolve up to
       :data:`LARGE_WINDOW_WIRE_BYTES_TRIGGER` (20 MB).
 

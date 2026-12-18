@@ -25,9 +25,11 @@ the same error shape as every other Radient client.
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Sequence
 from typing import Any, Callable, Mapping
+from uuid import UUID
 
 #: Route-27 answer shapes for a ``resolve`` mint (VAULT.md §1a step 2). The local
 #: id rides in ``X-Vault-Challenge``; the authority id goes inside the commitment.
@@ -48,6 +50,30 @@ MAX_DELEGATION_PAGES = 32
 _TIMEOUT_SECONDS = 30.0
 
 Request = Callable[..., Any]
+
+
+def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """A second identity or decision must not silently win during JSON decoding."""
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Duplicate Vault field")
+    return obj
+
+
+def guided_retry_after(value: str | None) -> str | None:
+    """Keep only delay-seconds or a canonical HTTP date, never proxy prose."""
+    if not value:
+        return None
+    if re.fullmatch(r"[0-9]+", value):
+        return value
+    from email.utils import format_datetime, parsedate_to_datetime
+
+    try:
+        if format_datetime(parsedate_to_datetime(value), usegmt=True) == value:
+            return value
+    except (ValueError, OverflowError):
+        pass
+    return None
 
 
 class VaultClient:
@@ -178,6 +204,54 @@ class VaultClient:
         return self._call(
             "GET", "/vaults/status", params={"tenant_id": tenant_id}, action="read Vault status"
         )
+
+    def guided_readiness(self, tenant_id: str) -> bool:
+        """Return the server starts switch only on a verified, admissible display read.
+
+        Unlike ordinary status this read cannot trigger a tenant freeze. Never
+        fall back to status, accept generic 2xx, or parse an upstream error body.
+        """
+        import requests
+
+        from local_operator.clients._http import APIError
+
+        if tenant_id != str(UUID(tenant_id)):
+            raise ValueError("Expected canonical tenant UUID")
+        error = "Could not verify Vault guided readiness"
+        try:
+            response = self._request(
+                "GET",
+                f"{self.base_url}/vaults/status/guided-readiness",
+                params={"tenant_id": tenant_id},
+                headers=dict(self._headers),
+                allow_redirects=False,
+                timeout=_TIMEOUT_SECONDS,
+            )
+        except requests.exceptions.RequestException:
+            raise APIError(error, status_code=None) from None
+        status = response.status_code
+        if status != 200:
+            details = {}
+            if status == 429:
+                retry = guided_retry_after(response.headers.get("Retry-After"))
+                if retry is not None:
+                    details["retry_after"] = retry
+            raise APIError(error, status_code=status, details=details)
+        try:
+            body = json.loads(response.content.decode("utf-8"), object_pairs_hook=unique_object)
+        except (ValueError, RecursionError):
+            raise APIError(error, status_code=status) from None
+        if (
+            not isinstance(body, dict)
+            or body.keys() != {"version", "tenant_id", "guided_admissible", "starts_enabled"}
+            or type(body["version"]) is not int
+            or body["version"] != 1
+            or body["tenant_id"] != tenant_id
+            or body["guided_admissible"] is not True
+            or type(body["starts_enabled"]) is not bool
+        ):
+            raise APIError(error, status_code=status)
+        return body["starts_enabled"]
 
     # -- route 29 ------------------------------------------------------------
 

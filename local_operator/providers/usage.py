@@ -77,7 +77,7 @@ import json
 import math
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Literal
@@ -740,15 +740,30 @@ def _bearer(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
+RenewBearer = Callable[[], Awaitable[str | None]]
+
+
 async def _get_json(
-    client: httpx.AsyncClient, url: str, headers: dict[str, str], *, timeout: float = 10.0
+    client: httpx.AsyncClient,
+    url: str,
+    headers: dict[str, str],
+    *,
+    timeout: float = 10.0,
+    renew_bearer: RenewBearer | None = None,
 ) -> dict[str, Any] | None:
     """GET and return the JSON body, or None on any transport/status failure.
 
-    A quota failure is never a crash: the caller drops the report.
+    Only a rejected bearer warrants a renewal, never a full quota or a
+    failed connection. Replay the read once, preserving the account header.
     """
     try:
         resp = await client.get(url, headers=headers, timeout=timeout)
+        if resp.status_code == 401 and renew_bearer is not None:
+            replacement = await renew_bearer()
+            if replacement:
+                resp = await client.get(
+                    url, headers=headers | _bearer(replacement), timeout=timeout
+                )
     except httpx.HTTPError:
         return None
     if resp.status_code != 200:
@@ -1716,7 +1731,11 @@ def _openai_extra_slug(entry: dict[str, Any]) -> tuple[str, str]:
 
 
 async def fetch_openai_oauth(
-    client: httpx.AsyncClient, access_token: str, account_id: str | None = None
+    client: httpx.AsyncClient,
+    access_token: str,
+    account_id: str | None = None,
+    *,
+    renew_bearer: RenewBearer | None = None,
 ) -> UsageReport | None:
     """OpenAI ChatGPT/Codex plan rate-limit windows.
 
@@ -1735,8 +1754,8 @@ async def fetch_openai_oauth(
     headers["User-Agent"] = "LocalOperator/1.0"
     if account_id:
         headers["ChatGPT-Account-Id"] = account_id
-    payload = await _get_json(client, OPENAI_WHAM_USAGE_URL, headers)
-    if payload is None:
+    payload = await _get_json(client, OPENAI_WHAM_USAGE_URL, headers, renew_bearer=renew_bearer)
+    if payload is None or (account_id and payload.get("account_id", account_id) != account_id):
         return None
     now_ms = time.time() * 1000
 
@@ -2860,6 +2879,8 @@ async def fetch_usage(
     account_id: str | None = None,
     oauth_creds: dict[str, Any] | None = None,
     extra_creds: dict[str, Any] | None = None,
+    *,
+    renew_openai: RenewBearer | None = None,
 ) -> UsageReport | None:
     """Dispatch a provider id to whichever fetcher its credentials can reach.
 
@@ -2877,7 +2898,9 @@ async def fetch_usage(
     row and is already read for its ``access`` field.
 
     Returns None when the provider has no endpoint, or has one but not for the
-    credential kind on hand. Never raises.
+    credential kind on hand. Only the usage controller opts into renewal:
+    ``renew_openai`` can raise a grant error for that account. Bare probes
+    without a credential store continue to return None on a 401.
     """
     routes = _FETCHERS.get(provider)
     if routes is None:
@@ -2926,7 +2949,12 @@ async def fetch_usage(
         access_token or (oauth_creds is not None and provider in PASSIVE_USAGE_PROVIDERS)
     ):
         return await _run_fetcher(
-            client, oauth_kind, access_token or "", account_id, creds=oauth_creds
+            client,
+            oauth_kind,
+            access_token or "",
+            account_id,
+            creds=oauth_creds,
+            renew_openai=renew_openai,
         )
     if api_key and api_kind is not None:
         return await _run_fetcher(client, api_kind, api_key, account_id)
@@ -3103,6 +3131,7 @@ async def _run_fetcher(
     account_id: str | None,
     *,
     creds: dict[str, Any] | None = None,
+    renew_openai: RenewBearer | None = None,
 ) -> UsageReport | None:
     """One fetcher by kind. Split out so the credential choice above stays legible."""
     if kind == "meta-muse-observation":
@@ -3114,7 +3143,7 @@ async def _run_fetcher(
     if kind == "anthropic-oauth":
         return await fetch_anthropic_oauth(client, secret)
     if kind == "openai-oauth":
-        return await fetch_openai_oauth(client, secret, account_id)
+        return await fetch_openai_oauth(client, secret, account_id, renew_bearer=renew_openai)
     if kind == "kimi-oauth":
         return await fetch_kimi_oauth(client, secret)
     if kind == "moonshot-balance":

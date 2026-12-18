@@ -58,7 +58,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Literal
+from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Literal
 
 from local_operator.atomic_files import atomic_write_text
 from local_operator.session.approval_policy import OVERRIDE_FILENAME
@@ -175,6 +175,8 @@ COPY_SET_NAMES: tuple[str, ...] = (
     "transcript.jsonl.zst",
     "transcript.jsonl.gz",
     "title.json",
+    # Per-answer overrides travel with their transcript, not the current device.
+    "checklist.json",
     "attachment.json",
     "origin.json",
     "turn-journal.json",
@@ -627,6 +629,15 @@ EXCLUDED_ENTRIES: dict[str, str] = {
     # about a transcript to save exactly nothing. Leaving it behind costs one
     # bounded tail read, once: the process that paid it records the answer.
     "preview.json": "a listing cache derived from the archive's tail; the destination rebuilds it",
+    # The 24-hour post-restore compression cooldown stamp
+    # (``session/compression.COOLDOWN_SIDECAR_NAME``): device-local hysteresis
+    # written by ``restore_for_write`` so a zero-turn wake on THIS device does
+    # not bounce compress -> wake -> compress within 24h. Carries no
+    # conversation state and is left behind so a recently restored session can
+    # still move cleanly.
+    ".compression-cooldown": (
+        "a per-device 24h post-restore compression cooldown stamp, meaningful only locally"
+    ),
     # THE HUB PUBLICATION RECEIPTS (``hub_sync/service.py``: ``PUSH_PREVIEW_DIR``,
     # and its sibling the first-publication store, ``publication-previews``, which
     # is a default argument there and so was never seen by the constant guard).
@@ -1222,7 +1233,7 @@ def _frontier(region: bytes) -> str:
     return ""
 
 
-def referenced_attachments_in(directory: Path) -> list[str]:
+def referenced_attachments_in(directory: Path, *, scope: _WriteScope | None = None) -> list[str]:
     """Attachment digests the transcript IN ``directory`` references, deduplicated.
 
     Takes the directory rather than a root plus an id because BOTH ends need it:
@@ -1231,6 +1242,22 @@ def referenced_attachments_in(directory: Path) -> list[str]:
     so the two ends only agree if they derive the set the same way.
     """
     from local_operator.session import compression
+
+    if scope is not None:
+        # The authorizing transcript is part of the peer read, too. Never follow
+        # a redirect or materialise/restore an archive on a read-only request.
+        try:
+            resolved, codec = compression.transcript_source(directory)
+            # Only the live journal has an appender. Keep immutable archives and
+            # every file we actually serve protected against concurrent writers.
+            fd = _open_for_read(resolved, scope, nonblock=True, journal=codec is None)
+            with os.fdopen(fd, "rb", buffering=0) as source:
+                info = os.fstat(source.fileno())
+                if info.st_nlink != 1:
+                    return []
+                return _cached_references(resolved, info, source=source, codec=codec)
+        except (OSError, SyncRefused, compression.ArchiveError, EOFError):
+            return []
 
     # The resolver, not the plain name: a compressed session's references are in
     # the archive, and a scanner that read nothing would report "no attachments"
@@ -1242,6 +1269,16 @@ def referenced_attachments_in(directory: Path) -> list[str]:
         info = resolved.stat()
     except (OSError, compression.ArchiveError):
         return []
+    return _cached_references(resolved, info)
+
+
+def _cached_references(
+    resolved: Path,
+    info: os.stat_result,
+    *,
+    source: BinaryIO | None = None,
+    codec: str | None = None,
+) -> list[str]:
     # MEMOISED ON THE FILE'S IDENTITY (docs/design/remote-files-parity.md §4, C1): the
     # owner authorises EVERY phase of a pull by this set, and a 32 MiB pull has 65
     # phases — rescanning a 64 MiB transcript each time cost 58 ms and 64 MiB of
@@ -1254,7 +1291,18 @@ def referenced_attachments_in(directory: Path) -> list[str]:
             _REFERENCE_MEMO.move_to_end(key)
             return list(cached)
     try:
-        found = _scan_references(resolved)
+        # A live journal can grow throughout the scan. Stop at the opening
+        # size, not a moving EOF; compressed sizes aren't decoded byte counts.
+        limit = info.st_size if source is not None and codec is None else None
+        found = _scan_references(resolved, source=source, codec=codec, remaining=limit)
+        if source is not None:
+            after = os.fstat(source.fileno())
+            if after.st_nlink != 1:
+                return []
+            if after.st_size != info.st_size or after.st_mtime_ns != info.st_mtime_ns:
+                # An append preserves the opening prefix, but never cache a scan
+                # across generations. A shrink or same-size rewrite isn't an append.
+                return list(found) if limit is not None and after.st_size > limit else []
     except OSError:
         return []
     with _REFERENCE_MEMO_LOCK:
@@ -1279,15 +1327,40 @@ _SCAN_WINDOW = 4 * 1024 * 1024
 _SCAN_OVERLAP = 64
 
 
-def _scan_references(path: Path) -> tuple[str, ...]:
+def _scan_references(
+    path: Path,
+    *,
+    source: BinaryIO | None = None,
+    codec: str | None = None,
+    remaining: int | None = None,
+) -> tuple[str, ...]:
     """Every digest ``path`` references, read in bounded windows (never whole)."""
+    from contextlib import ExitStack
+
+    from local_operator.session import compression
+
     found: set[str] = set()
     tail = b""
-    with open(path, "rb") as handle:
-        while True:
-            chunk = handle.read(_SCAN_WINDOW)
+    with ExitStack() as stack:
+        handle = source if source is not None else stack.enter_context(open(path, "rb"))
+        if codec is not None:
+            handle = stack.enter_context(
+                compression._open_archive_reader(path, codec, source=source)  # noqa: SLF001
+            )
+        while remaining != 0:
+            size = _SCAN_WINDOW if remaining is None else min(_SCAN_WINDOW, remaining)
+            try:
+                chunk = handle.read(size)
+            except Exception as exc:  # noqa: BLE001 - gzip/zstd raise decoder-specific errors
+                if codec is None:
+                    raise
+                raise compression.ArchiveCorrupt(f"{path.name}: {exc}") from exc
             if not chunk:
+                if remaining is not None:
+                    raise EOFError  # The opening snapshot was truncated.
                 break
+            if remaining is not None:
+                remaining -= len(chunk)
             window = tail + chunk
             found.update(match.decode("ascii") for match in _ATTACHMENT_REF.findall(window))
             tail = window[-_SCAN_OVERLAP:]
@@ -1424,6 +1497,14 @@ def _member_stamps(
 #: keeping a replica of it. It is a string on the plan request, so both sides have to
 #: agree on it; spelling it once is what ``whole_transcript_for`` is for.
 COPY_PURPOSE_MOVE = "move"
+
+#: The wire value a destination sends when it is a FLUSH (``mesh-compute-pool.md``
+#: §6.1, R22): the copy is brought to the source's frontier, the destination keeps its
+#: own copy, nothing is retired. It carries the SAFE REGION rather than the whole
+#: transcript (the source is still writing — see ``_safe_region``) like a replica, but
+#: it is NOT a replica holder: the destination OWNS the id (``home_device``), so the
+#: owner must not record it as a device to push cuts to (§6.5 rule 1).
+COPY_PURPOSE_FLUSH = "flush"
 
 
 def whole_transcript_for(purpose: str) -> bool:
@@ -3200,6 +3281,17 @@ def _assert_contained(scope: _WriteScope, path: Path, *, leaf_link: bool) -> Non
     for index, part in enumerate(from_anchor.parts):
         probe = probe / part
         is_leaf = index == len(from_anchor.parts) - 1
+        if os.name == "nt" and not (is_leaf and leaf_link):
+            # is_symlink misses junctions and other reparse tags. Reject them
+            # before resolve can erase a link, even one pointing inside the root.
+            try:
+                attrs = getattr(probe.lstat(), "st_file_attributes", 0)
+            except FileNotFoundError:
+                break
+            except OSError as error:
+                raise _refuse_io(str(path), f"path component {part!r} is unsafe.") from error
+            if attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise _refuse_io(str(path), f"path component {part!r} is a symbolic link.")
         if probe.is_symlink() and not (is_leaf and leaf_link):
             raise _refuse_io(str(path), f"path component {part!r} is a symbolic link.")
         if not is_leaf and probe.exists() and not probe.is_dir():
@@ -3277,7 +3369,9 @@ def _open_directory(scope: _WriteScope, relative: Path, name: str, *, create: bo
         raise
 
 
-def _open_for_read(path: Path, scope: _WriteScope, *, nonblock: bool = False) -> int:
+def _open_for_read(
+    path: Path, scope: _WriteScope, *, nonblock: bool = False, journal: bool = False
+) -> int:
     """Open ``path`` no-follow, regular-only, from the scope's anchor.
 
     ``nonblock=True`` is the PEER-NAMED read (``network/files.py``): it also never
@@ -3285,6 +3379,21 @@ def _open_for_read(path: Path, scope: _WriteScope, *, nonblock: bool = False) ->
     parent is ``SyncRefused("missing", …)`` so the caller can say "not found" rather
     than "unsafe".
     """
+    if os.name == "nt":
+        # Windows has no directory fds. Never downgrade a peer read to a
+        # pathname open after lstat/resolve; the handle walk is the authority.
+        from local_operator.network import _windows_files
+
+        try:
+            physical = scope.physical(path)
+            physical.relative_to(scope.allowed_root)
+            return _windows_files.open_regular(scope.anchor, physical, journal=journal)
+        except FileNotFoundError as error:
+            if nonblock:
+                raise SyncRefused("missing", f"{path.name} does not exist") from None
+            raise _refuse_io(path.name, f"it is not a regular no-follow file: {error}.") from error
+        except (OSError, ValueError) as error:
+            raise _refuse_io(path.name, f"it is not a regular no-follow file: {error}.") from error
     _assert_contained(scope, path, leaf_link=False)
     parent = _open_directory(scope, scope.relative_in(path.parent), path.name, create=not nonblock)
     try:
@@ -5065,13 +5174,18 @@ def _plan(server: "RelayServer", link: Any, frame: dict[str, Any]) -> dict[str, 
         )
     except SyncRefused as exc:
         raise _refusal(exc.code, exc.message) from exc
-    if str(frame.get("purpose") or "replica") == "move":
+    if str(frame.get("purpose") or "replica") in (COPY_PURPOSE_MOVE, COPY_PURPOSE_FLUSH):
         # A MOVE'S DESTINATION IS NOT A REPLICA HOLDER (review round 1, MINOR 1).
         # Recording it here made a REFUSED move rewrite the source's ``mesh.json``,
         # put the destination in ``replicas`` so the owner's watcher then pushed a
         # copy of the session to it indefinitely, and told the mesh that a device
         # which is about to OWN the id also holds a replica of it. The move records
         # its destination where that belongs: the handoff journal and the tombstone.
+        #
+        # A FLUSH IS IN THE SAME SET for the second half of that argument only: its
+        # destination is the session's ``home_device`` — the owner — so recording it
+        # as a holder would make the pool member push cuts to the device it is
+        # already flushing to, and would outlive the member that wrote the row.
         return plan
     # THIS REQUEST IS HOW THE OWNER LEARNS WHO HOLDS A REPLICA, and it is the only
     # way it can: the holder asks, so the stamp records it, so the watcher has

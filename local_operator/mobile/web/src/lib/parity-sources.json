@@ -4,15 +4,22 @@
 		"repo": "damianvtran/local-operator-ui",
 		"path": "scripts/fixtures/condense.parity.json",
 		"manifest": "scripts/fixtures/condense.parity.manifest.json",
-		"revision": "cd8d455a6877d6a3a06d9d986c0ca3a418cbbab8",
-		"revisionNote": "Pinned to Desktop #2311 (cd8d455a6877) after the legacy MCP history paging fix; portable decisions are unchanged.",
-		"sha256": "1bcaa382a0417ff805b397e55538e63a1c393bce4439b51162ca3ea4507ed211",
-		"sourceHash": "4902f1adcf188d24bf6c0f6dcba532ccddea140d7c4a08ddad40d65c804e745f"
+		"revision": "6ffee0cf6710ed12d02c91d2439d389b9a7e4187",
+		"revisionNote": "Seven Desktop inputs since 645837a69064: inline-ui-parts added; desktop-control-contract, guard-consent, journal-order, transcript-reducer, trace-fold-model and turn-collapse-model changed. All 710 cases and latch unchanged. Relay counts loaded actions, not compressed history buckets. No opener or card port: actions/preferences invalidate the whole relay overlay, even with a chart; empty text leaves no prose fallback.",
+		"sha256": "fdea09065f9b9479e8a392ef1e1c4595e282870aac854e2d86fb122f706c617b",
+		"sourceHash": "b75bc92538ac543293de7c3765d19f39fd8703cbdb7134f1c23a6c117a96da89"
 	},
 	"quiet-groups.parity.json": {
 		"repo": "damianvtran/local-operator-ui",
 		"path": "scripts/fixtures/quiet-groups.parity.json",
 		"sha256": "ba02cd3d62ef763f97023d055d1951f88539de351a01cae5765ba899d4738138",
 		"note": "The relay authored these bytes (9a0bb4ec933, 2026-10-16) and the desktop adopted them verbatim in its round-1 C0 head; this pin is the content hash only, because a commit id cannot be verified from the bytes and names a tree that may legitimately be ahead of them."
+	},
+	"ask-rules.vectors.json": {
+		"repo": "damianvtran/local-operator-mobile",
+		"path": "fixtures/relay/synthetic/ask-rules.vectors.json",
+		"revision": "f28b19bbc87e62d51f4b999250d10def77964ac4",
+		"sha256": "accede4cdf978c1254b7aa5865cbc286bfe87f6c1ed7c88cffccc590d05e242c",
+		"note": "The ask rules' behaviour vectors, copied byte-for-byte from the app (canonical; PR #528, last touched at this revision, still current at cbe0bdde). A rule change is made THERE first (vectors and functions in one PR), then re-vendored here and re-pinned; never edit this copy. Run against lib/asks.ts, lib/ask-foreground.ts and lib/ask-state.ts by ask-rules.vectors.test.ts."
 	}
 }

@@ -813,8 +813,8 @@ readings.
 | GET `.../{id}/events` | optional `epoch`, `after_seq`, `frontend_replace=1`, `entry_ts=1`, `open_frame=1`, `condensed=1`, `display_mode=by-turn\|by-response`, `hide_cross_session=0\|1` | authenticated SSE, `data: <DesktopSessionFrame>` (**read envelope**). `entry_ts=1`, `open_frame=1`, and `condensed=1` govern the page embedded in the open frame's snapshot, exactly as on `GET .../{id}` |
 | POST `.../{id}/watch` | `{subscription_id,visible,can_notify}` | `{lease_seconds:45}`; disconnected/wrong-session ID404 (**read envelope**; the visible lease still creates residency) |
 | POST `.../{id}/notified` | `{completion_token}` | `{claimed:bool}`; cold, never marks read |
-| POST `.../{id}/seen` | `{completion_token}` | `AttentionState`; 409 when the token is not this conversation's current completion |
-| POST `/v1/desktop/attention/seen` | `{items:[{session_id,completion_token}]}`, 1..500 items | `{read:[<store state>], superseded:[session_id], unknown:[session_id]}`; cold, 200 even when nothing cleared |
+| POST `.../{id}/seen` | `{completion_token,human?}` | `AttentionState`; default current completion, or explicit retained reply (below) |
+| POST `/v1/desktop/attention/seen` | `{items:[{session_id,completion_token,human?}]}`, 1..500 items | `{read:[<store state>], superseded:[session_id], unknown:[session_id]}`; cold, 200 even when nothing cleared |
 
 
 ### Pre-engaging a new chat (`session_draft_warm: 1`)
@@ -920,7 +920,8 @@ below every page row; a row whose own rank the walk reaches still comes back
 there as an ordinary row -- the row union is id-keyed -- but it is never a
 second extra.
 
-`POST .../{id}/seen` is the read receipt, and **a 2xx from it means this
+`POST .../{id}/seen` with `{completion_token}` is the default read receipt,
+and **a 2xx from it means this
 conversation is read**: `unseen: false`, the receipt advanced through the token's
 sequence, both computed inside the same write transaction that admitted the call.
 Two 409s are refusals that move nothing, and both mean the caller is looking at a
@@ -933,21 +934,31 @@ that names, which is the projection it is already subscribed to. The receipt
 contract itself, including the anchors and the mobile parity, is in
 [ATTENTION.md](ATTENTION.md).
 
+**Retained direct reply (opt-in).** When the displayed `human_unread` names
+an older token A than the current completion B, send
+`{"completion_token":"<A>","human":true}` to read A only. This strict boolean
+is optional (default `false`) and travels to the owner for a remote session.
+The owner still compares against its current direct reply: a newer direct
+reply supersedes A. On success apply the returned state: `human_unread` clears
+but `unseen` can stay true and `completion_token` still names B. Without the
+opt-in A is superseded while B is unread. Do not send the flag for B.
+
 #### Clearing a pile (`POST /v1/desktop/attention/seen`)
 
 The bulk sibling of that receipt, for the sidebar gesture that clears every
 mark at once. The body carries the completions the CLIENT rendered — one
-`{session_id, completion_token}` per row — and the server derives the
+`{session_id, completion_token, human?}` per row — and the server derives the
 conversation identity from the session id, so a caller cannot write a receipt
 for a conversation it could not enumerate. There is no "mark everything read"
 form; the sweep is refused by construction rather than by policy (see
-ATTENTION.md, R10).
+ATTENTION.md, R10). `human: true` opts in **per item** as above; a batch-wide
+flag is rejected (422).
 
 Per item, in input order, inside ONE write transaction:
 
 | Verdict | Meaning | What the caller may claim |
 |---|---|---|
-| `read` | the token is this conversation's current completion (or it was already read); listed in `read` with that conversation's post-write state | that row is read |
+| `read` | current completion, explicitly targeted retained reply, or already read; includes the post-write state | the target is read; check `unseen` for broad state |
 | `superseded` | a real completion of that conversation that a newer one has replaced; nothing written | nothing — the row stays unread, and the receipt names it |
 | `unknown` | no such completion: a session this machine has no directory for, a foreign root, or a token never published | nothing |
 
@@ -1462,6 +1473,34 @@ already sends a credential header, a stdio server), or with more than one id, is
 `200` with `code: "invalid_target"`, and the whole code vocabulary of that route is
 in [DESKTOP_CONTROLS.md](DESKTOP_CONTROLS.md).
 
+`features.plugins >= 1` adds `GET /v1/desktop/plugins?cwd=…` and
+`POST /v1/desktop/plugins/install` (`{id, cwd?}`). Both return the desktop
+`result.data.items` list with `id`, `name`, `kind` (`builtin` or `mcp`),
+`description`, `installed`, `enabled`, `server_name`, `setup_action`, and
+`docs_url`. As with MCP, an omitted folder or `~` means the owner's home. The
+shelf is a release-owned list, not a browsing or arbitrary manifest-install
+endpoint. `installed` reflects the store and matching global config; `enabled`
+reflects the chosen workspace. Only an effective shelf-owned MCP exposes its
+`server_name` for the existing Integrations controls. Native state comes from
+the native store, and those cards do not install through this route.
+
+Installs are desktop-bearer authenticated and local-transport only. They write
+a fixed global definition, or no-op on the same install, without contacting a
+provider. `cwd` checks the workspace for collisions; it does not select a
+write scope. A conflicting name returns `409` with `detail.code: "exists"`;
+an unlisted ID returns `404` with `detail.code: "unknown_plugin"`. Native
+(`native_google`, `native_microsoft`) and `provider_setup` rows reject installs
+with `409` / `operation_unavailable`. Only `oauth` and `token` install: continue
+via the existing MCP sign-in or encrypted key route respectively. Slack and
+HubSpot require provider setup; managing a pre-existing provider-specific config
+remains in Integrations. The shelf never accepts a token, exposes a manifest,
+or starts an OAuth flow. The phone relay does not advertise this feature.
+
+`plugins` defaults to the last destination in More. A sidebar layout PUT
+that omits it (an older app) keeps its stored region and nearest surviving
+neighbor there, or appends it to More if it was never positioned. A PUT that
+includes it explicitly sets its position, including when resetting to defaults.
+
 `POST .../{id}/watch` is the one route whose envelope is WIDER than that budget,
 and it says so rather than leaving it to be discovered: after the attach it
 re-states the viewer's presence lease to the owner, bounded by
@@ -1668,6 +1707,16 @@ part of this queue. `retry_after_ms` (2 s) is deliberately shorter than the
 envelope: it is the pause before the next attempt, and the retry spends its own
 3 s waiting for the owner, so refuse + pause cycles keep three attempts inside
 a 20 s client deadline.
+
+### Fork boundary on history pages
+
+Local `/history` pages (raw, open frame and condensed) and the history page in
+`snapshot` may include `forked_at`: the positive, finite Unix time in seconds,
+including fractional seconds, when **this conversation** was forked. A nested
+fork carries only its own boundary. The field is page metadata, not a journal
+row: it remains the same across pages and renames, even before the first new
+user message. It is absent for the original, peers, older servers and missing
+or invalid origin stamps. Do not infer it from the title or session start time.
 
 ### The history entry envelope: where a row's `ts` came from
 
@@ -4009,9 +4058,10 @@ client supplied: it re-resolves every source itself.
 
 | Route | Body | 200 | Refusals (`detail.code`) |
 |---|---|---|---|
-| `GET /v1/desktop/voice` | | `{active: {session_id, enabled_at} \| null, settings: {max_spoken_chars}, provider, providers: {radient, elevenlabs: {ready, reason}}, byok}` | |
+| `GET /v1/desktop/voice` | | `{active: {session_id, enabled_at} \| null, settings: {max_spoken_chars}, provider, providers: {radient, elevenlabs: {ready, reason}}, byok, voice_lock_live_supported}` | |
 | `POST /v1/desktop/voice` | `{op: "enable" \| "disable", session_id}` | `{active, replaced}`; a `disable` for a session that does not hold the slot changes nothing | 404 `unknown_session`; 409 `voice_store_busy` |
 | `POST /v1/desktop/voice/utterance` | form: `session_id`, `request_id` (dashed UUID), EXACTLY ONE of `file` (a recording) or `text`; `text_origin?` (`qwen_s2s`, text door only) | `{text, path, admission}`; the words are admitted as a `dictated` prompt, or a steer while the turn is streaming | 402 `stt_unavailable` (an out-of-credit provider); 409 `voice_not_enabled`, `voice_provider_unset`, `approval_pending`, `session_syncing`, `stt_unavailable`; 413 `voice_upload_too_large`; 422 `invalid_voice_request`, `empty_transcript`; 429 `voice_rate_limited`; 502 `stt_unavailable` (every rung failed) |
+| `WS /v1/desktop/voice/live?session_id=` | handshake `Authorization: Bearer <desktop token>`; then Hop 1 client frames: binary `[uint64 LE offset][PCM16]`, `audio.silence_gap`, `session.flush`, `ping` | `session.ready`, `status` (no words), `transcript.admitted` \| `transcript.refused`, `session.reconnecting`, `pong`, then `session.closed {reason, close_code, fallback}` | handshake refused (HTTP 403); close 4400, 4401, 4402, 4403, 4404, 4408, 4409, 4429, 4503 fail closed; 4501 is the ONLY Stage A fallback. Voice Lock Stage B; offered when `GET /v1/desktop/voice` answers `voice_lock_live_supported: true`. Full contract: `server/routes/desktop_voice.py` module docstring |
 | `POST /v1/desktop/voice/text` | `{session_id, source}` where `source` is `{kind: "message", message_id}` or `{kind: "gate", request_id}` | `{text, spoken_chars, truncated, segments, full_text, spoken_source}` | 404 `unknown_source`; 409 `voice_not_enabled` |
 | `POST /v1/desktop/voice/speech` | `{session_id, source, segment}`; `source` adds `{kind: "phrase", key}` (one fixed phrase, `segment` 0) | `audio/mpeg` or `audio/wav`; headers `X-Voice-Path`, `X-Voice-Spoken-Chars`, and `X-Voice-Cache: hit` for a cached phrase | 404 `unknown_source`, `unknown_segment`; 409 `voice_not_enabled`, `voice_provider_unset`, `voice_unavailable`; 402 `voice_credit_low`; 429 `voice_rate_limited`; 502 `voice_provider_rejected`, `voice_upstream_failed`; 503 `voice_temporarily_unavailable` |
 
@@ -4037,8 +4087,10 @@ client supplied: it re-resolves every source itself.
   (`admission.replayed: true`) whatever the turn is doing now. The same id with
   different words is 409 "Request ID was already used with different input".
 - **`segments`** are what `/voice/speech` addresses: each is one paid synthesis,
-  capped at `settings.max_spoken_chars` (the cap includes the closing sentence
-  when a reply is cut, `truncated: true`). Code blocks and links are never spoken.
+  capped at `settings.max_spoken_chars` for the whole-reply fallback (the cap
+  includes the closing sentence when a reply is cut, `truncated: true`). A
+  `Spoken:` summary is read whole: it is capped only at `MAX_MAX_SPOKEN_CHARS`
+  (4000), the setting's upper bound. Code blocks and links are never spoken.
 - **`full_text`** is the reply cleaned for DISPLAY, never capped, for a screen that
   shows the whole reply (the desktop History panel) while the audio stays capped.
   It is NOT the flat spoken string: the line structure is kept (single newlines
@@ -4064,10 +4116,12 @@ client supplied: it re-resolves every source itself.
   a model-facing note (sent to the model, never stored in the row) asking the agent
   to end with a short paragraph opening with the label `Spoken:`; the server selects the LAST such paragraph of a MESSAGE source (case
   and `**bold**` tolerant, paragraph start only, never inside a code fence), with
-  the label removed, then cleans and caps it like any reply. No paragraph, an
+  the label removed, then cleans it and reads it whole (ceiling
+  `MAX_MAX_SPOKEN_CHARS`, 4000; the reply fallback keeps `max_spoken_chars`). No
+  paragraph, an
   empty one or an unfinished streaming message falls back to the whole reply; a
   gate source is never narrowed. `truncated` then reports a cut of whichever was
-  spoken, and `max_spoken_chars` guards both. `full_text` is still the whole
+  spoken. `full_text` is still the whole
   reply, label included. Additive: read a missing field as `"reply"`. Selection is
   a pure function of the message text, so every `/voice/speech` segment agrees
   with `/voice/text`. The per-message Speak button path is untouched. See
@@ -4127,6 +4181,7 @@ no Discard for it, and never count it.
 |---|---|---|---|
 | `desktop_feed` | 1 | `GET /v1/desktop/events`, `POST /v1/desktop/presence` and their frame/lease shapes | the app opens no feed, beats no presence, and keeps its 5 s catalogue poll and its per-session notification path verbatim |
 | `desktop_presence` | 1 | the backend reads the per-publisher records under `run/desktop/delivery/` (plus the legacy `run/desktop/delivery.json` while an older sibling writes it) and defers its own completion banner to a notify-capable desktop | nothing is suppressed on the strength of a lease nobody publishes |
+| `plugins` | 1 | `GET /v1/desktop/plugins` and `POST /v1/desktop/plugins/install`: curated Plugins shelf and approved global MCP configuration writes. Excluded from phone relay capabilities. | hide the shelf |
 | `mcp_catalog` | 1 | `GET|POST /v1/desktop/mcp` and `POST /v1/desktop/mcp/credentials`: MCP list, add, remove, test, sign-in and credentials with NO session and NO configured model, in the catalog vocabulary (`connected`/`needs_sign_in`/`not_started`/`connecting`/`error`, per-row `actions`, bounded refusal codes) — see [DESKTOP_CONTROLS.md](DESKTOP_CONTROLS.md) | the app keeps the session-scoped `/v1/desktop/sessions/{id}/mcp` path verbatim; it must NOT show "update the backend", because that path still works |
 | `skill_catalogue` | 1 | `GET /v1/desktop/skills` with `cwd` (home when omitted) — the folder's discoverable skills with NO session, for a composer that needs them before a conversation exists — and `version`, the skill tree's identity, on every answer (sessionless and session form alike) | the composer fires no sessionless skill query and says "update the backend" instead: an older backend REQUIRES `session_id` on that route, so a sessionless call is a 422 the client cannot classify. Nothing else is gated on this key — the session arm and the session-scoped `/skills` panel keep working |
 | `radient_org` | 1 | the four organization reads on `POST /v1/desktop/radient` — `memberships.list`, `org_agents.list`, `org_teams.list`, `org_team.get` — and the frozen membership refusals they carry through under their own codes (`not_a_member`, `insufficient_role`, `team_plan_required`) | the org selector is not offered: a backend without these operations answers them with a masked 422 ("The request has invalid fields."), indistinguishable from a malformed call, so the app must not attempt them |

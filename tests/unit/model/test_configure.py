@@ -5979,6 +5979,48 @@ def test_a_no_data_route_is_not_clamped_by_the_policy_budget() -> None:
     assert turn_output_budget(router) == DEFAULT_TURN_OUTPUT_TOKENS
 
 
+@pytest.mark.parametrize("provider", ["radient", "radient-key"])
+def test_a_listing_narrows_router_depths_but_keeps_the_auto_sentinel(monkeypatch, provider) -> None:
+    """Operator report 2026-12-09: Radient ``auto`` at Auto effort did not run at
+    the server's ``max``. Radient's listing publishes an ``auto`` row with the
+    ROUTED model's depths (Muse Ember: none/low/high/xhigh/max) and no ``auto``
+    member; letting it replace the ladder dropped the sentinel, unseeded the
+    route and clamped an explicit ``auto`` to "send nothing"."""
+    import local_operator.model.configure as configure_mod
+    from local_operator.model.effort import resolve_effort_in
+
+    published = ("none", "low", "high", "xhigh", "max")  # radient.listing.json, 2026-12-09
+    monkeypatch.setattr(
+        configure_mod,
+        "_listing_effort",
+        lambda p, m: published if (p, m) == (provider, "auto") else None,
+    )
+
+    spec = build_model_spec(provider, "auto")
+    # The listing still governs the depth rungs; the sentinel leads them.
+    assert spec.reasoning_efforts == ("auto", *published)
+    # Born at default: the route's own seed, which the server resolves.
+    assert spec.reasoning_effort == "auto"
+    # An explicit Auto (the phone's rung, ``/effort auto``) is kept, not clamped away.
+    assert resolve_effort_in(spec.reasoning_efforts, spec.reasoning_effort, "auto") == "auto"
+    # A depth the listing narrowed away still clamps to its nearest listed rung.
+    assert resolve_effort_in(spec.reasoning_efforts, spec.reasoning_effort, "medium") == "low"
+
+
+def test_a_listing_never_adds_a_sentinel_to_openrouters_router(monkeypatch) -> None:
+    """OpenRouter has no ``auto`` enum member (it 400s), so nothing is re-prefixed."""
+    import local_operator.model.configure as configure_mod
+
+    monkeypatch.setattr(
+        configure_mod,
+        "_listing_effort",
+        lambda p, m: ("low", "high") if (p, m) == ("openrouter", "openrouter/auto") else None,
+    )
+    spec = build_model_spec("openrouter", "openrouter/auto")
+    assert spec.reasoning_efforts == ("low", "high")
+    assert "auto" not in spec.reasoning_efforts
+
+
 def test_the_router_seed_is_the_routes_own_default_per_provider() -> None:
     """The SEED is asked of ``aggregator_router_effort_default`` rather than a
     shared constant, so it is keyed on the provider beside the ladder and the
@@ -7153,3 +7195,51 @@ async def test_usage_aware_quota_pin_respects_cooldown_after_503_probe_failure(t
             await stream.close()
         if store is not None:
             store.close()
+
+
+def test_with_router_sentinels_is_scoped_and_respects_a_stated_denial() -> None:
+    """PR #5048 round 1: the ONE owner of the re-prefix (MAJOR-1) and its edges
+    (MINOR-1: an empty listing ladder is a stated "no knob" and stays empty)."""
+    from local_operator.model.configure import with_router_sentinels
+
+    listed = ("minimal", "low", "medium", "high", "xhigh", "max")
+    assert with_router_sentinels("radient", "auto", listed) == ("auto", *listed)
+    assert with_router_sentinels("radient-key", "auto", listed) == ("auto", *listed)
+    assert with_router_sentinels("radient", "auto", ("auto", "low")) == ("auto", "low")
+    assert with_router_sentinels("radient", "auto", ()) == ()
+    assert with_router_sentinels("openrouter", "openrouter/auto", ("low", "high")) == (
+        "low",
+        "high",
+    )
+    assert with_router_sentinels("radient", "anthropic/claude-opus-5", ("low", "high")) == (
+        "low",
+        "high",
+    )
+    assert with_router_sentinels("ollama", "auto", ("low",)) == ("low",)
+
+
+@pytest.mark.parametrize(
+    ("is_default", "expected"),
+    [(True, "auto"), (False, "xhigh")],
+)
+def test_configure_model_routes_the_standing_level_through_the_sentinel_rule(
+    tmp_path, is_default, expected
+) -> None:
+    """PR #5048: the child's birth clamp. The STANDING level yields to Radient
+    ``auto``'s sentinel seed; a per-launch pick of the same word is honoured."""
+    spec = configure_model(
+        hosting="radient",
+        model_name="auto",
+        config_dir=tmp_path,
+        reasoning_effort="xhigh",
+        reasoning_effort_is_default=is_default,
+    ).spec
+    assert spec.reasoning_effort == expected
+    opus = configure_model(
+        hosting="anthropic",
+        model_name="claude-opus-5-5",
+        config_dir=tmp_path,
+        reasoning_effort="xhigh",
+        reasoning_effort_is_default=is_default,
+    ).spec
+    assert opus.reasoning_effort == "xhigh"

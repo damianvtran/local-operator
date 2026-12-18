@@ -1381,7 +1381,14 @@ def _start_by(text: str) -> float:
         raise argparse.ArgumentTypeError(str(exc)) from None
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """This runner's argparse parser (``allow_abbrev`` left at argparse's default).
+
+    A factory, not inline in main(), so local_operator/heavy_scope.py's mirror
+    (`_run_bounded_parser`, which reads `--memory-mb` the way THIS parser does
+    to size the heavy-run scope) can be pinned to it by a test. Changing an
+    option's name, type or abbreviation behaviour here needs the mirror too.
+    """
     parser = argparse.ArgumentParser(
         prog="run_bounded.py",
         description=(
@@ -1489,7 +1496,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         nargs=argparse.REMAINDER,
         help="the command to run, after a `--` separator",
     )
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
     command = list(args.command)
     if command[:1] == ["--"]:
         command = command[1:]

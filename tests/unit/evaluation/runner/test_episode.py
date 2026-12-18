@@ -3983,7 +3983,15 @@ def _infra_runner(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "name", ["AWS_INSTANCE_TYPE", "OSWORLD_ENABLE_PROXY", "EVALUATOR_TOOL_PATH"]
+    "name",
+    [
+        "AWS_INSTANCE_TYPE",
+        "OSWORLD_ENABLE_PROXY",
+        "EVALUATOR_TOOL_PATH",
+        "OSWORLD_RUN_ID",
+        "OSWORLD_INSTANCE_HOURS",
+        "OSWORLD_GP3_TRIAL_MIBPS",
+    ],
 )
 async def test_a_disclosed_infra_value_an_adapter_does_not_declare_is_refused(
     tmp_path: Path, episode_id: str, name: str

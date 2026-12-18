@@ -40,5 +40,8 @@
   "tui.notices.temporary_refused_project": "этот чат привязан к проекту, поэтому его нельзя сделать временным — сначала отвяжите его",
   "tui.notices.temporary_deleted": "временный чат {session_id} удалён после простоя. Начать новый: lop --temporary",
   "tui.notices.temporary_new_hint": "/new temporary [сообщение] начинает временный чат: он не попадает в историю и удаляется после простоя",
-  "tui.notices.temporary_refused": "этот чат нельзя сделать временным: {reason}"
+  "tui.notices.temporary_refused": "этот чат нельзя сделать временным: {reason}",
+  "tui.notices.plugin_oauth_waiting_desktop": "{provider}: Завершите вход в браузере. Чтобы отменить, нажмите здесь «Остановить».",
+  "tui.notices.plugin_oauth_waiting_tui": "{provider}: Завершите вход в браузере. Чтобы отменить, нажмите здесь Ctrl+C.",
+  "tui.notices.plugin_oauth_not_completed": "Не удалось завершить вход. Закройте эту вкладку и вернитесь в Local Operator."
 }

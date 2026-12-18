@@ -10,10 +10,12 @@ import { useScrollCues } from "../lib/use-scroll-cues";
  * the bottom. Scrolling up to read must never be yanked back by a repaint.
  */
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import type { AssistantPart, InlineUiMessages } from "../inline-ui-parts";
+import type { AssistantPart, InlineUiMessages, ReplyCard } from "../inline-ui-parts";
+import { replyKey, usePublishReplies } from "./inline-replies";
 import { AssistantContent } from "./inline-ui";
 import { AskRow } from "./ask-row";
 import { useAskChipHost } from "./ask-id";
+import { useCurrentSessionId } from "./session-mention-pill";
 import { BridgeCardBodyPanel, isBridgeCardNotice } from "./bridge-card-body";
 import { AttachmentImage } from "./attachment-image";
 import { ImageGenCard } from "./image-gen-card";
@@ -25,10 +27,12 @@ import { Disclosure } from "./ui/disclosure";
 import { CONTENT_RESIZED_EVENT } from "../lib/content-resized";
 import { MESSAGE_PRESSED_EVENT } from "../lib/message-fold";
 import { followScrollTop, jumpOffered, newCommandIds } from "../lib/scroll-follow";
-import { getHistory, getSubagentHistory, type TranscriptPage } from "../api";
+import { getHistory, getSubagentHistory, sessionChecklist, type TranscriptPage } from "../api";
+import { ChecklistContext, createChecklist } from "../checklist";
 import { messageRuntime } from "../store";
 import { cn } from "../lib/cn";
 import { isPrivateAskQuestion } from "../lib/asks";
+import { hasVideoReceiptDetails } from "../lib/condense-predicates";
 import { IMAGE_GEN_TOOLS } from "../lib/image-gen";
 import {
 	hubReceiptLabel,
@@ -39,10 +43,15 @@ import {
 } from "../lib/quiet-groups";
 import { beatLive, type SupplementBeat } from "../lib/supplement";
 import { pendingEchoCaption, type PendingEcho } from "../pending-echo";
-import type { TranscriptEntry } from "../types";
+import type { TodoPhase, TranscriptEntry } from "../types";
+import { useInlineTodos } from "./inline-todos";
 import {
 	bridgeReceiptSenderOf,
+	certifiedPeerCycleMemberIds,
 	cleanReceiptSender,
+	isEphemeralNestedEvalTool,
+	isTransientLiveEntry,
+	outerEvalCallId,
 	peerPrimaryNameOf,
 	peerSenderNameOf,
 	positivePidLabel,
@@ -95,6 +104,18 @@ function NoticeRow({ entry }: { entry: TranscriptEntry }) {
 	   carries far more visual weight than the ✗/!/· it sits beside — two
 	   inks and two weights for one column. */
 	const glyph = isWake ? "○" : severity ? NOTICE_GLYPHS[severity] : NOTICE_GLYPHS.info;
+	const customType = entry.custom_type || entry.details?.custom_kind;
+	// Admitted media `job_result` receipts (video/music) can carry empty prose;
+	// synthesize a visible fallback so they never render a blank `·` ghost dot.
+	let noticeBody: ReactNode = entry.text;
+	if (!entry.text.trim() && customType === "job_result") {
+		const fallbackJobName = jobResultLabelOf(entry);
+		noticeBody = fallbackJobName ? (
+			<bdi dir="auto">{fallbackJobName}</bdi>
+		) : (
+			messageRuntime.t("relay.transcript.label.job")
+		);
+	}
 	return (
 		/* Severity ink mirrors the TUI's NoticeBlock kind. A refusal, a failed
 		   turn and a failed compaction are things the user has to know
@@ -132,7 +153,7 @@ function NoticeRow({ entry }: { entry: TranscriptEntry }) {
 			<span aria-hidden="true" className="w-4 shrink-0 text-center font-mono">
 				{glyph}
 			</span>
-			<span className="min-w-0">{entry.text}</span>
+			<span className="min-w-0">{noticeBody}</span>
 		</p>
 	);
 }
@@ -166,6 +187,7 @@ function isCalmJobResultNotice(entry: TranscriptEntry): boolean {
 		return false;
 	}
 	if (entry.details?.material === "music") return false;
+	if (hasVideoReceiptDetails(entry.details)) return false;
 	return true;
 }
 
@@ -276,6 +298,24 @@ function hubReceiptExplicitSender(entry: TranscriptEntry): string | null {
 	return jobId || null;
 }
 
+function ForkPoint() {
+	return (
+		<div data-fork-point="" className="mb-2 flex min-w-0 items-center gap-2 text-meta text-ink-dim select-none">
+			<span aria-hidden="true" className="flex-1 border-t border-hairline" />
+			<span className="flex min-w-0 items-center gap-1.5">
+				<svg aria-hidden="true" focusable="false" className="size-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+					<circle cx="5" cy="5" r="3" />
+					<circle cx="19" cy="5" r="3" />
+					<circle cx="12" cy="19" r="3" />
+					<path d="M5 8v1a3 3 0 0 0 3 3h8a3 3 0 0 0 3-3V8M12 12v4" />
+				</svg>
+				<span className="min-w-0 text-center [overflow-wrap:anywhere]">{messageRuntime.t("relay.fork_point.label")}</span>
+			</span>
+			<span aria-hidden="true" className="flex-1 border-t border-hairline" />
+		</div>
+	);
+}
+
 function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = false, overlay }: {
 	entry: TranscriptEntry;
 	pid: string;
@@ -290,6 +330,7 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 	   other caller has no provider, and the assistant row there stays plain text.
 	   The hook is unconditional — a branch would change the hook count. */
 	const askChips = useAskChipHost() !== null;
+	const sessionChips = useCurrentSessionId() !== null;
 	switch (entry.kind) {
 		case "user": {
 			/* The user's own words. Right-aligned like the desktop app's bubble,
@@ -305,7 +346,7 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 			   wrapped lines; `UserText`). Opening the turn removes `condensed`, restoring
 			   the identical full bubble and attachments rather than a separately
 			   reconstructed row. */
-			return (
+			const bubble = (
 				<div className="flex min-w-0 justify-end">
 					<div className="flex max-w-[85%] flex-col gap-1.5 rounded-md border border-control bg-surface px-3 py-1.5">
 						{/* Attachments render inline like the TUI's image block: the
@@ -330,6 +371,9 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 					</div>
 				</div>
 			);
+			// Keep the divider with its row through paging, but outside the
+			// selectable message and its fold. Pending echoes have no such fact.
+			return <>{entry.fork_point === true ? <ForkPoint /> : null}{bubble}</>;
 		}
 		case "steer":
 			return (
@@ -468,7 +512,21 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 			   report). */
 			return (
 				<div className="min-w-0 text-body leading-normal break-words">
-					<AssistantContent text={entry.text} overlay={overlay} live={liveText} askChips={askChips} />
+					<AssistantContent rowId={entry.id} messageId={entry.final && entry.text_complete !== false ? entry.id : undefined} text={entry.text} overlay={overlay} live={liveText} askChips={askChips} sessionChips={sessionChips} />
+					{entry.final && !!entry.images?.length && (
+						<div className="flex flex-wrap gap-1.5 pt-2">
+							{entry.images.map((img) => (
+								<figure key={img.index} className="max-w-full">
+									<AttachmentImage pid={pid} entryId={entry.id} index={img.index} name={img.name} />
+									{img.name && (
+										<figcaption dir="auto" className="w-0 min-w-full truncate pt-1 text-meta text-ink-dim">
+											{img.name}
+										</figcaption>
+									)}
+								</figure>
+							))}
+						</div>
+					)}
 				</div>
 			);
 		case "tool": {
@@ -598,8 +656,9 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 }
 
 function CondensedRows({
-	items, pid, overlayFor, liveTextIds, supplements, supplementLive, openRuns, onToggle, activeFallbackElapsedS, pendingSeed = null, insideGroup = false,
+	progress, items, pid, overlayFor, liveTextIds, supplements, supplementLive, openRuns, onToggle, activeFallbackElapsedS, pendingSeed = null, insideGroup = false,
 }: {
+	progress?: ReadonlyMap<string, ReactNode>;
 	items: readonly CondenseEntry[];
 	liveTextIds: ReadonlySet<string>;
 	pid: string;
@@ -622,6 +681,7 @@ function CondensedRows({
 					<Entry entry={item.entry} pid={pid} condensed={item.condensed} insideGroup={insideGroup} overlay={overlayFor(item.entry)} liveText={liveTextIds.has(rowKey(item.entry))} />
 				</div>
 				{showBeat ? <SupplementBlock beat={beat} sessionId={pid} jobLive={supplementLive(beat)} /> : null}
+				{progress?.get(rowKey(item.entry))}
 			</RowBoundary>;
 		}
 		const children = <CondensedRows items={item.children} pid={pid} overlayFor={overlayFor} liveTextIds={liveTextIds} supplements={supplements}
@@ -635,6 +695,7 @@ function CondensedRows({
 				open={openRuns.has(item.segment.key)}
 				activeFallbackElapsedS={seeded ? Math.max(activeFallbackElapsedS ?? 0, pendingSeed.elapsedS) : activeFallbackElapsedS}
 				inheritsPendingClock={seeded}
+				progress={progress?.size ? item.segment.segmentIds.map(id => progress.get(id)).find(Boolean) : null}
 				onToggle={() => onToggle(item, !openRuns.has(item.segment.key))}
 			>
 				{children}
@@ -929,6 +990,7 @@ function SeamLine() {
 export function Transcript({
 	pid,
 	entries,
+	todos,
 	jobId,
 	scrollKey = `${pid}:${jobId ?? "root"}`,
 	pending = [],
@@ -952,6 +1014,7 @@ export function Transcript({
 }: {
 	pid: string;
 	entries: TranscriptEntry[];
+	todos?: TodoPhase[];
 	inlineUi?: InlineUiMessages;
 	jobId?: string;
 	scrollKey?: string;
@@ -1029,20 +1092,33 @@ export function Transcript({
 	   never arrives over SSE — it is paged in from the transcript on disk as
 	   the user scrolls up. */
 	const [older, setOlder] = useState<TranscriptEntry[]>([]);
+	const checklist = useMemo(() => jobId ? null : createChecklist(change => sessionChecklist(pid, change)), [pid, jobId]);
 	// A held overlay belongs to the actual row snapshot, not just its id.
 	// A current live row lacking an overlay must not inherit one from a page,
 	// while a settled row scrolling out of the live tail may keep its last view.
 	const heldInlineUi = useRef(new WeakMap<TranscriptEntry, readonly AssistantPart[]>());
 	const currentRows = useMemo(() => new Set(entries), [entries]);
-	const overlayFor = (entry: TranscriptEntry) => currentRows.has(entry)
-		? inlineUi?.get(entry.id) : heldInlineUi.current.get(entry);
+	const overlayFor = useMemo(() => (entry: TranscriptEntry) => currentRows.has(entry)
+		? inlineUi?.get(entry.id) : heldInlineUi.current.get(entry), [currentRows, inlineUi]);
 	/* Retention is a merge input, not a second UI state update. The current
 	   frame already owns the render; writing the same rows into state after
 	   paint ran the folds and scroll geometry a second time on every delta. */
 	const retained = useRef<{ scrollKey: string; rows: TranscriptEntry[] } | null>(null);
 	const heldLive = useMemo(() => {
 		const prior = retained.current?.scrollKey === scrollKey ? retained.current.rows : [];
-		const next = new Map(prior.map((entry) => [rowKey(entry), entry]));
+		const certifiedPeerIds = certifiedPeerCycleMemberIds([...prior, ...entries]);
+		const liveKeys = new Set(entries.map((entry) => rowKey(entry)));
+		const next = new Map<string, TranscriptEntry>();
+		// Never resurrect transient live-only rows (`attention="user_action"`
+		// notices or ephemeral nested `eval` sub-calls) once the daemon retires
+		// them from `entries`; while still present in `entries`, preserve their
+		// `prior` Map slot so they stay in chronological order ahead of
+		// subsequent rows (e.g. a mid-run steer or parallel tool call).
+		for (const entry of prior) {
+			const key = rowKey(entry);
+			if (isTransientLiveEntry(entry, certifiedPeerIds) && !liveKeys.has(key)) continue;
+			next.set(key, entry);
+		}
 		for (const entry of entries) next.set(rowKey(entry), entry);
 		return [...next.values()].slice(-2000);
 	}, [entries, scrollKey]);
@@ -1223,14 +1299,73 @@ export function Transcript({
 	const merged = useMemo(() => {
 		/* One ordered list upserted by live/replay-stable row identity. Keep
 		   rows that slide out of the wire frame and all explicit history pages;
-		   trimming either creates a hole or pins the cursor to the same page. */
+		   trimming either creates a hole or pins the cursor to the same page.
+		   Guard against older pre-#5154 daemons that never retired ephemeral
+		   nested `eval` sub-calls: drop any ephemeral nested row (including
+		   stuck `running`/`composing`/`queued` or multi-level nested rows) once
+		   any ancestor outer `eval` call has settled, while preserving
+		   certified `peer_cycle` children. */
+		const certifiedPeerIds = certifiedPeerCycleMemberIds([
+			...older,
+			...heldLive,
+			...entries,
+		]);
+		const settledToolIds = new Set<string>();
+		for (const list of [older, heldLive, entries]) {
+			for (const entry of list) {
+				if (
+					entry.kind === "tool" &&
+					entry.tool_call_id &&
+					entry.tool_state !== "running" &&
+					entry.tool_state !== "composing" &&
+					entry.tool_state !== "queued"
+				) {
+					settledToolIds.add(entry.tool_call_id);
+				}
+			}
+		}
+		const isSettledEphemeralNested = (entry: TranscriptEntry): boolean => {
+			if (!isEphemeralNestedEvalTool(entry, certifiedPeerIds)) return false;
+			let outer = outerEvalCallId(entry.tool_call_id);
+			while (outer !== null) {
+				if (settledToolIds.has(outer)) return true;
+				outer = outerEvalCallId(outer);
+			}
+			return false;
+		};
 		const heldMap = new Map<string, TranscriptEntry>();
 		for (const entry of older) heldMap.set(rowKey(entry), entry);
-		for (const entry of heldLive) heldMap.set(rowKey(entry), entry);
-		for (const entry of pinnedOpener ? entries.slice(1) : entries) heldMap.set(rowKey(entry), entry);
+		for (const entry of heldLive) {
+			if (!isSettledEphemeralNested(entry)) heldMap.set(rowKey(entry), entry);
+		}
+		for (const entry of pinnedOpener ? entries.slice(1) : entries) {
+			if (!isSettledEphemeralNested(entry)) heldMap.set(rowKey(entry), entry);
+		}
 		if (detachedOpener) heldMap.delete(rowKey(detachedOpener));
 		return [...heldMap.values()];
 	}, [older, heldLive, pinnedOpener, entries, detachedOpener]);
+	// Use the very same live-over-history authority as the visible rows. The
+	// reply picker also reaches cards outside the mounted transcript window.
+	const publish = usePublishReplies();
+	useLayoutEffect(() => {
+		if (!publish) return;
+		const cards = new Map<string, ReplyCard>();
+		for (const entry of merged) {
+			if (entry.kind !== "assistant") continue;
+			const overlay = overlayFor(entry);
+			if (!overlay) continue;
+			let slot = 0;
+			for (const part of overlay) {
+				if (part.kind !== "ui") continue;
+				if (part.value.type === "actions" || part.value.type === "preferences") {
+					cards.set(replyKey(entry.id, slot, part.value), part.value);
+				}
+				slot++;
+			}
+		}
+		publish(cards);
+	}, [merged, overlayFor, publish]);
+	useLayoutEffect(() => () => publish?.(new Map()), [publish]);
 	/* Long projections pin the opening user row ahead of a disjoint tail. It is
 	   already retained, but it is not the tail's chronological history cursor;
 	   anchor at the next row so the API can return the missing middle. The
@@ -1403,6 +1538,28 @@ export function Transcript({
 		renderItems.push(item);
 	}
 	const pagedItems = renderItems.slice(-windowSize);
+	const inline = useInlineTodos({
+		entries: merged, todos, scope: scrollKey,
+		complete: !cappedProjection || (!hasMore && !detachedOpener),
+		live: effectiveActiveTurn && !pending.length, blocked: activeBlocked,
+		onPress: button => {
+			const el = scrollRef.current;
+			if (!el) return;
+			pressedHeaderRef.current = {
+				id: button.id, sel: `#${CSS.escape(button.id)}`,
+				top: button.getBoundingClientRect().top - el.getBoundingClientRect().top,
+			};
+			pinnedRef.current = false;
+			// A step owns only its open state; the scroller must still get a
+			// layout pass to hold that pressed row, just like a trace disclosure.
+			setContentResized(n => n + 1);
+		},
+	});
+	// Only a compact working bar follows the live plan. An open rail can
+	// itself contain the newest visible update (including a peer message).
+	const last = pagedItems.at(-1);
+	const beforeBar = last?.kind === "turn" && !openRuns.has(last.segment.key) && !last.segment.focusHeld && (last.segment.active ||
+		(last.segment.turnActive && last.segment.facts.activeTool !== null));
 	/* THE SLOT AND THE SEAM. Rows the reader cannot see sit between the pinned
 	   opener and the oldest MOUNTED row in two shapes: held but outside the window
 	   (`windowHidden`) and not fetched yet (`hasMore`). Both are directly under the
@@ -1706,8 +1863,10 @@ export function Transcript({
 		userPagedRef.current = true;
 		const el = scrollRef.current;
 		if (!el) return;
-		pinnedRef.current =
-			el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+		// One row back in a plan is already deliberate reading. Use the same
+		// subpixel tail tolerance as followScrollTop, not the normal 48px band.
+		const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+		pinnedRef.current = el.querySelector("[data-inline-todos], [data-todo-progress]") ? gap <= 1 : gap < 48;
 		/* Back at the tail by ANY means — a flick, a drag, the chip's own jump,
 		   the keyboard re-pinning — so the way back is no longer needed, and the
 		   content key to measure new arrivals against is the one they are seeing. */
@@ -1765,7 +1924,8 @@ export function Transcript({
 	   reader moved by the rung's height). When the row the reader was nearest
 	   is gone (it was the one the window dropped), the next-nearest surviving
 	   row answers instead; when nothing survives, nothing is written. */
-	type AnchorRow = { id: string; top: number; bottom: number };
+	type AnchorRow = { id: string; top: number; bottom: number; step: boolean };
+	const previousScrollMax = useRef(0);
 	const anchorRows = useRef<AnchorRow[] | null>(null);
 	const prevFollowScrollTop = useRef(0);
 	const prevReserve = useRef(0);
@@ -1797,9 +1957,12 @@ export function Transcript({
 		const shiftRows = (shift: number) => {
 			for (const row of rows) { row.top -= shift; row.bottom -= shift; }
 		};
-		for (const candidate of el.querySelectorAll("[data-completion-anchor]")) {
+		// A reader inside a long plan is anchored to their step, not the
+		// nearest prose outside it when an external update inserts text above.
+		for (const candidate of el.querySelectorAll("[data-completion-anchor], [data-todo-anchor]")) {
 			const rect = candidate.getBoundingClientRect();
-			rows.push({ id: candidate.getAttribute("data-completion-anchor") ?? "", top: rect.top - box.top, bottom: rect.bottom - box.top });
+			const id = candidate.getAttribute("data-completion-anchor") ?? `todo:${candidate.id}`;
+			rows.push({ id, top: rect.top - box.top, bottom: rect.bottom - box.top, step: candidate.hasAttribute("data-todo-anchor") });
 		}
 		const pressed = pressedHeaderRef.current;
 		if (pressed) {
@@ -1837,18 +2000,31 @@ export function Transcript({
 					reserveEdge,
 				});
 				if (next !== null) {
-					el.scrollTop = next;
+					// The working bar can vanish below the plan at the same time
+					// prose lands above it. If holding the step would hit the end,
+					// keep the reader's prior gap instead of re-enabling tail follow.
+					const gap = previousScrollMax.current - scrollTop;
+					el.scrollTop = row.step && !pinnedRef.current && gap > 1 && max - next <= 1
+						? Math.max(0, max - gap) : next;
 					/* The recorded offsets describe the frame the writer just
 					   left: a scroll write moves every row by the same amount. */
-					const shift = next - scrollTop;
-					shiftRows(shift);
+					shiftRows(el.scrollTop - scrollTop);
 				}
 			}
 		}
+		// Holding a disclosure temporarily unpins the tail. A short plan can
+		// expand or settle without a scroll event, leaving a stale jump button
+		// over the answer. Reconcile only at the actual tail, not a line above.
+		if (!pinnedRef.current && (inline.current || inline.receipts.size) && max - el.scrollTop <= 1) {
+			pinnedRef.current = true;
+			pinnedGrowthRef.current = growthSignal;
+			setJumpChip(false);
+		}
 		anchorRows.current = rows;
+		previousScrollMax.current = max;
 		prevFollowScrollTop.current = el.scrollTop;
 		// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, [topInset, older, windowSize, entries, pending, hasMore, loadingOlder, visibleItems, openRuns, contentResized]);
+	}, [topInset, older, windowSize, entries, pending, hasMore, loadingOlder, visibleItems, openRuns, inline.expanded, contentResized]);
 
 	/* The chip's jump: back to the tail, re-engaging the follow exactly as a
 	   flick to the bottom would — the scroller's own `onScroll` then keeps the
@@ -1863,7 +2039,7 @@ export function Transcript({
 		sessionStorage.setItem(`lo-mobile-scroll:${scrollKey}`, String(el.scrollTop));
 	};
 
-	return (<>
+	return (<ChecklistContext.Provider value={checklist}>
 		{/* THE CHIP'S BOX. The scroller is the only child that scrolls; this
 		   wrapper adds no padding and no gap, so the transcript's geometry is
 		   exactly what it was, and the chip floats over the scroller's own
@@ -1957,19 +2133,25 @@ export function Transcript({
 				{slotState !== null ? <HistorySlot state={slotState} onActivate={onSlot} /> : null}
 				{detachedOpener ? <div data-detached-opener="true"><Entry entry={detachedOpener} pid={pid} overlay={overlayFor(detachedOpener)} /></div> : null}
 				{seamOpen ? <SeamLine /> : null}
-				{pagedItems.map((item) => {
+				{/* One flat keyed list keeps the plan and existing work bars mounted
+				    when a new paragraph or a working bar changes their order. */}
+				{pagedItems.flatMap<ReactNode>((item) => {
 					if (item.kind === "quiet") {
-						return <RowBoundary key={item.key}>
+						const quiet = <RowBoundary key={item.key}>
 							<QuietGroupRow group={item.group} partial={headCut && item.group.rowIds[0] === (merged[0] ? rowKey(merged[0]) : undefined)}>
 								{item.group.rowIds.map((id) => {
 									const member = merged.find((entry) => rowKey(entry) === id);
 									return member ? transcriptRow(member, true) : null;
 								})}
 							</QuietGroupRow>
+							{item.group.rowIds.map(id => inline.receipts.get(id))}
 						</RowBoundary>;
+						return item === last && inline.current ? [quiet, inline.current] : quiet;
 					}
-					return <CondensedRows liveTextIds={motion.liveTextIds} key={item.key} items={[item]} pid={pid} supplements={supplements ?? {}}
+					const row = <CondensedRows progress={inline.receipts} liveTextIds={motion.liveTextIds} key={item.key} items={[item]} pid={pid} supplements={supplements ?? {}}
 						supplementLive={(beat) => beatLive(beat, projectionPid ?? pid)} openRuns={openRuns} onToggle={toggleCondensed} overlayFor={overlayFor} activeFallbackElapsedS={activeFallbackElapsedS} pendingSeed={pendingSeed} />;
+					if (item !== last || !inline.current) return row;
+					return beforeBar ? [inline.current, row] : [row, inline.current];
 				})}
 				{showThinkingBar && thinkingClockRef.current ? <PendingTurnBar startedAtMs={thinkingClockRef.current.startMs} stilled={activeBlocked} /> : null}
 				{pagedItems.length === 0 && pending.length === 0 ? emptyContent : null}
@@ -1985,5 +2167,5 @@ export function Transcript({
 			{jumpChip ? <JumpToLatest onJump={jumpToLatest} /> : null}
 		</div>
 		{renderAfterScroller?.(condensed.hasActiveToolGroup)}
-	</>);
+	</ChecklistContext.Provider>);
 }

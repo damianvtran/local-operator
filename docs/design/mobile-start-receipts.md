@@ -61,9 +61,12 @@ Authenticated `GET /api/sessions` and the `sessions` SSE frame carry:
   refused with `400 invalid_start_request` for unknown top-level fields, so a
   later field cannot silently alias an earlier admission.
 - `effort` is an optional birth reasoning level, keyed or not: one of
-  `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (case-insensitive;
-  `null` or blank means "the configured default", exactly as omitting it). Any
-  other value is `400 invalid_start_effort`, before a receipt or a spawn. A
+  `auto`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`
+  (case-insensitive; `null` or blank means "the configured default", exactly as
+  omitting it). Any other value is `400 invalid_start_effort`, before a receipt
+  or a spawn. `auto` is the router sentinel the Radient `auto` route's ladder
+  leads with (its server resolves it, to `max` by default); on a model whose
+  ladder lacks it the session runs the model's own default. A
   level the chosen model's ladder lacks is clamped to its nearest rung by the
   session, as every other birth level is; the configured default the phone
   should display is `GET /api/models` → `default.effort`, and the levels to

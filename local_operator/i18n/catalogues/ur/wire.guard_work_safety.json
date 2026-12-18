@@ -1,0 +1,13 @@
+{
+  "wire.guard_work_safety.choice.no": "نہیں (منظوری درکار؛ خارج کریں)",
+  "wire.guard_work_safety.choice.unknown": "نامعلوم (وقفے شمار نہ کریں)",
+  "wire.guard_work_safety.choice.yes": "ہاں (بغیر پوچھے مجاز)",
+  "wire.guard_work_safety.continue_in_scope.help": "کیا کئی مراحل والا مجاز کام مراحل کے درمیان پوچھے بغیر جاری رہ سکتا ہے۔ صرف مقامی؛ کسی حقیقی روک کو کبھی نہیں ہٹاتا۔",
+  "wire.guard_work_safety.continue_in_scope.label": "دائرے میں کام جاری رکھیں",
+  "wire.guard_work_safety.deploy_autonomous.help": "کیا مجاز تعیناتیاں اور ریلیز پوچھے بغیر آگے بڑھ سکتی ہیں۔ صرف مقامی؛ کسی حقیقی روک کو کبھی نہیں ہٹاتا۔",
+  "wire.guard_work_safety.deploy_autonomous.label": "خودکار تعیناتیاں",
+  "wire.guard_work_safety.merge_autonomous.help": "کیا ریویو اور CI پاس ہونے کے بعد معمول کے PR/MR merge پوچھے بغیر آگے بڑھ سکتے ہیں۔ صرف مقامی؛ کسی حقیقی روک کو کبھی نہیں ہٹاتا۔",
+  "wire.guard_work_safety.merge_autonomous.label": "خودکار PR/MR merge",
+  "wire.guard_work_safety.section.description": "صرف مقامی مستقل طے شدہ اقدار جنہیں Radient Guard منظوری کے غیر ضروری وقفے پہچاننے کے لیے استعمال کرتا ہے۔ یہ کبھی اپ لوڈ نہیں ہوتیں اور نہ ریپوزیٹری فائلیں انہیں ہٹا سکتی ہیں۔",
+  "wire.guard_work_safety.section.title": "Guard کی کام کی حفاظتی پالیسی"
+}

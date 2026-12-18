@@ -1429,9 +1429,7 @@ async def test_an_empty_section_draws_no_header():
                 )
             ]
             return [
-                line.strip()
-                for line in lines
-                if line.strip() in {"Active Sessions", "Previous Sessions"}
+                line.strip() for line in lines if line.strip() in {"Needs you", "Running", "Older"}
             ]
 
     now = 1_700_000_000.0
@@ -1442,9 +1440,9 @@ async def test_an_empty_section_draws_no_header():
         CatalogEntry(SessionRow(f"a{i}", now - 60 * (i + 1), f"Live {i}", live_state="busy"))
         for i in range(3)
     ]
-    assert await headers(only_previous) == ["Previous Sessions"]
-    assert await headers(only_active) == ["Active Sessions"]
-    assert await headers(_mixed_entries()) == ["Active Sessions", "Previous Sessions"]
+    assert await headers(only_previous) == ["Older"]
+    assert await headers(only_active) == ["Running"]
+    assert await headers(_mixed_entries()) == ["Needs you", "Older"]
 
 
 @pytest.mark.asyncio
@@ -1519,7 +1517,7 @@ async def test_the_outer_title_yields_to_section_headers_but_survives_quiet_stat
             ]
 
     populated = await first_lines(lambda sidebar: sidebar.set_entries(_mixed_entries()))
-    assert populated[0] == "Active Sessions"
+    assert populated[0] == "Needs you"
     assert "Sessions" not in populated[:1] or populated[0] != "Sessions"
     # The word appears only inside the two headings, never on its own line.
     assert not any(line == "Sessions" for line in populated)
@@ -1527,7 +1525,7 @@ async def test_the_outer_title_yields_to_section_headers_but_survives_quiet_stat
     # Each heading owns the padding BENEATH it, and the second is separated
     # from the group above: "header, gap, rows" reads as a group starting.
     assert populated[1] == ""
-    previous = populated.index("Previous Sessions")
+    previous = populated.index("Older")
     assert populated[previous - 1] == "", "the second heading collides with the group above"
     assert populated[previous + 1] == "", "the heading does not own its padding"
 
@@ -2057,6 +2055,7 @@ async def test_an_unseen_row_pairs_its_completion_mark_with_completion_words():
             # override this row would draw the wake glyph beside "Unseen …".
             entry = CatalogEntry(
                 SessionRow("u" * 12, now, f"unseen {kind}", live_state="idle", wakes=2),
+                human_token="direct" if kind == "complete" else "",
                 unseen=True,
                 completion_kind=kind,
             )
@@ -2158,6 +2157,7 @@ async def test_an_interrupted_row_draws_its_own_glyph_and_not_the_error_mark():
         for kind in ("complete", "error", "interrupted"):
             entry = CatalogEntry(
                 SessionRow("c" * 12, now, f"idle {kind}", live_state="idle"),
+                human_token="direct" if kind == "complete" else "",
                 unseen=True,
                 completion_kind=kind,
             )
@@ -2236,6 +2236,7 @@ async def test_no_reachable_unseen_row_pairs_a_glyph_with_the_wrong_words():
                             ),
                             unseen=True,
                             completion_kind=kind,
+                            human_token="direct" if kind == "complete" else "",
                         )
                         sidebar.set_entries([entry])
                         if sidebar._timer is not None:
@@ -3303,7 +3304,17 @@ def _section_of_line(lines: list[str], needle: str) -> str:
     Reads the rendered frame rather than ``_display_rows`` so the assertion is
     about what the user sees, which is the thing the sectioning rule is about.
     """
-    headings = {"★ Pinned", "Active Sessions", "Previous Sessions", "⌥ Subagent Runs"}
+    headings = {
+        "Needs you",
+        "★ Pinned",
+        "Unread",
+        "Running",
+        "Today",
+        "Yesterday",
+        "This week",
+        "Older",
+        "⌥ Subagent Runs",
+    }
     current = ""
     for line in lines:
         stripped = line.strip()
@@ -3419,10 +3430,10 @@ async def test_a_pinned_row_leaves_its_old_section():
         sidebar = await _sidebar_with(pilot, app, entries, pins=("pinme",))
         lines = sidebar.render().plain.splitlines()
         assert _section_of_line(lines, "Session pinme") == "★ Pinned"
-        assert _section_of_line(lines, "Session keep") == "Active Sessions"
-        # The lift is display-only: the ranked tuple is untouched, because
-        # `action_move` and `_switch_session_from` both index it.
-        assert [entry.id for entry in sidebar.entries] == ["keep", "pinme", "old"]
+        assert _section_of_line(lines, "Session keep") == "Running"
+        # The axis and keyboard order reflect the lift, the picker ranking doesn't.
+        assert [entry.id for entry in sidebar.entries] == ["pinme", "keep", "old"]
+        assert [entry.id for entry in rank_entries(entries)] == ["keep", "pinme", "old"]
 
 
 @pytest.mark.asyncio
@@ -3460,7 +3471,7 @@ async def test_a_subagent_row_never_lands_in_active():
         sidebar = await _sidebar_with(pilot, app, entries, show_subagents=True)
         lines = sidebar.render().plain.splitlines()
         assert _section_of_line(lines, "audit") == "⌥ Subagent Runs"
-        assert _section_of_line(lines, "Session mine") == "Active Sessions"
+        assert _section_of_line(lines, "Session mine") == "Running"
 
 
 @pytest.mark.asyncio
@@ -3486,11 +3497,8 @@ async def test_the_four_sections_are_contiguous():
         rows = sidebar._display_rows()
         sections = [sidebar._section_of(entry) for _kind, entry in rows if entry is not None]
         assert sections == sorted(sections), f"sections interleaved: {sections}"
-        # Every section present, each appearing as ONE run. `[0, 1, 2, 4]` and not
-        # `[0, 1, 2, 3]`: rank 3 is the PEER tier's, which a device with no peers
-        # never paints — the ranks are an order, so the tier below the new axis
-        # moved rather than sharing its number (`session_sidebar._section_of`).
-        assert [key for key, _ in itertools.groupby(sections)] == [0, 1, 2, 4]
+        # Pinned, running, today and subagents each form exactly one run.
+        assert [key for key, _ in itertools.groupby(sections)] == [1, 3, 4, 8]
         # Stable within a section: pin1 ranked before pin2 and stays there.
         pinned = [
             entry.id for _k, entry in rows if entry is not None and entry.id.startswith("pin")
@@ -4031,7 +4039,11 @@ async def test_a_pinned_row_keeps_its_urgency_glyph():
         now = time.time()
         entry = CatalogEntry(SessionRow("needsyou", now, "Needs you", pending="approval"))
         sidebar = await _sidebar_with(pilot, app, [entry], pins=("needsyou",))
-        row = next(line for line in sidebar.render().plain.splitlines() if "Needs you" in line)
+        row = next(
+            line
+            for line in sidebar.render().plain.splitlines()
+            if "Needs you" in line and line.strip() != "Needs you"
+        )
         expected, _ink = row_state_mark(entry.row, sidebar._frame)
         assert expected == "!", "fixture must be a needs-you row"
         assert row[_ROW_MARK_COLUMN] == "!", f"the urgency glyph left its column: {row!r}"
@@ -4516,7 +4528,7 @@ async def test_remote_rows_scroll_out_of_the_top_not_the_middle():
         await pilot.pause()
         entries = _scroll_catalog()
         sidebar = await _sidebar_with(pilot, app, entries)
-        ranks = [sidebar._axis_key(entry)[0] for entry in sidebar.entries]
+        ranks = [sidebar._section_of(entry) for entry in sidebar.entries]
         assert ranks == sorted(ranks), f"the scroll axis is not grouped: {ranks}"
         # The REMOTE rows are ORDINARY rows now (the peer axis retired): this
         # fixture's remote rows are cold, so they rank with `previous` and
@@ -4524,10 +4536,13 @@ async def test_remote_rows_scroll_out_of_the_top_not_the_middle():
         # operator described when he filed the report ("... among previous
         # sessions"), and now the list the frame paints.
         peer_ranks = {
-            sidebar._axis_key(entry)[0] for entry in sidebar.entries if entry.row.is_remote
+            sidebar._section_of(entry) for entry in sidebar.entries if entry.row.is_remote
         }
-        assert peer_ranks == {2}, f"remote rows left the previous axis: {peer_ranks}"
-        assert sidebar._axis_key(sidebar.entries[-1])[0] == 4, "the axis does not end at subagents"
+        assert peer_ranks and peer_ranks <= {
+            4,
+            5,
+        }, f"remote rows left the local date axis: {peer_ranks}"
+        assert sidebar._section_of(sidebar.entries[-1]) == 8, "the axis does not end at subagents"
 
         previous_display = [
             entry.id for _kind, entry in sidebar._display_rows() if entry is not None
@@ -5169,7 +5184,12 @@ async def test_a_flip_that_lands_mid_poll_is_served_when_the_poll_completes(monk
     reads: list[bool] = []
 
     def parked_load(
-        root, *, include_subagents=False, include_temporary=False, pinned_hidden_ids=()
+        root,
+        *,
+        include_subagents=False,
+        include_temporary=False,
+        pinned_hidden_ids=(),
+        pinned_off_page=(),
     ):
         reads.append(include_subagents)
         entered.set()
@@ -5761,13 +5781,13 @@ async def test_the_ask_mark_paints_the_derived_ink():
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause()
-        sidebar = await _sidebar_with(pilot, app, [_plain("a", active=True)])
+        sidebar = await _sidebar_with(pilot, app, [_plain("a")])
         sidebar.set_asking({"a": 2})
         await pilot.pause()
         entry = sidebar.entries[0]
         from local_operator.tui.widgets.ask_queue import ASK_MARKER
 
-        assert sidebar._asking_mark(entry) == (ASK_MARKER, "chip-live")
+        assert sidebar._asking_mark(entry) == (ASK_MARKER, "chip-warning")
 
 
 def test_sidebar_footer_bindings_do_not_shadow_app_bindings() -> None:
@@ -5996,11 +6016,12 @@ async def test_background_work_outranks_an_unread_completion_mark_in_the_sidebar
         sidebar.set_open(True)
         sidebar.entries = (working,)
         await pilot.pause()
-        assert sidebar._section_of(working) == 1
+        assert sidebar._section_of(working) == 3
         assert DELEGATING_MARKER in sidebar.render().plain
         finished = CatalogEntry(
             working.row._replace(subagents_running=0),
             unseen=True,
+            human_token="direct",
             completion_kind="complete",
         )
         sidebar.entries = (finished,)
@@ -6045,6 +6066,7 @@ async def test_background_work_on_an_attached_unread_parent_paints_the_work_mark
         finished = CatalogEntry(
             working.row._replace(subagents_running=0),
             unseen=True,
+            human_token="direct",
             completion_kind="complete",
         )
         sidebar.entries = (finished,)
@@ -6146,3 +6168,513 @@ async def test_the_paged_footer_head_substitutes_the_lead_exactly_once() -> None
         swapped = sidebar.render().plain.splitlines()[-1]
         assert "ctrl+b focus" in swapped, swapped
         assert "f9 focus" not in swapped, swapped
+
+
+def test_sidebar_calendar_priority_and_independent_facts():
+    from datetime import date, datetime
+    from datetime import time as clock
+    from datetime import timedelta
+
+    from local_operator.session.catalog import entry_for
+
+    now = datetime.combine(date.today(), clock(12))
+
+    def row(sid, days=0, *, human=0, **fields):
+        stamp = (now - timedelta(days=days)).timestamp()
+        return entry_for(
+            SessionRow(sid, stamp, sid, **fields),
+            {
+                "unseen": True,
+                "completion_token": "cron",
+                "kind": "complete",
+                "human_unread": (
+                    {"completion_token": "human", "at_ms": human, "anchor_id": "reply"}
+                    if human
+                    else None
+                ),
+            },
+        )
+
+    sidebar = SessionSidebar()
+    sidebar.set_pins(["pin2", "pin1"])
+    sidebar.set_asking({"asks": 3, "pin1": 1})
+    sidebar.set_attention_times({"asks": 150}, {"notify": 200})
+    entries = [
+        row("pin1"),
+        row("pin2", 30, human=5, live_state="busy"),
+        row("today", live_state="idle"),
+        row("yesterday", 1),
+        row("week", 6),
+        row("older", 7),
+        row("busy", human=90, live_state="busy"),
+        row("gate", pending="approval"),
+        row("child", jobs_running=1),
+        row("notify", 20),
+        row("asks", 14, pending="ask", pending_queued=True),
+        row("reply", human=100),
+        row("second", 20, human=300),
+    ]
+    sidebar.set_entries(entries)
+    assert [e.id for e in sidebar.entries] == [
+        "gate",
+        "asks",
+        "pin1",
+        "pin2",
+        "second",
+        "notify",
+        "reply",
+        "busy",
+        "child",
+        "today",
+        "yesterday",
+        "week",
+        "older",
+    ]
+    assert [name for name, e in sidebar._display_rows() if name.startswith("header:")] == [
+        "header:needs_you",
+        "header:pinned",
+        "header:unread",
+        "header:running",
+        "header:today",
+        "header:yesterday",
+        "header:week",
+        "header:older",
+    ]
+    sidebar.set_entries([*entries[:-1], row("second", 0, human=300)])
+    assert [e.id for e in sidebar.entries[:3]] == ["gate", "asks", "pin1"]
+    assert [e.id for e in sidebar.entries[4:7]] == ["second", "notify", "reply"]
+    sidebar.set_asking({})
+    # Clearing asks drops pin1 back into Pinned and settles asks into Older.
+    assert sidebar._section_key(next(e for e in sidebar.entries if e.id == "pin1"))[1] == "pinned"
+    settled = next(e for e in sidebar.entries if e.id == "asks")
+    assert sidebar._section_key(settled)[1] == "older"
+    assert sidebar._asking_mark(settled) is None
+
+
+@pytest.mark.asyncio
+async def test_open_asks_move_running_rows_without_changing_the_work_or_reply_marks():
+    from local_operator.tui.terminal_title import SPINNER_FRAMES
+    from local_operator.tui.widgets.ask_queue import ASK_MARKER
+
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(110, 35)) as pilot:
+        await pilot.pause()
+        busy = _plain("busy", active=True, name="Working")
+        gate = CatalogEntry(SessionRow("gate", 1, "Decision", pending="approval"))
+        reply = replace(_plain("reply", name="New reply"), human_token="direct", human_at_ms=900)
+        sidebar = await _sidebar_with(pilot, app, [busy, reply, gate])
+        sidebar.set_attention_times({"busy": 200, "gate": 300}, {})
+
+        for count in (0, 2, 1, 0):
+            sidebar.set_asking({"busy": count, "gate": 1})
+            lines = sidebar.render().plain.splitlines()
+            expected = ["gate", "busy", "reply"] if count else ["gate", "reply", "busy"]
+            assert [e.id for e in sidebar.entries] == expected
+            assert _section_of_line(lines, "Working") == ("Needs you" if count else "Running")
+            assert _section_of_line(lines, "Decision") == "Needs you"
+            assert _section_of_line(lines, "New reply") == "Unread"
+            working = next(line for line in lines if "Working" in line)
+            assert working[_ROW_MARK_COLUMN] in SPINNER_FRAMES
+            if count:
+                assert f"{count}{ASK_MARKER}" in working
+            else:
+                assert ASK_MARKER not in working
+            assert any("! Decision" in line for line in lines)
+            assert any("New reply •" in line for line in lines)
+
+
+@pytest.mark.asyncio
+async def test_ambient_success_never_paints_a_tick_or_displaces_a_retained_failure():
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(100, 35)) as pilot:
+        await pilot.pause()
+        now = time.time()
+        ambient = CatalogEntry(
+            SessionRow("auto", now, "Ambient"), unseen=True, completion_kind="complete"
+        )
+        error = CatalogEntry(
+            SessionRow("failed", now, "Direct failure"),
+            unseen=True,
+            completion_kind="complete",
+            human_kind="error",
+            human_token="retained",
+            human_at_ms=100,
+        )
+        busy = CatalogEntry(
+            SessionRow("busy", now, "Busy", live_state="busy"),
+            unseen=True,
+            completion_kind="complete",
+            human_kind="error",
+            human_token="retained",
+            human_at_ms=100,
+        )
+        sidebar = await _sidebar_with(pilot, app, [ambient, error, busy], pins=("auto",))
+        lines = sidebar.render().plain.splitlines()
+        assert "✓" not in "".join(lines)
+        assert "•" not in next(line for line in lines if "Ambient" in line)
+        assert "✗" in next(line for line in lines if "Direct failure" in line)
+        assert "•" in next(line for line in lines if "Busy" in line)
+        assert "Unseen error" in (sidebar._describe(error) or "")
+        assert "Unseen completion" not in (sidebar._describe(ambient) or "")
+
+
+@pytest.mark.asyncio
+async def test_needs_you_four_lanes_pinned_elevation_and_marks():
+    """All four Needs-you lanes order by (lane, -event_ms, id), elevate pinned rows
+    while keeping `★` in Col 0-1, keep passive unread pinned rows in Pinned,
+    and render `▴` (Col 4 or trailing when busy) in `chip-warning`."""
+    from local_operator.tui.terminal_title import SPINNER_FRAMES
+    from local_operator.tui.widgets.ask_queue import ASK_MARKER
+    from local_operator.tui.widgets.session_picker import (
+        HIGH_NOTIFY_MARKER,
+        WEDGED_MARKER,
+    )
+
+    assert cell_len(HIGH_NOTIFY_MARKER) == 1
+
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(100, 35)) as pilot:
+        await pilot.pause()
+        now = time.time()
+        gate = CatalogEntry(SessionRow("gate1", now - 600, "Gate row", pending="approval"))
+        ask_pinned = CatalogEntry(SessionRow("askpin", now - 500, "Pinned ask"))
+        urgent_idle = CatalogEntry(SessionRow("urg1", now - 400, "Urgent idle"))
+        urgent_busy = CatalogEntry(SessionRow("urg2", now - 300, "Urgent busy", live_state="busy"))
+        wedged = CatalogEntry(SessionRow("wedg1", now - 200, "Wedged row", live_state="wedged"))
+        err_row = CatalogEntry(
+            SessionRow("err1", now - 100, "Error row"),
+            unseen=True,
+            completion_kind="error",
+            human_token="tok-err",
+            human_kind="error",
+            human_at_ms=500,
+        )
+        pinned_passive = CatalogEntry(
+            SessionRow("pinpass", now - 50, "Pinned passive"),
+            unseen=True,
+            completion_kind="complete",
+            human_token="tok-ok",
+            human_kind="complete",
+            human_at_ms=600,
+        )
+        passive_unread = CatalogEntry(
+            SessionRow("unr1", now - 40, "Passive reply"),
+            unseen=True,
+            completion_kind="complete",
+            human_token="tok-u",
+            human_kind="complete",
+            human_at_ms=700,
+        )
+        sidebar = await _sidebar_with(
+            pilot,
+            app,
+            [
+                passive_unread,
+                pinned_passive,
+                err_row,
+                wedged,
+                urgent_busy,
+                urgent_idle,
+                ask_pinned,
+                gate,
+            ],
+            pins=("askpin", "pinpass"),
+        )
+        sidebar.set_asking({"askpin": 2})
+        sidebar.set_attention_times(
+            {"askpin": 400},
+            {"urg1": 900, "urg2": 800},
+            {"urg1": 900, "urg2": 800},
+        )
+        await pilot.pause()
+
+        # Order: Lane 0 (gate1), Lane 1 (askpin), Lane 2 (urg1 @ 900, urg2 @ 800),
+        # Lane 3 (err1), then Pinned (pinpass), Unread (unr1), Running (wedg1).
+        ids = [e.id for e in sidebar.entries]
+        assert ids == ["gate1", "askpin", "urg1", "urg2", "err1", "pinpass", "unr1", "wedg1"]
+
+        rendered = sidebar.render()
+        lines = rendered.plain.splitlines()
+        assert lines[0].strip() == "Needs you"
+        # `Needs you` heading uses the same muted style as other section headers (no count).
+        from local_operator.tui import theme as theme_mod
+
+        first_line_spans = [
+            span for span in rendered.spans if span.start < len(lines[0]) and span.end > 0
+        ]
+        assert first_line_spans
+        assert all(span.style == theme_mod.semantic_color("muted") for span in first_line_spans)
+        assert _section_of_line(lines, "Gate row") == "Needs you"
+        assert _section_of_line(lines, "Pinned ask") == "Needs you"
+        assert _section_of_line(lines, "Urgent idle") == "Needs you"
+        assert _section_of_line(lines, "Urgent busy") == "Needs you"
+        assert _section_of_line(lines, "Error row") == "Needs you"
+        assert _section_of_line(lines, "Pinned passive") == "★ Pinned"
+        assert _section_of_line(lines, "Passive reply") == "Unread"
+        assert _section_of_line(lines, "Wedged row") == "Running"
+        wedged_line = next(line for line in lines if "Wedged row" in line)
+        assert wedged_line[_ROW_MARK_COLUMN] == WEDGED_MARKER
+
+        # Elevated pinned row keeps ★ in Col 0 and `?2` in Needs you.
+        pin_ask_line = next(line for line in lines if "Pinned ask" in line)
+        assert pin_ask_line[0] == PIN_MARK
+        assert pin_ask_line[_ROW_MARK_COLUMN] == ASK_MARKER
+        # Idle urgent row places ▴ in Col 4; busy urgent row keeps spinner in Col 4 + trailing ▴.
+        urg_idle_line = next(line for line in lines if "Urgent idle" in line)
+        assert urg_idle_line[_ROW_MARK_COLUMN] == HIGH_NOTIFY_MARKER
+        urg_busy_line = next(line for line in lines if "Urgent busy" in line)
+        assert urg_busy_line[_ROW_MARK_COLUMN] in SPINNER_FRAMES
+        assert f" {HIGH_NOTIFY_MARKER}" in urg_busy_line
+
+        # Clearing ask drops askpin back to ★ Pinned.
+        sidebar.set_asking({})
+        await pilot.pause()
+        lines_after = sidebar.render().plain.splitlines()
+        assert lines_after[0].strip() == "Needs you"
+        assert _section_of_line(lines_after, "Pinned ask") == "★ Pinned"
+
+
+@pytest.mark.asyncio
+async def test_needs_you_header_narrow_truncation_and_age_shedding_and_pinned_overflow():
+    """Needs-you heading truncates cleanly on narrow widths without a count,
+    drops age before shedding Needs-you marks when `title_width < 10`, and
+    places pinned overflow directly after Pinned (`_RANK_PINNED = 1`), never
+    under Needs you."""
+    from local_operator.tui.widgets.session_picker import HIGH_NOTIFY_MARKER
+
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    # Height=18 lets Needs you + some Pinned rows fit while overflowing remaining pins.
+    async with app.run_test(size=(80, 18)) as pilot:
+        await pilot.pause()
+        now = time.time()
+        entries = [
+            CatalogEntry(
+                SessionRow("gate0", now - 120, "Very long urgent title", live_state="busy")
+            ),
+            *(CatalogEntry(SessionRow(f"p{i}", now - 300 - i, f"Pinned {i}")) for i in range(10)),
+        ]
+        sidebar = await _sidebar_with(pilot, app, entries, pins=[f"p{i}" for i in range(10)])
+        sidebar.set_attention_times({}, {"gate0": 1000}, {"gate0": 1000})
+        await pilot.pause()
+
+        # Pinned overflow note sits AFTER pinned entries, never inside Needs you.
+        display = sidebar._display_rows()
+        overflow_idx = next(
+            i for i, (kind, _e) in enumerate(display) if kind == "note:pinned-overflow"
+        )
+        pinned_header_idx = next(
+            i for i, (kind, _e) in enumerate(display) if kind == "header:pinned"
+        )
+        assert overflow_idx > pinned_header_idx
+
+        # Narrow width (6 cols): Needs-you heading truncates cleanly with `…` (no count);
+        # at width=28 age would normally render, but title_width < 10 drops age on Needs you.
+        from textual.geometry import Size
+
+        with patch.object(SessionSidebar, "size", property(lambda _self: Size(6, 18))):
+            narrow_lines = sidebar.render().plain.splitlines()
+        assert narrow_lines[0].startswith("Needs"), repr(narrow_lines[0])
+        assert "…" in narrow_lines[0], repr(narrow_lines[0])
+        assert "·" not in narrow_lines[0], repr(narrow_lines[0])
+        assert cell_len(narrow_lines[0]) == 6
+
+        sidebar.set_asking({"gate0": 2})
+        with patch.object(SessionSidebar, "size", property(lambda _self: Size(28, 18))):
+            tight_lines = sidebar.render().plain.splitlines()
+        row = next(line for line in tight_lines if "Very" in line)
+        assert HIGH_NOTIFY_MARKER in row
+        assert "2?" in row
+        assert "2m" not in row, repr(row)
+
+
+@pytest.mark.asyncio
+async def test_unreachable_remote_rows_stay_out_of_needs_you_while_reachable_elevate():
+    """Unreachable remote rows cannot be acted on and stay out of `Needs you`
+    (matching Mobile Web `session-sections.ts`), while reachable remote rows
+    with blocking gates or queued asks still elevate."""
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        now = time.time()
+        dead_gate = CatalogEntry(
+            SessionRow(
+                "r-dead-gate",
+                now - 100,
+                "Dead remote gate",
+                pending="approval",
+                locality="remote",
+                owner_device="dev-a",
+                owner_device_name="mac-a",
+                reachable=False,
+            )
+        )
+        dead_ask = CatalogEntry(
+            SessionRow(
+                "r-dead-ask",
+                now - 90,
+                "Dead remote ask",
+                pending_queued=True,
+                locality="remote",
+                owner_device="dev-a",
+                owner_device_name="mac-a",
+                reachable=False,
+            )
+        )
+        dead_wedged = CatalogEntry(
+            SessionRow(
+                "r-dead-wedged",
+                now - 80,
+                "Dead remote wedged",
+                live_state="wedged",
+                locality="remote",
+                owner_device="dev-a",
+                owner_device_name="mac-a",
+                reachable=False,
+            )
+        )
+        live_gate = CatalogEntry(
+            SessionRow(
+                "r-live-gate",
+                now - 70,
+                "Live remote gate",
+                pending="approval",
+                locality="remote",
+                owner_device="dev-b",
+                owner_device_name="mac-b",
+                reachable=True,
+            )
+        )
+        live_ask = CatalogEntry(
+            SessionRow(
+                "r-live-ask",
+                now - 60,
+                "Live remote ask",
+                pending_queued=True,
+                locality="remote",
+                owner_device="dev-b",
+                owner_device_name="mac-b",
+                reachable=True,
+            )
+        )
+        sidebar = await _sidebar_with(
+            pilot,
+            app,
+            [dead_gate, dead_ask, dead_wedged, live_gate, live_ask],
+        )
+        await pilot.pause()
+
+        lines = sidebar.render().plain.splitlines()
+        assert lines[0].strip() == "Needs you"
+        assert _section_of_line(lines, "Live remote gate") == "Needs you"
+        assert _section_of_line(lines, "Live remote ask") == "Needs you"
+        assert _section_of_line(lines, "Dead remote gate") != "Needs you"
+        assert _section_of_line(lines, "Dead remote ask") != "Needs you"
+        assert _section_of_line(lines, "Dead remote wedged") != "Needs you"
+
+
+@pytest.mark.asyncio
+async def test_needs_you_pushing_all_pinned_off_page_inserts_blank_above_pinned_overflow():
+    """When `Needs you` fills the page and pushes all `★ Pinned` rows off-page,
+    a blank separator sits between the last `Needs you` row and
+    `note:pinned-overflow`, and height accounting never clips the footer."""
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(80, 16)) as pilot:
+        await pilot.pause()
+        now = time.time()
+        entries = [
+            *(
+                CatalogEntry(SessionRow(f"g{i}", now - 100 - i, f"Gate {i}", pending="approval"))
+                for i in range(8)
+            ),
+            *(CatalogEntry(SessionRow(f"p{i}", now - 300 - i, f"Pinned {i}")) for i in range(3)),
+        ]
+        sidebar = await _sidebar_with(pilot, app, entries, pins=["p0", "p1", "p2"])
+        await pilot.pause()
+
+        display = sidebar._display_rows()
+        assert not any(kind == "header:pinned" for kind, _e in display)
+        overflow_idx = next(
+            i for i, (kind, _e) in enumerate(display) if kind == "note:pinned-overflow"
+        )
+        assert overflow_idx >= 2
+        assert display[overflow_idx - 1][0] == "blank"
+        assert display[overflow_idx - 2][0] == "entry"
+
+        rendered_lines = sidebar.render().plain.splitlines()
+        assert len(rendered_lines) <= sidebar.size.height
+        assert "+3 more pinned" in rendered_lines[-2] or any(
+            "+3 more pinned" in line for line in rendered_lines
+        )
+
+
+@pytest.mark.asyncio
+async def test_wedged_sessions_stay_in_running_or_pinned_not_needs_you():
+    """Wedged runtimes (stale health check) stay in `Running` (unpinned) or
+    `★ Pinned` (pinned) with their `≈` mark even with a stale unread error or
+    stale pending gate, while an independent open queued ask still enters
+    `Needs you` Lane 1."""
+    from local_operator.tui.widgets.session_picker import WEDGED_MARKER
+
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(100, 35)) as pilot:
+        await pilot.pause()
+        now = time.time()
+        unpinned_wedged = CatalogEntry(
+            SessionRow("w-run", now - 400, "Unpinned wedged", live_state="wedged")
+        )
+        pinned_wedged = CatalogEntry(
+            SessionRow("w-pin", now - 300, "Pinned wedged", live_state="wedged")
+        )
+        wedged_err = CatalogEntry(
+            SessionRow("w-err", now - 200, "Wedged with error", live_state="wedged"),
+            unseen=True,
+            completion_kind="error",
+            human_token="tok-w-err",
+            human_kind="error",
+            human_at_ms=900,
+        )
+        wedged_gate = CatalogEntry(
+            SessionRow(
+                "w-gate",
+                now - 150,
+                "Wedged with gate",
+                live_state="wedged",
+                pending="approval",
+            )
+        )
+        wedged_ask = CatalogEntry(
+            SessionRow("w-ask", now - 100, "Wedged with ask", live_state="wedged")
+        )
+        sidebar = await _sidebar_with(
+            pilot,
+            app,
+            [unpinned_wedged, pinned_wedged, wedged_err, wedged_gate, wedged_ask],
+            pins=("w-pin",),
+        )
+        sidebar.set_asking({"w-ask": 2})
+        sidebar.set_attention_times({"w-ask": 500}, {}, {})
+        await pilot.pause()
+
+        lines = sidebar.render().plain.splitlines()
+        assert lines[0].strip() == "Needs you"
+        assert _section_of_line(lines, "Wedged with ask") == "Needs you"
+        assert _section_of_line(lines, "Pinned wedged") == "★ Pinned"
+        assert _section_of_line(lines, "Unpinned wedged") == "Running"
+        assert _section_of_line(lines, "Wedged with error") == "Running"
+        assert _section_of_line(lines, "Wedged with gate") == "Running"
+
+        assert sidebar._needs_you_lane(unpinned_wedged) is None
+        assert sidebar._needs_you_lane(pinned_wedged) is None
+        assert sidebar._needs_you_lane(wedged_err) is None
+        assert sidebar._needs_you_lane(wedged_gate) is None
+        assert sidebar._needs_you_lane(wedged_ask) == 1
+
+        # All wedged rows preserve their `≈` mark; pinned wedged keeps `★`.
+        for title in ("Unpinned wedged", "Pinned wedged", "Wedged with error", "Wedged with gate"):
+            line = next(row for row in lines if title in row)
+            assert line[_ROW_MARK_COLUMN] == WEDGED_MARKER, repr(line)
+        pin_line = next(row for row in lines if "Pinned wedged" in row)
+        assert pin_line[0] == PIN_MARK
+        ask_line = next(row for row in lines if "Wedged with ask" in row)
+        assert ask_line[_ROW_MARK_COLUMN] == WEDGED_MARKER
+        assert "2?" in ask_line

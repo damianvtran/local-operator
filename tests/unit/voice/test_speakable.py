@@ -356,12 +356,37 @@ def test_the_selected_paragraph_is_cleaned_like_any_other_text() -> None:
     assert spoken.text == "Done, see link and run it."
 
 
-def test_a_long_summary_is_cut_by_the_cap_and_says_so() -> None:
+def test_a_long_summary_is_read_whole_even_over_max_chars() -> None:
+    """Ben, 2026-12-17: the summary should be fully read — it is the point of it.
+
+    The reply fallback keeps ``max_chars``; the selected ``Spoken:`` paragraph
+    has its own ceiling (``MAX_MAX_SPOKEN_CHARS``), so a 200-char cap sized for
+    the reply no longer clips a longer summary.
+    """
     summary = " ".join(f"Sentence {n} is here." for n in range(80))
     spoken = sp.speakable(f"Short reply.\n\nSpoken: {summary}", max_chars=200)
-    assert spoken.source == "summary" and spoken.truncated is True
-    assert len(spoken.text) <= 200 and spoken.text.endswith(sp.TRUNCATION_TAIL)
+    assert spoken.source == "summary" and spoken.truncated is False
+    assert spoken.text == summary and len(spoken.text) > 200
+    assert sp.TRUNCATION_TAIL not in spoken.text
     assert "Short reply" not in spoken.text
+
+
+def test_the_reply_fallback_keeps_the_configured_cap() -> None:
+    """The setting still guards the whole-reply path (no usable summary)."""
+    long_reply = "Another fairly ordinary sentence here. " * 60
+    spoken = sp.speakable(long_reply, max_chars=300)
+    assert spoken.source == "reply" and spoken.truncated is True
+    assert len(spoken.text) <= 300 and spoken.text.endswith(sp.TRUNCATION_TAIL)
+
+
+def test_a_runaway_summary_stops_at_the_summary_ceiling() -> None:
+    """Only a runaway paragraph reaches the ceiling; the tail says so."""
+    huge = " ".join(f"Sentence {n} is here." for n in range(2000))
+    assert len(huge) > sp.MAX_MAX_SPOKEN_CHARS
+    spoken = sp.speakable(f"Short.\n\nSpoken: {huge}", max_chars=200)
+    assert spoken.source == "summary" and spoken.truncated is True
+    assert len(spoken.text) <= sp.MAX_MAX_SPOKEN_CHARS
+    assert spoken.text.endswith(sp.TRUNCATION_TAIL)
 
 
 def test_summary_false_never_selects() -> None:

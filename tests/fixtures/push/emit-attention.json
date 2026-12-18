@@ -28,7 +28,8 @@
   "absent_fields": [
     "alert",
     "sound",
-    "sound_custom"
+    "sound_custom",
+    "urgency"
   ],
   "payload_version": 1,
   "report_block_required": {

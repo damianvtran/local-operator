@@ -1,0 +1,5 @@
+{
+  "cli.heavy_runner.leftovers_stopped": "đã dừng tiến trình còn sót: các tiến trình mà lệnh để lại vẫn còn chạy {grace} giây sau khi lệnh kết thúc, nên đã được gửi SIGTERM (rồi SIGKILL) và khe được giải phóng khi chúng đã dừng hẳn",
+  "cli.heavy_runner.holder_subagent": "{who} (tác nhân con của phiên {owner})",
+  "cli.heavy_runner.holder_subagent_labelled": "{who} (tác nhân con “{label}” của phiên {owner})"
+}

@@ -97,6 +97,27 @@ def msg(code: str, **params: Any) -> Msg:
     return Msg(code=code, params=params)
 
 
+def localize_notice_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Re-render a notice on the wire without changing its keys or stored fallback text."""
+    code = payload.get("code")
+    if payload.get("type") != "notice" or not isinstance(code, str) or not code:
+        return payload
+    try:
+        from .text import active_locale
+
+        params = payload.get("params")
+        rendered = render_record(
+            code, params if isinstance(params, dict) else {}, locale=active_locale()
+        )
+    except Exception:  # noqa: BLE001 — copy is never a reason to drop an event
+        _logger.debug("notice re-render failed; keeping the English text", exc_info=True)
+        return payload
+    # Unknown keys render as the key itself; preserve the producer's sentence.
+    if rendered.text and rendered.text != code:
+        payload["text"] = rendered.text
+    return payload
+
+
 def render_resolved(message: Msg) -> str:
     """``message`` as plain text in the language the config resolves RIGHT NOW.
 

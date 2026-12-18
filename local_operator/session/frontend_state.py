@@ -79,7 +79,7 @@ from local_operator.harness.types import (
 from local_operator.mcp.grants import GRANT_SUBCOMMANDS as _GRANT_SUBCOMMANDS
 from local_operator.model.costs import (
     carry_floor,
-    cost_summary_by_basis,
+    cost_summary_by_funding,
     job_subtree_cost,
     turn_cost,
 )
@@ -94,6 +94,7 @@ from local_operator.session.runtime.types import RUNNING_SUBAGENT_STATUSES
 from local_operator.session.spend import (
     SessionSpend,
     has_reported_tokens,
+    owns_total,
     serving_identity,
     usage_prices_known,
 )
@@ -724,8 +725,8 @@ def _folded_components(components: Sequence[Any]) -> list[Any]:
         _usage_field,
     )
 
-    folded: dict[tuple[str, str, str, str | None, bool, str | None], Any] = {}
-    order: list[tuple[str, str, str, str | None, bool, str | None]] = []
+    folded: dict[tuple[str, str, str, str | None, str | None, bool, str | None], Any] = {}
+    order: list[tuple[str, str, str, str | None, str | None, bool, str | None]] = []
     passthrough: list[Any] = []
     for raw_component in components:
         provider = str(getattr(raw_component, "provider", "") or "")
@@ -790,6 +791,7 @@ def _folded_components(components: Sequence[Any]) -> list[Any]:
             model_id,
             mode,
             getattr(component, "billing_basis", None),
+            getattr(component, "funding", None),
             component.openai_long_context,
             component.openai_service_tier,
         )
@@ -811,6 +813,9 @@ def _folded_components(components: Sequence[Any]) -> list[Any]:
                     existing.cache_write_1h_tokens + component.cache_write_1h_tokens
                 ),
                 "reasoning_tokens": existing.reasoning_tokens + component.reasoning_tokens,
+                "reasoning_tokens_reported": bool(
+                    existing.reasoning_tokens_reported and component.reasoning_tokens_reported
+                ),
                 "usd_cost": (
                     None
                     if existing.usd_cost is None
@@ -1074,7 +1079,35 @@ def _live_model_updates(
     return updates
 
 
-def _inherited_identity_fixups(state: Any, session_id: str) -> dict[str, Any]:
+def _fresh_usage() -> dict[str, Any]:
+    """Reset the whole accounting snapshot, not the conversation's occupancy.
+
+    In particular a last receipt or child ledger can re-seed a cleared scalar
+    on refresh. A copied live timer must not run until the fork's first end.
+    """
+    return {
+        "last_usage": None,
+        "usage_components": [],
+        "cumulative_parent_cost": None,
+        "cost_knowledge": CostKnowledge.UNKNOWN,
+        "child_costs": {},
+        "subagent_cost": None,
+        "subagent_cost_knowledge": None,
+        "subagent_basis_micro": None,
+        "subagent_funding_micro": None,
+        "spend_channels": None,
+        "active_duration_s": 0.0,
+        "current_turn_accrued_cost": 0.0,
+        "activity_started_at": None,
+        "activity_phase": "",
+        "activity_phase_started_at": None,
+        "live_tool_started_at": {},
+    }
+
+
+def _inherited_identity_fixups(
+    state: Any, session_id: str, *, reset_usage: bool = False
+) -> dict[str, Any]:
     """Fields a restored checkpoint must NOT be allowed to carry across a fork.
 
     A fork copies ``transcript.jsonl`` verbatim (``fork.py``), and every
@@ -1090,9 +1123,9 @@ def _inherited_identity_fixups(state: Any, session_id: str) -> dict[str, Any]:
     state install, so ``/model`` appeared to do nothing and the band never
     painted its context (#573).
 
-    ``session_id`` is always re-stamped. The other two are corrected only when
-    the checkpoint is provably someone else's — a same-session resume keeps
-    them, because they are then this session's own history:
+    ``session_id`` is always re-stamped. For someone else's checkpoint, clear
+    its receipts and clocks as well as the two identity-bearing fields. This
+    applies even on the first saved preview, before a runtime has opened:
 
     * ``checkpoint_id`` names the parent's last status row. It self-heals on
       the fork's first turn end, but until then a reconciling reader would
@@ -1107,6 +1140,9 @@ def _inherited_identity_fixups(state: Any, session_id: str) -> dict[str, Any]:
     if inherited and inherited != session_id:
         fixups["checkpoint_id"] = None
         fixups["jobs"] = []
+        reset_usage = True
+    if reset_usage:
+        fixups.update(_fresh_usage())
     return fixups
 
 
@@ -1124,9 +1160,6 @@ _FRONTEND_LOCAL_SLASHES = {
     "keys",
     "exit",
     "clear",
-    # The terminal schedules source-bound iterations and owns sidebar focus;
-    # each iteration still submits through that conversation's runtime.
-    "loop",
     "sidebar",
     # The clipboard is the machine the USER IS SITTING AT, and every part of
     # this command is already here: the transcript it reads is painted by this
@@ -1594,6 +1627,13 @@ class FrontendSpendVocabulary(BaseModel):
     bases: dict[str, FrontendSpendBasisMeta] = Field(default_factory=dict)
 
 
+class FrontendToolSpend(BaseModel):
+    """Tree-wide non-inference subtotal, already included in total_micro."""
+
+    amount_micro: int | None
+    knowledge: CostKnowledge
+
+
 class FrontendSpendChannels(BaseModel):
     """The session's published per-channel spend (``spend_channels``).
 
@@ -1628,6 +1668,9 @@ class FrontendSpendChannels(BaseModel):
     #: it and a reader treats absence as 0 (UI round-2 request: the backend
     #: publishes the amount so no UI ever re-sums inference rows for it).
     by_basis: dict[str, int] = Field(default_factory=dict)
+    # A sparse money-only partition; absent on frames from older writers.
+    by_funding: dict[str, int] | None = None
+    tools: FrontendToolSpend | None = None
     rows: list[FrontendSpendChannelRow] = Field(default_factory=list)
     children: FrontendSpendChildren = Field(default_factory=FrontendSpendChildren)
     #: ADDITIVE sections (design §4/§5): the two reconcilable partitions of
@@ -1646,7 +1689,7 @@ class FrontendSpendChannels(BaseModel):
     #: reader keep the exact key set they always had.
     pending: dict[str, Any] | None = None
 
-    #: ONE wrap serializer for the three optional keys: pydantic allows one
+    #: ONE wrap serializer for the optional keys: pydantic allows one
     #: ``model_serializer`` per model, and the merge-time rule these keys
     #: share is the same — an unset key is POPPED, never emitted as null.
     @model_serializer(mode="wrap")
@@ -1654,7 +1697,7 @@ class FrontendSpendChannels(BaseModel):
         self, handler: SerializerFunctionWrapHandler
     ) -> dict[str, Any]:
         payload = handler(self)
-        for key in ("breakdown", "vocabulary", "pending"):
+        for key in ("breakdown", "vocabulary", "pending", "by_funding", "tools"):
             if payload.get(key) is None:
                 payload.pop(key, None)
         return payload
@@ -4117,6 +4160,62 @@ def attach_frame_attention(value: Any) -> Any:
     return value
 
 
+@dataclass(frozen=True, slots=True)
+class _LiveText:
+    """One immutable extent of the current answer, not a string rebuilt per token.
+
+    Only the owning store appends. A worker serializing an earlier capture
+    reads at most its end, even if the same message has continued or ended.
+    """
+
+    message_id: str
+    parts: list[str]
+    end: int
+
+    def append(self, delta: str) -> _LiveText:
+        if not delta:
+            return self
+        self.parts.append(delta)
+        return _LiveText(self.message_id, self.parts, self.end + 1)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _LiveText:
+        # A public clone owns its storage and can never inspect a later token.
+        return _LiveText(self.message_id, self.parts[: self.end], self.end)
+
+
+def _resume_live_text(live: list[dict[str, Any]], message_id: str) -> _LiveText | None:
+    """Recover a desktop relay's first append basis from the owner's seed."""
+    for item in reversed(live):
+        kind = item.get("type")
+        if kind not in {"message_start", "message_update"}:
+            continue
+        message = item.get("message") or {}
+        if message.get("id") != message_id:
+            return None
+        if kind == "message_start":
+            return _LiveText(message_id, [], 0)
+        body = "".join(
+            block["text"]
+            for block in message.get("content", [])
+            if isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+        )
+        if body:
+            return _LiveText(message_id, [body], 1).append(item.get("delta", ""))
+        envelope = item.get("inline_ui")
+        rows = envelope.get("messages") if isinstance(envelope, dict) else None
+        overlay = rows.get(message_id) if isinstance(rows, dict) else None
+        delta = item.get("delta")
+        if isinstance(overlay, dict) and isinstance(delta, str) and overlay.get("text") == delta:
+            # A marked owner can attest even an empty projected widget basis.
+            return _LiveText(message_id, [delta], 1)
+        # Legacy owners keep a start AND just the last delta. Neither their
+        # chunk nor anything appended to it can attest the missing prefix.
+        return None
+    return None
+
+
 class FrontendSessionState(BaseModel):
     """Versioned JSON-safe source of truth for one standard terminal UI."""
 
@@ -4124,6 +4223,8 @@ class FrontendSessionState(BaseModel):
 
     # Owned by the same immutable cut as live_events; never in a generic dump.
     _live_inline_ui: dict[str, Any] | None = PrivateAttr(default=None)
+    _live_text: _LiveText | None = PrivateAttr(default=None)
+    _live_ordinal: int = PrivateAttr(default=0)
 
     state_version: int = FRONTEND_STATE_VERSION
     session_id: str
@@ -4147,6 +4248,12 @@ class FrontendSessionState(BaseModel):
     #: the pairing is what lets a surface strike the objective it is still
     #: showing, rather than having to forget it to stop displaying it.
     goal_status: str = ""
+    #: Optimistic concurrency, NOT authority. An old or read-only owner cannot
+    #: offer in-place editing, even if it publishes the goal lifecycle.
+    goal_edit_revision: str | None = None
+    #: A live owner that implements guarded lifecycle commands publishes the
+    #: current slot even when empty or done. Never infer this from goal text.
+    goal_control_revision: str | None = None
     #: NEW. The live judge's state (see `GoalJudgeState.to_wire`).
     #:
     #: Annotated with a SUBSCRIPTED ``dict[str, Any]`` ON PURPOSE, and the reason
@@ -4249,6 +4356,7 @@ class FrontendSessionState(BaseModel):
     # knowledge distinguishes legacy checkpoints from an explicitly empty ledger.
     # Same ledger walk as subagent_cost; retain across parent-only refreshes.
     subagent_basis_micro: dict[str, int] | None = None
+    subagent_funding_micro: dict[str, int] | None = None
     subagent_cost: float | None = None
     subagent_cost_knowledge: CostKnowledge | None = None
     cost_knowledge: CostKnowledge = CostKnowledge.UNKNOWN
@@ -4427,6 +4535,8 @@ class FrontendSessionState(BaseModel):
         payload = handler(mutable)
         if mutable.subagent_basis_micro is None:
             payload.pop("subagent_basis_micro", None)
+        if mutable.subagent_funding_micro is None:
+            payload.pop("subagent_funding_micro", None)
         # N2: the ask fields are present on the frame ONLY while the feature is
         # live in this process. Popped here rather than left to the writer,
         # because every consumer of this state — the install snapshot, every
@@ -5076,7 +5186,9 @@ def job_trajectory_wire_value(rows: Any) -> list[dict[str, Any]]:
     return [_wire_value(row) for row in (rows or ())]
 
 
-def sync_wire_payload(sync: FrontendSync, *, inline_ui_capable: bool = False) -> dict[str, Any]:
+def sync_wire_payload(
+    sync: FrontendSync, *, inline_ui_capable: bool = False, desktop: bool = False
+) -> dict[str, Any]:
     """Serialize one attach snapshot with job trajectories left OUT.
 
     The runtime's socket refuses a line over ``server._MAX_LINE_BYTES`` (1 MiB),
@@ -5135,6 +5247,11 @@ def sync_wire_payload(sync: FrontendSync, *, inline_ui_capable: bool = False) ->
         if isinstance(components, list) and len(components) > USAGE_COMPONENT_CAP:
             snapshot["usage_components"] = _capped_components(components)
         _bound_live_events_in_place(snapshot)
+        for event in snapshot.get("live_events", []):
+            if isinstance(event, dict) and event.get("type") == "notice":
+                from local_operator.i18n.messages import localize_notice_payload
+
+                localize_notice_payload(event)
         _bound_asks_in_place(snapshot)
         _bound_spend_channels_in_place(snapshot)
         # Charge the proof's independent byte cap before residual consumers
@@ -5195,6 +5312,12 @@ def sync_wire_payload(sync: FrontendSync, *, inline_ui_capable: bool = False) ->
         # remote ask instead of the Asks panel.
         _bound_usage_diagnostics_in_place(payload, snapshot)
         _yield_asks_when_the_frame_has_no_room(snapshot, payload)
+        # Only desktop treats a body as a replacement. Other consumers append
+        # the delta even on rebind, so their seed must not change underneath them.
+        if desktop and sync.snapshot._live_text is not None:
+            _restore_desktop_text(
+                payload, snapshot, sync.snapshot._live_text, sync.snapshot._live_inline_ui
+            )
         # The inline UI sidecar attaches LAST, after every yield above: it is
         # an optional enrichment of a live row whose prose already rides the
         # frame, so it may only spend the room the frame has left. Attaching it
@@ -5216,6 +5339,44 @@ def sync_wire_payload(sync: FrontendSync, *, inline_ui_capable: bool = False) ->
                         event.pop("inline_ui")
                     break
     return payload
+
+
+def _restore_desktop_text(
+    payload: dict[str, Any],
+    snapshot: dict[str, Any],
+    cut: _LiveText,
+    sidecar: dict[str, Any] | None,
+) -> None:
+    live_events = snapshot.get("live_events", [])
+    for index, event in enumerate(live_events):
+        if event.get("type") != "message_update":
+            continue
+        message = event.get("message") or {}
+        if message.get("id") != cut.message_id:
+            continue
+        # This is the caller-owned dump. The projected text already includes
+        # the last delta, so the desktop's body + delta rule counts it once.
+        text = "".join(cut.parts[: cut.end])
+        content = message.get("content", [])
+        delta = event.get("delta", "")
+        message["content"] = [block for block in content if block.get("type") != "text"]
+        if text:
+            message["content"].append({"type": "text", "text": text})
+        elif not message["content"] and not sidecar:
+            # No prose yet (e.g. a still-open widget fence). A start alone
+            # keeps the empty prefix authoritative for the first visible beat.
+            del live_events[index]
+            return
+        event["delta"] = ""
+        if _frame_line_bytes(payload) > _MODEL_CATALOGUE_LINE_LIMIT:
+            # Never truncate a BODY: it is proof of a complete prefix. Fall
+            # back to the honest delta-only shape, without an exact overlay.
+            message["content"] = []
+            event.pop("inline_ui", None)
+            event["delta"] = delta
+            if _frame_line_bytes(payload) > _MODEL_CATALOGUE_LINE_LIMIT:
+                event["delta"] = delta[-1:]
+        return
 
 
 def _bound_usage_diagnostics_in_place(payload: dict[str, Any], snapshot: dict[str, Any]) -> None:
@@ -7378,10 +7539,11 @@ def _fold_goal_status(session: Any) -> str:
     status band and the desktop chip all read this one projection, so there is no
     second place for the two to disagree.
     """
-    status = str(getattr(session, "goal_status", "") or "")
-    if status:
-        return status
-    return "active" if str(getattr(session, "goal", "") or "") else ""
+    from local_operator.session.goal import goal_status_for
+
+    return goal_status_for(
+        str(getattr(session, "goal", "") or ""), str(getattr(session, "goal_status", "") or "")
+    )
 
 
 class PublicStateView:
@@ -7668,6 +7830,29 @@ class FrontendStateStore:
             for job in self._state.jobs
             if job.type == "task" and job.status == "running" and not job.queued
         )
+
+    def continue_live_message(self, incoming: FrontendSessionState) -> FrontendSessionState:
+        """Refresh everything except a desktop socket's uninterrupted message stream."""
+        previous = self._state
+        kinds = {"message_start", "message_update"}
+        live = [event for event in incoming.live_events if event.get("type") not in kinds]
+        # An ended or rotated message must not be resurrected if the history
+        # read filters its now-durable end out of the buffered suffix.
+        active = {
+            event["message"]["id"]
+            for event in incoming.live_events
+            if event.get("type") in kinds and (event.get("message") or {}).get("id")
+        }
+        retained = [
+            event
+            for event in previous.live_events
+            if event.get("type") in kinds and (event.get("message") or {}).get("id") in active
+        ]
+        state = incoming.model_copy(update={"live_events": live + retained})
+        if retained:
+            state._live_text = previous._live_text
+            state._live_inline_ui = previous._live_inline_ui
+        return state
 
     def live_events_copy(self) -> list[Any]:
         """A caller-owned copy of ``live_events`` alone, without the whole-state clone.
@@ -7980,6 +8165,12 @@ class FrontendStateStore:
         # Outside the section: one writer per store (see ``_publish_lock``), so
         # reading the outgoing state here cannot race, and the row walk is
         # proportional to the roster, which the section must never be.
+        # A canonical clear may arrive without the matching raw end (e.g.
+        # a refresh after disconnect). Retire that message's private extent
+        # too; a late orphan cannot use it as evidence of a complete prefix.
+        if not state.live_events and self._state.live_events:
+            state._live_text = None
+            state._live_inline_ui = None
         self._bump_revisions(self._state, state)
         with self._publish_lock:
             self._state = state
@@ -8962,10 +9153,27 @@ class FrontendStateStore:
         partial) where ``None`` used to sit.
         """
         state = cls._restored_state(session)
+        # A fork can already have a local ledger but only an inherited status
+        # row (e.g. restart before checkpointing, or a legacy rebuild). A
+        # compaction may have removed the last receipt's eligibility as well.
+        spend = getattr(session, "spend", None)
+        if (
+            state.cumulative_parent_cost is None
+            and getattr(session, "_spend_recorded", False)
+            and isinstance(spend, SessionSpend)
+            and (spend.has_money or spend.unknown_money)
+        ):
+            state = state.model_copy(
+                update={
+                    "cumulative_parent_cost": spend.published_usd(),
+                    "cost_knowledge": spend.knowledge(),
+                }
+            )
         ledger = {
             "subagent_cost": state.subagent_cost,
             "subagent_cost_knowledge": state.subagent_cost_knowledge,
             "subagent_basis_micro": state.subagent_basis_micro,
+            "subagent_funding_micro": state.subagent_funding_micro,
         }
         payload = _spend_channels_payload(
             session, ledger, state.child_costs, getattr(session, "spend", None)
@@ -9042,6 +9250,16 @@ class FrontendStateStore:
         # FIRST frame a runtime publishes and every frame after it agree.
         session_cwd = str(getattr(session, "cwd", "") or getattr(session, "_cwd", "") or "")
         state = restored or FrontendSessionState(session_id=session_id, epoch=epoch)
+        reset = not owns_total(checkpoint, session_id, getattr(transcript, "spend_boundary", None))
+        inherited = getattr(session, "_inherited_usage", None)
+        # No status checkpoint is required to inherit a real occupancy reading.
+        # Apply it before clearing the old receipt so equal readings still
+        # respect a settled post-compaction estimate.
+        occupancy = (
+            _replayed_context_change(state, inherited.context_tokens)
+            if isinstance(inherited, Usage)
+            else {}
+        )
         # A new runtime epoch invalidates stale wire updates while preserving the
         # durable checkpoint identity used to reconcile takeover without addition.
         #
@@ -9082,7 +9300,7 @@ class FrontendStateStore:
                     if state.loop and state.loop.get("status") in {"running", "judging"}
                     else state.loop
                 ),
-                **_inherited_identity_fixups(state, session_id),
+                **_inherited_identity_fixups(state, session_id, reset_usage=reset),
                 # WHAT THIS RUNTIME RUNS IS NOT THE CHECKPOINT'S TO DECIDE
                 # either, and this pair is the field the rule above was still
                 # missing: the row names the model the previous runtime ran, and
@@ -9093,6 +9311,7 @@ class FrontendStateStore:
                 # still-serving model's reading whenever a fallback had been in
                 # force when the row was written (QA round 2, Q3).
                 **_live_model_updates(session, state.effective_model or state.selected_model),
+                **occupancy,
             }
         )
 
@@ -9254,6 +9473,17 @@ class FrontendStateStore:
             # same reduced-facade convention `conversation_title_forked`
             # documents above: an embedded SDK or a test double has no record).
             goal_status=_fold_goal_status(session),
+            goal_edit_revision=(
+                getattr(session, "goal_token", None) or None
+                if _fold_goal_status(session) == "active"
+                and callable(getattr(session, "edit_goal", None))
+                else None
+            ),
+            goal_control_revision=(
+                getattr(session, "goal_control_revision", None)
+                if callable(getattr(session, "edit_goal", None))
+                else None
+            ),
             goal_judge=getattr(session, "goal_judge", None),
             goal_history=getattr(session, "goal_history", []),
             active_agent=str(getattr(session, "active_agent", "") or ""),
@@ -9465,11 +9695,14 @@ class FrontendStateStore:
         # session facade (a reduced host may not have them at all), so pyright
         # sees ``object`` where the runtime contract is the call signature
         # below. The ``callable`` guard IS the runtime contract.
+        funding = getattr(usage, "funding", None)
         accrue = getattr(session, "accrue_spend", None)
         if callable(accrue):
-            index = int(cast("AccrueSpendFn", accrue)(micro, identity, basis=basis))
+            index = int(
+                cast("AccrueSpendFn", accrue)(micro, identity, basis=basis, funding=funding)
+            )
         else:
-            index = spend.accrue(micro, identity, basis=basis)
+            index = spend.accrue(micro, identity, basis=basis, funding=funding)
         schedule = getattr(session, "schedule_spend_price", None)
         if callable(schedule) and not usage_prices_known(usage):
             # A provider receipt is already the exact bill; nothing to converge.
@@ -9602,6 +9835,14 @@ class FrontendStateStore:
             # can hold channel money, and adopt is the only seam it is
             # guaranteed to pass (QA round 1, Q1).
             change = self._channels_change(session)
+            # Spend survives a compaction even when its context seed does not.
+            spend = self._spend_of(session)
+            if getattr(session, "_spend_recorded", False) and (
+                spend.has_money or spend.unknown_money
+            ):
+                change.update(
+                    cumulative_parent_cost=spend.published_usd(), cost_knowledge=spend.knowledge()
+                )
             return self.mutate(**change) if change else None
         state = self._state
         changes: dict[str, Any] = {
@@ -9654,6 +9895,7 @@ class FrontendStateStore:
                 "subagent_cost": state.subagent_cost,
                 "subagent_cost_knowledge": state.subagent_cost_knowledge,
                 "subagent_basis_micro": state.subagent_basis_micro,
+                "subagent_funding_micro": state.subagent_funding_micro,
             }
         if child_costs is None:
             child_costs = state.child_costs
@@ -9684,6 +9926,7 @@ class FrontendStateStore:
                     "subagent_cost": state.subagent_cost,
                     "subagent_cost_knowledge": state.subagent_cost_knowledge,
                     "subagent_basis_micro": state.subagent_basis_micro,
+                    "subagent_funding_micro": state.subagent_funding_micro,
                 }
             ),
             state.child_costs,
@@ -10032,6 +10275,10 @@ class FrontendStateStore:
                 return into(ACTIVITY_PHASE_THINKING)
             return {}
         if isinstance(event, MessageUpdateEvent):
+            # The newest edge wins even if a queue merged the last text into
+            # it. Neither repeated boundaries nor a tool in flight reset a clock.
+            if event.prose_ended and getattr(event.message, "role", None) == "assistant":
+                return into(ACTIVITY_PHASE_THINKING) if phase == ACTIVITY_PHASE_RESPONDING else {}
             if event.delta and phase == ACTIVITY_PHASE_THINKING:
                 return into(ACTIVITY_PHASE_RESPONDING)
             return {}
@@ -10211,11 +10458,14 @@ class FrontendStateStore:
         sidecar = data.pop("inline_ui", None)
         kind = str(data.get("type", ""))
         live = list(self._state.live_events)
+        text = self._state._live_text
         if kind in {"agent_start", "agent_end"}:
+            text = None
             live = []
         elif kind == "message_start":
             message = data.get("message") or {}
             if message.get("role") != "user":
+                text = None
                 live = [
                     item
                     for item in live
@@ -10223,9 +10473,23 @@ class FrontendStateStore:
                 ]
                 live.append(data)
         elif kind == "message_update":
+            message = data.get("message") or {}
+            message_id = message.get("id")
+            if not message_id or message.get("role") != "assistant":
+                text = None
+            elif getattr(getattr(event, "message", None), "_inline_ui_source_version", None) == 1:
+                # The marked projector already produced the WHOLE safe prose.
+                # Never buffer provider source or concatenate these snapshots.
+                text = _LiveText(message_id, [data["delta"]], 1)
+            else:
+                if text is None or text.message_id != message_id:
+                    text = _resume_live_text(live, message_id)
+                if text is not None:
+                    text = text.append(data["delta"])
             live = [item for item in live if item.get("type") != "message_update"]
             live.append(data)
         elif kind == "message_end":
+            text = None
             live = [
                 item for item in live if item.get("type") not in {"message_start", "message_update"}
             ]
@@ -10251,6 +10515,21 @@ class FrontendStateStore:
             drop = {call_id, superseded} if superseded else {call_id}
             live = [item for item in live if str(item.get("tool_call_id") or "") not in drop]
             live.append(data)
+        elif kind == "notice" and data.get("attention") == "user_action":
+            call_id = data.get("tool_call_id")
+            # Reconnecting viewers need the browser instruction only while the
+            # exact call is running. Ordinary info notices stay live-only. The
+            # tool-end fold below removes both this notice and its start.
+            if call_id and any(
+                item.get("type") == "tool_execution_start" and item.get("tool_call_id") == call_id
+                for item in live
+            ):
+                live = [
+                    item
+                    for item in live
+                    if not (item.get("type") == "notice" and item.get("tool_call_id") == call_id)
+                ]
+                live.append(data)
         elif kind == "tool_execution_end":
             call_id = str(data.get("tool_call_id") or "")
             # The END REPLACES the start rather than erasing the call. A
@@ -10310,7 +10589,12 @@ class FrontendStateStore:
         # Silent replacement: no delta and no sequence move, so only the pointer
         # needs installing against a reader.
         state = self._state.model_copy(update={"live_events": live})
+        state._live_text = text
         if kind in {"agent_start", "agent_end", "message_start", "message_update", "message_end"}:
+            # Unlike frontend.sequence, this moves on every text beat. Keep
+            # the mark on the event itself until its (possibly late) relay.
+            state._live_ordinal = self._state._live_ordinal + 1
+            event._live_ordinal = state._live_ordinal
             state._live_inline_ui = sidecar if kind == "message_update" else None
         self._install(state)
 
@@ -10487,9 +10771,12 @@ class FrontendStateStore:
                 ],
             }
         )
+        details = {"checkpoint_id": checkpoint_id, "state": durable.model_dump(mode="json")}
+        if getattr(transcript, "spend_boundary", None) is not None:
+            details["spend_session_id"] = state.session_id
         await transcript.append_custom(
             FRONTEND_CHECKPOINT_CUSTOM_TYPE,
-            {"checkpoint_id": checkpoint_id, "state": durable.model_dump(mode="json")},
+            details,
             preserve_mtime=preserve_mtime,
         )
 
@@ -10975,10 +11262,11 @@ def _ledger_cost(session: Any) -> dict[str, Any]:
     if not callable(accounting):
         return {}
     components = accounting()
-    cost, unknown, bases = cost_summary_by_basis(components)
+    cost, unknown, bases, funding = cost_summary_by_funding(components)
     return {
         "subagent_cost": cost,
         "subagent_basis_micro": bases,
+        "subagent_funding_micro": funding or None,
         # An empty ledger has no missing bills; an unknown-only nonempty ledger
         # does. PARTIAL keeps that distinction when parent spend is known.
         "subagent_cost_knowledge": (CostKnowledge.PARTIAL if unknown else CostKnowledge.EXACT),
@@ -11015,6 +11303,7 @@ def _children_snapshot(
             total_micro=_usd_to_micro(cost),
             knowledge=str(knowledge),
             by_basis=ledger.get("subagent_basis_micro"),
+            funding=ledger.get("subagent_funding_micro"),
         )
     elif child_costs:
         snapshot = ChildrenSnapshot(
@@ -11027,6 +11316,7 @@ def _children_snapshot(
         return ChildrenSnapshot(
             total_micro=snapshot.total_micro,
             by_basis=snapshot.by_basis,
+            funding=snapshot.funding,
             knowledge="partial",
             reason="subagent spend from earlier processes is not re-readable here",
         )
@@ -11457,12 +11747,18 @@ def _aggregate_usage(usages: list[Usage]) -> Usage:
         cache_write_5m_tokens=sum(u.cache_write_5m_tokens for u in usages),
         cache_write_1h_tokens=sum(u.cache_write_1h_tokens for u in usages),
         reasoning_tokens=sum(u.reasoning_tokens for u in usages),
+        reasoning_tokens_reported=bool(usages) and all(u.reasoning_tokens_reported for u in usages),
         context_tokens=last_context,
         cost_components=components,
         billing_basis=(
             components[0].billing_basis
             if components
             and all(c.billing_basis == components[0].billing_basis for c in components)
+            else None
+        ),
+        funding=(
+            components[0].funding
+            if components and all(c.funding == components[0].funding for c in components)
             else None
         ),
         account_ref=(

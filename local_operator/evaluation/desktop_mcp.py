@@ -763,6 +763,46 @@ class _CachedFrame:
     seq: int
 
 
+@dataclass(frozen=True)
+class CachedUiNode:
+    """One cached visible UI node in ``model_visible`` coordinates."""
+
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    role: str
+    name: str
+    text: str = ""
+
+    @property
+    def label(self) -> str:
+        if self.name and self.text and self.text != self.name:
+            return f"{self.name} {self.text}"
+        return self.name or self.text
+
+
+#: Clickable UI control roles subject to the cached-tree irreversible-verb guard
+#: (excludes container panels/windows/documents so prose mentions never trigger).
+_CLICK_GUARD_ROLES: frozenset[str] = frozenset(
+    {
+        "push-button",
+        "button",
+        "menu-item",
+        "menuitem",
+        "toggle-button",
+        "radio-button",
+        "check-menu-item",
+        "radio-menu-item",
+        "split-button",
+        "link",
+        "list-item",
+        "tree-item",
+    }
+)
+MAX_CACHED_UI_NODES = 500
+
+
 def _strip_ns(tag: str) -> str:
     """Remove an XML ``{namespace}`` prefix if present."""
     if "}" in tag:
@@ -878,27 +918,27 @@ def _compact_inline(text: str, *, max_len: int = 120) -> str:
     return collapsed[: max_len - 1] + "…"
 
 
-def format_ui_tree(
+def _parse_ui_tree_formatted_and_nodes(
     xml_text: str,
     *,
     geometry: FrameGeometry | None,
     active_window_only: bool = True,
     max_chars: int = DEFAULT_UI_TREE_MAX_CHARS,
-) -> str:
-    """Parse AT-SPI XML into a compact, coordinate-scaled accessibility listing.
-
-    Strictly enforces ``len(result) <= max_chars`` for every positive ``max_chars``.
-    """
+) -> tuple[str, tuple[CachedUiNode, ...]]:
+    """Parse AT-SPI XML into both formatted text and cached ``model_visible`` nodes."""
     if max_chars < 1:
         raise ValueError("max_chars must be a positive integer")
 
     if not xml_text or not xml_text.strip():
-        return _enforce_max_chars("UI tree is empty (no accessibility nodes returned).", max_chars)
+        return (
+            _enforce_max_chars("UI tree is empty (no accessibility nodes returned).", max_chars),
+            (),
+        )
 
     try:
         root = _parse_xml_safely(xml_text)
     except ET.ParseError as error:
-        return _enforce_max_chars(f"Failed to parse accessibility XML: {error}", max_chars)
+        return _enforce_max_chars(f"Failed to parse accessibility XML: {error}", max_chars), ()
 
     search_roots: list[ET.Element] = []
     used_active_filter = False
@@ -919,6 +959,7 @@ def format_ui_tree(
         search_roots = [root]
 
     lines: list[str] = []
+    cached_nodes: list[CachedUiNode] = []
     seen_elements: set[int] = set()
     for subtree in search_roots:
         for elem in subtree.iter():
@@ -970,13 +1011,32 @@ def format_ui_tree(
             ncx = nx + nw / 2.0
             ncy = ny + nh / 2.0
             if geometry is not None:
+                sx = geometry.model_visible.width / geometry.native.width
+                sy = geometry.model_visible.height / geometry.native.height
                 pt = geometry.native_to_model(ncx, ncy)
                 cx, cy = pt.x, pt.y
-                mw = max(1, round(nw * geometry.model_visible.width / geometry.native.width))
-                mh = max(1, round(nh * geometry.model_visible.height / geometry.native.height))
+                mw = max(1, round(nw * sx))
+                mh = max(1, round(nh * sy))
+                mx0, my0 = nx * sx, ny * sy
+                mx1, my1 = (nx + nw) * sx, (ny + nh) * sy
             else:
                 cx, cy = round(ncx), round(ncy)
                 mw, mh = max(1, round(nw)), max(1, round(nh))
+                mx0, my0 = nx, ny
+                mx1, my1 = nx + nw, ny + nh
+
+            if (name or text) and len(cached_nodes) < MAX_CACHED_UI_NODES:
+                cached_nodes.append(
+                    CachedUiNode(
+                        x0=mx0,
+                        y0=my0,
+                        x1=mx1,
+                        y1=my1,
+                        role=raw_role,
+                        name=name,
+                        text=text,
+                    )
+                )
 
             parts = [f"[{raw_role}]"]
             if name:
@@ -1001,10 +1061,32 @@ def format_ui_tree(
 
     header = f"UI tree ({scope_label}, coords={coord_label}, nodes={len(lines)}):"
     if not lines:
-        return _enforce_max_chars(f"{header}\n(no visible interactive nodes)", max_chars)
+        return _enforce_max_chars(f"{header}\n(no visible interactive nodes)", max_chars), tuple(
+            cached_nodes
+        )
 
     full = header + "\n" + "\n".join(lines)
-    return _enforce_max_chars(full, max_chars)
+    return _enforce_max_chars(full, max_chars), tuple(cached_nodes)
+
+
+def format_ui_tree(
+    xml_text: str,
+    *,
+    geometry: FrameGeometry | None,
+    active_window_only: bool = True,
+    max_chars: int = DEFAULT_UI_TREE_MAX_CHARS,
+) -> str:
+    """Parse AT-SPI XML into a compact, coordinate-scaled accessibility listing.
+
+    Strictly enforces ``len(result) <= max_chars`` for every positive ``max_chars``.
+    """
+    rendered, _nodes = _parse_ui_tree_formatted_and_nodes(
+        xml_text,
+        geometry=geometry,
+        active_window_only=active_window_only,
+        max_chars=max_chars,
+    )
+    return rendered
 
 
 def _enforce_max_chars(text: str, max_chars: int) -> str:
@@ -1061,6 +1143,7 @@ class DesktopMcpRuntime:
         settle_s: float = DEFAULT_SETTLE_S,
         ask_timeout_s: float = DEFAULT_ASK_TIMEOUT_S,
         ask_poll_s: float = DEFAULT_ASK_POLL_S,
+        user_prompt: str | None = None,
     ) -> None:
         if settle_s < 0 or not math.isfinite(settle_s):
             raise ValueError("settle_s must be a non-negative finite number")
@@ -1079,8 +1162,11 @@ class DesktopMcpRuntime:
         self._settle_s: float = float(settle_s)
         self._ask_timeout_s: float = float(ask_timeout_s)
         self._ask_poll_s: float = float(ask_poll_s)
+        self._user_prompt: str | None = user_prompt
 
         self._cached_frame: _CachedFrame | None = None
+        self._cached_ui_tree_sha: str | None = None
+        self._cached_ui_nodes: tuple[CachedUiNode, ...] = ()
         self._frame_seq: int = 0
         self._crop_seq: int = 0
 
@@ -1092,6 +1178,71 @@ class DesktopMcpRuntime:
     def cached_frame(self) -> _CachedFrame | None:
         return self._cached_frame
 
+    @property
+    def cached_ui_nodes(self) -> tuple[CachedUiNode, ...]:
+        """Return cached UI nodes iff they belong to the current cached screen revision."""
+        if (
+            not self._cached_ui_nodes
+            or self._cached_frame is None
+            or self._cached_frame.sha256 != self._cached_ui_tree_sha
+        ):
+            return ()
+        return self._cached_ui_nodes
+
+    def set_user_prompt(self, user_prompt: str | None) -> None:
+        """Update the optional active user prompt used by the cached UI-tree click guard."""
+        self._user_prompt = user_prompt
+
+    def hit_test_cached_ui_node(self, mx: float, my: float) -> CachedUiNode | None:
+        """Return the smallest cached clickable node containing ``(mx, my)`` (zero IPC)."""
+        nodes = self.cached_ui_nodes
+        if not nodes:
+            return None
+        best: CachedUiNode | None = None
+        best_area: float | None = None
+        for node in nodes:
+            if node.role not in _CLICK_GUARD_ROLES:
+                continue
+            if not (node.x0 - 1.0 <= mx <= node.x1 + 1.0 and node.y0 - 1.0 <= my <= node.y1 + 1.0):
+                continue
+            area = max(1.0, (node.x1 - node.x0) * (node.y1 - node.y0))
+            if best_area is None or area < best_area:
+                best_area = area
+                best = node
+        return best
+
+    def _check_cached_ui_click_guard(self, raw_actions: Sequence[Any]) -> str | None:
+        """Refuse left-clicking a cached destructive button against a reversible prompt."""
+        if not self._user_prompt or not self.cached_ui_nodes:
+            return None
+        for raw in raw_actions:
+            if not isinstance(raw, Mapping):
+                return None
+            action_type = str(raw.get("type") or "").strip().lower()
+            if action_type in {"move", "wait", "screenshot"}:
+                continue
+            if action_type in {"click", "double_click", "triple_click"}:
+                button = str(raw.get("button", "left")).strip().lower()
+                if button != "left":
+                    return None
+                mx = raw.get("x")
+                my = raw.get("y")
+                if not (_is_finite_number(mx) and _is_finite_number(my)):
+                    return None
+                node = self.hit_test_cached_ui_node(float(mx), float(my))
+                if node is None or not node.label:
+                    return None
+                from local_operator.guardrails.verb_guard import (
+                    check_irreversible_ui_verb_mismatch,
+                )
+
+                hit = check_irreversible_ui_verb_mismatch(node.label, user_prompt=self._user_prompt)
+                if hit is not None:
+                    return hit[0]
+            # Stop after the first screen-mutating action; later actions target a new screen.
+            return None
+        return None
+
     def _capture_and_cache(self) -> tuple[_CachedFrame, bool]:
         """Capture a fresh screenshot, bound it for the model, and update the cache."""
         prev_sha = self._cached_frame.sha256 if self._cached_frame is not None else None
@@ -1101,6 +1252,9 @@ class DesktopMcpRuntime:
         geometry = FrameGeometry(native=native_size, model_visible=bound.model_visible)
         digest = hashlib.sha256(raw_png).hexdigest()
         changed = prev_sha is None or digest != prev_sha
+        if changed:
+            self._cached_ui_tree_sha = None
+            self._cached_ui_nodes = ()
         self._frame_seq += 1
         frame = _CachedFrame(
             raw_png=raw_png,
@@ -1165,6 +1319,13 @@ class DesktopMcpRuntime:
                 validated.append(self._validate_action(raw_action, index=index, geometry=geometry))
         except ValueError as error:
             return _error_blocks(str(error)), True
+
+        # Zero-IPC cached accessibility-tree click guard: if ``desktop_ui_tree``
+        # cached interactive nodes for the current screen revision and the active
+        # user prompt requested a reversible verb only, refuse destructive clicks.
+        guard_refusal = self._check_cached_ui_click_guard(actions)
+        if guard_refusal is not None:
+            return _error_blocks(guard_refusal), True
 
         mutated = False
         executed = 0
@@ -1610,7 +1771,7 @@ class DesktopMcpRuntime:
                 geometry = None
 
         try:
-            rendered = format_ui_tree(
+            rendered, cached_nodes = _parse_ui_tree_formatted_and_nodes(
                 xml_text,
                 geometry=geometry,
                 active_window_only=active_window_only,
@@ -1618,6 +1779,12 @@ class DesktopMcpRuntime:
             )
         except ValueError as error:
             return _error_blocks(f"invalid accessibility XML: {error}"), True
+        if self._cached_frame is not None:
+            self._cached_ui_tree_sha = self._cached_frame.sha256
+            self._cached_ui_nodes = cached_nodes
+        else:
+            self._cached_ui_tree_sha = None
+            self._cached_ui_nodes = ()
         return [{"type": "text", "text": rendered}], False
 
     def start_service(self, arguments: Mapping[str, Any]) -> tuple[list[dict[str, Any]], bool]:

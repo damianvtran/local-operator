@@ -1,0 +1,80 @@
+{
+  "schema": 1,
+  "locale": "ur",
+  "namespace": "relay.session_mentions",
+  "history_sha256": "705ebedc468ea78508c39c942eea4f2150439da87e4286180194188abd9ad5ec",
+  "entries": [
+    {
+      "locale": "ur",
+      "namespace": "relay.session_mentions",
+      "source_sha256": "2d99fa5f628c73d603f54ce74ad37f686bd8c60df075fd419596e612aa359e4b",
+      "context_sha256": "b6801d7a742f08e55105485ce0453e65eb496536c50d0691c8b668c2eae9d754",
+      "target_sha256": "0ff1d647e50f04518f66b22c0f2615d33a5ef842b417ea5479980e995e794fe4",
+      "translator": {
+        "agent": "i18n-translator subagent (direct LLM translation, no MT service; conversation 5a8311fa-60e5-4ab0-92b6-439b8289dda5; did not author English source at eb43a00875c1)",
+        "model": null,
+        "date": "2026-12-13",
+        "provenance": "Served model id not exposed in subagent context; left null rather than guessed (orchestrator/auditor may record actual served model from dispatch metadata)."
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "contribution_keys": [
+        "relay.session_mentions.copy_id_label",
+        "relay.session_mentions.open_hint",
+        "relay.session_mentions.pill_label",
+        "relay.session_mentions.pill_label_current",
+        "relay.session_mentions.pill_label_unknown",
+        "relay.session_mentions.remote_device"
+      ],
+      "contribution_key_count": 6,
+      "references": {
+        "base": "eb43a00875c14756da7b47aa1bd054b1288f6d8e",
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "7276e96210fe5f23fd82a39ae4cc0c88b2c1009d3a551d914efc3f61516eddc4"
+      },
+      "note": "Translator-only receipt for relay.session_mentions (6 keys, Urdu RTL logical order, zero manual bidi/Cf controls, respectful aap imperative 'کاپی کریں'/'منتخب کریں'/'کھولیں', glossary 'سیشن', 'سیشن ID' matching tui.info, 'موجودہ سیشن', '{device} پر'). All 6 values within maxCells (rich.cells.cell_len); placeholders {id}/{name}/{status}/{device} preserved in source order; NFC clean. Independent i18n-auditor pass and RTL visual verification required before shipping."
+    },
+    {
+      "locale": "ur",
+      "namespace": "relay.session_mentions",
+      "source_sha256": "2d99fa5f628c73d603f54ce74ad37f686bd8c60df075fd419596e612aa359e4b",
+      "context_sha256": "b6801d7a742f08e55105485ce0453e65eb496536c50d0691c8b668c2eae9d754",
+      "target_sha256": "0ff1d647e50f04518f66b22c0f2615d33a5ef842b417ea5479980e995e794fe4",
+      "translator": {
+        "agent": "i18n-translator subagent (direct LLM translation, no MT service; conversation 5a8311fa-60e5-4ab0-92b6-439b8289dda5; did not author English source at eb43a00875c1)",
+        "model": null,
+        "date": "2026-12-13",
+        "provenance": "Served model id not exposed in subagent context; left null rather than guessed (orchestrator/auditor may record actual served model from dispatch metadata)."
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "Gemini 4 Neon",
+        "date": "2026-12-13",
+        "session": "93d9f16c-8337-4384-a3d0-52fb56b7d527",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "head": "6ac513bc9bd1993e27ed725da8d59ae7bf89aaa2",
+      "keys_reviewed": [
+        "relay.session_mentions.copy_id_label",
+        "relay.session_mentions.open_hint",
+        "relay.session_mentions.pill_label",
+        "relay.session_mentions.pill_label_current",
+        "relay.session_mentions.pill_label_unknown",
+        "relay.session_mentions.remote_device"
+      ],
+      "references": {
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "7276e96210fe5f23fd82a39ae4cc0c88b2c1009d3a551d914efc3f61516eddc4"
+      },
+      "note": "Independent audit passed (6/6 keys, 0 BLOCKER/MAJOR): respectful آپ imperatives, glossary 'سیشن', logical RTL order with 0 manual bidi controls, natural '{device} پر', placeholders & maxCells clean."
+    }
+  ]
+}

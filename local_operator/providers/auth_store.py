@@ -112,6 +112,18 @@ from local_operator.providers.account_selection_trace import (
 
 logger = logging.getLogger("local_operator.providers.auth_store")
 
+#: Registered in-process cleanup callbacks invoked after ``delete_credential``
+#: commits row deletion (used by the daemon grant cache without coupling
+#: ``providers`` to ``server``).
+_CREDENTIAL_DELETE_LISTENERS: list[Callable[[AuthStore, int], None]] = []
+
+
+def register_credential_delete_listener(listener: Callable[[AuthStore, int], None]) -> None:
+    """Subscribe a process-local callback for committed credential deletions."""
+    if listener not in _CREDENTIAL_DELETE_LISTENERS:
+        _CREDENTIAL_DELETE_LISTENERS.append(listener)
+
+
 OAUTH_REFRESH_SKEW_MS = 60_000  # pre-emptive refresh trigger
 DEFAULT_BLOCK_MS = 60_000  # rate-limit / 401 backoff
 
@@ -1783,6 +1795,9 @@ class AuthStore:
         self._store_uid: str | None = None
         self._sticky: dict[tuple[str, str], int] = {}
         self._round_robin: dict[str, int] = {}
+        # A successful desktop account read identifies the person shown in the
+        # UI. Keep row identity only, separate from anonymous request rotation.
+        self._desktop_login: dict[str, tuple[int, int]] = {}
         # Credentials that just failed on a PROVIDER-side fault, which is not
         # their fault and so must not block them (see ``rotate_sibling``). They
         # are merely sorted last, so an attempt moves to a sibling while the
@@ -2691,7 +2706,14 @@ class AuthStore:
             return self._upsert_google_ai_ultra(credential)
         if self._storage_id(provider) == "bedrock":
             return self._upsert_bedrock_credential(credential)
-        if self._storage_id(provider) != "meta-muse":
+        storage_id = self._storage_id(provider)
+        if storage_id.startswith("plugin:"):
+            # Reserve before the identity lookup, including for explicit plugin
+            # reauth. It must not race an add-only onboarding insert.
+            with self._conn.transaction():
+                stored = self._upsert_credential_metadata(provider, credential, _notify=False)
+            return self._after_credential_write(storage_id, stored.id)
+        if storage_id != "meta-muse":
             return self._upsert_credential_metadata(provider, credential)
         from local_operator.providers.meta_muse_credentials import (
             delete_key,
@@ -2716,6 +2738,44 @@ class AuthStore:
             if old.id == row.id:
                 delete_key(old.data, self._config_dir or self._db_path.parent)
         return row
+
+    def add_plugin_oauth_credential(
+        self,
+        provider: str,
+        credential: dict[str, Any],
+        *,
+        validate_new: Callable[[], None],
+    ) -> tuple[StoredCredential, bool]:
+        """Add a verified plugin identity, or return its unchanged row and False."""
+        provider = self._storage_id(provider)
+        if not provider.startswith("plugin:") or credential.get("type") != "oauth":
+            raise AuthStoreError("Add-only credentials require a verified plugin OAuth identity")
+        identity = _identity_key_for(provider, credential)
+        assert identity is not None
+        # The reservation owns both lookup and insert. A disabled row, a revoked
+        # grant or a legacy encoding still binds that identity; never run login
+        # replacement, default updates or notification on the existing row.
+        with self._conn.transaction():
+            rows = self.list_credentials(provider, include_disabled=True)
+            for row in rows:
+                if row.identity_key == identity or (
+                    row.credential_type == "oauth"
+                    and str(row.data.get("account_id") or "").strip() == identity
+                ):
+                    self._conn.commit()
+                    return row, False
+            validate_new()
+            payload = {
+                **credential,
+                "is_default": not any(
+                    row.credential_type == "oauth"
+                    and row.disabled_cause is None
+                    and row.data.get("is_default") is True
+                    for row in rows
+                ),
+            }
+            stored = self._upsert_credential_metadata(provider, payload, _notify=False)
+        return self._after_credential_write(provider, stored.id), True
 
     def _upsert_google_ai_ultra(self, credential: dict[str, Any]) -> StoredCredential:
         from local_operator.providers.google_ai_ultra_credentials import (
@@ -3438,6 +3498,7 @@ class AuthStore:
             # Never erase a working signing key if the row deletion fails.
             delete_key(row.data, self._config_dir or self._db_path.parent)
             self._publish_account_file()
+            self._notify_credential_deleted(credential_id)
             return
         if row is not None and row.provider == "bedrock":
             # Metadata first, then the sealed secret: a failed delete must
@@ -3451,6 +3512,7 @@ class AuthStore:
             self._conn.execute("DELETE FROM auth_credentials WHERE id = ?", (credential_id,))
             self._conn.commit()
             self._publish_account_file()
+            self._notify_credential_deleted(credential_id)
             delete_key(row.data, self._config_dir or self._db_path.parent)
             return
         if row is not None and row.provider == "meta-muse":
@@ -3524,6 +3586,7 @@ class AuthStore:
                         # after the sealed-key ownership check/restore finishes.
                         raise
             self._publish_account_file()
+            self._notify_credential_deleted(credential_id)
             return
         self._conn.execute(
             "DELETE FROM auth_credential_blocks WHERE credential_id = ?", (credential_id,)
@@ -3531,6 +3594,14 @@ class AuthStore:
         self._conn.execute("DELETE FROM auth_credentials WHERE id = ?", (credential_id,))
         self._conn.commit()
         self._publish_account_file()
+        self._notify_credential_deleted(credential_id)
+
+    def _notify_credential_deleted(self, credential_id: int) -> None:
+        for listener in list(_CREDENTIAL_DELETE_LISTENERS):
+            try:
+                listener(self, credential_id)
+            except Exception:  # noqa: BLE001 — logout must not fail on cache hooks
+                logger.debug("credential delete listener failed", exc_info=True)
 
     def delete_credentials_for_provider(
         self, provider: str, disabled_cause: str = "logged-out"
@@ -5360,10 +5431,9 @@ class AuthStore:
         :class:`AuthStoreError` with the underlying transport or IdP error
         chained on ``__cause__``, so a caller can classify on it.
 
-        ``force`` skips the expiry pre-check and refreshes unconditionally, for
-        the one caller that has an authoritative rejection the clock cannot
-        see: an owner-pinned request whose bearer the server answered 401 to
-        (the bridge client, ``team_bridge``). It does NOT bypass the
+        ``force`` skips the expiry pre-check for an authoritative rejection
+        the clock cannot see: a pinned request whose bearer the server
+        answered 401 to (Team Bridge or ChatGPT usage). It does NOT bypass the
         tombstoned-grant check — a grant the IdP has declared dead is dead
         whatever the caller believes — and it stays refresh-single-flight like
         every other path through ``_ensure_oauth_fresh``.
@@ -5378,6 +5448,65 @@ class AuthStore:
         if row_guard is None:
             return await self._ensure_oauth_fresh(row, force=force)
         return await self._ensure_oauth_fresh(row, force=force, row_guard=row_guard)
+
+    async def renew_rejected_openai_access(self, access: OAuthAccess) -> str | None:
+        """Renew only the local login whose ChatGPT usage GET returned 401.
+
+        A subscription change can invalidate a bearer days before its expiry.
+        Never ask the routing cascade for a replacement: it might choose a
+        sibling, and the new usage would be attributed to the rejected login.
+        """
+        if access.kind != "oauth" or access.credential_id <= 0 or not access.account_id:
+            return None
+
+        class AlreadyRenewed(Exception):
+            """A peer rotated this login while the GET or lock was pending."""
+
+        def same_login(data: dict[str, Any]) -> bool:
+            return (
+                data.get("account_id") == access.account_id
+                and data.get("email") == access.email
+                and data.get("authorized_at") == (access.raw or {}).get("authorized_at")
+            )
+
+        def check_login(row: StoredCredential) -> None:
+            if row.provider != "openai" or not same_login(row.data):
+                raise AuthStoreError("OpenAI login changed during usage probe")
+
+        def check_rejected(row: StoredCredential) -> None:
+            check_login(row)
+            if row.data.get("access") != access.access_token:
+                raise AlreadyRenewed
+            if not row.data.get("refresh"):
+                raise AuthStoreError("OpenAI login has no refresh token")
+
+        try:
+            data = await self.ensure_oauth_fresh_or_raise(
+                access.credential_id, force=True, row_guard=check_rejected
+            )
+        except AlreadyRenewed:
+            # Reuse the winner through the normal grant/delegation checks,
+            # not by serving an unchecked database snapshot.
+            data = await self.ensure_oauth_fresh_or_raise(
+                access.credential_id, row_guard=check_login
+            )
+        if not data or not same_login(data):
+            return None
+        token = data.get("access")
+        if not isinstance(token, str) or not token or token == access.access_token:
+            return None
+        # The store can return the minted token even if logout won during
+        # the POST. A new request needs an active login, not just that result.
+        current = self._refreshable_row(access.credential_id)
+        if current is None or current.data.get("access") != token:
+            return None
+        check_login(current)
+        if (
+            self._grant_dead_at(current.data) is not None
+            or self._family_moved_at(current.data) is not None
+        ):
+            return None
+        return token
 
     def refresh_deferred(self, credential_id: int) -> bool:
         """Whether an unsettled send is holding this row's refresh off right now.
@@ -6925,6 +7054,71 @@ class AuthStore:
                 )
             )
         return identities
+
+    def observe_desktop_login(self, provider: str, bearer: str, account_id: str) -> None:
+        """Bind a successful /me to its actual OAuth row, never to request fields."""
+        for row in self.list_credentials(provider):
+            if (
+                row.credential_type == "oauth"
+                and row.data.get("account_id") == account_id
+                and self._row_matches_key(row, bearer)
+            ):
+                self._desktop_login[provider] = row.id, row.created_at
+                return
+        self._desktop_login.pop(provider, None)
+
+    def displayed_oauth_account(self, provider: str) -> str | None:
+        """Only a verified /me row still selected by live routing, never its fallback."""
+        shown = self._desktop_login.get(provider)
+        if shown is None:
+            return None
+        row = self.current_local_oauth_credential(provider, allow_refresh=True)
+        if row is None or (row.id, row.created_at) != shown:
+            return None
+        account = row.data.get("account_id")
+        return account if isinstance(account, str) and account else None
+
+    def current_local_oauth_credential(
+        self, provider: str, *, allow_refresh: bool = False
+    ) -> StoredCredential | None:
+        """Recheck the live person without rotating, refreshing or dialing a broker.
+
+        A new store starts in database order. The desktop may already have
+        displayed another eligible row. Neither case can override demotion,
+        deletion, blocks or a terminal grant. A candidate needing refresh must
+        not be skipped in favour of a different person during a locked check.
+        """
+        if (self._read_only and self.read_only_sidecar_present()) or self.override_keys(provider):
+            return None
+        rows = self._usable_key_rows(provider, "oauth", source=None)
+        # Same eligibility as _base_selection_order, without spending the
+        # anonymous round-robin cursor on a person-scoped operation.
+        allowed = {
+            c.account_id
+            for c in self._reset_candidates(rows, provider, "")
+            if c.state != "depleted"
+        }
+        shown = self._desktop_login.get(provider)
+        for row in sorted(rows, key=lambda r: (r.id, r.created_at) != shown):
+            if row.id not in allowed:
+                continue
+            if self.get_credential(row.id) != row:
+                return None  # the candidate changed during selection
+            creds = row.data
+            if self._grant_dead_at(creds) is not None or self._family_moved_at(creds) is not None:
+                continue  # the normal resolver cannot serve this row, even with network
+            if self._needs_refresh(creds):
+                return row if allow_refresh else None
+            key_fn = self._oauth_key_fn(provider)
+            key = key_fn(creds) if key_fn else creds.get("access")
+            if key:
+                return row
+        return None
+
+    def current_local_oauth_account(self, provider: str) -> str | None:
+        row = self.current_local_oauth_credential(provider)
+        account = row.data.get("account_id") if row is not None else None
+        return account if isinstance(account, str) and account else None
 
     def _fresh_local_oauth(
         self,

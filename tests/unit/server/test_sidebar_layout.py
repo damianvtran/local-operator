@@ -58,7 +58,7 @@ SHIPPED = {
     "version": 1,
     # Notifications under Aida, Schedules folded into More (decision D10).
     "visible": ["aida", "notifications", "library", "projects", "agents", "browser"],
-    "more": ["schedules", "team-bridge", "agent-hub", "mesh"],
+    "more": ["schedules", "team-bridge", "agent-hub", "mesh", "plugins"],
 }
 
 
@@ -81,6 +81,7 @@ def test_the_shipped_arrangement_is_the_design_table() -> None:
         "mesh",
         # APPENDED, never inserted: the tuple is wire vocabulary (D10).
         "notifications",
+        "plugins",
     )
     assert DEFAULT_SIDEBAR_LAYOUT == {"visible": SHIPPED["visible"], "more": SHIPPED["more"]}
     assert read_layout(Path("/nonexistent-config-root")) == SHIPPED
@@ -96,7 +97,7 @@ def test_the_defaults_are_a_fresh_copy_each_call(tmp_path: Path) -> None:
 
 
 def test_a_full_record_round_trips_through_the_file(tmp_path: Path) -> None:
-    written = {"visible": ["library", "aida"], "more": ["mesh", "browser"]}
+    written = {"visible": ["library", "plugins", "aida"], "more": ["mesh", "browser"]}
     stored = write_layout(tmp_path, written)
     assert stored == {"version": 1, **written}
     on_disk = json.loads((tmp_path / SIDEBAR_LAYOUT_FILE).read_text(encoding="utf-8"))
@@ -104,10 +105,13 @@ def test_a_full_record_round_trips_through_the_file(tmp_path: Path) -> None:
     assert read_layout(tmp_path) == stored
 
 
-def test_a_subset_is_stored_as_given(tmp_path: Path) -> None:
-    """The client fills missing ids from the default (design §4), not the server."""
-    stored = write_layout(tmp_path, {"visible": ["browser"], "more": []})
-    assert stored == {"version": 1, "visible": ["browser"], "more": []}
+def test_a_legacy_subset_gets_the_default_plugins_position_only(tmp_path: Path) -> None:
+    # This pre-Plugins file has a different More order than the default layout.
+    saved = {"version": 1, "visible": ["browser"], "more": ["mesh", "agents"]}
+    (tmp_path / SIDEBAR_LAYOUT_FILE).write_text(json.dumps(saved), encoding="utf-8")
+    assert read_layout(tmp_path) == saved
+    stored = write_layout(tmp_path, {"visible": ["browser"], "more": ["mesh", "agents"]})
+    assert stored == {"version": 1, "visible": ["browser"], "more": ["mesh", "agents", "plugins"]}
     assert read_layout(tmp_path) == stored
 
 
@@ -177,7 +181,8 @@ def test_an_unreadable_file_degrades_to_the_defaults(tmp_path: Path) -> None:
 
 def test_a_write_does_not_leave_a_temporary_file_behind(tmp_path: Path) -> None:
     write_layout(tmp_path, {"visible": ["aida"], "more": []})
-    assert sorted(path.name for path in tmp_path.iterdir()) == [SIDEBAR_LAYOUT_FILE]
+    assert (tmp_path / SIDEBAR_LAYOUT_FILE).is_file()
+    assert not list(tmp_path.glob(f".{SIDEBAR_LAYOUT_FILE}.*.tmp"))
 
 
 def test_a_failed_replace_removes_the_temporary_file(tmp_path: Path, monkeypatch) -> None:
@@ -196,7 +201,8 @@ def test_a_failed_replace_removes_the_temporary_file(tmp_path: Path, monkeypatch
     monkeypatch.setattr("local_operator.server.sidebar_layout.os.replace", refuse)
     with pytest.raises(OSError):
         write_layout(tmp_path, {"visible": ["aida"], "more": []})
-    assert sorted(tmp_path.iterdir()) == []
+    assert not (tmp_path / SIDEBAR_LAYOUT_FILE).exists()
+    assert not list(tmp_path.glob(f".{SIDEBAR_LAYOUT_FILE}.*.tmp"))
 
 
 def test_the_store_refuses_a_version_it_does_not_write(tmp_path: Path) -> None:
@@ -204,7 +210,7 @@ def test_the_store_refuses_a_version_it_does_not_write(tmp_path: Path) -> None:
     with pytest.raises(ValidationError):
         write_layout(tmp_path, {"version": 2, "visible": ["aida"], "more": []})
     stored = write_layout(tmp_path, {"version": 1, "visible": ["aida"], "more": []})
-    assert stored == {"version": 1, "visible": ["aida"], "more": []}
+    assert stored == {"version": 1, "visible": ["aida"], "more": ["plugins"]}
 
 
 def test_an_invalid_layout_is_never_persisted(tmp_path: Path) -> None:
@@ -215,13 +221,8 @@ def test_an_invalid_layout_is_never_persisted(tmp_path: Path) -> None:
 
 
 def test_the_model_refuses_more_ids_than_there_are_destinations() -> None:
-    """Ten entries cannot be ten known ids; the bound is pinned anyway.
-
-    The duplicate guard is what rejects this list — with nine known ids a tenth
-    entry must repeat one. The explicit bound exists so the invariant does not
-    depend on a later reader noticing that inference.
-    """
-    assert len(SIDEBAR_DESTINATION_IDS) == 10
+    """A list larger than the vocabulary has to repeat at least one ID."""
+    assert len(SIDEBAR_DESTINATION_IDS) == 11
     with pytest.raises(ValidationError):
         SidebarLayout(visible=list(SIDEBAR_DESTINATION_IDS) + ["aida"], more=[])
 
@@ -270,7 +271,7 @@ async def test_the_read_answers_the_defaults_and_creates_nothing(desktop) -> Non
 @pytest.mark.asyncio
 async def test_the_put_stores_the_record_and_the_read_returns_it(desktop) -> None:
     client, root = desktop
-    wanted = {"visible": ["browser", "aida"], "more": ["mesh"]}
+    wanted = {"visible": ["browser", "aida"], "more": ["plugins", "mesh"]}
     response = await client.put("/v1/desktop/sidebar-layout", json={"layout": wanted})
     assert response.status_code == 200, response.text
     assert response.json()["result"] == {"layout": {"version": 1, **wanted}}
@@ -279,6 +280,33 @@ async def test_the_put_stores_the_record_and_the_read_returns_it(desktop) -> Non
     assert (await client.get("/v1/desktop/sidebar-layout")).json()["result"] == {
         "layout": {"version": 1, **wanted}
     }
+
+
+@pytest.mark.asyncio
+async def test_legacy_put_keeps_plugins_anchored_without_undoing_legacy_moves(desktop) -> None:
+    client, _root = desktop
+    route = "/v1/desktop/sidebar-layout"
+    previous = {"visible": ["aida", "library", "plugins", "projects"], "more": ["mesh"]}
+    assert (await client.put(route, json={"layout": previous})).status_code == 200
+    # Old client moves the nearest preceding row into More and reorders the
+    # rest. The nearest surviving row in the old region is now Projects.
+    legacy = {"visible": ["projects", "aida"], "more": ["library", "mesh"]}
+    expected = {"version": 1, "visible": ["plugins", "projects", "aida"], "more": legacy["more"]}
+    assert (await client.put(route, json={"layout": legacy})).json()["result"]["layout"] == expected
+    assert (await client.get(route)).json()["result"]["layout"] == expected
+    # New client explicitly resets, including Plugins. Its position replaces
+    # the old one rather than applying the legacy anchor.
+    reset = await client.put(route, json={"layout": SHIPPED})
+    assert reset.status_code == 200 and reset.json()["result"]["layout"] == SHIPPED
+    assert (await client.get(route)).json()["result"]["layout"] == SHIPPED
+
+
+def test_a_legacy_write_with_no_same_region_anchor_keeps_plugins_in_that_region(
+    tmp_path: Path,
+) -> None:
+    write_layout(tmp_path, {"visible": ["aida", "plugins"], "more": ["mesh"]})
+    changed = write_layout(tmp_path, {"visible": ["browser"], "more": ["aida", "mesh"]})
+    assert changed == {"version": 1, "visible": ["browser", "plugins"], "more": ["aida", "mesh"]}
 
 
 @pytest.mark.asyncio

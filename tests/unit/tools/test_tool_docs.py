@@ -262,10 +262,11 @@ _WALK_DEPTH_CAP = 2
 # top-arm raise (32,872 -> 33,364), whose child arm carries neither tool and
 # moves only by the shared ``system.md`` paragraph.
 MEASURED_TOKENS: dict[str, int] = {
-    # Music admission: measured through render_tool_doc/count_text_tokens with
-    # complete availability and isolated config. Existing docs are unchanged.
-    "generate_music": 271,
-    "modify_music": 269,
+    # Deferred conditioning fields + one explicit upload/status tool, measured
+    # via render_tool_doc/count_text_tokens with the fully capable inventory.
+    "generate_music": 307,
+    "modify_music": 305,
+    "upload_music_reference": 146,
     "music_status": 87,
     # RE-MEASURED (agent pictures, local-operator #1533 branch): 1364 -> 1408
     # (+44) on the clean arm and 1393 -> 1437 on the tier arm. The delta is the
@@ -376,12 +377,18 @@ MEASURED_TOKENS: dict[str, int] = {
     # RE-MEASURED (pending sign-in handoff, session a64fec9430f3): 1222 -> 1253
     # (+31), the `browser_handoff` field that keys a tab hold to one ask.
     # Measured through this test's own printed table; no other entry moved.
-    "ask": 1253,
+    # RE-MEASURED (autonomy/ask-reduction guidance): 1306 -> 1369 (+63) — wire
+    # descriptions/schema slimmed (-659c off wire, net -93 billed tok top-level)
+    # while off-wire TOOL_NOTES["ask"] gained the 4-point Pre-ask self-check.
+    # Measured through this test's own printed table; no other entry moved.
+    "ask": 1369,
     "ask_withdraw": 389,
     # 295 -> 308 (highlights deliverables, #3392): the new ``deliver`` parameter
     # ("Files to show.") -- re-measured via this test's own print; bash is the only
     # entry that moved. eval carries no pin (context budget; see supplements.pins).
-    "bash": 308,
+    # 308 -> 318: scoped QA jobs, offset by terser background guidance.
+    # Measured with render_tool_doc/count_text_tokens on build_real_tools.
+    "bash": 318,
     # NEW (H5d, Team Bridge): the ``bridge`` doc — take-up's hash rule, the
     # claim lifecycle, and why "decide" is not an op. First measured at 572
     # tokens DELIBERATELY in the canonical (hermetic, tiktoken-exact) arm; every
@@ -516,7 +523,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # by tightening channel_history's null-body prose, channel_thread's field list
     # and shared_history's `not_shared` sentence (same facts, fewer words).
     # Measured by this test's own print; no other ledger entry changes.
-    "bridge": 2002,
+    # 2002 -> 1951: tighten directory/DM/post so the optional Vault reference
+    # hint also fits the cap. Re-measured with this test's renderer, gate closed.
+    "bridge": 1951,
     # Re-measured with this test's canonical isolated renderer: the read-only
     # inspect_ownership operation adds 19 opt-in tokens, not wire prompt cost.
     # 1327 -> 1424 (2026-10-16): the browser `type` secret_ref convention adds
@@ -626,6 +635,19 @@ MEASURED_TOKENS: dict[str, int] = {
     # 1096 -> 1232 is the deliberate cost of advertising `console_resources` and
     # `console_cleanup` in the console doc — the ONLY entry that moved. The two
     # new methods and the capacity/cleanup detail are the whole delta.
+    # Native Computer Use companion tool (deferred; createIf-gated on host.json),
+    # measured via render_tool_doc/count_text_tokens on the full default surface.
+    # RE-MEASURED 2026-12-15 (Phase 2 System 1 visual grounding): 1263 -> 1434
+    # (+171 tokens for op='ground' and its 5 parameters in tool://computer;
+    # deferred so start-of-session wire context budget is unchanged).
+    # RE-MEASURED 2026-12-16 (blanket access + user block list): 1434 -> 1474
+    # (+40 tokens documenting blanket access, Settings -> Computer / lop computer
+    # blocklist, and password managers in deferred tool://computer notes).
+    # RE-MEASURED 2026-12-17 (Mac cursor): 1474 -> 1484 (+10 tokens for the
+    # public `i` label and privacy guidance in the tool://computer description).
+    # RE-MEASURED 2026-12-17 via this ledger: 1484 -> 1580 (+96 deferred tokens
+    # for background leases, cursor scope and worker/browser guidance).
+    "computer": 1580,
     "console": 1228,
     # The ordered-hunks and anchor-line descriptions were shortened without
     # changing their contract; this is the measured tool://edit cost (347 -> 326).
@@ -637,7 +659,10 @@ MEASURED_TOKENS: dict[str, int] = {
     # The alternative was the eval DESCRIPTION, which every session pays for on
     # every request; this is read only by a session about to run a sequence.
     # 3,142 chars of 8,192.
-    "eval": 763,
+    # 763 -> 768 (+5, Gen 14 PR #5319 `show_image`): updated the wire eval
+    # description to document `show_image(source, caption='')` while shrinking
+    # total wire chars (-13 chars).
+    "eval": 768,
     #: Media wave-2 edit lane (2026-10-10): the source paragraph now names
     #: the by-reference input (``source_attachment``) and the edit rungs;
     #: +63 tokens over the 730 the slimming wave measured — re-measured
@@ -705,7 +730,8 @@ MEASURED_TOKENS: dict[str, int] = {
     # this remediation moved.
     # 790 -> 833 (media artifact naming): the ``filename`` stem field's
     # teaching description; the destination/collision rules live in the guide.
-    "generate_video": 833,
+    # Wan edit audio_setting is not the soundtrack boolean (833 -> 864).
+    "generate_video": 864,
     # NEW (sound-generation wave, 2026-10-17): the ``generate_voiceover`` doc
     # — the three rungs and the failover rule, cost and estimates, the
     # language-on-flash limit (no pronunciation dictionaries), MP3-only and
@@ -743,12 +769,21 @@ MEASURED_TOKENS: dict[str, int] = {
     # action and documents member/admin scopes on ``advisory_code``/``status``/
     # ``scope``/``limit`` (728 -> 791; deferred tool, well within the 8 KiB soft
     # cap; no other entry moved).
-    "guard": 791,
+    # Guard cost diagnostics: the two new personal codes in the canonical
+    # member schema move the isolated renderer from 791 to 802 tokens.
+    # Guard ask diagnosis & approval-pause advisory parity (PR 2a): adds
+    # member-accessible offline ``diagnose_asks`` action, optional ``days``
+    # (1-90) and ``repo_path`` params, and ``excessive_human_approval_asks`` in
+    # the canonical member schema (802 -> 910; deferred tool, 0 upfront prompt
+    # tokens, well under the 8 KiB soft cap; no other entry moved).
+    "guard": 910,
     # NEW (LOH-14 agent slice): the ``harness_import`` doc advertises the six
     # actions plus the preview-first/confirm/selection contract. Measured with
     # this test's canonical isolated renderer; no existing entry moved. Round-1
     # remediation trimmed the wire schema descriptions: 297 -> 182.
-    "harness_import": 182,
+    # Bulk selection re-measured at 217; read pagination adds two fields and
+    # concise help (217 -> 261). No other canonical count moved.
+    "harness_import": 261,
     # 675 -> 673 (child-attribution v1): the ``message`` field description was
     # rewritten to say that pause/cancel RECORD it as the stop reason. The new
     # wording is SHORTER than the old ("Body. Required for send/ask/steer/resume;
@@ -778,7 +813,11 @@ MEASURED_TOKENS: dict[str, int] = {
     # 558 -> 650 (integrations update_channel): adds ``update_channel`` op plus
     # ``wake_min_severity``, ``configured_mentions``, and
     # ``allow_deterministic_runbooks`` fields.
-    "integrations": 650,
+    # 650 -> 678 (PR #5122, 76b3e79fe530): adds ``update_app`` to the purpose and
+    # op enum and updates existing ``name``/``description`` help, including that
+    # an empty description clears it. Only this row moved in the isolated
+    # canonical cl100k_base render.
+    "integrations": 678,
     # 350 -> 351 (video phase, 2026-10-10): the ``jobs`` description now says
     # "(task/bash/video)" — the video job type is a model-visible part of what
     # ``op='list'`` shows. One token, re-measured.
@@ -833,6 +872,13 @@ MEASURED_TOKENS: dict[str, int] = {
     # inbox contract and badge-silent ``low`` semantics.
     "notify": 251,
     "patience": 330,
+    # Deferred native setup; measured by this test's printed table.
+    # RE-MEASURED (PR #5255, plugins op='catalog'): 241 -> 365 (+124) is the ONLY
+    # entry that moved — adds the read-only ``catalog`` op and ``category``/``query``/
+    # ``limit`` parameters so agents (including Aida on first-run) can search the
+    # curated catalog without mutating installs; deferred off-wire so start-context
+    # budget is unchanged. Measured through this test's own printed table.
+    "plugins": 365,
     # RE-MEASURED 2026-10-20 (evidence-attachment discoverability): ``project``
     # 1098 -> 1143 is the ONLY entry that moved — the ``attach`` description now
     # names its occasion (frame/chart/log) and the copy-and-limit contract;
@@ -851,7 +897,10 @@ MEASURED_TOKENS: dict[str, int] = {
     "profile_proposal": 131,
     # 345 -> 344 (PR #4566): the ``range`` blurb names the bare ``'start[-]'``
     # form and drops "read". Re-measured via this test's print.
-    "read": 344,
+    # 344 -> 369 (Gen 14 PR 1): adds ``ReadParams.visual`` and updates the
+    # description for native rich-document reading. Re-measured via this test's
+    # canonical isolated renderer; no other entry moved.
+    "read": 369,
     # NEW (redaction policy, PR #2796): the sanctioned public-copy reader.
     # 237 tokens measured through this test's own table; deliberately small —
     # it exists to avoid a bypass, not to be a second file browser.
@@ -867,7 +916,7 @@ MEASURED_TOKENS: dict[str, int] = {
     # No other entry moved.
     "read_public_copy": 133,
     "read_variable": 67,
-    "secret": 186,
+    "secret": 147,
     # NEW in this ledger (profile proposals, PR #3704): ``skill`` became a
     # deferred DEFAULT tool, so the default surface this test walks now renders
     # it; 427 tokens through this test's printed table, schema unchanged.
@@ -929,7 +978,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # `cursor` needs `peer`). Round-1 remediation trimmed the `sessions` field
     # clauses to bring `context-budget` back under budget: 924 -> 905, measured
     # through this test's own printed table; the ONLY entry that moved.
-    "sessions": 905,
+    # Owner-only goal/loop: 905 -> 876 measured with the capable host fixture.
+    # The op enum and field descriptions no longer repeat the accepted sets.
+    "sessions": 898,
     # NEW (wave 4 slice A, 2026-10-10): the ``setting`` doc — the key
     # vocabulary, the op split and the validation-by-registry contract. 191
     # tokens is the deliberate cost of the reference detail staying off the
@@ -985,7 +1036,14 @@ MEASURED_TOKENS: dict[str, int] = {
     # 1574 -> 1646 (+72), the same params and notes line as ``agent``.
     "team": 1646,
     "team_delete": 86,
-    "todo": 536,
+    # RE-MEASURED (Gen 9 PR 1): 536 -> 541 (+5), showing the compact
+    # ``op='init', items=[...]`` call shape in ``build_todo_tool`` description.
+    # RE-MEASURED (parallel activity): 541 -> 564 (+23) for the `start` op and
+    # lookup rules, with shorter always-on items/phase descriptions.
+    # RE-MEASURED (Gen 15 PR 1): 564 -> 560 (-4), reverting ``build_todo_tool``
+    # description to neutral op list without the ``op='init', items=[...]``
+    # call template.
+    "todo": 560,
     # NEW (video phase, 2026-10-10): the ``video_status`` doc — the cold-safe
     # read side: states, the at-most-once registration and the watcher handoff.
     "video_status": 202,
@@ -1000,7 +1058,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # RE-MEASURED (web-research-speed): 348 -> 363 — the new optional
     # ``query`` parameter (passage previews for oversized pages) in the
     # rendered schema, net of the description trimmed to pay for it.
-    "web_fetch": 363,
+    # RE-MEASURED (source photos, PR #5234): 363 -> 346 — the shorter
+    # description more than offsets the new ``photo`` parameter.
+    "web_fetch": 346,
     "web_read": 221,
     # RE-MEASURED (web-research-speed): 189 -> 193 — "with `query`" steers the
     # follow-up fetch of a result toward a passage preview.
@@ -1408,11 +1468,14 @@ def test_the_roster_note_renders_only_when_the_live_enum_supports_it(
     assert "`channel_id`" in allowed and "look up names in `directory`" in allowed
 
 
-def test_the_designated_bridge_reference_fits_the_cap(tmp_path) -> None:
+@pytest.mark.parametrize("vault_open", [False, True])
+def test_the_designated_bridge_reference_fits_the_cap(tmp_path, monkeypatch, vault_open) -> None:
     from types import SimpleNamespace
 
     from local_operator.aida.state import write_state
+    from local_operator.vault_agent import eligibility
 
+    monkeypatch.setattr(eligibility, "is_open", lambda _root: vault_open)
     session_id = "sess_docs_cos"
     write_state(tmp_path, {"session_id": session_id})
     runtime = SimpleNamespace(config_dir=tmp_path, session_id=session_id)
@@ -1423,6 +1486,7 @@ def test_the_designated_bridge_reference_fits_the_cap(tmp_path) -> None:
     doc = make_tool_doc_resolver(lambda: tools)("tool://bridge")
     assert doc is not None
     assert len(doc) <= DOC_SOFT_CAP_CHARS, f"designated tool://bridge: {len(doc)} chars"
+    assert ("vault_items" in doc) is vault_open
     for fact in (
         "Designated chief of staff only",
         "active members and pending invitations",
@@ -1804,8 +1868,11 @@ async def test_session_wrapper_serves_read_tool_urls_over_live_inventory(tmp_pat
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("controls", [False, True])
 @pytest.mark.asyncio
-async def test_read_tool_url_sessions_serves_the_help_op_and_renderer_bytes(tmp_path) -> None:
+async def test_read_tool_url_sessions_serves_the_help_op_and_renderer_bytes(
+    tmp_path, controls: bool
+) -> None:
     """One surface, two entry points: ``read tool://sessions`` == the ``help`` op.
 
     The sessions pilot promises byte parity between its ``help`` payload and
@@ -1819,9 +1886,23 @@ async def test_read_tool_url_sessions_serves_the_help_op_and_renderer_bytes(tmp_
     """
     session = make_session(tmp_path, ScriptedStream([[StreamEndEvent(stop_reason="stop")]]))
     try:
+        if controls:
+            session.set_session_control(
+                available=lambda: True,
+                loop_revision=lambda: 0,
+                loop=lambda *_: {},
+                notify=lambda: None,
+            )
         context = session._build_tool_context()
         tools = {tool.name: tool for tool in create_tools(context)}
         sessions_tool = tools["sessions"]
+        # Benchmark exactly the variant this actual session holds.
+        measured = next(
+            t for t in build_real_tools(".", child=not controls) if t.name == "sessions"
+        )
+        assert (
+            measured.parameters["properties"]["op"] == sessions_tool.parameters["properties"]["op"]
+        )
         # The resolver reads the session's LIVE inventory (the lambda chained
         # in ``Session.__init__``), so the tool must be in it to be served.
         session.refresh_tools([sessions_tool])
@@ -1832,8 +1913,8 @@ async def test_read_tool_url_sessions_serves_the_help_op_and_renderer_bytes(tmp_
         assert result.is_error is False
         text = _text_of(result)
 
-        reference = builtin.render_sessions_reference()
-        # (1) The read serves the registered renderer's bytes, exactly.
+        reference = builtin.render_sessions_reference(controls=controls)
+        # (1) The read serves the held schema's registered renderer bytes.
         assert text == reference
         # (2) ...which are the ``help`` op's payload, exactly.
         help_result = await sessions_tool.execute("call-help", {"op": "help"}, None, None, context)

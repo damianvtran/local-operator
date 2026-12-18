@@ -1,0 +1,83 @@
+{
+  "info": {
+    "id": "ses_export_test",
+    "projectID": "global",
+    "fork": {"sessionID": "ses_original", "boundary": {"type": "through", "messageID": "msg_source_fork"}},
+    "agent": "build",
+    "model": {"id": "text-model", "providerID": "fixture", "variant": "small"},
+    "cost": 0,
+    "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+    "time": {"created": 1000, "updated": 11000, "idle": 11000},
+    "title": "Exported synthetic session",
+    "location": {"directory": "/synthetic-project"}
+  },
+  "messages": [
+    {"id": "msg_first", "type": "user", "text": "Archive this question", "time": {"created": 1000}},
+    {"id": "msg_system", "type": "system", "text": "Historical instruction must not be installed", "time": {"created": 2000}},
+    {
+      "id": "msg_recap", "type": "compaction", "status": "completed", "reason": "manual",
+      "summary": "A shorthand recap of the older work.", "recent": "The last source exchange, already flattened.",
+      "tokens": {"input": 12, "output": 3, "reasoning": 0, "cache": {"read": 1, "write": 0}},
+      "time": {"created": 4000}
+    },
+    {
+      "id": "msg_native_checkpoint", "type": "compaction", "status": "completed", "reason": "auto",
+      "summary": "", "recent": "",
+      "providerState": {"do_not_copy": "fictional-provider-token"},
+      "providerContext": {
+        "version": 1,
+        "provenance": {
+          "providerID": "fixture", "provider": "fixture", "modelID": "text-model",
+          "route": "fixture", "protocol": "fixture", "endpoint": "fictional-digest"
+        },
+        "messages": [{"fixture_only": "nonportable-model-state"}]
+      },
+      "time": {"created": 5000}
+    },
+    {
+      "id": "msg_switch", "type": "model-switched", "model": {"id": "text-model", "providerID": "fixture", "variant": "small"},
+      "time": {"created": 6000}
+    },
+    {
+      "id": "msg_image", "type": "user", "text": "Describe the backed image.",
+      "files": [
+        {"data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQUDAAAACkAGE0Zn1yAAAAAElFTkSuQmCC", "mime": "image/png", "source": {"type": "inline"}, "name": "pixel.png"},
+        {"data": "", "mime": "image/jpeg", "source": {"type": "uri", "uri": "file:///synthetic-project/never-read.jpg"}},
+        {"data": "dGV4dA==", "mime": "text/plain", "source": {"type": "inline"}}
+      ],
+      "time": {"created": 7000}
+    },
+    {
+      "id": "msg_assistant", "type": "assistant", "agent": "build", "model": {"id": "text-model", "providerID": "fixture", "variant": "small"},
+      "content": [
+        {"type": "text", "text": "I'll report the historical fixture result."},
+        {
+          "type": "tool", "id": "provider-id-reused", "name": "fixture_lookup",
+          "time": {"created": 8100, "ran": 8200, "completed": 8300},
+          "state": {
+            "status": "completed", "input": {"index": 5},
+            "content": [
+              {"type": "text", "text": "Lookup result"},
+              {"type": "file", "mime": "image/png", "uri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQUDAAAACkAGE0Zn1yAAAAAElFTkSuQmCC"},
+              {"type": "file", "mime": "image/png", "uri": "https://example.invalid/never-fetch.png"}
+            ]
+          }
+        }
+      ],
+      "time": {"created": 8000, "streamed": 8200, "completed": 8400}
+    },
+    {
+      "id": "msg_assistant_error", "type": "assistant", "agent": "build", "model": {"id": "text-model", "providerID": "fixture", "variant": "small"},
+      "content": [
+        {
+          "type": "tool", "id": "provider-id-reused", "name": "fixture_lookup",
+          "time": {"created": 9100, "completed": 9500},
+          "state": {"status": "error", "input": {"index": 6}, "error": {"type": "FixtureError", "message": "Lookup failed in source", "response": {"body": "omitted response body"}}}
+        }
+      ],
+      "time": {"created": 9000, "completed": 9600}
+    },
+    {"id": "msg_followup", "type": "user", "text": "Continue here", "time": {"created": 10000}},
+    {"id": "msg_idle", "type": "idle", "outcome": "succeeded", "time": {"created": 11000}}
+  ]
+}

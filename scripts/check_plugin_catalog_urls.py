@@ -6,7 +6,7 @@ Default mode (offline, fast, deterministic) checks:
 - Unique plugin IDs and MCP server names
 - Valid categories from :data:`PLUGIN_CATEGORIES`
 - Valid HTTPS URLs (or declared ``${VAR}`` template placeholders backed by ``config_fields``)
-- Presence of ``match_hosts`` for non-templated remote HTTP/SSE connectors
+- Presence of ``match_hosts`` or an exact-endpoint match for non-templated remote connectors
 
 Optional ``--live`` mode additionally sends concurrent lightweight HTTP/HTTPS
 reachability probes (HEAD/GET + RFC 9728 OAuth protected-resource metadata)
@@ -103,6 +103,9 @@ def validate_catalog(path: Path = CATALOG_PATH) -> tuple[list[PluginManifest], l
                     parsed = urlsplit(url)
                     if parsed.scheme != "https" or not parsed.hostname:
                         errors.append(f"{manifest.id}: remote MCP URL must be https:// ({url!r})")
+                    elif manifest.match_exact_endpoint:
+                        if manifest.match_hosts:
+                            errors.append(f"{manifest.id}: exact endpoint must not claim hosts")
                     elif parsed.hostname.lower() not in {h.lower() for h in manifest.match_hosts}:
                         errors.append(
                             f"{manifest.id}: match_hosts should include endpoint hostname "

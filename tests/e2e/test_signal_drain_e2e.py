@@ -1374,8 +1374,10 @@ async def _wait_receipt(
     timeout: float = 90.0,
     child: subprocess.Popen[bytes] | None = None,
     config: Path | None = None,
+    *,
+    min_count: int = 1,
 ) -> dict[str, Any]:
-    """Wait for the receipt a real runtime writes at signal arrival.
+    """Wait until a real runtime's receipt records at least ``min_count`` arrivals.
 
     GENEROUS BY CONSTRUCTION (QA round 1, Q2): the arrival is one small staged
     write on the runtime's own loop, but that loop may be seconds behind under
@@ -1386,11 +1388,11 @@ async def _wait_receipt(
     deadline = loop.time() + timeout
     while loop.time() < deadline:
         found = _receipt(directory)
-        if found is not None:
+        if found is not None and found["count"] >= min_count:
             return found
         await asyncio.sleep(0.05)
     raise AssertionError(
-        f"no signal receipt appeared in {directory}\n"
+        f"signal receipt did not reach count {min_count} in {directory}\n"
         + _receipt_timeout_evidence("signal receipt wait", directory, child, config)
     )
 
@@ -1512,10 +1514,23 @@ async def test_a_runtime_signalled_mid_turn_writes_its_receipt_before_the_drain_
             assert entry["sanction"] == "marker"
             assert rig.children["rcptbusy01"].poll() is None, "the drain must still be running"
             os.kill(rig.children["rcptbusy01"].pid, signal.SIGTERM)  # a repeat
-            await asyncio.sleep(0.5)
-            again = _receipt(directory)
-            assert again is not None and again["count"] == 2
+            # The first receipt already exists; wait for the repeat to be published.
+            again = await _wait_receipt(
+                directory, child=rig.children["rcptbusy01"], config=config, min_count=2
+            )
+            assert again["count"] == 2
             assert again["signals"][-1]["action"] == "repeat-absorbed"
+            # Capture is one-shot: never attribute a repeat to the first sender.
+            if siginfo.supported():
+                sender = again["signals"][0]["sender"]
+                assert sender["state"] == "known", sender
+                assert sender["pid"] == os.getpid(), sender
+                assert sender["uid"] == os.getuid(), sender
+            assert again["signals"][-1]["sender"] == {
+                "state": "unavailable",
+                "reason": "no-siginfo",
+                "could_be": "same-uid-or-root",
+            }
     finally:
         await rig.aclose()
 

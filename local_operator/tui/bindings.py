@@ -922,8 +922,46 @@ _FOLD_BINDINGS: tuple[Binding, ...] = (
     ),
 )
 
+# ---------------------------------------------------------------------------
+# Inline session mentions (`tui/session_ink.py`). Surface: TRANSCRIPT.
+# Ground is `surface` (one step above prose `bg`), which `test_palette_contrast`
+# holds at >= 4.0:1 for `signal` and >= 4.5:1 for `muted` (By-response narration)
+# across all 54 themes — without spending the closed `accent` liveness budget.
+# ---------------------------------------------------------------------------
+_SESSION_MENTION_BINDINGS: tuple[Binding, ...] = (
+    Binding(
+        "session.mention",
+        "signal",
+        "surface",
+        Role.REFERENCE,
+        Surface.TRANSCRIPT,
+        bold=True,
+        note=(
+            "Inline `[Name](session://<id>)` citation in assistant prose. "
+            "`signal` bold on `surface` (no underline) separates a session "
+            "mention from body prose (`fg`), inline code (`signal` plain on "
+            "`bg`), external links (`signal` underlined on `bg`), and ask "
+            "links (`signal` underlined + state mark) without spending the "
+            "closed `accent` liveness budget. `test_palette_contrast` pins "
+            "`signal` >= 4.0:1 and `muted` >= 4.5:1 on `surface` in all 54 themes."
+        ),
+    ),
+    Binding(
+        "session.mention_ground",
+        "surface",
+        "surface",
+        Role.GROUND,
+        Surface.TRANSCRIPT,
+        note="Subtle raised pill ground behind an inline session mention in prose.",
+    ),
+)
+
 BINDINGS: tuple[Binding, ...] = (
-    _MARKDOWN_BINDINGS + _CODE_BINDINGS + _TOOL_ROW_BINDINGS + _FOLD_BINDINGS
+    _MARKDOWN_BINDINGS
+    + _CODE_BINDINGS
+    + _TOOL_ROW_BINDINGS
+    + _FOLD_BINDINGS
+    + _SESSION_MENTION_BINDINGS
 )
 
 #: Derived index. Built once at import time — `BINDINGS` is a module-level

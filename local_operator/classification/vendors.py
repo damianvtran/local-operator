@@ -99,6 +99,7 @@ import json
 import logging
 import math
 import os
+import re
 import time
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
@@ -107,7 +108,8 @@ import httpx
 from pydantic import SecretStr
 
 from local_operator.classification.accounting import note_post
-from local_operator.classification.advisory import GOOGLE_VERTEX, AdvisoryVendor
+from local_operator.classification.advisory import VERTEX_HINTS, AdvisoryVendor
+from local_operator.classification.gemini import DECISION_ROUTES, GeminiDecisionVendor
 from local_operator.classification.types import (
     Answer,
     DecisionRequest,
@@ -136,6 +138,8 @@ logger = logging.getLogger(__name__)
 
 RADIENT_ENDPOINT = "https://api.radienthq.com/v1/decisions"
 """Radient's passthrough of the TypeSafe shape (§10)."""
+
+_RADIENT_ROUTE_HEADER = "X-Radient-Decision-Route"
 
 TYPESAFE_ENDPOINT = "https://api.typesafe.ai/v1/systemone"
 """TypeSafe's native "System One" endpoint — the shape the other two copy."""
@@ -224,10 +228,10 @@ def _criteria_payload(question: Question) -> Any:
     return dict(criteria)
 
 
-def request_body(request: DecisionRequest, model: str) -> dict[str, Any]:
-    """The complete vendor body: model, state, questions."""
+def request_body(request: DecisionRequest, model: str | None) -> dict[str, Any]:
+    """A server-selected model must be absent, not even a JSON null."""
     return {
-        "model": model,
+        **({"model": model} if model is not None else {}),
         "state": request.state,
         "questions": questions_payload(request.questions),
     }
@@ -535,6 +539,7 @@ class _HttpDecisionVendor:
         self._config_dir = config_dir
         # An empty override means "the vendor's own id" — §8's ``model`` key
         # defaults to "", and an empty string is not a model id to send.
+        self._model_pinned = bool(model)
         self.model_id = model or self.default_model
         self._client = client
         self._credential_ttl_s = credential_ttl_s
@@ -711,6 +716,16 @@ class _HttpDecisionVendor:
         self.invalidate_credential()
         return True
 
+    def request_model(self, request: DecisionRequest) -> str | None:
+        """The wire and the ledger must agree about which model was requested."""
+        if (
+            isinstance(self, RadientVendor)
+            and request.radient_suggestions
+            and not self._model_pinned
+        ):
+            return None
+        return self.model_id
+
     async def decide(
         self,
         request: DecisionRequest,
@@ -728,13 +743,24 @@ class _HttpDecisionVendor:
 
         key = await resolve_key()
         if key is None or not key.get_secret_value():
-            raise DecisionVendorError(f"{self.name} has no credential", kind="auth", status=401)
-        body = request_body(request, self.model_id)
-        started = time.monotonic()
+            # Preserve the direct vendor's auth error, but distinguish a local
+            # miss from a real 401 so a cascade of empty legs isn't an outage.
+            raise DecisionVendorError(
+                f"{self.name} has no credential", kind="auth", status=401, attempts=0
+            )
+        model = self.request_model(request)
+        body = request_body(request, model)
 
-        response = await self._send_with(
-            self._client, body, self._headers(key.get_secret_value()), timeout_s
-        )
+        async def send(credential: SecretStr) -> httpx.Response:
+            # Rebuild only the credential on a retry; never mutate the shared
+            # client's headers or carry routing intent into another decision.
+            headers = self._headers(credential.get_secret_value())
+            if model is None:
+                headers[_RADIENT_ROUTE_HEADER] = "resource-suggestions-v1"
+            return await self._send_with(self._client, body, headers, timeout_s)
+
+        started = time.monotonic()
+        response = await send(key)
         refusal = _refusal(response, key.get_secret_value())
         if isinstance(refusal, DecisionSchemaError):
             # Ours, not the vendor's: never quietly retried, never another leg's
@@ -766,9 +792,7 @@ class _HttpDecisionVendor:
             refreshed = await resolve_key()
             if refreshed is None or not refreshed.get_secret_value():
                 raise refusal
-            response = await self._send_with(
-                self._client, body, self._headers(refreshed.get_secret_value()), timeout_s
-            )
+            response = await send(refreshed)
             refusal = _refusal(response, refreshed.get_secret_value())
             if (
                 isinstance(refusal, DecisionVendorError)
@@ -791,9 +815,7 @@ class _HttpDecisionVendor:
                 fallback = await resolve_key()
                 if fallback is None or not fallback.get_secret_value():
                     raise refusal
-                response = await self._send_with(
-                    self._client, body, self._headers(fallback.get_secret_value()), timeout_s
-                )
+                response = await send(fallback)
                 refusal = _refusal(response, fallback.get_secret_value())
         if refusal is not None:
             raise refusal
@@ -847,9 +869,18 @@ class _HttpDecisionVendor:
         # that counts it for the channel ledger (``classification.accounting``): a
         # 401/403 re-send inside a single ``decide`` is a second billable request that
         # no return value would otherwise report.
-        note_post()
+        radient = isinstance(self, RadientVendor)
+        note_post(radient_headers=headers if radient else None)
         try:
-            return await client.post(self.endpoint, json=body, headers=headers, timeout=timeout_s)
+            # An injected client may follow redirects. Neither the opt-in nor
+            # correlation headers belong at a redirect target, even when pinned.
+            return await client.post(
+                self.endpoint,
+                json=body,
+                headers=headers,
+                timeout=timeout_s,
+                follow_redirects=False if radient else httpx.USE_CLIENT_DEFAULT,
+            )
         except httpx.HTTPError as exc:
             raise DecisionVendorError(
                 f"{self.name} transport failure: {type(exc).__name__}",
@@ -901,6 +932,21 @@ def _parse_response(
     # identity (``accounting.answered_record``); parsing it twice would let a
     # future edit read two different objects for the two facts.
     server_cost = cost_from_payload(payload)
+    usage_id = price_version = ""
+    if vendor == "radient" and server_cost is not None:
+        # The shared adapter tolerates non-string fields by stringifying them.
+        # Never turn a number/bool/object into a receipt id. Match the Saver
+        # receipt grammar and allow the registry@date version spelling too.
+        raw = payload["cost"]
+        if isinstance(raw.get("usage_record_id"), str) and re.fullmatch(
+            r"[A-Za-z0-9_.:-]{1,128}", server_cost.usage_record_id
+        ):
+            usage_id = server_cost.usage_record_id
+        if isinstance(raw.get("price_version"), str) and re.fullmatch(
+            r"[A-Za-z0-9_.:@-]{1,64}", server_cost.price_version
+        ):
+            price_version = server_cost.price_version
+    cost_usd: float | None
     if usage_cost is not None:
         # The leg stated its own charge inline (OpenRouter and TypeSafe both do).
         # It wins, and it carries no basis: a `usage.cost` is the request's own
@@ -922,6 +968,8 @@ def _parse_response(
         cost_usd=cost_usd,
         cost_basis=cost_basis,
         cost_model=(server_cost.model or None) if server_cost is not None else None,
+        usage_record_id=usage_id,
+        price_version=price_version,
         latency_s=latency_s,
     )
 
@@ -1067,6 +1115,25 @@ class TypeSafeVendor(_HttpDecisionVendor):
     env_key_names = ("TYPESAFE_API_KEY", "JEV_API_KEY")
 
 
+def _openrouter_custom_base_active() -> bool:
+    """Whether OpenRouter is redirected away from the canonical public API host.
+
+    ``OpenRouterVendor`` targets OpenRouter's alpha decisions route on
+    ``https://openrouter.ai/api/alpha/decisions``, which custom gateways and
+    sandboxed loopback shims do not expose. When ``OPENROUTER_API_BASE`` (or
+    ``OPENROUTER_BASE_URL``) redirects OpenRouter away from
+    :data:`~local_operator.env.DEFAULT_OPENROUTER_API_BASE`, this leg MUST fail
+    closed rather than sending ``OPENROUTER_API_KEY`` and prompt text directly
+    to ``openrouter.ai``.
+    """
+    from local_operator.env import (
+        DEFAULT_OPENROUTER_API_BASE,
+        resolve_openrouter_api_base,
+    )
+
+    return resolve_openrouter_api_base() != DEFAULT_OPENROUTER_API_BASE
+
+
 class OpenRouterVendor(_HttpDecisionVendor):
     """Leg three: OpenRouter's alpha decisions route, the leg that is always available."""
 
@@ -1079,6 +1146,22 @@ class OpenRouterVendor(_HttpDecisionVendor):
     # never spends the dev quota for real work.
     env_key_names = ("OPENROUTER_API_KEY", "OPENROUTER_API_KEY_DEV")
 
+    async def _resolve_key(self, config_dir: "Path | None") -> tuple[SecretStr | None, int | None]:
+        # Fail closed when OpenRouter is redirected to a custom gateway/shim:
+        # this leg's endpoint is pinned to openrouter.ai's alpha decisions route,
+        # so resolving a key would leak OPENROUTER_API_KEY + prompt text outside
+        # the configured base URL.
+        if _openrouter_custom_base_active():
+            return None, None
+        return await super()._resolve_key(config_dir)
+
+    async def credential(self, config_dir: "Path | None") -> SecretStr | None:
+        # Check before consulting any memoized key so an override installed
+        # after an earlier resolve still fails closed with zero egress.
+        if _openrouter_custom_base_active():
+            return None
+        return await super().credential(config_dir)
+
 
 #: The leg classes by name, so the cascade can build a pinned leg without a
 #: branch of its own and a typo in the pin is visible in one place.
@@ -1087,6 +1170,51 @@ VENDOR_CLASSES: dict[str, type[_HttpDecisionVendor]] = {
     TypeSafeVendor.name: TypeSafeVendor,
     OpenRouterVendor.name: OpenRouterVendor,
 }
+
+
+def has_local_fallback(legs: Sequence[DecisionVendor], config_dir: Path | None) -> bool:
+    """Can a later native leg use a known key? Never refresh or borrow to budget a call.
+
+    A normal ``credential`` lookup can contact a mesh peer or refresh OAuth. This
+    lookahead must not: consult only the existing memo, usable API-key rows and
+    static key names, leaving the actual credential resolution to the winning leg.
+    Run off-loop like other synchronous store checks.
+    """
+    from local_operator.providers.auth_store import default_db_path, shared_auth_store
+    from local_operator.providers.registry import stored_provider_env_keys
+
+    db = config_dir / "auth.db" if config_dir is not None else default_db_path()
+    names: set[str] = set()
+    for leg in legs:
+        if not isinstance(leg, _HttpDecisionVendor):
+            continue
+        # Fail closed alongside OpenRouterVendor._resolve_key / credential so
+        # the cascade does not treat a redirected OpenRouter leg as a local
+        # fallback or reserve Google deadline budget for it.
+        if isinstance(leg, OpenRouterVendor) and _openrouter_custom_base_active():
+            continue
+        now = leg._clock()
+        if leg._key and now < leg._key_expires_at:
+            return True
+        # Don't reserve for a tier the 401/403 walk has already left behind.
+        settled = leg._memo_settled_at
+        tier = leg._tier if settled is not None and now < settled + leg._credential_ttl_s else 0
+        names.update(leg.credential_tiers[max(1, tier) :])
+        # Creating a missing auth.db would itself trip the Radient login fence.
+        if tier == 0 and db.is_file():
+            try:
+                store = shared_auth_store(db, config_dir=config_dir)
+                provider = storage_provider_id(leg.provider_id)
+                if store.override_keys(provider) or any(
+                    row.data.get("key")
+                    for row in store._usable_key_rows(provider, "api_key", source=None)
+                ):
+                    return True
+            except Exception:  # A broken auth store doesn't rule out static keys.
+                logger.debug("classification: %s local key probe failed", leg.name)
+    return any(os.environ.get(name) for name in names) or bool(
+        names and names.intersection(stored_provider_env_keys(config_dir))
+    )
 
 
 def build_vendor(
@@ -1099,7 +1227,11 @@ def build_vendor(
     session_id: str | None = None,
 ) -> DecisionVendor:
     """Construct a native leg or a private, auto-only structured hint leg."""
-    if name == GOOGLE_VERTEX:
+    if name in DECISION_ROUTES:
+        return GeminiDecisionVendor(
+            name, config_dir, client=client, auth_store=auth_store, session_id=session_id
+        )
+    if name == VERTEX_HINTS:
         return AdvisoryVendor(
             config_dir, client=client, auth_store=auth_store, session_id=session_id
         )

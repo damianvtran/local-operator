@@ -77,7 +77,13 @@ def mergeable_delta_key(payload: Mapping[str, Any]) -> str | None:
     """
     kind = payload.get("type")
     if kind == "message_update":
-        return f"message_update:{(payload.get('message') or {}).get('id') or ''}"
+        # A desktop rollover replays a whole running body, not an append.
+        # Concatenating deltas while retaining only the later shell would
+        # silently discard that body under queue pressure.
+        message = payload.get("message") or {}
+        if message.get("content") and not payload.get("delta"):
+            return None
+        return f"message_update:{message.get('id') or ''}"
     if kind == "reasoning_delta":
         return f"reasoning_delta:{payload.get('message_id') or ''}"
     return None

@@ -111,6 +111,7 @@ def test_basis_unit_and_channel_mappings_are_total() -> None:
     assert unit_from_wire("mystery") == "mystery"
     assert channel_from_tool_type("speech") == "tts"
     assert channel_from_tool_type("transcription") == "stt"
+    assert channel_from_tool_type("live_transcription") == "stt"
     assert channel_from_tool_type("web_search") == "search"
     assert channel_from_tool_type("brand_new_tool") == "other"
 

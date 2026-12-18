@@ -30,13 +30,15 @@ import json
 import os
 import subprocess
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
-from lop_osworld_v2_adapter import scorer_preflight, vendor_bridge
+from lop_osworld_v2_adapter import fleet, scorer_preflight, vendor_bridge
 from lop_osworld_v2_adapter.adapter import OSWorldV2Adapter
 from lop_osworld_v2_adapter.providers import aws
 from lop_osworld_v2_adapter.providers.fake import FakeProvider
@@ -63,8 +65,11 @@ from local_operator.evaluation.adapters.supervisor import (
 from local_operator.evaluation.adapters.worker import _error_detail
 from local_operator.evaluation.evidence.models import ErrorPayload, canonical_digest
 from local_operator.evaluation.evidence.verify import verify_bundle
+from local_operator.evaluation.lifecycle import CleanupAction, CleanupPlan
 from local_operator.evaluation.protocol import PROTOCOL_VERSION, ActionBatch, TypeAction
 from local_operator.evaluation.runner.episode import EpisodeRunner
+from local_operator.evaluation.runner.rescue_sweep import sweep_rescue_root
+from local_operator.evaluation.runner.secrets import StaticSecretResolver
 from tests.unit.evaluation.adapters.osworld import fixtures, spawn_helpers
 from tests.unit.evaluation.runner.conftest import (
     RecordingResponder,
@@ -231,6 +236,98 @@ async def test_fake_provider_episode_seals_a_valid_bundle(tmp_path: Path, episod
     assert provider.allocated is True
     assert provider.evaluate_calls == 1
     assert provider.terminated_refs == [f"lop-ep-{episode_id}"]
+
+
+@pytest.mark.asyncio
+async def test_sweep_after_refused_trial_allows_same_episode_retry(
+    tmp_path: Path, episode_id: str
+) -> None:
+    provider = FakeProvider(scripted_score=1.0)
+    adapter = _adapter(tmp_path, provider)
+    selector = _selector(tmp_path, adapter._workspace_root, adapter)
+    factory = Mock(return_value=provider)
+    inbox = tmp_path / "rescue"
+    config = build_config(tmp_path, rescue_root=inbox / episode_id)
+    slot = config.rescue_root / "rescue.json"
+
+    def launch(selection: AdapterSelector) -> _AdapterSupervisorShim:
+        worker = OSWorldV2Adapter(provider_factory=factory, workspace_root=adapter._workspace_root)
+        return _AdapterSupervisorShim(worker, selection)
+
+    def runner(trial: str) -> EpisodeRunner:
+        policy = {
+            fleet.RUN: "matched-trial",
+            fleet.HOURS: "6",
+            fleet.LEDGER: str(tmp_path / "fleet.db"),
+            fleet.TRIAL: trial,
+        }
+        infra = _INFRA_VALUES + tuple(
+            ScopedInfraValue(name=name, purpose="benchmark_compute", value=value)
+            for name, value in policy.items()
+        )
+        return EpisodeRunner(
+            replace(_spec_with_task(episode_id), infra_values=infra),
+            config,
+            selector=selector,
+            model=ScriptedModel(["finish"]),
+            launch=launch,
+        )
+
+    refused = await runner("124").run()
+    assert refused.status == "failed_pre_bundle" and slot.exists(), refused.diagnostic
+    assert fleet.TRIAL in (refused.diagnostic or "")
+    factory.assert_not_called()
+    [entry] = await sweep_rescue_root(inbox, StaticSecretResolver({}), launch=launch)
+    assert entry.complete and entry.codes == ("session-closed",), entry
+    assert not slot.exists()
+    factory.assert_not_called()
+
+    retry = await runner("250").run()
+    assert retry.status == "completed", retry.diagnostic
+    factory.assert_called_once_with()
+    assert provider.terminated_refs == [f"lop-ep-{episode_id}"] and not slot.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param({}, id="legacy-session"),
+        {"action_id": "other"},
+        {"kind": "release_instance"},
+        {"resource_ref": "session-" + "0" * 32},
+        {"max_attempts": 1},
+    ],
+)
+async def test_only_exact_legacy_session_can_retire_without_aws(
+    tmp_path: Path, episode_id: str, change: dict[str, Any]
+) -> None:
+    # An AWS workspace with no credentials: rescue must not even build a provider.
+    adapter = OSWorldV2Adapter(workspace_root=tmp_path)
+    selector = _selector(tmp_path, tmp_path, adapter)
+    shim = _AdapterSupervisorShim(adapter, selector)
+    inbox = tmp_path / "rescue"
+    config = build_config(tmp_path, rescue_root=inbox / episode_id)
+    runner = EpisodeRunner(build_spec(episode_id), config, selector=selector, model=ScriptedModel())
+    action = CleanupAction.model_validate(
+        {
+            "action_id": "close-session",
+            "kind": "close_session",
+            "resource_ref": episode_id,
+            "timeout_ms": 5000,
+            "max_attempts": 2,
+            **change,
+        }
+    )
+    runner._persist_descriptor(
+        await shim.handshake(), CleanupPlan(episode_id=episode_id, actions=(action,))
+    )
+    [entry] = await sweep_rescue_root(inbox, StaticSecretResolver({}), launch=lambda _: shim)
+    if change:
+        assert not entry.complete and "three OSWorld refs" in (entry.error or ""), entry
+    else:
+        assert entry.complete and entry.codes == ("session-closed",), entry
+    assert (config.rescue_root / "rescue.json").exists() == bool(change)
 
 
 @pytest.mark.asyncio

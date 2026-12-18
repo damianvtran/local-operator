@@ -30,6 +30,7 @@ that imported that instead would exercise code no PR here changes.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import signal
 import subprocess
@@ -771,6 +772,331 @@ async def test_cold_peer_send_commits_a_recorded_handoff_in_the_real_runtime(
         assert _record_cwd(config, children[0].pid) == str(destination.resolve())
         settled = cwd_move.read_move_intent(config, SESSION_ID)
         assert settled is not None and settled.stage == cwd_move.STAGE_COMMITTED
+    finally:
+        for child in children:
+            _reap(child)
+
+
+def _replies_after_the_peer_message(config_dir: Path) -> int | None:
+    """How many assistant rows follow the peer message in the transcript, or ``None``.
+
+    "The wake ran a turn" as a fact on disk: the message row is written by the
+    delivery, the assistant row only by a turn that actually ran for it.
+    """
+    import json
+
+    path = config_dir / "sessions" / SESSION_ID / "transcript.jsonl"
+    seen_message = False
+    replies = 0
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            payload = json.loads(line).get("payload", {})
+        except ValueError:
+            continue
+        if payload.get("custom_type") == "peer_message":
+            seen_message = True
+        elif seen_message and payload.get("role") == "assistant":
+            replies += 1
+    return replies or None
+
+
+def _exit_reason(config_dir: Path) -> str:
+    """The reason on the session's exit receipt, or ``""`` while it has none."""
+    import json
+
+    path = config_dir / "sessions" / SESSION_ID / "runtime-exit.json"
+    try:
+        return str(json.loads(path.read_text(encoding="utf-8")).get("reason") or "")
+    except (OSError, ValueError):
+        return ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asker", ["stopped", "killed"])
+async def test_a_message_that_wakes_a_session_after_its_asker_left_runs_in_the_destination(
+    headless_tui_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, asker: str
+) -> None:
+    """THE 2026-12-10 INCIDENT (0.120.0), in its real order: retire, then wake.
+
+    A headless session asked to move; the tool answered "handing off ... the next
+    thing to start it (a message, a wake, `lop exec`) starts it in the new
+    directory", and its host — a `lop exec` run, whose turn ending IS its exit —
+    left with the request still ``queued``. Twenty seconds later a peer message
+    cold-woke the session: the successor booted in the OLD directory, found the
+    request, recorded the handoff and retired itself 0.17 s after it started
+    (``runtime-exit.json``: ``socket-stop``, ``requested: true``). The sender read
+    "delivered and woke the session"; no turn ever ran.
+
+    Both ways an asker leaves are driven, because they are repaired in different
+    places and either alone would let the other regress:
+
+    * ``stopped`` — a REAL exec host (``start_exec_control``, the production
+      runtime server and its watcher) is asked mid-turn and then torn down the
+      way a finished run tears it down. Its teardown must publish the handoff.
+    * ``killed`` — the request is on disk under an owner that no longer exists
+      and nothing ever published it: a SIGKILL, a reboot, or any session a
+      0.120.0 host already left this way. The engage must adopt the orphan.
+
+    Then ONE real cold peer send, with no seam replaced between the producer and
+    the child (the spawn observer only keeps the handle for exact-group cleanup).
+    The successor must start in the destination, commit the move, NOT stop itself,
+    and run the turn its message is owed.
+    """
+    from local_operator.mobile.peer_send import deliver_peer_message_outcome
+    from local_operator.session.runtime import launch
+
+    config = headless_tui_env
+    _seed(config, SESSION_ID)
+    source, destination = tmp_path / "source", tmp_path / "destination"
+    source.mkdir()
+    destination.mkdir()
+    for key, value in NO_NOTIFY_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("PYTHONPATH", _REPO_ROOT)
+
+    if asker == "stopped":
+        from local_operator.exec_session import session_cwd
+        from local_operator.session.runtime import server as runtime_server
+        from local_operator.session.runtime.exec_control import start_exec_control
+        from tests.unit.session.runtime.test_exec_control import FakeSession
+
+        session = FakeSession()
+        session.session_id = SESSION_ID
+        setattr(session, "_cwd", str(source))
+        session.is_streaming = True  # the request is made mid-turn
+        control = await start_exec_control(session, cwd=session_cwd(session), supervised=False)
+        try:
+            cwd_move.enqueue_self_move(
+                config,
+                SESSION_ID,
+                requested_cwd=str(destination),
+                effective_cwd=str(source),
+                owner_pid=os.getpid(),
+            )
+            assert runtime_server.notify_move_queued(SESSION_ID, config) == "handoff"
+        finally:
+            await control.aclose()  # the run ends: the asker retires
+    else:
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])  # noqa: S603 — fixed argv
+        gone.wait(timeout=30)
+        cwd_move.enqueue_self_move(
+            config,
+            SESSION_ID,
+            requested_cwd=str(destination),
+            effective_cwd=str(source),
+            owner_pid=gone.pid,
+        )
+        assert _stage(config) == cwd_move.STAGE_QUEUED, "nobody published it"
+
+    children: list[subprocess.Popen[bytes]] = []
+    real_spawn = launch._spawn_runtime
+
+    def observe(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        child = real_spawn(*args, **kwargs)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(launch, "_spawn_runtime", observe)
+    try:
+        outcome = await deliver_peer_message_outcome(
+            None,
+            session_id=SESSION_ID,
+            text="Reply briefly: retire-then-wake regression",
+            mode="mailbox",
+            wake=True,
+            sender={"session_id": "synthetic0001", "name": "handoff regression"},
+        )
+        assert outcome.state == "delivered" and outcome.wake == "acked", outcome
+        assert children, "the target was genuinely cold"
+        assert _record_cwd(config, children[0].pid) == str(
+            destination.resolve()
+        ), "the successor starts in the destination, not where the asker left it"
+        settled = cwd_move.read_move_intent(config, SESSION_ID)
+        assert settled is not None and settled.stage == cwd_move.STAGE_COMMITTED, settled
+        # THE TURN THE MESSAGE IS OWED. Polled off the loop: the child needs this
+        # process to do nothing, and a blocking sleep would not stop it.
+        deadline = time.monotonic() + BOOT_COMMIT_TIMEOUT_S
+        while _replies_after_the_peer_message(config) is None:
+            assert time.monotonic() < deadline, (
+                "the woken session never ran a turn for its message "
+                f"(exit receipt: {_exit_reason(config) or 'none'})"
+            )
+            await asyncio.sleep(0.25)
+        assert (
+            _exit_reason(config) != "socket-stop"
+        ), "the successor must not retire itself under the message that woke it"
+        assert len(children) == 1, "one boot: no retire-and-respawn to get there"
+    finally:
+        for child in children:
+            _reap(child)
+
+
+#: Children write every provider request's wire texts here (one JSON line each).
+#: The ``test_cache_keepalive_fire_e2e`` pattern: a ``sitecustomize`` on the
+#: children's ``PYTHONPATH`` wraps the mock provider and changes nothing about
+#: what it answers — the only way to read what a model in ANOTHER process was
+#: shown, which is the fact this cell is about.
+_REQUEST_TRACE_ENV = "CWD_MOVE_E2E_REQUEST_TRACE"
+
+_REQUEST_TRACE_SITECUSTOMIZE = """\
+import json
+import os
+
+try:
+    from local_operator.providers import clients
+
+    _real_stream = clients.MockClient.stream
+
+    async def _stream(self, request, api_key, oauth_access=None):
+        sink = os.environ.get("CWD_MOVE_E2E_REQUEST_TRACE")
+        if sink:
+            texts = [str(getattr(m, "text", "") or "") for m in request.wire_messages()]
+            with open(sink, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps({"pid": os.getpid(), "texts": texts}) + "\\n")
+        async for event in _real_stream(self, request, api_key, oauth_access):
+            yield event
+
+    clients.MockClient.stream = _stream
+except Exception as exc:  # a broken shim must fail the test loudly, not silently
+    import sys
+
+    print("cwd-move request trace failed:", exc, file=sys.stderr)
+"""
+
+
+def _hold_notices_in_transcript(config_dir: Path, sentence: str) -> int:
+    """How many journalled rows carry the hold sentence (parsed, not grepped)."""
+    import json
+
+    path = config_dir / "sessions" / SESSION_ID / "transcript.jsonl"
+    return sum(
+        1
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if sentence in json.dumps(json.loads(line), ensure_ascii=False)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["wake", "exec"])
+async def test_a_withdrawn_handoff_is_in_the_first_request_of_the_start_that_withdrew_it(
+    headless_tui_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    """THE MODEL IS TOLD ITS MOVE DID NOT HAPPEN BEFORE IT ACTS, on both hosts.
+
+    A recorded handoff whose destination is gone is withdrawn and the session is
+    started in its OLD directory (``cwd_move.spawn_cwd_for_session``). The last
+    thing its transcript says about location is the tool's own "the next thing to
+    start it starts it in the new directory", so the start is only sound if the
+    hold notice is in the FIRST request of the turn that start runs. It was not:
+    the move watcher's first tick announced it, nothing ordered that tick before
+    the turn, and on both routes request #1 carried no notice — the model called
+    a tool in the old tree and learned of the hold at request #2 (agent review
+    round 1, MAJOR-1; 12 of 12 runs).
+
+    Both real hosts, each through its production entry: ``wake`` is one cold peer
+    message (``engage_runtime`` -> a real ``process.amain`` child, whose inbox
+    drain opens the turn), ``exec`` is a real ``lop exec --resume`` standing in
+    the old directory. The only injection is the request trace above.
+    """
+    import json
+
+    from local_operator.tools.builtin import sessions_move_hold_sentence
+
+    config = headless_tui_env
+    _seed(config, SESSION_ID)
+    source, destination = tmp_path / "source", tmp_path / "destination"
+    source.mkdir()
+    destination.mkdir()
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "sitecustomize.py").write_text(_REQUEST_TRACE_SITECUSTOMIZE, encoding="utf-8")
+    trace = tmp_path / "requests.jsonl"
+    for key, value in NO_NOTIFY_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(site), _REPO_ROOT]))
+    monkeypatch.setenv(_REQUEST_TRACE_ENV, str(trace))
+
+    # A PUBLISHED HANDOFF WHOSE ASKER HAS GONE, and then its destination goes too.
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])  # noqa: S603 — fixed argv
+    gone.wait(timeout=30)
+    asked = cwd_move.enqueue_self_move(
+        config,
+        SESSION_ID,
+        requested_cwd=str(destination),
+        effective_cwd=str(source),
+        owner_pid=gone.pid,
+    )
+    assert cwd_move.accept_handoff(config, SESSION_ID, asked) is not None
+    destination.rmdir()
+    sentence = sessions_move_hold_sentence("destination_unavailable", asked.destination_cwd)
+
+    children: list[subprocess.Popen[bytes]] = []
+    try:
+        if route == "wake":
+            from local_operator.mobile.peer_send import deliver_peer_message_outcome
+            from local_operator.session.runtime import launch
+
+            real_spawn = launch._spawn_runtime
+
+            def observe(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+                child = real_spawn(*args, **kwargs)
+                children.append(child)
+                return child
+
+            monkeypatch.setattr(launch, "_spawn_runtime", observe)
+            outcome = await deliver_peer_message_outcome(
+                None,
+                session_id=SESSION_ID,
+                text="Reply briefly: where are you?",
+                mode="mailbox",
+                wake=True,
+                sender={"session_id": "synthetic0001", "name": "hold regression"},
+            )
+            assert outcome.state == "delivered" and outcome.wake == "acked", outcome
+            assert children, "the target was genuinely cold"
+            assert _record_cwd(config, children[0].pid) == str(
+                source.resolve()
+            ), "the withdrawal starts the session where it was"
+            deadline = time.monotonic() + BOOT_COMMIT_TIMEOUT_S
+            while _replies_after_the_peer_message(config) is None:
+                assert time.monotonic() < deadline, "the woken session never ran its turn"
+                await asyncio.sleep(0.25)
+        else:
+            env = {
+                key: value
+                for key, value in os.environ.items()
+                if not key.startswith((*_CHILD_ENV_FAMILIES, "LOP_"))
+            }
+            run = subprocess.Popen(  # noqa: S603 — fixed argv, no shell
+                [sys.executable, "-m", "local_operator", "exec", "--resume", SESSION_ID]
+                + ["--", "Reply briefly: where are you?"],
+                env=env,
+                cwd=str(source),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            children.append(run)
+            output, _ = await asyncio.to_thread(run.communicate, None, BOOT_COMMIT_TIMEOUT_S)
+            assert run.returncode == 0, output.decode("utf-8", "replace")[-2000:]
+
+        requests = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+        # THE TURN'S OWN REQUESTS are the ones that carry the session's history
+        # (the seeded row). A host also asks the provider things that are not
+        # the agent acting — `lop exec` classifies and titles the prompt with
+        # requests holding the prompt alone — and those are not the subject.
+        turn = [request["texts"] for request in requests if "seed" in request["texts"]]
+        assert turn, f"the start ran no turn against the provider: {requests!r}"
+        assert any(sentence in text for text in turn[0]), (
+            "the turn's FIRST request must carry the hold notice; the model was shown only: "
+            + repr([text[:120] for text in turn[0]])
+        )
+        held = cwd_move.read_move_intent(config, SESSION_ID)
+        assert held is not None and held.stage == cwd_move.STAGE_QUEUED, held
+        assert held.request_id == asked.request_id, "the request itself is kept"
+        assert held.blocked_reason == "destination_unavailable"
+        assert _hold_notices_in_transcript(config, sentence) == 1, "said once"
     finally:
         for child in children:
             _reap(child)

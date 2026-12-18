@@ -209,6 +209,21 @@ EVENT_KINDS: frozenset[str] = frozenset(
         # changed. A membership-class event: an incident review asking "how could
         # that device move a session here" is answered by exactly this record.
         "member_capabilities_changed",
+        # THE POOL'S PRE-SPINDOWN DRAIN (``mesh-compute-pool.md`` §3.4, §6.2; emitted
+        # by ``pool_drain``). A member that is about to power off is a membership fact
+        # and a data-loss fact at once: ``drain_started`` names the sessions the drain
+        # took on, ``pool_member_expired`` says the barrier completed, and
+        # ``drain_barrier_timeout`` is the ONLY durable record of what was still owed
+        # to a home that never answered — the pod is gone by the time anyone asks.
+        "drain_started",
+        "pool_member_expired",
+        "drain_barrier_timeout",
+        # The two session rows a drain writes on the HOME side: the copy arrived (with
+        # the reason, so a reader can tell a spin-down flush from a replica pull) and
+        # the placement it left behind. ``reason: "drain"`` is what makes a
+        # spin-down's rewrite auditable (§4 point 3).
+        "session_sync_completed",
+        "session_placement_changed",
         # Learning a membership change from a peer is a MEMBERSHIP event: it is how
         # a member admitted after this device joined becomes visible here at all
         # (Q-R2-1), so an incident review that could not see it would read a
@@ -591,9 +606,9 @@ DETAIL_KEYS: dict[str, frozenset[str]] = {
             "offer_enumeration",
         }
     ),
-    "pairing_confirmed": frozenset({"subject", "role", "answered_by", "shares"}),
+    "pairing_confirmed": frozenset({"subject", "role", "answered_by", "shares", "workload_id"}),
     "invite_minted": frozenset({"role", "expires_at", "bound_device"}),
-    "member_admitted": frozenset({"role", "member_kind", "epoch", "grants"}),
+    "member_admitted": frozenset({"role", "member_kind", "epoch", "grants", "capabilities"}),
     # A device learns about a member it did not know about, from a peer that does.
     # This is a MEMBERSHIP change and it is how a newcomer becomes visible to the
     # devices that were already in the network (Q-R2-1), so it is recorded with the
@@ -601,6 +616,21 @@ DETAIL_KEYS: dict[str, frozenset[str]] = {
     "membership_learned": frozenset({"source", "added", "members", "members_digest"}),
     "member_removed": frozenset({"initiated_by", "rekeyed", "epoch_after"}),
     "member_capabilities_changed": frozenset({"added", "removed", "capabilities", "initiated_by"}),
+    # The pool member's lifecycle and the drain's outcome (``pool_drain``). Session
+    # ids, counts and the bound that was hit — never a byte count from a copy that
+    # did not finish, because a number a reader might sum is worse than no number.
+    # ``trigger`` is the design's closed set (idle|expiry|user|error) and ``cut``
+    # names the sessions whose in-flight turn the grace ended.
+    # ``lifecycle_written`` is the one non-observational field: ``False`` says the
+    # member row could not be moved to ``draining``, so placements were still being
+    # admitted while this drain ran (``pool_drain``, review round 1 MAJOR-3).
+    "drain_started": frozenset({"member", "sessions", "grace_s", "trigger", "lifecycle_written"}),
+    "pool_member_expired": frozenset({"member", "sessions", "cut"}),
+    "drain_barrier_timeout": frozenset({"member", "pending", "pending_count", "deadline_s", "cut"}),
+    "session_sync_completed": frozenset({"peer", "reason", "mode", "bytes", "placement"}),
+    "session_placement_changed": frozenset(
+        {"placement_before", "placement_after", "policy", "reason"}
+    ),
     "member_left": frozenset({"epoch"}),
     # ``recorded`` appears only as ``False``: the drop ran but the self-tombstone
     # could not be saved (relay ``_apply_verified_removal``, #4394 review R2-2).
@@ -1054,6 +1084,14 @@ DURABLE_EVENTS: frozenset[str] = frozenset(
         "trust_changed",
         "member_removed",
         "member_admitted",
+        # A pool member's lifecycle is the record an incident reads to answer "which
+        # sessions were on the pod that powered off, and did the barrier complete".
+        # The pod does not survive to be asked, so these rows are on disk before the
+        # instance is reaped — and ``drain_barrier_timeout`` is the only account of a
+        # home that never acked.
+        "drain_started",
+        "pool_member_expired",
+        "drain_barrier_timeout",
         # A widened authority lost to a power cut would leave a device able to
         # move or delete sessions here with no record of who allowed it.
         "member_capabilities_changed",
@@ -1599,6 +1637,8 @@ class AuditLog:
         disk. Rotation may relocate the row: acknowledge that archive's inode,
         never the new live file merely because its sequence is higher.
         """
+        from local_operator.guardrails.provenance import open_regular_nofollow
+
         if type(identity) is not MentionedFileAuditIdentity:
             return None
         try:
@@ -1648,7 +1688,7 @@ class AuditLog:
                     return None
                 expected = self._required_line.encode("utf-8")
                 path = self._required_path
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                fd = open_regular_nofollow(path)
                 with os.fdopen(fd, "rb") as handle:
                     info = os.fstat(handle.fileno())
                     if (
@@ -1842,7 +1882,9 @@ class AuditLog:
                 # window during which the trail is world-readable.
                 descriptor = os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
                 os.close(descriptor)
-            with self._path.open("a", encoding="utf-8") as handle:
+            # Required receipts authenticate the exact rendered bytes, including
+            # their LF. Never let Windows translate it into a different row.
+            with self._path.open("a", encoding="utf-8", newline="\n") as handle:
                 handle.write(payload)
                 written = os.fstat(handle.fileno())
             if contains_required:
@@ -2503,7 +2545,9 @@ class AuditLog:
             # gzip.close writes its trailer. Sync the COMPLETE archive and its
             # published name before retiring the live copy; syncing the fresh
             # audit_rotated inode afterwards says nothing about these bytes.
-            descriptor = os.open(target, os.O_RDONLY)
+            # Windows fsync uses FlushFileBuffers, which requires GENERIC_WRITE.
+            # A read-only handle would deny every receipt that rotates the row.
+            descriptor = os.open(target, os.O_WRONLY if os.name == "nt" else os.O_RDONLY)
             try:
                 archived = os.fstat(descriptor)
                 os.fsync(descriptor)

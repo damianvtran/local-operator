@@ -28,6 +28,22 @@ def _features(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["plugins", "gcloud_chat_setup"])
+async def test_plugin_features_are_single_source_and_desktop_only(test_app_client, key) -> None:
+    from local_operator.mobile.daemon import _feature_flags as relay_feature_flags
+    from local_operator.server.features import (
+        DESKTOP_ONLY_FEATURES,
+        static_feature_flags,
+    )
+
+    response = await test_app_client.get("/v1/capabilities")
+    assert response.status_code == 200
+    assert _features(response.json())[key] == static_feature_flags()[key] == 1
+    assert key in DESKTOP_ONLY_FEATURES
+    assert key not in relay_feature_flags()
+
+
+@pytest.mark.asyncio
 async def test_a_default_process_advertises_references(test_app_client, monkeypatch):
     """The writer the renderer waits for, present with no configuration.
 
@@ -129,6 +145,7 @@ async def test_the_stt_key_is_advertised_unconditionally(test_app_client):
     assert response.status_code == 200
     features = _features(response.json())
     assert features.get("stt", 0) >= 1
+    assert features.get("stt_receipts", 0) >= 1
 
 
 @pytest.mark.asyncio

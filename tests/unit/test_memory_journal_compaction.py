@@ -569,3 +569,384 @@ def test_preview_creates_nothing_and_works_on_a_read_only_copy(store, tmp_path):
     (copy / "memory.db").chmod(0o444)
     frozen = MemoryStore(copy.parent, MemoryIdentity("session-a", "team-a", "agent-a"), None)
     assert frozen.journal_plan()["ops"]["dropped"] == 1
+
+
+def test_compaction_gcs_aged_capture_tombstones_and_protects_deliberate_and_recent(tmp_path):
+    """CRDT-safe 30d capture-tombstone GC drops only aged capture-lifecycle tombstones."""
+    from local_operator.memory import (
+        TOMBSTONE_GC_AGE_S,
+        expiry_tombstone_id,
+        session_deleted_tombstone_id,
+    )
+
+    cfg = tmp_path / "cfg"
+    live_session = "live-session"
+    gone_session = "gone-session"
+    live_dir = cfg / "sessions" / live_session
+    live_dir.mkdir(parents=True)
+    store = MemoryStore(
+        cfg,
+        MemoryIdentity(live_session, "team-a", "agent-a"),
+        live_dir,
+        origin="device-a",
+    )
+    now = time.time()
+    aged_ms = int((now - TOMBSTONE_GC_AGE_S - 3600) * 1000)
+    recent_ms = int((now - 10 * 86400) * 1000)
+    seq = 0
+
+    def insert_tomb(
+        *,
+        entity_id: str,
+        op_id: str,
+        scope: str,
+        owner: str,
+        hlc_ms: int,
+        parents: list[str] | None = None,
+    ) -> str:
+        nonlocal seq
+        seq += 1
+        op = {
+            "v": 1,
+            "op_id": op_id,
+            "entity_id": entity_id,
+            "origin_device": "device-a",
+            "seq": seq,
+            "hlc": [hlc_ms, 0, "device-a"],
+            "parents": parents if parents is not None else ["p-" + op_id[:12]],
+            "kind": "tombstone",
+            "scope": scope,
+            "owner_key": owner,
+            "fact": None,
+            "body_sha": "0" * 64,
+        }
+        with store.connection() as db:
+            db.execute(
+                "INSERT INTO ops VALUES (?,?,?,?,?,?,?,?)",
+                (op_id, entity_id, "device-a", seq, scope, owner, "tombstone", _dump(op)),
+            )
+            db.commit()
+        return op_id
+
+    # 1-3: Eligible for GC (>30d self-proving capture-lifecycle tombstones).
+    e_exp = "1" * 64
+    gc_exp = insert_tomb(
+        entity_id=e_exp,
+        op_id=expiry_tombstone_id(e_exp, "parent-exp", "device-a"),
+        scope="session",
+        owner=live_session,
+        hlc_ms=aged_ms,
+        parents=["parent-exp"],
+    )
+    e_evict = "2" * 64
+    gc_evict = insert_tomb(
+        entity_id=e_evict,
+        op_id=hashlib.sha256((e_evict + "|evict|m1").encode()).hexdigest(),
+        scope="session",
+        owner=live_session,
+        hlc_ms=aged_ms,
+        parents=["parent-evict"],
+    )
+    e_sdel = "3" * 64
+    gc_sdel = insert_tomb(
+        entity_id=e_sdel,
+        op_id=session_deleted_tombstone_id(e_sdel, "parent-sdel", "device-a"),
+        scope="session",
+        owner=gone_session,
+        hlc_ms=aged_ms,
+        parents=["parent-sdel"],
+    )
+
+    # 4-9: Must NEVER be GC'd (including UUID tombstones on 64-hex entities in gone sessions).
+    keep_uuid_gone_sha64 = insert_tomb(
+        entity_id="4" * 64,
+        op_id="01a10000-0000-7000-8000-000000000004",
+        scope="session",
+        owner=gone_session,
+        hlc_ms=aged_ms,
+    )
+    keep_live_delib_capture = insert_tomb(
+        entity_id="5" * 64,
+        op_id="01a10000-0000-7000-8000-000000000005",
+        scope="session",
+        owner=live_session,
+        hlc_ms=aged_ms,
+    )
+    keep_stated_uuid = insert_tomb(
+        entity_id="01a10000-0000-7000-8000-000000000006",
+        op_id="01a10000-0000-7000-8000-000000000007",
+        scope="session",
+        owner=gone_session,
+        hlc_ms=aged_ms,
+    )
+    keep_global = insert_tomb(
+        entity_id="7" * 64,
+        op_id="01a10000-0000-7000-8000-000000000008",
+        scope="global",
+        owner="global",
+        hlc_ms=aged_ms,
+    )
+    keep_move = insert_tomb(
+        entity_id="8" * 64,
+        op_id="01a10000-0000-7000-8000-000000000009",
+        scope="session",
+        owner=gone_session,
+        hlc_ms=aged_ms,
+        parents=["parent-src", "parent-dst"],
+    )
+    e_recent = "9" * 64
+    keep_recent_exp = insert_tomb(
+        entity_id=e_recent,
+        op_id=expiry_tombstone_id(e_recent, "parent-rec", "device-a"),
+        scope="session",
+        owner=live_session,
+        hlc_ms=recent_ms,
+        parents=["parent-rec"],
+    )
+    # Add a live anchor op as device-a's newest seq so none of 1-3 is pinned as seq floor.
+    store.put("global", fact("Anchor fact keeping device-a seq floor"))
+
+    receipt = _compacted(store)
+    surviving = {op["op_id"] for op in _all_ops(store)}
+    for dropped_id in (gc_exp, gc_evict, gc_sdel):
+        assert dropped_id not in surviving
+    for kept_id in (
+        keep_uuid_gone_sha64,
+        keep_live_delib_capture,
+        keep_stated_uuid,
+        keep_global,
+        keep_move,
+        keep_recent_exp,
+    ):
+        assert kept_id in surviving
+    # Disjoint breakdown: superseded + under_forgotten + tombstones == ops.dropped.
+    assert receipt["dropped"]["superseded"] == 0
+    assert receipt["dropped"]["under_forgotten"] == 0
+    assert receipt["dropped"]["tombstones"] == 3
+    assert (
+        receipt["dropped"]["superseded"]
+        + receipt["dropped"]["under_forgotten"]
+        + receipt["dropped"]["tombstones"]
+        == receipt["ops"]["dropped"]
+    )
+    assert receipt["retained"]["tombstones"] == 6
+    human = render_human(json.dumps(receipt), False, "lop memory")
+    assert "3 aged capture tombstones" in human
+    # Second pass is a clean no-op.
+    assert store.journal_plan()["ops"]["dropped"] == 0
+
+
+def test_compaction_keeps_deliberate_forgets_on_edited_capture_and_promoted_entities(tmp_path):
+    """BLOCKER 1: deliberate UUID tombstones on 64-hex entities (edited captures
+    and promoted session facts) survive compaction even after 35d with dir gone."""
+    from local_operator import memory_capture
+    from local_operator.memory import TOMBSTONE_GC_AGE_S
+
+    cfg = tmp_path / "cfg"
+    aged_ms = int((time.time() - TOMBSTONE_GC_AGE_S - 5 * 86400) * 1000)
+
+    # (a) Capture edited to deliberate active -> deliberately forgotten -> dir deleted.
+    sess_a = "edited-cap-session"
+    dir_a = cfg / "sessions" / sess_a
+    dir_a.mkdir(parents=True)
+    store_a = MemoryStore(cfg, MemoryIdentity(sess_a), dir_a, origin="device-a")
+    memory_capture.persist(
+        store_a,
+        "m1",
+        [{"title": "Edited cap", "body": "Captured then promoted to deliberate", "tags": ["ask"]}],
+        "ok",
+        committed_at=time.time(),
+    )
+    with store_a.connection() as db:
+        row = db.execute("SELECT entity_id, op_id FROM current WHERE owner=?", (sess_a,)).fetchone()
+    cap_entity, cap_rev = row[0], row[1]
+    edited = store_a.put(
+        "session",
+        {"title": "Edited cap", "body": "Edited deliberate body", "status": "active"},
+        entity=cap_entity,
+        expected_version=cap_rev,
+    )
+    forgotten_cap = store_a.put(
+        "session", {}, entity=cap_entity, expected_version=edited["version"], forget=True
+    )
+    shutil.rmtree(dir_a)
+
+    # (b) Promoted session stated fact (64-hex entity) -> deliberately forgotten -> dir deleted.
+    src_store = MemoryStore(
+        tmp_path / "src", MemoryIdentity("src-sess"), tmp_path / "src-dir", origin="device-src"
+    )
+    src_store.put("session", {"title": "Promoted stated", "body": "Important stated note"})
+    with src_store.connection() as db:
+        src_ops = [json.loads(r[0]) for r in db.execute("SELECT data FROM ops")]
+    sess_b = "promoted-session"
+    dir_b = cfg / "sessions" / sess_b
+    dir_b.mkdir(parents=True)
+    store_b = MemoryStore(cfg, MemoryIdentity(sess_b), dir_b, origin="device-a")
+    store_b.apply_ops(src_ops, contiguous=False, portable=True, promote=True)
+    with store_b.connection() as db:
+        prom_row = db.execute(
+            "SELECT entity_id, op_id FROM current WHERE owner=?", (sess_b,)
+        ).fetchone()
+        promoted_put = json.loads(
+            db.execute("SELECT data FROM ops WHERE op_id=?", (prom_row[1],)).fetchone()[0]
+        )
+    prom_entity, prom_rev = prom_row[0], prom_row[1]
+    assert len(prom_entity) == 64
+    forgotten_prom = store_b.put(
+        "session", {}, entity=prom_entity, expected_version=prom_rev, forget=True
+    )
+    shutil.rmtree(dir_b)
+
+    # Backdate both deliberate tombstones >30d and keep device-a seq floor on a live op.
+    with store_a.connection() as db:
+        for op_id in (forgotten_cap["version"], forgotten_prom["version"]):
+            raw = json.loads(
+                db.execute("SELECT data FROM ops WHERE op_id=?", (op_id,)).fetchone()[0]
+            )
+            raw["hlc"][0] = aged_ms
+            db.execute("UPDATE ops SET data=? WHERE op_id=?", (_dump(raw), op_id))
+        db.commit()
+    store_a.put("global", fact("Anchor op for seq floor"))
+
+    _compacted(store_a)
+    surviving = {op["op_id"] for op in _all_ops(store_a)}
+    assert forgotten_cap["version"] in surviving
+    assert forgotten_prom["version"] in surviving
+    # Replaying the promoted put cannot resurrect the forgotten promoted fact.
+    store_b.apply_ops([promoted_put], contiguous=False)
+    assert store_b.show("session", prom_entity)["status"] == "forgotten"
+    with store_b.connection() as db:
+        assert (
+            db.execute("SELECT 1 FROM current WHERE entity_id=?", (prom_entity,)).fetchone() is None
+        )
+
+
+def test_compaction_keeps_expiry_tombstone_with_live_chained_successor(tmp_path):
+    """MAJOR 1: an aged expiry tombstone T0 whose chained successor E1 exists in
+    by_entity must not be GC'd, or persist() resurrects text at E0 bypassing E1."""
+    from local_operator import memory_capture
+    from local_operator import memory_maintenance as mm
+    from local_operator.memory import TOMBSTONE_GC_AGE_S, is_expiry_tombstone
+
+    cfg = tmp_path / "cfg"
+    sess = "chain-session"
+    sess_dir = cfg / "sessions" / sess
+    sess_dir.mkdir(parents=True)
+    store = MemoryStore(cfg, MemoryIdentity(sess), sess_dir, origin="device-a")
+    body = "Keep the legacy deployment guard active across restarts"
+    now = time.time()
+
+    # 1. Capture E0 and expire it with T0.
+    memory_capture.persist(
+        store,
+        "m1",
+        [{"title": body[:40], "body": body, "tags": ["decision"]}],
+        "ok",
+        committed_at=now - 20 * 86400,
+    )
+    assert mm.run_pass(cfg, now=now)["expired"] == 1
+    with store.connection() as db:
+        t0 = next(
+            op
+            for op in (json.loads(r[0]) for r in db.execute("SELECT data FROM ops"))
+            if is_expiry_tombstone(op)
+        )
+        e0 = t0["entity_id"]
+        # Age T0 past 30 days.
+        t0["hlc"][0] = int((now - TOMBSTONE_GC_AGE_S - 5 * 86400) * 1000)
+        db.execute("UPDATE ops SET data=? WHERE op_id=?", (_dump(t0), t0["op_id"]))
+        db.commit()
+
+    # 2. Re-capture chains to E1 = sha256(E0|T0); then deliberately forget E1.
+    memory_capture.persist(
+        store,
+        "m2",
+        [{"title": body[:40], "body": body, "tags": ["decision"]}],
+        "ok",
+        committed_at=now,
+    )
+    e1 = hashlib.sha256(f"{e0}|{t0['op_id']}".encode()).hexdigest()
+    e1_state = store.show("session", e1)
+    assert e1_state["status"] == "candidate"
+    store.put("session", {}, entity=e1, expected_version=e1_state["version"], forget=True)
+    store.put("global", fact("Anchor op for seq floor"))
+
+    # 3. Compact: T0 MUST stay because E1 is in by_entity.
+    _compacted(store)
+    surviving = {op["op_id"] for op in _all_ops(store)}
+    assert t0["op_id"] in surviving
+
+    # 4. Subsequent persist() follows E0 -> E1, sees E1's deliberate tombstone, no resurrection!
+    memory_capture.persist(
+        store,
+        "m3",
+        [{"title": body[:40], "body": body, "tags": ["decision"]}],
+        "ok",
+        committed_at=now + 60,
+    )
+    with store.connection() as db:
+        live_session = db.execute("SELECT entity_id FROM current WHERE scope='session'").fetchall()
+    assert live_session == []
+
+
+def test_apply_ops_drops_expired_unreviewed_capture_without_resurrection_or_seq_gap(store):
+    """Offline peer returning with an expired unreviewed capture put cannot resurrect it."""
+    from local_operator.memory import CAPTURE_AUTHOR
+
+    old = time.time() - 35 * 86400
+    expired_fact = {
+        "title": "Old capture",
+        "body": "Old captured ask from 35 days ago",
+        "tags": ["ask"],
+        "aliases": [],
+        "source": {"session": "session-a", "kind": "compaction", "author": CAPTURE_AUTHOR},
+        "status": "candidate",
+        "verified_at": None,
+        "expires_at": int(old) + 14 * 86400,
+        "pinned": False,
+        "subject": "",
+        "created_at": old,
+        "source_time": old,
+        "replaces": "",
+    }
+    expired_op = {
+        "v": 1,
+        "op_id": "a" * 64,
+        "entity_id": "b" * 64,
+        "origin_device": "device-offline",
+        "seq": 1,
+        "hlc": [int(old * 1000), 0, "device-offline"],
+        "parents": [],
+        "kind": "put",
+        "scope": "session",
+        "owner_key": "session-a",
+        "fact": expired_fact,
+        "body_sha": hashlib.sha256(_dump(expired_fact).encode()).hexdigest(),
+    }
+    live_fact = dict(
+        expired_fact,
+        title="Deliberate fact",
+        body="Live deliberate fact after expired capture",
+        status="active",
+        expires_at=None,
+        source={"session": "session-a", "kind": "reported", "author": "main"},
+    )
+    live_op = {
+        "v": 1,
+        "op_id": "01a20000-0000-7000-8000-000000000002",
+        "entity_id": "01a20000-0000-7000-8000-000000000001",
+        "origin_device": "device-offline",
+        "seq": 2,
+        "hlc": [int(time.time() * 1000), 0, "device-offline"],
+        "parents": [],
+        "kind": "put",
+        "scope": "session",
+        "owner_key": "session-a",
+        "fact": live_fact,
+        "body_sha": hashlib.sha256(_dump(live_fact).encode()).hexdigest(),
+    }
+    assert store.apply_ops([expired_op], origins={"device-offline"}, contiguous=True) == 0
+    assert {op["op_id"] for op in _all_ops(store)} == set()
+    # Contiguous seq=2 succeeds because seq=1 advanced _seq_high_water.
+    assert store.apply_ops([live_op], origins={"device-offline"}, contiguous=True) == 1
+    assert store.show("session", live_op["entity_id"])["fact"]["body"] == live_fact["body"]

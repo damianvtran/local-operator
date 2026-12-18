@@ -18,7 +18,7 @@ from textual import events
 from textual.binding import Binding
 from textual.message import Message
 
-from local_operator.harness.rows import is_internal_mcp_notice
+from local_operator.harness.rows import is_internal_transcript_notice
 from local_operator.harness.types import ImageContent
 from local_operator.i18n.keys import tui_small as copy
 from local_operator.i18n.text import tr
@@ -30,6 +30,7 @@ from local_operator.team_bridge.card import bridge_card_sender, bridge_card_text
 from local_operator.tui.bridge_card_body import card_body_loader, card_conversation
 from local_operator.tui.session_interaction import SessionDraft
 from local_operator.tui.widgets.image_block import ImageBlock
+from local_operator.tui.widgets.inline_replies import ReplySheet
 from local_operator.tui.widgets.transcript import (
     AskResponseBlock,
     NoticeBlock,
@@ -1060,11 +1061,11 @@ class SessionPresentation:
 
 
 def visible_settled_history(history: list[Any]) -> list[Any]:
-    """MCP guidance spends no visible row or paging budget; keep replay intact."""
+    """Internal notices spend no visible row or paging budget; keep replay intact."""
     return [
         message
         for message in history
-        if not is_internal_mcp_notice(getattr(message, "custom_type", None))
+        if not is_internal_transcript_notice(getattr(message, "custom_type", None))
     ]
 
 
@@ -1186,9 +1187,6 @@ def project_settled_rows(
         SESSION_INCIDENT_MESSAGE_TYPE,
         SESSION_SEND_NOTICE_MESSAGE_TYPE,
         TEAM_BRIDGE_MESSAGE_TYPE,
-    )
-    from local_operator.harness.message_types import (
-        TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE as TEAM_REDERIVATION_CUSTOM_TYPE,
     )
 
     # The row DECISIONS this fold shares with the phone's. Held outside both
@@ -1672,18 +1670,6 @@ def project_settled_rows(
                 self._append_block(NoticeBlock(text, kind=kind, fold_width=fold_width))
                 appended = True
                 continue
-            # A team binding re-derived from a prose-only or narrowing edit
-            # (``network/move_team.py`` "Local re-derivation"), journaled once
-            # by the owning runtime. A transcript row so a VIEWER paints it
-            # too. `note`: news the operator should know about, not a fault
-            # and not something to act on.
-            if getattr(message, "custom_type", None) == TEAM_REDERIVATION_CUSTOM_TYPE:
-                details = getattr(message, "details", None) or {}
-                text = str(details.get("text", "")).strip()
-                if text:
-                    self._append_block(NoticeBlock(text, kind="note", fold_width=fold_width))
-                    appended = True
-                continue
             # A compaction that did NOT run. Rendered here for the same
             # reason as the row above: a custom row with no renderer is a
             # row nobody sees, and this one exists to CORRECT the
@@ -1900,7 +1886,10 @@ def project_settled_rows(
             if role == "tool":
                 continue  # already rendered beside the call that asked for it
             text = getattr(message, "text", "") or ""
-            text = text.strip() if isinstance(text, str) else ""
+            if not isinstance(text, str):
+                text = ""
+            elif role != "assistant":
+                text = text.strip()
             if role == "user":
                 # A hub steer persists as a user-role row whose text is the
                 # model envelope. The producer marks it with the typed facts in
@@ -2129,15 +2118,14 @@ def project_settled_rows(
             # inherit the open-on-settle flag.
             bang_pending = self._replay_bang_pending
             self._replay_bang_pending = False
-            # Through the shared helper even though this loop already
-            # stripped: the DECISION about what an assistant row shows is the
-            # thing both surfaces must read from one place. Leaving it as a
-            # bare truthiness test here is what let the phone's own bare test
-            # drift — the helper is only load-bearing if both hosts call it.
-            if getattr(message, "_inline_ui_source_version", None) == 1:
-                text = terminal_inline_ui(text, streaming=False)
+            # Project the untrimmed source before normalizing row padding:
+            # leading columns can distinguish example code from a live task.
+            replies: list[dict[str, Any]] = []
+            version = getattr(message, "_inline_ui_source_version", None)
+            if type(version) is int and version == 1:
+                text = terminal_inline_ui(text, streaming=False, replies=replies)
             elif overlay := getattr(message, "_inline_ui_overlay", None):
-                text = terminal_inline_ui_overlay(text, message.id, overlay)
+                text = terminal_inline_ui_overlay(text, message.id, overlay, replies=replies)
             # HOISTED above the block gate: the same two fields the live path
             # classifies on have to be in hand BEFORE the block is created,
             # because the decision is whether to create it at all.
@@ -2161,8 +2149,11 @@ def project_settled_rows(
                 has_tool_calls=bool(tool_calls),
             )
             hidden = hide_narration and narration
-            if assistant_row_text(text) and not hidden:
+            text = assistant_row_text(text)
+            if text and not hidden:
                 block = AssistantBlock()
+                if not narration:
+                    block.replies = tuple(ReplySheet(payload) for payload in replies)
                 block.completion_anchor_id = str(getattr(message, "id", ""))
                 # Before `update_text`: this block authors its rows through the
                 # fold ladder on every update, and a hint set afterwards would

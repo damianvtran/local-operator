@@ -38,11 +38,100 @@
  *   taken from `id`.
  */
 import type { TranscriptEntry } from "../types";
+import { hasCompletedVideoStatusDetails, hasVideoReceiptDetails } from "./condense-predicates";
+
+/**
+ * Typed internal context/bookkeeping notices that must never paint or shift
+ * turns (matching Core `is_internal_transcript_notice` and Desktop `#2340`).
+ */
+const INTERNAL_TRANSCRIPT_NOTICE_TYPES = new Set([
+	"session_mcp_unavailable",
+	"session_model_switch",
+	"team_rederivation_notice",
+]);
 
 /** Keep the render fallback compatible with pre-filter relay frames/pages. */
-export function isInternalMcpNotice(entry: TranscriptEntry): boolean {
-	return entry.kind === "notice" &&
-		(entry.custom_type || entry.details?.custom_kind) === "session_mcp_unavailable";
+export function isInternalTranscriptNotice(entry: TranscriptEntry): boolean {
+	const customType = entry.custom_type || entry.details?.custom_kind;
+	return (
+		entry.kind === "notice" &&
+		typeof customType === "string" &&
+		INTERNAL_TRANSCRIPT_NOTICE_TYPES.has(customType)
+	);
+}
+
+/** Backwards-compatible alias for earlier callers. */
+export const isInternalMcpNotice = isInternalTranscriptNotice;
+
+const EPHEMERAL_NESTED_TOOL_CALL_RE = /^(.+):([0-9a-f]{32})$/;
+
+/**
+ * Extract the outer call id from a live nested `eval` sub-call id
+ * (`<outer_call_id>:<32-lowercase-hex>`, emitted by `harness/loop.py`).
+ */
+export function outerEvalCallId(toolCallId: string | undefined): string | null {
+	if (typeof toolCallId !== "string") return null;
+	const match = EPHEMERAL_NESTED_TOOL_CALL_RE.exec(toolCallId);
+	return match && match[1].length > 0 ? match[1] : null;
+}
+
+/** Whether a notice entry is a transient `attention="user_action"` waiting notice. */
+export function isUserActionNotice(entry: TranscriptEntry): boolean {
+	return entry.kind === "notice" && entry.details?.attention === "user_action";
+}
+
+/**
+ * Collect row ids owned by owner-certified `peer_cycle` disclosures so wrapped
+ * `send` child rows inside `eval` are never treated as ephemeral.
+ */
+export function certifiedPeerCycleMemberIds(
+	entries: readonly TranscriptEntry[],
+): Set<string> {
+	const ids = new Set<string>();
+	for (const entry of entries) {
+		if (entry.kind !== "peer_message") continue;
+		const stamp = entry.details?.peer_cycle;
+		if (
+			stamp !== null &&
+			typeof stamp === "object" &&
+			!Array.isArray(stamp) &&
+			Array.isArray((stamp as { member_ids?: unknown }).member_ids)
+		) {
+			for (const id of (stamp as { member_ids: unknown[] }).member_ids) {
+				if (typeof id === "string" && id.length > 0) ids.add(id);
+			}
+		}
+	}
+	return ids;
+}
+
+/**
+ * Whether `entry` is a live ephemeral nested `eval` sub-call that has no
+ * durable transcript row of its own (excluding certified `peer_cycle` child
+ * disclosure rows).
+ */
+export function isEphemeralNestedEvalTool(
+	entry: TranscriptEntry,
+	certifiedPeerMemberIds?: ReadonlySet<string>,
+): boolean {
+	if (entry.kind !== "tool") return false;
+	if (outerEvalCallId(entry.tool_call_id) === null) return false;
+	if (certifiedPeerMemberIds?.has(entry.id)) return false;
+	return true;
+}
+
+/**
+ * Whether `entry` is transient live-only state that must NOT survive in client
+ * `heldLive` retention once the daemon retires it from `entries`.
+ */
+export function isTransientLiveEntry(
+	entry: TranscriptEntry,
+	certifiedPeerMemberIds?: ReadonlySet<string>,
+): boolean {
+	return (
+		isUserActionNotice(entry) ||
+		isEphemeralNestedEvalTool(entry, certifiedPeerMemberIds)
+	);
 }
 
 /**
@@ -124,6 +213,7 @@ export type CondenseRecord =
 			stopped: boolean;
 			/** Always false on this wire: a send mailbox is not modelled (G8). */
 			neverSent: boolean;
+			notRunKind?: string | null;
 			notRunReason: null;
 			durationS: number | null;
 			startedAt?: number | null;
@@ -132,14 +222,25 @@ export type CondenseRecord =
 			summary?: string;
 			args?: Record<string, unknown>;
 			details?: Record<string, unknown>;
+			video?: true;
 	  })
-	| (Base & { kind: "notice"; text: string; level: string; complete: boolean })
+	| (Base & {
+			kind: "notice";
+			text: string;
+			level: string;
+			complete: boolean;
+			/** Present only while the named running tool is waiting on operator action. */
+			userAction?: { tool_call_id: string };
+	  })
 	| (Base & {
 			kind: "custom";
 			text: string;
 			customType: string;
 			level: string;
 			receipt?: CondenseReceipt;
+			monitorAlert?: true;
+			music?: true;
+			video?: true;
 			details?: Record<string, unknown>;
 	  })
 	| (Base & { kind: "wake"; text: string })
@@ -235,7 +336,15 @@ function mapCondenseRecord(entry: TranscriptEntry): CondenseRecord | null {
 			 * really is thinking and the turn must not condense under the reader.
 			 */
 			return { kind: "assistant", id, ts, text: "", streaming: true };
-		case "tool":
+		case "tool": {
+			const rawFault = entry.details?.__fault;
+			const notRunKind =
+				rawFault === "skipped" || rawFault === "aborted" ? rawFault : null;
+			const hasCompletedVideoStatus =
+				entry.tool_name === "video_status" &&
+				entry.tool_state !== "failed" &&
+				entry.tool_state !== "interrupted" &&
+				hasCompletedVideoStatusDetails(entry.details);
 			return {
 				kind: "tool",
 				id,
@@ -247,6 +356,7 @@ function mapCondenseRecord(entry: TranscriptEntry): CondenseRecord | null {
 				isError: entry.tool_state === "failed",
 				stopped: entry.tool_state === "interrupted",
 				neverSent: false,
+				...(notRunKind ? { notRunKind } : {}),
 				notRunReason: null,
 				// `0.0` means UNKNOWN on this wire, never "instant": the desktop
 				// never claims `0s` (`factsOf`), so a zero becomes null here.
@@ -255,17 +365,29 @@ function mapCondenseRecord(entry: TranscriptEntry): CondenseRecord | null {
 				summary: entry.summary,
 				args: entry.details?.args as Record<string, unknown> | undefined,
 				details: entry.details as Record<string, unknown> | undefined,
+				...(hasCompletedVideoStatus ? { video: true as const } : {}),
 			};
+		}
 		case "notice": {
-			// Empty bookkeeping notices have no renderable content; the MCP
-			// exception is typed, so genuine warnings with the same text stay.
-			if (isInternalMcpNotice(entry) || !entry.text.trim()) return null;
+			// Internal runtime notices are typed, so genuine warnings with the same text stay.
+			if (isInternalTranscriptNotice(entry)) return null;
 			const severity = String(entry.details?.severity ?? "info");
 			const customType = entry.custom_type || (typeof entry.details?.custom_kind === "string" ? entry.details.custom_kind : "");
 			// Durable music snapshots are observer bookkeeping, not result receipts.
 			// Match the desktop's silent-custom predicate even if a producer adds
 			// text; explicit job_result notices must remain visible and foldable.
 			if (customType === "music_job_v1") return null;
+			const isMusicReceiptNotice =
+				customType === "job_result" &&
+				entry.details?.material === "music" &&
+				(entry.details?.tracks === undefined || Array.isArray(entry.details?.tracks));
+			const isVideoReceiptNotice =
+				customType === "job_result" &&
+				!isMusicReceiptNotice &&
+				hasVideoReceiptDetails(entry.details);
+			// Empty bookkeeping notices have no renderable content; media
+			// receipts carry their own visible body even without prose.
+			if (!entry.text.trim() && !isMusicReceiptNotice && !isVideoReceiptNotice) return null;
 			if (customType === "wake_prompt" || entry.details?.notice_kind === "wake")
 				return { kind: "wake", id, ts, text: entry.text };
 			if (customType === "session_incident")
@@ -283,6 +405,12 @@ function mapCondenseRecord(entry: TranscriptEntry): CondenseRecord | null {
 					customType === "team_bridge_message" && (label || sender)
 						? { ...(label ? { label } : {}), ...(sender ? { sender } : {}) }
 						: undefined;
+				const monitorKind = entry.details?.kind;
+				const monitorAlert =
+					customType === "monitor_prompt" &&
+					(monitorKind === "disabled" ||
+						monitorKind === "stalled" ||
+						monitorKind === "blind");
 				const details = entry.details as Record<string, unknown> | undefined;
 				return {
 					kind: "custom",
@@ -292,9 +420,21 @@ function mapCondenseRecord(entry: TranscriptEntry): CondenseRecord | null {
 					customType,
 					level: "info",
 					...(receipt ? { receipt } : {}),
+					...(monitorAlert ? { monitorAlert: true as const } : {}),
+					...(isMusicReceiptNotice ? { music: true as const } : {}),
+					...(isVideoReceiptNotice ? { video: true as const } : {}),
 					...(details ? { details } : {}),
 				};
 			}
+			const rawActionCallId =
+				entry.details?.attention === "user_action" &&
+				typeof entry.details?.tool_call_id === "string"
+					? entry.details.tool_call_id.trim()
+					: "";
+			const userAction =
+				rawActionCallId && entry.terminal !== true
+					? { tool_call_id: rawActionCallId }
+					: undefined;
 			return {
 				kind: "notice",
 				id,
@@ -305,6 +445,7 @@ function mapCondenseRecord(entry: TranscriptEntry): CondenseRecord | null {
 				// is the desktop's `complete`, and the relay's terminal flag is the
 				// only fact that says a turn ended here.
 				complete: entry.terminal === true,
+				...(userAction ? { userAction } : {}),
 			};
 		}
 		case "compaction":
@@ -518,7 +659,7 @@ export function toCondenseRecords(entries: readonly TranscriptEntry[]): Condense
 	 */
 	let carryInvocationStart = false;
 	for (const entry of entries) {
-		if (isInternalMcpNotice(entry)) continue;
+		if (isInternalTranscriptNotice(entry)) continue;
 		if (entry.invocation_start === true) carryInvocationStart = true;
 		let record = toCondenseRecord(entry);
 		if (record === null) continue;

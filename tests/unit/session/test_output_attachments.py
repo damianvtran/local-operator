@@ -92,7 +92,7 @@ def test_cache_media_carries_a_none_when_the_store_refuses(monkeypatch):
     def boom(*_args, **_kwargs):
         raise OSError("read-only file system")
 
-    monkeypatch.setattr("pathlib.Path.write_bytes", boom)
+    monkeypatch.setattr("local_operator.session.attachments._atomic_write_bytes", boom)
     assert cache_media(PNG_1X1, "image/png") is None
 
 

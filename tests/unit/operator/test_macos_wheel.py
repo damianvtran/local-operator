@@ -139,8 +139,13 @@ def test_the_record_describes_what_is_actually_in_the_archive(tmp_path: Path) ->
     Every entry added here is hashed from the bytes that were written, and the dist-info
     directory rename has to reach the RECORD's own path too.
     """
-    wheel = make_macos_wheel.retag(_toy_wheel(tmp_path), _fake_app(tmp_path), tmp_path)
+    sensor = tmp_path / "_siginfo_native.so"
+    sensor.write_bytes(b"a signed universal2 sensor")
+    wheel = make_macos_wheel.retag(
+        _toy_wheel(tmp_path), _fake_app(tmp_path), tmp_path, sensor=sensor
+    )
     with zipfile.ZipFile(wheel) as zf:
+        assert zf.read("local_operator/_siginfo_native.so") == sensor.read_bytes()
         rows = list(csv.reader(io.StringIO(zf.read("toy_package-1.0.0.dist-info/RECORD").decode())))
         recorded = {row[0]: row for row in rows}
         for name in zf.namelist():

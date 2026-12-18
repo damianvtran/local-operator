@@ -10,6 +10,7 @@ policy).
 from __future__ import annotations
 
 import os
+import time
 import uuid
 import zipfile
 from pathlib import Path
@@ -44,6 +45,26 @@ def _isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / ".local-operator"))
     return tmp_path
+
+
+def _local_member(root: Path) -> None:
+    """The config-locked admission check uses the local account, never the HTTP fake."""
+    from local_operator.providers.auth_store import AuthStore
+
+    store = AuthStore(db_path=root / "auth.db", config_dir=root)
+    try:
+        store.upsert_credential(
+            "radient",
+            {
+                "type": "oauth",
+                "account_id": "acct",
+                "access": "synthetic-member",
+                "refresh": "synthetic-refresh",
+                "expires": int(time.time() * 1000) + 3_600_000,
+            },
+        )
+    finally:
+        store.close()
 
 
 def _skill_doc(name: str, body: str) -> dict[str, Any]:
@@ -103,7 +124,7 @@ class FakeOrgHub:
                 "description": spec["description"],
                 "created_date": "2026-01-01T00:00:00Z",
                 "version": "1.0.0",
-                "tags": [],
+                "tags": spec.get("tags", []),
                 "categories": [],
             }
         )
@@ -235,6 +256,102 @@ def test_new_items_are_pulled_and_subscribed_and_a_rerun_mints_no_duplicates(rig
     assert set(_outcomes(second).values()) == {"already-linked"}, second.to_json()
     assert [a.name for a in rig["agents"].list_agents() if a.name.startswith("coder")] == ["coder"]
     assert [t.name for t in rig["teams"].list_teams()] == ["lopdev"]
+
+
+def test_exact_team_pulls_only_missing_named_dependencies(rig, monkeypatch) -> None:
+    from local_operator.agent_profiles import resolve_profile
+    from local_operator.hub_org.catalogue import list_catalogue
+    from local_operator.hub_org.team_dependencies import prepare_teams
+
+    root, hub = rig["root"], rig["hub"]
+    role_id = "12345678-1234-4234-8234-123456789012"
+    nested_id = "87654321-4321-4321-8321-210987654321"
+    hub.agents[role_id] = {
+        "name": "release-specialist",
+        "description": "d",
+        "text": "Review.",
+        "tags": ["role"],
+    }
+    hub.agents[AGENT_ID] = {"name": "unrelated", "description": "d", "text": "Unrelated."}
+    hub.teams[nested_id] = {
+        "id": nested_id,
+        "tenant_id": TENANT,
+        "name": "release-pod",
+        "manager": "release-specialist",
+        "description": "Nested",
+        "instructions": "Pod brief",
+        "members": [],
+    }
+    hub.teams[TEAM_ID] = {
+        "id": TEAM_ID,
+        "tenant_id": TENANT,
+        "name": "release-top",
+        "manager": "manager",
+        "description": "Parent",
+        "instructions": "Authored brief",
+        "members": [{"kind": "team", "role": "release-pod", "count": 1}],
+    }
+    details: list[str] = []
+    get = hub.get_team
+
+    def observe(hub_id, **kw):
+        details.append(hub_id)
+        return get(hub_id, **kw)
+
+    monkeypatch.setattr(hub, "get_team", observe)
+    catalogue = list_catalogue(hub, TENANT, ("team",), config_dir=root)
+    top = next(i for i in catalogue if i.hub_id == TEAM_ID)
+    batch = prepare_teams(root, TENANT, hub, [top], catalogue)
+    assert not batch.errors
+    assert [i.hub_id for i in batch.items] == [role_id, nested_id, TEAM_ID]
+    report = rig["run"](prepared_teams=batch, allow_llm=False)
+    assert [i.outcome for i in report.items] == ["pulled", "pulled", "pulled"]
+    assert hub.downloads == [role_id] and details == [TEAM_ID, nested_id]
+    assert resolve_profile("release-specialist", registry=rig["agents"]) is not None
+    assert rig["teams"].get_team_by_name("release-top").instructions == "Authored brief"
+    assert rig["teams"].get_team_by_name("release-pod").manager == "release-specialist"
+
+
+@pytest.mark.parametrize("removed", [False, True])
+def test_teams_only_import_never_fetches_unrelated_or_removed_roles(rig, monkeypatch, removed):
+    from local_operator.hub_org import eligibility as el
+    from local_operator.hub_org import enrol
+    from local_operator.hub_org.settings import TeamSubscription
+
+    root, hub = rig["root"], rig["hub"]
+    hub.agents[AGENT_ID] = {
+        "name": "release-specialist",
+        "description": "d",
+        "text": "Brief.",
+        "tags": ["role"],
+    }
+    other = "12345678-1234-4234-8234-123456789012"
+    hub.agents[other] = {"name": "unrelated", "description": "d", "text": "Unrelated."}
+    hub.teams[TEAM_ID] = {
+        "id": TEAM_ID,
+        "tenant_id": TENANT,
+        "name": "release-pod",
+        "manager": "release-specialist",
+        "instructions": "Team brief",
+        "members": [],
+    }
+    monkeypatch.setattr(el, "person_client", lambda *_: (hub, "acct"))
+    el.update_record(
+        root,
+        lambda data: data.update(
+            account_id="acct",
+            base_url=hub.base_url,
+            seen={TENANT: {"agent": [AGENT_ID] if removed else []}},
+        ),
+    )
+    _local_member(root)
+    TeamSubscription(hub.base_url, "acct", TENANT).set_selection(
+        root, {"agent": False, "skill": False, "team": True}
+    )
+    enrol.sync_new_teams(root)
+    assert hub.downloads == ([] if removed else [AGENT_ID])
+    assert (TeamRegistry(root).get_team_by_name("release-pod") is None) == removed
+    assert (el.read_record(root) or {})["seen"][TENANT]["agent"] == [AGENT_ID]
 
 
 def test_names_filter_accepts_ids_and_names(rig) -> None:
@@ -572,8 +689,11 @@ def test_document_skill_adopt_link_differing_keeps_every_byte(rig, allow_llm: bo
     assert [c.classification.state for c in checks if c.classification] == ["local-only"]
 
 
-def test_auto_enrol_adopt_link_keeps_every_byte_through_the_real_pull(rig, monkeypatch) -> None:
-    """U1 on the unattended path: real ``enrol.sync_new_items`` → real ``pull_all``."""
+@pytest.mark.parametrize("subscribe", [False, True])
+def test_auto_enrol_adopt_link_keeps_every_byte_through_the_real_pull(
+    rig, monkeypatch, subscribe
+) -> None:
+    """U1 on the unattended path: real ``enrol.sync_new_teams`` → real ``pull_all``."""
     from local_operator.hub_org import eligibility as el
     from local_operator.hub_org import enrol
 
@@ -595,13 +715,30 @@ def test_auto_enrol_adopt_link_keeps_every_byte_through_the_real_pull(rig, monke
     )
     monkeypatch.setattr(svc, "apply_items", lambda *_a, **_k: pytest.fail("enrol merged"))
 
-    enrol.sync_new_items(rig["root"], [OrgRef(TENANT, "Minerva", "member")])
+    el.update_record(
+        rig["root"], lambda data: data.update(account_id="acct", base_url=hub.base_url)
+    )
+    from local_operator.config import read_config_values
+    from local_operator.hub_org.settings import TeamSubscription
+    from local_operator.hub_sync.policies import stored_link_policy
+
+    _local_member(rig["root"])
+    if subscribe:
+        TeamSubscription(hub.base_url, "acct", TENANT).set_selection(
+            rig["root"], {"agent": True, "skill": True, "team": True, "subscribe": True}
+        )
+    enrol.sync_new_teams(rig["root"])
 
     assert (folder / "SKILL.md").read_bytes() == skill_before
     assert AgentRegistry(rig["root"]).get_agent_system_prompt(local.id) == agent_before[0]
     rows = enrol.last_enrol(rig["root"])[TENANT]["adopted"]
     adopted = {row["name"]: row["result"] for row in rows}
     assert adopted == {"acme-style": "kept-local-linked", "coder": "kept-local-linked"}
+    values = read_config_values(rig["root"]) or {}
+    for record in prov.iter_baselines(rig["root"]):
+        assert record.identity is not None
+        policy = stored_link_policy(values, record.identity.link_id)
+        assert policy and policy.subscribe is subscribe and not policy.auto_push
 
 
 def test_interrupted_bundle_adoption_is_restored_on_the_next_run(rig, tmp_path) -> None:

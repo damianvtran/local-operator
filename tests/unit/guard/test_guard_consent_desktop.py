@@ -11,7 +11,7 @@ sign this op); no OS signer, Touch ID or Keychain is reached.
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -287,7 +287,14 @@ class _StatusAnswers:
         self.fx = fx
         self.offer: dict[str, Any] | None = None
 
-    def guard_status(self, tenant_id: str, *, install_id: str | None = None) -> dict[str, Any]:
+    def guard_status(
+        self,
+        tenant_id: str,
+        *,
+        install_id: str | None = None,
+        offers: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        del offers
         return {"status": "consent_required", "prompt": self.offer}
 
     def guard_grant(self, envelope: Any) -> dict[str, Any]:

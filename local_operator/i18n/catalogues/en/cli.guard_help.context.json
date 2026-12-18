@@ -1,0 +1,37 @@
+{
+  "cli.guard_help.days": {
+    "role": "lop guard diagnose-asks argparse help",
+    "tone": "plain, direct, operator-facing",
+    "note": "Help for --days option; keep 1-90 and 14."
+  },
+  "cli.guard_help.diagnose_asks": {
+    "role": "lop guard diagnose-asks argparse help",
+    "tone": "plain, direct, operator-facing",
+    "note": "Help for the `diagnose-asks` subcommand."
+  },
+  "cli.guard_help.guard": {
+    "role": "lop guard argparse help",
+    "tone": "plain, direct, operator-facing",
+    "note": "Help for the `lop guard` subcommand group; keep Radient Guard untranslated."
+  },
+  "cli.guard_help.json": {
+    "role": "lop guard diagnose-asks argparse help",
+    "tone": "plain, direct, operator-facing",
+    "note": "Help for --json flag; keep JSON untranslated."
+  },
+  "cli.guard_help.max_findings": {
+    "role": "lop guard diagnose-asks argparse help",
+    "tone": "plain, direct, operator-facing",
+    "note": "Help for --max-findings option; keep 1-200 and 15."
+  },
+  "cli.guard_help.repo": {
+    "role": "lop guard diagnose-asks argparse help",
+    "tone": "plain, direct, operator-facing",
+    "note": "Help for --repo option."
+  },
+  "cli.guard_help.team": {
+    "role": "lop guard diagnose-asks argparse help",
+    "tone": "plain, direct, operator-facing",
+    "note": "Help for --team option."
+  }
+}

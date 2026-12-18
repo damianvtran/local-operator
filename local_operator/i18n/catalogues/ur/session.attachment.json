@@ -8,5 +8,10 @@
   "session.attachment.team_definition_changed_here": "ٹیم {team} فعال نہیں ہے کیونکہ اس کی تعریف بدل گئی ہے (یہ ورژن اس ڈیوائس پر {updated_at} کو لاگو ہوا)۔ صرف آپریٹر ہی تعریف کا جائزہ لینے کے بعد /team {team} چلا کر اسے دوبارہ منسلک کر سکتا ہے۔",
   "session.attachment.team_definition_missing": "ٹیم {team} ابھی یہاں دستیاب نہیں ہے۔ تعریفوں کے سنک ہونے کا انتظار کریں، پھر دوبارہ کوشش کریں۔",
   "session.attachment.team_authority_missing": "ٹیم {team} یہاں فعال نہیں ہے کیونکہ اس سیشن میں اسے استعمال کرنے کی درج شدہ اجازت کی تصدیق نہیں ہو سکی۔ صرف آپریٹر ہی /team {team} چلا کر اسے دوبارہ منسلک کر سکتا ہے۔",
-  "session.attachment.team_restore_unverified": "اس سیشن کی ٹیم یہاں فعال نہیں ہے کیونکہ اس کے منسلک ہونے کی تصدیق نہیں ہو سکی۔ صرف آپریٹر ہی /team چلا کر اسے دوبارہ منسلک کر سکتا ہے۔"
+  "session.attachment.team_restore_unverified": "اس سیشن کی ٹیم یہاں فعال نہیں ہے کیونکہ اس کے منسلک ہونے کی تصدیق نہیں ہو سکی۔ صرف آپریٹر ہی /team چلا کر اسے دوبارہ منسلک کر سکتا ہے۔",
+  "session.attachment.team_follow_pending": "ٹیم {team} ابھی یہاں فعال نہیں ہے — تصدیق شدہ اپ ڈیٹ کا انتظار ہے۔",
+  "session.attachment.team_follow_updated": "ٹیم {team} خودکار طور پر اپ ڈیٹ ہو گئی۔",
+  "session.attachment.team_follow_reattached": "ٹیم {team} خودکار طور پر اپ ڈیٹ ہو کر دوبارہ منسلک ہو گئی۔",
+  "session.attachment.team_follow_refused": "ٹیم {team} کی یہاں تصدیق نہیں ہو سکی — نیا کام روک دیا گیا ہے۔",
+  "session.attachment.team_follow_execution_blocked": "ٹیم {team} اپنے مالک کی ترامیم کے ساتھ اپ ڈیٹ ہوتی ہے، لیکن اس ڈیوائس پر فی الحال اس کے تحت نیا کام روکا گیا ہے۔"
 }

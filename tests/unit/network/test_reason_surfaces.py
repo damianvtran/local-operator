@@ -935,16 +935,6 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         "the local hub_sync eligibility token, compared by update_policy's consent carve-out",
     ),
-    # ``session.py`` joins this scan set only because slice B's account-change
-    # notice import spells ``local_operator.network`` (the credential binding).
-    # The read below is the session's OWN attention marker's field, re-published
-    # into the attention store — a ``str()`` coercion on its way into a store
-    # write, never rendered here, and not a mesh value at all.
-    (
-        "local_operator/session/session.py",
-        "Session._republish_journalled_outcome",
-        "reason",
-    ): (1, "the attention marker's own field, written to the store, never rendered"),
     # Idle compaction's decline journal: ``planned.reason`` is the session's OWN
     # compaction refusal token (a ``CompactionOutcome`` from ``_plan_compaction``),
     # prefixed ``refused:`` into the ``why`` of a COMPACTION_IDLE_DECLINED_TYPE
@@ -997,6 +987,18 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         "the bridge's refusal code on a subagent's card, mapped to the same refusal "
         "copy and returned as a machine code field, never rendered",
+    ),
+    # Completion verification context synthesis (PR #5261): checks whether a local
+    # ``ask_withdraw`` tool call's own ``reason`` argument equals ``answered_in_chat``
+    # before appending the scrubbed Q&A to Critic's request context. Never reads a
+    # peer mesh reason token and never renders ``reason``.
+    (
+        "local_operator/session/session.py",
+        "Session._verification_request_context",
+        "reason",
+    ): (
+        1,
+        "local ask_withdraw tool-argument predicate (answered_in_chat), never rendered",
     ),
     # The move queue's record projection: ``detail`` is the RECORD'S OWN phase
     # sentence, copied into the receipt payload a front end reads — the same
@@ -1134,6 +1136,27 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
     ("local_operator/network/workset_probe.py", "audit_summary", "detail"): (
         1,
         "this device's own probe codes, counted into the probe audit row; not rendered",
+    ),
+    # The team digest import brought all of hub_sync/service.py into the scan.
+    # _eligibility computes these codes locally; update_policy uses the code to
+    # decide eligibility and gives LinkError a separate human-readable message.
+    ("local_operator/hub_sync/service.py", "_materialize_published_skill", "reason"): (
+        2,
+        "local publication eligibility code passed to update_policy on materialize and replay",
+    ),
+    ("local_operator/hub_sync/service.py", "install_skill", "reason"): (
+        1,
+        "local publication eligibility code passed to update_policy during install",
+    ),
+    ("local_operator/hub_sync/service.py", "record_push_outcome", "reason"): (
+        1,
+        "PushOutcome code from local publication logic or the Hub HTTP API, "
+        "persisted by mark_push_skipped as push_blocked_reason rather than rendered",
+    ),
+    ("local_operator/hub_sync/service.py", "confirm_link_push", "reason"): (
+        1,
+        "locally computed preview_link_push receipt code used as LinkError.code; "
+        "the desktop push response carries the exception message separately",
     ),
 }
 

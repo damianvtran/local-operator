@@ -32,6 +32,7 @@ from local_operator.model.registry import (
     mistral_models,
     openai_models,
     qwen_models,
+    together_models,
     xai_models,
 )
 from local_operator.providers.auth_store import AuthStore
@@ -80,6 +81,7 @@ def _static_provider_entries(provider_id: str) -> List[ModelEntry] | None:
         "kimi": kimi_models,
         "mistral": mistral_models,
         "alibaba": qwen_models,
+        "together": together_models,
         "xai": xai_models,
         "zai": glm_models,
     }.get(provider_id)
@@ -209,7 +211,7 @@ async def list_providers(
         def with_suggestion(provider: ProviderDetail) -> ProviderDetail:
             suggested = (
                 stored_route_suggestion(provider.id, provider_auth_store)
-                if provider.id == "google-vertex" and provider_auth_store is not None
+                if provider.id in ("google-vertex", "openai") and provider_auth_store is not None
                 else suggested_model_for(provider.id)
             )
             if suggested is None:

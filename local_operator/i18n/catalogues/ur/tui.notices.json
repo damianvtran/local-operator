@@ -40,5 +40,8 @@
   "tui.notices.temporary_refused_project": "یہ چیٹ ایک پروجیکٹ سے منسلک ہے، اس لیے اسے عارضی نہیں بنایا جا سکتا — پہلے اسے الگ کریں",
   "tui.notices.temporary_deleted": "عارضی چیٹ {session_id} غیر فعال رہنے کے بعد حذف کر دی گئی۔ نئی شروع کریں: lop --temporary",
   "tui.notices.temporary_new_hint": "/new temporary [پیغام] ایک عارضی چیٹ شروع کرتا ہے جو ہسٹری سے باہر رہتی ہے اور غیر فعال ہونے پر حذف ہو جاتی ہے",
-  "tui.notices.temporary_refused": "اس چیٹ کو عارضی نہیں بنایا جا سکتا: {reason}"
+  "tui.notices.temporary_refused": "اس چیٹ کو عارضی نہیں بنایا جا سکتا: {reason}",
+  "tui.notices.plugin_oauth_waiting_desktop": "{provider}: اپنے براؤزر میں سائن اِن مکمل کریں۔ منسوخ کرنے کے لیے یہاں “روکیں” منتخب کریں۔",
+  "tui.notices.plugin_oauth_waiting_tui": "{provider}: اپنے براؤزر میں سائن اِن مکمل کریں۔ منسوخ کرنے کے لیے یہاں Ctrl+C دبائیں۔",
+  "tui.notices.plugin_oauth_not_completed": "سائن اِن مکمل نہیں ہو سکا۔ یہ ٹیب بند کریں اور Local Operator میں واپس جائیں۔"
 }

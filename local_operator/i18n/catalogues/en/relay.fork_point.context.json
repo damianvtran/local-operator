@@ -1,0 +1,8 @@
+{
+  "relay.fork_point.label": {
+    "role": "Noninteractive divider in a forked conversation",
+    "tone": "Short, neutral status with no trailing punctuation",
+    "note": "Only in the new conversation, immediately above its first new user message after any inherited history. This marks where the conversation branched, not an action to start a fork.",
+    "placeholders": {}
+  }
+}

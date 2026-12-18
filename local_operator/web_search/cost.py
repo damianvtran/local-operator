@@ -37,7 +37,7 @@ from datetime import datetime
 from typing import Any
 
 from local_operator.model import tariff
-from local_operator.web_search.models import SearchCost, SearchUsage
+from local_operator.web_search.models import SearchCost, SearchResponse, SearchUsage
 
 __all__ = [
     "DEEPSEEK_PEAK_INPUT_USD_PER_TOKEN",
@@ -49,6 +49,7 @@ __all__ = [
     "SearchSpendLedger",
     "deepseek_is_peak_hour",
     "estimate_search_cost",
+    "emit_search_spend",
 ]
 
 #: deepseek-flash list price during PEAK hours, USD per token (i.e. per-1M rates
@@ -193,6 +194,31 @@ def _deepseek_cost(usage: SearchUsage, moment: datetime | None) -> SearchCost:
         usd=round(usd, 6),
         basis=f"{BASIS_TOKENS}, {window}",
         priced_from_usage=True,
+    )
+
+
+def emit_search_spend(callback: Any, response: SearchResponse) -> None:
+    """Both search tools account for the leg that answered, not a configured key.
+
+    Tavily, for example, can be keyed, keyless, OAuth-MCP or the vendor
+    behind Radient. Only Radient's own receipt upgrades an estimate to a bill.
+    """
+    from local_operator.session.channel_spend import emit_web_spend
+
+    funding = {"api-key": "api_key", "plan": "subscription"}.get(response.auth_mode)
+    if response.provider == "radient" or response.auth_mode == "radient-credits":
+        funding = "usage_based"
+    elif response.extra_usage:
+        funding = "extra_credits"
+    server_basis = response.cost.server_basis if response.cost else None
+    emit_web_spend(
+        callback,
+        channel="search",
+        provider=response.provider,
+        funding=funding,
+        usd=response.cost.usd if response.cost else None,
+        server_basis=server_basis,
+        usage_record_id=(response.request_id or "") if server_basis is not None else "",
     )
 
 

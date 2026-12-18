@@ -80,6 +80,10 @@ def _base_url(definition: ProviderDefinition) -> str | None:
         from local_operator.env import resolve_radient_api_base_url
 
         return resolve_radient_api_base_url()
+    if definition.id == "openrouter":
+        from local_operator.env import resolve_openrouter_api_base
+
+        return resolve_openrouter_api_base()
     return definition.base_url
 
 

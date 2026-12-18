@@ -234,10 +234,7 @@ async def _resolve(
 def _open(blob: Any) -> Any:
     from local_operator.remote_files import cache as remote_cache
 
-    handle = open(blob.path, "rb")  # noqa: SIM115 — the response body closes it
-    if blob.source == "cache":
-        remote_cache.touch(blob.path)
-    return handle
+    return remote_cache.open_blob(blob)
 
 
 async def _opened(resolve: Any, session_id: str) -> tuple[Any, Any, Any, Any]:
@@ -344,7 +341,9 @@ def land(
     """
     expected = Path(blob.path).stem
     if source is None:
-        source = open(blob.path, "rb")  # noqa: SIM115 — closed by the ``with`` below
+        from local_operator.remote_files import cache as remote_cache
+
+        source = remote_cache.open_blob(blob)
     with source:
         # A short FIXED-length temp name: the final name may already be at the
         # 255-byte limit (80 CJK characters are 240 bytes), so the temp must not grow
@@ -362,7 +361,10 @@ def land(
                 sink.flush()
                 os.fsync(sink.fileno())
             hexdigest = digest.hexdigest()
-            if hexdigest[:32] != expected:
+            stored_sha = str(getattr(blob, "stored_sha256", "") or "")
+            is_lossy = getattr(blob, "tier", "raw") == "lossy" and len(stored_sha) == 64
+            hash_matches = (hexdigest == stored_sha) if is_lossy else (hexdigest[:32] == expected)
+            if not hash_matches:
                 raise DownloadRefused(
                     409,
                     _wd.session_files_download_mismatch(device=device).envelope(
@@ -500,14 +502,17 @@ async def library_content(
                 owner_device=owner,
             )
 
-    handle, _blob, _file_row, _row = await _opened(resolve, session_id)
+    handle, blob, _file_row, _row = await _opened(resolve, session_id)
     name = asset.derived_name or asset.id
     disposition = "attachment" if download else "inline"
+    effective_type = (
+        blob.mime if getattr(blob, "tier", "raw") == "lossy" and blob.mime else asset.content_type
+    )
     # The type came from ANOTHER device's listing: the same allowlist and sandbox
     # as the session-files content route (R1-5), not served inline as declared.
     return byte_range.handle_response(
         handle,
-        media_type=servable_type(asset.content_type),
+        media_type=servable_type(effective_type),
         headers={
             "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(name, safe='')}",
             "X-Content-Type-Options": "nosniff",

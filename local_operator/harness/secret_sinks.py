@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import ast
 import re
+import string
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -1276,6 +1277,10 @@ def _read_parens(text: str, open_index: int) -> tuple[str, int]:
         if ch == "\\":
             i += 2
             continue
+        if text.startswith("$'", i):
+            # `\'` inside ANSI-C quoting does not close it (see `_read_ansi_c`).
+            _decoded, i = _read_ansi_c(text, i)
+            continue
         if ch == "'":
             end = text.find("'", i + 1)
             if end < 0:
@@ -1318,6 +1323,85 @@ def _read_substitution(text: str, start: int) -> tuple[str, int]:
     """Read ``$( … )`` at ``start``; return ``(inner, index after ')')``."""
     assert text[start : start + 2] == "$("
     return _read_parens(text, start + 1)
+
+
+#: Single-character escapes of bash ANSI-C quoting (``$'…'``).
+_ANSI_C_SIMPLE_ESCAPES = {
+    "a": "\a",
+    "b": "\b",
+    "e": "\x1b",
+    "E": "\x1b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    "'": "'",
+    '"': '"',
+    "?": "?",
+}
+_OCTAL_DIGITS = frozenset(string.octdigits)
+_HEX_DIGITS = frozenset(string.hexdigits)
+
+
+def _read_ansi_c(text: str, start: int) -> tuple[str, int]:
+    """Read bash ANSI-C quoting ``$'…'`` at ``start``; return ``(decoded, end)``.
+
+    ``sh -c $'printenv X | rev'`` runs the DECODED text, so it is decoded here
+    the way bash does (``\\n``, ``\\t``, ``\\xHH``, ``\\nnn`` octal,
+    ``\\uHHHH``/``\\UHHHHHHHH``, ``\\cX``, ``\\'``, ``\\\\``; an unknown escape
+    stays as written) into one literal piece. Lexing it as ``$`` plus a plain
+    single-quoted string left the escapes undecoded and turned ``\\'`` into an
+    early close quote, so the guard analysed a different script than the shell
+    ran (round-2 review on PR #5394, comment 7793053089). An unterminated string
+    is a lex fault, as it is a syntax error to bash.
+    """
+    assert text.startswith("$'", start)
+    out: list[str] = []
+    i = start + 2
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "'":
+            return "".join(out), i + 1
+        if ch != "\\" or i + 1 >= n:
+            out.append(ch)
+            i += 1
+            continue
+        esc = text[i + 1]
+        if esc in _ANSI_C_SIMPLE_ESCAPES:
+            out.append(_ANSI_C_SIMPLE_ESCAPES[esc])
+            i += 2
+            continue
+        if esc in _OCTAL_DIGITS:
+            j = i + 1
+            while j < n and j < i + 4 and text[j] in _OCTAL_DIGITS:
+                j += 1
+            out.append(chr(int(text[i + 1 : j], 8) & 0xFF))
+            i = j
+            continue
+        if esc in ("x", "u", "U"):
+            width = {"x": 2, "u": 4, "U": 8}[esc]
+            j = i + 2
+            while j < n and j < i + 2 + width and text[j] in _HEX_DIGITS:
+                j += 1
+            code = int(text[i + 2 : j], 16) if j > i + 2 else -1
+            if 0 <= code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF:
+                out.append(chr(code))
+                i = j
+                continue
+            # No digits or no such code point: keep the escape as written.
+            out.append(text[i:j] if j > i + 2 else text[i : i + 2])
+            i = j if j > i + 2 else i + 2
+            continue
+        if esc == "c" and i + 2 < n and text[i + 2] != "'":
+            out.append(chr(ord(text[i + 2]) & 0x1F))
+            i += 3
+            continue
+        out.append(text[i : i + 2])
+        i += 2
+    raise _LexFault("unterminated ANSI-C $'...' quote", start)
 
 
 def _read_backtick(text: str, start: int) -> tuple[str, int]:
@@ -1409,6 +1493,13 @@ def _read_word(text: str, start: int) -> tuple[_Word, int]:
             flush()
             pieces.append(_Piece(text[i + 1], "literal", (i, i + 2)))
             i += 2
+            buf_start = i
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "'":
+            flush()
+            decoded, end = _read_ansi_c(text, i)
+            pieces.append(_Piece(decoded, "literal", (i, end)))
+            i = end
             buf_start = i
             continue
         if ch == "'":
@@ -1868,6 +1959,147 @@ def _sed_script_is_safe(script: str) -> bool:
     return True
 
 
+#: Short-option cluster ending in standalone ``-i`` (no attached backup suffix).
+_SED_STANDALONE_I_RE = re.compile(r"^-[nErsuz]*i$")
+
+
+def _sed_in_place_parse_status(args: Sequence[str], *, bsd_consume_i_arg: bool) -> str:
+    """Classify one (GNU or BSD) ``sed -i`` parse as ``safe``, ``no_files``, or ``unsafe``."""
+    scripts: list[str] = []
+    operands: list[str] = []
+    after_dd = False
+    saw_in_place = False
+    idx = 0
+    n = len(args)
+    while idx < n:
+        arg = args[idx]
+        if not after_dd:
+            if arg == "--":
+                after_dd = True
+                idx += 1
+                continue
+            if arg in ("-e", "--expression"):
+                if idx + 1 >= n:
+                    return "unsafe"
+                scripts.append(args[idx + 1])
+                idx += 2
+                continue
+            if arg.startswith("--expression="):
+                scripts.append(arg.split("=", 1)[1])
+                idx += 1
+                continue
+            if arg in ("-f", "--file", "--debug") or arg.startswith("--file="):
+                return "unsafe"
+            if arg.startswith("--in-place"):
+                if operands:
+                    # BSD ``sed`` stops parsing options at the first operand, so a
+                    # trailing ``--in-place`` would run in stdout-printing mode.
+                    return "unsafe"
+                saw_in_place = True
+                idx += 1
+                continue
+            if arg.startswith("--"):
+                idx += 1
+                continue
+            if arg.startswith("-") and len(arg) > 1:
+                flags = arg[1:]
+                fidx = 0
+                consumed = False
+                while fidx < len(flags):
+                    ch = flags[fidx]
+                    if ch == "f":
+                        return "unsafe"
+                    if ch == "e":
+                        attached = flags[fidx + 1 :]
+                        if attached:
+                            scripts.append(attached)
+                            idx += 1
+                        else:
+                            if idx + 1 >= n:
+                                return "unsafe"
+                            scripts.append(args[idx + 1])
+                            idx += 2
+                        consumed = True
+                        break
+                    if ch == "i":
+                        if operands:
+                            # Trailing ``-i`` after operands prints to stdout on BSD ``sed``.
+                            return "unsafe"
+                        saw_in_place = True
+                        if fidx + 1 < len(flags):
+                            # Attached suffix (``-i.bak``, ``-Ei.bak``): no separate arg.
+                            idx += 1
+                        elif bsd_consume_i_arg:
+                            # BSD standalone ``-i`` always consumes the next token as suffix.
+                            if idx + 1 >= n:
+                                return "unsafe"
+                            idx += 2
+                        else:
+                            # GNU standalone ``-i`` consumes no separate argument.
+                            idx += 1
+                        consumed = True
+                        break
+                    fidx += 1
+                if not consumed:
+                    idx += 1
+                continue
+        operands.append(arg)
+        idx += 1
+
+    if not saw_in_place:
+        return "unsafe"
+    if not scripts:
+        if len(operands) < 2:
+            return "no_files"
+        scripts = [operands[0]]
+        file_operands = operands[1:]
+    else:
+        if not operands:
+            return "no_files"
+        file_operands = operands
+
+    for path in file_operands:
+        if path == "-" or _device_spelling(path) in (_STDOUT_DEVICES | _STDERR_DEVICES):
+            return "unsafe"
+    return "safe" if all(_sed_script_is_safe(script) for script in scripts) else "unsafe"
+
+
+def _sed_in_place_is_safe(args: Sequence[str]) -> bool:
+    """True only when ``sed -i``/``gsed -i`` cannot print under either GNU or BSD parsing.
+
+    BSD ``sed`` treats standalone ``-i`` as taking a mandatory next-token backup
+    extension (``sed -i <ext> <script> <file>``), whereas GNU ``sed`` treats
+    standalone ``-i`` as taking no separate argument (``sed -i <script> <file>``).
+    For an ambiguous standalone ``-i`` with a non-empty following token (e.g.
+    ``sed -i d 'w /dev/stdout' /tmp/x``), require safety under BOTH parses so
+    neither BSD nor GNU ``sed`` can execute a printing script.
+    """
+    standalone_i_next: list[str | None] = []
+    idx = 0
+    n = len(args)
+    while idx < n:
+        arg = args[idx]
+        if arg == "--":
+            break
+        if arg in ("-e", "--expression", "-f", "--file"):
+            idx += 2
+            continue
+        if _SED_STANDALONE_I_RE.fullmatch(arg):
+            nxt = args[idx + 1] if idx + 1 < n else None
+            standalone_i_next.append(nxt)
+            idx += 2 if nxt == "" else 1
+            continue
+        idx += 1
+
+    if not standalone_i_next:
+        return _sed_in_place_parse_status(args, bsd_consume_i_arg=False) == "safe"
+    if all(nxt == "" for nxt in standalone_i_next):
+        return _sed_in_place_parse_status(args, bsd_consume_i_arg=True) == "safe"
+    gnu_status = _sed_in_place_parse_status(args, bsd_consume_i_arg=False)
+    bsd_status = _sed_in_place_parse_status(args, bsd_consume_i_arg=True)
+    return gnu_status == "safe" and bsd_status in ("safe", "no_files")
+
+
 def _in_place_program_is_silent(command: str, args: Sequence[str]) -> bool:
     """Is this in-place editor's program provably unable to print?
 
@@ -1880,37 +2112,7 @@ def _in_place_program_is_silent(command: str, args: Sequence[str]) -> bool:
     the ordinary scan.
     """
     if command in ("sed", "gsed"):
-        scripts: list[str] = []
-        operands: list[str] = []
-        skip_suffix = False
-        index = 0
-        while index < len(args):
-            arg = args[index]
-            if skip_suffix:
-                skip_suffix = False
-                # BSD `sed -i '' …`: the empty word is the backup suffix.
-                if arg == "":
-                    index += 1
-                    continue
-            if arg in ("-e", "--expression") and index + 1 < len(args):
-                scripts.append(args[index + 1])
-                index += 2
-                continue
-            if arg.startswith("--expression="):
-                scripts.append(arg.split("=", 1)[1])
-            elif arg in ("-f", "--file") or arg.startswith(("--file=", "-f")):
-                return False
-            elif arg.startswith("-") and len(arg) > 1:
-                if _IN_PLACE_FLAG_RE[command].match(arg) and arg.endswith("i"):
-                    skip_suffix = True
-            else:
-                operands.append(arg)
-            index += 1
-        if not scripts:
-            if not operands:
-                return False
-            scripts = [operands[0]]
-        return all(_sed_script_is_safe(script) for script in scripts)
+        return _sed_in_place_is_safe(args)
     if command in ("awk", "gawk"):
         program: list[str] = []
         index = 0
@@ -4227,11 +4429,15 @@ class _ShellAnalyzer:
                 )
                 return _Flow()
 
-        # -- a length sink ends the value's journey --------------------------
+        # -- a length or structured-inspect sink ends the value's journey -----
         # `lop secret get NAME | wc -c | tr -d ' '` must not refuse the `tr`:
-        # what reaches it is a number. This is the same claim `handlers._set`
-        # makes by printing `len(value)` on purpose.
+        # what reaches it is a number. Likewise `lop secret get NAME | lop
+        # secret inspect --json | jq .host` prints only value-free structure
+        # (never raw bytes) so downstream formatting stages are safe as long
+        # as the secret did not enter argv of `inspect` itself.
         if command in _LENGTH_ONLY:
+            return _Flow()
+        if _is_secret_inspect_stage(stage) and not argv_flow.value and not argv_flow.path:
             return _Flow()
 
         # -- the stage IS the source ----------------------------------------
@@ -4379,9 +4585,36 @@ class _ShellAnalyzer:
             )
 
         # -- the stage runs an inline program ---------------------------------
-        if command in _INTERPRETERS or command in _INLINE_PYTHON or command == "xargs":
+        if (
+            command in _INTERPRETERS
+            or command in _INLINE_PYTHON
+            or _VERSIONED_PYTHON_RE.match(command)
+            or command == "xargs"
+        ):
             self._interpreter(stage, command, flow_in, stdin, span, name, depth)
             return _Flow(value=flow_in.value, path=flow_in.path, name=name, span=span)
+
+        # -- `eval` of a program that does not parse ---------------------------
+        # Same fail-closed rule as an unparseable `sh -c` program (R1-3 on PR
+        # #5399): the shell runs the lines before the fault. Before ANSI-C
+        # decoding, `eval $'… \'…'` faulted the WHOLE command and was refused as
+        # unresolved; it now lexes, so the program's own parse is checked here.
+        # (Analysing an `eval` program that DOES parse is out of this fix's scope.)
+        if command == "eval" and len(words) > 1:
+            program = " ".join(self._word_text(word) for word in words[1:])
+            try:
+                _tokenize_shell(program)
+            except _LexFault:
+                if _RAW_SOURCE_RE.search(program):
+                    self._add(
+                        "shell.unresolved-source-region",
+                        words[1].span,
+                        "?",
+                        reason=(
+                            "the eval program does not parse, yet the shell runs the lines "
+                            "before the fault, and it names a secret source"
+                        ),
+                    )
 
         # -- a copy or a rename carries the debt to the new path --------------
         # `cp f g` does not print anything, but the copy is now readable under a
@@ -4491,11 +4724,20 @@ class _ShellAnalyzer:
         a literal region to the outer lexer). Both are the same leak, so both
         reach the refusal by the same rule.
         """
-        words = [item for item in stage if isinstance(item, _Word)]
+        redirects = self._redirect_words(stage)
+        words = [
+            item
+            for position, item in enumerate(stage)
+            if isinstance(item, _Word) and position not in redirects
+        ]
+        cmd_index = self._command_index(words)
+        if cmd_index is None:
+            return
+        cmd_args = words[cmd_index + 1 :]
         if command == "xargs":
             rest = [
                 self._word_text(word).strip()
-                for word in words[1:]
+                for word in cmd_args
                 if not self._word_text(word).strip().startswith("-")
             ]
             if (not rest or rest[0].rsplit("/", 1)[-1] in _EMITTERS) and (
@@ -4506,14 +4748,98 @@ class _ShellAnalyzer:
                 )
             return
         inline: _Word | None = None
-        for index, word in enumerate(words):
-            if self._word_text(word).strip() in ("-c", "--eval"):
-                if index + 1 < len(words):
-                    inline = words[index + 1]
+        inline_text: str | None = None
+        is_python = command in _INLINE_PYTHON or bool(_VERSIONED_PYTHON_RE.match(command))
+        if is_python and (flow_in.value or stdin.value):
+            raw_texts = [self._word_text(word).strip() for word in words[cmd_index:]]
+            py_start, _ = _wrapped_command_index(raw_texts, table=_CONSUMER_WRAPPERS)
+            py_args = raw_texts[py_start + 1 :]
+            py_prefix = [
+                *(self._word_text(word).strip() for word in words[:cmd_index]),
+                *raw_texts[:py_start],
+            ]
+            if _python_is_interactive(py_args) or _has_pythoninspect_env(py_prefix):
+                self._add(
+                    "shell.interpreter-inline-source",
+                    span,
+                    name,
+                    reason=(
+                        "python interactive mode reads piped stdin and echoes raw lines "
+                        "in errors or values"
+                    ),
+                )
+                return
+        index = 0
+        while index < len(cmd_args):
+            word = cmd_args[index]
+            wtext = self._word_text(word).strip()
+            if wtext == "--":
                 break
-        if inline is None:
+            if is_python:
+                if wtext in ("-W", "-X"):
+                    index += 2
+                    continue
+                if wtext.startswith(("-W", "-X")) and len(wtext) > 2:
+                    index += 1
+                    continue
+                if wtext == "-m" or wtext.startswith("-m"):
+                    break
+                if wtext.startswith("-") and not wtext.startswith("--"):
+                    flags = wtext[1:]
+                    fidx = 0
+                    matched_c = False
+                    skip_next = False
+                    stop_scan = False
+                    while fidx < len(flags):
+                        ch = flags[fidx]
+                        if ch in ("W", "X"):
+                            if fidx + 1 >= len(flags):
+                                skip_next = True
+                            break
+                        if ch == "m":
+                            stop_scan = True
+                            break
+                        if ch == "c":
+                            matched_c = True
+                            attached = flags[fidx + 1 :]
+                            if attached:
+                                inline = word
+                                inline_text = attached
+                            elif index + 1 < len(cmd_args):
+                                inline = cmd_args[index + 1]
+                                inline_text = "".join(
+                                    piece.text for piece in inline.pieces if piece.kind != "subst"
+                                )
+                            break
+                        fidx += 1
+                    if matched_c or stop_scan:
+                        break
+                    index += 2 if skip_next else 1
+                    continue
+                # First non-flag token is a script path; Python stops parsing interpreter flags.
+                break
+            if wtext in ("-c", "--eval"):
+                if index + 1 < len(cmd_args):
+                    inline = cmd_args[index + 1]
+                    inline_text = "".join(
+                        piece.text for piece in inline.pieces if piece.kind != "subst"
+                    )
+                break
+            if wtext.startswith("--eval="):
+                inline = word
+                inline_text = wtext.split("=", 1)[1]
+                break
+            if wtext.startswith("-") and not wtext.startswith("--") and "c" in wtext[1:]:
+                if index + 1 < len(cmd_args):
+                    inline = cmd_args[index + 1]
+                    inline_text = "".join(
+                        piece.text for piece in inline.pieces if piece.kind != "subst"
+                    )
+                break
+            index += 1
+        if inline is None or inline_text is None:
             return
-        literal = "".join(piece.text for piece in inline.pieces if piece.kind != "subst")
+        literal = inline_text
         static = _INLINE_PRINT_RE.search(literal)
         if (flow_in.value or stdin.value) and static:
             self._add(
@@ -4538,6 +4864,23 @@ class _ShellAnalyzer:
             inner._analyze(literal, contained=False, depth=depth + 1)
             inner._after_walk()
         except _LexFault:
+            # The inner shell still runs every line before the one that fails to
+            # parse (`sh -c $'lop secret get X | rev\necho \''` prints the value,
+            # then reports the syntax error), so an unparseable program that
+            # names a source cannot be judged safe. Round-1 review on PR #5399
+            # (R1-3): decoding ANSI-C quoting made this reachable; the plain
+            # quoted form (`sh -c "lop secret get X | rev
+            # echo '"`) was already a gap.
+            if _RAW_SOURCE_RE.search(literal):
+                self._add(
+                    "shell.unresolved-source-region",
+                    inline.span,
+                    "?",
+                    reason=(
+                        "the inline program does not parse, yet the shell runs the lines "
+                        "before the fault, and it names a secret source"
+                    ),
+                )
             return
         self.saw_transformer = self.saw_transformer or inner.saw_transformer
         if inner.findings:
@@ -5702,3 +6045,173 @@ def steer_text(result: ScanResult) -> str:
         "grep, a pattern test, an inline interpreter) is refused, because the mask "
         "only matches those registered spellings."
     )
+
+
+#: Explicit pre-``-m`` Python short flags allowed before ``-m local_operator[.cli]``.
+#: Excludes ``-c`` (inline code execution) and ``-i`` (interactive mode reads piped
+#: stdin after ``-m`` exits and prints raw lines in errors/values), and fails closed
+#: on any unknown flag.
+_PYTHON_NOARG_FLAGS = frozenset("uBEIOPSsvqd")
+_PYTHON_ARG_FLAGS = frozenset("WX")
+
+
+def _python_is_interactive(args: Sequence[str]) -> bool:
+    """True when pre-script/pre-``-m``/pre-``-c`` Python flags enable ``-i`` interactive mode.
+
+    Interactive mode drops into a REPL reading piped stdin after ``-m``/``-c``/script
+    exits, echoing raw secret bytes in ``NameError``/``SyntaxError`` tracebacks or reprs.
+    """
+    pos = 0
+    n = len(args)
+    while pos < n:
+        arg = args[pos]
+        if arg == "--" or not arg.startswith("-") or arg == "-" or arg.startswith("--"):
+            break
+        flags = arg[1:]
+        fidx = 0
+        skip_next = False
+        stop = False
+        while fidx < len(flags):
+            ch = flags[fidx]
+            if ch == "i":
+                return True
+            if ch in _PYTHON_ARG_FLAGS:
+                if fidx + 1 >= len(flags):
+                    skip_next = True
+                break
+            if ch in ("c", "m"):
+                stop = True
+                break
+            fidx += 1
+        if stop:
+            break
+        pos += 2 if skip_next else 1
+    return False
+
+
+def _has_pythoninspect_env(tokens: Sequence[str]) -> bool:
+    """True when inline/``env`` prefix tokens set non-empty ``PYTHONINSPECT=...``."""
+    return any(
+        tok.startswith("PYTHONINSPECT=") and len(tok) > len("PYTHONINSPECT=") for tok in tokens
+    )
+
+
+def _python_module_invocation(args: Sequence[str]) -> tuple[str, list[str]] | None:
+    """Return ``(module, module_args)`` iff ``args`` invokes ``python -m <module> ...``.
+
+    Only steps over explicitly allowlisted pre-``-m`` Python flags (0-arg flags
+    in ``uBEIOPSsvqd`` and 1-arg flags ``-W``/``-X``). Rejects ``-c``, ``-i``
+    (interactive mode), any clustered short option containing them (e.g. ``-uc``,
+    ``-ui``, ``-c'...'``), and any unknown flag so ``python3 -c'...' -m ...`` or
+    ``python3 -i -m local_operator.cli secret inspect --help`` can never spoof a
+    taint-clearing ``-m`` module invocation.
+    """
+    pos = 0
+    n = len(args)
+    while pos < n:
+        arg = args[pos]
+        if arg == "-m":
+            if pos + 1 >= n:
+                return None
+            return args[pos + 1], list(args[pos + 2 :])
+        if arg.startswith("-m") and len(arg) > 2:
+            return arg[2:], list(args[pos + 1 :])
+        if not arg.startswith("-") or arg == "-" or arg.startswith("--"):
+            return None
+        flags = arg[1:]
+        fidx = 0
+        while fidx < len(flags):
+            ch = flags[fidx]
+            if ch in _PYTHON_NOARG_FLAGS:
+                fidx += 1
+                continue
+            if ch in _PYTHON_ARG_FLAGS:
+                # Attached value (``-Wignore``) consumes rest of token; standalone takes next.
+                if fidx + 1 < len(flags):
+                    break
+                if pos + 1 >= n:
+                    return None
+                pos += 1
+                break
+            if ch == "m":
+                attached_mod = flags[fidx + 1 :]
+                if attached_mod:
+                    return attached_mod, list(args[pos + 1 :])
+                if pos + 1 >= n:
+                    return None
+                return args[pos + 1], list(args[pos + 2 :])
+            # Reject `-c` and any unknown pre-`-m` flag (fail closed).
+            return None
+        pos += 1
+    return None
+
+
+def _is_secret_inspect_stage(stage: Sequence[_Word | _Op | _Body]) -> bool:
+    """True when ``stage`` invokes ``lop secret inspect``.
+
+    Matches ``lop secret inspect``, ``local-operator secret inspect``, and
+    ``python[3[.x]] -m local_operator[.cli] secret inspect`` (including through
+    precommand wrappers such as ``command``, ``env``, ``timeout``).
+    """
+    redirects = _ShellAnalyzer._redirect_words(stage)
+    words = [
+        item
+        for position, item in enumerate(stage)
+        if isinstance(item, _Word) and position not in redirects
+    ]
+    index = _ShellAnalyzer._command_index(words)
+    if index is None:
+        return False
+    texts = [_ShellAnalyzer._word_text(word).strip() for word in words[index:]]
+    if not texts:
+        return False
+    start, _ = _wrapped_command_index(
+        texts,
+        table=_CONSUMER_WRAPPERS,
+        opaque={
+            k
+            for k, word in enumerate(words[index:])
+            if any(piece.kind == "subst" for piece in word.pieces)
+        },
+    )
+    if start >= len(texts):
+        return False
+    prog = texts[start].rsplit("/", 1)[-1].lower()
+    args = texts[start + 1 :]
+    if prog in _PROGRAM_NAMES:
+        return len(args) >= 2 and args[0] == "secret" and args[1] == "inspect"
+    if prog in _INLINE_PYTHON or _VERSIONED_PYTHON_RE.match(prog):
+        prefix_tokens = [
+            *(_ShellAnalyzer._word_text(word).strip() for word in words[:index]),
+            *texts[:start],
+        ]
+        if _has_pythoninspect_env(prefix_tokens):
+            return False
+        inv = _python_module_invocation(args)
+        if inv is not None:
+            module_name, mod_args = inv
+            if module_name in ("local_operator", "local_operator.cli"):
+                return len(mod_args) >= 2 and mod_args[0] == "secret" and mod_args[1] == "inspect"
+    return False
+
+
+# Public aliases shared with ``guardrails/secret_transform.py`` so both
+# pre-execution scanners reuse ONE shell lexer and ONE emitter classification
+# table rather than drifting copies.
+LexFault = _LexFault
+tokenize_shell = _tokenize_shell
+iter_expansions = _iter_expansions
+sed_script_is_safe = _sed_script_is_safe
+sed_in_place_is_safe = _sed_in_place_is_safe
+edits_in_place = _edits_in_place
+python_module_invocation = _python_module_invocation
+python_is_interactive = _python_is_interactive
+has_pythoninspect_env = _has_pythoninspect_env
+EMITTERS = _EMITTERS
+TRANSFORMING_EMITTERS = _TRANSFORMING_EMITTERS
+LENGTH_ONLY = _LENGTH_ONLY
+stage_transforms = _stage_transforms
+STAGE_ENDS = _STAGE_ENDS
+REDIRECTS = _REDIRECTS
+is_respelling_expansion = _is_respelling_expansion
+is_secret_inspect_stage = _is_secret_inspect_stage

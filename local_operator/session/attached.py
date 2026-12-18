@@ -105,6 +105,7 @@ from local_operator.providers.local import LOCAL_PROVIDER_IDS
 from local_operator.session import open_trace
 from local_operator.session.attachments import AttachmentStore, store_for_transcript_dir
 from local_operator.session.cold_metadata import (
+    ColdMetadata,
     read_cold_metadata,
     safe_metadata_path,
     witness_for,
@@ -113,7 +114,11 @@ from local_operator.session.cold_model import (
     resolve_context_metadata,
     synthesise_cold_state,
 )
-from local_operator.session.errors import MoveIndeterminate, OperatorAuthorityRequired
+from local_operator.session.errors import (
+    ApprovalDetailReviewRequired,
+    MoveIndeterminate,
+    OperatorAuthorityRequired,
+)
 from local_operator.session.frontend_state import (
     FRONTEND_CAPABILITY,
     FRONTEND_CHECKPOINT_CUSTOM_TYPE,
@@ -134,6 +139,7 @@ from local_operator.session.frontend_state import (
     SnapshotWakeScheduler,
     WakeState,
     _fold_goal_status,
+    _fresh_usage,
     _reading_pair,
     effective_identity_for,
     freeze_new_store_state,
@@ -175,7 +181,13 @@ from local_operator.session.runtime.types import (
     JOURNAL_ORDER_EVENT,
     drain_phrase_for_frame,
 )
-from local_operator.session.spend import SESSION_SPEND_CUSTOM_TYPE, SessionSpend
+from local_operator.session.spend import (
+    SESSION_SPEND_CUSTOM_TYPE,
+    SessionSpend,
+    SpendBoundary,
+    owns_total,
+    spend_boundary,
+)
 from local_operator.session.transcript import (
     ATTACHMENT_KEY,
     ATTACHMENT_MISSING,
@@ -812,6 +824,16 @@ _MESSAGE_PHASE: dict[type, int] = {
     MessageUpdateEvent: 2,
     MessageEndEvent: 3,
 }
+
+# Only these raw events advance the desktop's live-message seed. They share
+# the lifetime of the socket that supplied the seed, unlike history and notices.
+_DESKTOP_LIVE_EVENTS = (
+    MessageStartEvent,
+    MessageUpdateEvent,
+    MessageEndEvent,
+    AgentStartEvent,
+    AgentEndEvent,
+)
 
 
 def _inline_attachment_references(value: Any, store: AttachmentStore) -> tuple[Any, int]:
@@ -1795,6 +1817,8 @@ class AttachedSession:
         #: entries the suffix read already had; there is no second parse and no
         #: second read of a file that is 103 MB at the top end.
         self._cold_seed_usage: Usage | None = None
+        self._cold_boundary: SpendBoundary | None = None
+        self._cold_seed_inherited = False
         #: The durable per-session spend record, stashed during the SAME suffix
         #: read (the reader was widened to serve both custom types in one pass).
         #: This is the cold surface's money: without it the cold path prices one
@@ -2379,7 +2403,9 @@ class AttachedSession:
             from local_operator.session import compression as _compression
 
             with trace.phase("transcript_exists") if trace else contextlib.nullcontext():
-                has_transcript = _compression.has_transcript(config_dir / "sessions" / session_id)
+                directory = config_dir / "sessions" / session_id
+                has_transcript = _compression.has_transcript(directory)
+                self._cold_boundary = await asyncio.to_thread(spend_boundary, directory)
             # THE DEFERRED RECORD IS READ BEFORE THE SYNTHESIS, so a HIT can hand the
             # model resolution the journal's selection the record already proved
             # (``ColdMetadata.selection``) instead of re-scanning the journal for it —
@@ -2434,6 +2460,7 @@ class AttachedSession:
                 # Children can persist a roster before the parent's first transcript
                 # row. Absence of that file must not hide independently durable spend.
                 state = await self._restore_cold_details(state)
+                state = await asyncio.to_thread(self._cold_goal, state)
             with trace.phase("install_prepare") if trace else contextlib.nullcontext():
                 # THE INSTALL'S STATE-SIZED WORK, PAID OFF THE CALLER'S LOOP. The
                 # desktop opens cold facades on the ONE serving event loop, and on
@@ -2607,6 +2634,31 @@ class AttachedSession:
         except Exception:  # noqa: BLE001 — unreadable evidence is no authority
             return ""
 
+    def _cold_goal(self, state: FrontendSessionState) -> FrontendSessionState:
+        """A no-turn correction can be newer than the last transcript checkpoint.
+
+        Follow Session._restore_goal_record: attachment text wins, the record
+        supplies the lifecycle. Neither file nor a checkpoint is a live owner.
+        """
+        from local_operator.resume import read_goal_record, read_session_attachment
+        from local_operator.session.goal import GoalState, goal_status_for
+
+        directory = self._config_dir / "sessions" / self._session_id
+        update: dict[str, Any] = {"goal_edit_revision": None, "goal_control_revision": None}
+        attachment = read_session_attachment(directory)
+        payload = read_goal_record(directory)
+        if payload is not None or (attachment and attachment.goal):
+            record = GoalState.from_payload(payload)
+            text = (attachment.goal if attachment else "") or record.text
+            update.update(
+                goal=text,
+                goal_status=goal_status_for(text, record.status),
+                goal_judge=record.judge.to_wire() if text else None,
+                goal_history=record.history_view(),
+                goal_history_truncated=False,
+            )
+        return state.model_copy(update=update)
+
     async def _restore_cold_details(self, state: FrontendSessionState) -> FrontendSessionState:
         """Fold the durable turn-end checkpoint over synthesised cold state.
 
@@ -2640,6 +2692,7 @@ class AttachedSession:
         """
         from local_operator.wakes.store import scheduled_rows
 
+        cut = self._cold_boundary
         checkpoint = self._cold_checkpoint
         if checkpoint is None:
             return self._seed_cold_usage(self._restore_cold_subagents(state))
@@ -2707,7 +2760,8 @@ class AttachedSession:
                 "conversation_title_user_set": durable.conversation_title_user_set,
                 "conversation_title_forked": durable.conversation_title_forked,
                 "goal": durable.goal,
-                # The judged-goal record rides the SAME checkpoint as the text
+                # Fallback when no sidecars remain (see _cold_goal). The
+                # judged-goal record rides the SAME checkpoint as the text
                 # above, and it has to be folded by name for the same reason
                 # everything else here is: this dict is an explicit whitelist
                 # over ``durable``, so a field left out is a field the cold
@@ -2754,10 +2808,9 @@ class AttachedSession:
                 # as the shared rule does. Carried like the two slots above:
                 # identity survives a fork, so ``inherited`` does not gate it.
                 "effective_identity": cold_identity,
-                # Spend and occupancy are the conversation's history, not this
-                # process's: a resumed session that already cost money must not
-                # open reading zero (the same argument as
-                # ``_restore_reported_usage`` on the old owner path).
+                # Resume this session's money, never the copied parent's. The
+                # usage reset below leaves the occupancy pair intact.
+                "active_duration_s": durable.active_duration_s,
                 "cumulative_parent_cost": durable.cumulative_parent_cost,
                 "child_costs": dict(durable.child_costs),
                 "subagent_cost": durable.subagent_cost,
@@ -2817,6 +2870,11 @@ class AttachedSession:
                     else {}
                 ),
                 **self._restored_model_specs(state, durable),
+                **(
+                    _fresh_usage()
+                    if inherited or not owns_total(checkpoint, self._session_id, cut)
+                    else {}
+                ),
             }
         )
 
@@ -2946,7 +3004,7 @@ class AttachedSession:
         # ONE attribution for both the numerator and the price, so a reading the
         # receipt cannot be attributed to gets neither.
         identity = reading_identity(seed, fallback=self._cold_selection)
-        if state.last_usage is None:
+        if state.last_usage is None and not self._cold_seed_inherited:
             # Through the wire form and back, as every other writer of this
             # field does: ``model_copy`` does not validate, so the receipt has
             # to be constructed as the FrontendUsage the field declares rather
@@ -2979,7 +3037,8 @@ class AttachedSession:
         if window is not None and state.context_window is None:
             changes["context_window"] = window
         if (
-            state.cumulative_parent_cost is None
+            not self._cold_seed_inherited
+            and state.cumulative_parent_cost is None
             and "cumulative_parent_cost" not in changes
             and identity is not None
         ):
@@ -4394,11 +4453,9 @@ class AttachedSession:
                 raise
         try:
             return await _issue(_ack_budget(0.0))
-        except OperatorAuthorityRequired:
-            # A REFUSAL rather than a settlement: the card is STILL parked and
-            # this connection is not the console that may clear it (the route
-            # answers this one 422 with ``still_pending``). Re-raised so the
-            # retry can never turn it into a receipt.
+        except (ApprovalDetailReviewRequired, OperatorAuthorityRequired):
+            # These refusals leave the card parked (the route replies 422 with
+            # ``still_pending``). A retry must never turn one into a receipt.
             raise
         except (OwnerAckTimeout, ValueError, RuntimeError) as error:
             # NARROW ON PURPOSE (agent review round 1, MINOR-1). These are the
@@ -6387,6 +6444,19 @@ class AttachedSession:
         # The rejected dial's buffered suffix belongs to its refused epoch.
         # connect, initial binding and recovery all share this discard boundary.
         self._pending_frontend_updates = None
+        if self._surface == "desktop" and self._pending_observer_ids:
+            # A retry seeds the whole message from a different socket. Its
+            # suffix cannot include undelivered beats from this rejected dial.
+            # Keep already-observed backlog and independent journal work.
+            kept: list[AgentEvent[Any]] = []
+            for event in self._buffered_events:
+                if id(event) in self._pending_observer_ids and isinstance(
+                    event, _DESKTOP_LIVE_EVENTS
+                ):
+                    self._pending_observer_ids.discard(id(event))
+                else:
+                    kept.append(event)
+            self._buffered_events = kept
         if client is None:
             return
         # ``abandon`` rather than ``close``: this closure is ours, not the
@@ -7613,7 +7683,15 @@ class AttachedSession:
                     # what a later failure invalidates is the installed state,
                     # not the fact that the owner answered.
                     self._note_wire_answer()
-                    self._install_frontend(frontend.snapshot, publish=True)
+                    state = frontend.snapshot
+                    continuous = self._surface == "desktop" and self._frontend_store is not None
+                    if continuous and self._frontend_store is not None:
+                        # This is a read on the SAME socket. Its event lane never
+                        # stopped: an update buffered during the RPC may also
+                        # be in that RPC's snapshot. Keep the lane's own cut
+                        # and replay its suffix once, not both representations.
+                        state = self._frontend_store.continue_live_message(state)
+                    self._install_frontend(state, publish=True)
                     await self._load_frontend_history(frontend)
                     self._display_invalidated = (
                         self._read_state_field("history_generation")
@@ -7625,7 +7703,7 @@ class AttachedSession:
                     # spawning a second task — this is the burst bound.
                     if self._frontend_resync_pending:
                         self._display_invalidated = True
-                    self._finish_sync()
+                    self._finish_sync(continuous=continuous)
                 except BaseException:
                     # Hand the consumed debt back. ORed rather than assigned: a
                     # degraded frame that landed during the capture has already
@@ -7641,6 +7719,7 @@ class AttachedSession:
                     pending, self._pending_frontend_updates = self._pending_frontend_updates, None
                     for update in pending or ():
                         self._on_frontend_update(update.model_dump(mode="json"))
+                    self._fold_pending_desktop_messages()
                     self._ready_for_events = True
                     self._drain_buffered_events()
                     raise
@@ -7964,17 +8043,25 @@ class AttachedSession:
                 ),
             )
         if want_checkpoint:
-            # The cold fields are installed from the replay's own facts, so a
-            # CACHE HIT populates them exactly as a fresh parse does. They are
-            # per-facade state even when the parse is shared.
-            self._cold_checkpoint = replay.checkpoint
-            self._cold_spend = replay.checkpoints.get(SESSION_SPEND_CUSTOM_TYPE)
-            self._cold_order = dict(replay.order)
-            self._cold_seed_usage = replay.seed_usage
+            self._install_cold_record(replay)
         # A LIST over the shared messages, never the tuple: the facade PREPENDS
         # older pages to ``self._history`` in place, and a shared list would
         # leak one viewer's scrollback into the next.
         return list(replay.messages)
+
+    def _install_cold_record(self, record: ColdMetadata | ColdReplay) -> None:
+        # Hydration can read a newer journal than the open and replaces the
+        # diagnostics ledger even though it does not rerun frontend restore.
+        # Validate every install, without filtering the shared replay itself.
+        cut = self._cold_boundary
+        spend = record.checkpoints.get(SESSION_SPEND_CUSTOM_TYPE)
+        self._cold_spend = spend if owns_total(spend, self._session_id, cut) else None
+        self._cold_checkpoint = record.checkpoint
+        self._cold_order = dict(record.order)
+        self._cold_seed_usage = record.seed_usage
+        self._cold_seed_inherited = cut is not None and not cut.owns(
+            record.seed_ts, record.seed_writer
+        )
 
     def _cold_replay(
         self,
@@ -8051,10 +8138,7 @@ class AttachedSession:
                 trace.fields.update(stats)
         if record is None:
             return None
-        self._cold_checkpoint = record.checkpoint
-        self._cold_spend = record.checkpoints.get(SESSION_SPEND_CUSTOM_TYPE)
-        self._cold_order = dict(record.order)
-        self._cold_seed_usage = record.seed_usage
+        self._install_cold_record(record)
         return _DeferredHistory(witness, record.selection)
 
     async def hydrate_deferred_history(self) -> None:
@@ -8192,7 +8276,7 @@ class AttachedSession:
         # open and will be re-seeded by ``_finish_sync``.
         self._live_message_phase = {}
 
-    def _finish_sync(self) -> None:
+    def _finish_sync(self, *, continuous: bool = False) -> None:
         """Install the canonical in-flight seed before post-sync events.
 
         The seed shares the snapshot boundary with every other frontend field,
@@ -8215,6 +8299,8 @@ class AttachedSession:
         if self._frontend_store is None:
             raise RuntimeError("frontend state has not synchronized")
         for data in self._frontend_store.live_events_copy():
+            if continuous and data.get("type") in {"message_start", "message_update"}:
+                continue
             event = deserialize_event(data)
             if self._is_duplicate(event):
                 # Already painted is not the same as durable. Rebuild source
@@ -8236,7 +8322,7 @@ class AttachedSession:
         # without deep-cloning ``FrontendSessionState`` (which held the event
         # loop ~270 ms on a 2,000-job session). Nothing awaits between them, so
         # both resolve against the same installed snapshot.
-        if self._read_state_field("streaming") and not same_live_turn:
+        if self._read_state_field("streaming") and not same_live_turn and not continuous:
             seeded.insert(0, AgentStartEvent(generation=self._read_state_field("generation")))
         # Durable-before-live is the transcript's paint invariant. On
         # reconnect the buffer's head can hold the gap's HistoryDeltaEvent
@@ -8249,6 +8335,10 @@ class AttachedSession:
             self._buffered_events[insert_at], HistoryDeltaEvent
         ):
             insert_at += 1
+        # The snapshot is already installed. Only the raw suffix waiting for
+        # this bind advances its live text; replaying the synthetic start or
+        # feeding the owner's update back in would reset or double the seed.
+        self._fold_pending_desktop_messages()
         self._buffered_events[insert_at:insert_at] = seeded
         self._pending_observer_ids.update(map(id, seeded))
         self._ready_for_events = True
@@ -8922,6 +9012,19 @@ class AttachedSession:
             self._wire_attachments = store
         return store
 
+    def _fold_pending_desktop_messages(self) -> None:
+        if self._surface == "desktop":
+            for event in self._buffered_events:
+                if id(event) in self._pending_observer_ids:
+                    self._fold_desktop_message(event)
+
+    def _fold_desktop_message(self, event: AgentEvent[Any]) -> None:
+        # Existing viewers still consume the original raw event. Keep the
+        # facade's silent seed current for a second viewer joining *this*
+        # connection; no new canonical sequence or subscriber notification.
+        if self._frontend_store is not None and isinstance(event, _DESKTOP_LIVE_EVENTS):
+            self._frontend_store._fold_live_event(event)
+
     def _on_wire_event(self, data: dict[str, Any]) -> None:
         # Resolution runs FIRST, on the raw dict and ahead of validation: an
         # unresolved reference parses (the key is deliberately not a field) into
@@ -8957,6 +9060,8 @@ class AttachedSession:
         elif isinstance(event, AgentEndEvent):
             self._streaming = False
         self._track(event)
+        if self._surface == "desktop" and self._ready_for_events:
+            self._fold_desktop_message(event)
         self._emit_or_buffer(event)
 
     def _filter_known_messages(self) -> None:
@@ -9268,7 +9373,7 @@ class AttachedSession:
             self.preserve_viewer_gate_reply()
             try:
                 await client.approval_answer(pending.request_id, approved)
-            except OperatorAuthorityRequired:
+            except (ApprovalDetailReviewRequired, OperatorAuthorityRequired):
                 # NOT A DELIVERY FAILURE, and it must not be reported as one
                 # (agent review round 3, A10 = QA Q3 = design D4).
                 # ``OperatorAuthorityRequired`` is a ``RuntimeError`` (see
@@ -9301,12 +9406,12 @@ class AttachedSession:
                     self._note_gate_reply_undelivered(pending, error)
                 raise
             self._gate_answered_key = self._gate_identity(pending)
-        except OperatorAuthorityRequired as error:
+        except (ApprovalDetailReviewRequired, OperatorAuthorityRequired) as error:
             # THE THIRD DOOR (design round 2, D9). This is NOT the
             # first-valid-answer-wins race the arm below describes: the owner
             # answered promptly and deliberately, refusing THIS pane's approval
-            # because the pane is not the window that started the session
-            # (issue #1310). Swallowing it as a race left the card parked with no
+            # because it lacks operator authority or the terminal's disclosure
+            # is not complete. Swallowing it as a race left the card parked with no
             # message anywhere — measured with a real client on a real socket, no
             # exception, no notice, the tool call still blocked. Surfaced through
             # the host's own surface when it has one.
@@ -11883,7 +11988,7 @@ class AttachedSession:
             raise RuntimeError("frontend state has not synchronized")
         return self._frontend_store.attention_copy()
 
-    async def acknowledge_attention(self, token: str) -> dict[str, Any]:
+    async def acknowledge_attention(self, token: str, *, human: bool = False) -> dict[str, Any]:
         # Capture this binding; a takeover cannot redirect an old render callback.
         client = self._client
         if client is None or not client.connected or self._recovering:
@@ -11894,9 +11999,12 @@ class AttachedSession:
         # comes to look lost (agent review round 1, R4). An owner older than the
         # field sends none, so fall back to the projection -- where the caller
         # must stay inconclusive rather than report a verdict it cannot support.
-        return await client.acknowledge_attention_state(token) or dict(
-            self.frontend_state.attention
+        state = (
+            await client.acknowledge_attention_state(token, human=True)
+            if human
+            else await client.acknowledge_attention_state(token)
         )
+        return state or dict(self.frontend_state.attention)
 
     async def fork_snapshot(self, message: str = "") -> dict[str, Any]:
         """The owner serializes the copy; a viewer never raw-copies a live store."""

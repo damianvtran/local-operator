@@ -454,14 +454,9 @@ async def async_mesh_read(
 
 
 def _visible_mobile_rows(rows: list[Any]) -> list[Any]:
-    from local_operator.mobile.projection import is_mcp_guidance_notice
+    from local_operator.mobile.projection import visible_projected_rows
 
-    return [
-        row
-        for row in rows
-        if not isinstance(row, dict)
-        or not is_mcp_guidance_notice(row.get("kind"), row.get("custom_type"), row.get("details"))
-    ]
+    return visible_projected_rows(rows)
 
 
 class _UnprovenSeedCursor(Exception):
@@ -480,31 +475,41 @@ async def visible_mesh_history(
     require_raw_rows: bool = False,
 ) -> dict[str, Any]:
     """Adapt an authenticated OWNER page before body hashing or HTTP caching."""
+    from local_operator.mobile.projection import (
+        projected_invocation_edge,
+        visible_projected_rows,
+    )
     from local_operator.network.projection import HiddenHistoryWalk
 
-    forward = bool(after_id)
-    walk = HiddenHistoryWalk(after_id if forward else before_id)
-    while True:
-        # Every hop repeats the owner VIEW check and the receipt's exact issuer
-        # link check, even if the preceding page contained only hidden rows.
-        page = await asyncio.to_thread(
+    async def read(before: str | None, after: str | None, count: int) -> dict[str, Any]:
+        # Every hop, including lookbehind, repeats the owner's VIEW check and
+        # the receipt's exact issuer link check.
+        return await asyncio.to_thread(
             mesh_read,
             root,
             row,
             JOURNAL_HISTORY if journal else "history",
-            before_id=before_id,
-            limit=limit,
+            before_id=before,
+            limit=count,
             receipt_source=receipt_source,
-            **({} if journal else {"after_id": after_id}),
+            **({} if journal else {"after_id": after}),
         )
+
+    forward = bool(after_id)
+    walk = HiddenHistoryWalk(after_id if forward else before_id)
+    pending = False
+    while True:
+        page = await read(before_id, after_id, limit)
         entries = page.get("entries")
         if not isinstance(entries, list) or page.get("reset") or page.get("unavailable"):
             return page
-        visible = _visible_mobile_rows(entries)
+        visible = visible_projected_rows(entries, pending=pending)
         if visible or not page.get("has_more"):
             if require_raw_rows and not entries:
                 raise _UnprovenSeedCursor
-            return {**page, "entries": visible}
+            break
+        if forward and projected_invocation_edge(entries) == "open":
+            pending = True
         cursor = walk.advance(entries, forward=forward)
         if cursor is None:
             raise RemoteSessionError("remote_unreachable")
@@ -512,6 +517,30 @@ async def visible_mesh_history(
             after_id = cursor
         else:
             before_id = cursor
+
+    # A backward cut can put the hidden opener just outside this page. Only
+    # an unstamped first candidate needs overlap. Inspect the raw predecessor
+    # without returning it or changing page cuts; cross neutral rows under the
+    # same deadline and cursor-cycle guard as hidden-only pages.
+    if not forward and page.get("has_more") and projected_invocation_edge(entries) == "stamp":
+        previous = entries
+        count = 1
+        while True:
+            cursor = walk.advance(previous)
+            if cursor is None:
+                raise RemoteSessionError("remote_unreachable")
+            overlap = await read(cursor, None, count)
+            previous = overlap.get("entries")
+            if not isinstance(previous, list) or overlap.get("reset") or overlap.get("unavailable"):
+                return overlap
+            edge = projected_invocation_edge(reversed(previous))
+            if edge == "open":
+                visible = visible_projected_rows(entries, pending=True)
+            if edge or not overlap.get("has_more"):
+                break
+            # A run of neutral rows should not cost one round trip per row.
+            count = limit
+    return {**page, "entries": visible}
 
 
 def _seed_cursor(row: Any) -> str | None:
@@ -745,7 +774,7 @@ class RemoteView:
             rows = frame.get("transcript")
             if isinstance(rows, list):
                 visible = _visible_mobile_rows(rows)
-                if len(visible) != len(rows):
+                if visible != rows:
                     # An older owner's serialized seed bypasses the local
                     # serializer. Filter before sharing it with either SSE
                     # adapter so hidden rows affect neither hashes nor diffs.
@@ -772,7 +801,10 @@ class RemoteView:
 
     async def _publish_seed(self, frame: dict[str, Any], *, keepalive: bool) -> None:
         rows = frame.get("transcript")
-        if isinstance(rows, list) and frame.get("transcript_has_older"):
+        # The opener pin predates the explicit has-older bit; either proves a cut.
+        if isinstance(rows, list) and (
+            frame.get("transcript_has_older") or frame.get("transcript_head_pinned")
+        ):
             visible = _visible_mobile_rows(rows)
             anchor = _legacy_seed_anchor(
                 rows, visible, head_pinned=frame.get("transcript_head_pinned")
@@ -828,7 +860,7 @@ class RemoteView:
             # locate never engages: keep the durable owner frame already read.
             return
 
-        from local_operator.mobile.projection import is_mcp_guidance_notice
+        from local_operator.mobile.projection import is_internal_projected_notice
         from local_operator.network.relay import session_history_client_bound_s
         from local_operator.network.types import MeshRefusal
 
@@ -877,8 +909,8 @@ class RemoteView:
             # cursor before that boundary, then publish only the live envelope
             # and visible rows plus any proven retained history.
             anchor = None
-            if projection.transcript_has_older and any(
-                is_mcp_guidance_notice(row.kind, row.custom_type, row.details)
+            if (projection.transcript_has_older or projection.transcript_head_pinned) and any(
+                is_internal_projected_notice(row.kind, row.custom_type, row.details)
                 for row in projection.transcript
             ):
                 raw = [row.to_json() for row in projection.transcript]

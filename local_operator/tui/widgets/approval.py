@@ -78,6 +78,7 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from local_operator.harness.types import AskQuestion
+    from local_operator.tui.widgets.community_post_view import ApprovalDetailScreen
 
 #: The slice's catalogued copy, resolved at each render point. This module holds
 #: no copy CONSTANT, so it registers no locale refresher (text.py: only
@@ -1026,10 +1027,11 @@ def approval_question(
     returns a boolean plus a scope, so a typed answer would be an invitation to
     write prose that nothing can read.
     """
-    from local_operator.harness.approval import never_auto_approved
+    from local_operator.harness.approval import MUSIC_UPLOAD_GATE, never_auto_approved
     from local_operator.harness.types import AskOption, AskQuestion
 
-    profile_save = never_auto_approved(tool_name)
+    # Music follows Auto, but a review raised in Ask is still one-shot.
+    profile_save = never_auto_approved(tool_name) or tool_name == MUSIC_UPLOAD_GATE
     # Preserve the profile diff's rows; ordinary tool descriptions keep their
     # established single-paragraph formatting.
     detail = (
@@ -1046,12 +1048,19 @@ def approval_question(
             break
     question = f"Allow {strip_control_sequences(tool_name)}? {detail}".rstrip()
     clean_notice = " ".join(strip_control_sequences(notice).split()) if notice else ""
-    if clean_notice and clean_notice in detail:
+    if tool_name == MUSIC_UPLOAD_GATE:
+        # The translated consent already asks the question. Keep the bridge
+        # warning in the same read-required text, not in optional policy chrome.
+        # Never strip a notice-like substring out of an untrusted filename.
+        question = detail
+        if clean_notice and not detail.startswith(clean_notice):
+            question = f"{clean_notice}\n{detail}"
+    elif clean_notice and clean_notice in detail:
         # A runtime-raised card already carries the line in its detail (so an
         # older desktop shows it too); lift it out rather than print it twice.
         detail = " ".join(detail.replace(clean_notice, "", 1).split())
         question = f"Allow {strip_control_sequences(tool_name)}? {detail}".rstrip()
-    # The notice is NOT part of the question: the question row stays exactly
+    # For other gates the notice is NOT part of the question: the question row stays exactly
     # what a clean card shows, so the target owns row 1 at every size (design
     # D1: as a prefix, the notice alone filled the one row the question is
     # granted, and the address never showed at 100x30 or 80x24). The card
@@ -1230,7 +1239,7 @@ class ApprovalPrompt(AskPickerScreen):
         if getattr(self, "_community_post", False) and cap > self._post_header_rows(width):
             # The cut row names what is hidden and the key that shows it: a
             # post card's tail is the post itself, which ``y`` will not approve
-            # unread (R1-5; ``_post_unread``). Only once the whole header is
+            # unread (R1-5; ``_detail_unread``). Only once the whole header is
             # drawn: at 80x24 the dock affords exactly the header (title,
             # audience, "shown as your own post"), and those rows outrank the
             # hint — ``y`` opens the whole post either way. Raising the bound
@@ -1293,18 +1302,28 @@ class ApprovalPrompt(AskPickerScreen):
         allow_combined: bool = True,
         notice: str = "",
     ) -> None:
-        from local_operator.harness.approval import never_auto_approved
+        from local_operator.harness.approval import (
+            COMMUNITY_POST_GATE,
+            CREDENTIAL_DELETE_GATE,
+            MUSIC_UPLOAD_GATE,
+            never_auto_approved,
+        )
 
-        #: Drives the profile-diff question LAYOUT only (``_question_lines``).
-        self._profile_save = never_auto_approved(tool_name)
-        from local_operator.harness.approval import COMMUNITY_POST_GATE
+        #: Drives the multi-line question layout and the one-shot options.
+        #: An upload raised in Ask is one-shot without changing its Auto policy.
+        self._music_upload = tool_name == MUSIC_UPLOAD_GATE
+        self._profile_save = never_auto_approved(tool_name) or self._music_upload
 
-        #: A chief of staff's community post (R1-5, RFC T6: never approve text
-        #: you have not read in full). When the card cuts the post, ``y``
-        #: opens the whole post (``community_post_view``) instead of approving,
-        #: until the reader has scrolled it to the end once.
+        # Clipping may hide the text to publish, the terms of a paid upload, or
+        # the only characters distinguishing two destructive targets. These
+        # cards share one review step, with the viewing rule chosen by the gate.
         self._community_post = tool_name == COMMUNITY_POST_GATE
-        self._post_read = False
+        self._credential_delete = tool_name == CREDENTIAL_DELETE_GATE
+        self._detail_requires_review = (
+            self._community_post or self._credential_delete or self._music_upload
+        )
+        self._detail_review: ApprovalDetailScreen | None = None
+        self._reviewed_detail: str | None = None
         #: Drives the answer and setting refusals and the chrome (S-59): a
         #: profile save, or any card the host raised in a Team-Bridge-latched
         #: session. ``A``, ``S`` and ``G`` are inert on such a card and only
@@ -1444,9 +1463,19 @@ class ApprovalPrompt(AskPickerScreen):
         would be a second one. A settled card is a receipt and is left alone,
         as is a profile-save card (already two-choice, and never latched-styled).
         """
-        if self._answer is not None or self._profile_save:
+        if self._answer is not None:
             return
         clean = " ".join(strip_control_sequences(notice).split()) if notice else ""
+        if self._music_upload and clean:
+            self.bridge_latched = True
+            question = self._questions[0]
+            if not question.question.startswith(clean + "\n"):
+                self._questions[0] = question.model_copy(
+                    update={"question": f"{clean}\n{question.question}"}
+                )
+                self._repaint()
+        if self._profile_save:
+            return
         if self._person_only and self._latched_notice == clean:
             return
         self._person_only = True
@@ -2274,9 +2303,21 @@ class ApprovalPrompt(AskPickerScreen):
         self._invalidate_description_wraps()
         self._repaint()
 
+    def finish_upload_in_auto(self, allowed: bool) -> None:
+        """Withdraw the Ask card without faking a key or opening a clipped review."""
+        if self._music_upload and not self.answered:
+            self._future.set_result(allowed)
+            self.settle(None)
+
+    def dismiss_detail_view(self) -> None:
+        """A withdrawn gate (including an attached owner's) owns its modal too."""
+        review = self._detail_review
+        if review is not None and review.is_mounted and self.app.screen is review:
+            review.dismiss(False)
+
     @property
     def answered(self) -> bool:
-        return self._answer is not None
+        return self._answer is not None or (self._music_upload and self._future.done())
 
     @property
     def answer(self) -> str | None:
@@ -2291,7 +2332,12 @@ class ApprovalPrompt(AskPickerScreen):
         ``set_result`` on a settled future raises. Losing that race must not
         take the app down.
         """
-        if self._answer is not None:
+        if self.answered:
+            return
+        # Host resolution may bypass the keyboard and row handlers. Apply the
+        # same full-detail rule without ever delaying a denial.
+        if approved and self._detail_unread():
+            self._open_detail_view()
             return
         self._answer = answer or ("y" if approved else "n")
         # BEFORE `set_result`, and a direct call rather than a posted message:
@@ -2354,6 +2400,28 @@ class ApprovalPrompt(AskPickerScreen):
             return APPROVAL_CHOICES[index][1]
         return ""
 
+    def action_accept(self) -> None:
+        """Review-capable rows act before the ordinary picker settles them."""
+        if not self._detail_requires_review or self._read_only or not self.visible_rows:
+            super().action_accept()
+            return
+        # Enter and a row click both call this action. A preview must not fill
+        # in the picker's answer or strand the later Allow/Deny.
+        self._answer_with(self.row_key(self.state.selected))
+
+    def settle(self, answers: dict[str, list[str]] | None) -> None:
+        # Programmatic picker answers can bypass action_accept(). A preview
+        # must stay uncommitted through that route too.
+        if (
+            not self.settled
+            and self._detail_requires_review
+            and answers
+            and answers.get("approval") == ["Allow"]
+        ):
+            self._answer_with("y")
+            return
+        super().settle(answers)
+
     def _answer_with(self, key: str) -> None:
         """Settle from one of the answer KEYS, whichever route produced it.
 
@@ -2364,33 +2432,31 @@ class ApprovalPrompt(AskPickerScreen):
         """
         if key not in self._ANSWER_KEYS:
             return
-        if key == "y" and self._post_unread():
-            # Every Allow route (letter, enter on the row, click, composer
-            # routing) lands here, so this is the one place the read-in-full
-            # rule needs to live. Deny stays one key.
-            self._open_post_view()
-            return
         if key == ALLOW_ALL_KEY:
             self.resolve(True, answer=ALLOW_ALL_ANSWER)
             return
         self.resolve(key == "y", answer=key)
 
     def _row_label(self, index: int) -> str:
-        """Allow says what ``y`` does on a post card that hides the post (D2).
-
-        ``y`` opens the whole post first (``_post_unread``); a label still
-        reading "Allow" promised an approval the key does not give.
-        """
+        """Name what ``y`` actually does when the question has been clipped."""
         label = super()._row_label(index)
         if (
             label == "Allow"
-            and getattr(self, "_community_post", False)
+            and getattr(self, "_detail_requires_review", False)
             and getattr(self, "_post_cut", False)
-            and not self._post_read
+            and self._reviewed_detail != self.question.question
         ):
-            from local_operator.i18n.keys import tui_community as community_copy
+            if self._music_upload:
+                from local_operator.i18n.keys import tui_tool_card
 
-            return tr("tui.community")(community_copy.post_allow_unread())
+                return tr("tui.tool_card")(tui_tool_card.hint_expand())
+            if self._community_post:
+                from local_operator.i18n.keys import tui_community as community_copy
+
+                return tr("tui.community")(community_copy.post_allow_unread())
+            from local_operator.i18n.keys import relay_transcript
+
+            return tr("relay.transcript")(relay_transcript.message_show_more())
         return label
 
     def _post_header_rows(self, width: int) -> int:
@@ -2401,32 +2467,44 @@ class ApprovalPrompt(AskPickerScreen):
         header, _body = split_card(self.question.question)
         return sum(len(wrap_cells(line, width) or [""]) for line in header)
 
-    def _post_unread(self) -> bool:
-        """Whether this is a post card whose text the reader has not yet seen whole.
-
-        "Seen whole" is either the card drawing every question row right now,
-        or the full-post screen having been scrolled to its end once.
-        """
-        if not getattr(self, "_community_post", False) or self._post_read:
+    def _detail_unread(self) -> bool:
+        """Require the current question in the card or the full-detail screen."""
+        if not self._detail_requires_review or self._reviewed_detail == self.question.question:
             return False
         plan = self._layout()
         return len(plan.question) < len(self._question_lines(plan.width, reveal=True))
 
-    def _open_post_view(self) -> None:
-        """Push the whole post (pinned header, scrolling text); note when it was read."""
-        from local_operator.tui.widgets.community_post_view import CommunityPostScreen
+    def _open_detail_view(self) -> None:
+        """Show full text without settling the gate, even on a second keypress."""
+        from local_operator.tui.widgets.community_post_view import (
+            ApprovalDetailScreen,
+            CommunityPostScreen,
+        )
 
-        if self._answer is not None or not self.is_mounted:
+        if self.answered or not self.is_mounted or self._detail_review is not None:
             return
+        text = self.question.question
 
         def closed(read: bool | None) -> None:
-            if read:
-                self._post_read = True
+            self._detail_review = None
+            if self.answered:
+                return
+            # A notice can change while the modal is open. Credit only the
+            # question actually reviewed, never the replacement underneath.
+            if read and self.question.question == text:
+                self._reviewed_detail = text
             if self.is_mounted:
                 self._repaint()
                 self.focus()
 
-        self.app.push_screen(CommunityPostScreen(self.question.question), closed)
+        # Repeated affirmative input must not stack modals over one gate.
+        review = (
+            ApprovalDetailScreen(text)
+            if self._credential_delete
+            else CommunityPostScreen(text, scroll_all=self._music_upload)
+        )
+        self._detail_review = review
+        self.app.push_screen(review, closed)
 
     def _answered(self, answers: dict[str, list[str]] | None) -> None:
         """Bridge the picker's label answer onto the gate's boolean.
@@ -2464,12 +2542,11 @@ class ApprovalPrompt(AskPickerScreen):
         character = event.character
         if character is None:
             return
-        if character == "v" and getattr(self, "_community_post", False) and self._answer is None:
-            # ``v``: read the whole post (R1-5). Consumed so it never reaches
-            # the composer; not an answer.
+        if character == "v" and self._detail_requires_review and not self.answered:
+            # A full-detail view, not an answer; never pass it to the composer.
             event.stop()
             event.prevent_default()
-            self._open_post_view()
+            self._open_detail_view()
             return
         if character in LATCHED_INERT_KEYS and self._latched_notice and self._answer is None:
             # A withdrawn key on a latched card: consumed (it must not reach

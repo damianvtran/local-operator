@@ -4657,13 +4657,18 @@ class ToolCard(ExpandableActionBlock):
         """
         from rich.markdown import Markdown
 
+        from local_operator.tui.session_ink import style_session_mentions
         from local_operator.tui.widgets.assistant import flatten
 
         try:
             console = self.app.console
         except Exception:
             console = None
-        lines = flatten(Markdown(text), width, console).split("\n")
+        rendered = flatten(Markdown(text), width, console)
+        # External Team Bridge bodies are untrusted: strip raw session:// links
+        # without promoting them into interactive session mentions.
+        style_session_mentions(rendered, highlight=False)
+        lines = rendered.split("\n")
         while lines and not lines[-1].plain.strip():
             lines.pop()
         shown = lines[:INPUT_MAX_LINES]

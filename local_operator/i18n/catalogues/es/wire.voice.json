@@ -3,6 +3,8 @@
   "wire.voice.description": "Habla sin manos con una conversación a la vez. El agente de esa conversación responde y su respuesta se lee en voz alta. Se lee en la siguiente respuesta hablada.",
   "wire.voice.max_spoken_chars.label": "respuesta hablada más larga",
   "wire.voice.max_spoken_chars.help": "Las respuestas más largas que este número de caracteres se cortan al final de una frase y terminan con “Aquí me detengo: el resto está en pantalla.” Los bloques de código y los enlaces nunca se leen en voz alta.",
+  "wire.voice.summary_always.label": "Siempre un resumen hablado",
+  "wire.voice.summary_always.help": "Las respuestas largas terminan con un resumen corto que puedes reproducir, incluso con la voz desactivada. Cada respuesta se alarga un poco; reproducirlo gasta créditos de voz.",
   "wire.voice.not_enabled": "El modo de voz no está activado en esta conversación. Actívalo primero para esta conversación.",
   "wire.voice.unknown_session": "No hay ninguna conversación con el id {session_id}.",
   "wire.voice.unknown_source": "No hay nada que leer en voz alta para esa referencia.",

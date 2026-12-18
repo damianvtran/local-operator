@@ -175,7 +175,16 @@ async def test_content_range_download_and_thumbnail(api) -> None:
 
     digest_content = await client.get(f"/v1/desktop/library/assets/{image_id}/content")
     assert digest_content.status_code == 200
-    assert digest_content.headers["cache-control"].startswith("private, max-age=31536000")
+    assert digest_content.headers["cache-control"] == "private, max-age=86400, must-revalidate"
+    etag = digest_content.headers["etag"]
+    assert etag.startswith('"')
+    # RFC 9110 weak ETag, comma-separated list, and wildcard revalidation all yield 304.
+    for inm in (etag, f"W/{etag}", f'"deadbeef", W/{etag}', "*"):
+        reval = await client.get(
+            f"/v1/desktop/library/assets/{image_id}/content",
+            headers={"If-None-Match": inm},
+        )
+        assert reval.status_code == 304, inm
 
     thumb = await client.get(f"/v1/desktop/library/assets/{image_id}/thumbnail", params={"w": 120})
     assert thumb.status_code == 200

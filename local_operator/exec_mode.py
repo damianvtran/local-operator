@@ -184,6 +184,10 @@ class ExecArgs:
     output_schema: str | None = None
     #: Max retries after a rejected final response (0-5; default 2 when set).
     output_retries: int | None = None
+    #: Completion verification override (``"on"`` via ``--verify``, ``"off"``
+    #: via ``--no-verify``, or ``None`` for default ``"auto"`` on workspace runs
+    #: and ``"off"`` on no-workspace runs).
+    completion_verification: str | None = None
 
 
 def slugify(command: str, max_length: int = 40) -> str:
@@ -264,6 +268,10 @@ def build_worker_argv(command: str, exec_args: ExecArgs) -> list[str]:
         # against the wrong history — the failure `ExecArgs.resume` exists to
         # prevent, one process boundary further out.
         argv.append(f"--resume={exec_args.resume}")
+    if exec_args.completion_verification == "on":
+        argv.append("--verify")  # i18n: ignore flag token, not copy
+    elif exec_args.completion_verification == "off":
+        argv.append("--no-verify")  # i18n: ignore flag token, not copy
     return argv
 
 
@@ -955,20 +963,12 @@ def _make_default_session_factory(exec_args: ExecArgs, team: Any | None = None) 
         #
         # The resolver keeps an explicit choice: a cwd that is neither the record's
         # source nor its destination is honoured untouched. A record that cannot be
-        # read, or a destination that is gone, becomes a refusal -- reported as
-        # "exec failed: <why>" -- rather than a spawn in the wrong tree.
-        session_cwd = os.getcwd()
-        if exec_args.resume:
-            from local_operator.resume import resolve_resume_id
-            from local_operator.session import cwd_move
+        # read becomes a refusal -- reported as "exec failed: <why>" -- rather than
+        # a spawn in the wrong tree. Shared with the ``--background`` worker, which
+        # had no such block at all (see ``exec_session.resume_start_cwd``).
+        from local_operator.exec_session import resume_start_cwd
 
-            try:
-                resumed_id = resolve_resume_id(base_dir, str(exec_args.resume))
-                session_cwd = cwd_move.spawn_cwd_for_session(base_dir, resumed_id, session_cwd)
-            except cwd_move.HandoffRefused as refused:
-                raise RuntimeError(refused.message) from refused
-            except Exception:  # noqa: BLE001 -- an unresolvable selector is the factory's refusal
-                session_cwd = os.getcwd()
+        session_cwd = resume_start_cwd(base_dir, exec_args.resume)
         return create_session(session_args, config_manager, agent_registry, cwd=session_cwd)
 
     return factory

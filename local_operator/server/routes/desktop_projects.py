@@ -68,9 +68,11 @@ read from files, exactly as the tool's view is.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import Response
 from pydantic import ValidationError
 
 from local_operator.i18n.keys import wire_errors_desktop as _wd
@@ -92,6 +94,7 @@ from local_operator.projects import (
     build_project_view,
     closed_with_open_milestones,
     display_name,
+    read_project_attachment,
     readable_error,
     scan_runtime_states,
     stale_after_s,
@@ -738,3 +741,76 @@ async def request_update(key: str, request: Request) -> CRUDResponse[Any]:
         message, result = await request_updates(registry, project)
         _invalidate_shared(request)
         return CRUDResponse(status=200, message=message, result=result)
+
+
+@router.get(
+    "/v1/desktop/projects/{key}/attachments/{filename}",
+    response_class=Response,
+)
+async def project_attachment(key: str, filename: str, request: Request) -> Response:
+    """Serve one stored project attachment, transparently decoding ``.zst``.
+
+    Only files explicitly referenced by ``project.updates[].attachments`` inside
+    ``<projects_dir>/attachments/<project_id>/`` are servable: callers never
+    reach arbitrary paths, and closed-project ``.zst`` archives decompress to
+    their underlying bytes and MIME type.
+    """
+    if (
+        not filename
+        or "/" in filename
+        or "\\" in filename
+        or filename in (".", "..")
+        or filename.startswith(".")
+    ):
+        raise HTTPException(
+            404, _wd.requested_not_found().envelope(code="project_attachment_not_found")
+        )
+
+    async with errors(request):
+
+        def load() -> tuple[bytes, str]:
+            registry = _registry(request)
+            found = _find(registry, key)
+            if found is None:
+                raise _not_found(registry, key)
+            att_root = (registry.projects_dir / "attachments" / found.id).resolve()
+            matched_path: Path | None = None
+            for upd in found.updates:
+                for att in upd.attachments:
+                    if not att.path:
+                        continue
+                    candidate = Path(att.path)
+                    if candidate.name != filename:
+                        continue
+                    try:
+                        if candidate.is_symlink():
+                            continue
+                        resolved = candidate.resolve()
+                        if resolved.is_relative_to(att_root):
+                            matched_path = resolved
+                            break
+                    except OSError:
+                        continue
+                if matched_path is not None:
+                    break
+            if matched_path is None:
+                raise HTTPException(
+                    404, _wd.requested_not_found().envelope(code="project_attachment_not_found")
+                )
+            try:
+                return read_project_attachment(matched_path)
+            except (OSError, ValueError):
+                raise HTTPException(
+                    404, _wd.requested_not_found().envelope(code="project_attachment_not_found")
+                ) from None
+
+        data, content_type = await run_interactive(request.app, load)
+    return Response(
+        content=data,
+        media_type=content_type,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        },
+    )

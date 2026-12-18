@@ -22,7 +22,11 @@ from local_operator.hub_sync import provenance as prov
 from local_operator.hub_sync import service as svc
 from local_operator.hub_sync import store as st
 from local_operator.hub_sync.identity import Kind
-from local_operator.hub_sync.merge import ConflictProposal, ResolverError
+from local_operator.hub_sync.merge import (
+    ConflictProposal,
+    ResolverError,
+    deletion_covered,
+)
 from local_operator.hub_sync.resolver import LlmResolver, MergeModel
 from local_operator.teams import TeamEditFields, TeamMember, TeamRegistry
 
@@ -426,7 +430,7 @@ def test_an_unedited_legacy_pull_adopts_a_baseline_exactly(env) -> None:
 # -- teams -------------------------------------------------------------------------------
 
 
-def _pull_team(teams: TeamRegistry, hub: Hub, root: Path) -> Any:
+def _pull_team(teams: TeamRegistry, hub: Hub, root: Path, **text: str) -> Any:
     doc = {
         "id": "ht1",
         "tenant_id": "org-1",
@@ -440,11 +444,110 @@ def _pull_team(teams: TeamRegistry, hub: Hub, root: Path) -> Any:
         "instructions": "## Brief\nShip it.",
         "project": "## Goal\nRelease.",
         "version": "1.0.0",
+        **text,
     }
     hub.teams["ht1"] = doc
     outcome = teams.import_hub_team(doc)
     prov.record_team_pull(root, teams.get_team(outcome.team.id), doc, tenant_id="org-1")
     return outcome.team
+
+
+def test_untouched_team_text_follows_hub_order_even_when_another_field_is_custom(env) -> None:
+    ctx, hub, _a, teams, root = env
+    team = _pull_team(
+        teams,
+        hub,
+        root,
+        instructions="## Plan\nPublish it. Check it.\n\n## Notes\nDraft only.\n\n## Old\nArchive.",
+    )
+    teams.update_team(team.id, TeamEditFields(project="Local project."))
+    remote = "## Notes\nDraft only.\n\n## Plan\nCheck it. Record the result. Publish it."
+    hub.teams["ht1"]["instructions"] = remote
+
+    (report,) = svc.apply_items(ctx, kind="team", allow_llm=False).reports
+
+    assert report.applied
+    after = teams.get_team(team.id)
+    assert after.instructions == remote
+    assert after.project == "Local project."
+    brief = next(f for f in report.fields if f.field == "instructions")
+    assert brief.merged == remote
+    assert [r.result for r in brief.regions] == [*remote.split("\n\n"), None]
+    assert brief.counts["taken-remote"] == 2
+    assert brief.counts["removal-honored"] == 1 and deletion_covered(brief)
+    assert brief.regions[-1].removed_by == "remote"
+
+
+def test_team_follows_remote_sentence_order_beside_local_sections(env) -> None:
+    ctx, hub, _a, teams, root = env
+    base = "Publish it. Check it.\n\n## Keep\nShip the draft.\n\n## Drop\nRemove me."
+    team = _pull_team(teams, hub, root, instructions=base)
+    custom = "\n\n## Custom\nWait for approval.\n\n## Keep\nShip the local draft."
+    teams.update_team(team.id, TeamEditFields(instructions="Publish it. Check it." + custom))
+    hub.teams["ht1"]["instructions"] = base.replace(
+        "Publish it. Check it.", "Check it. Publish it."
+    )
+
+    (report,) = svc.apply_items(ctx, kind="team", allow_llm=False).reports
+
+    assert report.applied
+    assert teams.get_team(team.id).instructions == "Check it. Publish it." + custom
+    brief = next(f for f in report.fields if f.field == "instructions")
+    assert brief.regions[0].result == "Check it. Publish it."
+    assert brief.counts["taken-remote"] == 1
+    assert brief.counts["removal-honored"] == 1 and deletion_covered(brief)
+
+
+def test_team_reorder_alone_is_a_reported_update_and_advances_the_baseline(env) -> None:
+    ctx, hub, _a, teams, root = env
+    team = _pull_team(teams, hub, root, description="Ship it. Check it.")
+    hub.teams["ht1"]["description"] = "Check it. Ship it."
+
+    (report,) = svc.apply_items(ctx, kind="team", auto=True, allow_llm=False).reports
+
+    assert report.applied and not report.replaced
+    assert teams.get_team(team.id).description == "Check it. Ship it."
+    desc = next(f for f in report.fields if f.field == "description")
+    assert desc.counts["taken-remote"] == 1 and desc.engine.attempts == 0
+    (again,) = svc.check_items(ctx, kinds=("team",))
+    assert again.verdict == "up-to-date"
+
+
+def test_team_remote_order_does_not_override_a_local_removal_conflict(env) -> None:
+    ctx, hub, _a, teams, root = env
+    team = _pull_team(teams, hub, root, project="Ship it. Check the draft.")
+    teams.update_team(team.id, TeamEditFields(project="Ship it."))
+    hub.teams["ht1"]["project"] = "Check the final draft. Ship it."
+
+    (report,) = svc.apply_items(ctx, kind="team", allow_llm=False).reports
+
+    assert report.outcome == "needs-review" and not report.applied
+    assert teams.get_team(team.id).project == "Ship it."
+
+
+def test_team_reorder_requires_a_known_baseline(env) -> None:
+    ctx, hub, _a, teams, root = env
+    team = _pull_team(teams, hub, root, instructions="Ship it. Check it.")
+    record = prov.read_baseline(root, "team", team.id)
+    assert record is not None
+    prov.write_baseline(root, dataclasses.replace(record, recorded_by=prov.UNKNOWN_BASELINE))
+    hub.teams["ht1"]["instructions"] = "Check it. Ship it."
+
+    (report,) = svc.apply_items(ctx, kind="team", allow_llm=False).reports
+
+    assert report.outcome == "needs-review" and not report.applied
+    assert teams.get_team(team.id).instructions == "Ship it. Check it."
+
+
+def test_untouched_team_text_still_refuses_an_oversize_remote_field(env) -> None:
+    ctx, hub, _a, teams, root = env
+    team = _pull_team(teams, hub, root, description="Ship it. Check it.")
+    hub.teams["ht1"]["description"] = "Check it." + " " * svc.TEAM_DESCRIPTION_MAX + "Ship it."
+
+    (report,) = svc.apply_items(ctx, kind="team", allow_llm=False).reports
+
+    assert report.outcome == "refused" and not report.applied
+    assert teams.get_team(team.id).description == "Ship it. Check it."
 
 
 def test_team_roster_merge_honors_a_local_slot_removal_and_takes_a_remote_addition(env) -> None:

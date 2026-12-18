@@ -2353,3 +2353,52 @@ async def test_a_raised_restore_refusal_never_leaves_an_attached_claim(
     # a whole relay server.
     binding = RelayServer._row_binding(cast(Any, SimpleNamespace(root=tmp_path)), session_id)
     assert binding.get("team_attached") is not True, binding
+
+
+#: Deep enough to overflow ``json``'s recursive decoder on any interpreter
+#: (code+QA review of #5063, MINOR-1: 200,000 nested ``[`` raised
+#: ``RecursionError``). Only a crafted file can look like this; the runtime's
+#: own writers never nest.
+_DEEPLY_NESTED = "[" * 200_000
+
+
+class TestADeeplyNestedRecordIsNoClaim:
+    """A ``RecursionError`` from ``json`` reads exactly like invalid JSON.
+
+    One crafted sidecar must cost its own row's claim, never the whole local
+    ``sessions`` listing or the owner relay's listing that read it per row.
+    """
+
+    def test_a_deeply_nested_team_state_reads_as_no_record(self, tmp_path):
+        from local_operator.resume import TEAM_STATE_SIDECAR_NAME, read_team_state
+
+        nested, invalid = tmp_path / "nested", tmp_path / "invalid"
+        for directory in (nested, invalid):
+            directory.mkdir()
+        (nested / TEAM_STATE_SIDECAR_NAME).write_text(_DEEPLY_NESTED, encoding="utf-8")
+        (invalid / TEAM_STATE_SIDECAR_NAME).write_text("{", encoding="utf-8")
+
+        assert read_team_state(invalid) is None
+        assert read_team_state(nested) is None
+
+    def test_a_deeply_nested_attachment_reads_like_invalid_json(self, tmp_path):
+        from local_operator.resume import (
+            SessionAttachmentUnreadable,
+            read_session_attachment_evidence,
+        )
+
+        nested, invalid = tmp_path / "nested", tmp_path / "invalid"
+        for directory in (nested, invalid):
+            directory.mkdir()
+        (nested / ATTACHMENT_SIDECAR_NAME).write_text(_DEEPLY_NESTED, encoding="utf-8")
+        (invalid / ATTACHMENT_SIDECAR_NAME).write_text("{", encoding="utf-8")
+
+        # The tolerant presentation reader: absent/unusable is ``None``.
+        assert read_session_attachment(invalid) is None
+        assert read_session_attachment(nested) is None
+        # The strict authority reader: unreadable is not evidence, raised as the
+        # one typed refusal its callers handle, never a bare RecursionError.
+        with pytest.raises(SessionAttachmentUnreadable):
+            read_session_attachment_evidence(invalid)
+        with pytest.raises(SessionAttachmentUnreadable):
+            read_session_attachment_evidence(nested)

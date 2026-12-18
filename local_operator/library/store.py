@@ -35,6 +35,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
 import threading
 import time
@@ -58,6 +59,7 @@ from local_operator.library.metadata import SCHEMA_VERSION as _METADATA_SCHEMA_V
 from local_operator.library.metadata import (
     MetadataStore,
     _keep_open,
+    drop_foreign_siblings,
     release_keepers,
     schema_sql,
 )
@@ -117,6 +119,13 @@ _MAX_Q_TERMS: Final = 16
 #: used to surface as ``no such table: idx_sessions``.
 _SCHEMA_SENTINEL: Final = "idx_sessions"
 
+
+#: Incremental vacuum page budget and one-time conversion thresholds for
+#: ``library/library.sqlite3``.
+_INCREMENTAL_VACUUM_PAGES: Final = 2048
+_FULL_VACUUM_MIN_FREELIST_BYTES: Final = 16 * 1024 * 1024
+_FULL_VACUUM_MIN_FREELIST_RATIO: Final = 0.15
+_FULL_VACUUM_MIN_FREE_DISK_BYTES: Final = 1024 * 1024 * 1024
 
 #: One whole-database rebuild per process at a time. Two requests that both see
 #: a broken file must not build two replacements and swap them in some order.
@@ -1026,6 +1035,21 @@ class LibraryStore:
                 # Bootstrap only, and inside the guard: WAL mode needs no open
                 # transaction, and a dead connection must surface as the typed
                 # refusal, not as a bare ``ProgrammingError``.
+                #
+                # Before the switch, drop a ``-wal``/``-shm`` the file this path
+                # USED to name left behind: this bootstrap is also the heal for a
+                # database removed under a live process, and the switch would
+                # otherwise adopt the old file's wal-index while a handle on it
+                # is still open (``drop_foreign_siblings`` has the mechanism).
+                # Set INCREMENTAL auto_vacuum BEFORE ``drop_foreign_siblings``
+                # (whose ``BEGIN EXCLUSIVE; ROLLBACK`` primes SQLite's pager
+                # header) so brand-new library databases start in mode 2.
+                try:
+                    if not self.path.exists() or self.path.stat().st_size == 0:
+                        connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
+                except (OSError, sqlite3.Error):
+                    pass
+                drop_foreign_siblings(connection, self.path)
                 connection.execute("PRAGMA journal_mode=WAL")
                 self._clean_stale_rebuilds()
                 # The metadata tables are AUTHORITATIVE and owned by
@@ -3160,6 +3184,79 @@ class LibraryStore:
         """Alias kept explicit for callers that want the id lookup, not a page."""
         return self.asset(asset_id)
 
+    def maintain_vacuum(
+        self,
+        *,
+        incremental_pages: int = _INCREMENTAL_VACUUM_PAGES,
+        full_vacuum_min_freelist_bytes: int = _FULL_VACUUM_MIN_FREELIST_BYTES,
+        full_vacuum_min_freelist_ratio: float = _FULL_VACUUM_MIN_FREELIST_RATIO,
+        min_free_disk_bytes: int = _FULL_VACUUM_MIN_FREE_DISK_BYTES,
+    ) -> str:
+        """Reclaim freed SQLite pages in ``library.sqlite3``, fail-soft.
+
+        Runs ``PRAGMA incremental_vacuum(incremental_pages)`` when the database
+        is already in ``auto_vacuum=INCREMENTAL`` (mode 2). For legacy databases
+        (mode != 2) whose freelist exceeds both ``full_vacuum_min_freelist_bytes``
+        (16 MiB) and ``full_vacuum_min_freelist_ratio`` (15%), checks free disk
+        headroom (``max(2 * est_live_bytes, 1 GiB)``) and performs a one-time
+        ``PRAGMA auto_vacuum=INCREMENTAL; VACUUM``.
+        """
+        if not self.path.exists():
+            return "missing"
+        try:
+            with self._connect() as connection:
+                av_row = connection.execute("PRAGMA auto_vacuum").fetchone()
+                pc_row = connection.execute("PRAGMA page_count").fetchone()
+                fl_row = connection.execute("PRAGMA freelist_count").fetchone()
+                ps_row = connection.execute("PRAGMA page_size").fetchone()
+                if av_row is None or pc_row is None or fl_row is None or ps_row is None:
+                    return "noop"
+                auto_vacuum = int(av_row[0])
+                page_count = int(pc_row[0])
+                freelist_count = int(fl_row[0])
+                page_size = int(ps_row[0])
+                if page_count <= 0 or page_size <= 0:
+                    return "noop"
+                freelist_bytes = freelist_count * page_size
+                freelist_ratio = freelist_count / page_count
+                if (
+                    auto_vacuum != 2
+                    and freelist_bytes > full_vacuum_min_freelist_bytes
+                    and freelist_ratio > full_vacuum_min_freelist_ratio
+                ):
+                    est_live_bytes = max(0, (page_count - freelist_count) * page_size)
+                    required_free = max(2 * est_live_bytes, min_free_disk_bytes)
+                    try:
+                        free_bytes = shutil.disk_usage(self.path.parent).free
+                    except OSError:
+                        free_bytes = 0
+                    if free_bytes >= required_free:
+                        connection.commit()
+                        connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
+                        connection.execute("VACUUM")
+                        return "vacuum"
+                    return "skipped_low_disk"
+                if auto_vacuum == 2 and freelist_count > 0:
+                    # ``PRAGMA incremental_vacuum(N)`` yields one row per freed
+                    # page; draining with ``fetchall()`` reclaims up to N pages.
+                    connection.execute(
+                        f"PRAGMA incremental_vacuum({max(1, incremental_pages)})"
+                    ).fetchall()
+                    connection.commit()
+                    return "incremental_vacuum"
+                return "noop"
+        except (IndexUnavailable, sqlite3.Error, OSError):
+            logger.debug("library store vacuum maintenance skipped/failed", exc_info=True)
+            return "error"
+
+
+def maintain_library_vacuum(config_dir: str | Path, **kwargs: Any) -> str:
+    """Periodic vacuum maintenance helper for ``<config_dir>/library/library.sqlite3``."""
+    db_path = Path(config_dir) / DB_DIRNAME / DB_FILENAME
+    if not db_path.exists():
+        return "missing"
+    return LibraryStore(Path(config_dir)).maintain_vacuum(**kwargs)
+
 
 # ---------------------------------------------------------------------------
 # SQL fragments
@@ -3483,6 +3580,7 @@ __all__ = [
     "_keep_open",
     "fts_expression",
     "is_final",
+    "maintain_library_vacuum",
     "origins_to_mask",
     "release_keepers",
     "search_tokens",

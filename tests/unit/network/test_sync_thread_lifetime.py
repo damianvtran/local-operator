@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import gc
 import threading
+import time
 import weakref
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -34,6 +36,33 @@ def _started_relay(root: Path, monkeypatch: pytest.MonkeyPatch) -> object:
     server = serve_shaped_relay(root, monkeypatch, identity=identity.mint(root, name="device-a"))
     server.start()
     return server
+
+
+def _collect_until_freed(ref: weakref.ref[Any]) -> None:
+    """Collect until ``ref`` is dead, for at most ``STOP_BOUND_S``. Asserts nothing.
+
+    WHY NOT ONE ``gc.collect()``. A relay's START hooks run fire-and-forget, each
+    on its own ``mesh-start-<label>`` daemon thread (``RelayServer._run_start_hooks``),
+    and nothing joins them: not ``start()``, and not ``stop()`` either. While one is
+    still running, its frame holds the hook's closure over the relay, and the
+    send-queue hook additionally holds the ``_Flusher`` it built, whose ``server``
+    is the relay. Full-suite run 48509505357 collected exactly once while that
+    thread was still inside ``mailqueue._start`` and reported the relay pinned by
+    ``_Flusher`` (not by a sync thread or registry row: the slice under test had
+    let go). Holding that hook open reproduces the same referrer list; once it
+    returns, the next collection frees the relay.
+
+    So "a stopped relay is collectable" is an EVENTUAL property, bounded by a
+    thread this file does not own, and it is read as one: collect each round
+    until it holds or the bound runs out. A real pin (a registry row, a thread
+    that never exits) still fails every caller's own assertion, only later.
+    """
+    deadline = time.monotonic() + STOP_BOUND_S
+    while True:
+        gc.collect()
+        if ref() is None or time.monotonic() >= deadline:
+            return
+        time.sleep(0.01)
 
 
 def _sync_threads() -> list[threading.Thread]:
@@ -60,7 +89,7 @@ def test_stop_ends_both_sync_threads_and_frees_the_relay(
     assert not watcher.is_alive(), "mesh-sync-watch outlived RelayServer.stop()"
     assert not refresher.is_alive(), "mesh-replica-refresh outlived RelayServer.stop()"
     del server, watcher, refresher
-    gc.collect()
+    _collect_until_freed(ref)
     assert ref() is None, "a stopped relay is still referenced"
 
 
@@ -136,7 +165,7 @@ def test_stop_frees_the_relay_while_startup_sweeps_are_blocked(
         assert not watcher.is_alive(), "mesh-sync-watch outlived RelayServer.stop()"
         assert not refresher.is_alive(), "mesh-replica-refresh outlived RelayServer.stop()"
         del server, watcher, refresher
-        gc.collect()
+        _collect_until_freed(ref)
         assert not escaped.is_set(), "a sweep timed out before collection"
         assert len(workers) == len(entered), "did not track both startup workers"
         assert all(thread.is_alive() for thread in workers), "a sweep exited before collection"
@@ -166,7 +195,7 @@ def test_a_stopped_relay_is_collectable_after_its_threads_ran(
         thread.stop()
         thread.join(STOP_BOUND_S)
     del server, watcher, refresher, thread
-    gc.collect()
+    _collect_until_freed(ref)
     held_by = (
         sorted({type(r).__name__ for r in gc.get_referrers(ref())}) if ref() is not None else []
     )
@@ -183,7 +212,7 @@ def test_a_relay_whose_threads_never_started_stops_cleanly(
     server.stop()  # type: ignore[attr-defined]
     assert set(_sync_threads()) <= before
     del server
-    gc.collect()
+    _collect_until_freed(ref)
     assert ref() is None
 
 
@@ -257,7 +286,7 @@ def test_a_push_after_stop_does_not_restart_a_thread(
     assert set(_sync_threads()) <= before
     assert id(server) not in sync._watchers and id(server) not in sync._refreshers  # noqa: SLF001
     del server, late
-    gc.collect()
+    _collect_until_freed(ref)
     assert ref() is None
 
 
@@ -324,7 +353,7 @@ def test_a_thread_that_outlives_the_stop_frees_the_relay_when_it_exits(
         thread.join(STOP_BOUND_S)
     assert not thread.is_alive()
     del server, thread
-    gc.collect()
+    _collect_until_freed(ref)
     held_by = (
         sorted({type(r).__name__ for r in gc.get_referrers(ref())}) if ref() is not None else []
     )

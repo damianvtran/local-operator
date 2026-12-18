@@ -50,6 +50,7 @@ HUMAN_FACING_PATHS = (
     "local_operator/cli.py",
     "local_operator/vault_agent/cli.py",
     "local_operator/hub_org/cli.py",
+    "local_operator/guard/cli_diagnose.py",
     # Desktop route error carrying a catalogued sentence.
     "local_operator/notifications/custom_sounds.py",
     # LinkError: ``str(error)`` paints in the active locale for the desktop/CLI/TUI;
@@ -64,10 +65,11 @@ HUMAN_FACING_PATHS = (
 #: Human-facing ``.envelope()["text"]`` sites that follow the active locale.
 #: The count is per file; see the module docstring for how it may change.
 UNPINNED_TEXT_SITES: dict[str, int] = {
-    # Terminal skill-adoption / org-hub printers (human CLI output).
+    # Terminal skill-adoption / org-hub / guard CLI printers (human CLI output).
     "local_operator/cli.py": 7,
     "local_operator/vault_agent/cli.py": 1,
     "local_operator/hub_org/cli.py": 1,
+    "local_operator/guard/cli_diagnose.py": 1,
     # LinkError messages: the desktop 409/422 detail and the CLI/TUI refusal
     # line paint the localized ``str(error)``. The model-read org_pull / skill
     # tool results and the persisted hub-state ``last_error`` call
@@ -75,6 +77,7 @@ UNPINNED_TEXT_SITES: dict[str, int] = {
     "local_operator/hub_sync/skill_adoption_service.py": 1,
     "local_operator/hub_sync/skill_storage.py": 2,
     # Route bodies the desktop paints.
+    "local_operator/server/routes/auth.py": 1,
     "local_operator/server/routes/desktop_tunnel_setup.py": 2,
     "local_operator/server/routes/desktop_sessions.py": 2,
     # A fixed voice phrase is synthesised and spoken to the person at the

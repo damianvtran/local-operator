@@ -974,6 +974,13 @@ def test_a_whitespace_only_turn_produces_no_assistant_row_on_either_surface() ->
     assert [row.kind for row in _page_rows(real)] == ["user", "assistant"]
 
 
+def test_checklist_examples_keep_their_code_indent_in_both_phone_folds() -> None:
+    text = "    - [ ] Example\n\n- [ ] Work"
+    history = [_assistant(text, stop="stop")]
+    for rows in (_page_rows(history), _attach_rows(history)):
+        assert [row.text for row in rows if row.kind == "assistant"] == [text]
+
+
 def test_the_wake_headline_strips_every_model_facing_prefix() -> None:
     """Review round 2 (MINOR-1): a single strip leaves a doubled prefix.
 

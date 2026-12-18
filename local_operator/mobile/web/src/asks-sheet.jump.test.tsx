@@ -71,7 +71,9 @@ describe("a chip's jump into the asks sheet", () => {
 			return found;
 		});
 		await waitFor(() => expect(document.activeElement).toBe(card));
-		// The other ask is collapsed to its one-line row, not drawn as a card.
+		// The jumped-to ask is the one card in Step; the other is a row in the List.
+		expect(screen.getAllByTestId("ask-card")).toHaveLength(1);
+		fireEvent.click(screen.getByTestId("segmented-list"));
 		expect(screen.getAllByTestId("ask-row").map((row) => row.getAttribute("data-ask-id"))).toContain("a-e53b");
 		// The settled row states its id once, beside the row; the expanded card
 		// under it does not repeat the same six characters. The other ask is an
@@ -122,6 +124,7 @@ describe("a chip's jump into the asks sheet", () => {
 		render(<AsksSheet open onClose={() => {}} currentSessionId="mine" jumpAsk="a-745e" />);
 		await waitFor(() => expect(screen.getByTestId("ask-card").getAttribute("data-ask-id")).toBe("a-745e"));
 		// The reader moves to the other ask.
+		fireEvent.click(screen.getByTestId("segmented-list"));
 		const other = screen.getAllByTestId("ask-row").find((row) => row.getAttribute("data-ask-id") === "a-e53b");
 		fireEvent.click(other as HTMLElement);
 		await waitFor(() => expect(screen.getByTestId("ask-card").getAttribute("data-ask-id")).toBe("a-e53b"));

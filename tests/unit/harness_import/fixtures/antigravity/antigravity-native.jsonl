@@ -1,0 +1,9 @@
+{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-01-01T00:00:00Z","content":"<USER_REQUEST>Check the sample drawing.</USER_REQUEST>\n<ADDITIONAL_METADATA>Synthetic ambient metadata</ADDITIONAL_METADATA>","media":[{"mime_type":"image/png","uri":"file:///nonexistent-synthetic-drawing.png"}]}
+{"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-01-01T00:01:00Z","thinking":"Synthetic analysis","content":"Opening the notes.","input_tokens":7,"cache_read_tokens":3,"output_tokens":2,"tool_calls":[{"name":"read_file","args":{"Path":"notes"}},{"name":"run_command","args":{"CommandLine":"false"}}]}
+{"step_index":3,"type":"GENERIC","source":"MODEL","status":"DONE","content":"Created At: midnight\nCompleted At: midnight\nCommand exited with code 1.\n\nThe sample command printed nothing."}
+{"step_index":2,"type":"GENERIC","source":"MODEL","status":"ERROR","error":"Notes Not Found","content":"Notes Not Found"}
+{"step_index":4,"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","created_at":"2026-01-01T01:00:00Z","content":"Checkpoint recorded.\nSYNTHETIC_API_TOKEN=synthetic-checkpoint-secret"}
+{"step_index":5,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Update the example."}
+{"step_index":6,"type":"PLANNER_RESPONSE","source":"MODEL","input_tokens":4,"output_tokens":1,"tool_calls":[{"name":"edit_file","args":{"Path":"example","Replacement":"revised"}}]}
+{"step_index":7,"type":"GENERIC","source":"MODEL","status":"DONE","content":""}
+{"step_index":8,"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-01-01T02:00:00Z","content":"The sample is ready."}

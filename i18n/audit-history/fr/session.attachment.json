@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "session.attachment",
-  "history_sha256": "c4695838355d954f59aca8c326cfee6a5c58d0076bcb2be3c46b2c6422dc7f93",
+  "history_sha256": "5136eb9c290b487a8fe8b20197349b34749ec5263ff457eb2bb1bf012c439a66",
   "entries": [
     {
       "locale": "fr",
@@ -137,6 +137,35 @@
       "status": "passed",
       "head": "41b676f7543dedcbf1805171e273b3afbb286e05",
       "note": "Retained independent Wave 1 semantics, verified exact unchanged catalogue bytes and two-key parity in Wave 2. Distinct dated change and unverified authority; literal /team token and preformatted UTC preserved."
+    },
+    {
+      "locale": "fr",
+      "namespace": "session.attachment",
+      "source_sha256": "e91e8231c0799239a6d8d8789833f41e1a63c0d9225d57cee83775b715c709cf",
+      "context_sha256": "7bdc757f1192d195d3de3ecd8460b12b0f58490195342f9b76131c44cb166221",
+      "target_sha256": "ecf073f6e1d276db95c92a3dc642ab50c55d8377e15fbfcab87e793074de994d",
+      "translator": {
+        "agent": "i18n-translator (c5a91f643418; commits 425601d45c4c + fr/ru audit fixes)",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-10"
+      },
+      "keys_reviewed": [
+        "session.attachment.team_follow_pending",
+        "session.attachment.team_follow_updated",
+        "session.attachment.team_follow_reattached",
+        "session.attachment.team_follow_refused",
+        "session.attachment.team_follow_execution_blocked"
+      ],
+      "auditor": {
+        "agent": "i18n-auditor (session 3eddd953d46b)",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-10",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "head": "425601d45c4c337f36bf4de9518f0ff7897acc64",
+      "note": "Wave 1 audit of 5 team_follow_* keys plus Wave 2 re-audit of the fixed refused/execution_blocked values (auditor wording applied verbatim): {team} once, typography per guide, other keys byte-identical. 0 BLOCKER/MAJOR."
     }
   ]
 }

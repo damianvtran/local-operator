@@ -412,8 +412,35 @@ def test_runtime_overlay_offsets_and_tombstones() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owner_kind", ["daemon", "tui"])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"type": "bar", "title": "Requests", "data": [["June", 42]]},
+        {
+            "type": "actions",
+            "title": "Next",
+            "items": [
+                {"label": "Compare", "prompt": "Compare June with May."},
+                {"label": "Projects", "target": "projects"},
+            ],
+        },
+        {
+            "type": "preferences",
+            "title": "Report",
+            "fields": [
+                {"id": "period", "label": "Period", "kind": "single", "options": ["May", "June"]},
+                {"id": "areas", "label": "Areas", "kind": "multi", "options": ["Web", "App"]},
+                {"id": "note", "label": "Note", "kind": "text", "placeholder": "Include…"},
+            ],
+        },
+    ],
+    ids=["chart", "actions", "preferences"],
+)
 async def test_warm_mobile_send_streams_and_replays_widget(
-    owner_kind: Literal["daemon", "tui"], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    owner_kind: Literal["daemon", "tui"],
+    payload: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from local_operator.analytics import recorder
 
@@ -423,7 +450,6 @@ async def test_warm_mobile_send_streams_and_replays_widget(
     finish_answer = asyncio.Event()
     requests: list[ChatRequest] = []
     lead = "Traffic 📈 rose.\n\n"
-    payload = {"type": "bar", "title": "Requests", "data": [["June", 42]]}
     fragment = f"```lop-ui\n{json.dumps(payload)}\n```\n"
 
     async def stream(
@@ -533,7 +559,7 @@ async def test_warm_mobile_send_streams_and_replays_widget(
                 assert saved["widgets"] == overlay["widgets"]
                 assert saved["text"] == lead + "\nJune had 42 requests."
                 print(f"warm {owner_kind} POST: {reply.status_code}, {reply.json()}")
-                print(f"journal-backed GET: {rich.status_code}, widgets={len(saved['widgets'])}")
+                print(f"journal-backed GET: {rich.status_code}, widget={payload['type']}")
                 # A new relay process loses all socket-side deltas. Its first
                 # warm seed must recover completed rows, not need a new answer.
                 entry._live_inline_ui.clear()

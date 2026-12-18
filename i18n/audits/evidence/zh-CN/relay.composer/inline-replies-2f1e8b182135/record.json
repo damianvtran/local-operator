@@ -1,0 +1,88 @@
+{
+  "locale": "zh-CN",
+  "namespace": "relay.composer",
+  "source_sha256": "629b6624146a86d2e259416334f6f4087dacb1593e4209954fbb966a2f16b016",
+  "target_sha256": "f34637960ead5271a516eade2e93df20ba1a03be4ec5de7e96317bd4d0881dd4",
+  "context_sha256": "edec0833e3cf7db5294b64436d064ffb084a4b8d514055b774c413f5400ebbab",
+  "base": "d72b72bc16ead6a83e154683c43a1fc6effee0d3",
+  "base_source_sha256": "5cde3cfe0b693205fb369fb4680a51cb512b89772cb42c7bbce031d835f53902",
+  "base_target_sha256": "8a78d0a69e53552a3fca37dc145f0e2328aab225dd65b74ab133dee9bb9972f7",
+  "base_keys_byte_identical": 14,
+  "keys": [
+    "relay.composer.inline_reply.cards",
+    "relay.composer.inline_reply.replying_to",
+    "relay.composer.inline_reply.close",
+    "relay.composer.inline_reply.review",
+    "relay.composer.inline_reply.optional",
+    "relay.composer.inline_reply.choose_one",
+    "relay.composer.inline_reply.desktop",
+    "relay.composer.inline_reply.sent"
+  ],
+  "rich_cells": {
+    "cards": 13,
+    "replying_to": 16,
+    "close": 8,
+    "review": 8,
+    "optional": 16,
+    "choose_one": 10,
+    "desktop": 10,
+    "sent": 6
+  },
+  "render_samples": {
+    "cards": "回复卡片 · 21",
+    "replying_to": "正在回复：Plan A",
+    "close": "关闭回复",
+    "review": "预览回复",
+    "optional": "补充说明（选填）",
+    "choose_one": "请选择一项",
+    "desktop": "仅限桌面端",
+    "sent": "已发送"
+  },
+  "parameter_samples": {
+    "cards": [
+      "回复卡片 · 0",
+      "回复卡片 · 1",
+      "回复卡片 · 2",
+      "回复卡片 · 21",
+      "回复卡片 · 10,000",
+      "回复卡片 · 1,234,567"
+    ],
+    "replying_to": [
+      "正在回复：⁨Plan A⁩",
+      "正在回复：⁨/docs/v2?lang=en · منصوبہ A⁩"
+    ]
+  },
+  "translator": {
+    "agent": "i18n-translator",
+    "session": "31097182a148",
+    "job": "f5be15a76739",
+    "model": "openai/gpt-6.3-astra",
+    "fallback": "none",
+    "date": "2026-12-16"
+  },
+  "auditor": {
+    "agent": "i18n-auditor",
+    "session": "2f1e8b182135",
+    "model": "openai/gpt-6.3-astra",
+    "fallback": "none",
+    "date": "2026-12-16",
+    "result": "passed",
+    "findings": 0,
+    "independent_from_translator": true
+  },
+  "provenance": "Translator identity per manager brief; independent auditor self-reported. No MT.",
+  "status": "passed",
+  "round": 1,
+  "findings": [],
+  "scope": "Eight new inline_reply values in this pair. Review stages an ordinary draft, never sends, approves or saves preferences.",
+  "terminology": "简体中文; 浏览 moves the highlight, 选择 picks, 预览回复 previews. 请选择一项 is a field instruction. Full-width parentheses/colon and no terminal stop on labels.",
+  "style_sha256": "6d9b370681d5d7fa19659240c4286a0617b303c44965b5804f4a763a2df17b52",
+  "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+  "checks": [
+    "Strict JSON, exact key and ICU argument parity, shortcut/arrow order, no markup or manual bidi controls. No plural/select arms or declared width limits on new strings.",
+    "All old serialized entries identical to git base; only appended keys, with JSON comma before first addition. Source and English context sidecar checked too.",
+    "scripts/i18n/check.py --catalogues-only: 0 problems; test_every_missing_key_is_covered_by_the_shrink_only_allowance: 1 passed.",
+    "Python ICU render_message; count samples 0, 1, 2, 21, 10000, 1234567. Missing parameter negative control. Rich cell widths use count 21 or label Plan A; not pixel or screen proof.",
+    "Actual createMessageRuntime with catalog maps; English fallback, Intl number formatting, missing label control and source direction verified. Isolated FSI/PDI labels including path, mixed script and long text; expanded pseudo copy. No browser layout claim."
+  ]
+}

@@ -320,6 +320,7 @@ class AssistantMessageEnd(SessionEvent):
         stop_reason: str | None = None,
         has_tool_calls: bool = False,
         retract_inline_ui: bool = False,
+        replies: tuple[dict[str, Any], ...] = (),
     ) -> None:
         super().__init__()
         self.text = text
@@ -333,6 +334,7 @@ class AssistantMessageEnd(SessionEvent):
         self.stop_reason = stop_reason
         self.has_tool_calls = has_tool_calls
         self.retract_inline_ui = retract_inline_ui
+        self.replies = replies
 
 
 class HistoryRowsSettled(SessionEvent):
@@ -452,9 +454,19 @@ class PeerMessageDelivered(SessionEvent):
 class NoticePosted(SessionEvent):
     """A notice to surface in the transcript."""
 
-    def __init__(self, text: str, kind: NoticeKind, headline: str = "") -> None:
+    def __init__(
+        self,
+        text: str,
+        kind: NoticeKind,
+        headline: str = "",
+        *,
+        code: str | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__()
         self.text = text
+        self.code = code
+        self.params = params or {}
         # Annotated, not inferred: pyright WIDENS a literal to ``str`` when it
         # infers an attribute's type from an assignment, which silently undid the
         # typing at the one hop that carries a kind across a thread boundary.
@@ -1213,8 +1225,11 @@ class EventController:
         self._assistant_buffer = text
         self._assistant_source_version = getattr(event.message, "_inline_ui_source_version", None)
         self._assistant_inline_ui = (message_id, envelope)
-        text = self._assistant_display_text(streaming=False)
-        self._flush_assistant(streaming=False)
+        replies: list[dict[str, Any]] = []
+        text = self._assistant_display_text(streaming=False, replies=replies)
+        # The final prose and action set must come from the *same* validated
+        # lowering, including when a stale overlay was rejected.
+        self._flush_assistant(final_text=text)
         # The model has stopped thinking for this call: flush whatever reasoning
         # is still buffered and close the phase, BEFORE the assistant end event
         # so the app sees the reasoning complete before the answer's block
@@ -1236,6 +1251,11 @@ class EventController:
                 stop_reason=getattr(message, "stop_reason", None),
                 has_tool_calls=bool(getattr(message, "tool_calls", None)),
                 retract_inline_ui=retract,
+                replies=(
+                    tuple(replies)
+                    if not retract and getattr(message, "role", None) == "assistant"
+                    else ()
+                ),
             )
         )
         # Keep the context reading live THROUGH the turn, not just after it.
@@ -1288,7 +1308,11 @@ class EventController:
             self._pending_tool_ends[event.tool_call_id] = event
 
     def _handle_notice(self, event: NoticeEvent) -> None:
-        self._post(NoticePosted(event.text, event.kind, getattr(event, "headline", "") or ""))
+        self._post(
+            NoticePosted(
+                event.text, event.kind, event.headline, code=event.code, params=event.params
+            )
+        )
 
     def _handle_wake_delivered(self, event: WakeDeliveredEvent) -> None:
         # No generation guard: a wake receipt is a state fact about the
@@ -1511,17 +1535,23 @@ class EventController:
             self._flush_timer.stop()
             self._flush_timer = None
 
-    def _assistant_display_text(self, *, streaming: bool) -> str:
+    def _assistant_display_text(
+        self, *, streaming: bool, replies: list[dict[str, Any]] | None = None
+    ) -> str:
         # In-process events carry private source provenance. Attached events
         # carry only prose plus the negotiated typed overlay, never raw JSON.
-        if self._assistant_source_version == 1:
-            return terminal_inline_ui(self._assistant_buffer, streaming=streaming)
+        if type(self._assistant_source_version) is int and self._assistant_source_version == 1:
+            return terminal_inline_ui(self._assistant_buffer, streaming=streaming, replies=replies)
         message_id, overlay = self._assistant_inline_ui
-        return terminal_inline_ui_overlay(self._assistant_buffer, message_id, overlay)
+        return terminal_inline_ui_overlay(
+            self._assistant_buffer, message_id, overlay, replies=replies
+        )
 
-    def _flush_assistant(self, *, streaming: bool = True) -> None:
+    def _flush_assistant(self, *, final_text: str | None = None) -> None:
         """Post the buffered assistant display. Widget-only updates also count."""
-        text = self._assistant_display_text(streaming=streaming)
+        text = (
+            final_text if final_text is not None else self._assistant_display_text(streaming=True)
+        )
         if text == self._assistant_seen:
             return
         self._assistant_seen = text

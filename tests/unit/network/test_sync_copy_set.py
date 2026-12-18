@@ -160,6 +160,10 @@ def _entry_owners() -> dict[str, str]:
         # exist there). Listed here so the round-trip test builds it and proves it
         # does NOT arrive.
         MOVE_MARKER_NAME: "session.cwd_move",
+        # The post-restore compression cooldown stamp (``session.compression``):
+        # device-local hysteresis excluded from the copy set (``sync.EXCLUDED_ENTRIES``);
+        # listed here so the round-trip test proves it does NOT arrive.
+        compression.COOLDOWN_SIDECAR_NAME: "session.compression",
         # The copy machinery's own two: a replica's cursor (never inside a session)
         # and the move's boot marker, which lives in a staging directory and is
         # deleted by the promote (a crash can leave one inside a promoted session,
@@ -306,6 +310,23 @@ _PATH_SHAPED = re.compile(r"^(?!\.\.?(?:/|$))[A-Za-z0-9._-]+(?:/(?!\.\.?(?:/|$))
 #: the way the import list was. Every module with at least one candidate appears here, so
 #: "a module I did not think about" is itself a failing state.
 _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
+    "local_operator/tools/plugins_tool.py": (
+        1,
+        "``_NAME`` is the public tool identifier, not a session directory entry.",
+    ),
+    "local_operator/projects.py": (
+        1,
+        "``_PROJECT_SKIP_STATE_NAME`` ('.project-attachment-skip.json') lives inside "
+        "<config_dir>/projects/attachments/ to cache incompressible project-attachment "
+        "markers across sweeps; it is not a session directory entry.",
+    ),
+    "local_operator/session/attachment_gc.py": (
+        2,
+        "``LOCK_NAME`` ('.attachment-gc.lock') and ``STATE_NAME`` ('.attachment-gc-state.json') "
+        "live at the config root (<config_dir>/) to coordinate cross-process attachment GC "
+        "maintenance sweeps; neither is a session directory entry and neither travels with "
+        "session sync/move.",
+    ),
     "local_operator/team_bridge/rename_audit.py": (
         1,
         "``RENAME_AUDIT_FILENAME`` ('conversation_renames.jsonl') is the owner's "
@@ -326,6 +347,22 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "the owner's registry row under ``<config>/teams/<team-id>/``. The team row "
         "transaction commits it beside the team definition; it is not a session "
         "directory entry and does not travel with session transfer.",
+    ),
+    "local_operator/network/team_follow_adoption.py": (
+        1,
+        "``STATE_DIR`` ('team-follow') is the home's follow-chain store directly under "
+        "the config root (``<config>/team-follow/<chain>.json`` and its single-use "
+        "grant markers), never a session-directory entry. Follow state must NOT travel "
+        "with a session: a moved or forked session carries only the rebind marker in "
+        "its binding and is denied managed work until its own checked bind (#5060 R6).",
+    ),
+    "local_operator/network/pool_drain.py": (
+        2,
+        "``FLUSHED_DIRNAME`` ('pool-flushed') and ``FLUSHED_NAME`` ('flushed.json') name "
+        "this device's own drain bookkeeping under <config>/network/pool-flushed/<id>/, "
+        "never an entry of a session directory. The marker records what ANOTHER device "
+        "has pulled from this one, so travelling with the session would carry a peer's "
+        "claim about a copy this device is not the holder of.",
     ),
     "local_operator/team_bridge/responders/pinned_credentials.py": (
         2,
@@ -387,16 +424,31 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "own journal (which already travels), so nothing under this name is a session "
         "entry to copy or exclude.",
     ),
+    "local_operator/harness/verifier_evidence.py": (
+        1,
+        "``SUBMIT_VERDICT_TOOL_NAME`` ('submit_verdict') is a registered host tool "
+        "identifier for the Critic v5 completion verifier, not a file or "
+        "session-directory entry.",
+    ),
+    "local_operator/harness/finisher.py": (
+        1,
+        "``FINISH_QA_TOOL_NAME`` ('finish_qa') is a registered host tool "
+        "identifier for the Gen 13 Independent Finisher, not a file or "
+        "session-directory entry.",
+    ),
     "local_operator/vault_agent/eligibility.py": (
-        4,
+        7,
         "``ELIGIBILITY_NAME`` ('eligibility.json'), ``GRANT_NAME`` ('agent_access.json'), "
-        "``ENROLLMENT_NAME`` ('enrollment.json'), and ``LOCAL_STOP_NAME`` "
-        "('local_stop.json') live in the per-MACHINE <config>/vault/ directory, never "
-        "inside a session directory -- and must NOT travel with one: the gate record is "
-        "this machine's cached route-1 answer, the enrollment/grant records bind to THIS "
-        "machine's Authority endpoint id and delegation key, and the local-stop marker "
-        "halts Vault requests on this device only. Copying them to another device could "
-        "only mislead.",
+        "``ENROLLMENT_NAME`` ('enrollment.json'), ``LOCAL_STOP_NAME`` ('local_stop.json'), "
+        "``_GRANT_LOCK_NAME`` ('agent_access.lock'), and ``_GRANT_REVISION_NAME`` "
+        "('agent_access_revision.json') live in the per-MACHINE <config>/vault/ directory, "
+        "never inside a session directory. The gate, enrollment, grant and stop records "
+        "are specific to this device's Authority identity and state. The lock and revision "
+        "serialize this device's grant writes; copying them cannot coordinate another device. "
+        "``_SIGNER_LIFECYCLE_LOCK_NAME`` ('.signer_lifecycle.lock') lives alongside the "
+        "per-machine encrypted store in <config>/secrets/ so signer erasure does not depend "
+        "on writable Vault access state. It coordinates local store mutations and is not "
+        "an entry in any session directory, so it must never travel with a session.",
     ),
     "local_operator/vault_agent/trust.py": (
         2,
@@ -429,6 +481,12 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "(mobile/install.py); neither is inside a session directory. ``PROBE_ID_PREFIX`` "
         "('lop-probe-') is an ``x-request-id`` value prefix marking the package's own "
         "loopback probe, not a path. None is a session entry to copy or exclude.",
+    ),
+    "local_operator/tunnels/stepup.py": (
+        1,
+        "``GRANT_COOKIE_NAME`` ('__Host-radient-grant') is the HTTP Cookie header name "
+        "carrying the short-lived tunnel grant JWT on ``wss://`` dials, never a path or "
+        "session-directory entry.",
     ),
     "local_operator/network/credentials/refresh.py": (
         2,
@@ -474,12 +532,15 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "segment, which a code is.",
     ),
     "local_operator/guardrails/provenance.py": (
-        3,
+        4,
         "LEDGER_DIRNAME ('guardrails'), LEDGER_FILENAME ('created.sqlite') and "
         "LINEAGE_FILENAME ('lineage.jsonl') name the delete guard's per-DEVICE records "
         "under <config>/guardrails/, never an entry of a session directory: the "
         "creation ledger pins this device's inodes and the lineage registry is written "
-        "by this device's spawn sites, so neither may travel with a session copy.",
+        "by this device's spawn sites, so neither may travel with a session copy. "
+        "_TERRAFORM_DATA_DIR ('.terraform') is the name of Terraform's data dir INSIDE "
+        "a worktree being removed, matched while judging ignored payload; nothing is "
+        "written under it and it is no entry of a session directory.",
     ),
     "local_operator/guardrails/removals.py": (
         1,
@@ -773,20 +834,21 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
     ),
     # ---- the transcript compression pass's STORE-LEVEL names ----
     "local_operator/session/compression.py": (
-        2,
-        "``COMPRESSION_LOG_NAME`` ('.compression-log.jsonl') and "
-        "``LAST_COMPRESSION_NAME`` ('last-compression.json') are the pass's ledger and "
-        "its last-run record, both written at the ``sessions/`` ROOT, not inside a "
-        "session directory, so neither is a copy-set entry. The module's other two "
-        "path-shaped names ARE session entries and are classified in "
-        "``sync.EXCLUDED_ENTRIES``: ``LOCK_NAME`` (the per-device writer lock) and "
-        "``PREVIEW_SIDECAR_NAME`` ('preview.json', the listing cache derived from "
-        "the archive's tail, which the destination rebuilds). Its THIRD path-shaped "
-        "name is computed rather than literal — ``ARCHIVE_FILENAMES`` — so it is "
-        "declared in ``_COMPUTED_PATH_CONSTANTS`` instead, and it is a COPY-SET "
-        "entry: the archive forms ARE the transcript and ``sync.COPY_SET_NAMES`` "
-        "carries both, which is what lets a compressed session be moved at all "
-        "(review round 3, M-1)",
+        4,
+        "``COMPRESSION_LOG_NAME`` ('.compression-log.jsonl'), ``LAST_COMPRESSION_NAME`` "
+        "('last-compression.json'), and ``SWEEP_STATE_NAME`` ('.compression-sweep-state.json') "
+        "live at the ``sessions/`` ROOT, and ``SWEEP_LOCK_NAME`` ('.compression-sweep.lock') "
+        "lives at the config root beside the delegated sweep lock — none of the four is ever "
+        "written inside a session directory, so none is a copy-set entry. The module's "
+        "per-session path-shaped sidecars ARE session entries and are classified in "
+        "``sync.EXCLUDED_ENTRIES``: ``LOCK_NAME`` (the per-device writer lock), "
+        "``PREVIEW_SIDECAR_NAME`` ('preview.json', the listing cache derived from the "
+        "archive's tail, which the destination rebuilds), and ``COOLDOWN_SIDECAR_NAME`` "
+        "('.compression-cooldown', the per-device 24h post-restore cooldown stamp). Its "
+        "computed archive names — ``ARCHIVE_FILENAMES`` — are declared in "
+        "``_COMPUTED_PATH_CONSTANTS`` instead, and are COPY-SET entries: the archive forms "
+        "ARE the transcript and ``sync.COPY_SET_NAMES`` carries both, which is what lets a "
+        "compressed session be moved at all (review round 3, M-1)",
     ),
     "local_operator/team_bridge/connector/lock.py": (
         1,
@@ -1642,6 +1704,21 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         2,
         "``run/ui-browser`` and its host record ``host.json``",
     ),
+    "local_operator/computer_use/state.py": (
+        2,
+        "``run/computer-use`` and its host record ``host.json`` — machine-local native "
+        "companion discovery state under ``<config_dir>/run/computer-use/host.json`` "
+        "(mirrors ``ui_browser/state.py``), never entries of a session directory",
+    ),
+    "local_operator/computer_use/policy.py": (
+        2,
+        "``POLICY_FILENAME`` (``computer-use-policy.json``) lives at the config root "
+        "``<config_dir>/computer-use-policy.json`` and carries this device's user-managed "
+        "Computer app block list; never an entry of a session directory. "
+        "``_WINDOWS_EXECUTABLE_SUFFIX`` (``.exe``) is a file-name suffix stripped when "
+        "comparing app ids against the deny-list and block list; it names no file on disk "
+        "and is never an entry of a session directory",
+    ),
     "local_operator/ui_browser/backend.py": (
         1,
         "``HEALTH_FAILURE_LOG_NAME`` ('browser-health.log') is the per-DEVICE record of "
@@ -1872,6 +1949,29 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "``LOCAL_OPERATOR_`` prefixes an environment variable name",
     ),
     "local_operator/wakes/patience.py": (1, "``patience-`` prefixes a wake id"),
+    "local_operator/harness/artifact_ledger.py": (
+        1,
+        "``.pre_mutation_backups`` is an ephemeral per-turn subdirectory inside "
+        "``scratchpad/`` (cleaned on turn end, ``ledger.clear()``, and session close), "
+        "never a top-level entry of a session directory",
+    ),
+    "local_operator/secrets/audit.py": (
+        1,
+        "``.audit-rotate-stamp`` lives inside ``<config_dir>/secrets/`` beside "
+        "``store.db``, never inside a session directory",
+    ),
+    "local_operator/session/open_trace.py": (
+        1,
+        "``open-trace`` is the top-level ``<config_dir>/open-trace/`` diagnostic trace "
+        "directory, never an entry inside a session directory",
+    ),
+    "local_operator/storage_hygiene.py": (
+        4,
+        "``backups`` (top-level ``<config_dir>/backups/``), "
+        "``storage-hygiene.lock`` / ``storage-hygiene.json`` (under ``<config_dir>/run/``), "
+        "and ``.session-logs.lock`` (directly under ``<config_dir>/``, never inside ``sessions/``) "
+        "are config-root maintenance paths, never entries of a session directory",
+    ),
 }
 
 

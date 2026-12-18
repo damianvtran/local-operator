@@ -311,32 +311,216 @@ def test_synthesised_dial_failing_surfaces_original_error() -> None:
     assert connector.dialled == [GLOBAL_V4, "64:ff9b::808:404"]  # it really tried
 
 
-def test_hint_is_never_written_to_disk(monkeypatch: pytest.MonkeyPatch) -> None:
-    import builtins
+class _DialWriteSpy:
+    """Every file opened for writing BY THE DIAL made inside this ``with`` block.
+
+    WHOSE WRITES COUNT. The seams this patches (``builtins.open``, ``os.open``,
+    ``Path.write_text``/``write_bytes``) are process-wide, but the property under
+    test is about one call: "``create_connection`` persists nothing". So a write
+    is recorded only when it is made by a thread the dial runs on:
+
+    * the thread that entered the block (the dial's caller), and
+    * every thread started FROM such a thread while the block is open,
+      transitively. That second half is not optional: a dial with a timeout does
+      not stay on its caller's thread -- ``nat64._resolve`` runs each resolver
+      call on a ``nat64-getaddrinfo`` ``threading.Thread`` and joins it -- so a
+      spy that only watched the caller would be blind to the lookup half of the
+      very code it claims to cover. ``followed`` is exposed so a test can assert
+      the worker really was watched rather than assume it.
+
+    Everything else in the process is somebody else's write. An xdist worker
+    keeps the daemon threads earlier tests left running; one of them opening a
+    file during these few milliseconds used to fail this test with paths the dial
+    never touched (a merge-gate shard recorded ``/tmp/lop-runtime-*.log`` and
+    ``/dev/null``: a runtime spawn's capture file and its stdin, from another
+    test's still-running engage loop).
+
+    RECORD AND FORWARD, NEVER SWALLOW. Each spy calls the real function for
+    every thread, recorded or not. The previous ``Path.write_*`` stand-ins
+    returned without writing, which silently dropped any write another thread
+    made while the test ran -- a test must not corrupt its neighbours' state to
+    observe its own.
+
+    Threads are tracked as ``Thread`` objects, not idents: an ident is reused as
+    soon as its thread ends, so a set of idents could adopt an unrelated thread
+    that happened to inherit a finished lookup worker's number.
+    """
+
+    def __init__(self) -> None:
+        self.writes: list[Any] = []
+        self.followed: set[threading.Thread] = set()
+        self._patch = pytest.MonkeyPatch()
+
+    def _mine(self) -> bool:
+        return threading.current_thread() in self.followed
+
+    def __enter__(self) -> "_DialWriteSpy":
+        import builtins
+        import os
+
+        real_open = builtins.open
+        real_os_open = os.open
+        real_write_text = Path.write_text
+        real_write_bytes = Path.write_bytes
+        real_start = threading.Thread.start
+        self.followed.add(threading.current_thread())
+
+        def spy_open(file: Any, mode: str = "r", *a: Any, **k: Any) -> Any:
+            if self._mine() and any(flag in mode for flag in "wax+"):
+                self.writes.append(file)
+            return real_open(file, mode, *a, **k)
+
+        def spy_os_open(path: Any, flags: int, *a: Any, **k: Any) -> Any:
+            if self._mine() and flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT):
+                self.writes.append(path)
+            return real_os_open(path, flags, *a, **k)
+
+        def spy_write_text(path: Path, *a: Any, **k: Any) -> Any:
+            if self._mine():
+                self.writes.append(path)
+            return real_write_text(path, *a, **k)
+
+        def spy_write_bytes(path: Path, *a: Any, **k: Any) -> Any:
+            if self._mine():
+                self.writes.append(path)
+            return real_write_bytes(path, *a, **k)
+
+        def spy_start(thread: threading.Thread, *a: Any, **k: Any) -> Any:
+            # Adopted BEFORE the real start, so the child is already followed by
+            # the time its first statement can run.
+            if self._mine():
+                self.followed.add(thread)
+            return real_start(thread, *a, **k)
+
+        self._patch.setattr(builtins, "open", spy_open)
+        self._patch.setattr(os, "open", spy_os_open)
+        self._patch.setattr(Path, "write_text", spy_write_text)
+        self._patch.setattr(Path, "write_bytes", spy_write_bytes)
+        self._patch.setattr(threading.Thread, "start", spy_start)
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        # Undone at block exit, not at test teardown: the process-wide seams are
+        # replaced for exactly as long as the dials take.
+        self._patch.undo()
+
+    @property
+    def workers(self) -> list[str]:
+        """Names of the threads the dial started (its caller excluded)."""
+        return sorted(t.name for t in self.followed if t is not threading.current_thread())
+
+
+def test_hint_is_never_written_to_disk() -> None:
+    resolver = FakeResolver({("ipv4only.arpa", socket.AF_INET6): ["64:ff9b::c000:aa"]})
+    with _DialWriteSpy() as spy:
+        dial(GLOBAL_V4, resolver, FakeConnector())
+        dial(GLOBAL_V4, resolver, FakeConnector())  # hint path
+    writes = spy.writes
+    assert writes == []
+    # The spy's reach is checked, not assumed: these dials carry a timeout, so
+    # their lookups ran on worker threads, and an empty list means nothing only
+    # if those threads were being watched. Should the dial ever hand its lookups
+    # to something this spy cannot follow (an executor's pre-existing thread),
+    # this fails and the spy has to learn the new route.
+    assert spy.workers and set(spy.workers) == {"nat64-getaddrinfo"}, spy.workers
+
+
+def test_the_write_spy_ignores_a_thread_the_dial_did_not_start(tmp_path: Path) -> None:
+    """The merge-gate failure, forced: a foreign thread writes DURING both dials.
+
+    The foreign thread is started before the spy opens -- the shape of a daemon
+    thread an earlier test left alive in this xdist worker -- and the connector
+    (which runs inside the dial) releases it and waits for it, so its writes are
+    not merely concurrent with the dials but provably inside them. They must not
+    be attributed to the dial, and they must still reach the disk.
+    """
     import os
 
-    writes: list[Any] = []
-    real_open = builtins.open
-    real_os_open = os.open
+    rounds = [(threading.Event(), threading.Event()) for _ in range(2)]
+    text, plain, raw = tmp_path / "text", tmp_path / "plain", tmp_path / "raw"
 
-    def spy_open(file: Any, mode: str = "r", *a: Any, **k: Any) -> Any:
-        if any(flag in mode for flag in "wax+"):
-            writes.append(file)
-        return real_open(file, mode, *a, **k)
+    def foreign() -> None:
+        for go, done in rounds:
+            assert go.wait(30)
+            text.write_text(text.read_text() + "t" if text.exists() else "t")
+            plain.write_bytes(b"b")
+            with open(plain, "a") as handle:
+                handle.write("a")
+            os.close(os.open(raw, os.O_WRONLY | os.O_CREAT))
+            done.set()
 
-    def spy_os_open(path: Any, flags: int, *a: Any, **k: Any) -> Any:
-        if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT):
-            writes.append(path)
-        return real_os_open(path, flags, *a, **k)
+    class ReleasesTheForeignWriter(FakeConnector):
+        def __init__(self, go: threading.Event, done: threading.Event) -> None:
+            super().__init__()
+            self.go, self.done = go, done
 
-    monkeypatch.setattr(builtins, "open", spy_open)
-    monkeypatch.setattr(os, "open", spy_os_open)
-    monkeypatch.setattr(Path, "write_text", lambda *a, **k: writes.append(a))
-    monkeypatch.setattr(Path, "write_bytes", lambda *a, **k: writes.append(a))
+        def __call__(self, address: tuple[str, int], timeout: float | None = None) -> Any:
+            self.go.set()
+            assert self.done.wait(30), "the foreign writer never ran inside the dial"
+            return super().__call__(address, timeout)
+
+    helper = threading.Thread(target=foreign, name="left-by-an-earlier-test", daemon=True)
+    helper.start()
     resolver = FakeResolver({("ipv4only.arpa", socket.AF_INET6): ["64:ff9b::c000:aa"]})
-    dial(GLOBAL_V4, resolver, FakeConnector())
-    dial(GLOBAL_V4, resolver, FakeConnector())  # hint path
-    assert writes == []
+    with _DialWriteSpy() as spy:
+        dial(GLOBAL_V4, resolver, ReleasesTheForeignWriter(*rounds[0]))
+        dial(GLOBAL_V4, resolver, ReleasesTheForeignWriter(*rounds[1]))  # hint path
+    helper.join(30)
+    assert not helper.is_alive()
+    assert spy.writes == []
+    # Forwarded, not swallowed: every foreign write is on disk, both rounds.
+    assert text.read_text() == "tt"
+    assert plain.read_bytes() == b"ba"
+    assert raw.exists()
+
+
+def test_the_write_spy_catches_a_write_on_the_calling_thread(tmp_path: Path) -> None:
+    """The control: a dial that DOES write, on its caller's thread, is caught."""
+    import os
+
+    target = tmp_path / "hint.json"
+
+    class Persists(FakeConnector):
+        def __call__(self, address: tuple[str, int], timeout: float | None = None) -> Any:
+            if ":" in address[0]:  # the synthesised dial, i.e. inside the fallback
+                target.write_text("{}")
+                target.write_bytes(b"{}")
+                with open(target, "w") as handle:
+                    handle.write("{}")
+                os.close(os.open(target, os.O_WRONLY))
+            return super().__call__(address, timeout)
+
+    resolver = FakeResolver({("ipv4only.arpa", socket.AF_INET6): ["64:ff9b::c000:aa"]})
+    with _DialWriteSpy() as spy:
+        dial(GLOBAL_V4, resolver, Persists())
+    # Four writes, each recorded at least once and nothing else recorded. ">="
+    # because whether ``Path.write_*`` reaches the file through the patched
+    # ``builtins.open`` attribute as well is pathlib's business and has moved
+    # between interpreter versions; a double record is still a caught write.
+    assert len(spy.writes) >= 4 and set(spy.writes) == {target}, spy.writes
+    assert target.read_text() == "{}"  # recorded AND forwarded
+
+
+def test_the_write_spy_follows_the_dials_lookup_thread(tmp_path: Path) -> None:
+    """A write made on the ``nat64-getaddrinfo`` worker is the dial's write too."""
+    target = tmp_path / "prefix-cache"
+    seen: list[str] = []
+
+    class PersistsFromTheLookup(FakeResolver):
+        def __call__(self, host: str, port: Any, family: int = 0, *a: Any) -> list[Any]:
+            seen.append(threading.current_thread().name)
+            with open(target, "a") as handle:
+                handle.write(host)
+            return super().__call__(host, port, family, *a)
+
+    resolver = PersistsFromTheLookup({("ipv4only.arpa", socket.AF_INET6): ["64:ff9b::c000:aa"]})
+    caller = threading.current_thread().name
+    with _DialWriteSpy() as spy:
+        dial(GLOBAL_V4, resolver, FakeConnector())
+    # The premise, pinned: the resolver did NOT run on the caller's thread, so a
+    # caller-only spy would have reported an empty list here.
+    assert seen and caller not in seen and set(seen) == {"nat64-getaddrinfo"}
+    assert spy.writes == [target] * len(seen)
 
 
 def test_route_check_sends_nothing_and_reads_kernel_table() -> None:

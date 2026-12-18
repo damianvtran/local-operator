@@ -74,6 +74,7 @@ from local_operator.mcp.config import (
     tool_enabled_by_config,
     validate_server_config,
 )
+from local_operator.mcp.connection_failure import ConnectionFailure, failure_fields
 from local_operator.paths import config_dir
 
 #: How long a Test / sign-in outcome stays the row's answer. Long enough that
@@ -138,6 +139,7 @@ class ProbeResult:
     tool_count: int | None
     observed_at: float
     digest: str
+    connection_failure: ConnectionFailure | None = None
 
 
 @dataclass(frozen=True)
@@ -152,6 +154,7 @@ class LiveFacts:
     status: str
     tool_count: int
     failure: str | None = None
+    connection_failure: ConnectionFailure | None = None
 
 
 _URL_USERINFO = re.compile(r"(?i)\b(https?://)[^/\s@]+@")
@@ -422,13 +425,22 @@ def offers_add_key(cfg: Any) -> bool:
     :func:`~local_operator.mcp.config.bind_header_secret` enforces it. Blocking:
     it reads the grant store.
     """
-    from local_operator.mcp.auth import server_has_stored_grant
     from local_operator.mcp.secret_refs import public_secret_refs
 
-    url = getattr(cfg, "url", None)
-    granted = bool(url) and server_has_stored_grant(url)
+    granted = _has_applicable_grant(cfg)
     refs = [{"id": ref["id"]} for ref in public_secret_refs(cfg)]
     return _needs_unbound_key(cfg, refs, granted)
+
+
+def _has_applicable_grant(cfg: Any) -> bool:
+    from local_operator.mcp.auth import server_has_stored_grant, server_rejects_oauth
+
+    # The cache is URL-keyed: a PAT config can share an endpoint with a
+    # legacy OAuth config. Leave that grant alone; it doesn't authenticate this row.
+    if server_rejects_oauth(cfg):
+        return False
+    url = getattr(cfg, "url", None)
+    return bool(url) and server_has_stored_grant(url)
 
 
 def _auth_facts(cfg: Any, refs: list[dict[str, str]]) -> dict[str, Any]:
@@ -442,11 +454,9 @@ def _auth_facts(cfg: Any, refs: list[dict[str, str]]) -> dict[str, Any]:
     is ``api_key`` with ``signed_in: false`` — ``all()`` over no references is
     ``True``, which would call a server we just watched refuse us signed in.
     """
-    from local_operator.mcp.auth import server_has_stored_grant
-
     url = getattr(cfg, "url", None)
     auth_type = getattr(getattr(cfg, "auth", None), "type", None)
-    granted = bool(url) and server_has_stored_grant(url)
+    granted = _has_applicable_grant(cfg)
     unbound = _needs_unbound_key(cfg, refs, granted)
     if url and (auth_type == "oauth" or granted):
         kind = "oauth"
@@ -589,6 +599,7 @@ def _row(
     status: CatalogStatus
     reason: str | None = None
     observed: float | None = None
+    connection_failure: ConnectionFailure | None = None
     basis: str
     tool_count: int | None = None
     tool_basis: str | None = None
@@ -612,6 +623,8 @@ def _row(
         status, basis = "connecting", "operation"
     elif facts is not None:
         basis, observed = "live", now
+        if remote and facts.status != "connected":
+            connection_failure = facts.connection_failure
         if facts.status == "connected":
             status, tool_count, tool_basis = "connected", facts.tool_count, "live"
         elif facts.status == "connecting":
@@ -619,12 +632,14 @@ def _row(
         elif facts.status == "auth-required":
             status = "needs_sign_in"
             reason = public_reason(facts.failure)
-        elif facts.failure:
+        elif facts.failure or connection_failure:
             status, reason = "error", public_reason(facts.failure)
         else:
             status = "not_started"
     elif probe is not None and probe.digest == digest and now - probe.observed_at <= PROBE_TTL_S:
         status, reason, basis, observed = probe.status, probe.reason, "probe", probe.observed_at
+        if remote and probe.status != "connected":
+            connection_failure = probe.connection_failure
         if probe.tool_count is not None and probe.status == "connected":
             tool_count, tool_basis = probe.tool_count, "probe"
     else:
@@ -715,6 +730,7 @@ def _row(
         },
         "status": status,
         "status_reason": reason,
+        **failure_fields(connection_failure),
         "credential_state": credential_state,
         "credential_reason": credential_reason,
         "status_observed_at": observed,
@@ -863,6 +879,7 @@ def live_facts_from_snapshot(rows: object) -> dict[str, LiveFacts]:
             status=status,
             tool_count=count if isinstance(count, int) else 0,
             failure=failure if isinstance(failure, str) else None,
+            connection_failure=ConnectionFailure.from_wire(row.get("connection_failure")),
         )
     return facts
 

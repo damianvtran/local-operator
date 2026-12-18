@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "locale": "ur",
+  "namespace": "cli.login",
+  "history_sha256": "7fcea5eebfaf43dd26fb87fc6a9be2256fa132bdb263a4985e3eb6f6d5cff46b",
+  "entries": [
+    {
+      "locale": "ur",
+      "namespace": "cli.login",
+      "source_sha256": "2a9759bdcad65765ba7615470469cfe5f1e1a282ec83197c0af2d17a6bdab283",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "44e41d37-fab3-4292-a61c-066a9ab85774",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "fallback_used": false
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor",
+        "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "fallback_used": false
+      },
+      "status": "passed",
+      "note": "Independent audit of ur/cli.login (7 new keys) at a13eab62ed26 by i18n-auditor (anthropic/claude-opus-4-6): passed, 0 bidi/script defects, 0 blocker/major, 1 minor (AUD-ur-1 'معاون' vs 'معاونت یافتہ/سپورٹ شدہ' in unknown_provider)."
+    },
+    {
+      "locale": "ur",
+      "namespace": "cli.login",
+      "source_sha256": "629b8140df87f7af5f874463f9a3e323dfe6e71455ea2dd55b0e662b1d9cb16f",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "0d5635b2-151c-4e1e-8f1c-0a472c2e822a",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "fallback_used": false
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor",
+        "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "fallback_used": false
+      },
+      "status": "passed",
+      "note": "Independent delta audit of ur/cli.login (local_setup_failed_cta) at bed4004d8c8f (unchanged at f0f38b57129d) by i18n-auditor (anthropic/claude-opus-4-6): clean pass, 0 bidi controls, 0 findings."
+    }
+  ]
+}

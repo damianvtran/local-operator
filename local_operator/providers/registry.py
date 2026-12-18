@@ -17,7 +17,7 @@ import importlib
 import inspect
 import os
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal
 
@@ -507,6 +507,51 @@ def create_api_key_login(
             # LoginError (not ValueError) because every host already renders
             # that as a one-line "Login failed: …" rather than a stack trace.
             raise LoginError(refusal)
+        validate_key = _kwargs.get("validate_key", True)
+        check_provider = _kwargs.get("provider_id") or getattr(login, "__lo_provider_id__", None)
+        if validate_key and isinstance(check_provider, str) and check_provider:
+            from local_operator.i18n.keys import wire_providers_connect as _wc
+            from local_operator.i18n.text import tr as _tr
+            from local_operator.providers import key_check
+
+            verdict = await key_check.check_api_key(check_provider, key)
+            if verdict.valid is False:
+                retry_provider = str(
+                    _kwargs.get("retry_provider")
+                    or getattr(login, "__lo_retry_provider_id__", None)
+                    or check_provider
+                )
+                surface = str(_kwargs.get("surface") or "")
+                command = (
+                    f"/login {retry_provider}"
+                    if surface == "tui"
+                    else f"lop login {retry_provider}"
+                )
+                base_def = get_provider_definition(credential_provider_id(check_provider))
+                check_label = (
+                    base_def.name.split(" (", 1)[0] if base_def is not None else provider_label
+                )
+                _t = _tr("wire.providers.connect")
+                generic_rejected = _t(_wc.key_rejected(label=check_label))
+                if not verdict.reason or verdict.reason == generic_rejected:
+                    raise LoginError(
+                        _t(
+                            _wc.key_rejected_cta(
+                                label=provider_label,
+                                command=command,
+                            )
+                        ),
+                        has_cta=True,
+                    )
+                raise LoginError(verdict.reason)
+            if verdict.valid is None and verdict.reason:
+                # Offline / proxy / rate-limit / unsupported probe: fail open so
+                # we never block a valid key when verification cannot reach the
+                # provider, while warning the user plainly.
+                if callbacks.on_warning is not None:
+                    await maybe_await(callbacks.on_warning(verdict.reason))
+                elif callbacks.on_progress is not None:
+                    await maybe_await(callbacks.on_progress(verdict.reason))
         return key
 
     setattr(login, PASTE_PROMPT_ATTR, True)
@@ -786,6 +831,14 @@ PROVIDER_REGISTRY: list[ProviderDefinition] = [
         env_keys="DEEPSEEK_API_KEY",
         login=create_api_key_login("DeepSeek", "https://platform.deepseek.com/api_keys"),
         base_url="https://api.deepseek.com/v1",
+    ),
+    ProviderDefinition(
+        id="together",
+        search_aliases=("togetherai", "together-ai"),
+        name="Together AI",
+        env_keys="TOGETHER_API_KEY",
+        login=create_api_key_login("Together AI", "https://api.together.ai/settings/api-keys"),
+        base_url="https://api.together.xyz/v1",
     ),
     ProviderDefinition(
         id="zai",
@@ -1193,6 +1246,10 @@ PROVIDER_REGISTRY: list[ProviderDefinition] = [
 ]
 
 _BY_ID: dict[str, ProviderDefinition] = {p.id: p for p in PROVIDER_REGISTRY}
+for _entry in PROVIDER_REGISTRY:
+    if _entry.login is not None and getattr(_entry.login, "__lo_api_key_login__", False):
+        setattr(_entry.login, "__lo_provider_id__", _entry.store_credentials_as or _entry.id)
+        setattr(_entry.login, "__lo_retry_provider_id__", _entry.id)
 
 # Legacy ``--hosting`` aliases (noop behaved like the mock host).
 _ALIASES: dict[str, str] = {"noop": "test"}
@@ -1682,10 +1739,45 @@ def env_key_value_accepted(provider_id: str, name: str, value: str) -> bool:
     environment leg and honoured by a store row (or listed by ``login-status``
     while the cascade ignores it). Alias-aware like :func:`resolve_env_key`.
     """
+    definition = _gate_definition(provider_id)
+    return definition is None or _env_value_passes(definition, name, value)
+
+
+def _gate_definition(provider_id: str) -> "ProviderDefinition | None":
+    """The row whose ``env_key_gates`` judge ``provider_id``'s key names (alias-aware)."""
     definition = get_provider_definition(provider_id)
     if definition is None or definition.env_keys is None:
         definition = get_provider_definition(credential_provider_id(provider_id))
-    return definition is None or _env_value_passes(definition, name, value)
+    return definition
+
+
+def stored_env_key_configures(
+    provider_id: str, stored_names: Collection[str], *, base: Path | None = None
+) -> bool:
+    """Whether a provider-class store row among ``stored_names`` configures ``provider_id``.
+
+    The NAME rung of the presence probes -- ``ProviderController.persisted_providers``
+    and the desktop catalogue's "engaged" set -- which match the env-key names
+    :func:`stored_provider_env_keys` lists against :func:`credential_file_names`.
+    A name alone is not enough for a GATED name (``ProviderDefinition.env_key_gates``):
+    a foreign vendor's key stored under ``MODEL_API_KEY`` would otherwise mark
+    ``meta`` configured while every reader that resolves the value refuses it,
+    so the phone listed Meta models that then stopped before sending (PR #5036
+    review m-4). A gated name therefore counts only when its stored VALUE passes
+    :func:`env_key_value_accepted`; an ungated name still counts by presence, so
+    the store is read only for the (rare) gated names actually present.
+    """
+    definition = _gate_definition(provider_id)
+    gated = {name for name, _accepts in definition.env_key_gates} if definition else set()
+    for name in credential_file_names(provider_id):
+        if name not in stored_names:
+            continue
+        if name not in gated:
+            return True
+        value = provider_secret_value(name, base=base)
+        if value and env_key_value_accepted(provider_id, name, value):
+            return True
+    return False
 
 
 def env_key_in_use(provider_id: str) -> str | None:

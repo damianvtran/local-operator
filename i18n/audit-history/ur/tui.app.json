@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "tui.app",
-  "history_sha256": "47a7b8e0853d99f550372e222bf5dca8fce5effaf9534f55656a0f300c7ae73e",
+  "history_sha256": "3eedb60a00b76669d47a73a70a7aa15d0d94a78e5c55be7613e333e567be0039",
   "entries": [
     {
       "locale": "ur",
@@ -187,6 +187,80 @@
       "round": "tr2-binding",
       "evidence": "i18n/audits/evidence/ur/tui.app/tr2-binding/record.json",
       "note": "tr2-binding: evidence binding of the passed PR #4508 audit row(s) tr1, tr2 (auditor session(s) e1ac85590ece, 1ce610cb6427); same audit, same verdict, re-appended so the cg1 byte pin moves to a committed record. Source 44dc6cf98063b8f95afec332e3ec08fa3ce4e3876a126c01ea65f40c3975a584 and target c1d72f8658a4d713202dc9be17e266a72f6ac66ea110ce9c1b91b30510b6d0ea recomputed from the shipped files at fc8bbf20939f. Evidence: i18n/audits/evidence/ur/tui.app/tr2-binding/record.json"
+    },
+    {
+      "locale": "ur",
+      "namespace": "tui.app",
+      "source_sha256": "599d15a9cd71d1dbf8169f16d26c1f869b07f3c05c644a967d777bb6fa9e117a",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "44e41d37-fab3-4292-a61c-066a9ab85774",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "fallback_used": false
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor",
+        "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "fallback_used": false
+      },
+      "status": "passed",
+      "note": "Independent audit of ur/tui.app (23 added keys) at a13eab62ed26 by i18n-auditor (anthropic/claude-opus-4-6): clean pass, 0 manual bidi controls, clean RTL/Urdu punctuation, not_chat_config fits 71/74 cells."
+    },
+    {
+      "locale": "ur",
+      "namespace": "tui.app",
+      "source_sha256": "508ebeeef9dae253739571fea260e777203bf278e794b8232c192a27605d5865",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "0d5635b2-151c-4e1e-8f1c-0a472c2e822a",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "fallback_used": false
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor",
+        "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "fallback_used": false
+      },
+      "status": "passed",
+      "note": "Independent Wave 2 delta audit of ur/tui.app at f0f38b57129d by i18n-auditor (anthropic/claude-opus-4-6): clean pass, DELTA-ur-1 resolved (waking_splash 71/74), 0 bidi controls; all 6 maxCells=74 keys fit (57-71/74)."
+    },
+    {
+      "locale": "ur",
+      "namespace": "tui.app",
+      "source_sha256": "508ebeeef9dae253739571fea260e777203bf278e794b8232c192a27605d5865",
+      "context_sha256": "456f5a2c629bea1078d360f3d8558a76a309b24d4cd9b967b61c6130c86cb05e",
+      "target_sha256": "333136eadcc5e446358e13009fa09b962203b8ccd8b11a43cb6ecdc168ec83b7",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "0d5635b2-151c-4e1e-8f1c-0a472c2e822a",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "fallback_used": false
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor",
+        "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "fallback_used": false
+      },
+      "status": "passed",
+      "round": "pr5255-w2",
+      "evidence": "i18n/audits/evidence/ur/tui.app/pr5255-w2/record.json",
+      "note": "PR #5255 Wave 2 evidence binding for ur/tui.app at f0f38b57129d (auditor 0498da03-ce4d-4ec3-a818-d8e91a4c6c01, anthropic/claude-opus-4-6): clean pass, 0 findings. Evidence: i18n/audits/evidence/ur/tui.app/pr5255-w2/record.json"
     }
   ]
 }

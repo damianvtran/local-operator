@@ -42,7 +42,8 @@ A call covers a target ``T`` when (all of):
 The window and the name together rule out a directory another session
 created meanwhile. CRITICAL targets never reach this module (``classify``
 ranks them first; the caller re-checks). A primary checkout is vouched for
-only as a clean clone the call itself made (``_vouches_for_clone``).
+only as a clean clone the call itself made (``_vouches_for_clone``). A linked
+checkout requires a worktree creation pinned to that exact registered path.
 
 WHERE THE CALLS COME FROM. The CURRENT session's calls come from the
 harness's in-memory rows (``extract_live``), never its own transcript file.
@@ -80,7 +81,6 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 TRANSCRIPT_FILENAME = "transcript.jsonl"
-ORIGIN_FILENAME = "origin.json"
 #: Clock slack around a call's window. The window opens at the row written
 #: before the call's assistant row and closes at its result row (see
 #: ``extract``), both from the same host clock as the filesystem's; 2 s absorbs
@@ -155,6 +155,8 @@ class EvidenceSet:
 
 def _children_index(sessions: Path) -> dict[str, list[str]]:
     """LEGACY: ``parent → [child]`` from ``origin.json`` files (see module doc)."""
+    from local_operator.guardrails.provenance import read_origin
+
     key = str(sessions)
     cached = _TREE_CACHE.get(key)
     now = time.monotonic()
@@ -166,15 +168,10 @@ def _children_index(sessions: Path) -> dict[str, list[str]]:
     except OSError:
         entries = []
     for entry in entries:
-        try:
-            if entry.is_symlink():
-                continue
-            fd = os.open(os.path.join(entry.path, ORIGIN_FILENAME), os.O_RDONLY | os.O_NOFOLLOW)
-            with os.fdopen(fd, encoding="utf-8") as fh:
-                origin = json.load(fh)
-        except (OSError, ValueError):
+        origin = read_origin(sessions.parent, entry.name)
+        if not origin:
             continue
-        parent = origin.get("parent") if isinstance(origin, dict) else None
+        parent = origin.get("parent")
         if isinstance(parent, str) and parent and origin.get("origin") == "subagent":
             index.setdefault(parent, []).append(entry.name)
     _TREE_CACHE[key] = (now, index)
@@ -274,15 +271,17 @@ def extract(
     "tool"`` rows paired to them by ``tool_call_id``. Every other row —
     prose, user rows, custom deliveries — is skipped by construction.
     """
+    from local_operator.guardrails.provenance import open_regular_nofollow
+
     calls: dict[str, dict[str, object]] = {}
     order: list[str] = []
     try:
-        if transcript.stat().st_mtime + _SLACK_S < not_before:
-            return []  # last written before the target existed: cannot hold its creation
         # A symlinked transcript (or session dir) is not this tree's record.
-        if os.path.islink(os.path.dirname(transcript)):
+        if os.path.islink(transcript.parent) or os.path.isjunction(transcript.parent):
             return []
-        fh = os.fdopen(os.open(transcript, os.O_RDONLY | os.O_NOFOLLOW), encoding="utf-8")
+        if transcript.lstat().st_mtime + _SLACK_S < not_before:
+            return []  # last written before the target existed: cannot hold its creation
+        fh = os.fdopen(open_regular_nofollow(transcript), encoding="utf-8")
     except OSError:
         return []
     previous_ts = 0.0
@@ -488,7 +487,7 @@ def _scripts_named(ev: Evidence, writes: Sequence[Evidence]) -> list[str]:
     return out
 
 
-def _b1(ev: Evidence, anchor: str, env: Mapping[str, str]) -> bool:
+def _b1(ev: Evidence, anchor: str, env: Mapping[str, str], *, worktree: bool = False) -> bool:
     if ev.tool != "bash":
         return False
     from local_operator.guardrails.resolve import resolve_command
@@ -498,6 +497,22 @@ def _b1(ev: Evidence, anchor: str, env: Mapping[str, str]) -> bool:
         res = resolve_command(ev.command, cwd=None, env=env, home=home)
     except Exception:  # noqa: BLE001
         return False
+    if worktree:
+        from local_operator.guardrails.provenance import _cleanup_registration
+
+        # Probe Git only after an exact destination match. An absolute
+        # destination can be named from any repo; registration must tie the
+        # checkout back to THIS call's Git base, even for sibling checkouts.
+        return any(
+            c.kind == "worktree"
+            and c.path is not None
+            and os.path.isabs(c.path)
+            and os.path.realpath(c.path) == anchor
+            and c.worktree_cwd is not None
+            and os.path.isabs(c.worktree_cwd)
+            and _cleanup_registration(anchor, root=os.path.realpath(c.worktree_cwd)) is not None
+            for c in res.created
+        )
     for created in res.created:
         if created.path is None or created.kind == "symlink":
             # A link creation vouches for the link entry only (``_made_link``);
@@ -634,7 +649,8 @@ def _coverage(
         return "link" if _made_link(ev, target, env) else ""
     texts: list[str] | None = None
     for anchor in _anchors(target, stop):
-        if os.path.isdir(os.path.join(anchor, ".git")):
+        dotgit = os.path.join(anchor, ".git")
+        if os.path.isdir(dotgit):
             # A primary checkout may hold the only copy of work, so history
             # vouches for one only as a clean clone THIS call made, pinned
             # by the resolver — never by name and birth time (B2) alone.
@@ -642,7 +658,12 @@ def _coverage(
         if not os.path.isdir(anchor):
             continue
         born = _born(anchor)
-        if born is None or not _in_window(born, ev):
+        in_window = born is not None and _in_window(born, ev)
+        if os.path.isfile(dotgit):
+            # Parallel repositories often reuse .worktrees/<name> in one
+            # call window. Never fall through to a name or parent match.
+            return "b1" if in_window and _b1(ev, anchor, env, worktree=True) else ""
+        if not in_window:
             continue
         if _b1(ev, anchor, env):
             return "b1"

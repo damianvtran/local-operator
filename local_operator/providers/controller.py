@@ -57,7 +57,6 @@ from local_operator.providers.registry import (
     AGGREGATOR_PROVIDERS,
     PROVIDER_REGISTRY,
     ProviderDefinition,
-    credential_file_names,
     credential_provider_id,
     get_provider_definition,
     is_decision_only,
@@ -65,6 +64,7 @@ from local_operator.providers.registry import (
     is_speech_only,
     list_login_providers,
     resolve_env_key,
+    stored_env_key_configures,
     stored_provider_env_keys,
 )
 from local_operator.providers.usage import (
@@ -970,8 +970,10 @@ class ProviderController:
             # listed 18 models for. It is alias-aware for the same reason
             # ``resolve_env_key`` is: a login flavour declares no key name of its
             # own, but the provider it stores under does, and that name is what
-            # the store holds.
-            if any(name in legacy for name in credential_file_names(definition.id)):
+            # the store holds. Through the per-name value gate, so a foreign key
+            # left under ``meta``'s generic ``MODEL_API_KEY`` does not admit
+            # Meta rows the cascade will then refuse to send (#5036 m-4).
+            if stored_env_key_configures(definition.id, legacy, base=self.config_dir):
                 persisted.add(definition.id)
         return persisted
 
@@ -1423,7 +1425,9 @@ class ProviderController:
 
         return _callbacks_interactive(definition)
 
-    async def _configure_local(self, definition: ProviderDefinition) -> str:
+    async def _configure_local(
+        self, definition: ProviderDefinition, *, surface: str = "tui"
+    ) -> str:
         import httpx
 
         from local_operator.config import ConfigManager
@@ -1435,6 +1439,8 @@ class ProviderController:
         callbacks = (self._login_callbacks or self._default_callbacks)(definition)
         setup_input = callbacks.on_setup_input
         if setup_input is None:
+            if surface == "cli":
+                raise ValueError("Local setup requires an interactive terminal prompt.")
             raise ValueError("Configure this server in the app with /login, or use /settings.")
 
         async def prompt(label: str, default: str, secret: bool) -> str | None:
@@ -1443,8 +1449,8 @@ class ProviderController:
             value = setup_input(label, default, secret)
             return await value if inspect.isawaitable(value) else value
 
-        manager = ConfigManager(config_dir())
-        previous = resolve_base_url(definition.id)
+        manager = ConfigManager(self.config_dir or config_dir())
+        previous = resolve_base_url(definition.id, values=manager.get_config().values)
         endpoint_input = await prompt(
             "Server URL", previous if definition.id != "openai-compatible" else "", False
         )
@@ -1472,30 +1478,30 @@ class ProviderController:
         except httpx.HTTPStatusError as error:
             if error.response.status_code in {401, 403}:
                 raise ValueError(
-                    "Server rejected the token. Check its authentication settings "
-                    "and try /login again; nothing changed."
+                    "Server rejected the token; check its authentication settings "
+                    "(nothing changed)."
                 ) from None
             if error.response.status_code in {404, 405}:
                 models, manual = [], True
             else:
                 raise ValueError(
-                    f"Server returned HTTP {error.response.status_code}. "
-                    "Check the API root and server logs; nothing changed."
+                    f"Server returned HTTP {error.response.status_code}; "
+                    "check the API root and server logs (nothing changed)."
                 ) from None
         except ValueError:
             raise ValueError(
-                "Invalid model list. Check that this URL serves an "
-                "OpenAI-compatible API, then retry /login; nothing changed."
+                "Invalid model list — verify this URL serves an OpenAI-compatible API "
+                "(nothing changed)."
             ) from None
         except httpx.HTTPError:
             raise ValueError(
-                "Cannot reach the server. Start it in its own app, check the URL "
-                "and port, then retry /login; nothing changed."
+                "Cannot reach the server — start it and verify its URL and port "
+                "(nothing changed)."
             ) from None
         if not models and not manual:
             raise ValueError(
-                "Server is reachable but lists no chat models. Load a chat model "
-                "in the server, then retry /login; nothing changed."
+                "Server is reachable but lists no chat models — load a chat model first "
+                "(nothing changed)."
             )
         if callbacks.on_progress:
             callbacks.on_progress(
@@ -1513,11 +1519,11 @@ class ProviderController:
             raise LoginCancelledError("Setup cancelled; previous configuration kept.")
         model_id = model_id.strip()
         if not model_id:
-            raise ValueError("Enter the exact model ID served by this endpoint; nothing changed.")
+            raise ValueError("Enter the exact model ID served by this endpoint (nothing changed).")
         if models and model_id not in {model.id for model in models}:
             raise ValueError(
-                "That model is not in the server's list. Refresh /login or choose "
-                "one of the listed IDs; nothing changed."
+                "That model is not in the server's list — choose one of the listed IDs "
+                "(nothing changed)."
             )
         if callbacks.on_progress:
             callbacks.on_progress(f"Selected model: {model_id}\nServer: {endpoint}")
@@ -1546,6 +1552,11 @@ class ProviderController:
             {"providers": providers, "hosting": definition.id, "model_name": model_id}
         )
         _invalidate_cached_listing(definition.id)
+        if surface == "cli":
+            return (
+                f"Configured {definition.name}: {model_id}. Saved as the default. "
+                "Run `lop config edit model_name <id>` to switch models later."
+            )
         return (
             f"Configured {definition.name}: {model_id}. Saved as the default. "
             "Use /model to switch models or /settings for model overrides."
@@ -1557,6 +1568,8 @@ class ProviderController:
         *,
         open_browser: Callable[[str], None] | None = None,
         signal: AbortSignal | None = None,
+        validate_api_key: bool = True,
+        surface: str = "tui",
     ) -> str:
         """Run the provider's login flow and report a human summary.
 
@@ -1589,7 +1602,7 @@ class ProviderController:
             # one (each `prompt` returning None raises LoginCancelledError
             # already). The signal is accepted and dropped here rather than
             # threaded through, so a caller can pass one to any provider.
-            return await self._configure_local(definition)
+            return await self._configure_local(definition, surface=surface)
         if definition.login is None:
             raise ValueError(f"Provider '{provider_id}' has no interactive login.")
 
@@ -1605,6 +1618,11 @@ class ProviderController:
             definition.callback_port is not None or provider_id == "meta-muse"
         ):
             options["open_browser"] = open_browser
+        if getattr(definition.login, "__lo_api_key_login__", False):
+            options["provider_id"] = definition.store_credentials_as or provider_id
+            options["retry_provider"] = provider_id
+            options["surface"] = surface
+            options["validate_key"] = validate_api_key
         # Passed UNCONDITIONALLY, including when it is None, so there is exactly
         # one call shape. Every login callable in the registry takes it: the
         # lazy OAuth thunks name it explicitly, and `create_api_key_login`'s
@@ -3072,6 +3090,8 @@ class ProviderController:
             }
         live: dict[str, UsageReport] = {}
         if expected:
+            from local_operator.providers.auth_store import CredentialInvalidError
+
             # Bearer mint is still list_oauth_accesses (routing contract
             # unchanged). Identities with no bearer this cycle stay in
             # ``expected`` and fall through to last-good / unavailable.
@@ -3221,6 +3241,13 @@ class ProviderController:
                     continue
                 try:
                     report = await self._fetch_one(client, provider, access=access)
+                except CredentialInvalidError:
+                    # Only a terminal grant verdict, not the usage GET's 401,
+                    # means the user needs to sign in again.
+                    live[identity] = self._mark_account_invalid(
+                        prior, provider=provider, identity=identity, now_ms=now_ms
+                    )
+                    continue
                 except Exception:  # noqa: BLE001 — one bad account, not the provider
                     continue
                 if report is None:
@@ -4241,6 +4268,13 @@ class ProviderController:
         # unreachable: an OAuth token for Kimi went to the coding-plan endpoint, but
         # an API key went nowhere at all because this function had already decided
         # the request was an OAuth one.
+        # Only a store that can renew the exact rejected row may opt in. A
+        # generic provider refresh could silently switch to another account.
+        recovery: dict[str, Any] = {}
+        if access_token and access is not None and self._storage_id(provider) == "openai":
+            renew = getattr(self.auth_store, "renew_rejected_openai_access", None)
+            if callable(renew):
+                recovery["renew_openai"] = lambda: renew(access)
         report = await fetch_usage(
             client,
             provider,
@@ -4255,6 +4289,7 @@ class ProviderController:
             # console session cookie. Kept out of `oauth_creds` because that is
             # the raw OAuth row, already read for its `access` field.
             extra_creds=extra_creds,
+            **recovery,
         )
         if report is not None and not report.identity and access is not None:
             # Whose account this is. The field existed and no fetcher ever set it, so

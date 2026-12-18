@@ -3,6 +3,8 @@
   "wire.voice.description": "Trò chuyện rảnh tay với một cuộc trò chuyện tại một thời điểm. Tác nhân của chính cuộc trò chuyện đó sẽ trả lời, và câu trả lời được đọc thành tiếng. Được đọc ở câu trả lời nói kế tiếp.",
   "wire.voice.max_spoken_chars.label": "câu trả lời nói dài nhất",
   "wire.voice.max_spoken_chars.help": "Câu trả lời dài hơn số ký tự này sẽ bị cắt ở cuối câu và kết thúc bằng “Tôi dừng ở đây — phần còn lại có trên màn hình.” Khối mã và liên kết không bao giờ được đọc thành tiếng.",
+  "wire.voice.summary_always.label": "Luôn thêm tóm tắt giọng nói",
+  "wire.voice.summary_always.help": "Câu trả lời dài kết thúc bằng một bản tóm tắt ngắn mà bạn có thể phát, kể cả khi tắt giọng nói. Mỗi câu trả lời dài thêm một chút; phát sẽ tốn tín dụng giọng nói.",
   "wire.voice.not_enabled": "Chế độ giọng nói chưa bật cho cuộc trò chuyện này. Hãy bật nó cho cuộc trò chuyện này trước.",
   "wire.voice.unknown_session": "Không có cuộc trò chuyện nào có id {session_id}.",
   "wire.voice.unknown_source": "Không có gì để đọc thành tiếng cho tham chiếu đó.",

@@ -119,6 +119,19 @@ def test_list_org_teams_returns_the_workspace_rows(
     assert args[0] == f"{base_url}/tenants/org-a/teams"
 
 
+def test_skill_summaries_share_the_bounded_private_list_budget(
+    radient_client: RadientClient,
+) -> None:
+    with patch("requests.get", return_value=_envelope({})) as request:
+        radient_client.list_org_teams("org-a")
+        radient_client.list_org_agents("org-a")
+        radient_client.list_org_skills("org-a")
+    # The three requests now share one worker; a stalled skill list must also
+    # time out and yield to the other kinds rather than hold the lock forever.
+    budgets = [call.kwargs.get("timeout") for call in request.call_args_list]
+    assert budgets[0] and len(set(budgets)) == 1
+
+
 def test_get_team_pulls_the_full_document_by_id(
     radient_client: RadientClient, base_url: str
 ) -> None:

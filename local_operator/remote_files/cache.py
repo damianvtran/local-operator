@@ -12,6 +12,7 @@ construction, which is what makes deleting it safe.
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import logging
 import os
@@ -20,7 +21,7 @@ import stat
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, BinaryIO, Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +92,19 @@ class CachedBlob:
     mime: str
     #: Which step of the lookup order found it: ``store``, ``replica`` or ``cache``.
     source: str
+    #: On-disk encoding (``raw`` or ``zstd``) from the co-located sidecar.
+    encoding: str = "raw"
+    #: Storage tier (``raw``, ``lossless``, or ``lossy``) from the sidecar.
+    tier: str = "raw"
+    #: Full 64-hex ``stored_sha256`` when present in the sidecar.
+    stored_sha256: str = ""
+
+
+def _store_root_for_blob_path(path: Path, digest: str) -> Path:
+    parent = path.parent
+    if len(parent.name) == 2 and parent.name == digest[:2]:
+        return parent.parent
+    return parent
 
 
 def _mime_beside(path: Path) -> str:
@@ -111,7 +125,7 @@ def locations(root: Path, session_id: str, digest: str) -> list[tuple[str, Path]
     the callers: no caller can build a path out of ``../..`` (#3872 R1-1).
     """
     from local_operator.network import sync
-    from local_operator.session.attachments import ATTACHMENTS_DIRNAME
+    from local_operator.session.attachments import ATTACHMENTS_DIRNAME, AttachmentStore
 
     if not is_digest(digest):
         raise ValueError("not a content digest")
@@ -119,8 +133,13 @@ def locations(root: Path, session_id: str, digest: str) -> list[tuple[str, Path]
         raise ValueError("not a session id")
     root = Path(root)
     return [
-        ("store", root / ATTACHMENTS_DIRNAME / f"{digest}.bin"),
-        ("replica", sync.replica_dir(root, session_id) / ATTACHMENTS_DIRNAME / f"{digest}.bin"),
+        ("store", AttachmentStore(root / ATTACHMENTS_DIRNAME).path_for(digest)),
+        (
+            "replica",
+            AttachmentStore(sync.replica_dir(root, session_id) / ATTACHMENTS_DIRNAME).path_for(
+                digest
+            ),
+        ),
         ("cache", cache_root(root) / f"{digest}.bin"),
     ]
 
@@ -135,6 +154,8 @@ def lookup(root: Path, session_ids: tuple[str, ...], digest: str) -> CachedBlob 
     A malformed digest names nothing on this disk, so it is a miss; malformed
     session ids are skipped (their replica cannot exist).
     """
+    from local_operator.session.attachments import AttachmentStore
+
     if not is_digest(digest):
         return None
     seen: set[Path] = set()
@@ -151,10 +172,57 @@ def lookup(root: Path, session_ids: tuple[str, ...], digest: str) -> CachedBlob 
                 continue
             if not path.is_file():
                 continue
+            sidecar = path.with_suffix(".json")
+            if sidecar.is_file():
+                store_root = _store_root_for_blob_path(path, digest)
+                desc = AttachmentStore(store_root).describe_blob(digest)
+                if desc is None:
+                    # Sidecar exists but is invalid or uses an unsupported
+                    # encoding/tier — fail closed rather than serving raw bytes.
+                    continue
+                if source == "cache":
+                    touch(path)
+                size = (
+                    desc.original_bytes
+                    if desc.encoding == "zstd" and desc.original_bytes is not None
+                    else info.st_size
+                )
+                stored_sha = (
+                    desc.expected_disk_sha256 if len(desc.expected_disk_sha256) == 64 else ""
+                )
+                return CachedBlob(
+                    path=desc.path,
+                    size=size,
+                    mime=desc.mime_type,
+                    source=source,
+                    encoding=desc.encoding,
+                    tier=desc.tier,
+                    stored_sha256=stored_sha,
+                )
             if source == "cache":
                 touch(path)
             return CachedBlob(path=path, size=info.st_size, mime=_mime_beside(path), source=source)
     return None
+
+
+def open_blob(blob: CachedBlob) -> BinaryIO:
+    """Open ``blob`` for reading, transparently decoding Tier-1 zstd store hits."""
+    if getattr(blob, "encoding", "raw") == "zstd":
+        from local_operator.session.attachments import AttachmentStore
+
+        digest = Path(blob.path).stem
+        store_root = _store_root_for_blob_path(Path(blob.path), digest)
+        resolved = AttachmentStore(store_root).get_bytes(digest)
+        if resolved is None:
+            raise FileNotFoundError(blob.path)
+        decoded, _mime = resolved
+        if blob.source == "cache":
+            touch(blob.path)
+        return io.BytesIO(decoded)
+    handle = open(blob.path, "rb")  # noqa: SIM115 — the caller closes it
+    if blob.source == "cache":
+        touch(blob.path)
+    return handle
 
 
 def touch(path: Path) -> None:

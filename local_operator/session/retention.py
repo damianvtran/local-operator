@@ -168,6 +168,11 @@ _SIDECAR_NAMES = frozenset(
         # attach, which is not the user working here, and written with the
         # directory mtime restored. Bookkeeping, never activity or content.
         "team-state.json",
+        # The post-restore compression cooldown stamp
+        # (``compression.COOLDOWN_SIDECAR_NAME``): written when an archived
+        # transcript is restored for write so a zero-turn wake cannot bounce
+        # compress->wake->compress within 24h. Bookkeeping, never activity.
+        ".compression-cooldown",
     }
 )
 
@@ -470,7 +475,7 @@ def session_activity(directory: Path) -> float | None:
 
 
 def session_activity_path(
-    directory: str, seen: dict[str, os.stat_result] | None = None
+    directory: str, seen: dict[str, os.stat_result] | None = None, *, complete_only: bool = False
 ) -> float | None:
     """:func:`session_activity` taking a plain path string. THE clock's body.
 
@@ -499,13 +504,19 @@ def session_activity_path(
     hands the transcript's entry to ``session.catalog``, whose row cache is keyed
     on that file's ``(mtime, size)`` and otherwise stats it again once per listed
     session on every poll. Absent or unreadable files are simply not in the map,
-    exactly as they contribute nothing to the clock.
+    exactly as they contribute nothing to the clock. With ``complete_only``
+    a failed probe other than absence invalidates the entire observation:
+    search must not mistake an inaccessible plain file for permission to
+    reuse an older archive. The ranking clock itself is unchanged.
     """
     newest: float | None = None
     for name in _ACTIVITY_FILES:
         try:
             info = os.stat(os.path.join(directory, name))
-        except OSError:
+        except OSError as error:
+            if complete_only and seen is not None and not isinstance(error, FileNotFoundError):
+                seen.clear()
+                seen = None
             continue
         if seen is not None:
             seen[name] = info

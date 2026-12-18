@@ -121,10 +121,12 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import gzip
 import json
 import logging
 import os
 import re
+import stat
 import threading
 import time
 import zlib
@@ -162,6 +164,30 @@ from local_operator.session.runtime.engagement import TRANSCRIPT_FILENAME
 if TYPE_CHECKING:
     from local_operator.session.index_read_model import FrameSelection
     from local_operator.session.transcript import TranscriptPage
+
+try:  # PEP 784 — Python 3.14+ stdlib zstd; <3.14 keeps zlib-1 for writing.
+    from compression import zstd as _zstd  # pyright: ignore[reportAttributeAccessIssue]
+except ImportError:
+    _zstd = None
+
+_zstd_decoder: Any
+if _zstd is not None:
+    _zstd_decoder = _zstd
+else:
+    try:
+        from backports import (
+            zstd as _zstd_backport,  # pyright: ignore[reportMissingImports]
+        )
+    except ImportError:
+        _zstd_decoder = None
+    else:
+        _zstd_decoder = _zstd_backport
+
+#: Disk byte cap for ``<config_dir>/cache/transcript_index/`` (including
+#: ``read-models/``). Evicts oldest idle sessions' snapshots and read-models
+#: while skipping any session holding an active ``.build.lock`` or
+#: ``.publish.lock``.
+TRANSCRIPT_INDEX_MAX_BYTES = 512 * 1024 * 1024
 
 logger = logging.getLogger(__name__)
 
@@ -250,7 +276,9 @@ CROSS_SESSION_TOOL_NAME = "send"
 #: ``preserved_naming``.
 #: 17: derives counts and condensed history without internal MCP availability
 #: notices. A frozen v16 prefix can otherwise keep offering stale notice rows.
-TRANSCRIPT_INDEX_VERSION = 17
+#: 18: hides model-switch context and routine team re-derivation records, so
+#: v17 counts and condensed rows cannot keep surfacing those internal notices.
+TRANSCRIPT_INDEX_VERSION = 18
 
 #: Per-doc cap on stored message text. A match beyond the cap is a stated miss.
 DOC_TEXT_CAP = 32 * 1024
@@ -1413,13 +1441,14 @@ _STORE_ID = re.compile(r"[0-9a-f]{32}\Z")
 #: provably skips. ``test_an_old_builds_sweep_leaves_store_files_alone`` runs a
 #: copy of the old predicate against a store directory.
 _STORE_FILE = re.compile(
-    r"([A-Za-z0-9_-]{1,128})\.(?:snap\.[0-9a-f]{32}\.snapshot|delta\.[0-9a-f]{32}\.log)\Z"
+    r"([A-Za-z0-9_-]{1,128})\."
+    r"(?:snap\.[0-9a-f]{32}\.snapshot(?:\.(?:zst|gz))?|delta\.[0-9a-f]{32}\.log)\Z"
 )
 #: A snapshot being staged: ``<snapshot name>.<pid>.tmp``. A writer that dies
 #: mid-write leaves one the size of the whole index; ``_retire`` reclaims it once
 #: its pid is gone (or it is older than ``_STAGED_GRACE_S`` — pids are reused).
 _STAGED_FILE = re.compile(
-    r"([A-Za-z0-9_-]{1,128})\.snap\.[0-9a-f]{32}\.snapshot\.([0-9]{1,10})\.tmp\Z"
+    r"([A-Za-z0-9_-]{1,128})\.snap\.[0-9a-f]{32}\.snapshot(?:\.(?:zst|gz))?\.([0-9]{1,10})\.tmp\Z"
 )
 _STAGED_GRACE_S = 3600.0
 
@@ -1490,8 +1519,15 @@ def _store_paths(directory: Path, session_id: str, store: dict[str, Any]) -> tup
     snapshot, delta = store["snapshot"], store["delta"]
     if not (_STORE_ID.fullmatch(str(snapshot)) and _STORE_ID.fullmatch(str(delta))):
         raise ValueError("unsafe store identity")
+    encoding = store.get("encoding")
+    if encoding == "zstd":
+        snap_name = f"{session_id}.snap.{snapshot}.snapshot.zst"
+    elif encoding == "gzip":
+        snap_name = f"{session_id}.snap.{snapshot}.snapshot.gz"
+    else:
+        snap_name = f"{session_id}.snap.{snapshot}.snapshot"
     return (
-        directory / f"{session_id}.snap.{snapshot}.snapshot",
+        directory / snap_name,
         directory / f"{session_id}.delta.{delta}.log",
     )
 
@@ -1528,14 +1564,27 @@ def _apply_frame(document: dict[str, Any], frame: dict[str, Any]) -> None:
 def _assemble(directory: Path, session_id: str, head: dict[str, Any]) -> dict[str, Any] | None:
     """Snapshot + committed delta prefix + head fields -> the whole document.
 
-    Accepts both legacy plain JSON snapshots and zlib-1 compressed / compact
-    (``journal_rows`` derived from ``source_projection_facts``) snapshots.
+    Accepts zstd-1 (``.snapshot.zst``), gzip-1 (``.snapshot.gz``), legacy
+    zlib-1 / plain JSON (``.snapshot``), and compact (``journal_rows`` derived
+    from ``source_projection_facts``) snapshots.
     """
     store = head["store"]
     snapshot_path, delta_path = _store_paths(directory, session_id, store)
     raw_bytes = snapshot_path.read_bytes()
     encoding = store.get("encoding")
-    if encoding == "zlib":
+    if encoding == "zstd":
+        if _zstd_decoder is None:
+            raise ValueError("zstd decoder unavailable for snapshot")
+        try:
+            raw_bytes = _zstd_decoder.decompress(raw_bytes)
+        except Exception as exc:  # noqa: BLE001 — zstd.ZstdError differs by backend
+            raise ValueError("corrupt zstd snapshot") from exc
+    elif encoding == "gzip":
+        try:
+            raw_bytes = gzip.decompress(raw_bytes)
+        except (OSError, EOFError, zlib.error) as exc:
+            raise ValueError("corrupt gzip snapshot") from exc
+    elif encoding == "zlib":
         try:
             raw_bytes = zlib.decompress(raw_bytes)
         except zlib.error as exc:
@@ -1879,10 +1928,15 @@ def _publish_store(
     body = json.dumps(snapshot_doc, separators=(",", ":")).encode("utf-8")
     if len(body) < _STORE_MIN_BYTES:
         return document, None, store is not None, False
-    compressed = zlib.compress(body, 1)
+    if _zstd is not None:
+        compressed = _zstd.compress(body, level=1)
+        encoding = "zstd"
+    else:
+        compressed = zlib.compress(body, 1)
+        encoding = "zlib"
     # Keep snapshot_bytes as the uncompressed JSON byte count so paint-hold
     # hydration pricing and delta-compaction fraction stay honest.
-    new_store = _new_store(len(body), encoding="zlib", compact=1 if compact else 0)
+    new_store = _new_store(len(body), encoding=encoding, compact=1 if compact else 0)
     snapshot_path, _delta_path = _store_paths(directory, session_id, new_store)
     staged = snapshot_path.with_name(f"{snapshot_path.name}.{os.getpid()}.tmp")
     try:
@@ -2571,9 +2625,208 @@ def _sweep_missing(config_dir: str | Path) -> None:
             continue
         try:
             if not (sessions / owner).is_dir():
-                entry.unlink()
+                st = os.lstat(entry)
+                if stat.S_ISREG(st.st_mode):
+                    entry.unlink()
         except OSError:
             continue
+
+
+@contextmanager
+def _try_evict_lock(lock_path: Path) -> Iterator[bool]:
+    """Acquire ``lock_path`` non-blocking (in-process + cross-process), yielding True if held."""
+    from local_operator.procstate import O_BINARY
+    from local_operator.wakes.lock import _try_lock, _unlock
+
+    tlock = _PUBLISH_THREADS.setdefault(str(lock_path), threading.Lock())
+    if not tlock.acquire(blocking=False):
+        yield False
+        return
+    fd: int | None = None
+    flocked = False
+    try:
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | O_BINARY, 0o600)
+            flocked = _try_lock(fd)
+        except OSError:
+            flocked = False
+        yield flocked
+    finally:
+        if fd is not None:
+            if flocked:
+                try:
+                    _unlock(fd)
+                except OSError:
+                    pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        tlock.release()
+
+
+@contextmanager
+def _try_hold_session_evict_locks(index_dir: Path, sid: str) -> Iterator[bool]:
+    """Hold a session's build, publish, and read-model locks non-blocking during eviction.
+
+    Acquires in ``build -> publish -> read-model`` order matching :func:`refresh_index`
+    so concurrent writers never race into an active unlink pass, and immediately
+    releases any held lock when another process or thread owns the session.
+    """
+    rm_dir = index_dir / "read-models" / sid
+    with _try_evict_lock(index_dir / f"{sid}.build.lock") as build_ok:
+        if not build_ok:
+            yield False
+            return
+        with _try_evict_lock(index_dir / f"{sid}.publish.lock") as pub_ok:
+            if not pub_ok:
+                yield False
+                return
+            if rm_dir.is_dir():
+                with _try_evict_lock(rm_dir / ".build.lock") as rm_ok:
+                    yield rm_ok
+            else:
+                yield True
+
+
+@dataclass
+class _EvictBucket:
+    head_files: list[Path] = field(default_factory=list)
+    body_files: list[Path] = field(default_factory=list)
+    total_bytes: int = 0
+    newest_mtime_ns: int = 0
+
+
+def evict_transcript_index_cache(
+    config_dir: str | Path,
+    *,
+    max_bytes: int = TRANSCRIPT_INDEX_MAX_BYTES,
+    exclude_session_id: str | None = None,
+) -> int:
+    """Trim ``cache/transcript_index/`` (and ``read-models/``) to ``max_bytes``.
+
+    Evicts oldest idle sessions first while skipping sessions with an active
+    ``.build.lock`` or ``.publish.lock``. Unlinks regular files only
+    (``S_ISREG`` via ``lstat``), deleting heads (``<sid>.json`` /
+    ``latest.json``) before snapshot/delta/SQLite payloads so concurrent
+    readers observe clean misses. Never removes directories.
+    """
+    index_dir = _index_dir(config_dir)
+    if not index_dir.is_dir():
+        return 0
+    buckets: dict[str, _EvictBucket] = {}
+    grand_total = 0
+
+    def _add(sid: str, path: Path, size: int, mtime_ns: int, *, is_head: bool) -> None:
+        nonlocal grand_total
+        bucket = buckets.get(sid)
+        if bucket is None:
+            bucket = _EvictBucket()
+            buckets[sid] = bucket
+        if is_head:
+            bucket.head_files.append(path)
+        else:
+            bucket.body_files.append(path)
+        bucket.total_bytes += size
+        if mtime_ns > bucket.newest_mtime_ns:
+            bucket.newest_mtime_ns = mtime_ns
+        grand_total += size
+
+    try:
+        top_entries = list(os.scandir(index_dir))
+    except OSError:
+        return 0
+    for entry in top_entries:
+        name = entry.name
+        if name == "read-models" or name.endswith((".build.lock", ".publish.lock")):
+            continue
+        path = Path(entry.path)
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        store_match = _STORE_FILE.fullmatch(name)
+        if store_match is not None:
+            _add(store_match.group(1), path, st.st_size, st.st_mtime_ns, is_head=False)
+            continue
+        staged_match = _STAGED_FILE.fullmatch(name)
+        if staged_match is not None:
+            _add(staged_match.group(1), path, st.st_size, st.st_mtime_ns, is_head=False)
+            continue
+        if name.endswith(".json") and "." not in name[:-5]:
+            _add(name[:-5], path, st.st_size, st.st_mtime_ns, is_head=True)
+
+    read_models_dir = index_dir / "read-models"
+    if read_models_dir.is_dir():
+        try:
+            rm_entries = list(os.scandir(read_models_dir))
+        except OSError:
+            rm_entries = []
+        for rm_entry in rm_entries:
+            if not rm_entry.is_dir(follow_symlinks=False):
+                continue
+            sid = rm_entry.name
+            try:
+                children = list(os.scandir(rm_entry.path))
+            except OSError:
+                continue
+            for child in children:
+                if child.name == ".build.lock":
+                    continue
+                cpath = Path(child.path)
+                try:
+                    st = os.lstat(cpath)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                _add(
+                    sid,
+                    cpath,
+                    st.st_size,
+                    st.st_mtime_ns,
+                    is_head=(child.name == "latest.json"),
+                )
+
+    limit = max(0, max_bytes)
+    if grand_total <= limit:
+        return 0
+
+    ordered = sorted(buckets.items(), key=lambda item: item[1].newest_mtime_ns)
+    removed = 0
+    for sid, bucket in ordered:
+        if grand_total <= limit:
+            break
+        if exclude_session_id is not None and sid == exclude_session_id:
+            continue
+        with _try_hold_session_evict_locks(index_dir, sid) as held:
+            if not held:
+                continue
+            evicted_any = False
+            for target in (*bucket.head_files, *bucket.body_files):
+                if target.name.endswith((".build.lock", ".publish.lock")):
+                    continue
+                try:
+                    st = os.lstat(target)
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    target.unlink(missing_ok=True)
+                    removed += 1
+                    evicted_any = True
+                except OSError:
+                    continue
+            if evicted_any:
+                grand_total -= bucket.total_bytes
+                key = str(index_path(config_dir, sid))
+                with _PARSED_LOCK:
+                    if key in _PARSED:
+                        _PARSED.pop(key, None)
+                        evicted_sz = _PARSED_SIZES.pop(key, 0)
+                        global _PARSED_BYTES
+                        _PARSED_BYTES = max(0, _PARSED_BYTES - evicted_sz)
+    return removed
 
 
 def patch_naming(config_dir: str | Path, session_id: str, items: dict[str, Any]) -> bool:
@@ -2940,14 +3193,14 @@ def _row_is_invisible(entry: dict[str, Any]) -> bool:
         is_ask_gate_divert_row,
         is_binding_notice_row,
         is_hidden_tool_row,
-        is_internal_mcp_notice_row,
+        is_internal_transcript_notice_row,
     )
 
     return (
         is_hidden_tool_row(entry)
         or is_ask_gate_divert_row(entry)
         or is_binding_notice_row(entry)
-        or is_internal_mcp_notice_row(entry)
+        or is_internal_transcript_notice_row(entry)
     )
 
 

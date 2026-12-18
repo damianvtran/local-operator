@@ -77,7 +77,8 @@ async def test_the_model_override_is_read_and_trimmed() -> None:
 
 
 async def test_the_leg_order_follows_the_pin() -> None:
-    assert leg_order(None) == VENDOR_ORDER == ("radient", "typesafe", "openrouter")
+    assert VENDOR_ORDER == ("radient", "typesafe", "openrouter")
+    assert leg_order(None) == ("radient", "google-vertex", "google", "typesafe", "openrouter")
     assert leg_order({"classification": {"vendor": "openrouter"}}) == ("openrouter",)
     assert set(VENDOR_CHOICES) == {"auto", "radient", "typesafe", "openrouter"}
 

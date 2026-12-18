@@ -219,16 +219,149 @@ def test_a_bounded_query_reports_only_a_lower_bound_and_ignores_hidden_rows(
 
     path = _journal(tmp_path) / "transcript.jsonl"
     lines = path.read_bytes().splitlines(keepends=True)
-    hidden = json.loads(lines[1])
+    hidden = json.loads(lines[2])
     hidden["payload"].update(kind="custom", custom_type=SESSION_BINDING_NOTICE_MESSAGE_TYPE)
-    lines[1] = json.dumps(hidden).encode() + b"\n"
+    lines[2] = json.dumps(hidden).encode() + b"\n"
     path.write_bytes(b"".join(lines))
-    monkeypatch.setattr(peek, "_PEEK_SCAN_BYTES", sum(map(len, lines[:2])) + 2)
+    # The NEWEST window: row 4, the hidden row 3, and two bytes of row 2 — a
+    # prefix-less fragment that must be neither matched nor counted.
+    monkeypatch.setattr(peek, "_PEEK_SCAN_BYTES", sum(map(len, lines[2:])) + 2)
     answer = net_peek.serve(tmp_path, {"session_id": SESSION, "query": "row"}, own_label="b")
     window = answer["window"]
     assert window["match_count"] == 1 and window["match_count_complete"] is False
     assert "count is a lower bound" in window["note"]
-    assert [step["body"] for step in window["steps"]] == ["row 1"]
+    assert "skipped" not in window["note"]
+    assert [step["body"] for step in window["steps"]] == ["row 4"]
+    assert window["has_older"] is True
+
+
+def test_a_query_past_the_scan_budget_searches_the_newest_rows_and_names_the_span(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """2026-12-10 03:17Z: a needle written minutes earlier into a large journal
+    answered "match count: 0 (first 16,777,216 bytes)" — the owner scanned the
+    OLDEST 16 MiB. The newest rows are what a peer asks about, so the bounded
+    window ends at EOF and the receipt names the span left unscanned."""
+    from local_operator.network.cli import _peek_journal_receipt
+    from local_operator.session import peek
+    from local_operator.tools.builtin import _sessions_peek_mesh_journal
+
+    directory = _journal(tmp_path, rows=40)
+    _row(directory, "written minutes ago: needle-0317")
+    path = directory / "transcript.jsonl"
+    lines = path.read_bytes().splitlines(keepends=True)
+    size = path.stat().st_size
+    budget = sum(map(len, lines[-3:])) + 5  # three newest rows + a torn prefix
+    monkeypatch.setattr(peek, "_PEEK_SCAN_BYTES", budget)
+    covered = sum(map(len, lines[-3:]))
+    unscanned = size - covered
+
+    answer = net_peek.serve(
+        tmp_path, {"session_id": SESSION, "query": "needle-0317", "steps": 5}, own_label="b"
+    )
+    window = answer["window"]
+    assert window["match_id"] == f"{99:032x}"
+    assert window["match_count"] == 1 and window["match_count_complete"] is False
+    assert window["has_older"] is True and window["has_newer"] is False
+    assert (window["scan_start"], window["scan_end"]) == (unscanned, size)
+    assert window["scanned_bytes"] == covered
+    span = f"newest {covered:,} of {size:,} bytes; {unscanned:,} older bytes not scanned"
+    assert span in window["note"]
+    assert "count is a lower bound" in window["note"]
+    assert [step["body"] for step in window["steps"]] == [
+        "row 39",
+        "row 40",
+        "written minutes ago: needle-0317",
+    ]
+    # The coordinator renders the span and the way back to older steps.
+    payload, rendered = _peek_journal_receipt(answer, SESSION, "b")
+    text = "\n".join(rendered)
+    assert span in text and f"before_id={39:032x} for earlier" in text
+    tool = _sessions_peek_mesh_journal("peek", payload, SESSION, "b", None)
+    assert tool.details is not None and span in tool.text
+    assert (tool.details["scan_start"], tool.details["scan_end"]) == (unscanned, size)
+
+    # A miss for an OLDER row says what was not searched and how to get there.
+    miss = net_peek.serve(tmp_path, {"session_id": SESSION, "query": "row 2"}, own_label="b")
+    sentence = miss["window"]["miss"]
+    assert miss["window"]["match_count"] == 0
+    assert span in sentence and "head=N" in sentence
+    assert f"before_id={39:032x}" in sentence
+
+
+def test_a_bounded_miss_reports_older_rows_and_the_unscanned_byte_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 1, F1: a miss inside the newest window said "N older bytes
+    not scanned" in prose but sent ``has_older: false`` — the field a caller
+    reads said "nothing older", the blindness the newest-end search removes.
+    A bounded miss carries ``has_older`` and the span through the owner's
+    wire, the CLI JSON and the sessions tool; a whole-transcript miss does not."""
+    from local_operator.network.cli import _peek_journal_receipt
+    from local_operator.session import peek
+    from local_operator.tools.builtin import _sessions_peek_mesh_journal
+
+    directory = _journal(tmp_path, rows=40)
+    path = directory / "transcript.jsonl"
+    lines = path.read_bytes().splitlines(keepends=True)
+    size = path.stat().st_size
+    monkeypatch.setattr(peek, "_PEEK_SCAN_BYTES", sum(map(len, lines[-3:])) + 5)
+    unscanned = size - sum(map(len, lines[-3:]))
+
+    answer = net_peek.serve(tmp_path, {"session_id": SESSION, "query": "absent"}, own_label="b")
+    window = answer["window"]
+    assert window["miss"] and window["steps"] == [] and window["match_count"] == 0
+    assert window["has_older"] is True
+    assert 0 < window["scan_start"] == unscanned and window["scan_end"] == size
+    assert f"{unscanned:,} older bytes not scanned" in window["miss"]
+    # Each coordinator surface keeps the field, not only the sentence.
+    payload, rendered = _peek_journal_receipt(answer, SESSION, "b")
+    assert payload["window"]["has_older"] is True
+    assert payload["window"]["scan_start"] == unscanned
+    assert rendered == [window["miss"]]
+    tool = _sessions_peek_mesh_journal("peek", payload, SESSION, "b", None)
+    assert tool.details is not None
+    assert tool.details["has_older"] is True and tool.details["steps_shown"] == 0
+    assert (tool.details["scan_start"], tool.details["scan_end"]) == (unscanned, size)
+    assert f"{unscanned:,} older bytes not scanned" in tool.text
+
+    # The whole transcript searched: a miss there is a true "nothing older".
+    monkeypatch.setattr(peek, "_PEEK_SCAN_BYTES", size)
+    whole = net_peek.serve(tmp_path, {"session_id": SESSION, "query": "absent"}, own_label="b")
+    window = whole["window"]
+    assert window["miss"] and "whole transcript" in window["miss"]
+    assert window["has_older"] is False
+    assert (window["scan_start"], window["scan_end"]) == (0, size)
+    payload, _ = _peek_journal_receipt(whole, SESSION, "b")
+    tool = _sessions_peek_mesh_journal("peek", payload, SESSION, "b", None)
+    assert tool.details is not None and tool.details["has_older"] is False
+
+
+@pytest.mark.parametrize(("into_row", "count"), [(0, 1), (1, 0), (40, 0)])
+def test_the_row_straddling_the_scan_start_is_never_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, into_row: int, count: int
+) -> None:
+    """A window start on a row boundary keeps that row; one byte past it, the
+    row is a fragment — its suffix still holds the needle, yet it is neither
+    matched nor reported as an unrenderable skip."""
+    from local_operator.session import peek
+
+    directory = _journal(tmp_path, rows=6)
+    path = directory / "transcript.jsonl"
+    lines = path.read_bytes().splitlines(keepends=True)
+    assert lines[3].endswith(b'"row 4"}]}}\n')  # the needle sits in the last 40 bytes
+    tail = sum(map(len, lines[4:]))
+    monkeypatch.setattr(peek, "_PEEK_SCAN_BYTES", tail + len(lines[3]) - into_row)
+    answer = net_peek.serve(tmp_path, {"session_id": SESSION, "query": "row 4"}, own_label="b")
+    window = answer["window"]
+    assert window["match_count"] == count
+    assert "skipped" not in (window["note"] or window["miss"])
+    size = path.stat().st_size
+    assert window["scan_start"] == size - tail - (len(lines[3]) if count else 0)
+    if count:
+        assert window["has_older"] is True
+    else:
+        assert window["match_id"] is None and window["miss"]
 
 
 @pytest.mark.parametrize("visible", ["你好", 'quoted "text" with \\path\nand a new line'])
@@ -1292,3 +1425,265 @@ def test_a_trimmed_window_counts_only_rows_that_exist_as_requested(
     shown = len(window["steps"])
     assert 1 <= shown < 12, shown
     assert window["note"].startswith(f"Steps shown: {shown} of 12 requested."), window["note"]
+
+
+# ---------------------------------------------------------------------------
+# Continuing a bounded remote search older (#5064 review F3/F2): each call
+# scans one budget ending at the cursor the previous call returned.
+# ---------------------------------------------------------------------------
+
+
+def _walk(root: Path, query: str, *, limit: int = 100, **extra: Any) -> list[dict[str, Any]]:
+    """Follow ``next_scan_before`` until a hit or the start; every window."""
+    windows: list[dict[str, Any]] = []
+    frame: dict[str, Any] = {"session_id": SESSION, "query": query, **extra}
+    for _ in range(limit):
+        window = net_peek.serve(root, frame, own_label="b")["window"]
+        windows.append(window)
+        if window["match_id"] or not window.get("next_scan_before"):
+            return windows
+        frame = {**frame, "scan_before": window["next_scan_before"]}
+    raise AssertionError("the walk never reached the start")
+
+
+def test_a_needle_in_the_oldest_rows_is_reached_by_following_the_cursor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On #5064's head a needle only in the OLDEST rows was an honest miss with
+    no route but ``head``/``before_id``. The miss now carries a cursor; the
+    same query with it scans the next budget back, until the start."""
+    from local_operator.session import peek
+
+    directory = _journal(tmp_path, rows=60)
+    path = directory / "transcript.jsonl"
+    _set_text(path, 2, "needle-old 2")  # +5 bytes: rows 1-10 still fit one budget
+    lines = path.read_bytes().splitlines(keepends=True)
+    size = path.stat().st_size
+    budget = sum(map(len, lines[-10:])) + 7  # ~10 rows per call, edges cut a row
+    monkeypatch.setattr(peek, "_PEEK_SCAN_BYTES", budget)
+
+    windows = _walk(tmp_path, "needle-old")
+    first, last = windows[0], windows[-1]
+    assert first["miss"] and first["has_older"] is True
+    cursor = first["next_scan_before"]
+    assert f"scan_before={cursor}" in first["miss"]
+    # Six calls for 60 rows at ~10 rows each: one budget per call, no rescans.
+    assert len(windows) == 6
+    assert last["match_id"] == f"{2:032x}" and last["match_count"] == 1
+    assert [step["body"] for step in last["steps"]][:2] == ["row 1", "needle-old 2"]
+    assert last["scan_start"] == 0 and last["next_scan_before"] is None
+    assert last["has_older"] is False
+    # The spans tile the file from EOF down to 0, each ending where the last began.
+    assert windows[0]["scan_end"] == size
+    for newer, older in zip(windows, windows[1:]):
+        assert older["scan_end"] == newer["scan_start"] > 0
+        assert older["scan_end"] - older["scan_start"] <= budget
+
+
+@pytest.mark.parametrize("cut", [0, 1, 40, -1])
+def test_continued_windows_neither_skip_nor_double_count_a_boundary_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cut: int
+) -> None:
+    """Every row matches ``row``: summed over the walk the count must be the
+    row count exactly, wherever the budget's edge falls inside a row."""
+    from local_operator.session import peek
+
+    directory = _journal(tmp_path, rows=37)
+    lines = (directory / "transcript.jsonl").read_bytes().splitlines(keepends=True)
+    row = len(lines[-1])
+    monkeypatch.setattr(peek, "_PEEK_SCAN_BYTES", 4 * row + (cut if cut >= 0 else row - 1))
+    # A count-only walk: drive every window with a query that matches each row.
+    total = 0
+    frame: dict[str, Any] = {"session_id": SESSION, "query": "row "}
+    seen: list[tuple[int, int]] = []
+    while True:
+        window = net_peek.serve(tmp_path, frame, own_label="b")["window"]
+        total += window["match_count"]
+        seen.append((window["scan_start"], window["scan_end"]))
+        if not window["next_scan_before"]:
+            break
+        frame = {**frame, "scan_before": window["next_scan_before"]}
+    assert total == 37
+    assert seen[-1][0] == 0 and len(seen) >= 37 // 5
+    assert all(a[0] == b[1] for a, b in zip(seen, seen[1:]))
+
+
+@pytest.mark.parametrize(
+    ("scan_before", "words"),
+    [
+        (5, "must be text"),
+        ("", "cursor"),
+        ("abc", "cursor"),
+        ("-5:000000000000", "cursor"),
+        ("12:XYZ", "cursor"),
+        ("99999999:000000000000", "past the end"),
+    ],
+)
+def test_a_malformed_or_out_of_range_cursor_is_refused(
+    tmp_path: Path, scan_before: Any, words: str
+) -> None:
+    _journal(tmp_path)
+    frame = {"session_id": SESSION, "query": "row", "scan_before": scan_before}
+    with pytest.raises(MeshRefusal, match=words) as caught:
+        net_peek.serve(tmp_path, frame, own_label="b")
+    assert caught.value.code == "invalid_request"
+
+
+@pytest.mark.parametrize("shape", [{"head": 2}, {"digest": True}, {}])
+def test_a_cursor_without_a_query_is_refused(tmp_path: Path, shape: dict[str, Any]) -> None:
+    _journal(tmp_path)
+    frame = {"session_id": SESSION, "scan_before": "10:000000000000", **shape}
+    with pytest.raises(MeshRefusal, match="needs `query`"):
+        net_peek.serve(tmp_path, frame, own_label="b")
+
+
+@pytest.mark.parametrize("change", ["shrunk", "rewritten", "appended"])
+def test_a_cursor_from_before_a_rewrite_or_shrink_is_refused_not_misread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """Compaction can replace the journal (``compact_file``): a byte offset
+    taken before that names other rows after it. The cursor anchors the row it
+    points at, so a changed file is refused; plain appends keep it valid."""
+    from local_operator.session import peek
+
+    directory = _journal(tmp_path, rows=20)
+    path = directory / "transcript.jsonl"
+    lines = path.read_bytes().splitlines(keepends=True)
+    monkeypatch.setattr(peek, "_PEEK_SCAN_BYTES", sum(map(len, lines[-5:])))
+    first = net_peek.serve(tmp_path, {"session_id": SESSION, "query": "absent"}, own_label="b")
+    cursor = first["window"]["next_scan_before"]
+    assert cursor
+    if change == "shrunk":
+        path.write_bytes(b"".join(lines[:3]))
+    elif change == "rewritten":
+        # Same rows shifted by exactly one row's length: the offset still
+        # lands on a row start, so only the anchor tag can tell.
+        path.write_bytes(lines[-1] + b"".join(lines))
+    else:
+        _row(directory, "appended after the first call")
+    frame = {"session_id": SESSION, "query": "absent", "scan_before": cursor}
+    if change == "appended":
+        again = net_peek.serve(tmp_path, frame, own_label="b")["window"]
+        assert again["scan_end"] == first["window"]["scan_start"]
+        return
+    with pytest.raises(MeshRefusal, match="changed since") as caught:
+        net_peek.serve(tmp_path, frame, own_label="b")
+    assert "without `scan_before`" in caught.value.sentence
+
+
+def test_an_owner_without_the_cursor_capability_is_never_asked_to_continue() -> None:
+    """An OLD owner ignores unknown fields and would silently answer the
+    newest window again; the viewer's relay refuses instead of asking."""
+    calls: list[Any] = []
+    handler = net_peek.local_handler(_fake_server(frozenset({wire.SESSION_PEEK_V1}), calls))
+    frame = {"peer": "b", "session_id": SESSION, "query": "x", "scan_before": "10:0123456789ab"}
+    with pytest.raises(MeshRefusal, match="too old to continue") as caught:
+        handler(frame)
+    assert caught.value.code == "peer_too_old" and calls == []
+    # Without a cursor the same owner is asked exactly as before.
+    handler({"peer": "b", "session_id": SESSION, "query": "x"})
+    assert len(calls) == 1
+    # A current owner receives the cursor.
+    calls.clear()
+    caps = frozenset({wire.SESSION_PEEK_V1, wire.SESSION_PEEK_SCAN_BEFORE_V1})
+    net_peek.local_handler(_fake_server(caps, calls))(frame)
+    assert calls[0][3]["scan_before"] == "10:0123456789ab"
+
+
+def test_a_reply_that_ignored_the_cursor_is_refused_by_the_coordinator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A relay too old to forward the field drops it, and the owner answers the
+    newest window: the CLI spots a span that does not end at the cursor."""
+    from local_operator.network import cli as net_cli
+
+    stale = {"mode": "search", "window": {"steps": [], "miss": "no match", "scan_end": 900}}
+    monkeypatch.setattr(net_cli, "_relay_answer", lambda *a, **k: stale)
+    with pytest.raises(MeshRefusal, match="too old to continue") as caught:
+        net_cli._peek_journal_call(
+            "device-b", "s-1", {"query": "x", "scan_before": "10:0123456789ab"}
+        )
+    assert caught.value.code == "peer_too_old"
+    # Not continuing: the same reply is an ordinary answer.
+    answer, reason = net_cli._peek_journal_call("device-b", "s-1", {"query": "x"})
+    assert answer == stale and reason == ""
+
+
+def test_an_over_budget_newest_row_is_searched_and_the_walk_moves_past_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#5064 review F2: one newest row larger than the budget read "newest 0 of
+    N bytes" — nothing searched, and nothing to continue from. That row is now
+    read whole (said so) and the cursor steps to the rows before it."""
+    from local_operator.session import peek
+
+    path = _journal(tmp_path, rows=3) / "transcript.jsonl"
+    monkeypatch.setattr(peek, "_PEEK_SCAN_BYTES", 4096)
+    _set_text(path, 3, "big " + "y" * 20_000 + " needle-in-big")
+    lines = path.read_bytes().splitlines(keepends=True)
+    size = path.stat().st_size
+
+    hit = net_peek.serve(tmp_path, {"session_id": SESSION, "query": "needle-in-big"}, own_label="b")
+    window = hit["window"]
+    assert window["match_id"] == f"{3:032x}" and window["match_count"] == 1
+    assert window["scanned_bytes"] == len(lines[-1]) and "newest 0 of" not in window["note"]
+    assert f"{len(lines[-1]):,}-byte row" in window["note"] and "read whole" in window["note"]
+    assert (window["scan_start"], window["scan_end"]) == (size - len(lines[-1]), size)
+
+    miss = net_peek.serve(tmp_path, {"session_id": SESSION, "query": "row 1"}, own_label="b")
+    window = miss["window"]
+    assert window["match_count"] == 0 and "newest 0 of" not in window["miss"]
+    assert window["next_scan_before"]
+    older = net_peek.serve(
+        tmp_path,
+        {"session_id": SESSION, "query": "row 1", "scan_before": window["next_scan_before"]},
+        own_label="b",
+    )["window"]
+    assert older["match_id"] == f"{1:032x}" and older["scan_start"] == 0
+    assert older["has_newer"] is True  # the big row follows the scanned span
+
+
+def test_the_cursor_reaches_the_coordinator_surfaces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CLI JSON keeps ``next_scan_before``; the tool's details echo it and its
+    text names the route."""
+    from local_operator.network.cli import _peek_journal_receipt
+    from local_operator.session import peek
+    from local_operator.tools.builtin import _sessions_peek_mesh_journal
+
+    directory = _journal(tmp_path, rows=30)
+    lines = (directory / "transcript.jsonl").read_bytes().splitlines(keepends=True)
+    monkeypatch.setattr(peek, "_PEEK_SCAN_BYTES", sum(map(len, lines[-4:])))
+    answer = net_peek.serve(tmp_path, {"session_id": SESSION, "query": "absent"}, own_label="b")
+    cursor = answer["window"]["next_scan_before"]
+    payload, rendered = _peek_journal_receipt(answer, SESSION, "b")
+    assert payload["window"]["next_scan_before"] == cursor
+    assert f"scan_before={cursor}" in "\n".join(rendered)
+    tool = _sessions_peek_mesh_journal("peek", payload, SESSION, "b", None)
+    assert tool.details is not None and tool.details["next_scan_before"] == cursor
+    assert f"scan_before={cursor}" in tool.text
+    # A hit inside a bounded window names the route too (older matches may exist).
+    hit = net_peek.serve(tmp_path, {"session_id": SESSION, "query": "row 29"}, own_label="b")
+    assert f"scan_before={hit['window']['next_scan_before']}" in hit["window"]["note"]
+
+
+def test_a_cursor_survives_archiving_between_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Archiving keeps the plain bytes (``transcript_for_read`` materialises
+    them), so a cursor taken before compression continues after it."""
+    from local_operator.session import compression, peek
+
+    directory = _journal(tmp_path, rows=30)
+    _set_text(directory / "transcript.jsonl", 3, "needle-archived 3")
+    lines = (directory / "transcript.jsonl").read_bytes().splitlines(keepends=True)
+    monkeypatch.setattr(peek, "_PEEK_SCAN_BYTES", sum(map(len, lines[-20:])))
+    frame = {"session_id": SESSION, "query": "needle-archived"}
+    first = net_peek.serve(tmp_path, frame, own_label="b")["window"]
+    assert first["miss"] and first["next_scan_before"]
+    assert compression.compress_session(directory, codec="gzip").status == "compressed"
+    assert not (directory / "transcript.jsonl").exists()
+    frame["scan_before"] = first["next_scan_before"]
+    older = net_peek.serve(tmp_path, frame, own_label="b")["window"]
+    assert older["match_id"] == f"{3:032x}" and older["scan_end"] == first["scan_start"]

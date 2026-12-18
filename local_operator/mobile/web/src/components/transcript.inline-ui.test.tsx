@@ -1,8 +1,10 @@
 // @vitest-environment happy-dom
-import { act, cleanup, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sendCommand } from "../api";
 import { readInlineUiMessages } from "../inline-ui-parts";
+import { clearPendingEchoes } from "../pending-echo";
+import { clearCachedProjections } from "../store";
 import { SessionScreen } from "../screens/session-view";
 import { FetchStreamFixture as Stream, settleStream } from "../sse-test-fixture";
 import type { SessionProjection, TranscriptEntry } from "../types";
@@ -19,6 +21,14 @@ const transcript = (text: string, extra?: Partial<TranscriptEntry>, wire?: unkno
 };
 const fence = (payload: unknown) => `\`\`\`lop-ui\n${JSON.stringify(payload)}\n\`\`\``;
 const bar = { type: "bar", title: "Net change", unit: "USD", data: [["Q1", -3], ["Q2", 9]] };
+const actions = { type: "actions", title: "Next", items: [
+	{ label: "Example", prompt: "/usage" }, { label: "Projects", target: "projects" },
+] };
+const preferences = { type: "preferences", title: "Brief", fields: [
+	{ id: "size", kind: "single", label: "Length", options: ["Short", "Long"], default: "Short" },
+	{ id: "topics", kind: "multi", label: "Topics", options: ["Design", "Research"], default: ["Design"] },
+	{ id: "notes", kind: "text", label: "Notes", default: "A sample" },
+] };
 const overlayText = "**📈 Before**\n\n*After*";
 const overlay = (widgets: unknown = [{ offset: overlayText.indexOf("*After*"), payload: bar }]) => ({
 	version: 1, messages: { answer: { version: 1, text: overlayText, widgets } },
@@ -123,6 +133,50 @@ describe("mobile transcript inline UI", () => {
 		expect(readInlineUiMessages(overlay(placements), [entry("Fallback")])).toBeUndefined();
 	});
 
+	it.each([
+		{ ...actions, url: "https://example.org" },
+		{ ...actions, items: [{ label: "Both", prompt: "Yes", target: "projects" }] },
+		{ ...actions, items: [{ label: "Unknown", target: "settings:unknown" }] },
+		{ ...actions, items: [{ label: "Long", prompt: "🌐".repeat(129) }] },
+		{ ...actions, items: Array(9).fill(actions.items[0]) },
+		{ ...preferences, fields: [{ ...preferences.fields[0], options: ["Short", " Short "] }] },
+		{ ...preferences, fields: [{ ...preferences.fields[0], default: "Unknown" }] },
+		{ ...preferences, fields: [{ ...preferences.fields[1], default: ["Design", "Design"] }] },
+		{ ...preferences, fields: [{ ...preferences.fields[2], options: ["A", "B"] }] },
+		{ ...preferences, fields: [{ ...preferences.fields[2], id: " constructor " }] },
+		{ ...preferences, fields: [...preferences.fields, { ...preferences.fields[2], id: " notes " }] },
+		{ ...preferences, submitLabel: "X".repeat(65) },
+	])("falls back to prose on malformed v1 reply %j", payload => {
+		expect(readInlineUiMessages(overlay([{ offset: 0, payload }]), [entry("Fallback")])).toBeUndefined();
+	});
+
+	it.each([
+		{ ...actions, title: "Next\u2066" },
+		{ ...actions, description: "\x00hidden" },
+		{ ...actions, items: [{ label: "Example", prompt: "123\u202e456\u202c" }] },
+		{ ...actions, items: [{ label: "Example\ud800", prompt: "Show me" }] },
+		{ ...actions, items: [actions.items[0], { ...actions.items[1], description: "a\x9fb" }] },
+		{ ...preferences, submitLabel: "Send\u2069" },
+		{ ...preferences, fields: [{ ...preferences.fields[0], id: "id\x7f" }] },
+		{ ...preferences, fields: [{ ...preferences.fields[0], label: "Size\u202a" }] },
+		{ ...preferences, fields: [{ ...preferences.fields[0], options: ["Short", "A\x1bB"] }] },
+		{ ...preferences, fields: [{ ...preferences.fields[1], options: ["Design", "A\u2067"], default: ["A\u2067"] }] },
+		{ ...preferences, fields: [{ ...preferences.fields[2], placeholder: "A\x0bB" }] },
+		{ ...preferences, fields: [{ ...preferences.fields[2], default: "A\udfffB" }] },
+	])("withholds the whole reply for unsafe generated text %#", payload => {
+		expect(readInlineUiMessages(overlay([{ offset: 0, payload }]), [entry("Fallback")])).toBeUndefined();
+	});
+
+	it("keeps ordinary RTL, emoji, joins and whitespace; skipped replies still constrain placement order", () => {
+		const safe = { ...actions, items: [{ label: "اگلا 👩‍💻", prompt: "سلام\tدنیا\r\n📈" }] };
+		const unsafe = { offset: 8, payload: { ...actions, title: "Next\u202e" } };
+		const decode = (offset: number) => readInlineUiMessages(overlay([unsafe, { offset, payload: safe }]), [entry("Legacy")]);
+		expect(decode(4)).toBeUndefined();
+		expect(decode(overlayText.length)?.get("answer")).toEqual([
+			{ kind: "markdown", text: overlayText }, { kind: "ui", value: safe },
+		]);
+	});
+
 	it("keeps zero, duplicate and end offsets without losing intervening prose", () => {
 		const decoded = readInlineUiMessages(overlay([
 			{ offset: 0, payload: bar },
@@ -169,8 +223,15 @@ describe("live session inline UI negotiation", () => {
 	});
 	afterEach(async () => {
 		cleanup();
+		// This fixture acknowledges sends, but does not echo a matching user
+		// row. A retained optimistic echo makes the next mount look live and
+		// intentionally suppresses the first historical page until it settles.
+		clearPendingEchoes();
+		clearCachedProjections(true);
+		localStorage.clear();
 		await vi.runOnlyPendingTimersAsync();
 		vi.useRealTimers();
+		vi.restoreAllMocks();
 		vi.unstubAllGlobals();
 	});
 
@@ -184,6 +245,223 @@ describe("live session inline UI negotiation", () => {
 			await settleStream();
 		});
 	}
+
+	const button = (name: string | RegExp) => screen.getByRole("button", { name });
+	const composer = () => screen.getByRole("textbox") as HTMLTextAreaElement;
+	const commands = () => fetchJson.mock.calls.filter(([url]) => url.endsWith("/command"))
+		.map(([, options]) => JSON.parse(String(options?.body)));
+	const replies = { ...projection, inline_ui: overlay([{ offset: 0, payload: actions }, { offset: 0, payload: preferences }]) };
+	const openReplies = async () => {
+		const emit = await openSession(`${path}?steer_journal_order=1&inline_ui=1&have=`);
+		await emit(replies);
+		return emit;
+	};
+
+	async function attachImage() {
+		// Give the ordinary draft an actual attachment. A missing images field
+		// in the prompt alone would not prove that we kept the draft's image.
+		vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:attachment");
+		vi.stubGlobal("createImageBitmap", vi.fn(async () => ({ width: 10, height: 10 })));
+		vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D);
+		vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation(callback => callback(new Blob(["png"], { type: "image/png" })));
+		await act(async () => {
+			fireEvent.change(document.querySelector('input[type="file"]')!, { target: { files: [new File(["png"], "kept.png", { type: "image/png" })] } });
+			await settleStream();
+		});
+		expect(button("remove attachment")).toBeTruthy();
+	}
+
+	it("stages editable prompts, never parses a command or submits on Enter, and preserves the ordinary draft", async () => {
+		await openReplies();
+		await attachImage();
+		fireEvent.change(composer(), { target: { value: "124 draft" } });
+		expect(fireEvent.keyDown(composer(), { key: "1" })).toBe(true);
+		expect(screen.queryByRole("link", { name: /Projects/ })).toBeNull();
+		expect(screen.getByText("Projects").parentElement?.textContent).toContain("Desktop only");
+		fireEvent.click(button("Example"));
+		expect(composer().value).toBe("/usage");
+		expect(screen.queryByRole("button", { name: "remove attachment" })).toBeNull();
+		expect(screen.queryByRole("dialog")).toBeNull();
+		fireEvent.change(composer(), { target: { value: "/usage $example" } });
+		expect(fireEvent.keyDown(composer(), { key: "Enter" })).toBe(true);
+		fireEvent.click(button("Close reply"));
+		expect(composer().value).toBe("124 draft");
+		fireEvent.click(button("Example"));
+		expect(composer().value).toBe("/usage $example");
+		expect(commands()).toEqual([]);
+		await act(async () => { fireEvent.click(button("send")); });
+		expect(commands()).toEqual([expect.objectContaining({ op: "prompt", text: "/usage $example", inline_ui: true })]);
+		expect(commands()[0]).not.toHaveProperty("expand_skills");
+		expect(commands()[0]).not.toHaveProperty("images");
+		expect(composer().value).toBe("124 draft");
+		expect(button("remove attachment")).toBeTruthy();
+		expect(button(/Reply cards · 1/)).toBeTruthy();
+	});
+
+	it("withholds misleading actions and preferences without dropping sibling prose or charts", async () => {
+		const emit = await openReplies();
+		await emit({ ...replies, inline_ui: overlay([
+			{ offset: 0, payload: { ...actions, items: [{ label: "Example", prompt: "123\u202e456\u202c" }] } },
+			{ offset: overlayText.indexOf("*After*"), payload: bar },
+			{ offset: overlayText.length, payload: { ...preferences, fields: [{ ...preferences.fields[2], default: "x\ud800" }] } },
+		]) });
+		expect(screen.getByText("📈 Before")).toBeTruthy();
+		expect(screen.getByText("After")).toBeTruthy();
+		expect(screen.getByRole("table", { name: "Net change", hidden: true })).toBeTruthy();
+		expect(screen.queryByRole("button", { name: /Example|Review reply|Reply cards/ })).toBeNull();
+		expect(commands()).toEqual([]);
+	});
+
+	it("roves only within a focused radio group and reviews Other as a literal label", async () => {
+		const emit = await openReplies();
+		const card = { ...preferences, fields: [
+			{ ...preferences.fields[0], options: ["Short", "Long", "Other"] }, preferences.fields[1],
+		] };
+		await emit({ ...replies, inline_ui: overlay([{ offset: 0, payload: card }]) });
+		const radios = screen.getAllByRole("radio");
+		const [short, long, other] = radios;
+		const check = (option: HTMLElement) => {
+			expect(document.activeElement).toBe(option);
+			expect(radios.filter(radio => radio.tabIndex === 0)).toEqual([option]);
+			expect(screen.getByRole("radio", { checked: true })).toBe(option);
+		};
+		short.focus();
+		check(short);
+		expect(fireEvent.keyDown(short, { key: "2" })).toBe(true);
+		expect(fireEvent.keyDown(short, { key: "ArrowDown", ctrlKey: true })).toBe(true);
+		check(short);
+		expect(fireEvent.keyDown(short, { key: "ArrowRight" })).toBe(false);
+		check(long);
+		fireEvent.keyDown(long, { key: "ArrowUp" });
+		check(short);
+		fireEvent.keyDown(short, { key: "ArrowLeft" });
+		check(other);
+		fireEvent.keyDown(other, { key: "ArrowDown" });
+		check(short);
+		fireEvent.click(other);
+		fireEvent.click(other);
+		expect(screen.queryByRole("radio", { checked: true })).toBeNull();
+		expect(radios.filter(radio => radio.tabIndex === 0)).toEqual([other]);
+		fireEvent.click(other);
+		const checkbox = screen.getByRole("checkbox", { name: "Design" });
+		checkbox.focus();
+		expect(fireEvent.keyDown(checkbox, { key: "ArrowRight" })).toBe(true);
+		expect(document.activeElement).toBe(checkbox);
+		fireEvent.click(button("Review reply"));
+		expect(composer().value).toBe("Brief:\n- Length: Other\n- Topics: Design");
+		expect(commands()).toEqual([]);
+	});
+
+	it("seeds visible defaults once, keeps edits across disclosure and picker, and sends only reviewed answers", async () => {
+		const emit = await openReplies();
+		const selected = (role: "radio" | "checkbox", name: string) => screen.getByRole(role, { name, checked: true });
+		fireEvent.click(button("Review reply"));
+		expect(composer().readOnly).toBe(true);
+		expect(composer().value).toBe("Brief:\n- Length: Short\n- Topics: Design\n- Notes: A sample");
+		fireEvent.click(button("Close reply"));
+		fireEvent.click(selected("radio", "Short"));
+		fireEvent.click(selected("checkbox", "Design"));
+		fireEvent.click(button(/Notes.*A sample/));
+		expect(document.activeElement).toBe(composer());
+		fireEvent.change(composer(), { target: { value: "" } });
+		fireEvent.keyDown(composer(), { key: "Escape" });
+		expect(document.activeElement).toBe(composer()); // An intentional handoff.
+		fireEvent.click(button("Brief"));
+		await emit({ ...replies, version: 2 });
+		fireEvent.click(button(/Reply cards · 2/));
+		const sheet = within(screen.getByRole("dialog"));
+		expect((sheet.getByRole("button", { name: "Review reply" }) as HTMLButtonElement).disabled).toBe(true);
+		fireEvent.click(sheet.getByRole("radio", { name: "Long", checked: false }));
+		fireEvent.click(sheet.getByRole("checkbox", { name: "Research", checked: false }));
+		fireEvent.click(sheet.getByRole("checkbox", { name: "Design", checked: false }));
+		fireEvent.click(sheet.getByRole("button", { name: /Notes.*optional/ }));
+		expect(composer().value).toBe("");
+		fireEvent.change(composer(), { target: { value: "  More detail  " } });
+		expect((button("send") as HTMLButtonElement).disabled).toBe(true);
+		fireEvent.click(button("Review reply"));
+		const expected = "Brief:\n- Length: Long\n- Topics: Research, Design\n- Notes: More detail";
+		expect(composer().value).toBe(expected);
+		expect(commands()).toEqual([]);
+		await act(async () => { fireEvent.click(button("send")); });
+		expect(commands()).toEqual([expect.objectContaining({ op: "prompt", text: expected })]);
+	});
+
+	it.each(["approval", "ask", "queued ask", "withdrawal", "replacement", "disconnect"])("releases a focused reply on %s before more typing and Return", async reason => {
+		const emit = await openReplies();
+		await attachImage();
+		const draft = composer();
+		fireEvent.change(draft, { target: { value: "ordinary draft 42" } });
+		fireEvent.click(button(reason === "approval" || reason === "disconnect" ? "Example" : /Notes.*A sample/));
+		const editor = composer();
+		editor.focus();
+		fireEvent.change(editor, { target: { value: "editing this" } });
+		expect(document.activeElement).toBe(editor);
+		if (reason === "disconnect") {
+			await act(async () => {
+				Stream.instances.find(({ url }) => url.startsWith(path))!.fail();
+				// A failed leg isn't yet a disconnect. Leave the retry without
+				// a snapshot through the store's 2.5 s outage grace, then paint.
+				await vi.advanceTimersByTimeAsync(2500);
+				await settleStream();
+			});
+			expect((button("Example") as HTMLButtonElement).disabled).toBe(true);
+		} else if (reason === "withdrawal") {
+			await emit(projection);
+		} else if (reason === "replacement") {
+			await emit({ ...replies, version: 2 });
+			expect(document.activeElement).toBe(editor); // Same key survives a repaint.
+			expect(editor.value).toBe("editing this");
+			await emit({ ...replies, version: 3, inline_ui: overlay([
+				{ offset: 0, payload: actions }, { offset: 0, payload: { ...preferences, title: "Another brief" } },
+			]) });
+		} else if (reason === "queued ask") {
+			await emit({ ...replies, asks: [{
+				ask_id: "ask-1", created_at: 1, expires_at: Date.now() / 1000 + 900, timeout_s: 900,
+				urgent: false, status: "open", delivered: false,
+				questions: [{ id: "q1", question: "Which?", options: [], multi: false, secret: false, persist: false }],
+			}] });
+		} else {
+			await emit({ ...replies, pending_count: 1, pending: { request_id: "test", kind: reason, title: "Review",
+				detail: "Demo", options: [], secret: false, question_index: 0, question_total: 1 } });
+		}
+		// Send keystrokes where the browser would, never re-focus the draft.
+		// happy-dom dispatches keydown without inserting printable text itself.
+		const owner = document.activeElement!;
+		if (fireEvent.keyDown(owner, { key: "7" }) && (owner instanceof HTMLTextAreaElement || owner instanceof HTMLInputElement)) {
+			fireEvent.change(owner, { target: { value: `${owner.value}7` } });
+		}
+		await act(async () => { fireEvent.keyDown(document.activeElement!, { key: "Enter" }); });
+		expect(commands()).toEqual([]);
+		expect(owner).toBe(document.body);
+		expect((screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement).value).toBe("ordinary draft 42");
+		expect(button("remove attachment")).toBeTruthy();
+		if (reason === "queued ask") {
+			expect(screen.queryByRole("dialog")).toBeNull();
+			await act(async () => { fireEvent.click(button("1 question waiting")); });
+			/* The title is the bare noun until this opening's read lands; this fixture's aggregate
+			   is empty, so it then says the queue is caught up. */
+			expect(screen.getByRole("dialog", { name: "All caught up" })).toBeTruthy();
+			expect(commands()).toEqual([]);
+		}
+	});
+
+	it("preempts staging for approvals, preserves prior selections, and retracts withdrawn sources", async () => {
+		const emit = await openReplies();
+		fireEvent.change(composer(), { target: { value: "ordinary" } });
+		fireEvent.click(screen.getByRole("radio", { name: "Long" }));
+		fireEvent.click(button("Example"));
+		await emit({ ...replies, pending_count: 1, pending: { request_id: "test", kind: "approval", title: "Review", detail: "Demo", options: [], secret: false, question_index: 0, question_total: 1 } });
+		expect(composer().value).toBe("ordinary");
+		expect((button("Example") as HTMLButtonElement).disabled).toBe(true);
+		expect(screen.queryByRole("button", { name: /Reply cards/ })).toBeNull();
+		await emit(replies);
+		expect(screen.getByRole("radio", { name: "Long", checked: true })).toBeTruthy();
+		fireEvent.click(button("Example"));
+		await emit(projection);
+		expect(composer().value).toBe("ordinary");
+		expect(screen.queryByRole("button", { name: /Reply cards/ })).toBeNull();
+		expect(commands()).toEqual([]);
+	});
 
 	it("renders exact overlay text through SSE and returns to source on a full repaint without it", async () => {
 		const emit = await openSession(`${path}?steer_journal_order=1&inline_ui=1&have=`);

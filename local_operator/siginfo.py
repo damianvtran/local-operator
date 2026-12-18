@@ -28,61 +28,21 @@ alternatives are absent where it matters: on this host (macOS 27.0.1, CPython
 interface that carries a sender, so this module installs one — over the
 handler that already owns the signal, without taking the signal away from it.
 
-WHAT IT DOES, PRECISELY. :func:`arm` saves the action currently installed
-(whatever CPython, asyncio or the caller put there) and installs a
-``SA_SIGINFO`` sensor in its place. When the signal arrives, the sensor:
+WHAT IT DOES. :func:`arm` installs a native SA_SIGINFO wrapper **after**
+the product registers its ordinary handler. The first delivery publishes the
+sender in lock-free storage. Every delivery calls the saved plain C handler
+on the interrupted thread, with the original mask and restart semantics. No
+signal is sent back to the process. CPython sets its pending flag and writes
+its wakeup fd as usual; only later does :func:`take` claim the facts, once.
 
-1. reads ``si_pid``, ``si_uid`` and ``si_code`` out of the ``siginfo_t`` the
-   kernel handed it, and only if ``si_signo`` agrees with the signal being
-   delivered (a wrong offset must degrade to "no facts", never to a wrong
-   pid);
-2. restores the action it saved — one syscall, no Python logic;
-3. re-raises the signal to its own process, so the platform's OWN delivery runs
-   exactly as it would have: CPython's C handler writes its wakeup-fd byte and
-   trips the pending signal, ``asyncio`` wakes, and the Python-level handler the
-   product installed runs on the loop thread, on the same call stack it always
-   did. Measured on this host with a real child process as the signaller
-   (``tests/unit/test_siginfo.py``): the loop callback ran and the captured pid
-   was the child's.
-
-WHY THAT DANCE RATHER THAN THE WORK IN THE HANDLER. A Python callback entered
-from a C signal frame is not async-signal-safe: CPython deliberately defers
-Python-level handlers to a pending call for that reason. So the sensor does as
-little as it can — read six ints, one ``sigaction``, one ``kill`` — and hands
-the signal straight back. SAID PLAINLY: the sensor IS still a Python frame (a
-``ctypes`` callback takes the GIL on whichever thread the kernel chose), so the
-residual risk is a GIL-internals deadlock if the signal lands inside the
-interpreter's own GIL hand-off. That was not reproduced (an 8-thread
-GIL-churning probe completed the sensor 40/40 in review), and the mitigation is
-the bound, not a proof: it runs ONCE per process, on the first delivery.
-
-AFTER THAT FIRST DELIVERY the sensor is spent (it restored the saved action
-before re-raising), so every later delivery takes the ordinary path with no
-ctypes frame. The FIRST delivery is not behaviourally identical to this module
-being absent, and the exact limit matters:
-
-* UNDER AN ASYNCIO LOOP HANDLER (the runtime and the exec worker, the only
-  callers) it is equivalent in the way that counts: CPython's C handler writes
-  its wakeup-fd byte on the re-raised signal, the loop wakes from
-  ``select``/``kqueue`` and runs the callback.
-* UNDER A BARE ``signal.signal`` HANDLER it is NOT guaranteed equivalent. While
-  the sensor runs the signal is masked on the interrupted thread, so the
-  re-raise is delivered to another thread; CPython trips its pending flag there
-  but does not interrupt a main thread parked in a blocking wait. Measured in
-  review: with a CPU-busy thread and the main thread in ``Event.wait(5)`` the
-  handler did not run within 5 s when armed, and ran when plain. The same
-  review measured that ``SA_RESTART`` (set by :func:`arm`) keeps a main thread
-  blocked in ``read``/``recv``/``waitpid`` from taking ``EINTR``, delaying the
-  handler until the call returns. Neither affects an asyncio loop, and both are
-  recorded as deferred rather than papered over.
-
-ONE CAPTURE, ONE CLAIM (:func:`take`). Because the sensor fires once, a repeat
-delivery has no capture of its own — and the capture that DOES exist describes
-only the delivery that made it. Handing it out repeatedly would let a later
-receipt name the first sender for its own signal, which is worse than
-"unavailable": a confidently wrong attribution. So the facts are consumed by the
-first reader and every later receipt says ``no-siginfo`` about itself, which is
-true of that receipt.
+WHY NATIVE EVEN FOR ONE DELIVERY. A ctypes callback runs PyGILState_Ensure
+before the first Python instruction. On 2026-12-16 a SIGTERM interrupted a
+runtime in drop_gil while it held the GIL mutex. The callback waited on the
+very same mutex for over ten hours, freezing even the watchdog. Neither a
+smaller Python callback nor a timeout can fix that. The handler in
+``packaging/macos/siginfo.c`` has no Python dependency; ctypes only loads it
+and makes calls from ordinary Python code. With no usable native library we
+leave the platform action untouched and report no sender.
 
 WHAT IT CAN STILL NOT SAY, and must not pretend to:
 
@@ -107,10 +67,8 @@ incident report, which is worse than today's "unavailable". Armed stays a
 frozenset for that reason — adding Linux is a small, tested change, not a
 rewrite.
 
-stdlib plus ``ctypes`` only, no new dependencies: this is imported from the
-runtime's boot path and from the exec worker, and neither may pay for anything
-heavier. EVERY PUBLIC FUNCTION HERE IS TOTAL — it returns a value or a
-``None``/``False``, and never raises into a boot path or a signal path.
+The shared library is built at install or release time, never at boot.
+Every public function degrades to ``None``/``False`` on failure.
 """
 
 from __future__ import annotations
@@ -119,22 +77,20 @@ import ctypes
 import ctypes.util
 import logging
 import os
-import signal
 import sys
 import threading
+from functools import lru_cache
+from importlib.machinery import EXTENSION_SUFFIXES
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
-#: ``sigaction`` flags (``sys/signal.h``). ``SA_RESETHAND``/``SA_NODEFER`` are
-#: cleared from whatever the saved action had: the first would have the kernel
-#: reset the disposition to ``SIG_DFL`` behind our back (losing the graceful
-#: handler the product installed), the second would let a second signal re-enter
-#: the sensor while it is still running.
-SA_RESTART = 0x0002
+# Darwin sys/signal.h. Only wrap an ordinary persistent one-argument action.
 SA_RESETHAND = 0x0004
 SA_NODEFER = 0x0010
 SA_SIGINFO = 0x0040
+
 
 #: ``signal.SIG_DFL``/``signal.SIG_IGN`` as ``sigaction`` carries them, kept
 #: PRIVATE: a public ``siginfo.SIG_DFL`` would invite callers to reach for this
@@ -185,27 +141,38 @@ class _SigActionDarwin(ctypes.Structure):
 #: armed — :func:`arm` returns ``False`` and the receipt says "unavailable".
 _STRUCTS: dict[str, type[ctypes.Structure]] = {"darwin": _SigActionDarwin}
 
-#: The signature every ``SA_SIGINFO`` handler is called with: signal number,
-#: pointer to the ``siginfo_t``, pointer to the ``ucontext_t`` (unused here —
-#: nothing about a termination signal needs the interrupted machine state).
-_CALLBACK = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
-
-#: Serialises arm/disarm, which run once at boot but may race a unit test.
+# Serialise configuration only. The signal frame never enters Python and
+# retains no references to this dictionary, even across disarm or teardown.
 _LOCK = threading.RLock()
-
-#: Captured facts per signal number, written by the sensor and read by
-#: :func:`take`. A plain dict assignment is atomic under the GIL, which is
-#: what makes a lock unnecessary on the signal path itself.
-_FACTS: dict[int, dict[str, int]] = {}
-
-#: The action saved before arming, per signal. Kept after the sensor fires
-#: because that is what the sensor restores the disposition FROM.
 _SAVED: dict[int, Any] = {}
 
-#: One ctypes callback per armed signal, held here for the lifetime of the
-#: process: a garbage-collected callback would leave the kernel calling freed
-#: memory on the next delivery.
-_CALLBACKS: dict[int, Any] = {}
+
+@lru_cache(maxsize=1)
+def _native() -> ctypes.CDLL | None:
+    """Load only the packaged library, never a system or working-directory name.
+
+    Darwin source builds use setuptools' extension suffix. The universal2
+    release uses plain .so because the sensor does not link a Python ABI.
+    """
+    directory = Path(__file__).resolve().parent
+    for suffix in EXTENSION_SUFFIXES:
+        path = directory / f"_siginfo_native{suffix}"
+        try:
+            if not path.is_file():
+                continue
+            library = ctypes.CDLL(str(path))
+            library.lop_siginfo_prepare.argtypes = [ctypes.c_int, ctypes.c_void_p]
+            library.lop_siginfo_prepare.restype = ctypes.c_int
+            library.lop_siginfo_capture.restype = None
+            library.lop_siginfo_size.argtypes = []
+            library.lop_siginfo_size.restype = ctypes.c_size_t
+            library.lop_siginfo_take.argtypes = [ctypes.c_int, ctypes.c_void_p]
+            library.lop_siginfo_take.restype = ctypes.c_int
+            return library
+        except (AttributeError, OSError):
+            logger.debug("siginfo: native sensor unavailable", exc_info=True)
+    return None
+
 
 #: ``libc``, resolved once. ``None`` means "no ctypes/libc on this host", which
 #: every caller treats as "cannot capture".
@@ -255,15 +222,8 @@ _OFF_VALUES = frozenset({"off", "0", "false", "no"})
 def _disabled_by_env() -> bool:
     """True when ``LOCAL_OPERATOR_SIGINFO_SENSOR`` is off/0/false/no (any case).
 
-    DIAGNOSTIC SWITCH for the macOS runtime-boot SIGSEGV experiment: the crash
-    family is *inferred* (not reproduced) to come from the ctypes ``CFUNCTYPE``
-    callback installed as a raw ``SA_SIGINFO`` handler, and running with the
-    sensor off is the discriminating test. DEFAULT IS UNCHANGED (armed on
-    darwin): unset or any other value leaves the sensor on. Read at CALL time,
-    not import time, so a test or an inheriting child sees the value it was
-    given. Off makes :func:`supported` false, so every caller degrades through
-    the existing "unsupported" path and receipts keep the old ``no-siginfo``
-    wording.
+    Evaluated at call time, before looking up either library. No setting can
+    opt back into entering Python from a signal frame.
     """
     return os.environ.get(SENSOR_ENV, "").strip().lower() in _OFF_VALUES
 
@@ -277,13 +237,22 @@ def supported() -> bool:
     """
     if _disabled_by_env():
         return False
-    return sys.platform in _ARMED_PLATFORMS and _struct_type() is not None and _libc() is not None
+    try:
+        return (
+            sys.platform in _ARMED_PLATFORMS
+            and _struct_type() is not None
+            and _native() is not None
+            and _libc() is not None
+        )
+    except Exception:  # noqa: BLE001 — capture must not be a boot dependency
+        logger.debug("siginfo: sender capture unavailable", exc_info=True)
+        return False
 
 
 def armed(sig: int) -> bool:
-    """Whether a sensor is currently installed for ``sig``. Never raises."""
+    """Whether a sensor was installed for ``sig`` and not disarmed."""
     try:
-        return int(sig) in _CALLBACKS
+        return int(sig) in _SAVED
     except Exception:  # noqa: BLE001
         return False
 
@@ -330,102 +299,29 @@ def take(sig: int) -> dict[str, int] | None:
 
     THE CALLER MUST READ ``pid == 0`` AS "NO SENDER", not as process zero.
 
-    WHY IT TAKES RATHER THAN READS, and this is the whole correctness argument
-    for the second and later signal a process receives. The sensor fires once
-    (it restores the platform's action before re-raising), so a repeat delivery
-    is handled with no capture of its own — and if this function kept answering
-    with the FIRST delivery's facts, every later receipt would name the first
-    sender for its own signal. That is a confidently wrong attribution, which is
-    the one outcome worse than "unavailable": a repeat sweep would look like it
-    came from the same pid even when it did not. So the capture belongs to the
-    delivery that made it, exactly one reader may claim it, and the receipt
-    written for a later signal says ``no-siginfo`` — a true statement about that
-    receipt's own evidence.
-
-    ``dict.pop`` is atomic under the GIL, so the claim needs no lock even though
-    the sensor writes the same mapping from a signal frame.
+    The native slot is claimed once. Reusing the first sender for a subsequent
+    delivery would be worse than the receipt saying "unavailable".
     """
     try:
-        facts = _FACTS.pop(int(sig), None)
-    except Exception:  # noqa: BLE001
-        return None
-    if not isinstance(facts, dict):
-        return None
-    return dict(facts)
-
-
-def _restore(sig: int) -> None:
-    """Put the saved action back for ``sig``. One syscall; never raises."""
-    saved = _SAVED.get(sig)
-    lib = _libc()
-    if saved is None or lib is None:
-        return
-    try:
-        if lib.sigaction(sig, ctypes.byref(saved), None) != 0:
-            logger.debug("siginfo: restoring sigaction for %s failed", sig)
-    except Exception:  # noqa: BLE001
-        logger.debug("siginfo: restoring sigaction for %s raised", sig, exc_info=True)
-
-
-def _redeliver(sig: int) -> None:
-    """Send ``sig`` to this process again, so the RESTORED action handles it.
-
-    This is the second half of the handoff: after :func:`_restore`, a process
-    delivery runs the platform's own handler exactly as if this module had never
-    intercepted it — CPython writes its wakeup-fd byte, ``asyncio`` wakes, and
-    the loop callback runs on the thread it always ran on.
-
-    Two spellings because losing the signal would leave the process ignoring its
-    shutdown: ``os.kill`` to the pid (what every sender in this incident family
-    used) and ``signal.raise_signal`` as the fallback. Both are legal in a
-    signal context; a failure here is logged nowhere (logging from a signal
-    frame is not safe) and simply leaves the next delivery to the sensor, which
-    is still installed precisely so a retry is possible.
-    """
-    try:
-        os.kill(os.getpid(), sig)
-        return
-    except Exception:  # noqa: BLE001 — try the other spelling
-        pass
-    try:
-        signal.raise_signal(sig)
-    except Exception:  # noqa: BLE001 — see the docstring: the sensor stays armed
-        pass
-
-
-def _handler(expected_signo: int) -> Any:
-    """Build the ``SA_SIGINFO`` sensor for one signal number.
-
-    The body is the entire cost this module adds to a signal delivery, so it is
-    deliberately tiny and has no branch that can raise out of it: capture, then
-    ALWAYS restore and re-raise (``finally``), because a sensor that swallowed a
-    SIGTERM would turn an instrument into a process that ignores its shutdown.
-    """
-
-    def sensor(signo: int, info: int, _ucontext: int) -> None:
-        try:
-            facts = _read(info, expected_signo)
-            if facts is not None and int(signo) not in _FACTS:
-                _FACTS[int(signo)] = facts
-        except Exception:  # noqa: BLE001 — never propagate out of a signal frame
-            pass
-        finally:
-            _restore(int(signo))
-            _redeliver(int(signo))
-
-    return _CALLBACK(sensor)
+        number = int(sig)
+        if number not in _SAVED:
+            return None
+        native = _native()
+        if native is None:
+            return None
+        info = ctypes.create_string_buffer(native.lop_siginfo_size())
+        if native.lop_siginfo_take(number, info):
+            return _read(ctypes.addressof(info), number)
+    except Exception:  # noqa: BLE001 — a diagnostic must not break signal routing
+        logger.debug("siginfo: sender capture failed", exc_info=True)
+    return None
 
 
 def arm(sig: int) -> bool:
-    """Install the one-shot sender sensor for ``sig``. Idempotent; never raises.
+    """Install one-shot sender capture AFTER CPython's handler. Never raises.
 
-    CALL THIS AFTER THE HANDLER THAT SHOULD ACTUALLY HANDLE THE SIGNAL IS IN
-    PLACE. ``signal.signal`` and ``loop.add_signal_handler`` both call
-    ``sigaction`` themselves, so arming first would have the product's own
-    install silently replace the sensor, and :func:`take` would keep answering
-    forever. The saved action is therefore the product's handler, which is
-    exactly what :func:`_restore` puts back before re-raising. Two consequences
-    of that contract, both deliberate:
+    The native wrapper calls the saved one-argument action directly. It must
+    not replace a three-argument handler or change reset or reentrancy rules.
 
     * a ``SIG_DFL``/``SIG_IGN`` action is REFUSED, so "arm after the handler" is
       enforced by the code and not only by this paragraph: a process with no
@@ -445,74 +341,38 @@ def arm(sig: int) -> bool:
     except Exception:  # noqa: BLE001
         return False
     with _LOCK:
-        if number in _CALLBACKS:
+        if number in _SAVED:
             return True
         if not supported():
-            logger.debug(
-                "siginfo: sender capture not supported on %s; receipts stay 'unavailable'",
-                sys.platform,
-            )
-            return False
-        lib = _libc()
-        struct = _struct_type()
-        if lib is None or struct is None:
             return False
         try:
+            lib = _libc()
+            struct = _struct_type()
+            native = _native()
+            if lib is None or struct is None or native is None:
+                return False
             saved = struct()
             if lib.sigaction(number, None, ctypes.byref(saved)) != 0:
                 logger.debug("siginfo: could not read the current action for %s", number)
                 return False
             current = int(saved.handler or 0)
-            if current in (_SIG_DFL, _SIG_IGN):
-                # NOTHING WOULD EVER READ THE CAPTURE. Every receipt path in this
-                # product installs a Python-level handler before arming (that is
-                # what makes the facts readable at all), so a default or ignored
-                # action means the signal ends this process — or is deliberately
-                # ignored — without anybody writing a receipt. Arming there would
-                # put a ctypes handler in a process for no fact, and over SIG_IGN
-                # it would briefly convert a deliberate ignore into an action,
-                # which is a behaviour change this instrument has no business
-                # making.
-                logger.debug(
-                    "siginfo: %s has no Python-level action to read the capture; not arming",
-                    number,
-                )
+            if current in (_SIG_DFL, _SIG_IGN) or int(saved.flags) & (
+                SA_SIGINFO | SA_RESETHAND | SA_NODEFER
+            ):
                 return False
-            callback = _handler(number)
-            flags = (int(saved.flags) | SA_SIGINFO | SA_RESTART) & ~(SA_RESETHAND | SA_NODEFER)
+            # The kernel may call the wrapper before sigaction returns. Both
+            # the native chain and the Python reader must already be ready.
+            if not native.lop_siginfo_prepare(number, current):
+                return False
             sensor = struct(
-                handler=ctypes.cast(callback, ctypes.c_void_p).value,
+                handler=ctypes.cast(native.lop_siginfo_capture, ctypes.c_void_p).value,
                 mask=int(saved.mask),
-                flags=flags,
+                flags=int(saved.flags) | SA_SIGINFO,
             )
-            # PUBLISH BEFORE INSTALLING, NEVER AFTER. The sensor's last act is
-            # ``_restore`` + ``_redeliver``; with no saved action to restore it
-            # re-raises at itself forever (a process spinning at ~91% CPU that
-            # ignores even a sanctioned stop until SIGKILL — measured with 0.2 ms
-            # arrivals). A signal can land the instant ``sigaction`` returns, so
-            # the saved action has to exist BEFORE the sensor can run. The failure
-            # paths below withdraw it again, while the sensor is not live.
             _SAVED[number] = saved
-            _CALLBACKS[number] = callback
             if lib.sigaction(number, ctypes.byref(sensor), None) != 0:
                 _SAVED.pop(number, None)
-                _CALLBACKS.pop(number, None)
-                logger.debug("siginfo: could not install the sensor for %s", number)
                 return False
-            verified = struct()
-            if lib.sigaction(number, None, ctypes.byref(verified)) != 0 or not (
-                int(verified.flags) & SA_SIGINFO
-            ):
-                # The kernel did not take an SA_SIGINFO action: put back whatever
-                # was there rather than leave a handler whose arguments we cannot
-                # trust (a plain sa_handler called with three arguments would read
-                # the siginfo pointer as a ``frame`` object).
-                lib.sigaction(number, ctypes.byref(saved), None)
-                _SAVED.pop(number, None)
-                _CALLBACKS.pop(number, None)
-                return False
-            _FACTS.pop(number, None)
-            logger.debug("siginfo: sender sensor armed for signal %s", number)
             return True
         except Exception:  # noqa: BLE001 — arming must never fail a boot
             logger.debug("siginfo: arming the sender sensor failed", exc_info=True)
@@ -520,31 +380,25 @@ def arm(sig: int) -> bool:
 
 
 def disarm(sig: int) -> bool:
-    """Remove the sensor for ``sig`` and forget what it captured. Never raises.
-
-    For tests and for a caller that wants the platform's action back verbatim
-    before this module is reloaded; production paths arm once and leave it. A
-    sensor that has already fired is a no-op here (the disposition is the saved
-    one again), which is why the forget step is unconditional.
-    """
+    """Remove our wrapper, never overwrite an action installed after us."""
     try:
         number = int(sig)
+        with _LOCK:
+            saved = _SAVED.get(number)
+            if saved is None:
+                return False
+            lib = _libc()
+            native = _native()
+            if lib is None or native is None:
+                return False
+            current = type(saved)()
+            if lib.sigaction(number, None, ctypes.byref(current)) != 0:
+                return False
+            if current.handler == ctypes.cast(native.lop_siginfo_capture, ctypes.c_void_p).value:
+                if lib.sigaction(number, ctypes.byref(saved), None) != 0:
+                    return False
+            _SAVED.pop(number, None)
+            return True
     except Exception:  # noqa: BLE001
+        logger.debug("siginfo: disarming failed", exc_info=True)
         return False
-    with _LOCK:
-        # RESTORE FIRST, FORGET AFTER — the mirror of :func:`arm`'s publish-before-
-        # install. While the sensor is the live action its saved action must stay
-        # published: forgetting first opens a window in which a delivery runs the
-        # sensor with nothing to restore and re-raises at itself forever.
-        saved = _SAVED.get(number)
-        lib = _libc()
-        restored = False
-        if saved is not None and lib is not None:
-            try:
-                restored = lib.sigaction(number, ctypes.byref(saved), None) == 0
-            except Exception:  # noqa: BLE001
-                logger.debug("siginfo: disarming raised", exc_info=True)
-        _CALLBACKS.pop(number, None)
-        _SAVED.pop(number, None)
-        _FACTS.pop(number, None)
-        return restored

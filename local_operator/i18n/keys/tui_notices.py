@@ -93,6 +93,18 @@ def output_limit_tool_call() -> Msg:
     return Msg("tui.notices.output_limit_tool_call", {})
 
 
+def plugin_oauth_not_completed() -> Msg:
+    return Msg("tui.notices.plugin_oauth_not_completed", {})
+
+
+def plugin_oauth_waiting_desktop(*, provider: str) -> Msg:
+    return Msg("tui.notices.plugin_oauth_waiting_desktop", {"provider": provider})
+
+
+def plugin_oauth_waiting_tui(*, provider: str) -> Msg:
+    return Msg("tui.notices.plugin_oauth_waiting_tui", {"provider": provider})
+
+
 def reasoning_echo_filled() -> Msg:
     return Msg("tui.notices.reasoning_echo_filled", {})
 

@@ -50,6 +50,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shutil
 import sqlite3
 import threading
 import time
@@ -78,13 +79,14 @@ from local_operator.paths import config_dir
 
 logger = logging.getLogger("local_operator.analytics.store")
 
-#: Default retention: keep 90 days of per-call rows. Long enough to see trends
-#: ("where did usage go this month"), short enough to bound the file. Pruning
-#: runs opportunistically on write, not on a timer.
-DEFAULT_RETENTION_DAYS = 90
+#: Default retention: keep 30 days of per-call rows. Covers the 7d/30d
+#: detailed windows while keeping raw-ledger disk footprint bounded; long-term
+#: history lives in ``usage_daily`` (365 days) and ``usage_monthly`` (120
+#: months). Pruning runs on the elected hourly maintenance sweep.
+DEFAULT_RETENTION_DAYS = 30
 
 #: Retention for the calendar ROLLUP tables, independent of the raw ledger's
-#: 90-day window. The rollups exist precisely so history survives the ledger's
+#: 30-day window. The rollups exist precisely so history survives the ledger's
 #: prune: a daily bar can look back a full year and a monthly bar much further,
 #: without keeping a year of per-call rows on disk. Daily is capped at the most
 #: recent 365 DISTINCT days (many more physical rows, since each day holds one
@@ -92,6 +94,19 @@ DEFAULT_RETENTION_DAYS = 90
 #: (10-year) safety cap so a decade-old machine cannot grow it without limit.
 DAILY_ROLLUP_RETENTION_DAYS = 365
 MONTHLY_ROLLUP_RETENTION_MONTHS = 120
+
+#: Space reclamation bounds enforced by :meth:`AnalyticsStore.prune`:
+#:
+#: * ``_INCREMENTAL_VACUUM_PAGES`` caps each steady-state incremental pass at
+#:   16 MiB (4096 × 4 KiB pages) so freeing pages never stalls the writer.
+#: * One-shot ``VACUUM`` runs only when the database is not yet in
+#:   ``auto_vacuum=INCREMENTAL`` (mode 2) or when dead freelist pages exceed
+#:   both 64 MiB and 25% of the file, and ONLY when free disk headroom covers
+#:   at least ``max(2 * estimated_compacted_bytes, 1 GiB)``.
+_INCREMENTAL_VACUUM_PAGES = 4096
+_FULL_VACUUM_MIN_FREELIST_BYTES = 64 * 1024 * 1024
+_FULL_VACUUM_MIN_FREELIST_RATIO = 0.25
+_FULL_VACUUM_MIN_FREE_DISK_BYTES = 1024 * 1024 * 1024
 
 #: Bounded retry for a write that loses the lock race past ``busy_timeout``.
 #: Runs on the background writer thread, so waiting a moment is free to the
@@ -1724,15 +1739,30 @@ class AnalyticsStore:
             # 0600 BEFORE sqlite opens it (same rule as auth.db / usage_cache):
             # per-call rows carry session ids and model identifiers, and the
             # connect-then-chmod pattern leaves a world-readable window.
-            if not self._db_path.exists():
+            is_new_db = not self._db_path.exists()
+            if is_new_db:
                 fd = os.open(self._db_path, os.O_CREAT | os.O_WRONLY, 0o600)
                 os.close(fd)
+            else:
+                try:
+                    is_new_db = self._db_path.stat().st_size == 0
+                except OSError:
+                    is_new_db = False
             conn = sqlite3.connect(str(self._db_path), timeout=5.0)
             # busy_timeout FIRST: it arms SQLite's busy handler for everything
             # that follows, including the schema script below. It is set before
             # the journal-mode switch rather than after it because the switch is
             # the single most lock-contended statement here (see ``_set_wal``).
             conn.execute("PRAGMA busy_timeout=%d" % _BUSY_TIMEOUT_MS)
+            if is_new_db:
+                # Set INCREMENTAL auto_vacuum BEFORE page 1 / tables are written
+                # so brand-new databases can reclaim deleted rows without a
+                # full-file VACUUM. Existing databases convert once during
+                # ``prune()`` under the disk-headroom guard.
+                try:
+                    conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+                except sqlite3.OperationalError:
+                    logger.debug("analytics: could not set auto_vacuum=INCREMENTAL", exc_info=True)
             self._set_wal(conn)
             conn.execute("PRAGMA synchronous=NORMAL")
             # The retained-WAL bound, on EVERY connection rather than only on the
@@ -2851,7 +2881,76 @@ class AnalyticsStore:
             conn.commit()
         except Exception:  # noqa: BLE001 — a rollup prune failure is non-fatal
             logger.debug("analytics: rollup prune failed", exc_info=True)
+        self._reclaim_freelist(conn)
         return removed
+
+    def _reclaim_freelist(self, conn: sqlite3.Connection) -> str:
+        """Return freed SQLite pages to the OS after a prune, safely.
+
+        A brand-new database runs in ``auto_vacuum=INCREMENTAL`` (mode 2) and
+        reclaims up to :data:`_INCREMENTAL_VACUUM_PAGES` per sweep without
+        copying the whole file. A legacy database (mode != 2) or one whose
+        freelist grew past both :data:`_FULL_VACUUM_MIN_FREELIST_BYTES` and
+        :data:`_FULL_VACUUM_MIN_FREELIST_RATIO` converts/compacts once via
+        ``PRAGMA auto_vacuum=INCREMENTAL; VACUUM`` — ONLY when the filesystem
+        has at least ``max(2 * estimated_compacted_bytes, 1 GiB)`` free.
+        """
+        try:
+            av_row = conn.execute("PRAGMA auto_vacuum").fetchone()
+            pc_row = conn.execute("PRAGMA page_count").fetchone()
+            fl_row = conn.execute("PRAGMA freelist_count").fetchone()
+            ps_row = conn.execute("PRAGMA page_size").fetchone()
+        except Exception:  # noqa: BLE001 — space reclaim is best-effort
+            logger.debug("analytics: could not inspect freelist pragmas", exc_info=True)
+            return "error"
+        if av_row is None or pc_row is None or fl_row is None or ps_row is None:
+            return "noop"
+        auto_vacuum = int(av_row[0])
+        page_count = int(pc_row[0])
+        freelist_count = int(fl_row[0])
+        page_size = int(ps_row[0])
+        if page_count <= 0 or page_size <= 0:
+            return "noop"
+
+        freelist_bytes = freelist_count * page_size
+        freelist_ratio = freelist_count / page_count
+        needs_full_vacuum = (auto_vacuum != 2) or (
+            freelist_bytes > _FULL_VACUUM_MIN_FREELIST_BYTES
+            and freelist_ratio > _FULL_VACUUM_MIN_FREELIST_RATIO
+        )
+        if needs_full_vacuum:
+            estimated_compacted = max(0, (page_count - freelist_count) * page_size)
+            required_free = max(2 * estimated_compacted, _FULL_VACUUM_MIN_FREE_DISK_BYTES)
+            try:
+                free_bytes = shutil.disk_usage(self._db_path.parent).free
+            except OSError:
+                free_bytes = 0
+            if free_bytes >= required_free:
+                try:
+                    conn.commit()
+                    conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+                    conn.execute("VACUUM")
+                    return "vacuum"
+                except Exception:  # noqa: BLE001 — busy or I/O error; retry next sweep
+                    logger.debug("analytics: full VACUUM skipped/failed", exc_info=True)
+                    return "error"
+            logger.debug(
+                "analytics: skipping VACUUM due to low free disk (%d < %d bytes)",
+                free_bytes,
+                required_free,
+            )
+
+        if auto_vacuum == 2 and freelist_count > 0:
+            try:
+                # SQLite's ``PRAGMA incremental_vacuum(N)`` yields one row per
+                # reclaimed page; without ``fetchall()`` it steps only 1 page!
+                conn.execute(f"PRAGMA incremental_vacuum({_INCREMENTAL_VACUUM_PAGES})").fetchall()
+                conn.commit()
+                return "incremental_vacuum"
+            except Exception:  # noqa: BLE001 — non-fatal; retry next sweep
+                logger.debug("analytics: incremental_vacuum failed", exc_info=True)
+                return "error"
+        return "noop"
 
     def bound_wal(self) -> bool:
         """Fold the WAL back into the database, then bound the file. Owned sweeps only.

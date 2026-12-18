@@ -1,0 +1,64 @@
+{
+  "schema": 1,
+  "locale": "zh-CN",
+  "namespace": "wire.music_upload",
+  "history_sha256": "720b12c712302c8a1b40c75b8eab735809c1c61875fb042964c5899d27bd3a98",
+  "entries": [
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.music_upload",
+      "source_sha256": "693b9e44f8ad56a7feb1f76e2b86d29647f94abcd3a091168a7823102be86d4d",
+      "context_sha256": "3a927d98954c458aeae3fc7b1b0e2526fc4de950464c0d94b6ad2152b7b1e238",
+      "target_sha256": "3a2661e03b05b82544e7c40cd9fbea2de42990e1040f8d3ea7a2a8d7ca3b1e65",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "ffb9513ab8b8",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "fallback": "None reported in delegation"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "278fc31a19b6",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "fallback": "None observed",
+        "result": "passed",
+        "findings": 0,
+        "independent_from_translator": true,
+        "scope": "Both upload keys: personal rights affirmation, Radient route, ElevenLabs storage and copyright review, full upload fee, half on copyright rejection, separate generation fee, no send or charge without approval."
+      },
+      "status": "passed",
+      "note": "Primary independent audit. i18n/audits/evidence/zh-CN/wire.music_upload/278fc31a19b6-zh-CN/record.json",
+      "evidence_sha256": "9b3f9cc1936ba4cc763faaa0f63465934ab6d43f190a478dbed6f8dba4bda0c1"
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.music_upload",
+      "source_sha256": "693b9e44f8ad56a7feb1f76e2b86d29647f94abcd3a091168a7823102be86d4d",
+      "context_sha256": "3a927d98954c458aeae3fc7b1b0e2526fc4de950464c0d94b6ad2152b7b1e238",
+      "target_sha256": "3a2661e03b05b82544e7c40cd9fbea2de42990e1040f8d3ea7a2a8d7ca3b1e65",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "ffb9513ab8b8",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "fallback": "None reported in delegation"
+      },
+      "auditor": {
+        "agent": "reviewer",
+        "session": "6730b9e15aff",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "fallback": "None observed per reviewer",
+        "result": "passed",
+        "findings": 0,
+        "independent_from_translator": true,
+        "scope": "Independent second review: both consent and no-send keys; rights, routing, storage, rejection, pricing, denial, RTL and interpolation."
+      },
+      "status": "passed",
+      "note": "Secondary independent audit. i18n/audits/evidence/zh-CN/wire.music_upload/6730b9e15aff-zh-CN/record.json; source only: EN-C1, EN-C2 deferred.",
+      "evidence_sha256": "b79c5907b030e07a26e995cd6ef21ee9a8a9ca1dec58af61abd6cf6d1bf4e529"
+    }
+  ]
+}

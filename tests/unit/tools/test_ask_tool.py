@@ -182,6 +182,36 @@ def test_ask_states_that_requested_work_is_already_authorized() -> None:
     assert "Do not stop to confirm what was already asked for" in head
 
 
+def test_ask_schema_fields_carry_point_of_call_autonomy_brakes() -> None:
+    """Point-of-call brakes live directly on the schema fields read at the
+    moment an ``ask`` call is constructed, without changing the wire property
+    set."""
+
+    async def hook(questions: list[AskQuestion]) -> dict[str, list[str]] | None:
+        return None
+
+    tool = _tools(_context(hook))["ask"]
+    assert "passive clicks" in tool.description
+    assert set(tool.parameters.get("properties", {}).keys()) == {
+        "i",
+        "questions",
+        "timeout",
+        "relay",
+        "browser_handoff",
+    }
+
+    ask_props = builtin.AskParams.model_json_schema()["properties"]
+    assert "already-open tab" in ask_props["browser_handoff"]["description"]
+
+    q_props = AskQuestion.model_json_schema()["properties"]
+    assert "plain-language" in q_props["question"]["description"]
+    assert "no jargon" in q_props["question"]["description"]
+    assert "reversible, act — don't ask" in q_props["recommended"]["description"]
+    assert "ONLY when you cannot run/launch it yourself" in q_props["command"]["description"]
+    assert "Include cd" in q_props["command"]["description"]
+    assert "check `secret` store first" in q_props["secret"]["description"]
+
+
 # --- schema validation ------------------------------------------------------
 
 

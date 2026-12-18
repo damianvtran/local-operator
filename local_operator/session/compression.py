@@ -185,21 +185,24 @@ also keeps the import graph from growing an edge cycle through ``retention``.
 
 from __future__ import annotations
 
+import bisect
 import gzip
 import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import stat as _stat
+import struct
 import tempfile
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Iterator
+from typing import Any, BinaryIO, Callable, Iterable, Iterator, Mapping
 
 try:  # PEP 784 — Python 3.14+. The only codec import that may be absent.
     # The 3.12/3.13 typeshed the repo type-checks against has no ``compression.zstd``
@@ -254,6 +257,7 @@ __all__ = [
     "CACHE_MAX_ENTRIES",
     "COMPRESSION_LOG_NAME",
     "COMPRESSION_PATH",
+    "COOLDOWN_SIDECAR_NAME",
     "CompressionPolicy",
     "CompressionResult",
     "DEFAULT_AFTER_DAYS",
@@ -265,18 +269,24 @@ __all__ = [
     "MIN_AFTER_DAYS",
     "Outcome",
     "PLAIN_FILENAME",
+    "POST_RESTORE_COOLDOWN_S",
     "PREVIEW_SIDECAR_NAME",
     "PREVIEW_TAIL_BYTES",
     "QUARANTINE_NAME",
+    "SEEKABLE_FRAME_TARGET_BYTES",
+    "SeekableTranscriptFile",
     "WRITER_LOCK_WAIT_S",
     "WRITER_WAIT_POLL_S",
     "acquire_writer",
     "archive_path",
     "available_codec",
+    "compact_bloated_rosters",
     "compress_from_config",
     "compress_session",
     "has_transcript",
     "iter_lines",
+    "live_policy_provider",
+    "open_seekable_transcript",
     "plain_path",
     "policy_from_config",
     "read_head",
@@ -288,6 +298,7 @@ __all__ = [
     "transcript_state",
     "restore_for_write",
     "run_compression",
+    "run_compression_sweeps",
     "transcript_for_read",
     "transcript_source",
     "unreadable_archive_error",
@@ -405,13 +416,51 @@ LAST_COMPRESSION_NAME = "last-compression.json"
 COMPRESSION_PATH: tuple[str, ...] = ("session", "compression")
 
 DEFAULT_ENABLED = True
-DEFAULT_AFTER_DAYS = 30
+DEFAULT_AFTER_DAYS = 1
 MIN_AFTER_DAYS = 1
 MAX_AFTER_DAYS = 3650
 
-#: Codec levels. See the module docstring's measured table.
-ZSTD_LEVEL = 3
+#: Codec levels. Zstd uses level 6 with 512 KiB line-aligned seekable frames
+#: (checksum_flag=1); gzip remains the Python <3.14 fallback at level 6.
+ZSTD_LEVEL = 6
 GZIP_LEVEL = 6
+
+#: Standard Zstd Seekable Format framing & reader constants.
+#: Line-aligned frames targeting 512 KiB uncompressed allow O(1) tail/page reads
+#: decoding 1-2 frames (< 2 ms) without materializing into ``cache/decompressed/``,
+#: while remaining 100% standard concatenated zstd (libzstd skips 0x184D2A5E frames).
+SEEKABLE_FRAME_TARGET_BYTES = 512 * 1024
+_SEEKABLE_SKIPPABLE_MAGIC = 0x184D2A5E
+_SEEKABLE_FOOTER_MAGIC = 0x8F92EAB1
+_SEEKABLE_DESCRIPTOR = 0x00
+_SEEKABLE_FOOTER_SIZE = 9
+_SEEKABLE_MAX_U32 = 0xFFFFFFFF
+_SEEKABLE_LRU_FRAMES = 4
+
+#: Bookkeeping sidecar stamped on ``restore_for_write`` so a zero-turn wake of a
+#: compressed session cannot bounce compress->wake->compress within 24h. Registered
+#: in ``retention._SIDECAR_NAMES`` so it never moves the session activity clock.
+COOLDOWN_SIDECAR_NAME = ".compression-cooldown"
+POST_RESTORE_COOLDOWN_S = 86400.0
+
+#: Strict pattern for regular proof files inside ``<session>/.file-provenance/``
+#: that become offset-invalid once pre-compression folding rewrites the journal.
+#: Preserves ``meta.json`` and ``.file-provenance.initialized.json`` strictly.
+_PROVENANCE_PROOF_RE = re.compile(r"[0-9a-f]{32}\.json")
+
+#: Periodic hourly compression sweep coordination (mirroring ``delegated_retention``).
+SWEEP_LOCK_NAME = ".compression-sweep.lock"
+SWEEP_STATE_NAME = ".compression-sweep-state.json"
+STEADY_SWEEP_S = 3600.0
+FRESH_SWEEP_S = 900.0
+DRAIN_RESUME_S = 5.0
+LOCK_BUSY_RETRY_S = 30.0
+SWEEP_BUDGET_S = 30.0
+
+#: Bounded maintenance pass parameters for compacting bloated ``subagent-roster.v1.json`` files.
+ROSTER_COMPACT_MIN_BYTES = 64 * 1024
+ROSTER_COMPACT_BUDGET_S = 5.0
+ROSTER_COMPACT_MAX_FILES = 200
 
 #: The startup pass's wall-clock budget. The store maintenance sequence runs
 #: after the first frame and must not hold a launch hostage: this pass stops
@@ -426,8 +475,8 @@ CHUNK = 1024 * 1024
 
 #: The decompressed cache's bounds (bytes of decompressed transcript, entries).
 #: A cache that outgrows either is trimmed least-recently-used first.
-CACHE_MAX_BYTES = 256 * 1024 * 1024
-CACHE_MAX_ENTRIES = 64
+CACHE_MAX_BYTES = 128 * 1024 * 1024
+CACHE_MAX_ENTRIES = 16
 
 #: Free space that must remain on the cache's volume after materialising an
 #: archive into it. Under that, the archive is restored in place instead (which
@@ -696,6 +745,381 @@ def read_head(directory: Path, limit: int) -> bytes:
         raise ArchiveCorrupt(f"{Path(directory).name}: {exc}") from exc
 
 
+# ---------------------------------------------------------------------------
+# Seekable Multi-Frame Zstd reader (zero-materialization random/tail access)
+# ---------------------------------------------------------------------------
+
+
+def _parse_seek_table(fh: BinaryIO) -> tuple[list[int], list[int], int] | None:
+    """Parse a standard Zstd Seekable Format skippable frame at EOF.
+
+    Returns ``(comp_offsets, decomp_offsets, total_decomp_size)`` prefix-sum
+    arrays of length ``num_frames + 1``, or ``None`` if the file is not a valid
+    seekable archive (legacy single-frame ``.zst`` or corrupt footer).
+    """
+    try:
+        fh.seek(0, os.SEEK_END)
+        file_size = fh.tell()
+        if file_size < 8 + _SEEKABLE_FOOTER_SIZE:
+            return None
+        fh.seek(file_size - _SEEKABLE_FOOTER_SIZE)
+        footer = fh.read(_SEEKABLE_FOOTER_SIZE)
+        if len(footer) != _SEEKABLE_FOOTER_SIZE:
+            return None
+        num_frames, descriptor, seek_magic = struct.unpack("<IBI", footer)
+        if seek_magic != _SEEKABLE_FOOTER_MAGIC:
+            return None
+        # Bit 7 is checksum_flag (entry size 12 vs 8); reserved bits 0..6 must be 0.
+        if descriptor & 0x7F:
+            return None
+        has_entry_checksum = bool(descriptor & 0x80)
+        entry_size = 12 if has_entry_checksum else 8
+        expected_payload = num_frames * entry_size + _SEEKABLE_FOOTER_SIZE
+        if expected_payload > _SEEKABLE_MAX_U32:
+            return None
+        skippable_total = 8 + expected_payload
+        if skippable_total > file_size:
+            return None
+        table_start = file_size - skippable_total
+        fh.seek(table_start)
+        header = fh.read(8)
+        if len(header) != 8:
+            return None
+        skip_magic, skip_payload = struct.unpack("<II", header)
+        if skip_magic != _SEEKABLE_SKIPPABLE_MAGIC or skip_payload != expected_payload:
+            return None
+        table_bytes = fh.read(num_frames * entry_size)
+        if len(table_bytes) != num_frames * entry_size:
+            return None
+    except OSError:
+        return None
+
+    comp_offsets: list[int] = [0]
+    decomp_offsets: list[int] = [0]
+    comp_pos = 0
+    decomp_pos = 0
+    fmt = "<III" if has_entry_checksum else "<II"
+    for entry in struct.iter_unpack(fmt, table_bytes):
+        comp_size = entry[0]
+        decomp_size = entry[1]
+        if comp_size <= 0:
+            return None
+        comp_pos += comp_size
+        decomp_pos += decomp_size
+        comp_offsets.append(comp_pos)
+        decomp_offsets.append(decomp_pos)
+    # Every byte before the skippable seek table must be accounted for exactly.
+    if comp_pos != table_start:
+        return None
+    return comp_offsets, decomp_offsets, decomp_pos
+
+
+class SeekableTranscriptFile:
+    """Read-only binary file-like object over a standard Seekable Zstd archive.
+
+    Decodes only the touched 512 KiB frames on demand with a bounded 4-frame LRU
+    cache (~2-4 MiB max RAM) and ZERO writes to ``cache/decompressed/``.
+    Supports ``read``, ``readline``, ``seek`` (``SEEK_SET``/``SEEK_CUR``/``SEEK_END``),
+    ``tell``, ``fileno`` (underlying archive FD for generation proofs), ``close``,
+    and the context-manager protocol.
+    """
+
+    def __init__(
+        self,
+        path: Path | str,
+        *,
+        max_cache_frames: int = _SEEKABLE_LRU_FRAMES,
+        _fh: BinaryIO | None = None,
+        _parsed: tuple[list[int], list[int], int] | None = None,
+    ) -> None:
+        if _zstd_decoder is None:
+            if _fh is not None:
+                _fh.close()
+            raise ArchiveUnavailable(
+                "transcript archive uses zstd, which this Python build cannot decode"
+            )
+        self._path = Path(path)
+        self._max_cache_frames = max(1, int(max_cache_frames))
+        self._closed = False
+        self._pos = 0
+        self._cache: OrderedDict[int, bytes] = OrderedDict()
+        if _fh is not None and _parsed is not None:
+            self._fh: BinaryIO = _fh
+            self._comp_offsets, self._decomp_offsets, self._size = _parsed
+            return
+        try:
+            fh = self._path.open("rb")
+        except OSError as exc:
+            raise ArchiveCorrupt(f"{self._path.name}: {exc}") from exc
+        parsed = _parse_seek_table(fh)
+        if parsed is None:
+            fh.close()
+            raise ArchiveCorrupt(f"{self._path.name}: missing or corrupt seek table")
+        self._fh = fh
+        self._comp_offsets, self._decomp_offsets, self._size = parsed
+
+    @classmethod
+    def try_open(
+        cls,
+        path: Path | str,
+        *,
+        max_cache_frames: int = _SEEKABLE_LRU_FRAMES,
+    ) -> tuple["SeekableTranscriptFile", os.stat_result] | None:
+        """Open ``path`` as a seekable zstd archive, or return ``None`` if non-seekable.
+
+        Raises :class:`ArchiveUnavailable` when this Python build has no zstd
+        decoder at all; returns ``None`` for legacy single-frame ``.zst`` files or
+        corrupt seek footers so callers fall back cleanly to streaming / cache.
+        """
+        if _zstd_decoder is None:
+            raise ArchiveUnavailable(
+                "transcript archive uses zstd, which this Python build cannot decode"
+            )
+        archive = Path(path)
+        try:
+            fh = archive.open("rb")
+        except OSError:
+            return None
+        try:
+            st = os.fstat(fh.fileno())
+            parsed = _parse_seek_table(fh)
+        except OSError:
+            fh.close()
+            return None
+        if parsed is None:
+            fh.close()
+            return None
+        return (
+            cls(archive, max_cache_frames=max_cache_frames, _fh=fh, _parsed=parsed),
+            st,
+        )
+
+    @property
+    def logical_size(self) -> int:
+        return self._size
+
+    @property
+    def num_frames(self) -> int:
+        return len(self._comp_offsets) - 1
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def writable(self) -> bool:
+        return False
+
+    def fileno(self) -> int:
+        self._ensure_open()
+        return self._fh.fileno()
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise ValueError("I/O operation on closed file.")
+
+    def _load_frame(self, frame_idx: int) -> bytes:
+        cached = self._cache.get(frame_idx)
+        if cached is not None:
+            self._cache.move_to_end(frame_idx)
+            return cached
+        comp_start = self._comp_offsets[frame_idx]
+        comp_len = self._comp_offsets[frame_idx + 1] - comp_start
+        expected_len = self._decomp_offsets[frame_idx + 1] - self._decomp_offsets[frame_idx]
+        try:
+            self._fh.seek(comp_start)
+            raw = self._fh.read(comp_len)
+        except OSError as exc:
+            raise ArchiveCorrupt(
+                f"{self._path.name}: frame {frame_idx} read failed: {exc}"
+            ) from exc
+        if len(raw) != comp_len:
+            raise ArchiveCorrupt(f"{self._path.name}: frame {frame_idx} truncated")
+        try:
+            decompressor = _zstd_decoder.ZstdDecompressor()
+            decoded = decompressor.decompress(raw)
+        except Exception as exc:  # noqa: BLE001 - decoder-specific error types
+            raise ArchiveCorrupt(
+                f"{self._path.name}: frame {frame_idx} decode failed: {exc}"
+            ) from exc
+        # Reject truncated frames (e.g. a stripped 4-byte XXH64 checksum where
+        # all payload bytes decoded but the frame trailer never completed) and
+        # trailing garbage bytes inside ``comp_len``.
+        if not decompressor.eof or decompressor.unused_data:
+            raise ArchiveCorrupt(
+                f"{self._path.name}: frame {frame_idx} incomplete or trailing data "
+                f"(eof={decompressor.eof}, unused={len(decompressor.unused_data)})"
+            )
+        if len(decoded) != expected_len:
+            raise ArchiveCorrupt(
+                f"{self._path.name}: frame {frame_idx} size mismatch "
+                f"(expected {expected_len}, got {len(decoded)})"
+            )
+        self._cache[frame_idx] = decoded
+        if len(self._cache) > self._max_cache_frames:
+            self._cache.popitem(last=False)
+        return decoded
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        self._ensure_open()
+        if whence == os.SEEK_SET:
+            target = offset
+        elif whence == os.SEEK_CUR:
+            target = self._pos + offset
+        elif whence == os.SEEK_END:
+            target = self._size + offset
+        else:
+            raise ValueError(f"invalid whence ({whence}, should be 0, 1 or 2)")
+        if target < 0:
+            raise ValueError(f"negative seek value {target}")
+        self._pos = target
+        return self._pos
+
+    def tell(self) -> int:
+        self._ensure_open()
+        return self._pos
+
+    def read(self, size: int = -1) -> bytes:
+        self._ensure_open()
+        if size == 0 or self._pos >= self._size:
+            return b""
+        remaining = (
+            self._size - self._pos
+            if (size is None or size < 0)
+            else min(size, self._size - self._pos)
+        )
+        if remaining <= 0:
+            return b""
+        frame_idx = bisect.bisect_right(self._decomp_offsets, self._pos) - 1
+        frame = self._load_frame(frame_idx)
+        offset_in_frame = self._pos - self._decomp_offsets[frame_idx]
+        if offset_in_frame + remaining <= len(frame):
+            self._pos += remaining
+            return frame[offset_in_frame : offset_in_frame + remaining]
+        parts: list[bytes] = []
+        while remaining > 0 and frame_idx < self.num_frames:
+            frame = self._load_frame(frame_idx)
+            offset_in_frame = self._pos - self._decomp_offsets[frame_idx]
+            avail = len(frame) - offset_in_frame
+            if avail > 0:
+                take = min(remaining, avail)
+                parts.append(frame[offset_in_frame : offset_in_frame + take])
+                self._pos += take
+                remaining -= take
+            frame_idx += 1
+        return b"".join(parts)
+
+    def readline(self, size: int = -1) -> bytes:
+        self._ensure_open()
+        if size == 0 or self._pos >= self._size:
+            return b""
+        remaining = (
+            self._size - self._pos
+            if (size is None or size < 0)
+            else min(size, self._size - self._pos)
+        )
+        if remaining <= 0:
+            return b""
+        frame_idx = bisect.bisect_right(self._decomp_offsets, self._pos) - 1
+        parts: list[bytes] = []
+        while remaining > 0 and frame_idx < self.num_frames:
+            frame = self._load_frame(frame_idx)
+            offset_in_frame = self._pos - self._decomp_offsets[frame_idx]
+            avail = len(frame) - offset_in_frame
+            if avail > 0:
+                take = min(remaining, avail)
+                end_in_frame = offset_in_frame + take
+                nl = frame.find(b"\n", offset_in_frame, end_in_frame)
+                if nl != -1:
+                    chunk = frame[offset_in_frame : nl + 1]
+                    self._pos += len(chunk)
+                    if not parts:
+                        return chunk
+                    parts.append(chunk)
+                    return b"".join(parts)
+                chunk = frame[offset_in_frame:end_in_frame]
+                self._pos += len(chunk)
+                remaining -= len(chunk)
+                if remaining == 0 and not parts:
+                    return chunk
+                parts.append(chunk)
+            frame_idx += 1
+        return b"".join(parts)
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._cache.clear()
+            self._fh.close()
+
+    def __enter__(self) -> "SeekableTranscriptFile":
+        self._ensure_open()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
+def open_seekable_transcript(
+    directory: Path | str,
+    *,
+    read_only: bool = False,
+    archive_proof: list["ArchiveReadProof"] | None = None,
+) -> tuple[Any, int, bool] | None:
+    """Open ``directory``'s transcript as a seekable binary handle without materializing.
+
+    Returns ``(handle, logical_size, is_plain)``, or ``None`` when no transcript
+    exists:
+    - Plain ``transcript.jsonl``: opens directly (``is_plain=True``).
+    - Seekable multi-frame ``transcript.jsonl.zst``: opens
+      :class:`SeekableTranscriptFile` directly over the archive FD (ZERO disk
+      writes to ``cache/decompressed/``, ``is_plain=False``), recording an
+      :class:`ArchiveReadProof` tied to that exact FD when requested.
+    - Legacy single-frame ``.zst`` or ``.gz`` (or a corrupt seek footer whose
+      data frames still stream cleanly): falls back to :func:`transcript_for_read`.
+    """
+    directory = Path(directory)
+    plain = plain_path(directory)
+    try:
+        handle = plain.open("rb")
+    except FileNotFoundError:
+        handle = None
+    if handle is not None:
+        try:
+            st = os.fstat(handle.fileno())
+        except OSError:
+            handle.close()
+            raise
+        return handle, st.st_size, True
+
+    archive = archive_path(directory)
+    if archive is None:
+        return None
+    codec = _codec_for(archive)
+    if codec is None:
+        raise ArchiveCorrupt(f"{archive.name}: not a known archive form")
+    if codec == "zstd":
+        opened_seekable = SeekableTranscriptFile.try_open(archive)
+        if opened_seekable is not None:
+            seekable, st = opened_seekable
+            if archive_proof is not None:
+                stamp = journal_file_stamp(st)
+                archive_proof.append(ArchiveReadProof((archive.name, stamp), stamp))
+            return seekable, seekable.logical_size, False
+
+    path = transcript_for_read(directory, read_only=read_only, archive_proof=archive_proof)
+    if path is None:
+        return None
+    handle = path.open("rb")
+    try:
+        st = os.fstat(handle.fileno())
+    except OSError:
+        handle.close()
+        raise
+    return handle, st.st_size, path == plain
+
+
 def read_tail_window(directory: Path, limit: int) -> tuple[bytes, bool]:
     """The last ``limit`` bytes, plus whether the source is LONGER than them.
 
@@ -705,10 +1129,11 @@ def read_tail_window(directory: Path, limit: int) -> tuple[bytes, bool]:
     real and dropping it would lose the oldest entry of the window (review n1).
 
     A PLAIN journal is seeked to ``size - limit``: the read is bounded by the
-    caller's budget and independent of the file's size. Only an archive streams
-    — neither codec offers a seek from the end — so its time stays linear in the
-    archive, and the listing avoids even that through
-    :func:`read_listing_preview`.
+    caller's budget and independent of the file's size. A SEEKABLE ``.zst``
+    archive likewise seeks directly to ``max(0, total - limit)`` and decodes
+    only the final 1-2 frames (< 2 ms) without touching ``cache/decompressed/``.
+    Legacy single-frame ``.zst`` and ``.gz`` archives fall back seamlessly to
+    linear streaming.
     """
     budget = max(0, int(limit))
     if budget == 0:
@@ -726,6 +1151,16 @@ def read_tail_window(directory: Path, limit: int) -> tuple[bytes, bool]:
             # unreadable `read` always answered. Archive failures are
             # ArchiveError and deliberately propagate: they are never "empty".
             return b"", False
+    if codec == "zstd":
+        opened_seekable = SeekableTranscriptFile.try_open(path)
+        if opened_seekable is not None:
+            seekable, _st = opened_seekable
+            with seekable:
+                total = seekable.logical_size
+                truncated = total > budget
+                if truncated:
+                    seekable.seek(total - budget)
+                return seekable.read(budget), truncated
     reader = _open_archive_reader(path, codec)
     tail = bytearray()
     total = 0
@@ -1429,19 +1864,179 @@ def _archive_writer(path: Path, codec: str) -> Iterator[Any]:
         yield handle
 
 
-def _write_compressed(source: Path, tmp: Path, codec: str) -> tuple[str, int]:
-    """Stream ``source`` into ``tmp`` compressed; return (sha256, bytes read)."""
+def _write_seekable_zstd(
+    chunks: Iterator[bytes],
+    tmp: Path,
+    *,
+    zstd_mod: Any | None = None,
+    target_frame_bytes: int = SEEKABLE_FRAME_TARGET_BYTES,
+) -> tuple[str, int, bool]:
+    """Write line-aligned multi-frame Seekable Zstd (L6, checksum_flag=1).
+
+    Returns ``(logical_sha256, logical_size, wrote_seek_table)``.
+    Every frame flushes on the first ``\\n`` once buffered >= ``target_frame_bytes``
+    (single lines > ``target_frame_bytes`` get their own frame), followed by a
+    standard ``0x184D2A5E`` skippable seek table frame with footer magic
+    ``0x8F92EAB1``. If a single gigantic line ever exceeds ``0xFFFFFFFF`` bytes,
+    falls back cleanly to a non-seekable valid zstd stream without failing.
+    """
+    codec_mod: Any = _zstd if zstd_mod is None else zstd_mod
+    if codec_mod is None:  # pragma: no cover - available_codec prevents this
+        raise ArchiveUnavailable("zstd is not available in this Python build")
+    options: dict[int, int] = {
+        int(codec_mod.CompressionParameter.compression_level): ZSTD_LEVEL,
+        int(codec_mod.CompressionParameter.checksum_flag): 1,
+    }
+    compressor: Any = codec_mod.ZstdCompressor(options=options)
+    flush_frame: Any = codec_mod.ZstdCompressor.FLUSH_FRAME
+    flush_continue: Any = getattr(codec_mod.ZstdCompressor, "CONTINUE", 0)
     digest = hashlib.sha256()
     total = 0
-    with source.open("rb") as reader, _archive_writer(tmp, codec) as writer:
-        while True:
-            chunk = reader.read(CHUNK)
+    frames: list[tuple[int, int]] = []
+    fallback_non_seekable = False
+    streaming_giant = False
+    buf = bytearray()
+
+    def _emit_frame(sink: BinaryIO, data: bytes | bytearray) -> None:
+        nonlocal fallback_non_seekable
+        decomp_size = len(data)
+        compressed = compressor.compress(data, flush_frame)
+        sink.write(compressed)
+        comp_size = len(compressed)
+        if comp_size > _SEEKABLE_MAX_U32 or decomp_size > _SEEKABLE_MAX_U32:
+            fallback_non_seekable = True
+        elif not fallback_non_seekable:
+            frames.append((comp_size, decomp_size))
+
+    with tmp.open("wb") as sink:
+        for chunk in chunks:
             if not chunk:
-                break
+                continue
+            digest.update(chunk)
+            total += len(chunk)
+            pos = 0
+            chunk_len = len(chunk)
+            while pos < chunk_len:
+                if streaming_giant:
+                    nl = chunk.find(b"\n", pos)
+                    if nl != -1:
+                        piece = chunk[pos : nl + 1]
+                        sink.write(compressor.compress(piece, flush_frame))
+                        pos = nl + 1
+                        streaming_giant = False
+                    else:
+                        sink.write(compressor.compress(chunk[pos:], flush_continue))
+                        pos = chunk_len
+                    continue
+                if len(buf) < target_frame_bytes:
+                    need = target_frame_bytes - len(buf)
+                    take = min(need, chunk_len - pos)
+                    buf.extend(chunk[pos : pos + take])
+                    pos += take
+                    if len(buf) < target_frame_bytes:
+                        break
+                # Buffered >= target_frame_bytes: flush on newline boundary.
+                if buf and buf[-1] == 0x0A:
+                    _emit_frame(sink, buf)
+                    buf.clear()
+                    continue
+                nl = chunk.find(b"\n", pos)
+                if nl != -1:
+                    buf.extend(chunk[pos : nl + 1])
+                    pos = nl + 1
+                    _emit_frame(sink, buf)
+                    buf.clear()
+                else:
+                    buf.extend(chunk[pos:])
+                    pos = chunk_len
+                    if len(buf) > _SEEKABLE_MAX_U32:  # pragma: no cover - >4 GiB single line
+                        fallback_non_seekable = True
+                        streaming_giant = True
+                        sink.write(compressor.compress(buf, flush_continue))
+                        buf.clear()
+        if streaming_giant:  # pragma: no cover - >4 GiB unterminated line
+            sink.write(compressor.compress(b"", flush_frame))
+        elif buf:
+            _emit_frame(sink, buf)
+            buf.clear()
+        elif total == 0:
+            # Empty input still produces a valid zstd frame + 1-entry seek table.
+            _emit_frame(sink, b"")
+
+        wrote_seek_table = False
+        if not fallback_non_seekable and len(frames) <= _SEEKABLE_MAX_U32:
+            payload_size = len(frames) * 8 + _SEEKABLE_FOOTER_SIZE
+            if payload_size <= _SEEKABLE_MAX_U32:
+                entries = b"".join(struct.pack("<II", cs, ds) for cs, ds in frames)
+                footer = struct.pack(
+                    "<IBI", len(frames), _SEEKABLE_DESCRIPTOR, _SEEKABLE_FOOTER_MAGIC
+                )
+                sink.write(struct.pack("<II", _SEEKABLE_SKIPPABLE_MAGIC, payload_size))
+                sink.write(entries)
+                sink.write(footer)
+                wrote_seek_table = True
+
+    return digest.hexdigest(), total, wrote_seek_table
+
+
+def _verify_seekable_archive(archive: Path, expected_size: int) -> None:
+    """Verify seek-table structure, total logical size, and last-frame random read."""
+    opened = SeekableTranscriptFile.try_open(archive)
+    if opened is None:
+        raise ArchiveCorrupt(f"{archive.name}: seek table missing or invalid after write")
+    seekable, _st = opened
+    with seekable:
+        if seekable.logical_size != expected_size:
+            raise ArchiveCorrupt(
+                f"{archive.name}: seek table size {seekable.logical_size} "
+                f"!= expected {expected_size}"
+            )
+        if expected_size == 0:
+            if seekable.read() != b"":
+                raise ArchiveCorrupt(f"{archive.name}: non-empty read on 0-byte archive")
+        else:
+            probe = min(4096, expected_size)
+            seekable.seek(expected_size - probe)
+            tail = seekable.read(probe)
+            if len(tail) != probe:
+                raise ArchiveCorrupt(
+                    f"{archive.name}: random tail read returned {len(tail)} of {probe} bytes"
+                )
+
+
+def _write_compressed(
+    source: Path,
+    tmp: Path,
+    codec: str,
+    *,
+    line_stream: Iterator[bytes] | None = None,
+) -> tuple[str, int, bool]:
+    """Stream ``source`` (or ``line_stream``) into ``tmp`` compressed.
+
+    Returns ``(logical_sha256, logical_bytes, wrote_seek_table)``.
+    """
+
+    def _raw_chunks() -> Iterator[bytes]:
+        with source.open("rb") as reader:
+            while True:
+                chunk = reader.read(CHUNK)
+                if not chunk:
+                    break
+                yield chunk
+
+    chunks = _raw_chunks() if line_stream is None else line_stream
+    if codec == "zstd":
+        return _write_seekable_zstd(chunks, tmp)
+    digest = hashlib.sha256()
+    total = 0
+    with gzip.GzipFile(os.fspath(tmp), "wb", compresslevel=GZIP_LEVEL) as writer:
+        for chunk in chunks:
+            if not chunk:
+                continue
             digest.update(chunk)
             writer.write(chunk)
             total += len(chunk)
-    return digest.hexdigest(), total
+    return digest.hexdigest(), total, False
 
 
 def _decoded_digest(archive: Path, codec: str) -> tuple[str, int]:
@@ -1943,12 +2538,79 @@ def policy_from_config(config_manager: Any) -> CompressionPolicy:
 # ---------------------------------------------------------------------------
 
 
-def _after_archive(directory: Path, archive: Path, codec: str) -> None:
+def _drop_plain_caches(directory: Path, *, folded: bool = False) -> None:
+    """Drop derived plain-inode caches invalidated by archiving ``directory``.
+
+    Files only via :func:`_unlink_file` (``S_ISREG``-checked); empty directories
+    stay behind intentionally to honor ``test_no_session_deletion.py``. When
+    ``folded=True``, also unlinks offset-invalidated ``<32hex>.json`` proof files
+    inside ``.file-provenance/`` while strictly preserving ``meta.json`` and
+    ``.file-provenance.initialized.json``.
+    """
+    directory = Path(directory)
+    sid = directory.name
+    cache_root = _config_dir_for(directory) / "cache"
+
+    # 1. Transcript prefix binary cache: cache/transcript_prefix/<sid>.prefix.v1.bin
+    _unlink_file(cache_root / "transcript_prefix" / f"{sid}.prefix.v1.bin")
+
+    # 2. Transcript index snapshots/logs: cache/transcript_index/<sid>.*
+    index_dir = cache_root / "transcript_index"
+    prefix = f"{sid}."
+    try:
+        if index_dir.is_dir():
+            with os.scandir(index_dir) as scan:
+                for entry in scan:
+                    if entry.name.startswith(prefix) and entry.is_file(follow_symlinks=False):
+                        _unlink_file(Path(entry.path))
+    except OSError:
+        pass
+
+    # 3. Read-model files inside cache/transcript_index/read-models/<sid>/
+    #    Keep ``.build.lock`` intact so concurrent read-model builders never hit
+    #    an unlink-under-flock inode race (``index_read_model._try_build_flock``).
+    rm_dir = index_dir / "read-models" / sid
+    try:
+        if rm_dir.is_dir() and not rm_dir.is_symlink():
+            with os.scandir(rm_dir) as scan:
+                for entry in scan:
+                    if entry.name == ".build.lock":
+                        continue
+                    if entry.is_file(follow_symlinks=False):
+                        _unlink_file(Path(entry.path))
+    except OSError:
+        pass
+
+    # 4. Cold replay metadata cache: cache/cold_replay/<sid>.json (+ absence sidecar)
+    cold_dir = cache_root / "cold_replay"
+    _unlink_file(cold_dir / f"{sid}.json")
+    _unlink_file(cold_dir / f"{sid}.absence.json")
+
+    # 5. Any expired post-restore cooldown stamp
+    _unlink_file(directory / COOLDOWN_SIDECAR_NAME)
+
+    # 6. Offset-invalidated provenance proof files ONLY when folding rewrote
+    #    the transcript (never for held lossless sessions).
+    if folded:
+        prov_dir = directory / ".file-provenance"
+        try:
+            if prov_dir.is_dir() and not prov_dir.is_symlink():
+                with os.scandir(prov_dir) as scan:
+                    for entry in scan:
+                        if _PROVENANCE_PROOF_RE.fullmatch(entry.name) and entry.is_file(
+                            follow_symlinks=False
+                        ):
+                            _unlink_file(Path(entry.path))
+        except OSError:
+            pass
+
+
+def _after_archive(directory: Path, archive: Path, codec: str, *, folded: bool = False) -> None:
     """Post-publish bookkeeping for a session whose transcript is now archived.
 
-    Both steps are ADVISORY. The archive is already verified and published, and
+    All steps are ADVISORY. The archive is already verified and published, and
     the source is about to be removed, so a failure here costs a search entry's
-    freshness or a stale cold-read hint — never data. Hence no exception escapes:
+    freshness or a stale cache — never data. Hence no exception escapes:
     raising would leave a session with a verified archive AND a live source, and
     the pass would count an error that did not lose anything.
     """
@@ -1968,6 +2630,12 @@ def _after_archive(directory: Path, archive: Path, codec: str) -> None:
             _unlink_file(anchor)
     except OSError:  # pragma: no cover - is_file already folds OSError
         pass
+    try:
+        _drop_plain_caches(directory, folded=folded)
+    except Exception as exc:  # noqa: BLE001 — cache cleanup is advisory
+        logger.warning(
+            "transcript compression: cache cleanup failed for %s: %s", directory.name, exc
+        )
 
 
 def _listing_payload(directory: Path) -> dict[str, Any]:
@@ -2151,6 +2819,24 @@ def compress_session(
         _release_lock_fd(lock)
 
 
+def _is_session_held(directory: Path) -> bool:
+    """Whether ``directory`` carries an operator hold (fail-closed -> True).
+
+    Held sessions skip pre-compression structural folding and compress 100%
+    losslessly so restore recovers byte-for-byte identical history.
+    """
+    directory = Path(directory)
+    try:
+        from local_operator.session import cleanup
+        from local_operator.session.retention import SESSIONS_DIRNAME
+
+        if directory.parent.name != SESSIONS_DIRNAME:
+            return False
+        return cleanup.hold_for(directory.parent, directory.name) is not None
+    except Exception:  # noqa: BLE001 - fail closed: unreadable holds compress losslessly
+        return True
+
+
 def _compress_session_locked(directory: Path, codec: str, started: float) -> Outcome:
     def done(status: str, reason: str, *, before: int = 0, after: int = 0) -> Outcome:
         return Outcome(
@@ -2184,6 +2870,23 @@ def _compress_session_locked(directory: Path, codec: str, started: float) -> Out
     # both values exist to spare a reader a decompression.
     listing = _listing_payload(directory)
     _ensure_title_sidecar(directory)
+    lossless = _is_session_held(directory)
+    did_fold = False
+    line_stream: Iterator[bytes] | None = None
+    if not lossless:
+        try:
+            from local_operator.session.transcript import fold_transcript_file_lines
+
+            did_fold, line_stream = fold_transcript_file_lines(source, lossless=False)
+        except Exception as exc:  # noqa: BLE001 - folding failure falls back to lossless
+            logger.warning(
+                "transcript compression: pre-compression fold failed for %s, "
+                "falling back to lossless: %s",
+                directory.name,
+                exc,
+            )
+            did_fold = False
+            line_stream = None
     tmp = directory / f".{PLAIN_FILENAME}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     try:
         _reserve(tmp)
@@ -2195,7 +2898,9 @@ def _compress_session_locked(directory: Path, codec: str, started: float) -> Out
         )
         return done("failed", "cannot create a tmp file")
     try:
-        original_digest, original_size = _write_compressed(source, tmp, codec)
+        original_digest, original_size, is_seekable = _write_compressed(
+            source, tmp, codec, line_stream=line_stream
+        )
     except (OSError, ArchiveError) as exc:
         logger.error("transcript compression: write failed for %s: %s", directory.name, exc)
         _unlink_file(tmp)
@@ -2218,6 +2923,17 @@ def _compress_session_locked(directory: Path, codec: str, started: float) -> Out
         )
         _unlink_file(tmp)
         return done("failed", "verification mismatch")
+    if is_seekable:
+        try:
+            _verify_seekable_archive(tmp, original_size)
+        except ArchiveError as exc:
+            logger.error(
+                "transcript compression: seek-table verification failed for %s: %s",
+                directory.name,
+                exc,
+            )
+            _unlink_file(tmp)
+            return done("failed", "verification failed")
     _fsync_file(tmp)
     # The archive carries the SOURCE's clock: the activity ranking must not move.
     try:
@@ -2263,7 +2979,7 @@ def _compress_session_locked(directory: Path, codec: str, started: float) -> Out
         # source that is present AND different may withdraw its archive.
         _fsync_dir(directory)
         _write_preview_sidecar(directory, listing)
-        _after_archive(directory, archive, codec)
+        _after_archive(directory, archive, codec, folded=did_fold)
         try:
             after = archive.stat().st_size
         except OSError:  # pragma: no cover - just published
@@ -2337,7 +3053,7 @@ def _compress_session_locked(directory: Path, codec: str, started: float) -> Out
         )
     _fsync_dir(directory)
     _write_preview_sidecar(directory, listing)
-    _after_archive(directory, archive, codec)
+    _after_archive(directory, archive, codec, folded=did_fold)
     try:
         after = archive.stat().st_size
     except OSError:  # pragma: no cover - just published
@@ -2354,15 +3070,25 @@ def _append_log(sessions_dir: Path, record: dict[str, Any]) -> bool:
     the archive is verified before anything is removed, so a failure to record
     costs an audit line, not data.
     """
-    path = Path(sessions_dir) / COMPRESSION_LOG_NAME
-    try:
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, sort_keys=True) + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-    except OSError as exc:
-        logger.error("transcript compression: cannot append to %s: %s", path, exc)
-        return False
+    from local_operator.storage_hygiene import session_log_lock
+
+    sessions_path = Path(sessions_dir)
+    path = sessions_path / COMPRESSION_LOG_NAME
+    # Serialize with storage_hygiene.rotate_session_jsonl_logs on
+    # <config_dir>/.session-logs.lock so a durable receipt can never land on an
+    # inode immediately replaced by log rotation.
+    with session_log_lock(sessions_path.parent, blocking=True) as locked:
+        if not locked:
+            logger.error("transcript compression: cannot acquire session-log lock for %s", path)
+            return False
+        try:
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, sort_keys=True) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError as exc:
+            logger.error("transcript compression: cannot append to %s: %s", path, exc)
+            return False
     return True
 
 
@@ -2383,35 +3109,91 @@ def write_last_compression(sessions_dir: Path, result: CompressionResult, *, act
     _write_json_atomic(Path(sessions_dir) / LAST_COMPRESSION_NAME, payload)
 
 
+def _active_runtime_sessions(config_dir: Path) -> set[str]:
+    """Session IDs with a live or wedged runtime registry entry (fail-closed)."""
+    from local_operator.session.runtime import registry
+
+    live: set[str] = set()
+    for record, state in registry.scan(config_dir, reap=False):
+        if state != "stale":
+            sid = getattr(record, "session_id", None)
+            if isinstance(sid, str) and sid:
+                live.add(sid)
+    return live
+
+
+def _has_active_mesh_move(config_dir: Path, session_id: str) -> bool:
+    """Whether ``network/queue/move-<sid>.json`` holds a non-terminal mesh move.
+
+    Fail-closed: an unreadable or corrupt move record protects the session.
+    """
+    move_path = Path(config_dir) / "network" / "queue" / f"move-{session_id}.json"
+    try:
+        raw = move_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return True
+    if not isinstance(data, dict):
+        return True
+    from local_operator.network.move_queue import QUEUE_TERMINAL_PHASES
+
+    return data.get("phase") not in QUEUE_TERMINAL_PHASES
+
+
+def _in_restore_cooldown(directory: Path, now: float) -> bool:
+    """Whether ``directory`` was restored from archive within 24h.
+
+    Prevents a zero-turn wake of a compressed session from thrashing
+    compress -> wake -> compress inside :data:`POST_RESTORE_COOLDOWN_S`.
+    """
+    stamp_path = Path(directory) / COOLDOWN_SIDECAR_NAME
+    try:
+        info = stamp_path.stat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    payload = _read_json(stamp_path)
+    restored_at: float | None = None
+    if isinstance(payload, dict):
+        raw = payload.get("restored_at")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            restored_at = float(raw)
+    if restored_at is None:
+        restored_at = float(info.st_mtime)
+    return 0.0 <= (now - restored_at) < POST_RESTORE_COOLDOWN_S
+
+
 def _keep_reason(
     directory: Path,
     config_dir: Path,
     now: float,
     *,
     live_dir: Path | None,
-    parents: set[str],
-    projects: set[str],
+    live_runtimes: set[str],
 ) -> str | None:
     """Why this session must NOT be compressed (a short phrase), else ``None``.
 
-    Every rule is a KEEP, and every probe fails closed: an exception becomes
-    ``"guard failed: <type>"`` for this session rather than "no objection". The
-    store-wide sets (``parents``, ``projects``) are computed once per pass; an
-    unreadable one stops the whole pass in :func:`run_compression`.
+    Narrowed strictly to active-writer, live-runtime, active-move, and
+    post-restore cooldown guards:
+    - ``live_dir`` (the current session being constructed/run);
+    - live runtime registry entry (``live`` / ``wedged``);
+    - live process claim (``.session.pid``);
+    - live execution lease (``.execution-lease``);
+    - active non-terminal mesh move (``network/queue/move-<sid>.json``);
+    - held writer lock (``.transcript.lock``);
+    - 24h post-restore cooldown (``.compression-cooldown``).
 
-    ``cleanup._transcript_write_guard`` is reused rather than copied, so an
-    operator hold, a live claim, a lease, an armed wake and a monitor mean here
-    exactly what they mean to the cleanup policy — one definition, and a new
-    hazard added there protects this pass too.
-
-    The CONTENT probes are deliberately NOT reused. ``cleanup._guard`` also
-    refuses on unread spooled mail and on an open ask, and it must: deleting the
-    directory destroys a message the user never read or a question they can
-    still answer. Compression is reversible (a verified restore happens on open)
-    and never touches ``inbox.jsonl``/``asks.jsonl``, so those two are not
-    hazards to a rewrite — asking them here made the pass skip every old
-    transcript that had ever exchanged mail, which on a real store meant none of
-    the operator's sessions older than the threshold were compressed at all.
+    Armed wakes, armed monitors, open projects, scratchpad git hazards, active
+    parent rosters, and operator holds do NOT block compression: compression
+    never touches ``scratchpad/``, wakes/monitors restore cleanly on fire, and
+    held sessions compress 100% losslessly (skipping pre-compression folding).
+    Every probe fails closed: an exception becomes ``"guard failed: <type>"``.
     """
     name = directory.name
     if live_dir is not None:
@@ -2420,24 +3202,26 @@ def _keep_reason(
                 return "the current session"
         except OSError:
             return "cannot resolve path"
-    if name in parents:
-        return "parent session still active"
-    if name in projects:
-        return "linked to an open project"
-    from local_operator.session import cleanup, delegated_retention
+    if name in live_runtimes:
+        return "active runtime registered"
+
+    from local_operator.session import cleanup
 
     try:
-        guard = cleanup._transcript_write_guard(directory, config_dir, now)
-    except Exception as exc:  # noqa: BLE001 — a guard that cannot answer keeps
+        if cleanup._claimed(directory, now):
+            return "claimed by a live process"
+    except Exception as exc:  # noqa: BLE001 — fail closed
         return f"guard failed: {type(exc).__name__}"
-    if guard is not None:
-        return guard
     try:
-        hazard = delegated_retention.scratchpad_git_hazard(directory)
-    except Exception as exc:  # noqa: BLE001 — cannot inspect is keep
+        if cleanup._lease_runtime_alive(directory):
+            return "leased by a live process"
+    except Exception as exc:  # noqa: BLE001 — fail closed
         return f"guard failed: {type(exc).__name__}"
-    if hazard:
-        return hazard
+    try:
+        if _has_active_mesh_move(config_dir, name):
+            return "active mesh move"
+    except Exception as exc:  # noqa: BLE001 — fail closed
+        return f"guard failed: {type(exc).__name__}"
     # The writer lock is the statement "a runtime has this session open", and
     # the pass must answer it the same way in a rehearsal and for real. The real
     # path re-attempts it inside `compress_session` (the authoritative check,
@@ -2446,6 +3230,11 @@ def _keep_reason(
         if lock_is_busy(directory):
             return "session in use"
     except OSError as exc:
+        return f"guard failed: {type(exc).__name__}"
+    try:
+        if _in_restore_cooldown(directory, now):
+            return "recently restored"
+    except Exception as exc:  # noqa: BLE001 — fail closed
         return f"guard failed: {type(exc).__name__}"
     return None
 
@@ -2465,16 +3254,11 @@ def run_compression(
     """Compress every eligible transcript under ``config_dir/sessions``.
 
     ELIGIBILITY, in the order the pass evaluates it (cheap local facts first,
-    then the per-candidate guards — the outcome is the same set, and this order
-    is what keeps a 2,700-directory store's launch pass to two stats per
-    directory): the session is not ``live_dir``; its activity clock exists and is
-    older than ``policy.after_days``; its id is not in the roster of a live or
-    recent session (transitively); it is not linked to an open project; and
-    ``cleanup._transcript_write_guard`` raises no objection (the deletion-only
-    content probes are deliberately excluded — see ``_keep_reason``). Then, per
-    candidate, an unpushed or
-    uncommitted scratchpad repo keeps it, and a held writer lock skips it as
-    "session in use".
+    then per-candidate active-writer guards): the session is not ``live_dir``,
+    has a plain transcript older than ``policy.after_days``, and carries no
+    active-writer, live-runtime, active-move, or post-restore cooldown guard.
+    Waking, monitored, open-project, and held sessions ARE eligible (held
+    sessions skip folding and compress 100% losslessly).
 
     A DRY RUN changes nothing: it lists the candidates and every skip with its
     reason, and does not create a lock file or even a cache directory.
@@ -2484,6 +3268,7 @@ def run_compression(
     points, so a leaving runtime finishes the session in hand and stands down.
     The pass never raises: an error is counted and the next session is tried.
     """
+    del delegated_window_hours  # Kept in signature for caller backward compatibility.
     result = CompressionResult(dry_run=dry_run)
     started = time.monotonic()
     if not policy.enabled and not dry_run:
@@ -2503,24 +3288,11 @@ def run_compression(
     budget = DEFAULT_BUDGET_S if budget_s is None else float(budget_s)
     deadline = float("inf") if dry_run else started + budget
 
-    from local_operator.session import delegated_retention, retention
+    from local_operator.session import retention
 
     try:
-        # The SAME window the delegated reap pass uses, when the caller knows it:
-        # a parent kept alive by a widened ``cleanup.delegated.max_age_hours``
-        # could still resume its children, so compressing them under a narrower
-        # module default would protect the parent and strand the child.
-        parents = delegated_retention.active_parent_sessions(
-            config_dir,
-            moment,
-            **(
-                {"window_hours": float(delegated_window_hours)}
-                if delegated_window_hours is not None
-                else {}
-            ),
-        )
-        projects = delegated_retention.open_project_sessions(config_dir)
-    except Exception as exc:  # noqa: BLE001 — cannot read the keep rules: keep everything
+        live_runtimes = _active_runtime_sessions(config_dir)
+    except Exception as exc:  # noqa: BLE001 — cannot read live runtimes: keep everything
         logger.warning("transcript compression: cannot read the store's keep rules: %s", exc)
         result.skipped = f"cannot read the store's keep rules: {exc}"
         result.errors += 1
@@ -2594,8 +3366,7 @@ def run_compression(
             config_dir,
             moment,
             live_dir=live_dir,
-            parents=parents,
-            projects=projects,
+            live_runtimes=live_runtimes,
         )
         if reason is not None:
             skip(name, reason)
@@ -2643,6 +3414,162 @@ def run_compression(
     return result
 
 
+def compact_bloated_rosters(
+    config_dir: Path,
+    *,
+    live_dir: Path | None = None,
+    min_bytes: int = ROSTER_COMPACT_MIN_BYTES,
+    budget_s: float = ROSTER_COMPACT_BUDGET_S,
+    max_files: int = ROSTER_COMPACT_MAX_FILES,
+    should_stop: Callable[[], bool] | None = None,
+    now: float | None = None,
+) -> tuple[int, int]:
+    """Idempotent, bounded maintenance pass shrinking bloated ``subagent-roster.v1.json`` files.
+
+    Scans ``config_dir/sessions/*/subagent-roster.v1.json`` larger than
+    ``min_bytes`` (default 64 KiB), skips live/claimed/leased/locked sessions,
+    strips ``effective_prompt`` and caps ``prior_launch_prompts`` via
+    ``roster_sidecar.compact_subagent_record``, writes atomically while
+    preserving ``st_mtime``, and logs reclaimed bytes.
+
+    Returns ``(compacted_files, reclaimed_bytes)``.
+    """
+    sessions_dir = Path(config_dir) / "sessions"
+    if not sessions_dir.is_dir():
+        return 0, 0
+    started = time.monotonic()
+    deadline = started + max(0.0, float(budget_s))
+    moment = now if now is not None else time.time()
+
+    from local_operator.session import cleanup, roster_sidecar
+
+    try:
+        live_runtimes = _active_runtime_sessions(config_dir)
+    except Exception:  # noqa: BLE001 — fail closed when live runtimes unreadable
+        return 0, 0
+
+    try:
+        with os.scandir(sessions_dir) as scan:
+            entries = [entry for entry in scan if entry.is_dir(follow_symlinks=False)]
+    except OSError:
+        return 0, 0
+
+    compacted = 0
+    reclaimed = 0
+    resolved_live: Path | None = None
+    if live_dir is not None:
+        try:
+            resolved_live = Path(live_dir).resolve()
+        except OSError:
+            # Fail closed matching ``_keep_reason``: never drop ``live_dir``
+            # protection if the live session path cannot be resolved.
+            return 0, 0
+
+    for entry in entries:
+        if entry.name.startswith("."):
+            continue
+        if should_stop is not None and should_stop():
+            break
+        if compacted >= max_files or time.monotonic() > deadline:
+            break
+        directory = Path(entry.path)
+        roster_path = directory / roster_sidecar.SUBAGENT_ROSTER_SIDECAR
+        try:
+            st0 = os.lstat(os.fspath(roster_path))
+        except OSError:
+            continue
+        if not _stat.S_ISREG(st0.st_mode) or st0.st_size <= min_bytes:
+            continue
+        if resolved_live is not None:
+            try:
+                if directory.resolve() == resolved_live:
+                    continue
+            except OSError:
+                continue
+        if entry.name in live_runtimes:
+            continue
+        try:
+            if cleanup._claimed(directory, moment) or cleanup._lease_runtime_alive(directory):
+                continue
+            if lock_is_busy(directory):
+                continue
+        except Exception:  # noqa: BLE001 - fail closed on guard errors
+            continue
+
+        _settle_deferred_releases()
+        lock_fd = _try_acquire_lock(directory)
+        if lock_fd is None:
+            continue
+        try:
+            sig0 = _stat_sig(roster_path)
+            if sig0 is None or sig0[2] <= min_bytes:
+                continue
+            try:
+                dir_stat = os.stat(os.fspath(directory))
+            except OSError:
+                dir_stat = None
+            try:
+                raw_text = roster_path.read_text(encoding="utf-8")
+                payload = json.loads(raw_text)
+            except (OSError, ValueError):
+                continue
+            if (
+                not isinstance(payload, dict)
+                or payload.get("version") != roster_sidecar.SUBAGENT_ROSTER_VERSION
+                or not isinstance(payload.get("jobs"), list)
+                or not isinstance(payload.get("records"), list)
+            ):
+                continue
+            old_records = payload["records"]
+            new_records = [
+                roster_sidecar.compact_subagent_record(rec) if isinstance(rec, dict) else rec
+                for rec in old_records
+            ]
+            if new_records == old_records:
+                continue
+            new_payload = dict(payload)
+            new_payload["records"] = new_records
+            encoded = json.dumps(new_payload, separators=(",", ":")).encode("utf-8")
+            if len(encoded) >= sig0[2]:
+                continue
+            tmp = directory / (
+                f".{roster_sidecar.SUBAGENT_ROSTER_SIDECAR}"
+                f".{os.getpid()}.{secrets.token_hex(4)}.tmp"
+            )
+            try:
+                fd = _reserve_fd(tmp)
+                with os.fdopen(fd, "wb") as sink:
+                    sink.write(encoded)
+                    sink.flush()
+                    _fsync_fd(fd)
+                os.utime(tmp, ns=(sig0[3], sig0[3]))
+                if _stat_sig(roster_path) != sig0:
+                    _unlink_file(tmp)
+                    continue
+                _publish(tmp, roster_path)
+                _fsync_dir(directory)
+                if dir_stat is not None:
+                    try:
+                        os.utime(directory, ns=(dir_stat.st_atime_ns, dir_stat.st_mtime_ns))
+                    except OSError:
+                        pass
+            except OSError:
+                _unlink_file(tmp)
+                continue
+            compacted += 1
+            reclaimed += sig0[2] - len(encoded)
+        finally:
+            _release_lock_fd(lock_fd)
+
+    if compacted:
+        logger.info(
+            "transcript compression: compacted %d bloated subagent roster(s), reclaimed %d bytes",
+            compacted,
+            reclaimed,
+        )
+    return compacted, reclaimed
+
+
 def compress_from_config(
     config_manager: Any,
     config_dir: Path,
@@ -2662,17 +3589,25 @@ def compress_from_config(
     passes to run and a leaving runtime to respect, so one pass's defect must
     not abort the boot-time work.
     """
+    config_dir = Path(config_dir)
+    sessions_dir = config_dir / "sessions"
+    lock_fd: int | None = None
     try:
         policy = policy_from_config(config_manager)
         if not policy.enabled and not dry_run:
             return CompressionResult(skipped="disabled")
-        # The keep rule must agree with the delegated reap pass about which
-        # parents are still active, so read the CONFIGURED window through that
-        # pass's own reader (which clamps a hand-edited value) rather than the
-        # module constant.
-        from local_operator.session.cleanup import policy_from_config as cleanup_policy
-
-        delegated_hours = cleanup_policy(config_manager).delegated_max_age_hours
+        if not dry_run:
+            # Arbitrate startup compression against concurrent periodic sweeps
+            # across processes using the same non-blocking flock, then stamp
+            # freshness on clean completion so ``store-compression-sweeps`` does
+            # not immediately repeat the full store walk and roster scan.
+            try:
+                lock_fd = _acquire_sweep_lock(config_dir)
+            except OSError:
+                logger.debug("transcript compression: sweep lock unavailable", exc_info=True)
+                return CompressionResult(skipped="sweep lock unavailable")
+            if lock_fd is None:
+                return CompressionResult(skipped="sweep lock busy")
         result = run_compression(
             config_dir,
             policy,
@@ -2682,25 +3617,193 @@ def compress_from_config(
             actor=actor,
             budget_s=budget_s,
             should_stop=should_stop,
-            delegated_window_hours=delegated_hours,
         )
+        if result.compressed:
+            logger.warning(
+                "transcript compression: compressed %d of %d sessions (%d -> %d bytes; see %s)",
+                len(result.compressed),
+                result.scanned,
+                result.bytes_before,
+                result.bytes_after,
+                sessions_dir / COMPRESSION_LOG_NAME,
+            )
+            write_last_compression(sessions_dir, result, actor=actor)
+        if not dry_run and result.skipped is None and not result.stopped:
+            if not (should_stop is not None and should_stop()):
+                try:
+                    compact_bloated_rosters(
+                        config_dir, live_dir=live_dir, should_stop=should_stop, now=now
+                    )
+                except Exception:  # noqa: BLE001 - roster compaction is advisory
+                    logger.debug("transcript compression: roster compaction failed", exc_info=True)
+            if not (should_stop is not None and should_stop()):
+                _stamp_compression_sweep(sessions_dir, budget_exhausted=result.budget_exhausted)
+        return result
     except Exception as exc:  # noqa: BLE001 — see the docstring
         logger.warning("transcript compression: pass failed: %s", exc, exc_info=True)
         return CompressionResult(errors=1, skipped=f"pass failed: {type(exc).__name__}")
-    if result.compressed:
-        logger.warning(
-            "transcript compression: compressed %d of %d sessions (%d -> %d bytes; see %s)",
-            len(result.compressed),
-            result.scanned,
-            result.bytes_before,
-            result.bytes_after,
-            Path(config_dir) / "sessions" / COMPRESSION_LOG_NAME,
-        )
-        write_last_compression(Path(config_dir) / "sessions", result, actor=actor)
-    return result
+    finally:
+        if lock_fd is not None:
+            _release_sweep_lock(lock_fd)
 
 
-def restore_for_write(directory: Path) -> bool:
+# ---------------------------------------------------------------------------
+# Periodic hourly compression sweeps (cross-process lock + freshness stamp)
+# ---------------------------------------------------------------------------
+
+
+def _acquire_sweep_lock(config_dir: Path) -> int | None:
+    path = Path(config_dir) / SWEEP_LOCK_NAME
+    fd = os.open(
+        os.fspath(path),
+        os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0),
+        0o600,
+    )
+    try:
+        if _flock(fd):
+            return fd
+        os.close(fd)
+        return None
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _release_sweep_lock(fd: int) -> None:
+    _release_lock_fd(fd)
+
+
+def _stamp_compression_sweep(sessions_dir: Path, *, budget_exhausted: bool) -> None:
+    _write_json_atomic(
+        Path(sessions_dir) / SWEEP_STATE_NAME,
+        {"last_sweep_at": time.time(), "budget_exhausted": bool(budget_exhausted)},
+    )
+
+
+def _compression_sweep_is_fresh(sessions_dir: Path) -> bool:
+    state = _read_json(Path(sessions_dir) / SWEEP_STATE_NAME)
+    if not isinstance(state, dict):
+        return False
+    if state.get("budget_exhausted"):
+        return False
+    stamp = state.get("last_sweep_at")
+    if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
+        return False
+    return 0.0 <= time.time() - float(stamp) < FRESH_SWEEP_S
+
+
+class _SnapshotConfig:
+    """``get_nested_value`` over the config watcher's last good ``values``."""
+
+    def __init__(self, values: Mapping[str, Any]) -> None:
+        self._values = values
+
+    def get_nested_value(self, path: Iterable[str], default: Any = None) -> Any:
+        current: Any = self._values
+        for part in path:
+            if not isinstance(current, Mapping) or part not in current:
+                return default
+            current = current[part]
+        return current
+
+
+def live_policy_provider(config_manager: Any, config_dir: Path) -> Callable[[], CompressionPolicy]:
+    """Re-read ``session.compression.*`` via ``config_watch`` without reloading."""
+
+    def provider() -> CompressionPolicy:
+        try:
+            from local_operator.config_watch import existing_watcher
+
+            watcher = existing_watcher(config_dir)
+            if watcher is not None:
+                return policy_from_config(_SnapshotConfig(watcher.values))
+        except Exception:  # noqa: BLE001 — fall back to the manager
+            logger.debug("transcript compression: no live config snapshot", exc_info=True)
+        return policy_from_config(config_manager)
+
+    return provider
+
+
+def run_compression_sweeps(
+    config_dir: Path,
+    policy_provider: Callable[[], CompressionPolicy],
+    *,
+    live_dir: Path | None,
+    should_stop: Callable[[], bool],
+    wait: Callable[[float], bool],
+    actor: str = "periodic",
+    budget_s: float = SWEEP_BUDGET_S,
+) -> str:
+    """Periodic hourly compression + roster compaction loop until stopped or disabled.
+
+    Mirrors ``delegated_retention.run_sweeps``: arbitrates across concurrent
+    processes with :data:`SWEEP_LOCK_NAME` and a freshness stamp
+    (:data:`SWEEP_STATE_NAME`), resumes after :data:`DRAIN_RESUME_S` (5 s) while
+    ``budget_exhausted=True``, and settles to :data:`STEADY_SWEEP_S` (1 h) once
+    drained. Returns the reason the loop exited.
+    """
+    config_dir = Path(config_dir)
+    sessions_dir = config_dir / "sessions"
+    while not should_stop():
+        policy = policy_provider()
+        if not policy.enabled:
+            return "disabled"
+        delay = STEADY_SWEEP_S
+        try:
+            fd = _acquire_sweep_lock(config_dir)
+        except OSError:
+            logger.debug("transcript compression: sweep lock unavailable", exc_info=True)
+            return "lock unavailable"
+        if fd is None:
+            delay = LOCK_BUSY_RETRY_S
+        else:
+            try:
+                if not _compression_sweep_is_fresh(sessions_dir):
+                    result = run_compression(
+                        config_dir,
+                        policy,
+                        live_dir=live_dir,
+                        actor=actor,
+                        budget_s=budget_s,
+                        should_stop=should_stop,
+                    )
+                    if result.compressed:
+                        logger.warning(
+                            "transcript compression: compressed %d of %d sessions "
+                            "(%d -> %d bytes; see %s)",
+                            len(result.compressed),
+                            result.scanned,
+                            result.bytes_before,
+                            result.bytes_after,
+                            sessions_dir / COMPRESSION_LOG_NAME,
+                        )
+                        write_last_compression(sessions_dir, result, actor=actor)
+                    if not should_stop():
+                        try:
+                            compact_bloated_rosters(
+                                config_dir, live_dir=live_dir, should_stop=should_stop
+                            )
+                        except Exception:  # noqa: BLE001 - advisory
+                            logger.debug(
+                                "transcript compression: periodic roster compaction failed",
+                                exc_info=True,
+                            )
+                    if result.skipped is None and not result.stopped and not should_stop():
+                        _stamp_compression_sweep(
+                            sessions_dir, budget_exhausted=result.budget_exhausted
+                        )
+                    if result.budget_exhausted:
+                        delay = DRAIN_RESUME_S
+            except Exception:  # noqa: BLE001 — housekeeping never fails a session
+                logger.warning("transcript compression: periodic sweep failed", exc_info=True)
+            finally:
+                _release_sweep_lock(fd)
+        if wait(delay):
+            return "stopped"
+    return "stopped"
+
+
+def restore_for_write(directory: Path, *, now: float | None = None) -> bool:
     """Turn an archived transcript back into the plain file, in place.
 
     Used by ``Transcript.__init__`` (stage B) BEFORE it reads rows or creates the
@@ -2711,9 +3814,12 @@ def restore_for_write(directory: Path) -> bool:
     Verified/atomic, like the compression: decode into a same-directory tmp,
     require a clean stream end, fsync, publish with ``os.replace`` (so the plain
     name never names a partial file), stamp the ARCHIVE's mtime, then unlink the
-    archive and drop any cache copy. ``True`` when a plain transcript exists
-    afterwards; ``False`` when there is nothing to restore or it could not be
-    decoded (the archive is then left exactly as it was).
+    archive, record a 24h post-restore cooldown sidecar
+    (:data:`COOLDOWN_SIDECAR_NAME`, registered in ``retention._SIDECAR_NAMES`` so
+    it never moves the activity clock), and drop any cache copy. ``True`` when a
+    plain transcript exists afterwards; ``False`` when there is nothing to
+    restore or it could not be decoded (the archive is then left exactly as it
+    was).
 
     A quarantine left by a crashed compression is recovered first: it IS the
     plain file, parked under a dot-name, so decoding the archive beside it would
@@ -2756,6 +3862,10 @@ def restore_for_write(directory: Path) -> bool:
     for name in ARCHIVE_FILENAMES:
         _unlink_file(directory / name)
     _unlink_file(directory / PREVIEW_SIDECAR_NAME)
+    _write_json_atomic(
+        directory / COOLDOWN_SIDECAR_NAME,
+        {"restored_at": time.time() if now is None else float(now)},
+    )
     _fsync_dir(directory)
     _drop_cache(directory)
     return True

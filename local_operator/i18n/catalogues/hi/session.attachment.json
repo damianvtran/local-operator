@@ -8,5 +8,10 @@
   "session.attachment.team_definition_changed_here": "टीम {team} सक्रिय नहीं है: इसकी परिभाषा बदल गई है (यह संस्करण इस डिवाइस पर {updated_at} को लागू हुआ)। सिर्फ़ ऑपरेटर ही परिभाषा की जाँच के बाद /team {team} चलाकर टीम को दोबारा अटैच कर सकता है।",
   "session.attachment.team_definition_missing": "टीम {team} अभी यहाँ उपलब्ध नहीं है। परिभाषाएँ सिंक होने तक इंतज़ार करें, फिर से कोशिश करें।",
   "session.attachment.team_authority_missing": "टीम {team} यहाँ सक्रिय नहीं है: इस सत्र में इसे इस्तेमाल करने की दर्ज अनुमति की पुष्टि नहीं हो सकी। सिर्फ़ ऑपरेटर ही /team {team} चलाकर इसे दोबारा अटैच कर सकता है।",
-  "session.attachment.team_restore_unverified": "इस सत्र की टीम यहाँ सक्रिय नहीं है क्योंकि उसके अटैचमेंट की पुष्टि नहीं हो सकी। सिर्फ़ ऑपरेटर ही /team चलाकर उसे दोबारा अटैच कर सकता है।"
+  "session.attachment.team_restore_unverified": "इस सत्र की टीम यहाँ सक्रिय नहीं है क्योंकि उसके अटैचमेंट की पुष्टि नहीं हो सकी। सिर्फ़ ऑपरेटर ही /team चलाकर उसे दोबारा अटैच कर सकता है।",
+  "session.attachment.team_follow_pending": "टीम {team} अभी यहाँ सक्रिय नहीं है — सत्यापित अपडेट का इंतज़ार है।",
+  "session.attachment.team_follow_updated": "टीम {team} अपने-आप अपडेट हो गई।",
+  "session.attachment.team_follow_reattached": "टीम {team} अपने-आप अपडेट होकर दोबारा अटैच हो गई।",
+  "session.attachment.team_follow_refused": "टीम {team} की यहाँ पुष्टि नहीं हो सकी — नया काम रोक दिया गया है।",
+  "session.attachment.team_follow_execution_blocked": "टीम {team} अपने स्वामी के बदलावों के साथ अपडेट होती है, लेकिन इस डिवाइस पर इसके तहत नया काम फ़िलहाल रोका गया है।"
 }

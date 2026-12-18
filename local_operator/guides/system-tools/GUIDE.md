@@ -21,7 +21,14 @@ them, and nothing is installed that no task asked for.
 the user approving a change to their machine; those are two consents and the
 console guide already carries that rule — do not restate it, follow it. Say what
 you are about to install and why, in plain language, with the exact command, and
-get their answer **before** anything privileged runs.
+get their answer **before** anything privileged or machine-persistent runs.
+
+**Exception — ephemeral scratchpad binaries (no `ask` needed):** Unpacking an
+official, checksum-verified (`shasum -a 256 --check` / `sha256sum -c`) standalone
+CLI or SDK into `$LOCAL_OPERATOR_SCRATCHPAD` — with no `sudo`, no package-manager
+mutation, no `~/.local/bin` / global `PATH` / shell-profile edits, and no browser
+engine (never Playwright/Chromium) — makes zero persistent change to the machine
+and does not need approval.
 
 And the sentence that decides most of these cases: **if the change is not worth
 the user's approval, do not ask for it.** Installing a package manager and then a
@@ -87,10 +94,13 @@ Three questions, in this order:
 2. **Is there a cheaper path?** A tool they already have (see the alternatives
    column in the media table), a pure-Python package, or asking them to hand you
    the converted file. Prefer what is already on the machine.
-3. **Is this a package-manager install or a one-file download?** A package
-   manager is almost always right: it is signed, versioned, updatable and
-   uninstallable by the user later. A raw binary you download and `chmod +x` is
-   the fallback for a machine where the user cannot or will not grant root.
+3. **Ephemeral scratchpad binary vs. persistent machine install?** For a
+   one-task CLI/SDK (e.g. an exact-version release binary like `argocd`), prefer
+   an official checksum-verified download unpacked into
+   `$LOCAL_OPERATOR_SCRATCHPAD` — unprivileged, reversible, zero machine
+   mutation, and no `ask` needed. Use a package manager (`brew`/`apt`/`winget`)
+   with explicit `ask` approval only when the tool must persist on the machine
+   or has no standalone official binary.
 
 ### 3. Explain: what they are being asked to allow, in their words
 

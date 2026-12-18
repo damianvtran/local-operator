@@ -322,16 +322,14 @@ def search_rows(
     digests: dict[str, str] | None = None,
     soft: SoftSearchIndex | None = None,
     limit: int | None = None,
+    deep: dict[str, float] | None = None,
 ) -> list[SessionMatch]:
-    """Admitted rows for ``query``, best first — the whole mechanic in one call.
+    """Rank only the supplied rows; ties keep their incoming recency order.
 
-    ``digests`` is the caller's body index; absent (a caller with no index — a
-    test, an embedder, a store that failed to digest) the search degrades to
-    name and id, which is exactly what it did before body search existed rather
-    than failing.
-
-    ``soft`` is the caller's own accelerator when it has one; absent, the
-    process-wide one is used under :data:`_SHARED_LOCK`.
+    The wire tier and marker still explain the match. Ordering is finer: a
+    singular title can beat a passing plural in a body. ``deep`` adds evidence
+    from already indexed later turns; it can never add a row to the catalogue.
+    Callers without a body index still have the displayed names and ids.
     """
     needle = query.strip().lower()
     if not needle:
@@ -340,16 +338,15 @@ def search_rows(
         rows = list(rows)
         return [SessionMatch(row, RANK_NAME, False) for row in rows[:limit]]
 
-    exact_body: set[str] = set()
-    admitted: set[str] = set()
-    if digests:
-        exact_body, soft_hits = _search_shared(
-            digests, needle, soft, soft_tier_wanted(rows, needle)
-        )
-        admitted = exact_body | soft_hits
-    matched = filter_rows(rows, needle, admitted)
-    ranked = rank_matches(matched, needle, exact_body, admitted=admitted)
-    return ranked[:limit] if limit is not None else ranked
+    from local_operator.session.search_relevance import ranked_matches
+
+    # An explicitly supplied picker accelerator can contribute its own soft
+    # admissions. The one-shot path resolves words from postings instead of
+    # running edit-distance DP over every vocabulary word on each keystroke.
+    extra: set[str] = set()
+    if soft is not None and digests:
+        _, extra = _search_shared(digests, needle, soft, soft_tier_wanted(rows, needle))
+    return ranked_matches(rows, query, digests or {}, deep or {}, extra)[:limit]
 
 
 def search_store(
@@ -372,10 +369,8 @@ def search_store(
     are current); otherwise the store is scanned UNCAPPED, matching the picker.
     A cap here would be the bug the picker documents at its own call site: a
     session past the cap is not merely off-screen, it is unfindable and
-    indistinguishable from one that was deleted. Affordable because the scan is
-    limit-independent and each row costs one bounded head read — measured at
-    12.8 ms for the whole of a 235-session store on the reporting machine, plus
-    ~3.3 ms for the warm index and single-digit milliseconds for the query.
+    indistinguishable from one that was deleted. The scan is limit-independent;
+    only the final, ranked answer is capped.
 
     **An empty answer is not proof of an empty store.** The scan underneath
     (``resume._scan_sessions``) catches the ``OSError`` from an unreadable
@@ -406,13 +401,32 @@ def search_store(
     is for a surface that has already revealed them (the picker's toggle) and
     leaves the same body search available over that population.
     """
-    if rows is None:
-        rows = recent_session_rows(
-            config_dir, limit=None, strict=strict, include_archived=include_archived
-        )
-    rows = list(rows)
-    middle = query.strip()
-    if not middle:
-        return search_rows(rows, query, limit=limit)
-    digests = build_index(config_dir, [row.id for row in rows])
-    return search_rows(rows, query, digests=digests, soft=soft, limit=limit)
+    from local_operator.resume import SearchScan
+    from local_operator.session.deep_search import (
+        SearchSources,
+        deep_matches,
+        foreground,
+    )
+
+    # Give interactive work priority over background indexing, including
+    # during the initial directory walk, not just during the SQLite lookup.
+    with foreground():
+        scan: SearchScan = {}
+        if rows is None:
+            rows = recent_session_rows(
+                config_dir,
+                limit=None,
+                strict=strict,
+                include_archived=include_archived,
+                include_opened_by=False,  # search never projects workstream opener metadata
+                scan=scan,
+            )
+        if not query.strip():
+            return search_rows(rows, query, limit=limit)
+
+        # Carry the physical generations through the same scan: late-turn matches
+        # must neither re-stat the store nor admit an unreadable or stale source.
+        sources: SearchSources = {}
+        digests = build_index(config_dir, [row.id for row in rows], scan=scan, sources=sources)
+        deep = deep_matches(config_dir, sources, query)
+        return search_rows(rows, query, digests=digests, soft=soft, limit=limit, deep=deep)

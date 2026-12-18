@@ -54,25 +54,45 @@ that has been removed — and it may still appear in `lop config list` as inert.
 
 ## The cascade, and a login for each leg
 
-The legs are tried in order — Radient → TypeSafe → OpenRouter — and the session
-uses the first that holds a usable credential:
+Smart hints and other System 1 decisions share this order in `auto` with an empty
+`model`. Radient goes first. When it answers, the classifier does not even look up
+Google credentials. Otherwise it tries eligible logins in order:
 
 | leg | login | also reads |
 | --- | --- | --- |
 | Radient | `lop login radient` (OAuth in the browser) | `RADIENT_API_KEY` |
+| Gemini Decision 2 on Vertex AI | `lop login google-vertex` | fresh local OAuth access, with the login’s project and location |
+| Gemini Decision 2 on AI Studio | `lop login google` | locally saved login key only |
 | TypeSafe (Jev) | `lop login typesafe` — API key only, pasted | `TYPESAFE_API_KEY`, `JEV_API_KEY` |
 | OpenRouter | `lop login openrouter` (paste a key) | `OPENROUTER_API_KEY`, `OPENROUTER_API_KEY_DEV` |
 
 TypeSafe is decision-only — never offered as a chat model — so `lop login typesafe`
 stores the key and leaves session routing alone.
 
-A leg with no credential is skipped rather than fatal, and so is a leg that fails on a
-call: the next leg answers THAT call, and the set is re-resolved on the next message, so
-a key *revoked* mid-session heals without a restart. A session that began with no usable
-credential is different: the empty result is remembered too, so it reports `no-vendor`
-for its whole life and a login added mid-session needs a new session. The vendor pin and
-the breaker are per session as well — `lop config edit classification.vendor typesafe`,
-then start a new session.
+Gemini Decision 2 is a decision API, not a chat model or a new pin. A vendor pin or
+nonempty `model` keeps the original routes and excludes both automatic Google steps.
+The classifier skips missing credentials and falls through on a failed call, including
+when Google rejects a question. Only when **no native route is available** can the
+background hints task try Vertex Flash-Lite for structured choices. That answer is
+never used for a typed decision. A new local Radient login takes priority on the next
+uncached decision. Settings and breakers are per session.
+
+**Google billing and data use.** The classifier sends the decision input and questions
+(for hints, the message, context and candidates) to the answering service and any
+service tried before it. [Vertex Decisions](https://docs.cloud.google.com/gemini/platform/models/capabilities/decisions/developer-guide)
+uses Standard PayGo on the selected Cloud project, not a consumer subscription.
+Preview supports `global`, `us` and `eu`, not single regions. The classifier never
+switches regions. The multi-region endpoints have no preview data residency commitment.
+It does not refresh a stale token, borrow a Google login from another device, or use
+an ambient Google key, Vertex API key, or Google AI Ultra subscription.
+
+[AI Studio](https://aistudio.google.com/docs/models/gemini-decision-2#pricing) has
+free and paid tiers. **Google can use free-tier inputs to improve its products.**
+The classifier cannot tell which tier your login uses. For sensitive data, pin an
+approved route (for example `lop config edit classification.vendor radient`) or
+turn classification off and start a new session. Google reports token counts,
+not an actual charge: unknown cost is not zero. Treat decisions on untrusted input
+as signals, not authorization for sensitive actions.
 
 ## What it costs, and what it costs a turn
 
@@ -124,8 +144,8 @@ recommendation (skipped=…)` (DEBUG) names why: `no-vendor` (no leg held a cred
 
 1. **No suggestions.** Check `auto` has not been switched off and that a leg holds a
    credential (`lop login-status`). An empty answer is not a failure — the block appears
-   only when the model actually picked something. And a session that started with no
-   usable credential keeps reporting `no-vendor`: log in, then **start a new session**.
+   only when the model actually picked something. If you see `no-vendor`, check the
+   pin, model override and login eligibility above, then try a new session.
 2. **One leg misbehaving is survivable.** A leg answering 5xx or 429, or one whose key
    expired, does not break the layer — that call moves to the next leg and the layer
    reports the answer it got.

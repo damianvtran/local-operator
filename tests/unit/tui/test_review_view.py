@@ -196,6 +196,36 @@ async def _settle(pilot, predicate, *, turns: int = 300) -> None:
     raise AssertionError("condition did not settle")
 
 
+async def _load_finished(pilot, view: ReviewView) -> None:
+    """Wait until the page's current load has run to its END, not to a frame.
+
+    WHY ``_open_review`` IS NOT ENOUGH FOR A RETRY TEST. ``ReviewView._load``
+    paints the error frame after its FIRST read fails and then keeps going: the
+    scan (the repair path) and the re-read are still ahead of it, behind two
+    worker-thread hops (``ledger.session_cwd``, then ``hook.host_context_for``,
+    which runs a ``git config`` whenever its 60 s cache has lapsed). So
+    ``_state != "loading"`` is true while the load is still in flight, and an
+    ``r`` pressed then CANCELS it (``run_worker(exclusive=True)``) before it has
+    scanned. A test whose stub fails "the first scan" then fails the retry's
+    scan instead and the page stays -- correctly -- in the error state for good.
+    That is how both ``test_r_repairs_*`` tests failed together on a loaded
+    runner; a slow pre-scan hop reproduces it every time (see
+    ``test_the_error_frame_is_painted_before_the_load_has_scanned``).
+
+    Waits on the worker itself, the completion signal the view already has, as
+    ``await_session_boot`` does for the boot worker. The deadline is that
+    helper's backstop for a wedged load, never the assertion: callers assert the
+    state they expect after this returns, so a load that ends in the wrong state
+    fails at once with that state in the message instead of timing out.
+    """
+    workers = [w for w in view.workers if w.node is view and w.group == "review"]
+    if workers:
+        # A finished worker is dropped from the manager, so an empty list means
+        # the load is already over; the caller's own assertion covers that case.
+        await asyncio.wait_for(view.workers.wait_for_complete(workers), BOOT_DEADLOCK_GUARD_S)
+    await pilot.pause()
+
+
 async def _boot(pilot, app: OperatorApp) -> None:
     await _settle(pilot, lambda: app._session is not None)
 
@@ -709,6 +739,10 @@ async def test_r_repairs_a_torn_index_through_the_scan(refreshes, monkeypatch) -
     async with app.run_test(size=(120, 34)) as pilot:
         await _boot(pilot, app)
         view = await _open_review(pilot, app)
+        # The premise, asserted rather than assumed: the open's own scan is the
+        # one that failed, so the press below is a RETRY and not the first scan.
+        await _load_finished(pilot, view)
+        assert calls["n"] == 1
         assert view._state == "error"
         assert "Press r to try again." in _plain(view._body_text)
 
@@ -716,7 +750,9 @@ async def test_r_repairs_a_torn_index_through_the_scan(refreshes, monkeypatch) -
             "opened this for review: https://github.com/damianvtran/local-operator/pull/42"
         )
         await pilot.press("r")
-        await _settle(pilot, lambda: view._state == "ready")
+        await _load_finished(pilot, view)
+        assert calls["n"] == 2
+        assert view._state == "ready", view._error
         assert "damianvtran/local-operator #42" in _plain(view._body_text)
         assert (
             json.loads(ledger.index_path(config_dir(), SESSION_ID).read_text(encoding="utf-8"))[
@@ -747,10 +783,14 @@ async def test_r_repairs_a_stale_schema_index(refreshes, monkeypatch) -> None:
     async with app.run_test(size=(120, 34)) as pilot:
         await _boot(pilot, app)
         view = await _open_review(pilot, app)
+        await _load_finished(pilot, view)  # the open's scan failed, not the retry's
+        assert calls["n"] == 1
         assert view._state == "error"
 
         await pilot.press("r")
-        await _settle(pilot, lambda: view._state == "ready")
+        await _load_finished(pilot, view)
+        assert calls["n"] == 2
+        assert view._state == "ready", view._error
         assert "damianvtran/local-operator #43" in _plain(view._body_text)
         assert (
             json.loads(ledger.index_path(config_dir(), SESSION_ID).read_text(encoding="utf-8"))[
@@ -758,6 +798,64 @@ async def test_r_repairs_a_stale_schema_index(refreshes, monkeypatch) -> None:
             ]
             == ledger.INDEX_SCHEMA
         )
+
+
+@pytest.mark.asyncio
+async def test_the_error_frame_is_painted_before_the_load_has_scanned(
+    refreshes, monkeypatch
+) -> None:
+    """The interleaving behind the two repair tests' flake, held open and pinned.
+
+    With the load parked in its pre-scan hop, ``_open_review`` has already
+    returned on the error frame and NO scan has run: a retry pressed here would
+    cancel this load and make the retry's scan the first one. ``_load_finished``
+    is what tells the two apart, so it must not return until the load is over --
+    and once released, that load must be the one that ran (and failed) scan #1.
+    """
+    import threading
+
+    from local_operator.code_requests import hook
+
+    _write_index([], raw="{not json")
+    release = threading.Event()
+    real_cwd, real_context = ledger.session_cwd, hook.host_context_for
+
+    def parked_cwd(*args, **kwargs):
+        assert release.wait(BOOT_DEADLOCK_GUARD_S)
+        return real_cwd(*args, **kwargs)
+
+    def parked_context(*args, **kwargs):
+        assert release.wait(BOOT_DEADLOCK_GUARD_S)
+        return real_context(*args, **kwargs)
+
+    # Both hops, because which one a load takes first depends on whether the
+    # session carries a cwd; either way the scan is behind the gate.
+    monkeypatch.setattr(ledger, "session_cwd", parked_cwd)
+    monkeypatch.setattr(hook, "host_context_for", parked_context)
+    scans = {"n": 0}
+
+    async def failing(*args, **kwargs):
+        scans["n"] += 1
+        raise OSError("scan temporarily failed")
+
+    monkeypatch.setattr(ledger, "refresh_async", failing)
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(120, 34)) as pilot:
+        try:
+            await _boot(pilot, app)
+            view = await _open_review(pilot, app)
+            assert view._state == "error"  # the frame a retry test used to act on
+            assert scans["n"] == 0  # ...while the scan it meant to retry had not run
+            waiter = asyncio.ensure_future(_load_finished(pilot, view))
+            for _ in range(5):
+                await pilot.pause()
+            assert not waiter.done(), "the wait returned while the load was still parked"
+        finally:
+            release.set()  # never leave a worker thread parked past the test
+        await waiter
+        assert scans["n"] == 1
+        assert view._state == "error"
+        assert view._error == "OSError: scan temporarily failed"
 
 
 def test_review_hints_use_the_readable_ink() -> None:

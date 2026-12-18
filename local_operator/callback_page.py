@@ -274,6 +274,7 @@ def render_callback_page(
     provider: str | None = None,
     provider_message: str | None = None,
     closable: bool = True,
+    detail_locale: str | None = None,
 ) -> str:
     """The full HTML document for one callback outcome.
 
@@ -316,6 +317,8 @@ def render_callback_page(
         if closable
         else ""
     )
+    # Only the caller's detail is localized; the shared page chrome remains EN.
+    detail_attrs = f' lang="{html.escape(detail_locale)}" dir="auto"' if detail_locale else ""
     return (
         "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width, initial-scale=1'>"
@@ -327,7 +330,7 @@ def render_callback_page(
         "<main class='card'>"
         f"<header class='head'>{_LOGO_MARK}<span class='wordmark'>Local Operator</span></header>"
         f"<div class='body'><h1>{html.escape(title)}</h1>"
-        f"<p class='detail'>{html.escape(detail)}</p>{blocks}{close}</div>"
+        f"<p class='detail'{detail_attrs}>{html.escape(detail)}</p>{blocks}{close}</div>"
         "</main></body></html>"
     )
 

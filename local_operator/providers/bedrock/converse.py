@@ -85,6 +85,20 @@ def _protocol_error(message: str):
     return ProviderError(None, f"Bedrock Converse: {message}", kind="unknown", retryable=False)
 
 
+def _request_refusal(message: str):
+    """A request lop refuses to BUILD: same shape as :func:`_protocol_error`, never sent.
+
+    The projection and body builders (``_blob``, ``project_conversation``,
+    ``build_converse_body``) run before any connection is opened, so a refusal
+    there provably sent nothing -- which ``agent_end.provider_failure`` reports
+    as ``request_sent: false`` (docs/EXEC.md). ``_protocol_error`` stays for
+    malformed RESPONSE frames, where the request did leave.
+    """
+    error = _protocol_error(message)
+    error.request_sent = False
+    return error
+
+
 def _prefix(system: list[dict[str, Any]], messages: list[dict[str, Any]]) -> str:
     """Hash actual provider-visible history BEFORE transport cache decoration.
 
@@ -103,9 +117,9 @@ def _blob(data: str, limit: int, what: str) -> bytes:
     try:
         raw = base64.b64decode(data, validate=True)
     except (ValueError, TypeError) as exc:
-        raise _protocol_error(f"invalid base64 {what}") from exc
+        raise _request_refusal(f"invalid base64 {what}") from exc
     if not raw or len(raw) > limit:
-        raise _protocol_error(f"{what} exceeds Bedrock input size or is empty")
+        raise _request_refusal(f"{what} exceeds Bedrock input size or is empty")
     return raw
 
 
@@ -143,7 +157,7 @@ def project_conversation(
             elif isinstance(block, ImageContent):
                 allowed = caps.tool_result_images if tool else caps.images
                 if role != "user" or allowed is not True:
-                    raise _protocol_error("image input is not supported for this model/placement")
+                    raise _request_refusal("image input is not supported for this model/placement")
                 fmt = {
                     "image/png": "png",
                     "image/jpeg": "jpeg",
@@ -151,7 +165,7 @@ def project_conversation(
                     "image/webp": "webp",
                 }.get(block.mime_type)
                 if not fmt:
-                    raise _protocol_error("unsupported image MIME type")
+                    raise _request_refusal("unsupported image MIME type")
                 raw = _blob(block.data, 3_750_000, "image")
                 # Reuse the existing images extra, not another decoder or a
                 # dependency addition. A text-only install fails clearly rather
@@ -161,21 +175,21 @@ def project_conversation(
                 try:
                     from PIL import Image
                 except ImportError as exc:
-                    raise _protocol_error(
+                    raise _request_refusal(
                         "image validation requires local-operator[images]"
                     ) from exc
 
                 try:
                     with Image.open(BytesIO(raw)) as image:
                         if (image.format or "").lower() != fmt:
-                            raise _protocol_error("image MIME type does not match its bytes")
+                            raise _request_refusal("image MIME type does not match its bytes")
                         if max(image.size) > 8000:
-                            raise _protocol_error("image dimensions exceed 8000 pixels")
+                            raise _request_refusal("image dimensions exceed 8000 pixels")
                 except (OSError, ValueError) as exc:
-                    raise _protocol_error("invalid image bytes") from exc
+                    raise _request_refusal("invalid image bytes") from exc
                 image_count += 1
                 if image_count > 20:
-                    raise _protocol_error("more than 20 images in Converse request")
+                    raise _request_refusal("more than 20 images in Converse request")
                 out.append({"image": {"format": fmt, "source": {"bytes": block.data}}})
             elif isinstance(block, DocumentContent):
                 fmt = _DOCUMENT_FORMATS.get(block.mime_type)
@@ -184,7 +198,7 @@ def project_conversation(
                     _blob(block.data, 4_500_000, "document")
                     document_count += 1
                     if document_count > 5:
-                        raise _protocol_error("more than 5 documents in Converse request")
+                        raise _request_refusal("more than 5 documents in Converse request")
                     out.append(
                         {
                             "document": {
@@ -203,7 +217,7 @@ def project_conversation(
                         }
                     )
             else:
-                raise _protocol_error("unsupported Converse content modality")
+                raise _request_refusal("unsupported Converse content modality")
         if any("document" in part for part in out) and not any("text" in part for part in out):
             out.insert(0, {"text": "Attached document."})
         return out
@@ -221,7 +235,7 @@ def project_conversation(
             if native is None:
                 for call in message.tool_calls:
                     if not isinstance(call.arguments, dict):
-                        raise _protocol_error("historical tool arguments must be an object")
+                        raise _request_refusal("historical tool arguments must be an object")
                     parts.append(
                         {
                             "toolUse": {
@@ -233,12 +247,12 @@ def project_conversation(
                     )
         elif message.role == "tool":
             if not message.tool_call_id:
-                raise _protocol_error("tool result has no tool call ID")
+                raise _request_refusal("tool result has no tool call ID")
             # Validate content before pairings so an unsupported mandatory
             # modality is never masked as an empty-result recovery.
             parts = content(message.content, role, tool=True) or [{"text": EMPTY_TOOL_RESULT_TEXT}]
             if message.tool_call_id not in pending_calls:
-                raise _protocol_error(
+                raise _request_refusal(
                     "tool result is not paired with the preceding assistant calls"
                 )
             pending_calls.remove(message.tool_call_id)
@@ -280,10 +294,10 @@ def build_converse_body(
         "toolUse" in part or "toolResult" in part for row in rows for part in row["content"]
     )
     if request.tool_choice == "none" and history_tools:
-        raise _protocol_error("tool_choice=none with historical tools is unsupported by Converse")
+        raise _request_refusal("tool_choice=none with historical tools is unsupported by Converse")
     if request.tools and request.tool_choice != "none":
         if caps.tools is False:
-            raise _protocol_error("this model does not support client tools")
+            raise _request_refusal("this model does not support client tools")
         tools = [
             {
                 "toolSpec": {
@@ -298,14 +312,14 @@ def build_converse_body(
         body["toolConfig"] = tool_config
         if request.tool_choice == "required":
             if caps.required_tools is not True:
-                raise _protocol_error("required tool choice is not known supported by this model")
+                raise _request_refusal("required tool choice is not known supported by this model")
             tool_config["toolChoice"] = {"any": {}}
     elif history_tools:
-        raise _protocol_error("historical tools require tool definitions")
+        raise _request_refusal("historical tools require tool definitions")
     effort = request.model.reasoning_effort
     if caps.reasoning_config == "nova2" and effort is not None:
         if effort not in {"none", "off", "low", "medium", "high"}:
-            raise _protocol_error("unsupported Nova reasoning effort")
+            raise _request_refusal("unsupported Nova reasoning effort")
         config = (
             {"type": "disabled"}
             if effort in {"none", "off"}

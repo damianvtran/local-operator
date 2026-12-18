@@ -338,3 +338,35 @@ async def test_remote_row_model_does_not_invent_local_revision(api) -> None:
     assert row.pop("tags_revision") == "0"
     row["locality"] = "remote"
     assert "tags_revision" not in SessionRow.model_validate(row).model_dump(mode="json")
+
+
+@pytest.mark.asyncio
+async def test_checklist_uses_saved_journal_and_never_wakes_a_session(api) -> None:
+    from local_operator.harness.types import Message
+    from local_operator.session.checklist import markers
+    from local_operator.session.transcript import Transcript
+
+    client, root = api
+    sid = "aaaaaaaaaaa1"
+    path = f"/v1/desktop/sessions/{sid}/checklist"
+    assert (await client.get(path)).status_code == 404
+    directory = seed(root, sid)
+    text = "- [X] Tea"
+    await Transcript(directory).append_message(Message.assistant(text, id="row"))
+    body = dict(
+        message_id="row",
+        source=markers(text)[0].source,
+        index=0,
+        checked=False,
+        expected_revision=0,
+    )
+    assert (await client.get(path)).json()["result"]["items"] == {}
+    assert (await client.put(path, json=body | {"checked": 1})).status_code == 422
+    assert (await client.put(path, json=body | {"message_id": "foreign"})).status_code == 404
+    written = (await client.put(path, json=body)).json()["result"]
+    assert written["items"]["row"]["0"]["checked"] is False
+    assert (await client.get(path)).json()["result"] == written
+    assert (await client.put(path, json=body | {"checked": True})).status_code == 409
+    (directory / "checklist.json").write_text("broken")
+    assert (await client.get(path)).status_code == 503
+    assert (await client.put(path, json=body)).status_code == 503

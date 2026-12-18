@@ -705,3 +705,53 @@ class TestKimiK3:
         assert spec.reasoning_efforts == ("low", "high", "max")
         assert spec.reasoning_effort is None
         assert spec.reasoning_default_effort is None
+
+
+# ---------------------------------------------------------------------------
+# The standing default yields to a router's sentinel seed (operator report
+# 2026-12-09: "selecting the radient auto model should automatically select
+# auto effort")
+# ---------------------------------------------------------------------------
+
+_RADIENT_AUTO = ("auto", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
+def test_the_configured_level_yields_to_a_sentinel_seed() -> None:
+    from local_operator.model.effort import resolve_configured_effort_in
+
+    assert resolve_configured_effort_in(_RADIENT_AUTO, "auto", "xhigh") == "auto"
+
+
+def test_an_explicit_pick_still_wins_over_a_sentinel_seed() -> None:
+    from local_operator.model.effort import resolve_effort_in
+
+    # Picks go through ``resolve_effort_in``, which keeps an on-ladder level.
+    assert resolve_effort_in(_RADIENT_AUTO, "auto", "xhigh") == "xhigh"
+
+
+def test_a_non_sentinel_seed_keeps_the_configured_level() -> None:
+    from local_operator.model.effort import resolve_configured_effort_in
+
+    # Anthropic seeds ``high``; ``model_effort: xhigh`` still applies there.
+    assert (
+        resolve_configured_effort_in(("low", "medium", "high", "xhigh", "max"), "high", "xhigh")
+        == "xhigh"
+    )
+    # And a sentinel the ladder does not carry cannot be returned.
+    assert resolve_configured_effort_in(("low", "high"), "auto", "max") == "high"
+
+
+def test_a_carried_auto_means_the_standing_level_off_the_router() -> None:
+    """PR #5048 review round 2, MAJOR-2: the carry counterpart of the birth rule."""
+    from local_operator.model.effort import resolve_carried_effort_in
+
+    opus = ("low", "medium", "high", "xhigh", "max")
+    standing = lambda: "xhigh"  # noqa: E731
+    assert resolve_carried_effort_in(opus, "medium", "auto", standing) == "xhigh"
+    # No standing level: the target's own seed, as before.
+    assert resolve_carried_effort_in(opus, "medium", "auto", lambda: None) == "medium"
+    # On a ladder that offers it, ``auto`` is kept.
+    assert resolve_carried_effort_in(_RADIENT_AUTO, "auto", "auto", standing) == "auto"
+    # Any other level is plain ``resolve_effort_in``.
+    assert resolve_carried_effort_in(opus, "medium", "low", standing) == "low"
+    assert resolve_carried_effort_in(("low", "high"), "high", "turbo", standing) == "high"

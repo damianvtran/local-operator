@@ -82,7 +82,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Sequence, cast
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence, cast
 
 from local_operator import supervisors
 from local_operator.atomic_files import atomic_write_text
@@ -145,6 +145,7 @@ from local_operator.network.types import (
     NET_PAIR_OPS,
     PAIR_STAGE_AWAITING_CONFIRMATION,
     PAIR_STAGE_AWAITING_JOINER,
+    POOL_MEMBER_ROLES,
     ControlRequestTimeout,
     ControlRequestUnsent,
     Granted,
@@ -160,6 +161,7 @@ from local_operator.network.types import (
     Refusal,
     SecretState,
     capabilities_for_role,
+    clamp_pool_capabilities,
     new_pairing_nonce,
     trust_state,
 )
@@ -181,6 +183,17 @@ from local_operator.session.runtime.types import (
     PEER_JOURNAL_SOURCE_FLAG,
     PROTOCOL_VERSION,
 )
+from local_operator.tunnels.stepup import (
+    StepUpRequiredError,
+    TunnelBillingRequiredError,
+)
+
+if TYPE_CHECKING:
+    # The attestation verifier is imported INSIDE the pool admission path, not here:
+    # it is stdlib-only at module scope but it is a whole trust module the relay
+    # never needs on a device-only network, and this module is on the relay's and
+    # the CLI's own import paths. The type alone is free.
+    from local_operator.remote_compute.attestation import VerifiedAttestation
 
 logger = logging.getLogger(__name__)
 
@@ -1223,8 +1236,24 @@ DETAIL_OK = "ok"
 DETAIL_NOT_ATTEMPTED = "not_attempted"
 DETAIL_NO_ANSWER = "no_answer"
 DETAIL_BAD_ENDPOINT = "bad_endpoint"
+#: A tunnel host whose grant needs an interactive step-up: the dial was
+#: deliberately NOT attempted (non-interactive path), so this is not a
+#: reachability claim about the peer — see ``probe_candidates``.
+DETAIL_STEPUP_REQUIRED = "stepup_required"
+#: A tunnel host whose account is not tunnel-billing eligible (402).
+DETAIL_TUNNEL_BILLING_REQUIRED = "tunnel_billing_required"
+#: Resolving a tunnel grant raised a transport, token, or unexpected error.
+DETAIL_TUNNEL_GRANT_FAILED = "tunnel_grant_failed"
 PROBE_DETAIL_CODES: frozenset[str] = frozenset(
-    {DETAIL_OK, DETAIL_NOT_ATTEMPTED, DETAIL_NO_ANSWER, DETAIL_BAD_ENDPOINT}
+    {
+        DETAIL_OK,
+        DETAIL_NOT_ATTEMPTED,
+        DETAIL_NO_ANSWER,
+        DETAIL_BAD_ENDPOINT,
+        DETAIL_STEPUP_REQUIRED,
+        DETAIL_TUNNEL_BILLING_REQUIRED,
+        DETAIL_TUNNEL_GRANT_FAILED,
+    }
 )
 
 #: The one OPEN detail family: the dial RAISED, so the code carries the exception
@@ -1344,12 +1373,16 @@ class _AttemptOutcome:
     dial_silent: bool = False
 
 
+TunnelGrantResolver = Callable[[str], tuple[dict[str, str], str]]
+
+
 def probe_candidates(
     endpoints: Sequence[str],
     *,
     deadline: float | None,
     connect_cap: float,
     wait_all: bool = False,
+    grant_resolver: TunnelGrantResolver | None = None,
 ) -> CandidateProbe:
     """Dial every address a member declared, ALL of them at once, and take the first
     that answers.
@@ -1433,8 +1466,27 @@ def probe_candidates(
         upgrade would claim evidence this path never gathers.
         """
         started = time.monotonic()
+        headers: dict[str, str] | None = None
+        origin: str | None = None
         try:
-            sock = ws.dial_ws(endpoint, timeout=budget)
+            if grant_resolver is not None:
+                parsed = ws.parse_ws_endpoint(endpoint)
+                if parsed.scheme == "wss" and ws.tunnel_host_match(parsed.host):
+                    if parsed.port != ws.DEFAULT_PORT_BY_SCHEME["wss"]:
+                        finish(_AttemptOutcome(endpoint, None, DETAIL_BAD_ENDPOINT, 0.0))
+                        return
+                    try:
+                        headers, origin = grant_resolver(parsed.host)
+                    except StepUpRequiredError:
+                        finish(_AttemptOutcome(endpoint, None, DETAIL_STEPUP_REQUIRED, 0.0))
+                        return
+                    except TunnelBillingRequiredError:
+                        finish(_AttemptOutcome(endpoint, None, DETAIL_TUNNEL_BILLING_REQUIRED, 0.0))
+                        return
+                    except Exception:  # noqa: BLE001 — never stall probe pool on resolver error
+                        finish(_AttemptOutcome(endpoint, None, DETAIL_TUNNEL_GRANT_FAILED, 0.0))
+                        return
+            sock = ws.dial_ws(endpoint, timeout=budget, extra_headers=headers, origin=origin)
         except ws.WebSocketEndpointError:
             # A string that CLAIMS the scheme but does not parse (credentials, a
             # bad port): the endpoint is wrong, not the far side.
@@ -4019,11 +4071,17 @@ def lowest_id_admin(record: NetworkRecord, *, excluding: str = "") -> str:
     Lowest id rather than an election: every remaining member computes the same
     answer from the same list, so no round trip is needed and two devices cannot
     both decide they are the rotator.
+
+    A POOL MEMBER IS NEVER THE ROTATOR, whatever its stored role says (code review
+    round 1, MAJOR 1). Admission clamps such a row's role to ``drive``, so the
+    ``kind`` test here is the belt for a row written another way: rotating the
+    network hands out the new epoch secret, and a borrowed, unowned machine must
+    never be the device that mints it.
     """
     candidates = sorted(
         row.device_id
         for row in record.active_members()
-        if row.role == "admin" and row.device_id != excluding
+        if row.role == "admin" and row.kind != "pool" and row.device_id != excluding
     )
     return candidates[0] if candidates else ""
 
@@ -6637,6 +6695,26 @@ class _DialFlight:
     error: BaseException | None = None
 
 
+def _tcp_listener(address: tuple[str, int], backlog: int) -> socket.socket:
+    """Bind a relay endpoint without permitting a second Windows listener.
+
+    POSIX reuse permits a quick restart. Winsock's SO_REUSEADDR instead lets
+    another process bind a live address, even for the loopback control port.
+    """
+    option = (
+        getattr(socket, "SO_EXCLUSIVEADDRUSE") if sys.platform == "win32" else socket.SO_REUSEADDR
+    )
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        listener.setsockopt(socket.SOL_SOCKET, option, 1)
+        listener.bind(address)
+        listener.listen(backlog)
+    except BaseException:
+        listener.close()
+        raise
+    return listener
+
+
 class RelayServer:
     """The listener, the links, the dispatch, and the loopback control surface."""
 
@@ -6648,7 +6726,16 @@ class RelayServer:
         identity: DeviceIdentity | None = None,
         instance_id: str | None = None,
         audit: AuditLog | None = None,
+        tunnel_grant_resolver: TunnelGrantResolver | None = None,
     ) -> None:
+        #: Resolves ``(headers, origin)`` for a tunnel-pattern ``wss://`` host
+        #: before a dial, or ``None`` (no tunnel dials carry a grant). Phase 1
+        #: provides the seam on :class:`RelayServer` for caller-injected resolvers
+        #: — sync, because dials run on probe threads with no event loop;
+        #: daemon wiring builds the ``asyncio.run_coroutine_threadsafe`` bridge.
+        #: ``StepUpRequiredError`` from it is a typed refusal here, never a
+        #: hang (background redial / doctor).
+        self.tunnel_grant_resolver = tunnel_grant_resolver
         # ROOT IS ALWAYS A REAL PATH. ``store`` and ``audit`` treat ``None`` as "the
         # ambient config dir" and resolve it per call, but code that BUILDS a path
         # from it does not: ``read_stamp(self.root, ...)`` and the create path's
@@ -6978,10 +7065,7 @@ class RelayServer:
 
     def bind(self) -> tuple[str, int]:
         """Bind the peer listener. Returns the address it actually bound."""
-        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind((self.settings.listen_address, self.settings.port))
-        listener.listen(16)
+        listener = _tcp_listener((self.settings.listen_address, self.settings.port), 16)
         self._listener = listener
         host, port = listener.getsockname()[:2]
         # RECORD WHAT WE ACTUALLY BOUND. Every advertised endpoint is built from
@@ -7041,10 +7125,7 @@ class RelayServer:
         return server.address
 
     def bind_control(self) -> tuple[str, int]:
-        control = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        control.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        control.bind(("127.0.0.1", 0))
-        control.listen(8)
+        control = _tcp_listener(("127.0.0.1", 0), 8)
         self._control = control
         host, port = control.getsockname()[:2]
         self._control_port = int(port)
@@ -10455,7 +10536,18 @@ class RelayServer:
         return (sessions_ns, registry_ns, archived_ns)
 
     def _single_local_session_row(self, session_id: str) -> dict[str, Any] | None:
-        """Build the catalogue row for ONE ``session_id`` without scanning sibling dirs."""
+        """Build the catalogue row for ONE ``session_id`` without scanning sibling dirs.
+
+        A single-row read may pay its own (at most one) refusal-receipt read:
+        see :meth:`_apply_team_refusal_receipts`.
+        """
+        row = self._unstamped_single_local_session_row(session_id)
+        if row is not None:
+            self._apply_team_refusal_receipts([row])
+        return row
+
+    def _unstamped_single_local_session_row(self, session_id: str) -> dict[str, Any] | None:
+        """:meth:`_single_local_session_row` before the per-listing receipt pass."""
         from local_operator import resume
         from local_operator.session import temporary
         from local_operator.session.archived import archived_ids
@@ -10792,6 +10884,8 @@ class RelayServer:
                         **self._boot_row_state(sid),
                     }
                 )
+        # ONE receipt read for the page, never one per hydrated row.
+        self._apply_team_refusal_receipts(page)
         return page, start, len(ordered_stubs)
 
     def _rows_for_viewer(
@@ -10982,6 +11076,9 @@ class RelayServer:
                 seen.add(session_id)
         for row in self._mesh_hosted_rows(seen):
             rows.append(row)
+        # ONE receipt read for the whole listing (node2: ~266 rows), stamped
+        # before caching so a cached copy carries the same binding.
+        self._apply_team_refusal_receipts(rows)
         if CATALOG_CACHE_S > 0:
             cache[uncapped] = (now, dir_stamp, rows, frozenset(queued_claims))
             return [dict(row) for row in rows]
@@ -11029,8 +11126,17 @@ class RelayServer:
         same "no claim" an owner on an older build sends, never a guess. A
         stored row reports its runtime's last observation; the next resume
         re-verifies and rewrites it. One more ``stat`` per teamed row, cached.
+
+        A row whose session has NO record about its team may still be stamped
+        ``team_attached: false`` afterwards from the owner's live refusal
+        receipt, once per listing, by :meth:`_apply_team_refusal_receipts`.
+        This helper stays receipt-free so a listing never pays a store read per
+        row; every row producer runs that pass over its rows.
         """
-        from local_operator.resume import read_session_attachment, read_team_state
+        from local_operator.resume import (
+            read_session_attachment,
+            recorded_team_attached,
+        )
 
         session_dir = self.root / "sessions" / session_id
         stored = read_session_attachment(session_dir)
@@ -11040,10 +11146,77 @@ class RelayServer:
             "team": team,
         }
         if team:
-            state = read_team_state(session_dir)
-            if state is not None and state.team == team:
-                binding["team_attached"] = state.attached
+            # The shared rule 1 (``resume.recorded_team_attached``): the
+            # ``sessions`` tool reads local rows through the same function.
+            attached = recorded_team_attached(session_dir, team)
+            if attached is not None:
+                binding["team_attached"] = attached
         return binding
+
+    def _apply_team_refusal_receipts(self, rows: Sequence[dict[str, Any]]) -> None:
+        """Stamp ``team_attached: false`` from a live refusal receipt, where no record speaks.
+
+        WHY (operator, 2026-12-07: "This must be automatic ... should
+        automatically reattach"). ``team-state.json`` is written only by a
+        session PROCESS on a build that has :func:`resume.write_team_state`
+        (#5040). A session detached by a team edit BEFORE that release, and not
+        resumed since, has no record, so :meth:`_row_binding` listed it as a
+        plain ``team: lopdev`` — exactly the detached population a coordinator
+        must see. The owner already holds independent, current evidence: its
+        refusal receipt (``NotificationStore.record_team_restore_refusal``),
+        cleared only by a successful reattach
+        (``Session._write_team_restore_updates`` -> ``clear_team_restore_refusal``).
+        Reading, dismissing or pruning the inbox item never clears it, so an
+        operator action cannot fake an attach. The typed current claim (code +
+        team id in the receipt itself) exists only from 0.118.42 (#5017)
+        onward; a 0.118.38–0.118.41 (#5007) receipt names its team only through
+        its still-retained item, which ``current_team_restore_claims`` reads as
+        its pre-V2 fallback. A refusal older than that has no receipt and
+        stays no claim.
+
+        The rules (coordinator ruling, hold exactly):
+
+        * Only a row with a team and NO ``team_attached`` yet: any record
+          about that team (true or false) already decided it and always wins,
+          even over a stale receipt.
+        * Only a CURRENT, UNRESOLVED receipt whose team is the row's team. The
+          receipt carries a stable ``Team.id`` and the row a NAME; they are
+          joined exactly as the receipt's writer joined them
+          (``TeamRestoreRefusal.capture``): ``recorded_team_restore_id`` reads
+          the session's own recorded binding (``local-team-binding.json``) and
+          yields its id ONLY when that binding names this very team. A legacy
+          sidecar with no recorded binding resolves to ``""`` and never matches.
+        * NEVER ``true``: absence of a receipt is not evidence of attachment, so
+          the key stays omitted (no claim).
+
+        COST: one store read for the whole ``rows`` sequence, and none at all
+        when no row qualifies; the per-row id resolution runs only for the rare
+        row that holds a receipt. Never raises: an unreadable store or binding
+        is no claim, like an absent record.
+        """
+        candidates = {
+            str(row["session_id"]): row
+            for row in rows
+            if isinstance(row.get("binding"), dict)
+            and row["binding"].get("team")
+            and "team_attached" not in row["binding"]
+            and row.get("session_id")
+        }
+        if not candidates:
+            return
+        from local_operator.resume import refused_team_sessions
+
+        # The shared rule 2 (``resume.refused_team_sessions``), one store read
+        # for the whole page; the ``sessions`` tool's local rows use it too.
+        detached = refused_team_sessions(
+            self.root,
+            {session_id: str(row["binding"]["team"]) for session_id, row in candidates.items()},
+        )
+        for session_id in detached:
+            row = candidates[session_id]
+            # A fresh dict: a cached listing row's binding is shared with the
+            # cache's shallow copies, so never mutate it in place.
+            row["binding"] = {**row["binding"], "team_attached": False}
 
     def _mesh_hosted_rows(self, seen: set[str]) -> list[dict[str, Any]]:
         """Sessions this device hosts FOR the mesh that no other half lists yet.
@@ -12290,8 +12463,29 @@ class RelayServer:
         if attachment_agent or identity.team_name:
             from local_operator.resume import bind_session_attachment
 
+            follow_offer = None
+            if identity.team_name and "team_follow" in frame:
+                # The switch is read BEFORE any follow import (review R10): with
+                # it off, a peer's ``team_follow`` key changes nothing, not even
+                # which modules this process has loaded.
+                from local_operator import teams as teams_switch
+
+                if teams_switch._TEAM_FOLLOW_PUBLICATION_ENABLED:
+                    # Team follow slice 1B (code switch off by default): the
+                    # HEAD-signed grant is verified and consumed inside the
+                    # checked bind. The link is recorded only as the requester;
+                    # the frame's origin label is never the receipt.
+                    follow_offer = {
+                        "offer": frame.get("team_follow"),
+                        "create_key": create_key,
+                        "requester": link.device_id,
+                    }
             if not bind_session_attachment(
-                session_dir, team=identity.team_name, agent=attachment_agent, root=self.root
+                session_dir,
+                team=identity.team_name,
+                agent=attachment_agent,
+                root=self.root,
+                follow_offer=follow_offer,
             ):
                 raise MeshRefusal(
                     "session_create_failed", "the selected session attachment could not be saved"
@@ -14702,7 +14896,12 @@ class RelayServer:
                 if tier
             ]
             for tier in tiers:
-                probe = probe_candidates(tier, deadline=deadline, connect_cap=cap)
+                probe = probe_candidates(
+                    tier,
+                    deadline=deadline,
+                    connect_cap=cap,
+                    grant_resolver=getattr(self, "tunnel_grant_resolver", None),
+                )
                 attempts.extend(probe.attempts)
                 if probe.sock is None:
                     reason = probe.reason
@@ -15371,11 +15570,35 @@ class RelayServer:
             stored_invite = record.invite(invite_id)
             if stored_invite is None:
                 raise PairingRefusal("invite_invalid", "that invite was never minted here")
+            # A POOL INVITE IS ADMITTED ON ATTESTATION, NOT ON A PERSON (A8.1). The
+            # check runs HERE — before the share list is built and long before a card
+            # could be parked — so a joiner with no valid statement learns nothing
+            # from this relay and costs it nothing but a closed socket. It is
+            # deliberately keyed on the SAVED ROW's kind: an attestation offered
+            # against a ``device`` invite must never be able to stand in for the
+            # human confirmation that invite promises, so the row is the only
+            # authority here and a token's own claim is never read.
+            # Default missing ``member_kind`` (e.g. minimal invite stubs) fail-closed
+            # to ``"device"`` so human confirmation is never bypassed.
+            pool_join = getattr(stored_invite, "member_kind", "device") == "pool"
+            attestation: VerifiedAttestation | None = None
+            if pool_join:
+                attestation = _verified_pool_attestation(
+                    record, join_block=handshake.join_block, joiner_key=joiner_key
+                )
             check_offer_policy(stored_invite, handshake.join_block)
             offers_allowed = stored_invite.offers_credentials
             send_offer, offer_items, offer_detail = _pair_offer_for(
                 handshake, self.root, record.network_id, offers_allowed=offers_allowed
             )
+            if pool_join:
+                # §3.5: a pool member borrows SESSION-scoped model credentials and
+                # nothing device-bound, so the list it is shown is the list it may
+                # be granted. Filtering here rather than only at the grant keeps the
+                # joiner's receipt and this device's write from disagreeing.
+                offer_items = _pool_offer_items(offer_items)
+                offer_detail["offer_sent"] = len(offer_items)
+                offer_detail["offer_digest"] = offers_mod.digest_of(offer_items)
             if send_offer:
                 sock.sendall(
                     codec.seal(
@@ -15392,22 +15615,27 @@ class RelayServer:
             # refuses any answer to a stage-1 row (``pairing_not_ready``), and the
             # stage-2 flip in ``_inviter_human_step`` clears any decision written in
             # the meantime, so an early answer can never admit.
-            self._save_awaiting_joiner(
-                record=record,
-                invite_id=invite_id,
-                result=result,
-                joiner_id=joiner_id,
-                joiner_name=joiner_name,
-                peer_addr=peer_addr,
-                expires_at=ceremony_expires_at,
-                ceremony=ceremony,
-                offer=list(offer_items) if send_offer else [],
-                offer_state=(
-                    offers_mod.OWNER_SKIPPED
-                    if str(offer_detail.get("offer_skip") or "") == offers_mod.OWNER_SKIPPED
-                    else offers_mod.OWNER_SENT
-                ),
-            )
+            #
+            # NOT FOR A POOL JOINER (A8.1): a pod has no app, no screen and no person,
+            # so a card nobody can read is a deadline with nothing behind it. The
+            # admission is decided from the attestation instead.
+            if not pool_join:
+                self._save_awaiting_joiner(
+                    record=record,
+                    invite_id=invite_id,
+                    result=result,
+                    joiner_id=joiner_id,
+                    joiner_name=joiner_name,
+                    peer_addr=peer_addr,
+                    expires_at=ceremony_expires_at,
+                    ceremony=ceremony,
+                    offer=list(offer_items) if send_offer else [],
+                    offer_state=(
+                        offers_mod.OWNER_SKIPPED
+                        if str(offer_detail.get("offer_skip") or "") == offers_mod.OWNER_SKIPPED
+                        else offers_mod.OWNER_SENT
+                    ),
+                )
             stage = "ready_read"
             try:
                 ready = codec.open(reader.read_record_payload(deadline))
@@ -15446,19 +15674,65 @@ class RelayServer:
             conflict = membership_conflict(record, joiner_id, joiner_key)
             if conflict:
                 raise PairingRefusal("device_id_conflict", conflict)
-            decision = self._inviter_human_step(
-                record=record,
-                invite_id=invite_id,
-                result=result,
-                joiner_id=joiner_id,
-                joiner_name=joiner_name,
-                transcribed=typed,
-                peer_addr=peer_addr,
-                offer=offer_items,
-                offer_detail=offer_detail,
-                expires_at=ceremony_expires_at,
-                ceremony=ceremony,
-            )
+            if pool_join:
+                # A8.1: NO CARD. The human act was minting the grant on this device;
+                # what stands in for their confirmation is the provisioning plane's
+                # signature over THIS joiner's key, verified before the offer above.
+                # REFUSED, NEVER ASSERTED: a pool join that reached here without a
+                # verified statement is a programming error in this function, and
+                # `python -O` strips an ``assert`` — which would turn this guard into
+                # an admission (security review round 1, NIT 1). The code is
+                # ``internal``, not ``protocol_error``: the peer did nothing wrong.
+                if attestation is None:
+                    raise PairingRefusal(
+                        "internal",
+                        "the pool admission has no verified attestation, so nothing was "
+                        "admitted",
+                    )
+                pool_role = _pool_admitted_role(record, invite_id)
+                decision = PairDecision(
+                    invite_id=invite_id,
+                    decision="admit",
+                    matched=True,
+                    reason="",
+                    answered_by=f"attestation:{attestation.key_id}",
+                    # Nobody is here to choose a subset, so the default is what was
+                    # offered (§3.3's y/N rule) — already the session-scoped set.
+                    shares=offers_mod.owner_default_shares(offer_items),
+                )
+                self.audit.record(
+                    AuditEvent(
+                        event="pairing_confirmed",
+                        actor=joiner_id,
+                        subject=record.network_id,
+                        network_id=record.network_id,
+                        epoch=record.epoch,
+                        outcome="ok",
+                        detail={
+                            "subject": joiner_id,
+                            "role": pool_role,
+                            "answered_by": decision.answered_by,
+                            "shares": len(decision.shares),
+                            # The provider's own handle for the instance, so a
+                            # dispute has a subject on this side too (§5.5).
+                            "workload_id": attestation.workload_id,
+                        },
+                    )
+                )
+            else:
+                decision = self._inviter_human_step(
+                    record=record,
+                    invite_id=invite_id,
+                    result=result,
+                    joiner_id=joiner_id,
+                    joiner_name=joiner_name,
+                    transcribed=typed,
+                    peer_addr=peer_addr,
+                    offer=offer_items,
+                    offer_detail=offer_detail,
+                    expires_at=ceremony_expires_at,
+                    ceremony=ceremony,
+                )
             if (
                 decision.reason == "sas_mismatch"
                 and decision.decision != "admit"
@@ -15520,10 +15794,24 @@ class RelayServer:
                     device_id=joiner_id,
                     public_key=joiner_key,
                     name=joiner_name,
-                    role=_invite_role(record, invite_id),
-                    capabilities=sorted(_invite_capabilities(record, invite_id)),
+                    role=(
+                        _pool_admitted_role(record, invite_id)
+                        if pool_join
+                        else _invite_role(record, invite_id)
+                    ),
+                    # R-I11, CLAMPED AGAIN: ``invite.mint`` already intersected a pool
+                    # invite's capabilities with ``POOL_ALLOWED_CAPABILITIES``, but this
+                    # reads a SAVED ROW (which a hand edit, a future writer or an older
+                    # build could have left wide), and the row is what every later
+                    # decision consults. Defence in depth, one helper, same rule.
+                    capabilities=(
+                        clamp_pool_capabilities(_invite_capabilities(record, invite_id))
+                        if pool_join
+                        else sorted(_invite_capabilities(record, invite_id))
+                    ),
+                    kind="pool" if pool_join else "device",
                     added_by=record.self_device_id,
-                    added_via="invite",
+                    added_via="invite:pool" if pool_join else "invite",
                     # ONLY WHAT THE JOINER DECLARED. The observed source address
                     # was the fallback here, and it is a LIE: its port is a
                     # client-side ephemeral, closed by the time anything dials it.
@@ -15561,6 +15849,10 @@ class RelayServer:
                     owner_name=self.identity.name or record.self_device_id,
                     root=self.root,
                     audit=self.audit,
+                    # §3.5's credential half: a pool member borrows session-scoped
+                    # model credentials and nothing device-bound, and this flag is
+                    # the belt to the offer's own filter above.
+                    pool_member=pool_join,
                 )
                 store.save(record, self.root)
             state = store.require_secrets(result.network_id, self.root)
@@ -15605,6 +15897,12 @@ class RelayServer:
                         "role": member_row.role,
                         "member_kind": member_row.kind,
                         "epoch": record.epoch,
+                        # WHAT THE MEMBER MAY ACTUALLY DO, recorded rather than left to
+                        # be inferred (security review round 1, MINOR 2): the clamp is
+                        # silent by design, so the resulting set is this row's answer
+                        # to "what did admission narrow it to" — read here instead of
+                        # re-deriving it from a role table a later build may have moved.
+                        "capabilities": list(member_row.capabilities),
                         # The granted count, beside the requested one on
                         # ``pairing_confirmed`` — the two differ exactly when a
                         # share was dropped, which is the case the audit exists to
@@ -16026,8 +16324,32 @@ class RelayServer:
             # A WebSocket carrier dials itself: there is no ``host:port`` to hand
             # to a TCP connect, and the upgrade is the connect. Trust is still the
             # handshake's call below.
+            headers = None
+            origin = None
+            grant_resolver = getattr(self, "tunnel_grant_resolver", None)
+            if grant_resolver is not None:
+                try:
+                    parsed = ws.parse_ws_endpoint(host)
+                except ws.WebSocketEndpointError:
+                    return None, "bad_endpoint"
+                if parsed.scheme == "wss" and ws.tunnel_host_match(parsed.host):
+                    if parsed.port != ws.DEFAULT_PORT_BY_SCHEME["wss"]:
+                        return None, DETAIL_BAD_ENDPOINT
+                    try:
+                        headers, origin = grant_resolver(parsed.host)
+                    except StepUpRequiredError:
+                        return None, DETAIL_STEPUP_REQUIRED
+                    except TunnelBillingRequiredError:
+                        return None, DETAIL_TUNNEL_BILLING_REQUIRED
+                    except (
+                        Exception
+                    ):  # noqa: BLE001 — surface typed refusal rather than crashing dial
+                        return None, DETAIL_TUNNEL_GRANT_FAILED
             try:
-                sock = cast(socket.socket, ws.dial_ws(host, timeout=budget))
+                sock = cast(
+                    socket.socket,
+                    ws.dial_ws(host, timeout=budget, extra_headers=headers, origin=origin),
+                )
             except ws.WebSocketEndpointError:
                 return None, "bad_endpoint"
             except OSError as exc:
@@ -19732,6 +20054,7 @@ class RelayServer:
             deadline=deadline,
             connect_cap=PROBE_CONNECT_TIMEOUT_S,
             wait_all=True,
+            grant_resolver=getattr(self, "tunnel_grant_resolver", None),
         )
         winner_row: dict[str, Any] | None = None
         if probe.sock is not None:
@@ -20081,6 +20404,122 @@ def build_stamp() -> dict[str, str]:
     return {"version": number, "source_ref": ref}
 
 
+def _attestation_now() -> int:
+    """The clock a pool statement is checked against, as its own seam.
+
+    A function rather than a bare ``time.time()`` call because the window rules
+    are exact boundaries (skew, expiry, maximum life) and a cell has to place
+    itself on one: patching this name moves the verifier's clock without moving
+    every other timestamp this module writes.
+    """
+    return int(time.time())
+
+
+def _verified_pool_attestation(
+    record: NetworkRecord,
+    *,
+    join_block: Mapping[str, Any],
+    joiner_key: str,
+    now: float | None = None,
+) -> VerifiedAttestation:
+    """This pool joiner's provider statement, verified, or a refusal.
+
+    THREE BINDINGS, each one closing the way a stolen grant could otherwise be
+    spent, and all three required (``mesh-compute-pool.md`` §3.2, A8.1):
+
+    * the NETWORK — a statement minted for another tenant is refused by name
+      (``remote_compute_attestation_network_mismatch``), so a grant for one user's
+      network cannot admit a pod into another's;
+    * the DEVICE KEY — the statement must name the very 32-byte key this joiner
+      PROVED in the handshake (the auth frame is signed with it, and the id it
+      declared is that key's fingerprint), so a leaked grant plus somebody else's
+      statement admits nobody;
+    * the WINDOW — a statement is current within the plan's skew and claims a
+      bounded life, which is what makes a replayed one worthless after it.
+
+    WHAT THIS VERSION DOES NOT BIND, stated so the next reader does not assume it
+    (security review round 1, MINOR 3). v1 binds ``(network_id, device_key,
+    window)`` and nothing else: the statement carries an ``account_id``, but no
+    grant id and no account is PINNED here, because the grant this joiner redeems
+    is minted by a person before the provider exists (``expect_workload_id=None``
+    above is the same fact). Binding the statement to a specific pool grant or
+    billing account is the v2 statement's work, reserved in ``agent-server``'s
+    ``docs/REMOTE_COMPUTE.md``; until then the security this door buys rests on the
+    three bindings above plus the key set the operator pinned.
+
+    A MALFORMED OR UNPINNED KEY SET REFUSES BEFORE ANY STATEMENT IS READ: the
+    pinned keys are the trust root, and "no keys configured" must never read as
+    "no signature needed".
+
+    ``expect_workload_id=None`` is deliberate and is the ONE place in the mesh
+    that passes it: the grant this joiner redeems was minted by a person before
+    the provider existed, so no workload id was knowable then (see
+    :func:`local_operator.remote_compute.attestation.verify_attestation`). The
+    statement must still NAME one, and the verified id is recorded on the
+    admission's audit row.
+    """
+    from local_operator.remote_compute import attestation as attestation_mod
+
+    keys = attestation_mod.parse_pinned_keys(record.attestation_keys)
+    frame = join_block.get("attestation")
+    if not isinstance(frame, Mapping):
+        raise attestation_mod.AttestationRefusal(
+            attestation_mod.CODE_MISSING_ATTESTATION,
+            "a pool member joins with the provisioning plane's attestation, and this "
+            "join carried none",
+        )
+    fields: dict[str, str] = {}
+    for name in ("payload_b64", "signature", "key_id"):
+        value = frame.get(name)
+        if not isinstance(value, str) or not value:
+            raise attestation_mod.AttestationRefusal(
+                attestation_mod.CODE_MALFORMED_PAYLOAD,
+                f"the attestation's {name!r} is not a non-empty string",
+            )
+        fields[name] = value
+    try:
+        device_key = wire.unb64u(joiner_key)
+    except (ValueError, TypeError) as exc:
+        raise attestation_mod.AttestationRefusal(
+            attestation_mod.CODE_DEVICE_MISMATCH,
+            "the joining device's public key is not readable, so no statement can be "
+            "checked against it",
+        ) from exc
+    if len(device_key) != 32:
+        raise attestation_mod.AttestationRefusal(
+            attestation_mod.CODE_DEVICE_MISMATCH,
+            "the joining device's public key is not 32 bytes, so it is not an Ed25519 key",
+        )
+    return attestation_mod.verify_attestation(
+        payload_b64=fields["payload_b64"],
+        signature=fields["signature"],
+        key_id=fields["key_id"],
+        keys=keys,
+        expect_workload_id=None,
+        expect_network_id=record.network_id,
+        expect_device_key=device_key,
+        now=_attestation_now() if now is None else int(now),
+    )
+
+
+def _pool_offer_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The share list a POOL joiner may be shown: session-scoped keys only (§3.5).
+
+    A pool member borrows session-scoped model credentials and may never hold one
+    that is device-bound, so the device-scoped rows are removed from the LIST as
+    well as from the grant: the joiner's receipt is what its own operator reads,
+    and a key that will not be granted must not appear on it as "not yet served".
+    The rule itself (which keys are device-bound) is ``offers``'s, not this
+    function's — see :func:`local_operator.network.credentials.offers.session_scoped_keys`
+    and :func:`local_operator.network.credentials.offers.is_pool_excluded_key` for the
+    two spellings of the GitHub adapter's credential.
+    """
+    from local_operator.network.credentials import offers as offers_mod
+
+    allowed = set(offers_mod.session_scoped_keys([str(item.get("key") or "") for item in items]))
+    return [item for item in items if str(item.get("key") or "") in allowed]
+
+
 def _pair_offer_for(
     handshake: Handshake, root: Path, network_id: str, *, offers_allowed: bool = True
 ) -> tuple[bool, list[dict[str, Any]], dict[str, Any]]:
@@ -20143,6 +20582,7 @@ def _grant_pair_shares(
     root: Path,
     audit: Any,
     offers_allowed: bool = True,
+    pool_member: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Admission's credential grants: ``(granted, reduced)``. Caller holds the lock.
 
@@ -20161,6 +20601,15 @@ def _grant_pair_shares(
     between the offer and the confirm; the document refused the key) is DROPPED
     with an audit row and left out of the receipt, which names the remedy. Labels
     and emails never enter the audit (§9: masked is display-level).
+
+    ``pool_member`` is the BELT to the caller's offer filter (§3.5): a pool member
+    borrows session-scoped model credentials and nothing device-bound, and every
+    device-scoped key is dropped here as well as from the list the joiner saw — a
+    decision naming one anyway (a hand-written row, a future caller) must not be
+    able to place it. "Device-scoped" is
+    :func:`local_operator.network.credentials.offers.is_pool_excluded_key`, which
+    covers BOTH spellings of the GitHub adapter's credential (``github`` and
+    ``secret:GITHUB_APP``).
     """
     if not offers_allowed:
         # INDEPENDENT OF THE OFFER (defence in depth for ``--no-credential-offers``):
@@ -20179,6 +20628,16 @@ def _grant_pair_shares(
     servable = offers_mod.served_keys(offer_items)
     wanted = [key for key in decision.shares if key in servable]
     reduced = [key for key in servable if key not in set(wanted)]
+    if pool_member:
+        # ONE RULE, TWO SITES: the same helper the offer was filtered with, so the
+        # list a pool joiner was shown and the set it may be granted cannot drift.
+        session_scoped = set(offers_mod.session_scoped_keys(servable))
+        for key in [key for key in wanted if key not in session_scoped]:
+            _audit_pair_grant(
+                audit, record, joiner_id, key, holders=0, skipped="pool_session_scope_only"
+            )
+            reduced.append(key)
+        wanted = [key for key in wanted if key in session_scoped]
     if not wanted:
         return [], reduced
     granted: list[str] = []
@@ -20417,6 +20876,24 @@ def _remaining_of(record: NetworkRecord | None, invite_id: str) -> float:
 def _invite_role(record: NetworkRecord, invite_id: str) -> str:
     invite = record.invite(invite_id)
     return invite.role if invite else "read"
+
+
+def _pool_admitted_role(record: NetworkRecord, invite_id: str) -> str:
+    """The role a POOL joiner is admitted with: never ``admin`` (code review MAJOR 1).
+
+    ``invite.mint`` refuses ``role="admin"`` for a pool grant, so this is the
+    second seat of one rule: the row this reads is on disk, and a hand edit, an
+    older build or a future writer can leave one that says ``admin``. The admitted
+    member's ``role`` is what :func:`lowest_id_admin` and the credential owner's
+    ``_is_admin`` consult, so a narrowed capability set beside a role still reading
+    ``admin`` would be a membership authority nobody granted. ``drive`` is the
+    clamp's direction because it is what a session-running member is minted as;
+    a ``read`` row keeps ``read``, so nothing is ever widened by this.
+    """
+    role = _invite_role(record, invite_id)
+    if role in POOL_MEMBER_ROLES:
+        return role
+    return "drive"
 
 
 def _invite_capabilities(record: NetworkRecord, invite_id: str) -> set[str]:

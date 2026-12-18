@@ -38,6 +38,7 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 
@@ -86,6 +87,10 @@ MUSIC_GEN_TOOL_NAMES: frozenset[str] = frozenset(
         "modify_music",
     }
 )
+
+VIDEO_GEN_TOOL_NAMES: frozenset[str] = frozenset({"generate_video"})
+
+_MONITOR_ALERT_KINDS: frozenset[str] = frozenset({"disabled", "stalled", "blind"})
 
 BRIDGE_POST_OPS: frozenset[str] = frozenset(
     {
@@ -155,6 +160,9 @@ _HUB_LABEL = re.compile(r"\blabel=(['\"])(.*?)\1")
 _HUB_JOB = re.compile(r"\bjob=(['\"])(.*?)\1")
 _HUB_ENVELOPE = re.compile(r"^<(parent-message|subagent-message)\b[^>]*>\n([\s\S]*)\n</\1>$")
 _MUSIC_DIGEST_RE = re.compile(r"^[a-f0-9]{32}$")
+_MEDIA_JOB_ID_RE = re.compile(r"\A[a-zA-Z0-9_-]+\Z")
+_VIDEO_CONTENT_TYPE_RE = re.compile(r"\Avideo/[a-z0-9.+-]+\Z", re.IGNORECASE)
+_VIDEO_DIGEST_RE = re.compile(r"\A[a-f0-9]{32}\Z")
 
 _COUNT_ORDER: tuple[str, ...] = (
     "class:files",
@@ -315,6 +323,7 @@ class CondenseRecord:
     started_at: float | None = None  # ms epoch (optional, live/parity tool start)
     ended_at: float | None = None  # ms epoch (optional, live/parity tool end)
     is_music_job: bool = False
+    is_video_job: bool = False
     is_image_gen: bool = False
     # True for non-error queued local or relayed `tool(name="ask")` calls that
     # anchor inline ask cards/responses and must split collapsed tool groups.
@@ -328,6 +337,9 @@ class CondenseRecord:
     receipt: HubReceipt | None = None
     bridge_sender: str = ""
     has_music_receipt: bool = False
+    has_video_receipt: bool = False
+    # True only for producer-typed monitor_prompt lifecycle alerts (disabled/stalled/blind).
+    monitor_alert: bool = False
     # Media flags (attachment refs vs inline base64)
     has_media: bool = False
     has_inline_media: bool = False
@@ -821,6 +833,10 @@ def is_music_gen_tool(tool_name: str) -> bool:
     return tool_name in MUSIC_GEN_TOOL_NAMES
 
 
+def is_video_gen_tool(tool_name: str) -> bool:
+    return tool_name in VIDEO_GEN_TOOL_NAMES
+
+
 def _has_progress_details_discriminator(details: Any) -> bool:
     """Port of ``tool-row-model.ts::progressDetailsFrom`` discriminator gate.
 
@@ -894,6 +910,142 @@ def _music_receipt_media_refs(details: Mapping[str, Any]) -> list[MediaRef]:
                 )
             )
     return refs
+
+
+def _media_job_id(value: Any) -> str | None:
+    return value if isinstance(value, str) and _MEDIA_JOB_ID_RE.match(value) else None
+
+
+def _video_digest(details: Mapping[str, Any]) -> str | None:
+    digest = details.get("digest")
+    if isinstance(digest, str) and _VIDEO_DIGEST_RE.match(digest):
+        return digest
+    digests = details.get("digests")
+    if isinstance(digests, list):
+        for item in digests:
+            if isinstance(item, str) and _VIDEO_DIGEST_RE.match(item):
+                return item
+    return None
+
+
+def is_video_receipt(details: Any) -> bool:
+    """Port of Desktop ``transcript-reducer.ts::videoReceiptOf`` structural gate."""
+    if not isinstance(details, Mapping):
+        return False
+    raw_job = details.get("job")
+    job = _media_job_id(raw_job if raw_job is not None else details.get("job_id"))
+    if (
+        not job
+        or not _media_job_id(details.get("job_id"))
+        or not isinstance(details.get("content_type"), str)
+        or not _VIDEO_CONTENT_TYPE_RE.match(details["content_type"])
+        or (details.get("media_result") is not True and _media_job_id(raw_job) is None)
+        or ("material" in details and details["material"] != "video")
+    ):
+        return False
+    return True
+
+
+def _video_receipt_media_refs(details: Mapping[str, Any]) -> list[MediaRef]:
+    raw_job = details.get("job")
+    job = _media_job_id(raw_job if raw_job is not None else details.get("job_id"))
+    digest = _video_digest(details)
+    ct = details.get("content_type")
+    if not job or not digest or not isinstance(ct, str) or not _VIDEO_CONTENT_TYPE_RE.match(ct):
+        return []
+    raw_dur = details.get("duration_s")
+    dur = (
+        float(raw_dur)
+        if isinstance(raw_dur, (int, float))
+        and not isinstance(raw_dur, bool)
+        and math.isfinite(raw_dur)
+        and raw_dur > 0
+        else None
+    )
+    return [
+        MediaRef(
+            id=f"video:{job}:{digest}",
+            attachment=digest,
+            data=None,
+            kind="video",
+            mime_type=ct,
+            duration_s=dur,
+        )
+    ]
+
+
+def _video_status_completed_receipt(details: Any) -> dict[str, Any] | None:
+    """Port of Desktop ``tool-result-details.ts::videoStatusDetails`` + ``toolResultFacts``.
+
+    Accepts both terminal status rereads (``state == "completed"``, ``job_id``)
+    and direct cold polls (``state`` and ``job_id`` absent, ``job`` present),
+    rejecting faulted or non-video payloads.
+    """
+    if (
+        not isinstance(details, Mapping)
+        or details.get("__fault")
+        or ("material" in details and details["material"] != "video")
+    ):
+        return None
+    direct = details.get("state") is None and details.get("job_id") is None
+    job = _media_job_id(details.get("job") if direct else details.get("job_id"))
+    if not job or (details.get("job") is not None and details.get("job") != job):
+        return None
+    if not direct and details.get("state") != "completed":
+        return None
+    ct = details.get("content_type")
+    if not isinstance(ct, str) or not _VIDEO_CONTENT_TYPE_RE.match(ct):
+        return None
+    raw_dur = details.get("duration_s")
+    dur = (
+        float(raw_dur)
+        if isinstance(raw_dur, (int, float))
+        and not isinstance(raw_dur, bool)
+        and math.isfinite(raw_dur)
+        and raw_dur > 0
+        else None
+    )
+    return {
+        "job": job,
+        "job_id": job,
+        "content_type": ct,
+        "digest": _video_digest(details),
+        "duration_s": dur,
+    }
+
+
+def video_job_id_of(
+    tool_name: str,
+    *,
+    phase: str,
+    is_error: bool,
+    stopped: bool,
+    never_sent: bool,
+    not_run_kind: str | None,
+    not_run_reason: str | None,
+    has_media: bool,
+    details: Any,
+) -> str | None:
+    """Port of Desktop ``image-gen-card-model.ts::videoJobIdOf``.
+
+    Matches only a settled, successful detached registration
+    (``stage == "queued"`` without inline media or any fault).
+    """
+    if (
+        not is_video_gen_tool(tool_name)
+        or phase != "done"
+        or is_error
+        or stopped
+        or never_sent
+        or not_run_kind
+        or not_run_reason
+        or has_media
+        or not isinstance(details, Mapping)
+        or details.get("stage") != "queued"
+        or details.get("__fault")
+    ):
+        return None
+    return _media_job_id(details.get("job_id"))
 
 
 def _float_or_none(value: Any) -> float | None:
@@ -1158,12 +1310,16 @@ def stays_visible_while_collapsed(record: CondenseRecord) -> bool:
     # Settled ask answers, deadline notices, and queued local/relayed `ask`
     # tool calls stay visible outside collapsed tool groups so the user always
     # sees questions inline where they were asked (splitting long tool runs at
-    # each ask site instead of bunching responses at the bottom). Mid-turn
+    # each ask site instead of bunching responses at the bottom). Monitor
+    # lifecycle alerts (disabled/stalled/blind) stay pinned inline so a watch
+    # unable to report changes is never hidden behind a work bar. Mid-turn
     # context compaction rolls cleanly into its enclosing tool group instead of
     # splitting `[tool 1, compaction, tool 2]` into two groups. Standalone
     # post-answer compaction stays visible via `is_statement_row`, and quiet
     # groups explicitly keep compaction as a splitter below.
     if record.kind in ("ask_response", "ask_timeout"):
+        return True
+    if record.kind == "custom" and record.monitor_alert:
         return True
     if record.kind == "tool" and record.is_queued_ask:
         return True
@@ -1192,18 +1348,32 @@ def owns_detached_music_job(record: CondenseRecord) -> bool:
     return record.kind == "tool" and is_music_gen_tool(record.tool_name) and record.is_music_job
 
 
+def owns_detached_media_job(record: CondenseRecord) -> bool:
+    """Port of Desktop ``turn-collapse-model.ts::ownsDetachedMediaJob``."""
+    return record.kind == "tool" and (
+        (is_music_gen_tool(record.tool_name) and record.is_music_job)
+        or record.is_video_job
+        or record.has_video_receipt
+    )
+
+
 def owns_material_artifact(record: CondenseRecord) -> bool:
     if record.kind == "supplement":
         return True
     if record.kind == "custom":
-        if record.has_media or bool(record.media_refs) or record.has_music_receipt:
+        if (
+            record.has_media
+            or bool(record.media_refs)
+            or record.has_music_receipt
+            or record.has_video_receipt
+        ):
             return True
         return False
     if record.kind != "tool":
         return False
     if record.is_image_gen or is_image_gen_tool(record.tool_name):
         return True
-    if owns_detached_music_job(record):
+    if owns_detached_media_job(record):
         return True
     # Non-picture media (video, audio) stays pinned inline because collapsed
     # tool-group thumbnail strips preview pictures only. Picture-only tool calls
@@ -1216,9 +1386,11 @@ def owns_material_artifact(record: CondenseRecord) -> bool:
 def is_trace_foldable(record: CondenseRecord) -> bool:
     if record.kind != "tool":
         return False
-    if is_music_gen_tool(record.tool_name) and record.phase != "done":
+    if (
+        is_music_gen_tool(record.tool_name) or is_video_gen_tool(record.tool_name)
+    ) and record.phase != "done":
         return False
-    return not is_quiet_turn_call(record) and not owns_detached_music_job(record)
+    return not is_quiet_turn_call(record) and not owns_detached_media_job(record)
 
 
 def is_internal_episode_origin(record: CondenseRecord) -> bool:
@@ -1231,7 +1403,7 @@ def is_internal_episode_origin(record: CondenseRecord) -> bool:
             and record.id.startswith("subagent:")
             and len(record.id) > len("subagent:")
         )
-    if record.kind != "custom" or record.level == "error":
+    if record.kind != "custom" or record.level == "error" or record.monitor_alert:
         return False
     trigger = trigger_of(record)
     if trigger is None or trigger == "user":
@@ -1742,6 +1914,10 @@ def runs_of(rows: Sequence[Row]) -> list[TurnRun]:
 
 def agent_turn_heads(rows: Sequence[Row]) -> set[str]:
     """Port of `transcript-rows.ts::agentTurnHeads`."""
+    return _agent_turn_heads(rows, runs_of(rows))
+
+
+def _agent_turn_heads(rows: Sequence[Row], runs: Iterable[TurnRun]) -> set[str]:
     heads: set[str] = set()
 
     def _renders(row: Row) -> bool:
@@ -1749,7 +1925,7 @@ def agent_turn_heads(rows: Sequence[Row]) -> set[str]:
             row.record.kind == "tool" and not is_quiet_turn_call(row.record)
         )
 
-    for span in runs_of(rows):
+    for span in runs:
         anchored = rows[span.opening_index].record.kind == "user" or span.opening_index == 0
         if not anchored:
             continue
@@ -1785,7 +1961,7 @@ def _group_splitter_of(record: CondenseRecord) -> bool:
         return True
     if stays_visible_while_collapsed(record):
         return True
-    if owns_detached_music_job(record):
+    if owns_detached_media_job(record) or (record.kind == "custom" and record.has_video_receipt):
         return True
     return record.kind == "assistant" and paints_something(record)
 
@@ -3130,9 +3306,13 @@ def _plan_run(
             return True
         if opening_receipt_pin == idx:
             return True
-        if owns_detached_music_job(rec):
+        if owns_detached_media_job(rec) or (rec.kind == "custom" and rec.has_video_receipt):
             return True
-        if rec.kind == "tool" and is_music_gen_tool(rec.tool_name) and rec.phase != "done":
+        if (
+            rec.kind == "tool"
+            and (is_music_gen_tool(rec.tool_name) or is_video_gen_tool(rec.tool_name))
+            and rec.phase != "done"
+        ):
             return True
         if pin_extra is not None and pin_extra(rec):
             return True
@@ -3327,7 +3507,7 @@ def _plan_run(
             and group is None
             and facts.actions == 0
             and facts.duration_s is None
-            and not collect_segment_intents(seg_rows)
+            and not facts.intents
             and facts.receipt_sender is None
         )
         collapsed_here = fold_eligible and not has_nothing_to_show
@@ -3445,7 +3625,7 @@ def _harness_row_funcs() -> tuple[Any, Any, Any, Any, Any]:
             is_harness_chrome,
             is_harness_injection,
             is_hidden_tool_row,
-            is_internal_mcp_notice_row,
+            is_internal_transcript_notice_row,
         )
 
         _HARNESS_ROWS_FUNCS = (
@@ -3453,7 +3633,7 @@ def _harness_row_funcs() -> tuple[Any, Any, Any, Any, Any]:
             is_hidden_tool_row,
             is_harness_chrome,
             is_harness_injection,
-            is_internal_mcp_notice_row,
+            is_internal_transcript_notice_row,
         )
     return _HARNESS_ROWS_FUNCS
 
@@ -3570,13 +3750,13 @@ def _durable_record_body_from_entry(
     supplements: bool = True,
     diff_bindings: bool = False,
 ) -> CondenseRecord | None:
-    is_binding_notice_row, is_hidden_tool_row, _, _, is_internal_mcp_notice_row = (
+    is_binding_notice_row, is_hidden_tool_row, _, _, is_internal_transcript_notice_row = (
         _harness_row_funcs()
     )
     if (
         is_binding_notice_row(entry)
         or is_hidden_tool_row(entry)
-        or is_internal_mcp_notice_row(entry)
+        or is_internal_transcript_notice_row(entry)
     ):
         return None
 
@@ -3752,16 +3932,32 @@ def _durable_record_body_from_entry(
         if ctype == "audio_settle_v1" and details_map.get("terminal") is True:
             # Terminal audio settlement renders a cost caption even when `detail` is empty.
             text = str(details_map.get("text") or details_map.get("detail") or "audio_settle_v1")
+            music = False
+            video = False
         else:
             raw_t = details_map.get("text")
             if raw_t is None:
                 raw_t = details_map.get("detail")
             text = "" if raw_t is None else str(raw_t)
-            if not text.strip():
+            music = ctype == "job_result" and is_music_receipt(details_map)
+            video = ctype == "job_result" and not music and is_video_receipt(details_map)
+            # Media receipts carry their own visible card even without prose.
+            if not text.strip() and not music and not video:
                 return None
-        music = ctype == "job_result" and is_music_receipt(details_map)
-        music_refs = _music_receipt_media_refs(details_map) if music else []
+        media_refs = (
+            _music_receipt_media_refs(details_map)
+            if music
+            else _video_receipt_media_refs(details_map) if video else []
+        )
         bridge_sender = _bridge_sender_name(details_map) if ctype == "team_bridge_message" else ""
+        # Lifecycle alerts and routine deltas share `monitor_prompt`; rely strictly
+        # on the producer's `details.kind`, never prose or opt-in `notify`.
+        raw_kind = details_map.get("kind")
+        monitor_alert = (
+            ctype == "monitor_prompt"
+            and isinstance(raw_kind, str)
+            and raw_kind in _MONITOR_ALERT_KINDS
+        )
         lvl = "error" if ctype == "session_incident" else "info"
         return CondenseRecord(
             kind="custom",
@@ -3774,8 +3970,10 @@ def _durable_record_body_from_entry(
             level=lvl,
             bridge_sender=bridge_sender,
             has_music_receipt=music,
-            has_media=bool(music_refs),
-            media_refs=tuple(music_refs),
+            has_video_receipt=video,
+            monitor_alert=monitor_alert,
+            has_media=bool(media_refs),
+            media_refs=tuple(media_refs),
         )
 
     role = str(payload.get("role") or "")
@@ -3889,6 +4087,28 @@ def _durable_record_body_from_entry(
             intent = _sanitize_intent_value(payload.get("intent"))
         refs, has_inline = extract_media_refs(payload, rec_id)
         is_error = False if interrupted else bool(payload.get("is_error"))
+        has_video_receipt = False
+        if tool_name == "video_status" and not is_error and not interrupted:
+            vs_receipt = _video_status_completed_receipt(details_map)
+            if vs_receipt is not None:
+                has_video_receipt = True
+                if not refs:
+                    refs = _video_receipt_media_refs(vs_receipt)
+        fault_kind = details_map.get("__fault")
+        is_video_job = (
+            video_job_id_of(
+                tool_name,
+                phase="done",
+                is_error=is_error,
+                stopped=interrupted,
+                never_sent=False,
+                not_run_kind=fault_kind if isinstance(fault_kind, str) else None,
+                not_run_reason=None,
+                has_media=bool(refs),
+                details=details_map,
+            )
+            is not None
+        )
         is_queued_ask = (
             tool_name == "ask"
             and not is_error
@@ -3915,8 +4135,10 @@ def _durable_record_body_from_entry(
                 and _has_progress_details_discriminator(details_map)
                 and music_job_id_of(details_map) is not None
             ),
+            is_video_job=is_video_job,
             is_image_gen=is_image_gen_tool(tool_name),
             is_queued_ask=is_queued_ask,
+            has_video_receipt=has_video_receipt,
             has_media=bool(refs),
             has_inline_media=has_inline,
             media_refs=tuple(refs),
@@ -4252,7 +4474,7 @@ def _segment_starts_invocation(seg: SegmentPlan) -> bool:
     return False
 
 
-def _project_mode_segments(
+def _project_segments(
     *,
     run_plan: RunCollapsePlan,
     all_rows: Sequence[Row],
@@ -4261,10 +4483,8 @@ def _project_mode_segments(
     call_owner_seq: Mapping[str, int],
     heads: set[str],
     complete: bool,
-    is_by_turn: bool,
-    narration_seqs_set: set[int],
 ) -> tuple[list[int], list[CondensedSegmentSummary]]:
-    """Build visible seqs and collapsed segment summaries for one mode."""
+    """Build visible seqs and collapsed segment summaries for both display modes."""
     hidden_row_ids: set[str] = set()
     for seg in run_plan.segments:
         if seg.collapsed:
@@ -4318,11 +4538,14 @@ def _project_mode_segments(
                 if r.record.kind == "tool" and r.record.tool_call_id
             }
             candidate_start = p_first_seq
-            for raw in raw_rows:
-                if raw.seq >= p_first_seq:
-                    break
-                if prev_paint_seq is not None and raw.seq <= prev_paint_seq:
-                    continue
+            # Narration can split a single long run into hundreds of bars. Only
+            # the gap after the preceding painted row can contain a leading
+            # owner; walking from the start for every bar is quadratic.
+            gap_start = (
+                bisect_right(raw_seqs_ordered, prev_paint_seq) if prev_paint_seq is not None else 0
+            )
+            for pos in range(gap_start, bisect_left(raw_seqs_ordered, p_first_seq)):
+                raw = raw_rows[pos]
                 if (
                     raw.record is not None
                     and raw.record.kind == "assistant"
@@ -4345,8 +4568,11 @@ def _project_mode_segments(
             end_raw = raw_by_seq.get(p_last_seq)
             if end_raw is not None:
                 span_end_id = end_raw.entry_id
-            # Count raw journal rows strictly within [span_start_seq..span_end_seq]
-            row_count = sum(1 for s in raw_seqs_ordered if span_start_seq <= s <= p_last_seq)
+            # Count positions, not ordinal distance: bookkeeping rows can leave
+            # holes in the chronological raw input to both index and reader.
+            row_count = bisect_right(raw_seqs_ordered, p_last_seq) - bisect_left(
+                raw_seqs_ordered, span_start_seq
+            )
         else:
             row_count = len(seg.rows)
 
@@ -4357,12 +4583,6 @@ def _project_mode_segments(
             if is_quiet_turn_close(r.record):
                 quiet_close_id = r.record.id
         closes_quietly = quiet_close_id is not None
-
-        seg_has_narration = (
-            any((r.record.seq in narration_seqs_set) for r in seg.rows if r.record.seq is not None)
-            if is_by_turn
-            else False
-        )
 
         # Cross-session facts for hide_cross_session filtering.
         # Exclude non-painting quiet-close ``no_reply`` rows so a pure
@@ -4432,7 +4652,8 @@ def _project_mode_segments(
             if rec.kind == "user":
                 exits_receipt_context = False
 
-        seg_intents = collect_segment_intents(seg.rows)
+        # The planner already normalized the non-quiet tools in exactly these
+        # rows. Only a filtered view needs a separate intent list.
         non_cross_intents = (
             collect_segment_intents(seg.rows, exclude_cross_session=True)
             if cross_actions > 0
@@ -4464,7 +4685,7 @@ def _project_mode_segments(
                 quiet_close_id=quiet_close_id,
                 after_answer=seg.after_answer,
                 completed=seg.completed,
-                has_narration_rows=seg_has_narration,
+                has_narration_rows=False,
                 all_cross_session=all_cross,
                 label_kind=dict(seg.label_kind) if seg.label_kind is not None else None,
                 action_count=seg.facts.actions,
@@ -4492,7 +4713,7 @@ def _project_mode_segments(
                 has_cross_session=has_cross,
                 has_internal_origin=has_internal_origin,
                 exits_receipt_context=exits_receipt_context,
-                intents=seg_intents,
+                intents=seg.facts.intents,
                 non_cross_session_intents=non_cross_intents,
                 receipt_sender=seg.facts.receipt_sender,
                 invocation_start=_segment_starts_invocation(seg),
@@ -4635,13 +4856,6 @@ def project_run(
     if not records:
         return None
 
-    raw_by_seq = {r.seq: r for r in raw_rows}
-    call_owner_seq: dict[str, int] = {}
-    for raw in raw_rows:
-        if raw.declared_call_ids:
-            for cid in raw.declared_call_ids:
-                call_owner_seq[cid] = raw.seq
-
     rows = build_rows(records)
     first_raw = raw_rows[0]
     last_raw = raw_rows[-1]
@@ -4667,10 +4881,6 @@ def project_run(
             segments_by_response=None,
         )
 
-    heads = agent_turn_heads(rows)
-    # Use collapse_plan over this run's rows.
-    # Note: if `settled` is False, active/unsettled tail runs remain raw (`live=True`,
-    # and for full safety we also keep the entire unsettled tail run raw if !settled).
     if not settled:
         vis_seqs: set[int] = set()
         cross_vis: list[int] = []
@@ -4679,20 +4889,20 @@ def project_run(
                 vis_seqs.add(raw.seq)
                 if is_cross_session_record(raw.record):
                     cross_vis.append(raw.seq)
-        plan = collapse_plan(rows, live=True, mode="by-turn", older_rows_exist=older_rows_exist)
-        run_plan = plan.runs[-1]
-        opening_uid = (
-            rows[run_plan.run.opening_index].record.id if run_plan.run.opens_with_user_row else ""
-        )
+        # An active run is served verbatim. runs_of already elects the answer
+        # on the same painted rows as partition_run; planning all the bars just
+        # to discard them repeats the costliest work on a long active tail.
+        tail = runs_of(rows)[-1]
+        opening_uid = rows[tail.opening_index].record.id if tail.opens_with_user_row else ""
         return CondensedRunSummary(
-            run_key=run_key_override or run_plan.key,
+            run_key=run_key_override or tail.key,
             first_seq=first_raw.seq,
             last_seq=last_raw.seq,
             first_id=first_raw.entry_id,
             last_id=last_raw.entry_id,
             opening_user_id=opening_uid,
-            closing_answer_id=run_plan.answer_id,
-            quiet_close_id=run_plan.run.quiet_close_id,
+            closing_answer_id=tail.closing_answer_id,
+            quiet_close_id=tail.quiet_close_id,
             settled=False,
             complete=complete,
             has_narration_rows=False,
@@ -4703,43 +4913,25 @@ def project_run(
             segments_by_response=None,
         )
 
-    # Settled run: compute both by-turn and by-response plans.
-    # For a single run, `collapse_plan` produces 1 run (unless a quiet close/marker
-    # split it inside an indexed RunRecord, in which case we merge all sub-runs cleanly).
+    # Since #4719, partition_run pins every paintable assistant row in BOTH
+    # modes. There are no response-only narration rows. Planning twice used to
+    # repeat the same work for every settled run on both cold pages and full
+    # index scans. Keep the existing compact encoding (no response override);
+    # readers still honor distinct segments in already persisted summaries.
     plan_turn = collapse_plan(rows, live=False, mode="by-turn", older_rows_exist=older_rows_exist)
-    plan_resp = collapse_plan(
-        rows, live=False, mode="by-response", older_rows_exist=older_rows_exist
-    )
-
-    # Identify narration rows: rows visible in by-response that were collapsed in by-turn.
-    turn_hidden_ids = {
-        rid
-        for rp in plan_turn.runs
-        for seg in rp.segments
-        if seg.collapsed
-        for rid in seg.segment_ids
-    }
-    resp_hidden_ids = {
-        rid
-        for rp in plan_resp.runs
-        for seg in rp.segments
-        if seg.collapsed
-        for rid in seg.segment_ids
-    }
-    narration_seqs_set: set[int] = set()
-    for row in rows:
-        if (
-            row.record.id in turn_hidden_ids
-            and row.record.id not in resp_hidden_ids
-            and row.record.seq is not None
-        ):
-            narration_seqs_set.add(row.record.seq)
-    has_narration = bool(narration_seqs_set)
+    # Reuse the plan's painted run boundaries rather than walking turns and
+    # electing the same answers again to locate the first rendered agent rows.
+    heads = _agent_turn_heads(rows, (rp.run for rp in plan_turn.runs))
+    raw_by_seq = {r.seq: r for r in raw_rows}
+    call_owner_seq: dict[str, int] = {}
+    for raw in raw_rows:
+        for cid in raw.declared_call_ids:
+            call_owner_seq[cid] = raw.seq
 
     vis_turn_all: set[int] = set()
     segs_turn_all: list[CondensedSegmentSummary] = []
     for rp in plan_turn.runs:
-        v_seqs, s_list = _project_mode_segments(
+        v_seqs, s_list = _project_segments(
             run_plan=rp,
             all_rows=rows,
             raw_rows=raw_rows,
@@ -4747,28 +4939,9 @@ def project_run(
             call_owner_seq=call_owner_seq,
             heads=heads,
             complete=complete,
-            is_by_turn=True,
-            narration_seqs_set=narration_seqs_set,
         )
         vis_turn_all.update(v_seqs)
         segs_turn_all.extend(s_list)
-
-    segs_resp_all: list[CondensedSegmentSummary] | None = None
-    if has_narration:
-        segs_resp_all = []
-        for rp in plan_resp.runs:
-            _, s_list = _project_mode_segments(
-                run_plan=rp,
-                all_rows=rows,
-                raw_rows=raw_rows,
-                raw_by_seq=raw_by_seq,
-                call_owner_seq=call_owner_seq,
-                heads=heads,
-                complete=complete,
-                is_by_turn=False,
-                narration_seqs_set=narration_seqs_set,
-            )
-            segs_resp_all.extend(s_list)
 
     # Track visible cross-session seqs so hide_cross_session=1 can omit them in O(1)
     cross_vis_seqs = sorted(
@@ -4794,8 +4967,6 @@ def project_run(
     # Therefore if `not is_tail_run`, fix `segment_key` and `group.open` for any trailing segment!
     if not is_tail_run:
         segs_turn_all = _finalize_non_tail_segments(segs_turn_all, rows, plan_turn.runs)
-        if segs_resp_all is not None:
-            segs_resp_all = _finalize_non_tail_segments(segs_resp_all, rows, plan_resp.runs)
 
     return CondensedRunSummary(
         run_key=run_key_override or primary_run.key,
@@ -4808,12 +4979,12 @@ def project_run(
         quiet_close_id=primary_run.run.quiet_close_id,
         settled=True,
         complete=complete,
-        has_narration_rows=has_narration,
+        has_narration_rows=False,
         visible_seqs_by_turn=tuple(sorted(vis_turn_all)),
-        narration_seqs=tuple(sorted(narration_seqs_set)),
+        narration_seqs=(),
         cross_session_visible_seqs=tuple(cross_vis_seqs),
         segments_by_turn=tuple(segs_turn_all),
-        segments_by_response=tuple(segs_resp_all) if segs_resp_all is not None else None,
+        segments_by_response=None,
     )
 
 
