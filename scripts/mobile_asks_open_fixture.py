@@ -8,9 +8,9 @@ Run (normally started for you by ``scripts/mobile_asks_open_capture.py``)::
 WHAT THIS IS FOR. The phone's asks sheet now opens by ITSELF, once, when a conversation
 with pending asks is opened (``lib/ask-open-policy.ts``, DELETED by ask revamp PR 3a: the
 page now never auto-opens, so this rig describes the pre-3a build; six clauses, the same
-ones the TUI keeps). Evidence for that is a state matrix, and each state needs a conversation in exactly
-that state plus a way to change it mid-run, because two of the states are about what the
-phone does when the queue changes UNDER an open screen:
+ones the TUI keeps). Evidence for that is a state matrix, and each state needs a
+conversation in exactly that state plus a way to change it mid-run, because two of the
+states are about what the phone does when the queue changes UNDER an open screen:
 
 * ``open-none``    -- a live queue with nothing in it (``asks`` absent, ``asks_open: 0``).
   State 1: closed.
