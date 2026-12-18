@@ -1128,16 +1128,15 @@ async def open_browser_quietly(url: str, *, force_quiet: bool = False) -> bool:
     user should see, and paying for an interpreter start to hide it would be
     backwards. A running tool may opt in regardless of terminal logging so
     a foreground browser launcher cannot block its session's event loop.
-    """
-    # Keep a guard at this lowest-level launch seam as well as in the OAuth
-    # redirect handler: other callers use this helper directly, and a False
-    # return must never be followed by publication of the refused URL.
-    try:
-        url = validate_authorization_url(url)
-    except McpAuthorizationUrlError:
-        logger.warning("Browser launch refused by URL safety policy")
-        return False
 
+    This helper applies NO URL policy: it launches whatever it is given. It is
+    shared by callers whose URLs are not MCP authorization requests — the TUI
+    link opener (which admits any http(s) host a user can click) and the
+    native-plugin launcher (a service-supplied loopback ``/launch`` alias) — so
+    a policy here would refuse their legitimate links. A URL that came from MCP
+    discovery metadata must be launched through
+    :func:`open_authorization_url_quietly` instead.
+    """
     from local_operator.logger import console_is_silenced
 
     if not force_quiet and not console_is_silenced():
@@ -1210,6 +1209,37 @@ async def open_browser_quietly(url: str, *, force_quiet: bool = False) -> bool:
         return True
     await process.wait()
     return process.returncode == 0
+
+
+async def open_authorization_url_quietly(url: str, *, force_quiet: bool = False) -> bool:
+    """Open an MCP authorization ``url`` in a browser, if the safety policy admits it.
+
+    The one launch entry point for URLs taken from MCP discovery metadata, which
+    is untrusted input. It runs :func:`validate_authorization_url` and only then
+    delegates to :func:`open_browser_quietly`; a refusal logs one fixed warning
+    (never the URL, which can carry userinfo or query data) and returns
+    ``False`` without reaching either launcher arm.
+
+    The policy lives HERE and not in :func:`open_browser_quietly` because that
+    helper is shared with callers whose URLs are not authorization requests (see
+    its docstring); gating it would refuse a plain ``http://`` link in the TUI.
+
+    ``False`` is ambiguous between "refused" and "no browser was found", so a
+    caller that publishes the URL when this returns ``False`` must validate it
+    first and refuse to continue, as :meth:`LoopbackAuthFlow.redirect_handler`
+    does before it starts a listener, a notice, or an observer.
+    """
+    try:
+        url = validate_authorization_url(url)
+    except McpAuthorizationUrlError:
+        logger.warning("Browser launch refused by URL safety policy")
+        return False
+    # ``force_quiet`` is forwarded only when set so the default call keeps the
+    # exact ``open_browser_quietly(url)`` shape that every test seam replacing the
+    # launcher already mimics.
+    if force_quiet:
+        return await open_browser_quietly(url, force_quiet=True)
+    return await open_browser_quietly(url)
 
 
 @runtime_checkable
@@ -3396,7 +3426,9 @@ class LoopbackAuthFlow:
             "\nMCP OAuth authorization required. Open this URL in a browser:",
             f"  <{authorization_url}>",
         ]
-        opened = await open_browser_quietly(authorization_url)
+        # The validated entry point, never the generic helper: the policy then
+        # travels with the launcher instead of depending on the check above.
+        opened = await open_authorization_url_quietly(authorization_url)
         if opened:
             lines.append("(opened in your default browser)")
         observer = AUTHORIZATION_OBSERVER.get()
