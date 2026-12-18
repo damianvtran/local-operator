@@ -15,10 +15,12 @@ from fastapi.testclient import TestClient
 from local_operator.computer_use.tool import build_computer_tool
 from local_operator.computer_use.trajectory import TrajectoryStore
 from local_operator.computer_use.worker import (
+    COMPUTER_WORKER_SYSTEM_INSTRUCTIONS,
     WORKER_ALLOWED_COMPUTER_OPS,
     ComputerUseWorkerController,
     ComputerUseWorkerRecord,
 )
+from local_operator.harness import subagent as subagent_mod
 from local_operator.harness.types import (
     ChatRequest,
     ImageContent,
@@ -29,6 +31,8 @@ from local_operator.harness.types import (
     TextContent,
     ToolContext,
 )
+from local_operator.model.configure import SessionStreamFn, create_stream_fn
+from local_operator.providers.failover import ProviderError
 from local_operator.secrets.runtime import _LEDGER
 from local_operator.server.desktop import require_desktop
 from local_operator.server.routes import desktop_computer
@@ -83,7 +87,7 @@ async def test_observe_window_screenshot_returns_bounded_image_content_no_base64
 
 
 def test_trajectory_redacts_secrets_and_never_persists_base64(tmp_path: Path) -> None:
-    secret_val = "sk-live-super-secret-computer-99887766"
+    secret_val = "synthetic-trajectory-secret"
     _LEDGER.register(secret_val)
     try:
         traj = TrajectoryStore(tmp_path, "cw_test01", "sess-1")
@@ -511,9 +515,12 @@ async def test_real_run_subagent_worker_lifecycle_steer_and_cancel(
         assert record._watcher_task is not None
         await asyncio.wait_for(record._watcher_task, timeout=8.0)
 
-        # Verify child received ONLY the restricted worker_tool!
+        # The restricted host computer tool plus the gated builtin send tool,
+        # and nothing else, are declared on every real child model call.
         assert seen_tool_names
-        assert all(names == ["computer"] for names in seen_tool_names)
+        assert all(
+            len(names) == 2 and set(names) == {"computer", "send"} for names in seen_tool_names
+        )
         assert seen_op_enums
         assert all(set(enum) == set(WORKER_ALLOWED_COMPUTER_OPS) for enum in seen_op_enums)
 
@@ -582,3 +589,524 @@ async def test_real_run_subagent_worker_lifecycle_steer_and_cancel(
     finally:
         await controller.dispose()
         await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_real_worker_hands_off_by_name_and_never_executes_forbidden_shapes(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real child uses builtin send, while its surface gate blocks wider reach."""
+    import os
+
+    from local_operator.session.runtime import registry
+    from local_operator.tools import builtin
+    from tests.unit.tools.test_send_tool import _start_peer
+
+    registrant, _alias, handle = await _start_peer("Ada")
+    synthetic_pids = {910_001, 910_002}
+    real_pid_alive = registry.pid_alive
+
+    def synthetic_pid_alive(pid: int, *, check_zombie: bool = False) -> bool:
+        if pid in synthetic_pids:
+            return True
+        return real_pid_alive(pid, check_zombie=check_zombie)
+
+    monkeypatch.setattr(registry, "pid_alive", synthetic_pid_alive)
+    for index, pid in enumerate(sorted(synthetic_pids)):
+        registry.publish(
+            registry.SessionRecord(
+                pid=pid,
+                kind="tui",
+                session_id=f"worker-multi-{index}",
+                conversation_name=f"multi session {index}",
+                cwd="/tmp",
+                model_label="test/model",
+                control_port=9,
+                control_key="synthetic",
+                started=True,
+            )
+        )
+
+    send_executions: list[dict[str, Any]] = []
+    bash_executions: list[dict[str, Any]] = []
+    real_send = builtin.execute_send
+    real_bash = builtin.execute_bash
+
+    async def counted_send(*args: Any, **kwargs: Any) -> Any:
+        send_executions.append(dict(args[1]))
+        return await real_send(*args, **kwargs)
+
+    async def counted_bash(*args: Any, **kwargs: Any) -> Any:
+        bash_executions.append(dict(args[1]))
+        return await real_bash(*args, **kwargs)
+
+    monkeypatch.setattr(builtin, "execute_send", counted_send)
+    monkeypatch.setattr(builtin, "execute_bash", counted_bash)
+
+    calls: list[tuple[str, dict[str, Any]]] = [
+        (
+            "send",
+            {
+                "target": "Ada",
+                "message": "Please take this handoff",
+                "wake": False,
+                "i": "Tell Ada",
+            },
+        ),
+        ("send", {"target": "Ada", "message": "steer", "now": True}),
+        ("send", {"target": "Ada", "message": "wait", "patience": "5m"}),
+        ("send", {"target": "Ada", "message": "repeat", "repeat": True}),
+        ("send", {"target": "Ada", "model": "test/other"}),
+        ("send", {"target": "Ada", "message": "remote", "peer": "other-device"}),
+        ("send", {"session": "alias-session", "message": "raw id"}),
+        ("send", {"pid": os.getppid(), "message": "raw pid"}),
+        ("bash", {"command": "printf forbidden > worker-should-not-write"}),
+        ("send", {"target": "fake", "message": "self"}),
+        ("send", {"target": "multi session", "message": "ambiguous"}),
+    ]
+    seen_tool_names: list[list[str]] = []
+    turn_index = 0
+
+    async def scripted_stream(request: ChatRequest, signal: Any):
+        nonlocal turn_index
+        del signal
+        seen_tool_names.append([tool.name for tool in request.tools])
+        if turn_index < len(calls):
+            name, args = calls[turn_index]
+            turn_index += 1
+            yield StreamToolCallDelta(index=0, id=f"handoff-{turn_index}", name=name)
+            yield StreamToolCallDelta(index=0, argument_delta=json.dumps(args))
+            yield StreamEndEvent(stop_reason="toolUse")
+            return
+        yield StreamTextDelta(delta="Handoff attempt complete")
+        yield StreamEndEvent(stop_reason="stop")
+
+    surfaces: list[Any] = []
+    profiles: list[Any] = []
+    real_run_subagent = subagent_mod.run_subagent
+
+    def capture_surface(*args: Any, **kwargs: Any) -> Any:
+        surfaces.append(kwargs["surface"])
+        profiles.append(kwargs["profile_override"])
+        return real_run_subagent(*args, **kwargs)
+
+    monkeypatch.setattr(subagent_mod, "run_subagent", capture_surface)
+    transcript_dir = tmp_path / "sess-handoff"
+    session = Session(
+        model=ModelSpec(provider="test", model_id="m", context_window=8192),
+        stream_fn=scripted_stream,
+        tools=[],
+        transcript=Transcript(transcript_dir),
+        system_blocks_provider=lambda: [],
+        cwd=str(tmp_path),
+        yolo=True,
+    )
+    controller = ComputerUseWorkerController(
+        session_id=session.session_id,
+        config_dir=mock_computer_host.config_root,
+        session_dir=transcript_dir,
+        parent_session=session,
+    )
+    try:
+        record = await controller.start(
+            goal="Tell Ada to take this handoff",
+            app_ids=["com.example.Notes"],
+            lease_mode="background",
+            max_steps=20,
+        )
+        assert record._watcher_task is not None
+        await asyncio.wait_for(record._watcher_task, timeout=20.0)
+
+        assert record.state == "completed", record.last_error
+        assert seen_tool_names
+        assert all(
+            len(names) == 2 and set(names) == {"computer", "send"} for names in seen_tool_names
+        )
+        assert len(surfaces) == 1 and len(profiles) == 1
+        surface = surfaces[0]
+        profile = profiles[0]
+        assert profile.tools == ("computer", "send")
+        assert profile.may_delegate is False
+        assert surface.ceiling == frozenset({"send"})
+        assert [tool.name for tool in surface.host_tools] == ["computer"]
+        assert "send(target=" in COMPUTER_WORKER_SYSTEM_INSTRUCTIONS
+        assert "Ada" in COMPUTER_WORKER_SYSTEM_INSTRUCTIONS
+
+        gate = surface.tool_gate
+        assert gate is not None
+        assert gate("computer", {"op": "observe"}) is None
+        assert (
+            gate("send", {"target": "Ada", "message": "hello", "wake": False, "i": "Handoff"})
+            is None
+        )
+        forbidden: list[dict[str, Any]] = [{"message": "missing target"}]
+        for key, value in [
+            ("session", "alias-session"),
+            ("pid", os.getppid()),
+            ("peer", "other-device"),
+            ("model", "test/other"),
+            ("now", True),
+            ("patience", "5m"),
+            ("repeat", True),
+            ("unknown", True),
+        ]:
+            forbidden.append({"target": "Ada", "message": "x", key: value})
+        assert all(gate("send", args) is not None for args in forbidden)
+        assert gate("task", {}) is not None
+        assert gate("bash", {}) is not None
+
+        # Only the valid name send, self-send, and ambiguity checks reached the
+        # REAL resolver. Every forbidden shape/tool was stopped before execute.
+        assert len(send_executions) == 3, send_executions
+        assert bash_executions == []
+        deliveries = [call for call in handle.calls if call[0] == "receive_peer_message"]
+        assert len(deliveries) == 1, deliveries
+        assert deliveries[0][1] == ("Please take this handoff",)
+        assert deliveries[0][2]["wake"] is False
+        assert not (tmp_path / "worker-should-not-write").exists()
+    finally:
+        await controller.dispose()
+        await session.dispose()
+        registrant.close()
+
+
+class _FakeRouteClock:
+    """Wall and monotonic clocks in one deterministic millisecond domain."""
+
+    def __init__(self) -> None:
+        self.now_ms = 1_000_000_000_000
+
+    def time(self) -> float:
+        return self.now_ms / 1000.0
+
+    def monotonic(self) -> float:
+        return self.now_ms / 1000.0
+
+    def perf_counter(self) -> float:
+        return self.now_ms / 1000.0
+
+    def advance(self, delta_ms: int) -> None:
+        self.now_ms += delta_ms
+
+
+class _WorkerFailoverRig:
+    """Advance one script only when a synthetic provider actually serves it."""
+
+    def __init__(
+        self,
+        clock: _FakeRouteClock,
+        *,
+        status: int,
+        message: str,
+        retryable: bool,
+        final_step: int,
+        advance_before_step: int | None,
+        recover_at_step: int | None,
+    ) -> None:
+        self.clock = clock
+        self.status = status
+        self.message = message
+        self.retryable = retryable
+        self.final_step = final_step
+        self.advance_before_step = advance_before_step
+        self.recover_at_step = recover_at_step
+        self.step = 0
+        self.healthy = False
+        self.advanced = False
+        self.attempts: list[tuple[int, str]] = []
+
+    def before_attempt(self) -> None:
+        if self.step == self.advance_before_step and not self.advanced:
+            self.clock.advance(61_000)
+            self.advanced = True
+        if self.step == self.recover_at_step:
+            self.healthy = True
+
+    def primary_error(self, provider: str) -> ProviderError | None:
+        if provider != "a" or self.healthy:
+            return None
+        return ProviderError(self.status, self.message, retryable=self.retryable)
+
+    def events(self) -> list[Any]:
+        step = self.step
+        if step >= self.final_step:
+            return [
+                StreamTextDelta(delta="route task complete"),
+                StreamEndEvent(stop_reason="stop"),
+            ]
+        return [
+            StreamToolCallDelta(index=0, id=f"route-{step}", name="computer"),
+            StreamToolCallDelta(
+                index=0,
+                argument_delta=json.dumps(
+                    {
+                        "i": f"Observe step {step}",
+                        "op": "observe",
+                        "app_id": "com.example.Notes",
+                        "mode": "ax",
+                    }
+                ),
+            ),
+            StreamEndEvent(stop_reason="toolUse"),
+        ]
+
+
+class _WorkerFailoverClient:
+    def __init__(self, rig: _WorkerFailoverRig, provider: str) -> None:
+        self.rig = rig
+        self.provider = provider
+
+    async def stream(self, request: ChatRequest, api_key: str | None, oauth_access: Any = None):
+        del request, api_key, oauth_access
+        self.rig.before_attempt()
+        self.rig.attempts.append((self.rig.step, self.provider))
+        error = self.rig.primary_error(self.provider)
+        if error is not None:
+            raise error
+        events = self.rig.events()
+        self.rig.step += 1
+        for event in events:
+            yield event
+
+
+async def _exercise_failover_worker(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    status: int,
+    message: str,
+    retryable: bool,
+    final_step: int,
+    advance_before_step: int | None = None,
+    recover_at_step: int | None = None,
+) -> dict[str, Any]:
+    """Drive a REAL worker child and SessionStreamFn over synthetic A/B clients."""
+    from dataclasses import replace
+
+    import local_operator.model.configure as configure_module
+    import local_operator.providers.failover as failover_module
+    from tests.unit.providers.test_failover import FakeAuth
+
+    clock = _FakeRouteClock()
+    monkeypatch.setattr(configure_module, "time", clock)
+    monkeypatch.setattr(failover_module, "time", clock)
+    rig = _WorkerFailoverRig(
+        clock,
+        status=status,
+        message=message,
+        retryable=retryable,
+        final_step=final_step,
+        advance_before_step=advance_before_step,
+        recover_at_step=recover_at_step,
+    )
+
+    class _RecoveryAuth(FakeAuth):
+        # Keep the synthetic credential readable so a later probe can model
+        # quota/provider recovery; the real failover classifier and cascade run.
+        def rotate_sibling(
+            self, provider: str, session_id: str | None, error: Any, **kwargs: Any
+        ) -> bool:
+            self.rotations.append((provider, kwargs.get("api_key")))
+            return False
+
+    auth = _RecoveryAuth({"a": ["synthetic-a"], "b": ["synthetic-b"]})
+    stream = create_stream_fn(
+        auth,  # type: ignore[arg-type]
+        {
+            "retry": {
+                "usageAwareFallback": False,
+                "baseDelayMs": 1,
+                "maxRetries": 0,
+                "fallbackChains": {"default": ["b/fallback"]},
+            }
+        },
+        session_id="route-parent",
+    )
+
+    def client_for(_stream: Any, spec: ModelSpec) -> Any:
+        return _WorkerFailoverClient(rig, spec.provider)
+
+    monkeypatch.setattr(SessionStreamFn, "_client_for", client_for)
+    route_events: list[tuple[str, str | None]] = []
+    original_change = SessionStreamFn._on_route_change
+    original_settle = SessionStreamFn._on_route_settle
+
+    async def record_change(self: Any, target: Any, reason: str) -> None:
+        route_events.append(("change", target.selector if target is not None else None))
+        await original_change(self, target, reason)
+
+    async def record_settle(self: Any, target: Any, reason: str) -> None:
+        route_events.append(("settle", target.selector if target is not None else None))
+        await original_settle(self, target, reason)
+
+    monkeypatch.setattr(SessionStreamFn, "_on_route_change", record_change)
+    monkeypatch.setattr(SessionStreamFn, "_on_route_settle", record_settle)
+
+    reprobes: list[bool] = []
+    original_request = Session.request_route_reprobe
+
+    def record_request(self: Any, *, withdraw: bool = False, launch_pin: object = None) -> None:
+        reprobes.append(withdraw)
+        original_request(self, withdraw=withdraw, launch_pin=launch_pin)
+
+    monkeypatch.setattr(Session, "request_route_reprobe", record_request)
+
+    tool_results: list[dict[str, Any]] = []
+    real_run_subagent = subagent_mod.run_subagent
+
+    def capture_tool_results(*args: Any, **kwargs: Any) -> Any:
+        surface = kwargs["surface"]
+        original_observer = surface.on_tool_result
+
+        def observe(
+            tool_name: str, args: dict[str, Any], content: list[Any], is_error: bool
+        ) -> None:
+            tool_results.append(
+                {
+                    "tool_name": tool_name,
+                    "args": dict(args),
+                    "is_error": is_error,
+                    "content": [getattr(block, "text", repr(block)) for block in content],
+                }
+            )
+            if original_observer is not None:
+                original_observer(tool_name, args, content, is_error)
+
+        kwargs["surface"] = replace(surface, on_tool_result=observe)
+        return real_run_subagent(*args, **kwargs)
+
+    monkeypatch.setattr(subagent_mod, "run_subagent", capture_tool_results)
+    transcript_dir = tmp_path / "sess-route-recovery"
+    session = Session(
+        model=ModelSpec(provider="a", model_id="primary", context_window=8192),
+        stream_fn=stream,
+        tools=[],
+        transcript=Transcript(transcript_dir),
+        system_blocks_provider=lambda: [],
+        cwd=str(tmp_path),
+        yolo=True,
+    )
+    controller = ComputerUseWorkerController(
+        session_id=session.session_id,
+        config_dir=mock_computer_host.config_root,
+        session_dir=transcript_dir,
+        parent_session=session,
+    )
+    try:
+        record = await controller.start(
+            goal="Observe through synthetic route recovery",
+            app_ids=["com.example.Notes"],
+            lease_mode="input",
+            max_steps=20,
+        )
+        assert record._watcher_task is not None
+        await asyncio.wait_for(record._watcher_task, timeout=20.0)
+        return {
+            "attempts": list(rig.attempts),
+            "route_events": list(route_events),
+            "reprobes": list(reprobes),
+            "state": record.state,
+            "last_error": record.last_error,
+            "final_summary": record.final_summary,
+            "host_requests": len(mock_computer_host.requests),
+            "tool_results": list(tool_results),
+        }
+    finally:
+        await controller.dispose()
+        await session.dispose()
+        await stream.close()
+
+
+@pytest.mark.asyncio
+async def test_real_worker_metered_reprobe_recovers_primary_after_quota(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = await _exercise_failover_worker(
+        mock_computer_host,
+        tmp_path,
+        monkeypatch,
+        status=402,
+        message="Insufficient credits",
+        retryable=False,
+        final_step=3,
+        advance_before_step=2,
+        recover_at_step=3,
+    )
+
+    # A's plain 402/credits failure pins B. Results inside the TTL/cooldown
+    # stay on B; the result after 61s arms one probe, and recovered A serves
+    # the final call and settles the route back exactly once.
+    assert result["attempts"] == [(0, "a"), (0, "b"), (1, "b"), (2, "b"), (3, "a")]
+    assert result["reprobes"] == [False]
+    assert result["route_events"] == [
+        ("change", "b/fallback"),
+        ("settle", "b/fallback"),
+        ("settle", None),
+    ]
+    assert result["state"] == "completed", result["last_error"]
+    assert result["host_requests"] == 3, result["tool_results"]
+
+
+@pytest.mark.asyncio
+async def test_real_worker_failed_reprobe_resumes_fallback_without_route_spam(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = await _exercise_failover_worker(
+        mock_computer_host,
+        tmp_path,
+        monkeypatch,
+        status=503,
+        message="overloaded",
+        retryable=True,
+        final_step=4,
+        advance_before_step=2,
+    )
+
+    # The due probe hits A once and fails; B resumes the SAME script step. The
+    # following result is inside the renewed 60s memo/cooldown, so B finishes
+    # without another A call and without any new route-change/settle notice.
+    assert result["attempts"] == [
+        (0, "a"),
+        (0, "b"),
+        (1, "b"),
+        (2, "b"),
+        (3, "a"),
+        (3, "b"),
+        (4, "b"),
+    ]
+    assert result["reprobes"] == [False]
+    assert result["route_events"] == [("change", "b/fallback"), ("settle", "b/fallback")]
+    assert result["state"] == "completed", result["last_error"]
+    assert result["host_requests"] == 4, result["tool_results"]
+
+
+@pytest.mark.asyncio
+async def test_real_worker_request_defect_400_does_not_cascade(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = await _exercise_failover_worker(
+        mock_computer_host,
+        tmp_path,
+        monkeypatch,
+        status=400,
+        message="unsupported field",
+        retryable=False,
+        final_step=0,
+    )
+
+    assert result["attempts"] == [(0, "a")]
+    assert result["route_events"] == []
+    assert result["reprobes"] == []
+    assert result["state"] == "failed"
+    assert "HTTP 400" in (result["last_error"] or "")
+    assert "invalid request" in (result["last_error"] or "").lower()
+    assert result["host_requests"] == 0

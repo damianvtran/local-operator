@@ -11543,6 +11543,16 @@ class Session:
         if callable(request):
             request(withdraw=withdraw)
 
+    def request_route_reprobe_if_due(
+        self, *, now_ms: int | None = None, monotonic_s: float | None = None
+    ) -> bool:
+        """Arm one non-withdrawing re-probe when the stream's public due-check passes."""
+        due = getattr(self._stream_fn, "route_reprobe_due", None)
+        if not callable(due) or not due(now_ms=now_ms, monotonic_s=monotonic_s):
+            return False
+        self.request_route_reprobe(withdraw=False)
+        return True
+
     def set_model(
         self,
         model: ModelSpec,

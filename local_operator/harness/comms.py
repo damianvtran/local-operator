@@ -1859,6 +1859,19 @@ class SubagentComms:
         if record.reply_in_flight is not record.ask:
             self._fail_ask(record, "the subagent finished before answering")
 
+    def child_session(self, job_id: str | None) -> ChildSession | None:
+        """Return the attached live child, or ``None`` for unknown/settled jobs.
+
+        This is the narrow public read for harness observers that must act on
+        the live child without reaching into the private record registry.
+        """
+        if job_id is None:
+            return None
+        record = self._record(job_id)
+        if record is None or record.settled:
+            return None
+        return record.child
+
     def is_child(self, job_id: str | None) -> bool:
         """Whether ``job_id`` names a child of this session.
 

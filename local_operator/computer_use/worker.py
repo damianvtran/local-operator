@@ -7,9 +7,9 @@ both parent agents (via ``computer(op="worker_*")``) and the Desktop UI (via
 automation:
 
 * Launches a focused child subagent with a code-defined ``profile_override``
-  and a :class:`ChildSurface` restricted strictly to non-recursive ``computer``
-  ops (``status``, ``apps``, ``observe``, ``act``, ``batch``, ``lease_acquire``,
-  ``lease_release``).
+  and a :class:`ChildSurface` restricted to non-recursive ``computer`` ops
+  (``status``, ``apps``, ``observe``, ``act``, ``batch``, ``lease_acquire``,
+  ``lease_release``) plus name-based local ``send`` handoffs.
 * Records every step into an append-only redacted JSONL
   :class:`TrajectoryStore` (``<session_dir>/computer-use/<worker_id>.jsonl``)
   without inline base64, supporting live peering by ``from_step``, ``to_step``,
@@ -96,6 +96,10 @@ WORKER_ALLOWED_COMPUTER_OPS: frozenset[str] = frozenset(
     }
 )
 
+#: Builtin send is deliberately gated by shape; attaching it as a host tool
+#: would bypass that gate. Raw session/pid/peer addressing stays unavailable.
+_WORKER_ALLOWED_SEND_KEYS: frozenset[str] = frozenset({"target", "message", "wake", "i"})
+
 DEFAULT_WORKER_MAX_STEPS = 40
 MAX_WORKER_MAX_STEPS = 200
 
@@ -128,6 +132,14 @@ before mutating. Release with `op="lease_release"` before changing apps and \
 when done or blocked. Background: AX press/set_value and waits ONLY. No focus, \
 launch, raising, global captures or input fallback. The app itself may open UI. \
 If unsupported, stop and report it. Never replace a revoked lease on your own.
+
+Local Session Handoff:
+- When asked to tell an existing local session such as Ada to do something, \
+use `send(target="Ada", message="...")` once, with optional `wake=False` for \
+a quiet mailbox drop. Do not send a second confirmation copy.
+- Use only a conversation name in `target`. Never use recursive `task`, raw \
+session/pid IDs, `peer`/remote routing, model switches, `now`/mid-turn steer, \
+`patience`, or `repeat`.
 
 Safety & Steering Rules:
 - Web tasks belong to `browser`; never work around a browser or site denial.
@@ -482,7 +494,7 @@ class ComputerUseWorkerController:
             name="computer_worker",
             description="Fast, steerable native desktop automation worker.",
             instructions=COMPUTER_WORKER_SYSTEM_INSTRUCTIONS,
-            tools=("computer",),
+            tools=("computer", "send"),
             may_delegate=False,
         )
 
@@ -490,9 +502,21 @@ class ComputerUseWorkerController:
         """Generation + pause + cancel gate checked before EVERY worker tool call."""
 
         def gate(tool_name: str, args: Mapping[str, Any] | None = None) -> str | None:
-            del args
-            if tool_name != "computer":
-                return f"ComputerUseWorker may only call 'computer', not {tool_name!r}."
+            if tool_name == "send":
+                send_args = args or {}
+                if not set(send_args).issubset(_WORKER_ALLOWED_SEND_KEYS):
+                    return (
+                        "ComputerUseWorker send allows only target, message, wake, and i; "
+                        "raw IDs, remote routing, model switches, and mid-turn steer are forbidden."
+                    )
+                target = send_args.get("target")
+                if not isinstance(target, str) or not target.strip():
+                    return "ComputerUseWorker send requires a name-based local target."
+            elif tool_name != "computer":
+                return (
+                    f"ComputerUseWorker may only call 'computer' or name-based 'send', "
+                    f"not {tool_name!r}."
+                )
             if record.state == "cancelled":
                 return "Worker has been cancelled. Release any lease and stop immediately."
             if record.state == "paused":
@@ -686,8 +710,23 @@ class ComputerUseWorkerController:
             content: list[Any],
             is_error: bool,
         ) -> None:
-            del tool_name, args
+            del args
             record.updated_at = time.time()
+            parent = self._parent_session()
+            comms = getattr(parent, "subagent_comms", None)
+            child_session = getattr(comms, "child_session", None)
+            child = child_session(record.job_id) if callable(child_session) else None
+            if child is not None:
+                request_if_due = getattr(child, "request_route_reprobe_if_due", None)
+                if callable(request_if_due) and request_if_due():
+                    record.trajectory.append(
+                        "route_reprobe_requested",
+                        step_delta=0,
+                        generation=record.generation,
+                        target_app_id=record.target.app_id if record.target else None,
+                        summary="Metered primary route re-probe requested after tool result",
+                        data={"tool_name": tool_name},
+                    )
             if not is_error:
                 return
             combined = " ".join(
@@ -702,13 +741,13 @@ class ComputerUseWorkerController:
             elif ErrorCode.POLICY_DENIED.value in combined:
                 record.last_error = "policy_denied"
 
-        # Use an empty ceiling plus `host_tools=(worker_tool,)` so the child
-        # receives ONLY our restricted, non-recursive worker `computer` tool
-        # (never shadowed by the unrestricted builtin `computer` tool), while
-        # `ungated_host_tools` stays empty so `_loop_surface_tool_gate` still
-        # checks generation/pause/cancel/step-budget before every call.
+        # Only builtin `send` sits in the ceiling; the restricted worker
+        # `computer` remains a host tool so the unrestricted builtin computer
+        # can never shadow it. Send is NOT a host tool: host tools bypass this
+        # gate, while `_loop_surface_tool_gate` checks every call's shape and
+        # the existing generation/pause/cancel/step-budget rules.
         surface = ChildSurface(
-            ceiling=frozenset(),
+            ceiling=frozenset({"send"}),
             host_tools=(worker_tool,),
             on_assistant_message=_on_assistant_message,
             on_tool_result=_on_tool_result,

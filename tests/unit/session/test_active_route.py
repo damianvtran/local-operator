@@ -881,3 +881,35 @@ async def test_switch_away_from_fallback_prints_no_back_notice(tmp_path):
     )
     await _drain_background(session)
     assert not any(isinstance(e, NoticeEvent) and e.text.startswith("back to") for e in events)
+
+
+class DueReprobeStream(ReprobeStream):
+    def __init__(self, due: bool) -> None:
+        super().__init__()
+        self.due = due
+        self.due_calls: list[dict[Any, Any]] = []
+
+    def route_reprobe_due(self, **kwargs: Any) -> bool:
+        self.due_calls.append(kwargs)
+        return self.due
+
+
+def test_session_requests_a_due_reprobe_exactly_once(tmp_path):
+    stream = DueReprobeStream(due=True)
+    session = _session(tmp_path, stream)
+
+    assert session.request_route_reprobe_if_due(now_ms=123_000, monotonic_s=123.0) is True
+    assert stream.reprobes == [False]
+    assert stream.due_calls == [{"now_ms": 123_000, "monotonic_s": 123.0}]
+
+    stream.due = False
+    assert session.request_route_reprobe_if_due(now_ms=124_000, monotonic_s=124.0) is False
+    assert stream.reprobes == [False]
+    assert len(stream.due_calls) == 2
+
+
+def test_session_without_a_due_capability_does_not_reprobe(tmp_path):
+    stream = ReprobeStream()
+    session = _session(tmp_path, stream)
+    assert session.request_route_reprobe_if_due() is False
+    assert stream.reprobes == []

@@ -6150,6 +6150,28 @@ class SessionStreamFn:
         self._reprobe_pending = True
         return True
 
+    def route_reprobe_due(
+        self, *, now_ms: int | None = None, monotonic_s: float | None = None
+    ) -> bool:
+        """Whether an active fallback is due for a metered primary re-probe.
+
+        Unlike the ordinary message preflight, a live quota pin still honors
+        the 60-second usage memo here: a long tool loop must not probe the
+        primary after every tool result. Other pins require both that memo and
+        the primary cooldown. Clock injection keeps the boundary deterministic.
+        """
+        route = self._route_state
+        if route.active is None:
+            return False
+        from local_operator.providers.failover import RetrySettings
+
+        retry = RetrySettings.from_settings(self._settings)
+        live_quota = retry.usage_aware_fallback and route.quota_pinned
+        if not live_quota and not route.primary_retry_due(now_ms):
+            return False
+        now = time.monotonic() if monotonic_s is None else monotonic_s
+        return now - self._usage_checked_at >= self.USAGE_CHECK_TTL_S
+
     @property
     def route_quota_pinned(self) -> bool:
         """Whether the active fallback was pinned on a QUOTA verdict."""
