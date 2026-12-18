@@ -564,7 +564,12 @@ class TuiSessionHandle(SessionHandle):
         return self._session().frontend_state
 
     async def subscribe_frontend(
-        self, on_update, *, display_window=False, inline_ui_sidecars: bool = False
+        self,
+        on_update,
+        *,
+        display_window=False,
+        inline_ui_sidecars: bool = False,
+        inline_ui_provider_login: bool = False,
     ):  # type: ignore[no-untyped-def]
         """Capture snapshot+subscription atomically on Textual's owner loop.
 
@@ -589,6 +594,8 @@ class TuiSessionHandle(SessionHandle):
         options = {"display_window": display_window}
         if inline_ui_sidecars:
             options["inline_ui_sidecars"] = True
+        if inline_ui_provider_login:
+            options["inline_ui_provider_login"] = True
         return await self._on_app(
             lambda: self._session().subscribe_frontend(on_update, **options),
             budget=None,
@@ -598,9 +605,16 @@ class TuiSessionHandle(SessionHandle):
         await self._on_app(lambda: self._session().record_shell(command, result))
 
     async def history_page(
-        self, before: str, anchor: str = "", *, inline_ui_sidecars: bool = False
+        self,
+        before: str,
+        anchor: str = "",
+        *,
+        inline_ui_sidecars: bool = False,
+        inline_ui_provider_login: bool = False,
     ) -> dict[str, Any]:
         options = {"inline_ui_sidecars": True} if inline_ui_sidecars else {}
+        if inline_ui_provider_login:
+            options["inline_ui_provider_login"] = True
         return await self._on_app(lambda: self._session().history_page(before, anchor, **options))
 
     def subscribe_events(

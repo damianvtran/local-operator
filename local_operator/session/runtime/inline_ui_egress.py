@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import json
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from local_operator.harness.types import (
@@ -14,6 +15,7 @@ from local_operator.harness.types import (
     MessageUpdateEvent,
 )
 from local_operator.session.inline_ui_text import (
+    INLINE_UI_PROVIDER_LOGIN_V1,
     INLINE_UI_V1,
     InlineUiProjection,
     InlineWidgetPlacement,
@@ -22,12 +24,17 @@ from local_operator.session.inline_ui_text import (
 )
 
 
-def _project(text: str, *, streaming: bool, sidecars: bool) -> InlineUiProjection:
+def _project(
+    text: str, *, streaming: bool, sidecars: bool, provider_login: bool = False
+) -> InlineUiProjection:
+    capabilities = {INLINE_UI_V1} if sidecars else set()
+    if sidecars and provider_login:
+        capabilities.add(INLINE_UI_PROVIDER_LOGIN_V1)
     return project_inline_ui(
         text,
         streaming=streaming,
         source_version=1,
-        capabilities=frozenset({INLINE_UI_V1}) if sidecars else frozenset(),
+        capabilities=frozenset(capabilities),
     )
 
 
@@ -41,6 +48,7 @@ def _attach(
     *,
     include_text: bool = False,
     reconnect_seed: bool = False,
+    provider_login: bool = False,
 ) -> bool:
     envelope = projection.get("inline_ui")
     if not envelope and not reconnect_seed:
@@ -70,13 +78,48 @@ def _attach(
         if len(json.dumps(candidate, separators=(",", ":"))) <= _MAX_SIDECAR_BYTES:
             data["inline_ui"] = candidate
             attached = True
-    for widget in envelope["widgets"] if envelope else ():
+    marked = list(envelope["widgets"] if envelope else ())
+    provider_widgets = [
+        widget
+        for widget in marked
+        if isinstance(widget, dict)
+        and isinstance(widget.get("payload"), dict)
+        and widget["payload"].get("type") == "provider-login"
+    ]
+    base_widgets = [widget for widget in marked if widget not in provider_widgets]
+    # Fit the complete base prefix first. An optional provider can never consume
+    # the bytes that a base-only projection would have given a sibling widget.
+    for widget in base_widgets:
         candidate = candidate_with([*widgets, widget])
         if len(json.dumps(candidate, separators=(",", ":"))) > _MAX_SIDECAR_BYTES:
             break
         widgets.append(widget)
         data["inline_ui"] = candidate
         attached = True
+    if provider_login:
+        for widget in provider_widgets:
+            if not _valid_provider_placement(widget):
+                continue
+            offset = widget.get("offset")
+            index = next(
+                (
+                    index
+                    for index, existing in enumerate(widgets)
+                    if type(existing.get("offset")) is int
+                    and type(offset) is int
+                    and existing["offset"] > offset
+                ),
+                len(widgets),
+            )
+            candidate_widgets = [*widgets[:index], widget, *widgets[index:]]
+            candidate = candidate_with(candidate_widgets)
+            if len(json.dumps(candidate, separators=(",", ":"))) > _MAX_SIDECAR_BYTES:
+                continue
+            # Only the optional placement changed; every base widget and its
+            # offset remains in the same relative order.
+            widgets = candidate_widgets
+            data["inline_ui"] = candidate
+            attached = True
     return attached
 
 
@@ -136,8 +179,9 @@ class InlineUiEvents:
     raw provider delta. Turns have only one active assistant text stream.
     """
 
-    def __init__(self, *, sidecars: bool = False) -> None:
+    def __init__(self, *, sidecars: bool = False, provider_login: bool = False) -> None:
         self._sidecars = sidecars
+        self._provider_login = provider_login
         self._message_id = ""
         self._source = ""
         self._visible = ""
@@ -152,7 +196,12 @@ class InlineUiEvents:
                     self._reset()
                     self._message_id = message.id
                 self._source += event.delta
-                projection = _project(self._source, streaming=True, sidecars=self._sidecars)
+                projection = _project(
+                    self._source,
+                    streaming=True,
+                    sidecars=self._sidecars,
+                    provider_login=self._provider_login,
+                )
                 # The provider may send a bare message shell or a cumulative
                 # copy. Reuse the streaming projection for the common latter
                 # path rather than scanning the same buffer twice per update.
@@ -180,6 +229,7 @@ class InlineUiEvents:
                         projection,
                         include_text=True,
                         reconnect_seed=reconnect_seed and bool(visible),
+                        provider_login=self._provider_login,
                     )
                 ):
                     self._published.add(message.id)
@@ -189,7 +239,12 @@ class InlineUiEvents:
                     _retract(data, message.id)
                     self._published.discard(message.id)
             else:
-                projection = _project(message.text, streaming=False, sidecars=self._sidecars)
+                projection = _project(
+                    message.text,
+                    streaming=False,
+                    sidecars=self._sidecars,
+                    provider_login=self._provider_login,
+                )
                 replace_text_content(data["message"], projection["text"])
                 if event.type == "message_end":
                     self._finish(data, message.id, projection)
@@ -200,7 +255,12 @@ class InlineUiEvents:
         if isinstance(event, (AgentEndEvent, HistoryDeltaEvent)):
             for item, payload in zip(event.messages, data["messages"], strict=True):
                 if isinstance(item, Message) and _marked(item):
-                    projection = _project(item.text, streaming=False, sidecars=self._sidecars)
+                    projection = _project(
+                        item.text,
+                        streaming=False,
+                        sidecars=self._sidecars,
+                        provider_login=self._provider_login,
+                    )
                     replace_text_content(payload, projection["text"])
                     self._finish(data, item.id, projection)
                 elif self._sidecars and isinstance(item, Message) and item._inline_ui_overlay:
@@ -233,7 +293,13 @@ class InlineUiEvents:
     def _finish(
         self, data: dict[str, Any], message_id: str, projection: InlineUiProjection
     ) -> None:
-        attached = _attach(data, message_id, projection, include_text=True)
+        attached = _attach(
+            data,
+            message_id,
+            projection,
+            include_text=True,
+            provider_login=self._provider_login,
+        )
         if message_id in self._published:
             # A prior complete widget is provisional until the provider's
             # authoritative message seals it. Null is an explicit deletion.
@@ -247,7 +313,9 @@ class InlineUiEvents:
         self._visible = ""
 
 
-def journal_inline_ui(entries: Iterable[Any], row_ids: set[str]) -> dict[str, Any] | None:
+def journal_inline_ui(
+    entries: Iterable[Any], row_ids: set[str], *, provider_login: bool = False
+) -> dict[str, Any] | None:
     """Sidecar for served rows only; the durable payload already holds legacy prose.
 
     The marked text lives outside the public row payload. A retained ordinary
@@ -260,20 +328,31 @@ def journal_inline_ui(entries: Iterable[Any], row_ids: set[str]) -> dict[str, An
         blocks = entry.inline_ui_source_blocks
         if blocks:
             projection = _project(
-                "".join(text for _, text in blocks), streaming=False, sidecars=True
+                "".join(text for _, text in blocks),
+                streaming=False,
+                sidecars=True,
+                provider_login=provider_login,
             )
-            _attach(envelope, entry.id, projection, include_text=True)
+            _attach(
+                envelope,
+                entry.id,
+                projection,
+                include_text=True,
+                provider_login=provider_login,
+            )
     return envelope.get("inline_ui")
 
 
-def attach_journal_inline_ui(answer: dict[str, Any], entries: Iterable[Any]) -> dict[str, Any]:
+def attach_journal_inline_ui(
+    answer: dict[str, Any], entries: Iterable[Any], *, provider_login: bool = False
+) -> dict[str, Any]:
     """Augment one already bounded, negotiated journal page without changing its rows."""
     ids = {
         row["id"]
         for row in answer.get("entries", [])
         if isinstance(row.get("id"), str) and not row.get("truncated")
     }
-    if sidecar := journal_inline_ui(entries, ids):
+    if sidecar := journal_inline_ui(entries, ids, provider_login=provider_login):
         answer["inline_ui"] = sidecar
     return answer
 
@@ -285,7 +364,7 @@ def without_inline_ui(payload: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in payload.items() if key != "inline_ui"}
 
 
-def bound_event_with_inline_ui(
+def _bound_event_base_with_inline_ui(
     payload: dict[str, Any], *, session_id: str | None = None
 ) -> dict[str, Any]:
     """A widget never spends the prose transcript's shared agent-end budget."""
@@ -316,6 +395,32 @@ def bound_event_with_inline_ui(
     # An elided transcript doesn't establish the exact basis for an overlay.
     # Keep only retractions, control metadata the socket fitter can drop last.
     return {**bounded, "inline_ui": inline_ui_retractions(sidecar)}
+
+
+def bound_event_with_inline_ui(
+    payload: dict[str, Any],
+    *,
+    session_id: str | None = None,
+    provider_login: bool = False,
+) -> dict[str, Any]:
+    """Fit the base agent-end first, then admit optional provider placements."""
+    from local_operator.harness.wire import AGENT_END_FRAME_BUDGET_BYTES, _frame_bytes
+
+    base, original = partition_provider_carrier(payload)
+    bounded = _bound_event_base_with_inline_ui(base, session_id=session_id)
+    # An elided transcript no longer establishes exact overlay offsets. Provider
+    # restoration stays off in that case, just like base sidecar reattachment.
+    exact_basis = not (
+        "elided_tool_rows" in bounded
+        or "clipped_tool_rows" in bounded
+        or bounded.get("messages_omitted")
+    )
+    return restore_provider_carrier(
+        bounded,
+        original,
+        capable=provider_login and exact_basis,
+        fits=lambda candidate: _frame_bytes(candidate) <= AGENT_END_FRAME_BUDGET_BYTES,
+    )
 
 
 def without_live_inline_ui(state: dict[str, Any]) -> dict[str, Any]:
@@ -502,3 +607,275 @@ def filter_desktop_provider_login(
         if filtered is not history:
             clean = {**clean, "history": filtered}
     return frame if clean is payload else {**frame, "payload": clean}
+
+
+_CARRIER_DICT_KEYS = (
+    "snapshot",
+    "display_history",
+    "changes",
+    "frontend",
+    "history",
+    "payload",
+    "data",
+)
+
+
+def filter_provider_carrier(value: Any, *, capable: bool = False) -> Any:
+    """Recursively filter provider placements in every known wire carrier."""
+    if not isinstance(value, dict):
+        return value
+    clean = filter_provider_login(value, capable=capable) if "inline_ui" in value else value
+    for key in _CARRIER_DICT_KEYS:
+        if key not in clean or not isinstance(clean[key], dict):
+            continue
+        child = clean[key]
+        filtered = filter_provider_carrier(child, capable=capable)
+        if filtered is not child:
+            clean = {**clean, key: filtered}
+    events = clean.get("live_events")
+    if isinstance(events, list):
+        filtered_events = [
+            filter_provider_carrier(event, capable=capable) if isinstance(event, dict) else event
+            for event in events
+        ]
+        if any(new is not old for new, old in zip(filtered_events, events, strict=True)):
+            clean = {**clean, "live_events": filtered_events}
+    return clean
+
+
+def partition_provider_carrier(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return an independent base-fit payload and its preserved optional source."""
+    base = filter_provider_carrier(payload, capable=False)
+    if base is payload:
+        return payload, payload
+    # Base fitting often mutates its input. Keep the optional source and the
+    # base completely independent so fitting can never erase placement metadata.
+    original = copy.deepcopy(payload)
+    base = filter_provider_carrier(copy.deepcopy(payload), capable=False)
+    return base, original
+
+
+def _node_at_path(root: Any, path: tuple[str | int, ...]) -> Any:
+    node = root
+    for part in path:
+        if isinstance(part, int):
+            if not isinstance(node, list) or not 0 <= part < len(node):
+                return None
+            node = node[part]
+        else:
+            if not isinstance(node, dict) or part not in node:
+                return None
+            node = node[part]
+    return node
+
+
+def _replace_path(root: Any, path: tuple[str | int, ...], value: Any) -> Any:
+    if not path:
+        return value
+    part, *rest = path
+    remaining = tuple(rest)
+    if isinstance(part, int):
+        nodes = list(root)
+        nodes[part] = _replace_path(nodes[part], remaining, value)
+        return nodes
+    nodes = dict(root)
+    nodes[part] = _replace_path(nodes[part], remaining, value)
+    return nodes
+
+
+def _placement_order(item: Any) -> tuple[int, int]:
+    if isinstance(item, dict) and type(item.get("offset")) is int:
+        return (0, item["offset"])
+    return (1, 0)
+
+
+def _restore_messages(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    if "inline_ui" not in payload:
+        return {"version": 1, "messages": {}}, {}
+    envelope = payload["inline_ui"]
+    if not isinstance(envelope, dict) or not isinstance(envelope.get("messages"), dict):
+        return None
+    return envelope, envelope["messages"]
+
+
+def _add_provider_to_payload(
+    clean_payload: dict[str, Any],
+    expected_payload: dict[str, Any],
+    original_row: dict[str, Any],
+    original_base_row: Any,
+    message_id: str,
+    widget: InlineWidgetPlacement,
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    clean_parts = _restore_messages(clean_payload)
+    expected_parts = _restore_messages(expected_payload)
+    if clean_parts is None or expected_parts is None:
+        return None
+    envelope, messages = clean_parts
+    expected_envelope, expected_messages = expected_parts
+    missing = object()
+    expected_current = expected_messages.get(message_id, missing)
+    if expected_current is missing:
+        # A provider-only row may need a NEW null retraction before its card can
+        # be restored. Mixed rows omitted by base fitting are never resurrected.
+        if original_base_row is not None:
+            return None
+        expected_messages = {**expected_messages, message_id: None}
+        expected_envelope = {**expected_envelope, "messages": expected_messages}
+        expected_payload = {**expected_payload, "inline_ui": expected_envelope}
+    current = messages.get(message_id, missing)
+    if current is missing:
+        if original_base_row is not None or expected_current not in (missing, None):
+            return None
+        row = original_row
+        widgets = []
+    elif isinstance(current, dict):
+        row = current
+        widgets = current.get("widgets")
+    elif current is None and original_base_row is None:
+        row = original_row
+        widgets = []
+    elif current is None and isinstance(original_base_row, dict):
+        # Including the base siblings makes the invariant reject a mixed row
+        # that base fitting deliberately retracted.
+        row = original_base_row
+        widgets = original_base_row.get("widgets")
+    else:
+        return None
+    if not isinstance(widgets, list) or widget in widgets:
+        return None
+    candidate_widgets = sorted([*widgets, widget], key=_placement_order)
+    candidate_messages = {**messages, message_id: {**row, "widgets": candidate_widgets}}
+    candidate = {
+        **clean_payload,
+        "inline_ui": {**envelope, "messages": candidate_messages},
+    }
+    return candidate, expected_payload
+
+
+def restore_provider_carrier(
+    base: dict[str, Any],
+    original: dict[str, Any],
+    *,
+    capable: bool,
+    fits: Callable[[Any], bool],
+) -> dict[str, Any]:
+    """Add optional placements only when base content and the complete fit stay fixed."""
+    if not capable:
+        return base
+    original_base = filter_provider_carrier(original, capable=False)
+    root = base
+    expected_base = base
+    attempted: set[int] = set()
+
+    def restore_payload(
+        clean_payload: dict[str, Any],
+        original_payload: dict[str, Any],
+        path: tuple[str | int, ...],
+    ) -> dict[str, Any]:
+        nonlocal root, expected_base
+        original_base_payload = _node_at_path(original_base, path)
+        original_envelope = original_payload.get("inline_ui")
+        original_messages = (
+            original_envelope.get("messages") if isinstance(original_envelope, dict) else None
+        )
+        original_base_messages = (
+            original_base_payload.get("inline_ui", {}).get("messages", {})
+            if isinstance(original_base_payload, dict)
+            else {}
+        )
+        if not isinstance(original_messages, dict):
+            return clean_payload
+        if not isinstance(original_base_messages, dict):
+            original_base_messages = {}
+        for message_id, original_row in original_messages.items():
+            if not isinstance(original_row, dict) or not isinstance(
+                original_row.get("widgets"), list
+            ):
+                continue
+            for widget in original_row["widgets"]:
+                payload = widget.get("payload") if isinstance(widget, dict) else None
+                if not isinstance(payload, dict) or payload.get("type") != "provider-login":
+                    continue
+                marker = id(widget)
+                if marker in attempted:
+                    continue
+                attempted.add(marker)
+                if not _valid_provider_placement(widget):
+                    continue
+                expected_payload = _node_at_path(expected_base, path)
+                if not isinstance(expected_payload, dict):
+                    continue
+                restored = _add_provider_to_payload(
+                    clean_payload,
+                    expected_payload,
+                    original_row,
+                    original_base_messages.get(message_id),
+                    message_id,
+                    widget,
+                )
+                if restored is None:
+                    continue
+                candidate, expected_candidate = restored
+                candidate_root = _replace_path(root, path, candidate)
+                expected_root = _replace_path(expected_base, path, expected_candidate)
+                # Removing every provider must reproduce the fitted base plus
+                # only the null retractions already accepted for provider rows.
+                if filter_provider_carrier(candidate_root, capable=False) != expected_root:
+                    continue
+                if not fits(candidate_root):
+                    continue
+                root = candidate_root
+                expected_base = expected_root
+                clean_payload = candidate
+        return clean_payload
+
+    def visit(clean: Any, original_node: Any, path: tuple[str | int, ...]) -> Any:
+        if not isinstance(clean, dict) or not isinstance(original_node, dict):
+            return clean
+        if "inline_ui" in clean and "inline_ui" in original_node:
+            clean = restore_payload(clean, original_node, path)
+        for key in _CARRIER_DICT_KEYS:
+            child = clean.get(key)
+            original_child = original_node.get(key)
+            if not isinstance(child, dict) or not isinstance(original_child, dict):
+                continue
+            updated = visit(child, original_child, (*path, key))
+            if updated is not child:
+                clean = {**clean, key: updated}
+        events = clean.get("live_events")
+        original_events = original_node.get("live_events")
+        if (
+            isinstance(events, list)
+            and isinstance(original_events, list)
+            and len(events) == len(original_events)
+        ):
+            updated_events = list(events)
+            changed = False
+            for index, (event, original_event) in enumerate(
+                zip(events, original_events, strict=True)
+            ):
+                if not isinstance(event, dict) or not isinstance(original_event, dict):
+                    continue
+                updated = visit(event, original_event, (*path, "live_events", index))
+                if updated is not event:
+                    updated_events[index] = updated
+                    changed = True
+            if changed:
+                clean = {**clean, "live_events": updated_events}
+        return clean
+
+    visit(base, original, ())
+    return root
+
+
+def fit_provider_carrier(
+    payload: dict[str, Any],
+    *,
+    capable: bool,
+    fit_base: Callable[[dict[str, Any]], dict[str, Any]],
+    fits: Callable[[Any], bool],
+) -> dict[str, Any]:
+    """Fit base content first, then spend only the remaining room on providers."""
+    base, original = partition_provider_carrier(payload)
+    fitted = fit_base(base)
+    return restore_provider_carrier(fitted, original, capable=capable, fits=fits)

@@ -3536,6 +3536,12 @@ class DesktopSessionBridge:
             await self._detach()
 
     @property
+    def inline_ui_provider_login_capable(self) -> bool:
+        """Whether the authenticated owner accepted base AND provider reads."""
+        remote = self.remote
+        return bool(remote and getattr(remote, "inline_ui_provider_login_capable", False))
+
+    @property
     def dwelling(self) -> bool:
         """Whether any subscription is holding this bridge across a lost transport.
 

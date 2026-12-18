@@ -2097,6 +2097,15 @@ async def _refuse_remote_write(request: Request, session_id: str, *, noun: str) 
     )
 
 
+def _provider_login_read_capable(inline_ui: int, viewer: int, bridge: Any) -> bool:
+    """Base viewer read AND provider opt-in AND authenticated owner advertisement."""
+    return bool(
+        inline_ui
+        and viewer
+        and getattr(bridge, "inline_ui_provider_login_capable", False)
+    )
+
+
 def reply(result: Any) -> CRUDResponse[Any]:
     return CRUDResponse(status=200, message="Desktop session result.", result=result)
 
@@ -4088,7 +4097,9 @@ async def snapshot(
                 ),
                 asyncio.to_thread(RowProjector(pool.root).info, session_id),
             )
-            provider_login_capable = bool(inline_ui and inline_ui_provider_login)
+            provider_login_capable = _provider_login_read_capable(
+                inline_ui, inline_ui_provider_login, bridge
+            )
             if inline_ui:
                 frame = filter_desktop_provider_login(frame, capable=provider_login_capable)
             # The temporary-chat object rides on the snapshot so an open chat shows
@@ -4235,7 +4246,9 @@ async def history(
             **supplement_read_options(bool(supplements)),
             **cast("DiffBindingReadOptions", {"diff_bindings": True} if diff_bindings else {}),
         )
-        provider_login_capable = bool(inline_ui and inline_ui_provider_login)
+        provider_login_capable = _provider_login_read_capable(
+            inline_ui, inline_ui_provider_login, bridge
+        )
         if inline_ui:
             answer = filter_provider_login(answer, capable=provider_login_capable)
         return reply(answer)
@@ -4285,7 +4298,9 @@ async def history_span(
             **cast("DiffBindingReadOptions", {"diff_bindings": True} if diff_bindings else {}),
             **inline_ui_opt_in(inline_ui),
         )
-        provider_login_capable = bool(inline_ui and inline_ui_provider_login)
+        provider_login_capable = _provider_login_read_capable(
+            inline_ui, inline_ui_provider_login, bridge
+        )
         if inline_ui:
             answer = filter_provider_login(answer, capable=provider_login_capable)
         return reply(answer)
@@ -8388,9 +8403,10 @@ async def events(
     delta_resume_opts: _DeltaResumeOptions = (
         {"delta_resume": True} if (delta_resume and epoch is not None and has_after_seq) else {}
     )
-    provider_login_capable = bool(inline_ui and inline_ui_provider_login)
+    provider_login_capable: bool | None = None
 
     async def stream():
+        nonlocal provider_login_capable
         # One HTTP request owns the correlation; the bridge and its cold/attach
         # tasks may be reused by another stream of this same session.
         wire_open_id = ingress_trace.open_id if ingress_trace is not None else None
@@ -8442,6 +8458,13 @@ async def events(
                             else:
                                 frame = without_desktop_inline_ui(frame)
                         else:
+                            if provider_login_capable is None:
+                                # The first frame follows the bridge's authenticated
+                                # cold/attach acquire; later reconnects cannot change
+                                # this subscriber's already-selected wire contract.
+                                provider_login_capable = _provider_login_read_capable(
+                                    inline_ui, inline_ui_provider_login, bridge
+                                )
                             frame = filter_desktop_provider_login(
                                 frame, capable=provider_login_capable
                             )

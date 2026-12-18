@@ -39,7 +39,11 @@ from local_operator.harness.types import (
     Message,
     TextContent,
 )
-from local_operator.session.inline_ui_text import INLINE_UI_V1, project_inline_ui
+from local_operator.session.inline_ui_text import (
+    INLINE_UI_PROVIDER_LOGIN_V1,
+    INLINE_UI_V1,
+    project_inline_ui,
+)
 from local_operator.session.page_cache import retained_bytes
 from local_operator.session.transcript import (
     audit_slice,
@@ -475,6 +479,7 @@ def display_window(
     durable_seed_tools: frozenset[str] = frozenset(),
     bound_oversized: bool = False,
     inline_ui_sidecars: bool = False,
+    inline_ui_provider_login: bool = False,
 ) -> DisplayHistoryWindow:
     """Reuse exact bounded display requests, never the mutable public replay.
 
@@ -507,6 +512,7 @@ def display_window(
         # answers; sharing a slot would hand a local viewer the cut rows.
         bound_oversized,
         inline_ui_sidecars,
+        inline_ui_provider_login,
     )
     cached = cache.get(key)
     if cached is not None:
@@ -534,7 +540,12 @@ def display_window(
 
     page = attach_page_records(page, transcript, max_wire_bytes=max_wire_bytes)
     if inline_ui_sources:
-        _attach_page_inline_ui(page, inline_ui_sources, max_wire_bytes=max_wire_bytes)
+        _attach_page_inline_ui(
+            page,
+            inline_ui_sources,
+            max_wire_bytes=max_wire_bytes,
+            provider_login=inline_ui_provider_login,
+        )
     # A page whose peer-cycle proof is still ``building`` (no current index
     # was in memory; the refresh is armed, not awaited) is served but NOT
     # cached: the cache key is the cut, which the refresh does not move, so a
@@ -913,35 +924,77 @@ def _history_prose_message(message: AgentMessage) -> AgentMessage:
 
 
 def _attach_page_inline_ui(
-    page: DisplayHistoryWindow, sources: dict[str, Message], *, max_wire_bytes: int
+    page: DisplayHistoryWindow,
+    sources: dict[str, Message],
+    *,
+    max_wire_bytes: int,
+    provider_login: bool = False,
 ) -> None:
-    from local_operator.session.runtime.inline_ui_egress import _attach
+    from local_operator.session.runtime.inline_ui_egress import _attach, fit_provider_carrier
 
     # Fit optional metadata after selection and peer-cycle records. A rich
     # viewer must get exactly the same page and cursor as a prose-only viewer.
     budget = max_wire_bytes - 8192 - len(json.dumps(page.model_dump(mode="json")).encode())
     if budget <= 0:
         return
-    extras: dict[str, Any] = {}
+    capabilities = {INLINE_UI_V1}
+    if provider_login:
+        capabilities.add(INLINE_UI_PROVIDER_LOGIN_V1)
+    valid_rows: list[tuple[Message, Message]] = []
+    original_messages: dict[str, Any] = {}
     for row in page.messages:
         source = sources.get(row.id)
-        if source is None:
+        if source is None or not isinstance(row, Message):
             continue
         projection = project_inline_ui(
             source.text,
             streaming=False,
             source_version=source._inline_ui_source_version,
-            capabilities=frozenset({INLINE_UI_V1}),
+            capabilities=frozenset(capabilities),
         )
-        if not isinstance(row, Message) or projection["text"] != row.text:
+        if projection["text"] != row.text:
             # Bounded peer rows can have a shortened body; the original
             # offsets are not a valid contract for that replacement text.
             continue
-        trial = extras.copy()
-        _attach(trial, row.id, projection, include_text=True)
-        if len(json.dumps(trial).encode()) <= budget:
-            extras = trial
-    page.inline_ui = extras.get("inline_ui")
+        valid_rows.append((row, source))
+        widgets = projection.get("inline_ui", {}).get("widgets", [])
+        if widgets:
+            original_messages[row.id] = {
+                "version": 1,
+                "text": projection["text"],
+                "widgets": widgets,
+            }
+    original = page.model_dump(mode="json")
+    if original_messages:
+        original["inline_ui"] = {"version": 1, "messages": original_messages}
+
+    def fit_base(base: dict[str, Any]) -> dict[str, Any]:
+        extras: dict[str, Any] = {}
+        for row, source in valid_rows:
+            # Recompute the base projection rather than filtering an already
+            # evicted superset. Provider metadata above is restoration input only.
+            projection = project_inline_ui(
+                source.text,
+                streaming=False,
+                source_version=source._inline_ui_source_version,
+                capabilities=frozenset({INLINE_UI_V1}),
+            )
+            trial = extras.copy()
+            _attach(trial, row.id, projection, include_text=True)
+            if len(json.dumps(trial).encode()) <= budget:
+                extras = trial
+        return {**base, "inline_ui": extras.get("inline_ui")}
+
+    restored = fit_provider_carrier(
+        original,
+        capable=provider_login,
+        fit_base=fit_base,
+        fits=lambda candidate: len(
+            json.dumps({"inline_ui": candidate.get("inline_ui")}).encode()
+        )
+        <= budget,
+    )
+    page.inline_ui = restored.get("inline_ui")
 
 
 def _message_wire_bytes(message: AgentMessage) -> int:

@@ -28066,7 +28066,12 @@ class Session:
         return self._frontend_state_store.read_field("epoch")
 
     def subscribe_frontend(  # type: ignore[no-untyped-def]
-        self, handler, *, display_window=False, inline_ui_sidecars: bool = False
+        self,
+        handler,
+        *,
+        display_window=False,
+        inline_ui_sidecars: bool = False,
+        inline_ui_provider_login: bool = False,
     ):
         """Atomically refresh, snapshot and subscribe on the session loop.
 
@@ -28090,6 +28095,7 @@ class Session:
                     "owner_epoch": sync.epoch,
                     "through_id": sync.live_cursor,
                     "inline_ui_sidecars": inline_ui_sidecars,
+                    "inline_ui_provider_login": inline_ui_provider_login,
                     "durable_seed_tools": frozenset(
                         str(event.get("tool_call_id", ""))
                         for event in sync.snapshot.live_events
@@ -28131,6 +28137,7 @@ class Session:
         *,
         bound_oversized: bool = False,
         inline_ui_sidecars: bool = False,
+        inline_ui_provider_login: bool = False,
     ):
         """Authenticated reads reuse the resident replay at the signed sync cut.
 
@@ -28150,6 +28157,7 @@ class Session:
             anchor=anchor,
             bound_oversized=bound_oversized,
             inline_ui_sidecars=inline_ui_sidecars,
+            inline_ui_provider_login=inline_ui_provider_login,
         ).model_dump(mode="json")
 
     def refresh_frontend_state(self) -> None:

@@ -11197,6 +11197,12 @@ class AttachedSession:
         return False
 
     @property
+    def inline_ui_provider_login_capable(self) -> bool:
+        """The authenticated client connection's base AND provider negotiation."""
+        client = self._client
+        return bool(client and getattr(client, "inline_ui_provider_login_capable", False))
+
+    @property
     def runtime_locality(self) -> RuntimeLocality:
         """``"this-machine"`` for a local placement, ``"another-machine"`` remote.
 

@@ -43,6 +43,7 @@ CONSTRAINTS & INVARIANTS:
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import time
@@ -81,7 +82,12 @@ from local_operator.session.open_frame import (
     invocation_boundary_action,
 )
 from local_operator.session.row_clip import HISTORY_MAX_BYTES, wire_size
-from local_operator.session.runtime.inline_ui_egress import attach_journal_inline_ui
+from local_operator.session.runtime.inline_ui_egress import (
+    attach_journal_inline_ui,
+    filter_provider_carrier,
+    fit_provider_carrier,
+    restore_provider_carrier,
+)
 from local_operator.session.transcript import (
     TranscriptEntry,
     _iter_complete_lines_backward,
@@ -511,6 +517,7 @@ def _bound_condensed_page(
     requested_ordinals: Mapping[str, int] | None,
     missing_ids: Sequence[str] | None,
     inline_ui: bool,
+    inline_ui_provider_login: bool = False,
 ) -> _BoundedCondensedPage:
     """Bound a condensed page's total SSE wire bytes (compact ASCII JSON).
 
@@ -673,8 +680,12 @@ def _bound_condensed_page(
         sidecar: dict[str, Any] | None = None
         if inline_ui and kept_e and kept_r:
             tmp_answer: dict[str, Any] = {"entries": kept_e}
-            attach_journal_inline_ui(tmp_answer, kept_r)
-            raw_ui = tmp_answer.get("inline_ui")
+            attach_journal_inline_ui(
+                tmp_answer, kept_r, provider_login=inline_ui_provider_login
+            )
+            # Page trimming below sees only the base sidecar. Optional provider
+            # metadata is rebuilt after the final base slice has been selected.
+            raw_ui = filter_provider_carrier(tmp_answer, capable=False).get("inline_ui")
             if isinstance(raw_ui, dict):
                 sidecar = raw_ui
         return kept_e, kept_s, sidecar
@@ -704,6 +715,28 @@ def _bound_condensed_page(
             hi -= 1
             capped_newer = True
         kept_entries, kept_segments, inline_ui_sidecar = _slice_entries_and_ui(lo, hi)
+
+    if inline_ui_provider_login and inline_ui and kept_entries:
+        kept_raw = [
+            item.raw_entry
+            for item in items[lo : hi + 1]
+            if item.kind == "entry" and item.raw_entry is not None
+        ]
+        original: dict[str, Any] = {"entries": copy.deepcopy(kept_entries)}
+        attach_journal_inline_ui(original, kept_raw, provider_login=True)
+        base_answer: dict[str, Any] = {"entries": kept_entries}
+        if inline_ui_sidecar is not None:
+            base_answer["inline_ui"] = inline_ui_sidecar
+        restored = restore_provider_carrier(
+            base_answer,
+            original,
+            capable=True,
+            fits=lambda candidate: total
+            + wire_size({"inline_ui": candidate.get("inline_ui")})
+            - 1
+            <= max_wire_bytes,
+        )
+        inline_ui_sidecar = restored.get("inline_ui")
 
     ordinals_out: dict[str, int] | None = None
     if include_ordinals:
@@ -1903,6 +1936,7 @@ def _assemble_indexed_page(
     diff_bindings: bool,
     inline_ui: bool,
     max_wire_bytes: int,
+    inline_ui_provider_login: bool = False,
 ) -> CondensedPageResult:
     """Materialize a witnessed condensed window (exact or append-prefix hybrid)."""
     live_inode, live_size, _live_mtime = live_source
@@ -2647,6 +2681,7 @@ def _assemble_indexed_page(
         requested_ordinals=requested_ordinals,
         missing_ids=missing_ids,
         inline_ui=inline_ui,
+        inline_ui_provider_login=inline_ui_provider_login,
     )
 
     capped_older_any = batched_capped_older or bounded.capped_older
@@ -2835,6 +2870,7 @@ def read_condensed_tail_streaming(
     supplements: bool = False,
     diff_bindings: bool = False,
     inline_ui: bool = False,
+    inline_ui_provider_login: bool = False,
     max_bytes: int = CONDENSED_SNAPSHOT_BUDGET_BYTES,
     max_seconds: float = CONDENSED_SNAPSHOT_BUDGET_S,
     max_wire_bytes: int | None = None,
@@ -3282,6 +3318,7 @@ def read_condensed_tail_streaming(
         requested_ordinals=None,
         missing_ids=None,
         inline_ui=inline_ui,
+        inline_ui_provider_login=inline_ui_provider_login,
     )
     if pre_capped_older and not bounded.capped_older:
         # Hidden/stripped rows (e.g. SESSION_BINDING_NOTICE_MESSAGE_TYPE)
@@ -3312,6 +3349,7 @@ def read_condensed_tail_streaming(
             requested_ordinals=None,
             missing_ids=None,
             inline_ui=inline_ui,
+            inline_ui_provider_login=inline_ui_provider_login,
         )
 
     has_more = has_more or bounded.capped_older or pre_capped_older
@@ -3365,6 +3403,7 @@ def read_condensed_page(
     supplements: bool = False,
     diff_bindings: bool = False,
     inline_ui: bool = False,
+    inline_ui_provider_login: bool = False,
     snapshot_budget: bool = False,
     max_wire_bytes: int | None = None,
 ) -> CondensedPageResult:
@@ -3419,6 +3458,7 @@ def read_condensed_page(
                 supplements=supplements,
                 diff_bindings=diff_bindings,
                 inline_ui=inline_ui,
+                inline_ui_provider_login=inline_ui_provider_login,
                 max_wire_bytes=wire_budget,
             )
 
@@ -3499,6 +3539,7 @@ def read_condensed_page(
         supplements=supplements,
         diff_bindings=diff_bindings,
         inline_ui=inline_ui,
+        inline_ui_provider_login=inline_ui_provider_login,
         max_bytes=(
             CONDENSED_SNAPSHOT_BUDGET_BYTES if snapshot_budget else CONDENSED_HISTORY_BUDGET_BYTES
         ),
@@ -3615,6 +3656,7 @@ def read_history_span(
     supplements: bool = False,
     diff_bindings: bool = False,
     inline_ui: bool = False,
+    inline_ui_provider_login: bool = False,
 ) -> HistorySpanResult:
     """Read a bounded forward slice of raw rows in ``[from_id..to_id]`` inclusive.
 
@@ -3979,14 +4021,31 @@ def read_history_span(
                     extra = 1 if span_left > len(sample) else 0
                     remaining_rows = max(1, counted + extra)
 
+    order_ready = journal_order and journal_gen is not None and start_seq is not None
     inline_ui_sidecar: dict[str, Any] | None = None
     if inline_ui:
-        tmp_answer: dict[str, Any] = {"entries": emitted_rows}
-        attach_journal_inline_ui(tmp_answer, emitted_raw_entries)
-        if isinstance(tmp_answer.get("inline_ui"), dict):
-            inline_ui_sidecar = tmp_answer["inline_ui"]
-
-    order_ready = journal_order and journal_gen is not None and start_seq is not None
+        candidate: dict[str, Any] = {
+            "entries": emitted_rows,
+            "has_more_in_span": has_more_in_span,
+            "next_after_id": next_after_id,
+            "remaining_rows": remaining_rows,
+            "journal_generation": journal_gen if order_ready else None,
+            "journal_order_state": (
+                ("ready" if order_ready else "building") if journal_order else None
+            ),
+        }
+        attach_journal_inline_ui(
+            candidate, emitted_raw_entries, provider_login=inline_ui_provider_login
+        )
+        fitted = fit_provider_carrier(
+            candidate,
+            capable=inline_ui_provider_login,
+            fit_base=lambda base: base,
+            fits=lambda value: wire_size(value) <= max_bytes_clamped,
+        )
+        raw_sidecar = fitted.get("inline_ui")
+        if isinstance(raw_sidecar, dict):
+            inline_ui_sidecar = raw_sidecar
     return HistorySpanResult(
         entries=emitted_rows,
         has_more_in_span=has_more_in_span,

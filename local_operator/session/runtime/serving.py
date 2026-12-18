@@ -4459,6 +4459,7 @@ class ServingSessionHandle(SessionHandle):
         *,
         display_window: bool = False,
         inline_ui_sidecars: bool = False,
+        inline_ui_provider_login: bool = False,
     ) -> Any:
         """Snapshot and subscribe atomically, on the loop that publishes.
 
@@ -4471,6 +4472,8 @@ class ServingSessionHandle(SessionHandle):
         options = {"display_window": display_window}
         if inline_ui_sidecars and _accepts_keyword(capture, "inline_ui_sidecars"):
             options["inline_ui_sidecars"] = True
+        if inline_ui_provider_login and _accepts_keyword(capture, "inline_ui_provider_login"):
+            options["inline_ui_provider_login"] = True
         return capture(on_update, **options)
 
     def subscribe_frontend_nowait(self, on_update: Callable[[Any], None]) -> Any:
@@ -4535,6 +4538,7 @@ class ServingSessionHandle(SessionHandle):
         *,
         bound_oversized: bool = False,
         inline_ui_sidecars: bool = False,
+        inline_ui_provider_login: bool = False,
     ) -> dict[str, Any]:
         # Only a non-local viewer asks for the bounded form; a session class
         # that predates the keyword is called exactly as before.
@@ -4542,6 +4546,8 @@ class ServingSessionHandle(SessionHandle):
         options = {"bound_oversized": True} if bound_oversized else {}
         if inline_ui_sidecars and _accepts_keyword(fetch, "inline_ui_sidecars"):
             options["inline_ui_sidecars"] = True
+        if inline_ui_provider_login and _accepts_keyword(fetch, "inline_ui_provider_login"):
+            options["inline_ui_provider_login"] = True
         return fetch(before, anchor, **options)
 
     @property

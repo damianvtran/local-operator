@@ -18,8 +18,10 @@ from local_operator.session.inline_ui_text import (
 from local_operator.session.runtime.inline_ui_egress import (
     filter_desktop_provider_login,
     filter_live_provider_login,
+    filter_provider_carrier,
     filter_provider_login,
     filter_sync_provider_login,
+    fit_provider_carrier,
 )
 
 _PROVIDER = {
@@ -256,3 +258,54 @@ def test_projection_and_filtering_make_no_auth_calls(monkeypatch: pytest.MonkeyP
         filter_live_provider_login(_carrier("live"), capable=capable)
         filter_sync_provider_login(_carrier("sync"), capable=capable)
         filter_desktop_provider_login(_carrier("desktop-snapshot"), capable=capable)
+        fit_provider_carrier(
+            _payload(), capable=capable, fit_base=lambda base: base, fits=lambda _candidate: True
+        )
+
+
+def test_provider_budget_yields_before_base_sibling_and_retraction() -> None:
+    providers = [
+        {"offset": offset, "payload": _PROVIDER["payload"]} for offset in range(600)
+    ]
+    sibling = {**_SIBLING, "offset": 601}
+    payload = {
+        "prose": "base",
+        "inline_ui": {
+            "version": 1,
+            "messages": {
+                "mixed": {
+                    "version": 1,
+                    "text": "base",
+                    "widgets": [*providers, sibling],
+                },
+                "provider-only": {
+                    "version": 1,
+                    "text": "guidance",
+                    "widgets": [_PROVIDER],
+                },
+            },
+        },
+    }
+    base = filter_provider_carrier(payload, capable=False)
+    base_bytes = len(json.dumps(base))
+    for capable in (False, True):
+        fitted = fit_provider_carrier(
+            payload,
+            capable=capable,
+            fit_base=lambda candidate: candidate,
+            fits=lambda candidate: len(json.dumps(candidate)) <= base_bytes,
+        )
+        assert fitted == base
+        assert fitted["inline_ui"]["messages"]["provider-only"] is None
+        assert fitted["inline_ui"]["messages"]["mixed"]["widgets"] == [sibling]
+
+    # When a small amount of room remains, providers may return only under the
+    # same invariant: removing them reproduces the fitted base exactly.
+    fitted = fit_provider_carrier(
+        payload,
+        capable=True,
+        fit_base=lambda candidate: candidate,
+        fits=lambda candidate: len(json.dumps(candidate)) <= base_bytes + 256,
+    )
+    assert filter_provider_carrier(fitted, capable=False) == base
+    assert sibling in fitted["inline_ui"]["messages"]["mixed"]["widgets"]

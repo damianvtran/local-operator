@@ -89,7 +89,7 @@ from local_operator.session.channel_spend import (
     combine,
 )
 from local_operator.session.history_window import DisplayHistoryWindow
-from local_operator.session.runtime.inline_ui_egress import InlineUiEvents
+from local_operator.session.runtime.inline_ui_egress import InlineUiEvents, fit_provider_carrier
 from local_operator.session.runtime.types import RUNNING_SUBAGENT_STATUSES
 from local_operator.session.spend import (
     SessionSpend,
@@ -5187,7 +5187,11 @@ def job_trajectory_wire_value(rows: Any) -> list[dict[str, Any]]:
 
 
 def sync_wire_payload(
-    sync: FrontendSync, *, inline_ui_capable: bool = False, desktop: bool = False
+    sync: FrontendSync,
+    *,
+    inline_ui_capable: bool = False,
+    inline_ui_provider_login: bool = False,
+    desktop: bool = False,
 ) -> dict[str, Any]:
     """Serialize one attach snapshot with job trajectories left OUT.
 
@@ -5326,7 +5330,11 @@ def sync_wire_payload(
         # client renders the prose fallback until the final message carries it.
         sidecar = sync.snapshot._live_inline_ui if inline_ui_capable else None
         if sidecar:
-            for event in snapshot.get("live_events", []):
+            candidate = payload
+            candidate_snapshot = candidate.get("snapshot", {})
+            message_id = ""
+            attached = False
+            for event in candidate_snapshot.get("live_events", []):
                 if (
                     isinstance(event, dict)
                     and event.get("type") == "message_update"
@@ -5335,9 +5343,29 @@ def sync_wire_payload(
                     and message_id in sidecar["messages"]
                 ):
                     event["inline_ui"] = copy.deepcopy(sidecar)
-                    if _frame_line_bytes(payload) > _MODEL_CATALOGUE_LINE_LIMIT:
-                        event.pop("inline_ui")
+                    attached = True
                     break
+            if attached:
+
+                def fit_base(base: dict[str, Any]) -> dict[str, Any]:
+                    # This is exactly the old base-only attachment rule. Only
+                    # after it succeeds may a provider spend the remaining room.
+                    for event in base.get("snapshot", {}).get("live_events", []):
+                        message = event.get("message") or {}
+                        if message.get("id") == message_id:
+                            if _frame_line_bytes(base) > _MODEL_CATALOGUE_LINE_LIMIT:
+                                event.pop("inline_ui", None)
+                            break
+                    return base
+
+                payload = fit_provider_carrier(
+                    candidate,
+                    capable=inline_ui_capable and inline_ui_provider_login,
+                    fit_base=fit_base,
+                    fits=lambda frame: (
+                        _frame_line_bytes(frame) <= _MODEL_CATALOGUE_LINE_LIMIT
+                    ),
+                )
     return payload
 
 

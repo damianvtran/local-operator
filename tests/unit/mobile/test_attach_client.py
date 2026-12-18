@@ -1392,6 +1392,7 @@ async def test_provider_login_auth_requires_viewer_owner_and_base(
                 assert conn.inline_ui is base_expected
                 assert conn.inline_ui_provider_login is expected
                 assert client._inline_ui_provider_login_supported is expected
+                assert client.inline_ui_provider_login_capable is expected
                 auth = auth_frames[-1]
                 # False and unsupported declarations never reach the auth wire.
                 assert ("inline_ui" in auth) is base_expected

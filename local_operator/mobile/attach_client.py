@@ -1373,6 +1373,15 @@ class AttachClient:
         return dict(getattr(self, "_welcome_capabilities", {}))
 
     @property
+    def inline_ui_provider_login_capable(self) -> bool:
+        """Connected viewer AND selected owner AND base inline UI negotiation."""
+        return (
+            self.connected
+            and self._inline_ui_supported
+            and self._inline_ui_provider_login_supported
+        )
+
+    @property
     def supports_activity(self) -> bool:
         """Whether this owner advertised ``ATTACH_ACTIVITY_CAPABILITY``.
 
