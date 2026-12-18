@@ -72,6 +72,7 @@ SCHEMA = 1
 ELIGIBILITY_NAME = "eligibility.json"
 GRANT_NAME = "agent_access.json"
 _GRANT_REVISION_NAME = "agent_access_revision.json"
+_DEVICE_REVISION_NAME = "device_lifecycle_revision.json"
 _GRANT_LOCK_NAME = "agent_access.lock"
 _GRANT_THREAD_LOCK = threading.Lock()
 _SIGNER_LIFECYCLE_LOCK_NAME = ".signer_lifecycle.lock"
@@ -217,7 +218,16 @@ def _grant_lock(config_dir: Path) -> Iterator[None]:
 
 
 def _read_grant_revision(config_dir: Path) -> int:
-    path = vault_dir(config_dir) / _GRANT_REVISION_NAME
+    return _read_revision(vault_dir(config_dir) / _GRANT_REVISION_NAME)
+
+
+def _read_device_revision(config_dir: Path) -> int:
+    # Called under the grant lock. Existing installations start at zero even
+    # with a populated grant cache; their actual stop marker still vetoes use.
+    return _read_revision(vault_dir(config_dir) / _DEVICE_REVISION_NAME)
+
+
+def _read_revision(path: Path) -> int:
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -260,11 +270,26 @@ def grant_cache_revision(config_dir: Path) -> int:
         return _read_grant_revision(config_dir)
 
 
+def _advance_device_lifecycle(config_dir: Path) -> None:
+    # Stop/resume and disconnect invalidate BOTH in-flight grant writes and
+    # transfer signers. Ordinary grant/enrollment CAS changes only the former.
+    # Persist both counters under the lock. A stop writes its fail-closed
+    # marker first; a resume clears it only after both counters advance, so
+    # a partial failure can only deny or invalidate an extra attempt.
+    _advance_grant_revision(config_dir, _read_grant_revision(config_dir))
+    _advance_revision(
+        vault_dir(config_dir) / _DEVICE_REVISION_NAME, _read_device_revision(config_dir)
+    )
+
+
 def _advance_grant_revision(config_dir: Path, revision: int) -> None:
+    _advance_revision(vault_dir(config_dir) / _GRANT_REVISION_NAME, revision)
+
+
+def _advance_revision(path: Path, revision: int) -> None:
     # Persist the revision before touching the cache, including when deleting an
     # absent cache. A crash can invalidate an attempt, but cannot hide a write or
     # make a delete/recreate indistinguishable from the old snapshot (ABA).
-    path = vault_dir(config_dir) / _GRANT_REVISION_NAME
     _write_json(path, {"revision": revision + 1})
     if os.name != "nt":  # Windows has no portable directory fsync.
         fd = os.open(path.parent, os.O_RDONLY)
@@ -319,8 +344,16 @@ def set_local_stop(config_dir: Path, stopped: bool) -> None:
     """Persist or clear the local-only stop state (never writes to Authority)."""
     with _grant_lock(config_dir):
         if stopped != is_locally_stopped(config_dir):
-            _advance_grant_revision(config_dir, _read_grant_revision(config_dir))
-            _set_local_stop_unlocked(config_dir, stopped)
+            if stopped:
+                # An opt-out must remain effective even when a damaged revision
+                # prevents its counter update. A crash here fails closed.
+                _set_local_stop_unlocked(config_dir, True)
+                _advance_device_lifecycle(config_dir)
+            else:
+                # Never resume until both counters have advanced; otherwise an
+                # old transfer attempt could become current again.
+                _advance_device_lifecycle(config_dir)
+                _set_local_stop_unlocked(config_dir, False)
 
 
 def _set_local_stop_unlocked(
@@ -530,7 +563,7 @@ def clear_device_access(config_dir: Path) -> int:
             with _grant_lock(config_dir):
                 # Invalidate in-flight publications even if enrollment ownership
                 # is unclear. Neither the cache nor its CAS counter decides it.
-                _advance_grant_revision(config_dir, _read_grant_revision(config_dir))
+                _advance_device_lifecycle(config_dir)
                 (vault_dir(config_dir) / GRANT_NAME).unlink(missing_ok=True)
                 # Layout changes require the grant lock; an HWM-only advance retains
                 # the existing schema. A known legacy layout needs no HWM lock to
