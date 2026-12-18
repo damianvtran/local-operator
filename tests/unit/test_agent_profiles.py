@@ -245,11 +245,12 @@ def test_aida_goes_by_the_name_the_operator_configured() -> None:
 def test_aida_hands_off_work_a_team_should_own() -> None:
     """The manager handoff: refresh the project, spawn the manager session
     with the brief, let the manager drive it, and say the handoff out loud —
-    who owns it and when she will look again. Without these beats she sits in
-    the middle of work that a manager session should carry."""
+    the active driving session and when she will look again. Without these beats
+    she sits in the middle of work that a manager session should carry."""
     flat = " ".join(seed("aida").instructions.split())
     assert "spawn the manager session with the brief" in flat
-    assert "who owns it now" in flat
+    assert "active driving session" in flat
+    assert "who owns it now" not in flat
 
 
 def test_installed_aida_routes_team_improvement_to_the_public_hub_playbook(tmp_path) -> None:
