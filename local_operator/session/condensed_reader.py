@@ -729,9 +729,7 @@ def _bound_condensed_page(
             base_answer,
             original,
             capable=True,
-            fits=lambda candidate: total
-            + wire_size({"inline_ui": candidate.get("inline_ui")})
-            - 1
+            fits=lambda candidate: total + wire_size({"inline_ui": candidate.get("inline_ui")}) - 1
             <= max_wire_bytes,
         )
         inline_ui_sidecar = restored.get("inline_ui")

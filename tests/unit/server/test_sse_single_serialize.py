@@ -211,7 +211,7 @@ def _provider_event_payload() -> dict[str, Any]:
                             "payload": {
                                 "type": "provider-login",
                                 "target": {"kind": "mcp_plugin", "id": "notion"},
-                            }
+                            },
                         }
                     ],
                 },

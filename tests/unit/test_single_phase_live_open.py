@@ -1497,6 +1497,7 @@ async def test_b2_opening_cut_splice_filters_and_merges_inline_ui(
                 supplements=False,
                 diff_bindings=False,
                 inline_ui=True,
+                inline_ui_provider_login=False,
             )
             assert spliced is not None
             assert [r["id"] for r in spliced["entries"]] == ["u-0", "a-0", "a-1"]
@@ -1524,6 +1525,7 @@ async def test_b2_opening_cut_splice_filters_and_merges_inline_ui(
                         supplements=False,
                         diff_bindings=False,
                         inline_ui=True,
+                        inline_ui_provider_login=False,
                     )
                     is None
                 )
@@ -1549,6 +1551,7 @@ async def test_b2_opening_cut_splice_filters_and_merges_inline_ui(
                     supplements=False,
                     diff_bindings=False,
                     inline_ui=False,
+                    inline_ui_provider_login=False,
                 )
                 is None
             )
@@ -1570,6 +1573,7 @@ async def test_b2_opening_cut_splice_filters_and_merges_inline_ui(
                     supplements=False,
                     diff_bindings=False,
                     inline_ui=False,
+                    inline_ui_provider_login=False,
                 )
                 is None
             )
@@ -1604,6 +1608,101 @@ async def test_b2_opening_cut_splice_filters_and_merges_inline_ui(
                 "cursor_missing": True,
             }
             assert bridge._cold_snapshot_cut is None
+    finally:
+        await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_b2_opening_cut_splice_serves_provider_cards_only_to_capable_viewers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cold-open tail splice applies the SAME base/provider partition as a fresh read.
+
+    A spliced row must hold a provider card only for a viewer that negotiated base inline UI AND
+    the provider opt-in AND whose owner advertised it; every other viewer keeps the deterministic
+    Settings guidance and the sibling widget at its offset. Optional provider bytes may never
+    force a re-read: only a BASE sidecar over the bound fails closed (``None``).
+    """
+    from local_operator.session.transcript import TranscriptEntry
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(utils_mod, "RECONNECT_DWELL_S", 0)
+    pool = utils_mod.DesktopSessions(tmp_path)
+    sid = await pool.create(str(tmp_path))
+    _seed_journal(tmp_path, sid, turns=1)
+    card = '```lop-ui\n{"type":"provider-login","target":{"kind":"mcp_plugin","id":"notion"}}\n```'
+    bar = '```lop-ui\n{"type":"bar","title":"B","data":[["B",2]]}\n```'
+    source = f"Sign in first.\n\n{card}\nThen continue.\n\n{bar}\nEnd."
+    entry = TranscriptEntry(
+        id="a-1",
+        ts=4.0,
+        type="message",
+        payload={"role": "assistant", "content": [{"type": "text", "text": "next"}]},
+        inline_ui_source_version=1,
+        inline_ui_source_blocks=((0, source),),
+    )
+    base_history: dict[str, Any] = {
+        "entries": [
+            {
+                "id": "u-0",
+                "ts": 1.0,
+                "ts_source": "entry",
+                "type": "message",
+                "payload": {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+            }
+        ],
+        "has_more": False,
+        "cursor_missing": False,
+    }
+    try:
+        async with pool.session(sid, read=True) as bridge:
+
+            def splice(*, inline_ui: bool, provider_login: bool) -> dict[str, Any] | None:
+                return bridge._splice_appended_snapshot_entries(
+                    base_history,
+                    [entry],
+                    open_frame=True,
+                    condensed=False,
+                    hide_cross_session=False,
+                    supplements=False,
+                    diff_bindings=False,
+                    inline_ui=inline_ui,
+                    inline_ui_provider_login=provider_login,
+                )
+
+            def kinds(spliced: dict[str, Any] | None) -> list[str]:
+                assert spliced is not None
+                row = spliced["inline_ui"]["messages"]["a-1"]
+                return [widget["payload"]["type"] for widget in row["widgets"]]
+
+            capable = splice(inline_ui=True, provider_login=True)
+            old = splice(inline_ui=True, provider_login=False)
+            assert kinds(capable) == ["provider-login", "bar"]
+            assert kinds(old) == ["bar"]
+            # No sidecar at all for a viewer that never negotiated inline UI.
+            legacy = splice(inline_ui=False, provider_login=False)
+            assert legacy is not None and "inline_ui" not in legacy
+            assert old is not None and capable is not None
+            # Guidance is identical prose for both viewers; only the card differs.
+            capable_row = capable["inline_ui"]["messages"]["a-1"]
+            old_row = old["inline_ui"]["messages"]["a-1"]
+            assert capable_row["text"] == old_row["text"]
+            assert "Open Settings" in old_row["text"]
+            assert capable_row["widgets"][1] == old_row["widgets"][0]
+
+            # The provider placement yields first: with the bound exactly on the BASE
+            # sidecar the capable viewer still splices, just without the card...
+            base_size = len(json.dumps(old["inline_ui"], separators=(",", ":")))
+            assert len(json.dumps(capable["inline_ui"], separators=(",", ":"))) > base_size
+            with monkeypatch.context() as mp:
+                mp.setattr(utils_mod, "_MAX_INLINE_UI_SIDECAR_BYTES", base_size)
+                at_bound = splice(inline_ui=True, provider_login=True)
+                assert at_bound is not None
+                assert at_bound["inline_ui"] == old["inline_ui"]
+                # ...and one byte less is the BASE failing, which is the only re-read cause.
+                mp.setattr(utils_mod, "_MAX_INLINE_UI_SIDECAR_BYTES", base_size - 1)
+                assert splice(inline_ui=True, provider_login=True) is None
+                assert splice(inline_ui=True, provider_login=False) is None
     finally:
         await pool.close()
 
@@ -2059,6 +2158,7 @@ def test_splice_appended_snapshot_entries_fails_closed_on_pending_and_straddling
         supplements=False,
         diff_bindings=False,
         inline_ui=False,
+        inline_ui_provider_login=False,
     )
 
     # (2a) Solo trailing attention_started fails closed (None) so cut offset cannot advance past it.

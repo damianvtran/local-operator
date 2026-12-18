@@ -5818,7 +5818,7 @@ class TestProviderView:
     ) -> None:
         import local_operator.providers.controller as controller_module
         from local_operator.providers.auth_store import AuthStore
-        from local_operator.providers.controller import ProviderViewRow, VIEW_STATES
+        from local_operator.providers.controller import VIEW_STATES, ProviderViewRow
 
         monkeypatch.setattr(controller_module, "resolve_env_key", lambda _provider: None)
         store.upsert_credential(

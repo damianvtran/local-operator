@@ -117,7 +117,10 @@ from local_operator.session.attachments import AttachmentStore
 from local_operator.session.delta_merge import mergeable_frame_key
 from local_operator.session.frontend_state import FRONTEND_CAPABILITY
 from local_operator.session.inline_ui import inline_ui_provider_login_opt_in
-from local_operator.session.inline_ui_text import INLINE_UI_PROVIDER_LOGIN_V1, INLINE_UI_V1
+from local_operator.session.inline_ui_text import (
+    INLINE_UI_PROVIDER_LOGIN_V1,
+    INLINE_UI_V1,
+)
 from local_operator.session.runtime import stall_watchdog
 from local_operator.session.runtime.inline_ui_egress import (
     LiveEventPayload,
@@ -812,8 +815,7 @@ def _strip_input_from_relay_frame(frame: dict[str, Any]) -> dict[str, Any]:
 def _provider_login_capable(conn: Any) -> bool:
     """Base viewer capability AND authenticated provider owner negotiation."""
     return bool(
-        getattr(conn, "inline_ui", False)
-        and getattr(conn, "inline_ui_provider_login", False)
+        getattr(conn, "inline_ui", False) and getattr(conn, "inline_ui_provider_login", False)
     )
 
 

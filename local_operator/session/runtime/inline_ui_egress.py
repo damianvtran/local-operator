@@ -765,7 +765,11 @@ def restore_provider_carrier(
     original_base = filter_provider_carrier(original, capable=False)
     root = base
     expected_base = base
-    attempted: set[int] = set()
+    # One attempt per POSITION (carrier path, row, placement index), never per
+    # object: ``copy.deepcopy`` and cached rows preserve aliasing, so two rows or
+    # carriers that share one widget dict would otherwise count as a single
+    # attempt and a capable viewer would lose every card after the first.
+    attempted: set[tuple[tuple[str | int, ...], str, int]] = set()
 
     def restore_payload(
         clean_payload: dict[str, Any],
@@ -792,11 +796,11 @@ def restore_provider_carrier(
                 original_row.get("widgets"), list
             ):
                 continue
-            for widget in original_row["widgets"]:
+            for index, widget in enumerate(original_row["widgets"]):
                 payload = widget.get("payload") if isinstance(widget, dict) else None
                 if not isinstance(payload, dict) or payload.get("type") != "provider-login":
                     continue
-                marker = id(widget)
+                marker = (path, message_id, index)
                 if marker in attempted:
                     continue
                 attempted.add(marker)

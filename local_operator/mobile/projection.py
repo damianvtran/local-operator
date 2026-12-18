@@ -575,7 +575,10 @@ def project_live_inline_ui(
 
 def durable_inline_ui(rows: Iterable[TranscriptEntry]) -> dict[str, Any]:
     """Build bounded overlays for visible durable rows, using their marked source."""
-    from local_operator.session.runtime.inline_ui_egress import _attach, filter_provider_carrier
+    from local_operator.session.runtime.inline_ui_egress import (
+        _attach,
+        filter_provider_carrier,
+    )
 
     frame: dict[str, Any] = {}
     for row in rows:

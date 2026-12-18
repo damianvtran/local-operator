@@ -41,7 +41,9 @@ def test_provider_read_requires_base_viewer_and_authenticated_owner(
     owner_provider: bool,
     expected: bool,
 ) -> None:
-    from local_operator.server.routes.desktop_sessions import _provider_login_read_capable
+    from local_operator.server.routes.desktop_sessions import (
+        _provider_login_read_capable,
+    )
 
     bridge = SimpleNamespace(inline_ui_provider_login_capable=owner_base and owner_provider)
     assert _provider_login_read_capable(base_viewer, provider_viewer, bridge) is expected

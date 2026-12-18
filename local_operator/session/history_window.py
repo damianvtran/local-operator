@@ -930,7 +930,10 @@ def _attach_page_inline_ui(
     max_wire_bytes: int,
     provider_login: bool = False,
 ) -> None:
-    from local_operator.session.runtime.inline_ui_egress import _attach, fit_provider_carrier
+    from local_operator.session.runtime.inline_ui_egress import (
+        _attach,
+        fit_provider_carrier,
+    )
 
     # Fit optional metadata after selection and peer-cycle records. A rich
     # viewer must get exactly the same page and cursor as a prose-only viewer.
@@ -989,9 +992,7 @@ def _attach_page_inline_ui(
         original,
         capable=provider_login,
         fit_base=fit_base,
-        fits=lambda candidate: len(
-            json.dumps({"inline_ui": candidate.get("inline_ui")}).encode()
-        )
+        fits=lambda candidate: len(json.dumps({"inline_ui": candidate.get("inline_ui")}).encode())
         <= budget,
     )
     page.inline_ui = restored.get("inline_ui")

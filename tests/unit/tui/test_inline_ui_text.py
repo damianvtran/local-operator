@@ -242,8 +242,7 @@ def test_provider_guidance_is_counted_before_a_following_sibling_offset() -> Non
     provider = _provider_payload()
     sibling = {"type": "bar", "title": "Sibling", "data": [["A", 1]]}
     source = (
-        f"{lead}{_payload_fence(provider)}\n"
-        f"Between 📈.\n\n{_payload_fence(sibling)}\nAfter."
+        f"{lead}{_payload_fence(provider)}\n" f"Between 📈.\n\n{_payload_fence(sibling)}\nAfter."
     )
 
     def project(capabilities: frozenset[str]):

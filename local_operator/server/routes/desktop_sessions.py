@@ -174,7 +174,10 @@ from local_operator.session.frontend_state import (
 )
 from local_operator.session.goal import GOAL_CONTROL_RECEIPTS, goal_control_payload
 from local_operator.session.index_prewarm import start_session_warm
-from local_operator.session.inline_ui import inline_ui_opt_in, inline_ui_provider_login_opt_in
+from local_operator.session.inline_ui import (
+    inline_ui_opt_in,
+    inline_ui_provider_login_opt_in,
+)
 from local_operator.session.remote_open import (
     PeerSessionAmbiguous,
     PeerSessionUnresolved,
@@ -4080,9 +4083,7 @@ async def snapshot(
                 bridge.snapshot(
                     **inline_ui_opt_in(inline_ui),
                     **inline_ui_provider_login_opt_in(
-                        _provider_login_read_capable(
-                            inline_ui, inline_ui_provider_login, bridge
-                        )
+                        _provider_login_read_capable(inline_ui, inline_ui_provider_login, bridge)
                     ),
                     entry_times=bool(entry_ts),
                     open_frame=bool(open_frame),

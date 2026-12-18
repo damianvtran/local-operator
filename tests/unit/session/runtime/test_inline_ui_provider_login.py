@@ -311,7 +311,10 @@ def test_provider_budget_yields_before_base_sibling_and_retraction() -> None:
 
 
 def test_mobile_projection_and_tui_keep_only_actionable_base() -> None:
-    from local_operator.mobile.projection import base_inline_ui_envelope, read_live_inline_ui
+    from local_operator.mobile.projection import (
+        base_inline_ui_envelope,
+        read_live_inline_ui,
+    )
 
     text = "Open Settings → Integrations to log in. Base prose"
     envelope = {
@@ -397,7 +400,10 @@ def test_attach_spends_the_sidecar_bound_on_base_siblings_before_providers() -> 
     the assertions pin the boundary itself (``<=`` fits, one byte more does not)
     rather than a synthetic predicate.
     """
-    from local_operator.session.runtime.inline_ui_egress import _MAX_SIDECAR_BYTES, _attach
+    from local_operator.session.runtime.inline_ui_egress import (
+        _MAX_SIDECAR_BYTES,
+        _attach,
+    )
 
     provider = {"offset": 1, "payload": _PROVIDER["payload"]}
     sibling = {"offset": 3, "payload": _SIBLING["payload"]}
@@ -441,3 +447,54 @@ def test_attach_spends_the_sidecar_bound_on_base_siblings_before_providers() -> 
     assert widgets(roomy) == [provider, sibling]
     assert widgets(attach(pad - 400, provider_login=False)) == [sibling]
     assert widgets(filter_provider_carrier(roomy, capable=False)) == [sibling]
+
+
+def test_restoring_cards_does_not_depend_on_object_identity() -> None:
+    """Shared widget or event objects must not cost a capable viewer its cards.
+
+    ``copy.deepcopy`` (the base/original partition) and cached rows preserve
+    aliasing. Restoration once tracked its attempts by ``id(widget)``, so a card
+    object shared by two rows (or one event shared by two carriers) counted as a
+    single attempt and every placement after the first silently vanished.
+    """
+
+    def row(*widgets: dict[str, Any]) -> dict[str, Any]:
+        return {"version": 1, "text": "guidance", "widgets": list(widgets)}
+
+    def restored(frame: dict[str, Any]) -> dict[str, Any]:
+        return fit_provider_carrier(
+            frame, capable=True, fit_base=lambda base: base, fits=lambda _candidate: True
+        )
+
+    def cards(value: Any) -> int:
+        return json.dumps(value).count('"provider-login"')
+
+    shared = copy.deepcopy(_PROVIDER)
+    sibling = copy.deepcopy(_SIBLING)
+
+    # One card object placed in two rows of the same envelope.
+    aliased_rows = {
+        "op": "event",
+        "data": {
+            "inline_ui": {
+                "version": 1,
+                "messages": {"mixed": row(shared, sibling), "provider-only": row(shared)},
+            }
+        },
+    }
+    assert cards(aliased_rows) == 2
+    out = restored(aliased_rows)
+    assert out == aliased_rows
+    # Base content stays exactly what a base viewer is owed.
+    assert filter_provider_carrier(out, capable=False)["data"]["inline_ui"]["messages"] == {
+        "mixed": row(sibling),
+        "provider-only": None,
+    }
+
+    # One event object reachable through two carriers of one sync frame.
+    event = {"type": "message_update", "inline_ui": {"version": 1, "messages": {"a": row(shared)}}}
+    aliased_carriers = {"snapshot": {"live_events": [event]}, "live_events": [event]}
+    assert cards(aliased_carriers) == 2
+    out = restored(aliased_carriers)
+    assert out == aliased_carriers
+    assert cards(out["snapshot"]) == cards(out["live_events"]) == 1

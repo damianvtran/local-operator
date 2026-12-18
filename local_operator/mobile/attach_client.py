@@ -80,7 +80,10 @@ from local_operator.operator.keychain import KeyBackendError
 from local_operator.operator.sign import effect_copy, sign_challenge
 from local_operator.paths import config_dir
 from local_operator.session.inline_ui import inline_ui_provider_login_opt_in
-from local_operator.session.inline_ui_text import INLINE_UI_PROVIDER_LOGIN_V1, INLINE_UI_V1
+from local_operator.session.inline_ui_text import (
+    INLINE_UI_PROVIDER_LOGIN_V1,
+    INLINE_UI_V1,
+)
 from local_operator.session.runtime import registry as _registry
 from local_operator.session.runtime.registry import scan
 from local_operator.session.runtime.types import (

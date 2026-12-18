@@ -31,7 +31,10 @@ from local_operator.mobile.types import (
 )
 from local_operator.providers.clients import STREAM_READ_TIMEOUT_S
 from local_operator.session.errors import RuntimeRetiring
-from local_operator.session.inline_ui_text import INLINE_UI_PROVIDER_LOGIN_V1, INLINE_UI_V1
+from local_operator.session.inline_ui_text import (
+    INLINE_UI_PROVIDER_LOGIN_V1,
+    INLINE_UI_V1,
+)
 from local_operator.session.runtime import registry
 from local_operator.session.runtime.server import RuntimeServer
 

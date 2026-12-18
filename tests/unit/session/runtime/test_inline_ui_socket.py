@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +23,10 @@ from local_operator.harness.wake import DueWake, WakeSchedule
 from local_operator.output_contract import OutputContract
 from local_operator.session import session as session_module
 from local_operator.session.inline_ui import INSTRUCTIONS
-from local_operator.session.inline_ui_text import INLINE_UI_PROVIDER_LOGIN_V1, INLINE_UI_V1
+from local_operator.session.inline_ui_text import (
+    INLINE_UI_PROVIDER_LOGIN_V1,
+    INLINE_UI_V1,
+)
 from local_operator.session.runtime.server import _EVENT_QUEUE_MAX, RuntimeServer
 from local_operator.session.runtime.serving import ServingSessionHandle
 from tests.e2e.harness import build_session, text_turn
@@ -135,9 +138,10 @@ async def test_provider_login_hello_resolution_is_strict(
         else:
             capabilities.discard(INLINE_UI_PROVIDER_LOGIN_V1)
         server.record.capabilities = [*capabilities]
-        async with _attach(
-            server, events=False, frontend_state=False, **hello
-        ) as (reader, _writer):
+        async with _attach(server, events=False, frontend_state=False, **hello) as (
+            reader,
+            _writer,
+        ):
             await _read(reader, "projection")
             conn = next(iter(server._clients.values()))
             assert conn.inline_ui is expected_base
@@ -440,6 +444,91 @@ async def test_mixed_viewers_gate_raw_events_and_live_sync_over_loopback() -> No
             "loopback: legacy, opted-in and malformed hellos; "
             "raw/update/push/RPC/reconnect verified"
         )
+    finally:
+        server.close()
+
+
+def _provider_event(label: str) -> dict[str, Any]:
+    """A cumulative row holding a provider card beside a base sibling, plus a card-only row."""
+    row_text = "Open Settings \u2192 Integrations to log in.\n"
+    provider = {
+        "offset": 0,
+        "payload": {"type": "provider-login", "target": {"kind": "mcp_plugin", "id": "notion"}},
+    }
+    sibling = {
+        "offset": len(row_text),
+        "payload": {"type": "bar", "title": label, "data": [["A", 1]]},
+    }
+    return {
+        "type": "message_update",
+        "message": {"id": "answer", "role": "assistant", "text": row_text},
+        "message_id": "answer",
+        "delta": "x",
+        "inline_ui": {
+            "version": 1,
+            "messages": {
+                "mixed": {"version": 1, "text": row_text, "widgets": [provider, sibling]},
+                "card-only": {"version": 1, "text": row_text, "widgets": [provider]},
+            },
+        },
+    }
+
+
+def _provider_view(source: dict[str, Any], mode: str) -> dict[str, Any]:
+    """What one negotiated viewer must be handed for ``_provider_event``."""
+    expected = json.loads(json.dumps(source))
+    if mode == "provider":
+        return expected
+    rows = expected["inline_ui"]["messages"]
+    # A base viewer keeps the sibling at its offset; a row left with nothing is
+    # retracted with null so a stale card can never linger on a revision.
+    rows["card-only"] = None
+    rows["mixed"]["widgets"] = rows["mixed"]["widgets"][1:]
+    if mode == "legacy":
+        del expected["inline_ui"]
+    return expected
+
+
+@pytest.mark.asyncio
+async def test_provider_login_cards_are_filtered_per_viewer_over_loopback() -> None:
+    """One runtime, four negotiations: only an exact base+provider opt-in sees the card."""
+    handle = _InlineHandle()
+    server = RuntimeServer(handle, kind="daemon")
+    seed = _provider_event("seed")
+    handle._frontend.mutate(live_events=[seed])
+    await server.start_in_process()
+    try:
+        assert INLINE_UI_PROVIDER_LOGIN_V1 in server._record.capabilities
+        hellos = (
+            # A provider opt-in alone grants nothing: the base opt-in gates it.
+            ("legacy", {"inline_ui_provider_login": True}),
+            ("base", {"inline_ui": True}),
+            # Only the exact boolean counts, never a truthy substitute.
+            ("base", {"inline_ui": True, "inline_ui_provider_login": "true"}),
+            ("provider", {"inline_ui": True, "inline_ui_provider_login": True}),
+        )
+        async with AsyncExitStack() as stack:
+            viewers = [
+                (mode, await stack.enter_async_context(_attach(server, **hello)))
+                for mode, hello in hellos
+            ]
+            for mode, (reader, writer) in viewers:
+                seed_frame = await _read(reader, "frontend_sync")
+                seeded = seed_frame["data"]["snapshot"]["live_events"][0]
+                assert seeded == _provider_view(seed, mode)
+                await _send(writer, {"op": "frontend_sync", "req": 1, "inline_ui": True})
+                reply = await _read(reader, "result")
+                assert reply["data"]["snapshot"]["live_events"][0] == _provider_view(seed, mode)
+
+            latest = _provider_event("live")
+            handle._frontend.mutate(live_events=[latest])
+            assert handle.raw_event is not None
+            handle.raw_event(latest)
+            for mode, (reader, _writer) in viewers:
+                update = await _read(reader, "frontend_update")
+                assert update["data"]["changes"]["live_events"][0] == _provider_view(latest, mode)
+                event = await _read(reader, "event")
+                assert event["data"] == _provider_view(latest, mode)
     finally:
         server.close()
 

@@ -89,7 +89,10 @@ from local_operator.session.channel_spend import (
     combine,
 )
 from local_operator.session.history_window import DisplayHistoryWindow
-from local_operator.session.runtime.inline_ui_egress import InlineUiEvents, fit_provider_carrier
+from local_operator.session.runtime.inline_ui_egress import (
+    InlineUiEvents,
+    fit_provider_carrier,
+)
 from local_operator.session.runtime.types import RUNNING_SUBAGENT_STATUSES
 from local_operator.session.spend import (
     SessionSpend,
@@ -5362,9 +5365,7 @@ def sync_wire_payload(
                     candidate,
                     capable=inline_ui_capable and inline_ui_provider_login,
                     fit_base=fit_base,
-                    fits=lambda frame: (
-                        _frame_line_bytes(frame) <= _MODEL_CATALOGUE_LINE_LIMIT
-                    ),
+                    fits=lambda frame: (_frame_line_bytes(frame) <= _MODEL_CATALOGUE_LINE_LIMIT),
                 )
     return payload
 

@@ -144,7 +144,10 @@ from local_operator.session.frontend_state import (
     job_trajectory_wire_value,
     sync_wire_payload,
 )
-from local_operator.session.inline_ui import inline_ui_opt_in, inline_ui_provider_login_opt_in
+from local_operator.session.inline_ui import (
+    inline_ui_opt_in,
+    inline_ui_provider_login_opt_in,
+)
 from local_operator.session.last_user import last_user_at
 from local_operator.session.model_selection import session_uses_test_hosting
 from local_operator.session.open_frame import (
@@ -5651,9 +5654,10 @@ class DesktopSessionBridge:
             # Fit the merged base sidecar first. A reread is required only when
             # the base itself is too large, never just because a provider is big.
             base_updated = filter_provider_carrier(updated, capable=False)
-            if len(
-                json.dumps(base_updated.get("inline_ui"), separators=(",", ":"))
-            ) > _MAX_INLINE_UI_SIDECAR_BYTES:
+            if (
+                len(json.dumps(base_updated.get("inline_ui"), separators=(",", ":")))
+                > _MAX_INLINE_UI_SIDECAR_BYTES
+            ):
                 return None
             return restore_provider_carrier(
                 base_updated,
@@ -6424,9 +6428,7 @@ class DesktopSessionBridge:
                     answer,
                     capable=inline_ui_provider_login,
                     fit_base=lambda base: base,
-                    fits=lambda candidate: len(
-                        json.dumps(candidate, separators=(",", ":"))
-                    )
+                    fits=lambda candidate: len(json.dumps(candidate, separators=(",", ":")))
                     <= OPEN_FRAME_MAX_BYTES,
                 )
             # ONLY the older side (review round 3, F15): a cut on the newer side
@@ -6688,9 +6690,7 @@ class DesktopSessionBridge:
                 answer,
                 capable=inline_ui_provider_login,
                 fit_base=lambda base: base,
-                fits=lambda candidate: len(
-                    json.dumps(candidate, separators=(",", ":"))
-                )
+                fits=lambda candidate: len(json.dumps(candidate, separators=(",", ":")))
                 <= OPEN_FRAME_MAX_BYTES,
             )
         # A cut that DROPPED rows the read had already fetched still owes the
@@ -9167,8 +9167,7 @@ class DesktopSessionBridge:
                         continue
                     candidate = (
                         strip_history_delta_family(retained)
-                        if not sub.peer_journal_source
-                        and history_delta_family_frame(retained)
+                        if not sub.peer_journal_source and history_delta_family_frame(retained)
                         else retained
                     )
                     variant = _inline_ui_frame_for_subscription(candidate, sub)
