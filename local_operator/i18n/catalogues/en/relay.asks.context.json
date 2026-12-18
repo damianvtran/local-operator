@@ -553,6 +553,81 @@
     "maxCells": 120,
     "note": "What a screen reader says when the arrival banner appears: the banner's first line, then the question's text. {title} already ends without a full stop; {question} is the agent's text (do not translate). Keep the two as separate sentences."
   },
+  "relay.asks.queue.previous": {
+    "role": "button",
+    "maxCells": 32,
+    "note": "Accessible name of the left arrow in the asks sheet's header: steps to the previous waiting question (a swipe does the same). Same wording as the phone app. Sentence case, no final full stop."
+  },
+  "relay.asks.queue.next": {
+    "role": "button",
+    "maxCells": 32,
+    "note": "Accessible name of the right arrow in the asks sheet's header: steps to the next waiting question. Same wording as the phone app. Sentence case, no final full stop."
+  },
+  "relay.asks.queue.position": {
+    "role": "meta",
+    "maxCells": 16,
+    "note": "Between the stepper's arrows: which waiting question is shown and how many wait, e.g. '1 of 2'. {current} and {total} are numbers; keep both placeholders. Same wording as the phone app."
+  },
+  "relay.asks.queue.position_short": {
+    "role": "meta",
+    "maxCells": 12,
+    "note": "The same position at large text sizes, where the words do not fit: '1/2'. Numbers and a separator only; keep both placeholders."
+  },
+  "relay.asks.queue.position_label": {
+    "role": "help",
+    "maxCells": 40,
+    "note": "Screen-reader reading of the stepper's position, e.g. 'Question 1 of 2'. Replaces the visible '1 of 2' / '1/2'. Keep both placeholders."
+  },
+  "relay.asks.queue.view_label": {
+    "role": "help",
+    "maxCells": 16,
+    "note": "Accessible name of the two-button toggle that switches the asks sheet between showing one question at a time (Step) and all of them (List). One word."
+  },
+  "relay.asks.queue.view_step": {
+    "role": "button",
+    "maxCells": 12,
+    "note": "Toggle segment: show the questions one at a time, with arrows. One word, sentence case. Pair with the List segment."
+  },
+  "relay.asks.queue.view_list": {
+    "role": "button",
+    "maxCells": 12,
+    "note": "Toggle segment: show every question as one row, plus the settled and timed-out ones. One word, sentence case."
+  },
+  "relay.asks.queue.sent": {
+    "role": "status",
+    "maxCells": 40,
+    "note": "Green line at the top of the asks sheet right after an answer was sent. The tick is drawn separately. {done} is how many questions this sitting has finished, {total} that plus how many still wait. Keep the ' · ' separator. No final full stop."
+  },
+  "relay.asks.queue.sent_next": {
+    "role": "status",
+    "maxCells": 56,
+    "note": "The same green line about a second later, once the sheet has moved to the next question. {id} is the next question's id (e.g. a-1bec; never translate it). Keep the ' · ' separators. No final full stop."
+  },
+  "relay.asks.queue.done": {
+    "role": "status",
+    "maxCells": 16,
+    "note": "The green line's word when this sitting has declined or dismissed a question: 'Sent' would no longer be true of the count. Replaces the whole 'Sent · 1 of 2 done' line. One word, no final full stop."
+  },
+  "relay.asks.queue.caught_up": {
+    "role": "status",
+    "maxCells": 32,
+    "note": "No question is waiting any more. Used as the asks sheet's title and as the line shown before the sheet closes itself. Short, friendly, no final full stop. Same wording as the phone app."
+  },
+  "relay.asks.queue.arrived": {
+    "role": "status",
+    "maxCells": 56,
+    "note": "Blue line inside the open asks sheet: questions were raised while the sheet was open. Plural arms per language; a Show button follows it. No final full stop. Same wording as the phone app."
+  },
+  "relay.asks.queue.show": {
+    "role": "button",
+    "maxCells": 16,
+    "note": "Button on the 'new questions arrived' line: jumps to the new question. One word, imperative, sentence case."
+  },
+  "relay.asks.queue.timed_out": {
+    "role": "meta",
+    "maxCells": 24,
+    "note": "Heading above the questions whose deadline passed (the agent went ahead), in the asks sheet's list view; also the small label where a timed-out question is opened on its own. Sentence case, no final full stop."
+  },
   "relay.asks.dock.out_of_date": {
     "role": "status",
     "maxCells": 32,
