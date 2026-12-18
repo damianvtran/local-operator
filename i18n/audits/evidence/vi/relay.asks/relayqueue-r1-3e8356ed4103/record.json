@@ -1,0 +1,67 @@
+{
+ "schema": 1,
+ "audit_id": "relayqueue-r1-3e8356ed4103",
+ "audit_kind": "independent semantic audit of the 15 new relay.asks.queue.* keys (asks-sheet stepper, view toggle, sent/done/caught-up lines, arrival line); the 111 unchanged keys carried by byte proof",
+ "locale": "vi",
+ "namespace": "relay.asks",
+ "status": "passed",
+ "verdict": "passed",
+ "pr": "https://github.com/damianvtran/local-operator/pull/5450 (branch feat/ask-relay-queue)",
+ "audited_revision": "8fcc3ffdb9 (catalogue bytes unchanged by this audit)",
+ "catalogue_state": "8fcc3ffdb9 bytes; no edits made by the audit",
+ "scope": "the 15 new keys read against the en source, en/relay.asks.context.json, i18n/glossary.md, i18n/style-guides/vi.md (plurals, RTL where relevant), the shipped relay.asks.* status/chip/card words of the same locale, and local-operator-mobile origin/main ce0f48d2 mobile.asks.queue.* and mobile.common.done; the 111 other keys are byte-identical in en and vi to origin/main 94e6427bb9",
+ "keys_audited": [
+  "relay.asks.queue.previous",
+  "relay.asks.queue.next",
+  "relay.asks.queue.position",
+  "relay.asks.queue.position_short",
+  "relay.asks.queue.position_label",
+  "relay.asks.queue.view_label",
+  "relay.asks.queue.view_step",
+  "relay.asks.queue.view_list",
+  "relay.asks.queue.sent",
+  "relay.asks.queue.sent_next",
+  "relay.asks.queue.caught_up",
+  "relay.asks.queue.arrived",
+  "relay.asks.queue.show",
+  "relay.asks.queue.timed_out",
+  "relay.asks.queue.done"
+ ],
+ "keys_total": 126,
+ "keys_edited_by_audit": [],
+ "mechanical_checks": [
+  "key set and order parity with en (126 keys); the 111 pre-existing keys byte-identical to origin/main 94e6427bb9 in en and the locale, whose last passed row source is 6b7ec92cd029f31f6e3281452f6147911e4a39d1a0c73b5e589f147f0e0ffca4 (recomputed: sha256 of en/relay.asks.json at 94e6427bb9)",
+  "15 of the 15 new keys string-identical (byte compare) to local-operator-mobile origin/main ce0f48d2 src/i18n/catalogues/vi/mobile.asks.json mobile.asks.queue.* (done: mobile.common.json mobile.common.done)",
+  "ICU argument names parity with en (current, total, done, id, count) and placeholder order identical to en",
+  "plural categories for vi: other only; arrived rendered through local_operator.i18n.runtime.render_message for count 0, 1, 2, 5, 12, 21, 22, 100 and 1.5",
+  "NFC; no bidi/zero-width/control characters; no ASCII ellipsis",
+  "every key rendered and cell width via rich.cells.cell_len against en/relay.asks.context.json maxCells: none over",
+  "`done` register read against relay.asks.status.declined/dismissed and chip.* of the same locale: neutral status word, fits after a decline or dismiss"
+ ],
+ "translator": {
+  "agent": "i18n-translator (lopdev team role, same team as this auditor; commit 8fcc3ffdb9 feat(i18n): translate relay ask queue keys, PR #5450)",
+  "model": "anthropic/claude-sonnet-5-5",
+  "fallback": "not recorded in the commit",
+  "date": "2026-12-18"
+ },
+ "auditor": {
+  "agent": "independent i18n auditor (lopdev i18n-auditor task, session 3e8356ed4103; not the translator and did not write or edit the translation or the English source; SAME MODEL as the translator, a separate agent session with no shared context)",
+  "session": "3e8356ed4103",
+  "model": "anthropic/claude-sonnet-5-5",
+  "fallback": "none observed in this session",
+  "date": "2026-12-18",
+  "result": "passed",
+  "findings": 0,
+  "unresolved_blocker_major": 0,
+  "minor": 0,
+  "nit": 0
+ },
+ "findings_note": "No blocker, major or minor findings. No nits.",
+ "report": "lopdev i18n-auditor report to the manager (not posted to GitHub)",
+ "source_sha256": "6e6dc85d72a5f7ffcf4d7e553964388c0826a5dd89bf15099faa79de5423c1d1",
+ "target_sha256": "29176fc5eefcb8945de3792862b0300a5075efcadbd70de8184c58dcbe82cfbd",
+ "input_paths": {
+  "en": "local_operator/i18n/catalogues/en/relay.asks.json",
+  "target": "local_operator/i18n/catalogues/vi/relay.asks.json"
+ }
+}
