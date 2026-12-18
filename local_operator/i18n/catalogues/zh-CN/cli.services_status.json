@@ -12,8 +12,5 @@
   "cli.services_status.supervised_by": "受监督于：{unit}",
   "cli.services_status.supervision_unknown": "监督状态未知：未能找到systemd单元",
   "cli.services_status.unsupervised_scope": "未受监督：{scope}；systemd无法重新启动它",
-  "cli.services_status.unsupervised_unknown": "未受监督：未能找到systemd单元；systemd无法重新启动它",
-  "cli.services_status.restart_inplace_no_pointer": "警告：这是没有代次指针的{kind}安装，因此任何服务都无法切换到新构建，也未向任何进程发送信号。请运行`lop install migrate`，然后运行`lop services restart`，或重启应用及其守护进程。",
-  "cli.services_status.install_inplace_no_pointer": "install: 没有代次指针的{kind}安装，因此无法据此比较或切换服务",
-  "cli.services_status.serve_inplace_no_pointer": "没有代次指针，因此无法自动切换任何serve守护进程；请运行`lop install migrate`，然后运行`lop services restart`，或重启应用及其守护进程"
+  "cli.services_status.unsupervised_unknown": "未受监督：未能找到systemd单元；systemd无法重新启动它"
 }

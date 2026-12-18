@@ -477,3 +477,74 @@ class TestOffLoopBuildRead:
         unanswered read must fall to the generic ``kept`` branch instead."""
         assert not buildwatch.KEPT_UNREADABLE.startswith(buildwatch.KEPT_MATCHES)
         assert buildwatch.KEPT_UNREADABLE.startswith("kept: ")
+
+
+class TestInPlaceInstall:
+    """A pipx/pip upgrade rewrites the tree under the runtime, and the watch must see it.
+
+    ``disk_build`` was ``None`` without a generation pointer, so ``build_changed`` could
+    not answer "moved" for ANY in-place upgrade. Here the disk is a real pipx-shaped tree
+    and every reader between it and the answer (``disk_build``, ``build_marker_age_s``,
+    ``proves_a_move``, the settle) is the production one.
+    """
+
+    BOOT = BuildStamp(version="0.123.13")
+
+    @pytest.fixture(autouse=True)
+    def _clean_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("LOP_BUILD_SETTLE_S", raising=False)
+
+    def test_a_settled_in_place_upgrade_is_a_move(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        tree = make_pipx_tree(tmp_path / "venv", "0.127.14", age_s=buildwatch.BUILD_SETTLE_S + 60)
+        run_as_pipx(monkeypatch, tmp_path, tree)
+        assert buildwatch.build_changed(self.BOOT) == BuildStamp(version="0.127.14")
+        assert buildwatch.pending_build(self.BOOT) is None
+
+    def test_a_dist_info_inside_the_settle_window_is_not_acted_on(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The torn-tree guard: the move is SEEN, and acting on it waits for the settle."""
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        tree = make_pipx_tree(tmp_path / "venv", "0.127.14", age_s=1.0)
+        run_as_pipx(monkeypatch, tmp_path, tree)
+        assert buildwatch.build_changed(self.BOOT) is None
+        assert buildwatch.handover_build(self.BOOT) == BuildStamp(version="0.127.14")
+        assert buildwatch.pending_build(self.BOOT) == BuildStamp(version="0.127.14")
+
+    def test_the_move_appears_once_the_rewritten_tree_has_aged(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The whole life of one upgrade on one tree: unmoved, torn-young, settled."""
+        from tests.unit.pipx_disk import make_pipx_tree, rewrite_pipx_tree, run_as_pipx
+
+        tree = make_pipx_tree(tmp_path / "venv", "0.123.13", age_s=3600)
+        run_as_pipx(monkeypatch, tmp_path, tree)
+        assert buildwatch.build_changed(self.BOOT) is None
+        rewrite_pipx_tree(tree, "0.127.14", age_s=1.0)
+        assert buildwatch.build_changed(self.BOOT) is None
+        rewrite_pipx_tree(tree, "0.127.14", age_s=3600)
+        assert buildwatch.build_changed(self.BOOT) == BuildStamp(version="0.127.14")
+
+    def test_an_unchanged_tree_is_not_a_move(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        tree = make_pipx_tree(tmp_path / "venv", "0.123.13")
+        run_as_pipx(monkeypatch, tmp_path, tree)
+        assert buildwatch.build_changed(self.BOOT) is None
+
+    def test_a_downgrade_in_place_is_not_a_move(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``proves_a_move`` still orders versions: an older tree never retires a runtime."""
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        tree = make_pipx_tree(tmp_path / "venv", "0.100.0")
+        run_as_pipx(monkeypatch, tmp_path, tree)
+        assert buildwatch.build_changed(self.BOOT) is None

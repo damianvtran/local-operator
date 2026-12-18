@@ -12,8 +12,5 @@
   "cli.services_status.supervised_by": "نگرانی میں: {unit}",
   "cli.services_status.supervision_unknown": "نگرانی نامعلوم: کوئی systemd یونٹ معلوم نہیں ہو سکا",
   "cli.services_status.unsupervised_scope": "نگرانی سے باہر: {scope}؛ systemd اسے دوبارہ شروع نہیں کر سکتا",
-  "cli.services_status.unsupervised_unknown": "نگرانی سے باہر: کوئی systemd یونٹ نہیں ملا؛ systemd اسے دوبارہ شروع نہیں کر سکتا",
-  "cli.services_status.restart_inplace_no_pointer": "انتباہ: یہ جنریشن پوائنٹر کے بغیر {kind} انسٹالیشن ہے، اس لیے کوئی سروس نئے بلڈ پر منتقل نہیں ہو سکتی اور کسی کو بھی سگنل نہیں بھیجا گیا۔ `lop install migrate` اور پھر `lop services restart` چلائیں، یا ایپ اور اس کے ڈیمنز دوبارہ شروع کریں۔",
-  "cli.services_status.install_inplace_no_pointer": "install: جنریشن پوائنٹر کے بغیر {kind} انسٹالیشن، اس لیے اس سے سروسز کا موازنہ یا انہیں منتقل نہیں کیا جا سکتا",
-  "cli.services_status.serve_inplace_no_pointer": "کوئی جنریشن پوائنٹر نہیں، اس لیے کوئی serve ڈیمن خودکار طور پر منتقل نہیں ہو سکتا؛ `lop install migrate` اور پھر `lop services restart` چلائیں، یا ایپ اور اس کے ڈیمنز دوبارہ شروع کریں"
+  "cli.services_status.unsupervised_unknown": "نگرانی سے باہر: کوئی systemd یونٹ نہیں ملا؛ systemd اسے دوبارہ شروع نہیں کر سکتا"
 }

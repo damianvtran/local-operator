@@ -12,8 +12,5 @@
   "cli.services_status.supervised_by": "supervisé par : {unit}",
   "cli.services_status.supervision_unknown": "supervision inconnue : aucune unité systemd n’a pu être trouvée",
   "cli.services_status.unsupervised_scope": "non supervisé : {scope} ; systemd ne peut pas le redémarrer",
-  "cli.services_status.unsupervised_unknown": "non supervisé : aucune unité systemd n’a pu être trouvée ; systemd ne peut pas le redémarrer",
-  "cli.services_status.restart_inplace_no_pointer": "avertissement : il s’agit d’une installation {kind} sans pointeur de génération ; aucun service ne peut donc passer à un nouveau build, et RIEN n’a reçu de signal. Lancez `lop install migrate` puis `lop services restart`, ou redémarrez l’application et ses daemons.",
-  "cli.services_status.install_inplace_no_pointer": "install: installation {kind} sans pointeur de génération ; impossible d’y comparer les services ou de les en faire passer ailleurs",
-  "cli.services_status.serve_inplace_no_pointer": "aucun pointeur de génération, aucun daemon serve ne peut donc passer automatiquement au nouveau build ; lancez `lop install migrate` puis `lop services restart`, ou redémarrez l’application et ses daemons"
+  "cli.services_status.unsupervised_unknown": "non supervisé : aucune unité systemd n’a pu être trouvée ; systemd ne peut pas le redémarrer"
 }

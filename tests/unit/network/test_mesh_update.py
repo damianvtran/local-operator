@@ -1807,6 +1807,9 @@ def _serve_fleet(
             version=state["current"], source_ref="", label=lambda: state["current"]
         ),
     )
+    # A generation member has a pointer: there IS an interpreter for the daemon to move onto
+    # (``services._no_reload_target``), which is what lets the signal go out at all.
+    monkeypatch.setattr(update_mod, "current_interpreter", lambda: Path("/opt/gen/new/bin/python3"))
     fleet.record.rolling_reload_contract = serve_reload.ROLLING_CONTRACT
 
     def _kill(pid: int, sig: int) -> None:

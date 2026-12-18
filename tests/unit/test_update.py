@@ -1306,15 +1306,26 @@ def test_update_command_advises_how_daemons_follow_an_in_place_upgrade(
         patch.object(update_mod, "install_kind", return_value=kind),
         patch.object(update_mod, "is_git_snapshot", return_value=False),
         patch.object(update_mod, "perform_upgrade", return_value="0.28.0"),
-        patch.object(update_mod, "_run_services_tail", return_value=update_mod.StageReport()),
+        patch.object(update_mod, "_roll_after_update", return_value=None),
+        patch.object(update_mod, "refresh_daemons_after_upgrade", return_value=[]),
+        # The suite stubs the refusal out; this cell is about what it SAYS.
+        patch.object(update_mod, "_services_refusal", _REAL_SERVICES_REFUSAL),
     ):
         assert update_command(check=False) == 0
     err = capsys.readouterr().err
     if advised:
+        # The REAL services stage runs here: its refusal is replaced by the advice (M1),
+        # so the circular sentence must be gone and the advice said exactly once.
         assert err.count("`lop install migrate`") == 1
         assert "`lop services restart`" in err
+        assert "run the update from the install that owns them" not in err
     else:
         assert "lop install migrate" not in err
+    if kind is InstallKind.UV_TOOL:
+        # Negative control: a non-owning uv tool keeps the refusal's own sentence.
+        assert "run the update from the install that owns them" in err
+    else:
+        assert "run the update from the install that owns them" not in err
 
 
 def test_main_dispatches_update_check(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -6920,3 +6931,133 @@ def _bounce_group(unit: subprocess.Popen[bytes]) -> None:
         os.killpg(os.getpgid(unit.pid), signal.SIGTERM)
     with contextlib.suppress(Exception):
         unit.wait(timeout=10)
+
+
+# -- disk_build on an install that upgrades IN PLACE ---------------------------------
+
+
+class TestDiskBuildInPlace:
+    """No pointer means the tree this process imports from IS the tree a fresh ``lop`` loads.
+
+    ``disk_build`` answered ``None`` there, so the build watch could never see a pipx
+    upgrade and idle runtimes on the old build were never retired (six runtimes sat on
+    0.123.13 over a 0.127.14 tree). The reader is real in every cell below; only the
+    tree it reads is synthetic.
+    """
+
+    def test_a_pipx_tree_without_a_pointer_answers_with_its_own_dist_info(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        tree = make_pipx_tree(tmp_path / "pipx" / "venvs" / "local-operator", "0.127.14")
+        run_as_pipx(monkeypatch, tmp_path, tree)
+        assert not update_mod.pointer_path().is_symlink()
+        assert update_mod.disk_build() == update_mod.BuildStamp(version="0.127.14", source_ref="")
+
+    def test_the_marker_in_that_tree_supplies_the_ref(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        tree = make_pipx_tree(tmp_path / "venv", "0.127.14")
+        (tree / ".lop-source").write_text("c" * 40 + " main\n", encoding="utf-8")
+        run_as_pipx(monkeypatch, tmp_path, tree)
+        assert update_mod.disk_build() == update_mod.BuildStamp(
+            version="0.127.14", source_ref="c" * 40
+        )
+
+    def test_the_read_is_fresh_after_an_in_place_rewrite(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The runtime's own metadata is cached at import; the disk read must not be."""
+        from tests.unit.pipx_disk import make_pipx_tree, rewrite_pipx_tree, run_as_pipx
+
+        tree = make_pipx_tree(tmp_path / "venv", "0.123.13")
+        run_as_pipx(monkeypatch, tmp_path, tree)
+        assert update_mod.disk_build() == update_mod.BuildStamp(version="0.123.13")
+        rewrite_pipx_tree(tree, "0.127.14")
+        assert update_mod.disk_build() == update_mod.BuildStamp(version="0.127.14")
+
+    @pytest.mark.parametrize("kind", [InstallKind.PIP, InstallKind.UV_TOOL])
+    def test_pip_and_a_non_generation_uv_tool_read_the_same_way(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: InstallKind
+    ) -> None:
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        tree = make_pipx_tree(tmp_path / "venv", "0.127.14")
+        run_as_pipx(monkeypatch, tmp_path, tree)
+        monkeypatch.setattr(update_mod, "install_kind", lambda **_k: kind)
+        assert update_mod.disk_build() == update_mod.BuildStamp(version="0.127.14")
+
+    @pytest.mark.parametrize("kind", [InstallKind.EDITABLE, InstallKind.UNKNOWN])
+    def test_an_editable_or_unknown_install_still_has_no_disk_build(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: InstallKind
+    ) -> None:
+        """Negative control: a worktree's tree is its own, and must never read as a move."""
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        tree = make_pipx_tree(tmp_path / "venv", "0.127.14")
+        run_as_pipx(monkeypatch, tmp_path, tree)
+        monkeypatch.setattr(update_mod, "install_kind", lambda **_k: kind)
+        assert update_mod.disk_build() is None
+
+    def test_a_missing_dist_info_is_no_answer(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        tree = make_pipx_tree(tmp_path / "venv", "0.127.14")
+        for child in next(tree.glob("lib/*/site-packages/*.dist-info")).iterdir():
+            child.unlink()
+        next(tree.glob("lib/*/site-packages/*.dist-info")).rmdir()
+        run_as_pipx(monkeypatch, tmp_path, tree)
+        assert update_mod.disk_build() is None
+
+    def test_an_unreadable_dist_info_is_no_answer(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A dist-info that names no distribution is mid-rewrite, not a build."""
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        tree = make_pipx_tree(tmp_path / "venv", "0.127.14")
+        dist = next(tree.glob("lib/*/site-packages/*.dist-info"))
+        (dist / "METADATA").write_bytes(b"\xff\xfe not metadata")
+        run_as_pipx(monkeypatch, tmp_path, tree)
+        assert update_mod.disk_build() is None
+
+    def test_a_pointer_wins_over_sys_prefix(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Negative control: with a pointer the generation answers, never the running tree."""
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        tree = make_pipx_tree(tmp_path / "venv", "0.123.13")
+        run_as_pipx(monkeypatch, tmp_path, tree)
+        generation = _fake_generation(update_mod.stable_root(), version="0.127.14")
+        update_mod.pointer_path().symlink_to(generation)
+        monkeypatch.setattr(update_mod, "install_kind", lambda **_k: InstallKind.UV_TOOL)
+        assert update_mod.disk_build() == update_mod.BuildStamp(version="0.127.14")
+
+    def test_a_pointer_that_does_not_resolve_stays_no_answer(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A generation layout whose target is gone must not fall back to the running tree."""
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        tree = make_pipx_tree(tmp_path / "venv", "0.123.13")
+        run_as_pipx(monkeypatch, tmp_path, tree)
+        update_mod.pointer_path().parent.mkdir(parents=True, exist_ok=True)
+        update_mod.pointer_path().symlink_to(tmp_path / "pruned-away")
+        monkeypatch.setattr(update_mod, "install_kind", lambda **_k: InstallKind.UV_TOOL)
+        assert update_mod.disk_build() is None
+
+    def test_the_explicit_root_seam_is_unchanged(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        tree = make_pipx_tree(tmp_path / "venv", "0.123.13")
+        run_as_pipx(monkeypatch, tmp_path, tree)
+        other = make_pipx_tree(tmp_path / "other", "0.99.0")
+        assert update_mod.disk_build(other) == update_mod.BuildStamp(version="0.99.0")

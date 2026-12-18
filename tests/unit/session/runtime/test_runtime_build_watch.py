@@ -619,3 +619,90 @@ async def test_a_stuck_re_check_on_a_latchless_handle_keeps_without_blocking_the
     assert retired is False and exits == [] and not stop.is_set()
     assert runtime.announced == [("stale-build", NEW.label())], "the first re-check answered"
     assert disk.calls == 2, "the post-announce re-check is the one that stuck"
+
+
+# -- an in-place (pipx/pip) upgrade under a live runtime --------------------------------
+#
+# Six runtimes sat on 0.123.13 over a 0.127.14 pipx tree and failed every turn: with no
+# generation pointer ``disk_build`` was ``None``, so the watch never saw the rewrite and
+# the idle ones never retired. These cells run the production readers against a real
+# pipx-shaped tree; the retire path under them is the one the generation layout uses.
+
+
+@pytest.fixture()
+def pipx_upgraded(tmp_path, monkeypatch: pytest.MonkeyPatch):
+    """A runtime booted on 0.123.13 over a pipx tree rewritten to 0.127.14, settled."""
+    from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+    tree = make_pipx_tree(
+        tmp_path / "pipx" / "venvs" / "local-operator",
+        "0.127.14",
+        age_s=buildwatch.BUILD_SETTLE_S + 60,
+    )
+    run_as_pipx(monkeypatch, tmp_path, tree)
+    monkeypatch.delenv("LOP_BUILD_SETTLE_S", raising=False)
+    monkeypatch.delenv("LOP_BUILD_STAGGER_S", raising=False)
+    monkeypatch.setattr(process, "_build_stagger_seconds", lambda: 0.0)
+    return BuildStamp(version="0.123.13")
+
+
+def test_an_idle_pipx_runtime_is_due_to_retire_on_the_in_place_upgrade(
+    pipx_upgraded: BuildStamp,
+) -> None:
+    """The soft rung's decision: idle + a settled newer tree on disk means retire."""
+    assert process._should_refresh(IdleHandle(), pipx_upgraded) == BuildStamp(version="0.127.14")
+
+
+def test_a_busy_pipx_runtime_is_kept_on_the_in_place_upgrade(pipx_upgraded: BuildStamp) -> None:
+    """Negative control: the move is real and the runtime is NOT idle, so it stays."""
+
+    class BusyHandle(IdleHandle):
+        def may_refresh(self) -> str:
+            return "busy"
+
+    assert process._should_refresh(BusyHandle(), pipx_upgraded) is None
+
+
+@pytest.mark.asyncio
+async def test_an_idle_pipx_runtime_retires_as_stale_build_through_the_viewer_op(
+    pipx_upgraded: BuildStamp,
+) -> None:
+    """``lop refresh`` on an idle pipx runtime answers ``retiring to <new build>``."""
+    from tests.unit.session.runtime.test_server_refresh import (
+        RefreshableHandle,
+        _ask,
+        _conn,
+        _rig,
+    )
+
+    handle = RefreshableHandle(reason="")
+    server, sent = _rig(handle, boot=pipx_upgraded)
+    viewer = _conn("attach")
+    server._clients[id(viewer.writer)] = viewer
+
+    assert await _ask(server, sent, viewer) == "retiring to 0.127.14"
+    assert handle.stopped is True
+    retiring = [f for f in sent if f.get("op") == "retiring"]
+    assert retiring and retiring[0]["reason"] == "stale-build"
+    assert retiring[0]["to"] == "0.127.14"
+
+
+@pytest.mark.asyncio
+async def test_a_busy_pipx_runtime_is_kept_through_the_viewer_op(
+    pipx_upgraded: BuildStamp,
+) -> None:
+    from tests.unit.session.runtime.test_server_refresh import (
+        RefreshableHandle,
+        _ask,
+        _conn,
+        _rig,
+    )
+
+    handle = RefreshableHandle(reason="busy")
+    server, sent = _rig(handle, boot=pipx_upgraded)
+    viewer = _conn("attach")
+    server._clients[id(viewer.writer)] = viewer
+
+    assert await _ask(server, sent, viewer) == "kept: busy"
+    assert handle.stopped is False
+    assert not [f for f in sent if f.get("op") == "retiring"]
