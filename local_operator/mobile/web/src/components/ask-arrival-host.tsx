@@ -18,11 +18,11 @@
  * turn off, never a sound"). `navigator.vibrate` also does not exist on iOS and
  * needs a recent tap elsewhere. So none is wired; see the PR's open questions.
  */
-import { useCallback, useEffect, useLayoutEffect } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { askWatch, setWatchedConversation, useAskWatch } from "../ask-watch-live";
 import { requestAskOpen } from "../lib/ask-open-request";
 import { listStreamHealth, retainSessionListStream, useSessions } from "../store";
-import { navigate, useRoute } from "../router";
+import { navigate, navigateUp, useRoute } from "../router";
 import { AskArrivalBanner, bannerAnnouncement } from "./ask-arrival-banner";
 
 /** How often the stall check looks; the rule's own 30 s window decides. */
@@ -50,17 +50,21 @@ export function AskArrivalHost() {
 		.map((row) => `${row.session_id}:${row.asks_open}`)
 		.join(",");
 	useEffect(() => {
-		if (connected) void askWatch.refresh();
-	}, [signature, connected]);
+		if (connected && paired) void askWatch.refresh();
+	}, [signature, connected, paired]);
 
+	/* The page-level triggers below outlive a route change, so they read the pairing
+	   screen through a ref: an unpaired page reads nothing and builds no cue. */
+	const pairedRef = useRef(paired);
+	pairedRef.current = paired;
 	useEffect(() => {
 		const wake = () => {
-			if (document.visibilityState !== "hidden") void askWatch.refresh();
+			if (pairedRef.current && document.visibilityState !== "hidden") void askWatch.refresh();
 		};
 		document.addEventListener("visibilitychange", wake);
 		window.addEventListener("online", wake);
 		const timer = setInterval(() => {
-			if (document.visibilityState === "hidden") return;
+			if (!pairedRef.current || document.visibilityState === "hidden") return;
 			const health = listStreamHealth();
 			const verdict = askWatch.liveness({
 				lastFrameAt: health.lastFrameAt,
@@ -95,8 +99,13 @@ export function AskArrivalHost() {
 		   the conversation already open nothing navigates; elsewhere it is PUSHED, so
 		   Back returns to where the reader was. */
 		requestAskOpen(sessionId, askId);
-		if (here !== sessionId) navigate(`/s/${encodeURIComponent(sessionId)}`);
-	}, [here]);
+		if (here === sessionId) return;
+		const path = `/s/${encodeURIComponent(sessionId)}`;
+		/* From an agent sub-screen of THIS conversation, go BACK to it (the app's
+		   "back") rather than stacking a second copy of it over the sub-screen. */
+		if (route.name === "session" && route.sessionId === sessionId) navigateUp(path);
+		else navigate(path);
+	}, [here, route]);
 
 	/* The announcement lives in two regions that exist BEFORE they have text, which
 	   is what makes a screen reader speak a change: urgent goes to the assertive

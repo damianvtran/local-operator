@@ -38,6 +38,53 @@ describe("banner words", () => {
 	});
 });
 
+describe("banner words, the edge cases", () => {
+	it("a merged cue with no conversation name reads as the mixed form, never 'New question'", () => {
+		expect(bannerTitle(cue({ titleKey: "many_same", count: 2, sessionName: null }))).toBe("2 new questions");
+	});
+	it("an empty question leaves the title alone: no dangling sentence break", () => {
+		expect(bannerAnnouncement(cue({ question: "" }))).toBe("New question from Release notes");
+		expect(bannerAnnouncement(cue({ question: "  ", urgent: true }))).toBe("Urgent. New question from Release notes");
+	});
+});
+
+describe("banner layout", () => {
+	const restore = () => document.documentElement.style.removeProperty("font-size");
+	afterEach(restore);
+
+	it("is one row at ordinary text, with Answer beside the words", () => {
+		render(<AskArrivalBanner cue={cue()} onAnswer={() => {}} onClose={() => {}} />);
+		expect(screen.getByTestId("ask-arrival").hasAttribute("data-stacked")).toBe(false);
+		expect(screen.getByText("Which sequencing do you want?").className).toContain("truncate");
+	});
+
+	it("stacks at 200% text: two question lines, Answer full width, close on the title row, accent Urgent tag", () => {
+		document.documentElement.style.fontSize = "32px";
+		render(<AskArrivalBanner cue={cue({ urgent: true })} onAnswer={() => {}} onClose={() => {}} />);
+		expect(screen.getByTestId("ask-arrival").hasAttribute("data-stacked")).toBe(true);
+		expect(screen.getByText("Which sequencing do you want?").className).toContain("line-clamp-2");
+		expect(screen.getByRole("button", { name: "Answer" }).className).toContain("w-full");
+		const titleRow = screen.getByText("New question from Release notes").closest("div") as HTMLElement;
+		expect(titleRow.querySelector('button[aria-label="Close"]')).not.toBeNull();
+		expect(screen.getByText("Urgent").className).toContain("text-accent");
+		expect(screen.getByText("Urgent").className).not.toContain("danger");
+	});
+
+	it("sits at the top of the VISIBLE viewport so it is on screen with the keyboard up", () => {
+		const listeners: Record<string, () => void> = {};
+		const vv = { offsetTop: 0, addEventListener: (type: string, fn: () => void) => (listeners[type] = fn), removeEventListener: () => {} };
+		vi.stubGlobal("visualViewport", vv);
+		try {
+			render(<AskArrivalBanner cue={cue()} onAnswer={() => {}} onClose={() => {}} />);
+			expect(screen.getByTestId("ask-arrival").style.top).toBe("0px");
+			act(() => { vv.offsetTop = 120; listeners.scroll(); });
+			expect(screen.getByTestId("ask-arrival").style.top).toBe("120px");
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+});
+
 describe("AskArrivalBanner", () => {
 	it("Answer and Close are real 44 px controls, and nothing in it takes focus", () => {
 		const onAnswer = vi.fn();

@@ -331,7 +331,8 @@ def close_auto_opened(page: Page, wait_s: float = 2.5) -> dict[str, Any]:
     """Close the sheet the phone opened BY ITSELF, the way a user does, and say so.
 
     The phone opens the asks sheet on its own, once, when a conversation with asks waiting
-    is opened (``lib/ask-open-policy.ts``). Most frames in this rig are about the surface a
+    was opened (``lib/ask-open-policy.ts``, since deleted: the page no longer auto-opens,
+    ask revamp PR 3a; frames from before that change are the ones this describes). Most frames in this rig are about the surface a
     user reaches by tapping the bar (the bar itself, the busiest stack, the read in flight),
     so each of them has to start from the same place it always did: the sheet closed and the
     bar showing. Without this the ``-bar`` frame photographed the sheet, and the ``-loading``
@@ -600,7 +601,7 @@ def main() -> None:
             #
             # THE STALL IS REGISTERED BEFORE THE RELOAD, because the phone now opens this
             # sheet by itself when the page lands on a conversation with asks waiting
-            # (``lib/ask-open-policy.ts``): the first read of ``/api/asks`` happens during
+            # (``lib/ask-open-policy.ts``, since deleted by ask revamp PR 3a): the first read of ``/api/asks`` happens during
             # the reload, so a stall installed after it photographs a sheet whose read has
             # already finished (a close and a re-open repaint the rows they already hold,
             # which is the sheet's own stale-while-revalidate, not a loading state). With the

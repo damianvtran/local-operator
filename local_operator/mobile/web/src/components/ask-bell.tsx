@@ -10,31 +10,34 @@
  * plus unread asks, D16) — that stays on the list's drawer row, where the inbox
  * is listed.
  *
- * Absent when this relay serves no inbox (`inboxServed`): a bell with nowhere to
- * go would be a dead control.
+ * WHEN IT DRAWS (design review D1). Only while something is waiting, and not at
+ * large text. The conversation header is a 56 px row of a back arrow, the title and
+ * the menu: a permanent 44 px bell squeezed the title to "In…" at 200 % text and
+ * cut the reconnecting subtitle at 100 %. At zero there is nothing to count, and
+ * at large text the dock, the banner and the list's drawer row carry the count.
+ * Also absent when this relay serves no inbox (`inboxServed`): a bell with nowhere
+ * to go would be a dead control.
  */
 import { cn } from "../lib/cn";
 import { badgeText, inboxServed } from "../lib/notifications";
 import { navigate } from "../router";
 import { messageRuntime, useCapabilities, useNotificationsBlock, useWaitingTotal } from "../store";
+import { useLargeText } from "../lib/large-text";
 import { ChromeIcon } from "./ui/chrome-icon";
 
 export function AskBell({ className }: { className?: string }) {
 	const capabilities = useCapabilities();
 	const block = useNotificationsBlock();
 	const waiting = useWaitingTotal();
-	if (!inboxServed(capabilities, block)) return null;
+	const large = useLargeText();
+	if (!inboxServed(capabilities, block) || waiting === 0 || large) return null;
 	const badge = badgeText(waiting);
 	return (
 		<button
 			type="button"
 			data-testid="ask-bell"
 			onClick={() => navigate("/notifications")}
-			aria-label={
-				waiting > 0
-					? messageRuntime.t("relay.asks.bell.waiting", { count: waiting })
-					: messageRuntime.t("relay.notifications.title")
-			}
+			aria-label={messageRuntime.t("relay.asks.bell.waiting", { count: waiting })}
 			className={cn("relative", className)}
 		>
 			<ChromeIcon name="bell" />

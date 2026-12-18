@@ -131,6 +131,22 @@ describe("ask watch", () => {
 		expect(r.watch.liveness(idle)).toBe("live");
 	});
 
+	it("a read that was in flight when the relay changed is dropped, not applied to the new one", async () => {
+		/* The epoch guard: without it a slow read from the OLD relay lands after
+		   reset() and its asks become the new relay's baseline (or its cue). */
+		let release: (rows: PendingAsk[]) => void = () => {};
+		const watch = createAskWatch({
+			read: () => new Promise<PendingAsk[]>((resolve) => (release = resolve)),
+			now: () => 0, currentSessionId: () => null, sessionName: () => undefined,
+			foreground: () => true, typing: () => false,
+		});
+		const flying = watch.refresh();
+		watch.reset();
+		release([row("a-old")]);
+		await flying;
+		expect(watch.getSnapshot()).toEqual({ asks: null, cue: null, cueSeq: 0 });
+	});
+
 	it("reset forgets the baseline: asks of the old relay say nothing about the new one", async () => {
 		const r = rig();
 		r.set([row("a-3f07")]);

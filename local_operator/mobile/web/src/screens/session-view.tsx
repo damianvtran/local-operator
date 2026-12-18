@@ -307,7 +307,7 @@ function Header({
 	}, [pinRefusal, projection.transcript.length]);
 	return (
 		<>
-		<header className="flex h-[calc(56px+env(safe-area-inset-top))] shrink-0 items-center gap-2 px-1 pt-[env(safe-area-inset-top)]">
+		<header className="flex min-h-[calc(56px+env(safe-area-inset-top))] shrink-0 items-center gap-2 px-1 pt-[env(safe-area-inset-top)]">
 			<button
 				type="button"
 				onClick={() => navigate("/")}

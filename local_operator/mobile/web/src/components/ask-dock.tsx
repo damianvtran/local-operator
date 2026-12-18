@@ -78,7 +78,11 @@ export function AskDock({
 	const count = quiet
 		? messageRuntime.t("relay.asks.dock.timed_out", { count: lapsed })
 		: messageRuntime.t("relay.asks.dock.waiting", { count: waiting });
-	const label = stale ? `${count}. ${messageRuntime.t("relay.asks.dock.out_of_date")}` : count;
+	/* The accessible name is the count and the mark as two sentences, joined by the
+	   catalogue's own `{title}. {question}` template (no new key). */
+	const label = stale
+		? messageRuntime.t("relay.asks.arrival.announce", { title: count, question: messageRuntime.t("relay.asks.dock.out_of_date") })
+		: count;
 	
 
 	return (
