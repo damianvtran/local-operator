@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "network.readiness",
-  "history_sha256": "7ae4282548f3109102a5c81445a189ade4879b4d29a7c5b13301eedfd2846079",
+  "history_sha256": "d335025c64491ac2556ca58775b7ef31aadeffe19a12e999865c62401bf3d7dc",
   "entries": [
     {
       "locale": "ur",
@@ -96,6 +96,32 @@
       },
       "status": "translated",
       "note": "Translator-only receipt (direct LLM reasoning, no MT service) for branch fix/readiness-mcp-ref-evidence @ a34ec2afc0: 3 new mismatched-network MCP readiness keys (mcp.ref_other_network_remedy, ref_refused_other_network, ref_refused_other_network_undated); the 8 earlier per-reference keys unchanged. Placeholders kept in en first-appearance order; `lop network mcp credentials --repair` byte-identical; {when} (English clock/age phrase) left untranslated; 'may be out of date' and 'not recorded' hedges kept; remedy stays definite that neither --repair nor a re-share can retry it in this version and a network-targeted sync is required; no retry advice added. network.readiness must not ship for this locale until an independent i18n-auditor appends a passed receipt against this source hash."
+    },
+    {
+      "locale": "ur",
+      "namespace": "network.readiness",
+      "source_sha256": "30fb768db0b1c8e75e3df94f3243bf55c5086fe980ebf355c07ecf19c17c6019",
+      "translation_sha256": "2635dfa2016d6402b2e1b000a25588c4dc659e66e4612721cf4fcbebe7f287dc",
+      "context_sha256": "529dcac31a296788d6e8d33e9e3010ce23c9a33da4c1b69dc8e6ad70137048d5",
+      "translator": {
+        "agent": "i18n-translator (lopdev)",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-18",
+        "run_id": "035694b25747"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev)",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-18",
+        "run_id": "cf556c8df6e8",
+        "independent_from_translator": true,
+        "result": "passed",
+        "unresolved_blocker_major": 0,
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent audit, 3 new mismatched-network keys: PASS 0 BLOCKER/MAJOR. Remedy definite (نہ تو --repair نہ ہی دوبارہ شیئر؛ اس ورژن میں); hedges kept; Urdu ، ؛; no manual bidi marks; command/placeholders byte-identical; earlier 9 keys unchanged."
     }
   ]
 }
