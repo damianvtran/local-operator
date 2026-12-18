@@ -1079,3 +1079,172 @@ def test_one_evidence_reader_serves_the_whole_repair(
     assert receipt["wiki"]["pulled"] == []
     # One reader per call: the pull invalidates its evidence, not the list.
     assert len(calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# Review round 3, R3-M1 / D7: a refusal recorded OUTSIDE the pull network. The
+# repair still does not dial (strict rule kept); what changes is honesty — the
+# human output says it was not retried and why, and readiness stops naming a
+# member retry or an owner re-share as the remedy. The command runs end to end
+# (``_cmd_mcp_credentials``, human mode) with the relay op routed to a real
+# ``pull_now``; each mismatch has a pull-network twin that must still clear.
+# ---------------------------------------------------------------------------
+
+OTHER_NETWORK_REMEDY = (
+    "laptop syncs NOTES_TOKEN through a different network than the one where macbook "
+    "refused it, so neither `lop network mcp credentials --repair` on laptop nor a "
+    "re-share on macbook can retry it in this version; a network-targeted sync is required"
+)
+
+
+def _refuse(root: Path, network_id: str, key: str, *, age: float | None) -> None:
+    """A PEER refusal in ``network_id``: fresh/stale when dated, else undated."""
+    import json
+
+    mcp_state.record(
+        network_id,
+        key,
+        state="revoked",
+        code="not_a_holder",
+        owner_device=PEER,
+        owner_name="macbook",
+        root=root,
+    )
+    path = mcp_state.mcp_auth_path(network_id, root)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if age is None:
+        payload["entries"][key].pop("at", None)
+    else:
+        payload["entries"][key]["at"] = time.time() - age
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _run_human_repair(
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> tuple[int, str, list[tuple[str, str]], list[str]]:
+    from argparse import Namespace
+
+    from local_operator.network import cli as net_cli
+    from local_operator.secrets.store import SecretStore
+
+    def no_value_read(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("the repair decision must not read a secret value")
+
+    link = FakeLink()
+    link.copy_value = {"name": REF, "value": REF_VALUE.encode().hex(), "description": ""}
+    server = _DialRecordingServer(link)
+    engine = sync.SyncEngine(
+        server,
+        root=root,
+        self_device=SELF,
+        self_device_name="laptop",
+        auth_store_factory=lambda: AuthStore(db_path=root / "auth.db", config_dir=root),
+    )
+    calls = _recording_relay(monkeypatch, answer=engine.pull_now)
+    capsys.readouterr()
+    with monkeypatch.context() as scoped:
+        scoped.setattr(SecretStore, "get", no_value_read)
+        rc = net_cli._cmd_mcp_credentials(Namespace(json=False, adopt=False, repair=True), root)
+    out = capsys.readouterr().out
+    pulls = [call for call in calls if call[0] == "credential_sync_pull"]
+    return rc, out, pulls, server.dialled
+
+
+@HIGH_NAMES
+@pytest.mark.parametrize("shape", ["a-self-owned", "a-not-held", "b"])
+@pytest.mark.parametrize("age", [120.0, 3 * 3600.0, None], ids=["fresh", "stale", "undated"])
+@pytest.mark.parametrize("refused_net", [LOW, HIGH], ids=["twin-pull-net", "mismatch"])
+def test_mismatched_refusal_is_reported_honestly_and_its_twin_clears(
+    high_name: str,
+    shape: str,
+    age: float | None,
+    refused_net: str,
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """RED on fc5338c (mismatch): readiness named the member retry (stale/undated)
+    or the owner re-share (fresh), and the human ``--repair`` line was
+    byte-identical to the twin whose pull worked."""
+    import json
+
+    key, before = _multi_root(root, monkeypatch, high_name=high_name)
+    other_net = HIGH if refused_net == LOW else LOW
+    if shape == "b":
+        # Both networks hold K from PEER; the refusal is the only verdict.
+        _share(root, LOW, key)
+        _share(root, HIGH, key)
+    else:
+        _share(root, refused_net, key)
+        if shape == "a-self-owned":
+            _share(root, other_net, key, owner=SELF, holder=False)
+        else:
+            _share(root, other_net, key, holder=False)
+    _refuse(root, refused_net, key, age=age)
+    row_before = _readiness_row(root)
+    assert row_before["ok"] is False
+
+    rc, out, pulls, dialled = _run_human_repair(root, monkeypatch, capsys)
+
+    # rc follows the command's convention: a member item that did not succeed
+    # (like a failed pull) never fails the command; the row stays the verdict.
+    assert rc == 0
+    honest = (
+        f"notes: {REF} not retried — its refusal was recorded in network {high_name} but "
+        "this device syncs through home-net; a network-targeted pull is required (not "
+        "supported in this version)"
+    )
+    row_after = _readiness_row(root)
+    if refused_net == LOW:
+        # The twin: the old remedy, one pull from the refusing owner, and clear.
+        if age == 120.0:
+            assert row_before["remedies"][0].startswith("on macbook, check that NOTES_TOKEN")
+        else:
+            assert row_before["remedies"] == [
+                "on laptop, run `lop network mcp credentials --repair` to try again"
+            ]
+        assert pulls == [("credential_sync_pull", key)] and set(dialled) == {PEER}
+        assert "not retried" not in out
+        assert row_after["ok"] is True, row_after
+    else:
+        # Shape A and B alike: no dial, an honest line, and NO implied convergence —
+        # the row is still red after the repair, with the same honest remedy.
+        assert pulls == [] and dialled == []
+        assert honest in out.splitlines(), out
+        for row in (row_before, row_after):
+            assert row["ok"] is False and row["remedies"] == [OTHER_NETWORK_REMEDY], row
+            assert "try the sync again" not in row["detail"]
+        assert mcp_state.load(HIGH, root)[key]["state"] == "revoked"
+        assert key not in mcp_state.load(LOW, root)
+    _assert_untouched(root, before)
+    for document in (out, json.dumps(row_before), json.dumps(row_after)):
+        assert REF_VALUE not in document and "stale-local-copy" not in document
+    for row in (row_before, row_after):
+        assert LOW not in json.dumps(row) and HIGH not in json.dumps(row)
+
+
+def test_other_network_line_falls_back_to_the_id_without_a_record_name() -> None:
+    from local_operator.network import cli as net_cli
+
+    row = {
+        "server": "notes",
+        "member": {
+            "pulled": [
+                {"key": "secret:NOTES_TOKEN", "ok": True, "state": "synced", "code": ""},
+                {
+                    "key": "secret:B_TOKEN",
+                    "ok": False,
+                    "code": "other_network",
+                    "network_id": HIGH,
+                    "pull_network_id": LOW,
+                },
+            ]
+        },
+    }
+    records = [SimpleNamespace(network_id=LOW, name="home-net")]
+    assert net_cli._render_other_network_pulls(row, records) == [
+        f"notes: B_TOKEN not retried — its refusal was recorded in network {HIGH} but this "
+        "device syncs through home-net; a network-targeted pull is required (not supported "
+        "in this version)"
+    ]
+    assert net_cli._render_other_network_pulls({"server": "notes"}, records) == []

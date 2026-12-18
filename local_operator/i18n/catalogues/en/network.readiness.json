@@ -1,5 +1,8 @@
 {
+  "network.readiness.mcp.ref_other_network_remedy": "{peer} syncs {refs} through a different network than the one where {owner} refused it, so neither `lop network mcp credentials --repair` on {peer} nor a re-share on {owner} can retry it in this version; a network-targeted sync is required",
   "network.readiness.mcp.ref_refused": "{peer} cannot use the shared {refs} for {server}: {owner} refused its last sync (refusal observed {when})",
+  "network.readiness.mcp.ref_refused_other_network": "{peer}'s last sync of the shared {refs} for {server} from {owner} was refused at {when}, which may be out of date; that refusal was recorded in a network other than the one {peer} syncs through",
+  "network.readiness.mcp.ref_refused_other_network_undated": "{peer}'s last sync of the shared {refs} for {server} from {owner} was refused at a time that was not recorded, which may be out of date; that refusal was recorded in a network other than the one {peer} syncs through",
   "network.readiness.mcp.ref_refused_remedy": "on {owner}, check that {refs} is still set and shared with {peer}, then run `lop network mcp credentials --repair` there",
   "network.readiness.mcp.ref_refused_stale": "{peer}'s last sync of the shared {refs} for {server} from {owner} was refused at {when}, which may be out of date; try the sync again before changing anything on {owner}",
   "network.readiness.mcp.ref_refused_undated": "{peer}'s last sync of the shared {refs} for {server} from {owner} was refused at a time that was not recorded, which may be out of date; try the sync again before changing anything on {owner}",

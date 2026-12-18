@@ -9,10 +9,38 @@ from __future__ import annotations
 from ..messages import Msg
 
 
+def mcp_ref_other_network_remedy(*, peer: str, refs: str, owner: str) -> Msg:
+    return Msg(
+        "network.readiness.mcp.ref_other_network_remedy",
+        {"peer": peer, "refs": refs, "owner": owner},
+    )
+
+
 def mcp_ref_refused(*, peer: str, refs: str, server: str, owner: str, when: str) -> Msg:
     return Msg(
         "network.readiness.mcp.ref_refused",
         {"peer": peer, "refs": refs, "server": server, "owner": owner, "when": when},
+    )
+
+
+def mcp_ref_refused_other_network(
+    *,
+    peer: str,
+    refs: str,
+    server: str,
+    owner: str,
+    when: str,
+) -> Msg:
+    return Msg(
+        "network.readiness.mcp.ref_refused_other_network",
+        {"peer": peer, "refs": refs, "server": server, "owner": owner, "when": when},
+    )
+
+
+def mcp_ref_refused_other_network_undated(*, peer: str, refs: str, server: str, owner: str) -> Msg:
+    return Msg(
+        "network.readiness.mcp.ref_refused_other_network_undated",
+        {"peer": peer, "refs": refs, "server": server, "owner": owner},
     )
 
 

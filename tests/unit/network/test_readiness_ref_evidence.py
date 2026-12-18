@@ -543,6 +543,8 @@ def test_peer_fact_drops_non_string_evidence_fields(
                         "owner_device": OWNER,
                         "owner_name": {"n": 1},
                         "at": "soon",
+                        # Never read from the file: the flag is computed (R3-M1).
+                        "retry_here": "nope",
                     }
                 }
             }
@@ -550,7 +552,7 @@ def test_peer_fact_drops_non_string_evidence_fields(
         encoding="utf-8",
     )
     evidence = _fact_ref(root)["evidence"]
-    assert evidence == {"state": "revoked", "owner_device": OWNER}
+    assert evidence == {"state": "revoked", "owner_device": OWNER, "retry_here": True}
 
 
 SECOND = "n_" + "b" * 24
@@ -853,7 +855,10 @@ def test_published_fact_and_row_keep_every_network_private(
     _record_in(SECOND, root, state, at=time.time() - 20)
     fact = readiness.mcp_servers_fact(root, read_only=True)
     (ref,) = fact["servers"][0]["refs"]
-    assert set(ref["evidence"]) == set(readiness._REF_EVIDENCE_FIELDS)
+    # ``retry_here`` (R3-M1) rides a refusal only; it is a bool, never an id.
+    assert set(ref["evidence"]) == set(readiness._REF_EVIDENCE_FIELDS) - (
+        {"retry_here"} if state == "synced" else set()
+    )
     row = _row(fact["servers"][0])
     for document in (fact, row):
         text = json.dumps(document)
@@ -898,3 +903,151 @@ def test_accepted_group_with_any_undated_reading_is_undated() -> None:
     )
     assert row["ok"] is True
     assert "was last accepted at a time that was not recorded" in row["detail"], row["detail"]
+
+
+# ---------------------------------------------------------------------------
+# Review round 3, R3-M1 / D7: a refusal recorded OUTSIDE the network this peer
+# pulls through. The wire cannot target a network, so neither the member
+# ``--repair`` nor an owner re-share can retry it; readiness must say so rather
+# than prescribe either. The peer publishes one value-free bool, ``retry_here``.
+# ---------------------------------------------------------------------------
+
+RETRY = "on holder, run `lop network mcp credentials --repair` to try again"
+OWNER_RESHARE = (
+    "on macbook, check that NOTES_TOKEN is still set and shared with holder, then run "
+    "`lop network mcp credentials --repair` there"
+)
+OTHER_NETWORK_REMEDY = (
+    "holder syncs NOTES_TOKEN through a different network than the one where macbook "
+    "refused it, so neither `lop network mcp credentials --repair` on holder nor a "
+    "re-share on macbook can retry it in this version; a network-targeted sync is required"
+)
+NOT_SYNCED_THROUGH = (
+    "that refusal was recorded in a network other than the one holder syncs through"
+)
+
+# fresh (2 min), stale (3 h) and undated: every freshness arm of the refusal row.
+AGES = pytest.mark.parametrize("age", [120.0, 3 * 3600.0, None], ids=["fresh", "stale", "undated"])
+
+
+def _flagged(age: float | None, retry_here: Any) -> dict[str, Any]:
+    evidence = _evidence(
+        "revoked", code="not_a_holder", at=None if age is None else time.time() - age
+    )
+    if retry_here is not None:
+        evidence["retry_here"] = retry_here
+    return evidence
+
+
+@AGES
+def test_refusal_outside_the_pull_network_gets_the_honest_remedy(age: float | None) -> None:
+    """RED on fc5338c: stale/undated prescribed the member retry, fresh the owner
+    re-share — both provably leave this row red."""
+    row = _row(_stdio(_ref(evidence=_flagged(age, False))))
+    assert row["ok"] is False and row["code"] == readiness.CODE_OBSERVED_FAILURE, row
+    assert row["remedies"] == [OTHER_NETWORK_REMEDY]
+    assert "try the sync again" not in row["detail"]
+    if age == 120.0:
+        # The definite detail is unchanged; only the remedy moves.
+        assert row["detail"].startswith("holder cannot use the shared NOTES_TOKEN for notes")
+    elif age is None:
+        assert row["detail"] == (
+            "holder's last sync of the shared NOTES_TOKEN for notes from macbook was refused "
+            "at a time that was not recorded, which may be out of date; " + NOT_SYNCED_THROUGH
+        )
+    else:
+        clock = time.strftime("%H:%M UTC", time.gmtime(time.time() - age))
+        assert row["detail"] == (
+            "holder's last sync of the shared NOTES_TOKEN for notes from macbook was refused "
+            f"at {clock}, 3 h ago, which may be out of date; " + NOT_SYNCED_THROUGH
+        )
+
+
+@AGES
+@pytest.mark.parametrize(
+    "retry_here", [True, None, "false", 0], ids=["here", "old-peer", "str", "int"]
+)
+def test_refusal_in_the_pull_network_or_unflagged_keeps_its_remedy(
+    age: float | None, retry_here: Any
+) -> None:
+    """The pull-network twin and an OLDER peer (no flag) render exactly as before;
+    only a real ``False`` moves the remedy (a peer's non-bool is "unknown")."""
+    row = _row(_stdio(_ref(evidence=_flagged(age, retry_here))))
+    assert row["ok"] is False
+    assert row["remedies"] == [OWNER_RESHARE if age == 120.0 else RETRY]
+    assert NOT_SYNCED_THROUGH not in row["detail"]
+
+
+def test_mixed_refusals_keep_the_retry_and_name_the_unreachable_ref() -> None:
+    """One stale refusal the retry CAN reach beside one it cannot: the hedged
+    "try again" detail stands (it is true for one), and each gets its remedy."""
+    old = time.time() - 3 * 3600
+    here = _evidence("revoked", code="not_a_holder", at=old)
+    here["retry_here"] = True
+    away = _evidence("revoked", code="not_a_holder", at=old)
+    away["retry_here"] = False
+    row = _row(_stdio(_ref("A_TOKEN", evidence=here), _ref("B_TOKEN", evidence=away)))
+    assert row["ok"] is False
+    assert "try the sync again" in row["detail"]
+    assert row["remedies"] == [
+        RETRY,
+        OTHER_NETWORK_REMEDY.replace("NOTES_TOKEN", "B_TOKEN"),
+    ]
+
+
+@ORDERS
+@pytest.mark.parametrize("refused_in", ["home", "second"])
+@pytest.mark.parametrize("age", [30.0, 3 * 3600.0, None], ids=["fresh", "stale", "undated"])
+def test_peer_fact_publishes_retry_here_and_no_network_id(
+    second_name: str,
+    refused_in: str,
+    age: float | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The flag is computed from the SAME ``PlacementDocument.resolve`` the relay
+    pulls through (home-net, the lowest id); only the bool travels."""
+    root = _peer_root(tmp_path, monkeypatch)
+    _second_network(root, name=second_name, holder=True)
+    refused = NETWORK if refused_in == "home" else SECOND
+    _record_in(
+        refused, root, "revoked", code="not_a_holder", at=None if age is None else time.time() - age
+    )
+    fact = readiness.mcp_servers_fact(root, read_only=True)
+    (ref,) = fact["servers"][0]["refs"]
+    assert set(ref["evidence"]) == set(readiness._REF_EVIDENCE_FIELDS) - (
+        {"at"} if age is None else set()
+    )
+    assert ref["evidence"]["retry_here"] is (refused_in == "home")
+    row = _row(fact["servers"][0])
+    assert row["ok"] is False and row["code"] == readiness.CODE_OBSERVED_FAILURE
+    if refused_in == "home":
+        assert NOT_SYNCED_THROUGH not in row["detail"]
+        assert "`lop network mcp credentials --repair`" in row["remedies"][0]
+        assert "network-targeted" not in json.dumps(row)
+    else:
+        assert row["remedies"] == [OTHER_NETWORK_REMEDY]
+    for document in (fact, row):
+        text = json.dumps(document)
+        assert NETWORK not in text and SECOND not in text and "network_id" not in text
+
+
+def test_synced_and_unresolvable_placement_publish_no_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``retry_here`` rides only a refusal; with no readable pull network it is
+    omitted (unknown), so the viewer keeps the remedy it always gave."""
+    from local_operator.network.credentials import placement as placement_mod
+
+    root = _peer_root(tmp_path, monkeypatch)
+    _record_in(NETWORK, root, "synced", at=time.time() - 30)
+    assert "retry_here" not in _fact_ref(root)["evidence"]
+    _record_in(NETWORK, root, "revoked", code="not_a_holder", at=time.time() - 3 * 3600)
+
+    def broken(*_a: Any, **_k: Any) -> Any:
+        raise OSError("unreadable placement")
+
+    monkeypatch.setattr(placement_mod.PlacementDocument, "resolve", classmethod(broken))
+    ref = _fact_ref(root)
+    assert "retry_here" not in ref["evidence"]
+    assert _row(readiness.mcp_servers_fact(root)["servers"][0])["remedies"] == [RETRY]

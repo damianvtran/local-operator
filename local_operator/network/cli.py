@@ -15485,6 +15485,7 @@ def _cmd_mcp_credentials(args: argparse.Namespace, root: Path) -> int:
             row["note"] = ""
         rows.append(row)
         lines.append(_render_mcp_credential_row(row))
+        lines.extend(_render_other_network_pulls(row, records))
     if error:
         lines.append(f"adoption did not complete: {error}")
     if not rows:
@@ -15920,6 +15921,49 @@ def _validation_state(receipt: Mapping[str, Any]) -> tuple[str, str] | None:
     # AN UNCLASSIFIED FAILURE IS NEVER "synced". It is also not a verdict about
     # the credential: say the share has not been proved to work, with the code.
     return ("not_yet_synced", f"not yet synced ({code})" if code else "not yet synced")
+
+
+def _render_other_network_pulls(row: Mapping[str, Any], records: list[Any]) -> list[str]:
+    """One honest human line per refused ref the member repair could NOT retry.
+
+    WHY (review round 3, R3-M1/D7): ``credential_sync_pull`` carries only the
+    key, and the relay pulls through ONE placement document, so a refusal
+    recorded in any other network is left alone (``other_network`` in
+    ``--json``). Before this line the human output of that no-op was
+    byte-identical to a run whose pull worked, so a person re-ran the same
+    remedy forever. Saying "not retried" and why is the honest answer until a
+    network-targeted pull exists. Local network NAMES only (this output never
+    leaves the device); an id stands in when a record has no name.
+
+    Exit status is unchanged: like a failed pull (``pulled[].ok`` false), an
+    unretried member item does not fail the command — ``ok`` reports the
+    adoption/repair pass, and readiness keeps the row red.
+    """
+    member = row.get("member")
+    if not isinstance(member, Mapping):
+        return []
+    names = {
+        str(getattr(record, "network_id", "") or ""): str(getattr(record, "name", "") or "")
+        for record in records
+    }
+
+    def label(network_id: str) -> str:
+        return names.get(network_id) or network_id or "an unknown network"
+
+    server = str(row.get("server") or "")
+    lines: list[str] = []
+    for pulled in member.get("pulled") or []:
+        if not isinstance(pulled, Mapping) or pulled.get("code") != "other_network":
+            continue
+        key = str(pulled.get("key") or "")
+        ref = key.removeprefix("secret:")
+        lines.append(
+            f"{server}: {ref} not retried — its refusal was recorded in network "
+            f"{label(str(pulled.get('network_id') or ''))} but this device syncs through "
+            f"{label(str(pulled.get('pull_network_id') or ''))}; a network-targeted pull "
+            "is required (not supported in this version)"
+        )
+    return lines
 
 
 def _render_mcp_credential_row(row: Mapping[str, Any]) -> str:
