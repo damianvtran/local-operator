@@ -314,6 +314,19 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         1,
         "``_NAME`` is the public tool identifier, not a session directory entry.",
     ),
+    "local_operator/projects.py": (
+        1,
+        "``_PROJECT_SKIP_STATE_NAME`` ('.project-attachment-skip.json') lives inside "
+        "<config_dir>/projects/attachments/ to cache incompressible project-attachment "
+        "markers across sweeps; it is not a session directory entry.",
+    ),
+    "local_operator/session/attachment_gc.py": (
+        2,
+        "``LOCK_NAME`` ('.attachment-gc.lock') and ``STATE_NAME`` ('.attachment-gc-state.json') "
+        "live at the config root (<config_dir>/) to coordinate cross-process attachment GC "
+        "maintenance sweeps; neither is a session directory entry and neither travels with "
+        "session sync/move.",
+    ),
     "local_operator/team_bridge/rename_audit.py": (
         1,
         "``RENAME_AUDIT_FILENAME`` ('conversation_renames.jsonl') is the owner's "

@@ -62,6 +62,23 @@ creates duplicate, conflicting threads that no one can verify — do not.
 Peer `send` (guide://peer-messaging) reaches this user's own local `lop`
 sessions, not people on the team.
 
+## Citing Bridge in a report
+
+Use a human label and exact IDs from Bridge, never a bare ID. For example:
+
+- Channel or agent DM: `[#ops](bridge://bcv_12345678)` or
+  `[Alex’s agent](bridge://bcv_87654321)` (the conversation, not the endpoint).
+- Message, thread or alert: `[Checkout latency](bridge://bcv_12345678/bcmsg_a)`.
+  Link the root post, not an incident ID. Leave status out of the label and URL:
+  the alert preview shows the current state.
+- Specific reply: `[Alex’s update](bridge://bcv_12345678/bcmsg_a/bcmsg_b)`.
+  Put `thread_root_id` before the reply’s own ID.
+
+Use the conversation and message IDs from `dm` or `channel_post` receipts,
+`channels` and `channel_history` rows (`id`), or `channel_thread` (root and
+reply IDs). Never guess from a name, tracking ref or `bmsg_` pair-inbox ID.
+If an ID is missing, cite only the known parent or use plain text.
+
 ## Which surface is this: Team Bridge vs the other three
 
 Four surfaces reach different recipients. They are NOT interchangeable, and

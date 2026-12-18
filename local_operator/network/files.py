@@ -42,6 +42,7 @@ from __future__ import annotations
 import base64
 import errno
 import hashlib
+import io
 import json
 import logging
 import mimetypes
@@ -176,6 +177,10 @@ class _Source:
     #: What the requester asked for, as they wrote it: every refusal names THIS, never
     #: the owner's absolute path.
     label: str = ""
+    #: Tier-1 attachment storage metadata (``raw`` vs ``zstd``, ``raw``/``lossless``/``lossy``).
+    encoding: str = "raw"
+    tier: str = "raw"
+    expected_disk_sha256: str = ""
 
 
 def _resolve_source(
@@ -192,7 +197,7 @@ def _resolve_source(
         parse_scratchpad_url,
         scratchpad_root,
     )
-    from local_operator.session.attachments import ATTACHMENTS_DIRNAME
+    from local_operator.session.attachments import ATTACHMENTS_DIRNAME, AttachmentStore
     from local_operator.supplements.denylist import is_sensitive_for_supplements
 
     path_ref = str(frame.get("path") or "")
@@ -228,26 +233,59 @@ def _resolve_source(
             )
         store_root = Path(root) / ATTACHMENTS_DIRNAME
         scope = _read_scope(Path(root), store_root, f"attachment:{attachment}")
-        mime = "application/octet-stream"
-        try:
-            sidecar = store_root / f"{attachment}.json"
-            if os.name == "nt":
-                with os.fdopen(sync.open_for_read(sidecar, scope, nonblock=True), "rb") as handle:
-                    meta = json.load(handle)
-            else:
-                meta = json.loads(sidecar.read_text(encoding="utf-8"))
-            if isinstance(meta, dict) and isinstance(meta.get("mime_type"), str):
-                mime = meta["mime_type"] or mime
-        except (OSError, ValueError, sync.SyncRefused):
-            pass
-        extension = mimetypes.guess_extension(mime) or ".bin"
+        store = AttachmentStore(store_root)
+        desc = store.describe_blob(attachment)
+        if desc is not None:
+            blob_path = desc.path
+            mime = desc.mime_type or "application/octet-stream"
+            encoding = desc.encoding
+            tier = desc.tier
+            expected_disk_sha256 = desc.expected_disk_sha256
+        else:
+            # Fail closed if a sidecar declares a non-raw/unsupported tier or
+            # encoding so raw zstd frames or unverified lossy blobs are never
+            # served over the mesh as raw bytes.
+            for candidate_meta in (
+                store_root / attachment[:2] / f"{attachment}.json",
+                store_root / f"{attachment}.json",
+            ):
+                try:
+                    if not candidate_meta.is_file():
+                        continue
+                    if os.name == "nt":
+                        with os.fdopen(
+                            sync.open_for_read(candidate_meta, scope, nonblock=True), "rb"
+                        ) as handle:
+                            raw_meta = json.load(handle)
+                    else:
+                        raw_meta = json.loads(candidate_meta.read_text(encoding="utf-8"))
+                    if isinstance(raw_meta, dict) and (
+                        raw_meta.get("encoding", "raw") != "raw"
+                        or raw_meta.get("tier", "raw") != "raw"
+                    ):
+                        raise _refuse(
+                            "corrupt_source",
+                            f"attachment:{attachment} on {owner} has unreadable metadata, "
+                            "so it is not served",
+                        )
+                except (OSError, ValueError, sync.SyncRefused):
+                    pass
+            blob_path = store.path_for(attachment)
+            mime = "application/octet-stream"
+            encoding = "raw"
+            tier = "raw"
+            expected_disk_sha256 = attachment
+        extension = mimetypes.guess_extension(mime) or (".webp" if mime == "image/webp" else ".bin")
         return _Source(
-            path=store_root / f"{attachment}.bin",
+            path=blob_path,
             scope=scope,
             name=f"{attachment}{extension}",
             mime=mime,
             attachment=attachment,
             label=f"attachment:{attachment}",
+            encoding=encoding,
+            tier=tier,
+            expected_disk_sha256=expected_disk_sha256,
         )
     pad = scratchpad_root(directory)
     if pad is None or not pad.is_dir():
@@ -431,13 +469,64 @@ def _hash_fd(fd: int, length: int) -> str:
     return "sha256:" + digest.hexdigest()
 
 
-def _stamp_matches(info: os.stat_result, frame: dict[str, Any]) -> bool:
+def _stamp_matches_values(size: int, mtime_ns: int, frame: dict[str, Any]) -> bool:
     try:
-        return int(frame["expect_bytes"]) == info.st_size and int(frame["expect_mtime_ns"]) == int(
-            info.st_mtime_ns
-        )
+        return int(frame["expect_bytes"]) == size and int(frame["expect_mtime_ns"]) == int(mtime_ns)
     except (KeyError, TypeError, ValueError):
         return False
+
+
+def _stamp_matches(info: os.stat_result, frame: dict[str, Any]) -> bool:
+    return _stamp_matches_values(info.st_size, int(info.st_mtime_ns), frame)
+
+
+def _decode_zstd_source(
+    fd: int, info: os.stat_result, source: _Source, owner: str
+) -> tuple[bytes, str]:
+    """Read, hash-verify, and decode a Tier-1 zstd attachment blob for mesh transfer."""
+    from local_operator.session.compression import zstd_decoder
+
+    disk_bytes = _read_span(fd, 0, info.st_size)
+    disk_hex = hashlib.sha256(disk_bytes).hexdigest()
+    if (
+        len(disk_bytes) != info.st_size
+        or len(source.expected_disk_sha256) != 64
+        or disk_hex != source.expected_disk_sha256
+    ):
+        raise _refuse(
+            "corrupt_source",
+            f"attachment:{source.attachment} on {owner} no longer matches its "
+            "digest, so it is not served",
+        )
+    decoder = zstd_decoder()
+    if decoder is None:
+        raise _refuse(
+            "corrupt_source",
+            f"attachment:{source.attachment} on {owner} cannot be decoded, so it is not served",
+        )
+    try:
+        with decoder.ZstdFile(io.BytesIO(disk_bytes), "rb") as stream:
+            decoded = stream.read(FILE_MAX_BYTES + 1)
+    except Exception:  # noqa: BLE001 - corrupt zstd refuses closed
+        raise _refuse(
+            "corrupt_source",
+            f"attachment:{source.attachment} on {owner} failed decompression, so it is not served",
+        ) from None
+    if len(decoded) > FILE_MAX_BYTES:
+        raise _refuse(
+            "too_large",
+            f"{source.label} is {human_bytes(len(decoded))}; one pull carries at most "
+            f"{human_bytes(FILE_MAX_BYTES)}. Split or compress it in that session, then "
+            "pull the parts",
+        )
+    decoded_hex = hashlib.sha256(decoded).hexdigest()
+    if source.attachment and decoded_hex[:32] != source.attachment:
+        raise _refuse(
+            "corrupt_source",
+            f"attachment:{source.attachment} on {owner} no longer matches its "
+            "digest, so it is not served",
+        )
+    return decoded, decoded_hex
 
 
 def serve_file(
@@ -478,28 +567,105 @@ def serve_file(
         admit(reference, offset, length)
 
     try:
+        if source.encoding == "zstd":
+            # Tier-1 lossless zstd blobs decode transparently on the owner so
+            # wire bytes, ``sha256[:32]``, and ``--out`` always match the
+            # uncompressed logical payload rather than leaking raw zstd frames.
+            decoded, decoded_hex = _decode_zstd_source(fd, info, source, owner)
+            decoded_len = len(decoded)
+            if phase == "stat":
+                if decoded_len == 0:
+                    raise _refuse(
+                        "empty_file", f"{source.label} is empty; there is nothing to pull"
+                    )
+                admit_span(0, decoded_len)
+                return {
+                    "name": source.name,
+                    "bytes": decoded_len,
+                    "sha256": "sha256:" + decoded_hex,
+                    "attachment": source.attachment or decoded_hex[:32],
+                    "mime": source.mime,
+                    "mtime_ns": int(info.st_mtime_ns),
+                }
+            if not _stamp_matches_values(decoded_len, int(info.st_mtime_ns), frame):
+                raise _refuse(
+                    "stale_file",
+                    f"{source.label} changed while it was being pulled; pulling again picks up "
+                    "the new version",
+                )
+            if phase == "fetch":
+                try:
+                    offset = max(0, int(frame.get("offset") or 0))
+                    limit = min(
+                        FILE_CHUNK_BYTES, max(0, int(frame.get("limit") or FILE_CHUNK_BYTES))
+                    )
+                except (TypeError, ValueError):
+                    raise _refuse(
+                        "bad_request", "a fetch needs an integer offset and limit"
+                    ) from None
+                admitted = min(limit, max(0, decoded_len - offset))
+                admit_span(offset, admitted)
+                span = decoded[offset : offset + admitted]
+                return {
+                    "offset": offset,
+                    "bytes": len(span),
+                    "data": base64.b64encode(span).decode("ascii"),
+                    "eof": offset + len(span) >= decoded_len,
+                    "chunk_digest": sync.sha256_bytes(span),
+                    "file_bytes": decoded_len,
+                }
+            if phase == "verify":
+                try:
+                    prefix = int(frame.get("prefix_bytes") or 0)
+                except (TypeError, ValueError):
+                    raise _refuse("bad_request", "a verify needs an integer prefix_bytes") from None
+                if prefix <= 0 or prefix > decoded_len:
+                    return {"match": False}
+                admit_span(0, prefix)
+                return {
+                    "match": sync.sha256_bytes(decoded[:prefix])
+                    == str(frame.get("prefix_digest") or "")
+                }
+            raise _refuse("bad_request", f"unknown file phase {phase!r}")
+
         if phase == "stat":
             if info.st_size == 0:
                 raise _refuse("empty_file", f"{source.label} is empty; there is nothing to pull")
             admit_span(0, info.st_size)
             digest = _hash_fd(fd, info.st_size)
-            if source.attachment and digest[len("sha256:") :][:32] != source.attachment:
-                # The store's own name is a digest of its content; a file that no longer
-                # hashes to it is damage, and serving it would launder the damage into a
-                # verified copy on the requester.
-                raise _refuse(
-                    "corrupt_source",
-                    f"attachment:{source.attachment} on {owner} no longer matches its "
-                    "digest, so it is not served",
-                )
-            return {
+            disk_hex = digest[len("sha256:") :]
+            if source.attachment:
+                if source.tier == "lossy":
+                    if (
+                        len(source.expected_disk_sha256) != 64
+                        or disk_hex != source.expected_disk_sha256
+                    ):
+                        raise _refuse(
+                            "corrupt_source",
+                            f"attachment:{source.attachment} on {owner} no longer matches its "
+                            "digest, so it is not served",
+                        )
+                elif disk_hex[:32] != source.attachment:
+                    # The store's own name is a digest of its content; a file that no longer
+                    # hashes to it is damage, and serving it would launder the damage into a
+                    # verified copy on the requester.
+                    raise _refuse(
+                        "corrupt_source",
+                        f"attachment:{source.attachment} on {owner} no longer matches its "
+                        "digest, so it is not served",
+                    )
+            stat_reply: dict[str, Any] = {
                 "name": source.name,
                 "bytes": info.st_size,
                 "sha256": digest,
-                "attachment": digest[len("sha256:") :][:32],
+                "attachment": source.attachment if source.tier == "lossy" else disk_hex[:32],
                 "mime": source.mime,
                 "mtime_ns": int(info.st_mtime_ns),
             }
+            if source.tier == "lossy":
+                stat_reply["tier"] = "lossy"
+                stat_reply["stored_sha256"] = disk_hex
+            return stat_reply
         # EVERY LATER PHASE CARRIES THE STAT'S STAMP. Size + mtime is the session
         # copy's own cheap staleness check: a file rewritten mid-pull is refused
         # by name here, and a same-size same-mtime rewrite still fails the
@@ -840,7 +1006,15 @@ def _validated_stat(detail: dict[str, Any], label: str) -> dict[str, Any]:
         )
     name = _printable(os.path.basename(str(detail.get("name") or ""))) or "file"
     mime = _filed_mime(str(detail.get("mime") or ""))
-    return {"sha256": sha, "bytes": size, "mtime_ns": mtime_ns, "name": name, "mime": mime}
+    tier = "lossy" if str(detail.get("tier") or "") == "lossy" else "raw"
+    return {
+        "sha256": sha,
+        "bytes": size,
+        "mtime_ns": mtime_ns,
+        "name": name,
+        "mime": mime,
+        "tier": tier,
+    }
 
 
 def _resume_point(asker: _Asker, fd: int, meta: dict[str, Any]) -> int:
@@ -961,7 +1135,13 @@ def pull_file(
     meta = _validated_stat(asker.ask(phase="stat"), label)
     root = Path(server.root)
     sha = meta["sha256"].removeprefix("sha256:")
-    digest = sha[:32]
+    is_lossy = bool(
+        attachment
+        and _ATTACHMENT.fullmatch(attachment)
+        and meta.get("tier") == "lossy"
+        and sha[:32] != attachment
+    )
+    digest = attachment if is_lossy else sha[:32]
     store = AttachmentStore(root / ATTACHMENTS_DIRNAME)
     if land == "cache":
         from local_operator.remote_files.cache import cache_root, touch
@@ -978,7 +1158,15 @@ def pull_file(
             except OSError:
                 raise _landing_failed() from None
         else:
-            hit = cached.is_file()
+            if is_lossy:
+                cached_desc = store.describe_blob(digest)
+                hit = (
+                    cached_desc is not None
+                    and cached_desc.encoding == "raw"
+                    and cached_desc.matches_disk_sha256(sha)
+                )
+            else:
+                hit = cached.is_file()
             if hit:
                 touch(cached)
         if hit:
@@ -1021,10 +1209,15 @@ def pull_file(
                     # Never close and reopen the verified part by path. A Windows
                     # handle can rename that same object without SHARE_DELETE.
                     ref = AttachmentRef(digest=digest, mime_type=meta["mime"], bytes=meta["bytes"])
+                    meta_payload: dict[str, Any] = dict(vars(ref))
+                    if is_lossy:
+                        meta_payload.update(
+                            {"encoding": "raw", "stored_sha256": sha, "tier": "lossy"}
+                        )
                     target = scope.physical(store.root) / f"{ref.digest}.bin"
                     try:
                         _windows_files.publish(
-                            fd, scope.anchor, target, sha, json.dumps(vars(ref)).encode()
+                            fd, scope.anchor, target, sha, json.dumps(meta_payload).encode()
                         )
                     except OSError:
                         raise _landing_failed() from None
@@ -1065,24 +1258,31 @@ def pull_file(
         if os.name != "nt":
             # The store re-hashes while adopting: its own gate is what makes a file
             # visible under a content name, and it must not rest on a caller's check.
-            ref = store.adopt_file(part, meta["mime"], expected_sha256=meta["sha256"])
+            ref = store.adopt_file(
+                part,
+                meta["mime"],
+                expected_sha256=meta["sha256"],
+                logical_digest=digest if is_lossy else None,
+                tier="lossy" if is_lossy else None,
+            )
             if ref is None:
                 _drop_part(root, scope, part)
                 raise _landing_failed()
+        landed_path = store.path_for(ref.digest)
         if land == "cache" and os.name != "nt":
             # An existing blob is not re-written by ``adopt_file``, so its mtime is
             # whenever it first landed: bump it, or the eviction pass that follows
             # this landing would treat the file just asked for as the oldest.
             from local_operator.remote_files.cache import touch
 
-            touch(store.root / f"{ref.digest}.bin")
+            touch(landed_path)
     return {
         "ok": True,
         "peer": label,
         "device_id": device_id,
         "session_id": session_id,
         "name": meta["name"],
-        "path": str(store.root / f"{ref.digest}.bin"),
+        "path": str(landed_path),
         "bytes": meta["bytes"],
         "sha256": meta["sha256"],
         "attachment": ref.digest,

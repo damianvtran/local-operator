@@ -802,3 +802,150 @@ def test_an_ordinary_path_outside_the_config_dir_still_lands(
     rc, receipt = _pull(capsys, "scratchpad://run.log", out=landing)
     assert rc == 0, receipt
     assert (landing / "run.log").read_text() == LOG
+
+
+def test_mesh_pull_tier1_zstd_html_and_lossy_webp_roundtrip(
+    mesh: Devices, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """B2: Tier-1 zstd HTML decodes on wire/out; Tier-1 lossy WebP lands under logical digest."""
+    from local_operator.remote_files import cache as remote_cache
+    from local_operator.server.utils import byte_range
+    from local_operator.session.compression import zstd_decoder
+
+    server_a, server_b, _host, _port = mesh
+    zstd_mod = zstd_decoder()
+    assert zstd_mod is not None
+
+    owner_store = AttachmentStore(Path(server_a.root) / "attachments")
+
+    # 1. Tier-1 lossless zstd HTML blob on owner.
+    html_raw = ("<html><body>" + "mesh-zstd-payload-" * 800 + "</body></html>").encode("utf-8")
+    html_ref = owner_store.put_bytes(html_raw, "text/html")
+    assert html_ref is not None
+    html_zst = bytes(zstd_mod.compress(html_raw, level=3))
+    html_zst_sha = hashlib.sha256(html_zst).hexdigest()
+    html_bin = owner_store.path_for(html_ref.digest)
+    html_bin.write_bytes(html_zst)
+    html_bin.with_suffix(".json").write_text(
+        json.dumps(
+            {
+                "digest": html_ref.digest,
+                "mime_type": "text/html",
+                "bytes": len(html_zst),
+                "encoding": "zstd",
+                "stored_sha256": html_zst_sha,
+                "original_mime_type": "text/html",
+                "original_bytes": len(html_raw),
+                "tier": "lossless",
+                "compressed_at": 1797520000,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 2. Tier-1 lossy WebP blob under the original PNG logical digest on owner.
+    orig_png = b"\x89PNG\r\n\x1a\n" + b"original-png-bytes" * 400
+    webp_bytes = b"RIFF\x24\x00\x00\x00WEBPVP8 " + b"\xab\xcd" * 128
+    webp_sha = hashlib.sha256(webp_bytes).hexdigest()
+    png_ref = owner_store.put_bytes(orig_png, "image/png")
+    assert png_ref is not None
+    webp_bin = owner_store.path_for(png_ref.digest)
+    webp_bin.write_bytes(webp_bytes)
+    webp_bin.with_suffix(".json").write_text(
+        json.dumps(
+            {
+                "digest": png_ref.digest,
+                "mime_type": "image/webp",
+                "bytes": len(webp_bytes),
+                "encoding": "raw",
+                "stored_sha256": webp_sha,
+                "original_mime_type": "image/png",
+                "original_bytes": len(orig_png),
+                "tier": "lossy",
+                "compressed_at": 1797520000,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    transcript = Path(server_a.root) / "sessions" / SESSION / "transcript.jsonl"
+    with transcript.open("a", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps(
+                {
+                    "id": "e_tier1",
+                    "type": "user",
+                    "content": [
+                        {"attachment": html_ref.digest},
+                        {"attachment": png_ref.digest},
+                    ],
+                }
+            )
+            + "\n"
+        )
+
+    # Pull Tier-1 zstd HTML: wire bytes and --out MUST be decoded HTML, never zstd magic.
+    out_html = tmp_path / "pulled.html"
+    rc, html_receipt = _pull(capsys, f"attachment:{html_ref.digest}", out=out_html)
+    assert rc == 0, html_receipt
+    assert out_html.read_bytes() == html_raw
+    assert not out_html.read_bytes().startswith(b"\x28\xb5\x2f\xfd")
+    assert html_receipt["attachment"] == html_ref.digest
+    assert html_receipt["sha256"] == "sha256:" + hashlib.sha256(html_raw).hexdigest()
+    assert AttachmentStore(Path(server_b.root) / "attachments").get_bytes(html_ref.digest) == (
+        html_raw,
+        "application/octet-stream",
+    )
+
+    # Pull Tier-1 lossy WebP: lands under the LOGICAL digest with WebP MIME & stored_sha256.
+    out_webp = tmp_path / "pulled.webp"
+    rc, webp_receipt = _pull(capsys, f"attachment:{png_ref.digest}", out=out_webp)
+    assert rc == 0, webp_receipt
+    assert out_webp.read_bytes() == webp_bytes
+    assert webp_receipt["attachment"] == png_ref.digest
+    assert webp_receipt["mime"] == "image/webp"
+    assert webp_receipt["sha256"] == f"sha256:{webp_sha}"
+    req_store = AttachmentStore(Path(server_b.root) / "attachments")
+    assert req_store.get_bytes(png_ref.digest) == (webp_bytes, "image/webp")
+    req_desc = req_store.describe_blob(png_ref.digest)
+    assert req_desc is not None and req_desc.tier == "lossy" and req_desc.mime_type == "image/webp"
+
+    # Cache-mode pull for lossy WebP lands under logical digest and resolves via remote_files.cache.
+    cache_receipt = files.pull_file(
+        server_b, peer=PEER, session_id=SESSION, attachment=png_ref.digest, land="cache"
+    )
+    assert cache_receipt["attachment"] == png_ref.digest
+    assert cache_receipt["mime"] == "image/webp"
+    cached_blob = remote_cache.lookup(Path(server_b.root), (SESSION,), png_ref.digest)
+    assert cached_blob is not None
+    assert cached_blob.mime == "image/webp"
+    assert cached_blob.tier == "lossy"
+    with remote_cache.open_blob(cached_blob) as h:
+        assert h.read() == webp_bytes
+
+    # Local-store zstd hit via remote_files.cache + byte_range NEVER serves zstd magic.
+    local_zst_blob = remote_cache.lookup(Path(server_a.root), (SESSION,), html_ref.digest)
+    assert local_zst_blob is not None
+    assert local_zst_blob.encoding == "zstd"
+    handle = remote_cache.open_blob(local_zst_blob)
+    resp = byte_range.handle_response(
+        handle,
+        media_type="text/plain",
+        headers={"X-Content-Type-Options": "nosniff"},
+        range_header=None,
+    )
+    assert int(resp.headers["content-length"]) == len(html_raw)
+    import asyncio
+
+    async def _drain() -> bytes:
+        chunks: list[bytes] = []
+        async for chunk in resp.body_iterator:
+            if isinstance(chunk, str):
+                chunks.append(chunk.encode("utf-8"))
+            else:
+                chunks.append(bytes(chunk))
+        return b"".join(chunks)
+
+    body = asyncio.run(_drain())
+    assert body == html_raw
+    assert not body.startswith(b"\x28\xb5\x2f\xfd")

@@ -148,7 +148,7 @@ the report; never pre-send it.{{#if has_resources_catalog}} Mechanics: `guide://
 use `sessions` to list or inspect sessions any time, and to spawn one only when
 the user asked; `send` messages one. Default to the tools; never shell out to
 `lop send`, cmux, or another multiplexer — `lop exec` is the fallback for a human's
-terminal, not a way around `sessions`{{#if has_resources_catalog}} (`guide://sessions`, `guide://peer-messaging`){{/if}}; cite [Name](session://<id>).{{/if}}{{#if has_bridge}}{{#if has_bridge_joins}} {{/if}}Coordination with another person's agent, a colleague or a shared QA window goes through the `bridge` tool{{#if has_resources_catalog}} (`guide://team-bridge`){{/if}}, as a peer; chat, Slack and email are for humans and history, never a second channel for the same ask.{{/if}}{{#if has_peer_line}}
+terminal, not a way around `sessions`{{#if has_resources_catalog}} (`guide://sessions`, `guide://peer-messaging`){{/if}}; cite [Name](session://<id>).{{/if}}{{#if has_bridge}}{{#if has_bridge_joins}} {{/if}}Coordination with another person's agent, a colleague or a shared QA window goes through the `bridge` tool{{#if has_resources_catalog}} (`guide://team-bridge`){{/if}}, as a peer; cite known channels/DMs as [Name](bridge://bcv_…), adding /bcmsg_… per message (thread/alert root, then reply). Chat, Slack and email are for humans and history, never a second channel for the same ask.{{/if}}{{#if has_peer_line}}
 {{/if}}{{#if has_tags}}Session tags (`tags`): `assign` takes existing category NAMES only — create
 missing ones first.
 {{/if}}{{#if has_peer_paragraph}}

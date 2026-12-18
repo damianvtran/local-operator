@@ -46,7 +46,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
 
 from local_operator.harness.message_types import (
     BRIDGE_APP_TRIAGE_RULE,
@@ -105,6 +105,7 @@ from ..client import (
 from ..hold_release import HOLD_SUPERSEDED, REVIEW_HOLD_CODES, WORK_SCOPE_HOLD
 from ..types import (
     ConversationFeedRef,
+    OwnerSnapshot,
     VaultItemPill,
     format_vault_item_hints,
     parse_vault_item_pills,
@@ -129,6 +130,9 @@ from .wake import (
     notify_screening_infra_hold,
     screen_item,
 )
+
+if TYPE_CHECKING:
+    from local_operator.vault_agent.transfer_receiver import TransferHost
 
 logger = logging.getLogger(__name__)
 
@@ -4259,6 +4263,27 @@ async def _deliver_recovered(
     )
 
 
+async def _claimed_body(
+    client: TeamBridgeClient,
+    ref: ConversationFeedRef,
+    owner: OwnerSnapshot,
+    access: Any,
+    guard: Callable[[], None],
+) -> _Fetched | None:
+    """Transfer classification must be bound to the current connector claim."""
+    from ..store import StoreRefused
+
+    fetched = take_fetched(ref)
+    # A batch read has no producer guard. Transfers always require a fresh,
+    # owner-pinned classification under this claim, even on a redrive.
+    if fetched is None or fetched.transfer is not None:
+        fresh = await _fetch_body(client, ref, owner, access, guard=guard)
+        if fetched is not None and (fresh is None or fresh.transfer != fetched.transfer):
+            raise StoreRefused("transfer_unverified", "transfer changed since batch")
+        fetched = fresh
+    return fetched
+
+
 async def handle_conversation_available(
     owner: Any,
     ref: ConversationFeedRef,
@@ -4269,6 +4294,7 @@ async def handle_conversation_available(
     settings: Any = None,
     wire: Any = None,
     transfer_inbox: inbox.VerifiedTransferInbox | None = None,
+    transfer_host: TransferHost | None = None,
 ) -> dict[str, Any]:
     """Screen one conversation message and deliver its card (or hold/skip).
 
@@ -4387,6 +4413,13 @@ async def handle_conversation_available(
             transfer_receipt("allow")
         else:
             guard()
+
+    async def bind_transfer() -> inbox.VerifiedTransferInbox | None:
+        # Only an actual transfer should contact Vault; never bootstrap on a
+        # normal DM, a batch hint or a periodic connector tick.
+        if transfer_host is None:
+            return transfer_inbox
+        return await transfer_host.bind(config_dir, client, owner, designation, guard, allow_guard)
 
     def transfer_fields() -> dict[str, str]:
         if transfer_digest is None:
@@ -4578,15 +4611,9 @@ async def handle_conversation_available(
         if delivery is not None:
             # This lane owes no session a body. Do not route, wake, cache, or
             # reserve anything for the model, including on signed recovery.
-            current, admitted = await inbox.read_delivery(
-                client, owner, access, ref, delivery.sender_account_id, delivery.transfer, guard
+            queued = await inbox.confirm(
+                transfer_inbox, delivery, client, access, ref, guard, allow_guard
             )
-            if transfer_inbox is None or not admitted or current != delivery:
-                raise StoreRefused("admission_unverified", "transfer not confirmed")
-            transfer_receipt("allow")
-            queued = transfer_inbox.enqueue(delivery)
-            if queued not in ("queued", "duplicate"):
-                raise StoreRefused("transfer_unavailable", "inbox did not confirm enqueue")
             if metadata.owner_released:
                 await _settle_release(store, owner, config_dir, designation, message_id, "deliver")
             terminal = True
@@ -4876,14 +4903,7 @@ async def handle_conversation_available(
         # read (connector/batch_screen.py); reuse it rather than a second GET.
         failure_phase = "body_fetch"
         classification_certain = not inbox.possible_transfer(ref, owner)
-        fetched = take_fetched(ref)
-        # A batch read has no producer guard. Transfers always require a fresh,
-        # owner-pinned classification under this claim, even on a redrive.
-        if fetched is None or fetched.transfer is not None:
-            fresh = await _fetch_body(client, ref, owner, access, guard=guard)
-            if fetched is not None and (fresh is None or fresh.transfer != fetched.transfer):
-                raise StoreRefused("transfer_unverified", "transfer changed since batch")
-            fetched = fresh
+        fetched = await _claimed_body(client, ref, owner, access, guard)
         guard()
         if fetched is None:
             # Missing/old classification route or an unbound response: keep
@@ -4943,6 +4963,7 @@ async def handle_conversation_available(
         if fetched.transfer is not None:
             from ..screening import validate_envelope
 
+            transfer_inbox = await bind_transfer()
             transfer_digest = fetched.transfer.receipt_digest
             delivery, transfer_admitted = await inbox.read_delivery(
                 client, owner, access, ref, sender["account_id"], fetched.transfer, guard

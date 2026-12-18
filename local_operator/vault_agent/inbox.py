@@ -9,8 +9,10 @@ plaintext, a local name, a description, or a destination for decrypted bytes.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import re
+from collections.abc import Awaitable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Protocol
@@ -192,6 +194,7 @@ def receive(
     *,
     verify: Callable[[], VerifiedRelease],
     return_key: ec.EllipticCurvePrivateKey,
+    guard: Callable[[], None] | None = None,
 ) -> ReceiptState:
     """Recover first, then verify before HPKE. A retry never means overwrite."""
     try:
@@ -209,6 +212,8 @@ def receive(
         if registration is None or current is not sink:
             return ReceiptState.WAITING
         try:
+            if guard is not None:
+                guard()
             value = _open(release, expected, return_key)
         except Exception:
             return ReceiptState.INVALID
@@ -226,12 +231,53 @@ def receive(
             sink.register_redaction(text)
             if text.strip() not in sink.redaction_values():
                 return ReceiptState.WAITING
-            return journal._save(store, expected, release.released, value)
+            return journal._save(store, expected, release.released, value, guard=guard)
     except SecretExists:
         return ReceiptState.CONFLICT
     except SecretCorrupt:
         return ReceiptState.CORRUPT
     except Exception:  # No traces, exception chains or partial results containing bytes.
+        return ReceiptState.WAITING
+
+
+async def publish_saved_async(
+    base: Path,
+    registration: SessionRegistration,
+    expected: ReceiptBinding,
+    *,
+    publish: Callable[[bytes], Awaitable[VerifiedSaved]],
+    guard: Callable[[], None],
+) -> ReceiptState:
+    """Never hold a store lock or carry an unlock over an asynchronous publication."""
+
+    def proof_for_publication() -> bytes:
+        store, _ = access._inbox_store(base, registration)
+        return journal._for_publication(store, expected)
+
+    try:
+        proof = await asyncio.to_thread(proof_for_publication)
+        if not proof:
+            return ReceiptState.PUBLISHED
+        try:
+            ack = await publish(proof)
+        except Exception:
+            return ReceiptState.RETRY
+
+        # Re-read the same durable proof and revalidate registration before
+        # recording the ack. An interrupted await leaves publication pending.
+        def checked(current: bytes) -> VerifiedSaved:
+            if current != proof:
+                raise ValueError("changed_release")
+            return ack
+
+        return await asyncio.to_thread(
+            publish_saved, base, registration, expected, publish=checked, guard=guard
+        )
+    except SecretExists:
+        return ReceiptState.CONFLICT
+    except SecretCorrupt:
+        return ReceiptState.CORRUPT
+    except Exception:
         return ReceiptState.WAITING
 
 
@@ -241,6 +287,7 @@ def publish_saved(
     expected: ReceiptBinding,
     *,
     publish: Callable[[bytes], VerifiedSaved],
+    guard: Callable[[], None] | None = None,
 ) -> ReceiptState:
     """Only for the pinned host publisher; transport failure leaves work queued.
 
@@ -257,8 +304,15 @@ def publish_saved(
                     return ReceiptState.CONFLICT
             except Exception:
                 return ReceiptState.RETRY
-            store, _ = access._inbox_store(base, registration)
-            journal._acknowledge(store, expected)
+            store, sink = access._inbox_store(base, registration)
+            if registration is None:
+                return ReceiptState.WAITING
+            # Match the save's lock order and pin the redactor through the
+            # commit, not across the publication RPC.
+            with registration._inbox_redactor(base) as live:
+                if live is not sink:
+                    return ReceiptState.WAITING
+                journal._acknowledge(store, expected, guard=guard)
         return ReceiptState.PUBLISHED
     except SecretExists:
         return ReceiptState.CONFLICT
