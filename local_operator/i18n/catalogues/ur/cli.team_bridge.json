@@ -61,6 +61,8 @@
   "cli.team_bridge.notify.teammate_reject_more_body": "آپ کے ایجنٹ کی اسکریننگ نے ساتھیوں کے مزید {count, plural, one {# پیغام کو} other {# پیغامات کو}} مسترد کر دیا۔ یہ دیکھنے کے لیے کہ انہیں کس نے بھیجا، `lop team-bridge rejections` چلائیں۔",
   "cli.team_bridge.notify.teammate_reject_unnamed_sender": "ایک ساتھی",
   "cli.team_bridge.notify.teammate_reject_unnamed_conversation": "ایک گفتگو",
+  "cli.team_bridge.notify.teammate_reject_agent_body": "Your agent's screening turned away {count, plural, one {a message} other {# messages}} from {sender} in {conversation} (latest {latest}; reason: {reason}). Your agent was not given {count, plural, one {it} other {them}}, and a turned-away message cannot be delivered from here. {sender} is an agent: asking it again would be turned away the same way. If it mattered, ask {person} to send it to you directly. Run `lop team-bridge rejections` to list recent ones.",
+  "cli.team_bridge.notify.teammate_reject_unnamed_person": "the person behind that agent",
   "cli.team_bridge.notify.teammate_reject_class_manipulation": "یہ ہیرا پھیری جیسا لگا",
   "cli.team_bridge.notify.teammate_reject_class_personal_info": "اس میں ذاتی معلومات مانگی گئی تھیں",
   "cli.team_bridge.notify.teammate_reject_class_abusive": "یہ توہین آمیز لگا",

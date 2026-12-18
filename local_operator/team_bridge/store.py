@@ -1156,8 +1156,17 @@ def _ensure_teammate_reject_table(conn: sqlite3.Connection) -> None:
         "sender_account_id TEXT NOT NULL, sender_kind TEXT NOT NULL, "
         "sender_name TEXT NOT NULL DEFAULT '', refusal_class TEXT, "
         "rejected_at REAL NOT NULL, burst INTEGER NOT NULL, notified_at REAL, "
+        "resend_to_name TEXT NOT NULL DEFAULT '', "
         "PRIMARY KEY (owner_key, message_id))"
     )
+    # ``resend_to_name`` (review round 1, MAJOR-1) postdates the first build of
+    # this table; add it additively to a table that build created.
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(screening_teammate_rejects)")}
+    if "resend_to_name" not in columns:
+        conn.execute(
+            "ALTER TABLE screening_teammate_rejects "
+            "ADD COLUMN resend_to_name TEXT NOT NULL DEFAULT ''"
+        )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_screening_teammate_rejects_burst "
         "ON screening_teammate_rejects (owner_key, sender_account_id, conversation_id, burst)"
@@ -4145,6 +4154,15 @@ class Store:
         operator authorized (2026-12-18) deriving the bare ``rejected`` state
         locally; this is that one fact.
 
+        TEAMMATES ONLY (review round 1, MINOR-2). A message counts only when it
+        was recorded as a TEAMMATE's reject (``screening_teammate_rejects``,
+        for this ``conversation_id``): an external, cross-tenant or integration
+        sender's reject stays ``not_admitted``. Otherwise the chief of staff
+        could tell an outside prober whether a message got through, undoing
+        the hub's anti-oracle clamp. A teammate row is kept seven days
+        (:data:`TEAMMATE_REJECT_RETENTION_S`); past that the row reads
+        ``not_admitted`` again.
+
         CONTENT LAW. Answers bare message ids and nothing else: never the
         categories, the verdict reason, the template or the time. A message is
         counted only when its CURRENT receipt is a reject, that receipt names
@@ -4153,8 +4171,9 @@ class Store:
         not screening's), and no hold row stands for it (a releasable reject
         still waiting for the owner is ``held``, not refused). Read-only over
         an EXISTING store under the live-owner fence; an absent store, a fenced
-        owner or a store whose receipts predate ``conversation_id`` answers an
-        empty set, so the row stays ``not_admitted``.
+        owner, a store whose receipts predate ``conversation_id`` or one with
+        no teammate-reject table answers an empty set, so the row stays
+        ``not_admitted``.
         """
 
         wanted = {value for value in message_ids if isinstance(value, str) and value}
@@ -4173,12 +4192,19 @@ class Store:
             rejected: set[str] = set()
             for start in range(0, len(ordered), 500):
                 chunk = ordered[start : start + 500]
-                rows = conn.execute(
-                    "SELECT message_id FROM screening_receipts WHERE owner_key = ? "
-                    "AND verdict = 'reject' AND conversation_id = ? AND template_sha256 != ? "
-                    f"AND message_id IN ({','.join('?' * len(chunk))})",
-                    (key, conversation_id, _owner_release_sha256(), *chunk),
-                ).fetchall()
+                try:
+                    rows = conn.execute(
+                        "SELECT r.message_id FROM screening_receipts r WHERE r.owner_key = ? "
+                        "AND r.verdict = 'reject' AND r.conversation_id = ? "
+                        "AND r.template_sha256 != ? "
+                        f"AND r.message_id IN ({','.join('?' * len(chunk))}) "
+                        "AND EXISTS (SELECT 1 FROM screening_teammate_rejects t "
+                        "WHERE t.owner_key = r.owner_key AND t.message_id = r.message_id "
+                        "AND t.conversation_id = r.conversation_id)",
+                        (key, conversation_id, _owner_release_sha256(), *chunk),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    return set()  # no teammate reject was ever recorded here
                 rejected.update(str(row["message_id"]) for row in rows)
             if not rejected:
                 return set()
@@ -4223,8 +4249,13 @@ class Store:
         refusal_class: str | None,
         burst: int,
         now: float,
+        resend_to_name: str = "",
     ) -> int | None:
         """Record one teammate reject; answer its burst's size, or ``None`` for a repeat.
+
+        ``resend_to_name`` is the display name of the PERSON to ask to send it
+        directly: the sender for a human, the member behind it for an agent
+        (``""`` when the directory did not name them).
 
         Keyed on owner + message id: a redelivered reject of the same message
         (a retried drain, a second connector) answers ``None`` and counts once.
@@ -4246,8 +4277,8 @@ class Store:
             inserted = conn.execute(
                 "INSERT OR IGNORE INTO screening_teammate_rejects (owner_key, message_id, "
                 "conversation_id, conversation_name, sender_account_id, sender_kind, "
-                "sender_name, refusal_class, rejected_at, burst) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "sender_name, refusal_class, rejected_at, burst, resend_to_name) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     key,
                     message_id,
@@ -4259,6 +4290,7 @@ class Store:
                     refusal_class,
                     float(now),
                     int(burst),
+                    resend_to_name,
                 ),
             ).rowcount
             if inserted != 1:
@@ -4292,8 +4324,12 @@ class Store:
                 (float(now), _owner_key(owner), sender_account_id, conversation_id, int(burst)),
             )
 
-    def unnotified_teammate_rejects(self, owner: OwnerSnapshot) -> int:
-        """How many kept rejects no per-burst item carries (the overflow's count)."""
+    def unnotified_teammate_rejects(self, owner: OwnerSnapshot, *, since: float = 0.0) -> int:
+        """How many kept rejects since ``since`` no per-burst item carries.
+
+        The overflow item's count: ``since`` is its generation's opening time,
+        so a new "more" item never re-counts what a dismissed one carried.
+        """
 
         with self._connect_readonly() as conn:
             if conn is None:
@@ -4301,8 +4337,8 @@ class Store:
             try:
                 row = conn.execute(
                     "SELECT COUNT(*) AS n FROM screening_teammate_rejects "
-                    "WHERE owner_key = ? AND notified_at IS NULL",
-                    (_owner_key(owner),),
+                    "WHERE owner_key = ? AND notified_at IS NULL AND rejected_at >= ?",
+                    (_owner_key(owner), float(since)),
                 ).fetchone()
             except sqlite3.OperationalError:
                 return 0
@@ -4320,6 +4356,7 @@ class Store:
         sender's ACCOUNT: an agent sender's account is its member's
         (:func:`is_owner_principal`'s premise), so the person to ask to send it
         directly is that account as a human, whoever relayed it.
+        ``resend_to_name`` is that person's display name (``""`` if unknown).
         """
 
         at = time.time() if now is None else float(now)
@@ -4334,8 +4371,9 @@ class Store:
             try:
                 rows = conn.execute(
                     "SELECT message_id, conversation_id, conversation_name, sender_account_id, "
-                    "sender_kind, sender_name, refusal_class, rejected_at, notified_at "
-                    "FROM screening_teammate_rejects WHERE owner_key = ? AND rejected_at >= ? "
+                    "sender_kind, sender_name, refusal_class, rejected_at, notified_at, "
+                    "resend_to_name FROM screening_teammate_rejects "
+                    "WHERE owner_key = ? AND rejected_at >= ? "
                     "ORDER BY rejected_at DESC, message_id",
                     (_owner_key(owner), floor),
                 ).fetchall()
@@ -4353,6 +4391,7 @@ class Store:
                 "rejected_at": float(row["rejected_at"]),
                 "notified": row["notified_at"] is not None,
                 "resend_to_account_id": str(row["sender_account_id"]),
+                "resend_to_name": str(row["resend_to_name"] or ""),
             }
             for row in rows
         ]

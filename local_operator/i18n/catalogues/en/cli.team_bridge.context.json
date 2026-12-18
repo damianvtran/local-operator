@@ -269,6 +269,16 @@
     "tone": "plain",
     "note": "Used when the hub stated no conversation name. Lowercase noun phrase that reads naturally after 'in'."
   },
+  "cli.team_bridge.notify.teammate_reject_agent_body": {
+    "role": "local owner notification (inbox item) raised by the agent-messages receiver",
+    "tone": "calm, factual, operator-facing; no alarm, no blame",
+    "note": "Variant of teammate_reject_body used when the sender was a teammate's AGENT (their chief of staff), not the person. Same title (teammate_reject_title) and the same placeholders, plus {person}: the display name of the person behind that agent, inserted verbatim, or the teammate_reject_unnamed_person phrase. {sender} is the agent's display name. Facts that must survive: the owner's agent did not receive it; it cannot be delivered from here; asking the agent again would be turned away the same way; the remedy is to ask the PERSON ({person}), not the agent, to send it to the owner directly. `lop team-bridge rejections` is a command and stays verbatim in backticks."
+  },
+  "cli.team_bridge.notify.teammate_reject_unnamed_person": {
+    "role": "fallback phrase inserted as {person} in teammate_reject_agent_body",
+    "tone": "plain",
+    "note": "Used when the directory did not name the person whose agent sent the message. Lowercase noun phrase meaning the human who owns that agent; reads naturally after 'ask'."
+  },
   "cli.team_bridge.notify.teammate_reject_class_manipulation": {
     "role": "reason phrase inserted as {reason} in teammate_reject_body",
     "tone": "plain, non-accusatory",

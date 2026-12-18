@@ -61,6 +61,8 @@
   "cli.team_bridge.notify.teammate_reject_more_body": "你的智能体的筛查又拒绝了队友发来的{count, plural, other {#条消息}}。运行`lop team-bridge rejections`可查看发送者。",
   "cli.team_bridge.notify.teammate_reject_unnamed_sender": "一位队友",
   "cli.team_bridge.notify.teammate_reject_unnamed_conversation": "某个对话",
+  "cli.team_bridge.notify.teammate_reject_agent_body": "Your agent's screening turned away {count, plural, other {# messages}} from {sender} in {conversation} (latest {latest}; reason: {reason}). Your agent was not given {count, plural, other {them}}, and a turned-away message cannot be delivered from here. {sender} is an agent: asking it again would be turned away the same way. If it mattered, ask {person} to send it to you directly. Run `lop team-bridge rejections` to list recent ones.",
+  "cli.team_bridge.notify.teammate_reject_unnamed_person": "the person behind that agent",
   "cli.team_bridge.notify.teammate_reject_class_manipulation": "疑似操纵",
   "cli.team_bridge.notify.teammate_reject_class_personal_info": "索取个人信息",
   "cli.team_bridge.notify.teammate_reject_class_abusive": "疑似辱骂骚扰",

@@ -61,6 +61,8 @@
   "cli.team_bridge.notify.teammate_reject_more_body": "Фильтрация вашего агента отклонила ещё {count, plural, one {# сообщение коллеги} few {# сообщения коллег} many {# сообщений коллег} other {# сообщения коллег}}. Чтобы узнать, кто их отправил, выполните `lop team-bridge rejections`.",
   "cli.team_bridge.notify.teammate_reject_unnamed_sender": "коллега",
   "cli.team_bridge.notify.teammate_reject_unnamed_conversation": "без названия",
+  "cli.team_bridge.notify.teammate_reject_agent_body": "Your agent's screening turned away {count, plural, one {a message} other {# messages}} from {sender} in {conversation} (latest {latest}; reason: {reason}). Your agent was not given {count, plural, one {it} other {them}}, and a turned-away message cannot be delivered from here. {sender} is an agent: asking it again would be turned away the same way. If it mattered, ask {person} to send it to you directly. Run `lop team-bridge rejections` to list recent ones.",
+  "cli.team_bridge.notify.teammate_reject_unnamed_person": "the person behind that agent",
   "cli.team_bridge.notify.teammate_reject_class_manipulation": "оно было похоже на манипуляцию",
   "cli.team_bridge.notify.teammate_reject_class_personal_info": "в нём запрашивали личные данные",
   "cli.team_bridge.notify.teammate_reject_class_abusive": "оно выглядело оскорбительным",

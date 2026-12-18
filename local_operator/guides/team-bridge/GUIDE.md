@@ -465,9 +465,17 @@ conversation update that item while it is unread; once you read or dismiss it,
 the next one raises a new item. At most 10 stand unread; the rest go to one
 "more" item. External, cross-organization and app senders, your own posts and
 your own Discards raise nothing. In `channel_history` / `channel_thread` your
-chief of staff now sees such a message as `body_state: {"state": "rejected"}`
-(no reason, no category, no text), not `not_admitted`, so it no longer reports
-a refused message as never received.
+chief of staff now sees such a teammate's message as
+`body_state: {"state": "rejected"}` (no reason, no category, no text), not
+`not_admitted`, so it no longer reports a refused message as never received.
+Only teammate rejects read `rejected`, and only for 7 days: anyone else's
+refused message (external, cross-organization, app) still reads
+`not_admitted`, so your chief of staff cannot tell an outsider whether their
+message got through.
+
+When the sender was a teammate's chief of staff, the item still names that
+agent as the sender, but tells you to ask the **person** behind it (asking the
+agent again would be turned away the same way).
 
 **There is no Deliver for a rejected message, on purpose.** The hub's reject is
 final, a committed reject receipt cannot be replaced locally (only an allow may
@@ -482,8 +490,8 @@ so the authority stays with a person. The app's owner-audit view shows you the
 rejected text.
 
 Run by an agent, in the app's console pane or without a terminal, the sender
-name, conversation name and reason print as withheld; ids, times and the resend
-account still print.
+name, conversation name, the resend person's name and reason print as
+withheld; ids, times and the resend account still print.
 
 ## Long-held messages
 

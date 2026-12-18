@@ -85,6 +85,28 @@ def notify_screening_model_unavailable_title() -> Msg:
     return Msg("cli.team_bridge.notify.screening_model_unavailable_title", {})
 
 
+def notify_teammate_reject_agent_body(
+    *,
+    count: int | float,
+    sender: str,
+    conversation: str,
+    latest: str,
+    reason: str,
+    person: str,
+) -> Msg:
+    return Msg(
+        "cli.team_bridge.notify.teammate_reject_agent_body",
+        {
+            "count": count,
+            "sender": sender,
+            "conversation": conversation,
+            "latest": latest,
+            "reason": reason,
+            "person": person,
+        },
+    )
+
+
 def notify_teammate_reject_body(
     *,
     count: int | float,
@@ -143,6 +165,10 @@ def notify_teammate_reject_title(*, sender: str) -> Msg:
 
 def notify_teammate_reject_unnamed_conversation() -> Msg:
     return Msg("cli.team_bridge.notify.teammate_reject_unnamed_conversation", {})
+
+
+def notify_teammate_reject_unnamed_person() -> Msg:
+    return Msg("cli.team_bridge.notify.teammate_reject_unnamed_person", {})
 
 
 def notify_teammate_reject_unnamed_sender() -> Msg:

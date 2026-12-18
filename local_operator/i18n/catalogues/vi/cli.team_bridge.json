@@ -61,6 +61,8 @@
   "cli.team_bridge.notify.teammate_reject_more_body": "Bộ sàng lọc của tác nhân của bạn đã từ chối thêm {count, plural, other {# tin nhắn}} của đồng đội. Chạy `lop team-bridge rejections` để xem ai đã gửi.",
   "cli.team_bridge.notify.teammate_reject_unnamed_sender": "một đồng đội",
   "cli.team_bridge.notify.teammate_reject_unnamed_conversation": "một cuộc trò chuyện",
+  "cli.team_bridge.notify.teammate_reject_agent_body": "Your agent's screening turned away {count, plural, other {# messages}} from {sender} in {conversation} (latest {latest}; reason: {reason}). Your agent was not given {count, plural, other {them}}, and a turned-away message cannot be delivered from here. {sender} is an agent: asking it again would be turned away the same way. If it mattered, ask {person} to send it to you directly. Run `lop team-bridge rejections` to list recent ones.",
+  "cli.team_bridge.notify.teammate_reject_unnamed_person": "the person behind that agent",
   "cli.team_bridge.notify.teammate_reject_class_manipulation": "tin nhắn trông giống như thao túng",
   "cli.team_bridge.notify.teammate_reject_class_personal_info": "tin nhắn yêu cầu thông tin cá nhân",
   "cli.team_bridge.notify.teammate_reject_class_abusive": "tin nhắn có vẻ lăng mạ",

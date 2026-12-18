@@ -112,8 +112,9 @@ THE CHANNEL OPS work the conversation domain AS THIS SESSION'S AGENT:
   as a blank message: ``held`` (screening has not released it; only a coarse
   ``hold_class`` and ``held_for_s`` are shown), ``not_admitted``,
   ``rejected`` (screening turned it away for good: from the hub, or from this
-  machine's own reject receipt in this conversation — the bare state only,
-  never a category or reason; operator-authorized 2026-12-18), or ``unavailable``
+  machine's own reject of a TEAMMATE's message in this conversation — the bare
+  state only, never a category or reason; anyone else's local reject stays
+  ``not_admitted``; operator-authorized 2026-12-18), or ``unavailable``
   (the agent's own post could not be read back in this read: the read-back
   failed, or the page held more own posts than one read fetches). It means this agent
   has not been given that message; it is NOT an empty message and its content
@@ -6107,7 +6108,10 @@ async def _annotate_body_state(
     message "never arrived". :meth:`Store.reject_states_readonly` now answers
     the bare fact for ``conversation_id`` (the conversation being read; ``None``
     reads no rejects), and the row gets exactly ``{"state": "rejected"}``.
-    Precedence: a hub ``held``/``rejected`` wins; then a local hold; then a
+    Only a TEAMMATE's recorded reject counts (review round 1, MINOR-2): an
+    outsider's refused message stays ``not_admitted``, so the agent cannot
+    tell an external prober whether a message got through. Precedence: a hub
+    ``held``/``rejected`` wins; then a local hold; then a
     local reject, which beats a hub ``not_admitted``; a never-received message
     stays ``not_admitted``. An owner Discard is not a reject here.
 

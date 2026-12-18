@@ -3180,8 +3180,51 @@ def teammate_reject_prefix(endpoint_id: str) -> str:
     return f"team-bridge-reject:{endpoint_id}:"
 
 
-def teammate_reject_overflow_key(endpoint_id: str) -> str:
-    return f"team-bridge-reject-more:{endpoint_id}"
+def teammate_reject_overflow_prefix(endpoint_id: str) -> str:
+    return f"team-bridge-reject-more:{endpoint_id}:"
+
+
+def teammate_reject_overflow_key(endpoint_id: str, generation: int) -> str:
+    """The "more" item of one overflow GENERATION (review round 1, MINOR-1).
+
+    A fixed key let a dismissed "more" item silently absorb every later
+    overflow: an update to a dismissed item stays dismissed. Like a burst, a
+    generation ends once its item is read or dismissed; the next overflow opens
+    a new one. ``generation`` is the opening time in milliseconds, so it also
+    bounds the rows that generation counts.
+    """
+
+    return f"{teammate_reject_overflow_prefix(endpoint_id)}{int(generation)}"
+
+
+async def teammate_reject_resend_name(client: Any, owner: Any, sender: Mapping[str, Any]) -> str:
+    """For an AGENT sender, the directory name of the member behind it; else ``""``.
+
+    WHY (review round 1, MAJOR-1). Telling the owner to ask a chief of staff to
+    resend recreates the incident: an agent-relayed message that screening
+    rejects again. The person to ask is the member whose account the agent
+    sends as (``resend_to_account_id``). The name comes from the organization
+    directory the client already caches (``directory_cached``); any failure,
+    a slow read or an unlisted account answers ``""`` and the notice falls back
+    to a neutral phrase. Best-effort: the reject never waits on it for long.
+    """
+
+    import asyncio
+
+    account = sender.get("account_id") or ""
+    read = getattr(client, "directory_cached", None)
+    if sender.get("kind") != "agent" or not account or read is None:
+        return ""
+    try:
+        directory = await asyncio.wait_for(read(owner.tenant_id), timeout=5.0)
+    except Exception:  # noqa: BLE001 — a display name is decoration; the reject stands
+        return ""
+    members = directory.get("members") if isinstance(directory, Mapping) else None
+    for member in members if isinstance(members, list) else ():
+        if isinstance(member, Mapping) and member.get("account_id") == account:
+            name = member.get("display_label")
+            return name if isinstance(name, str) else ""
+    return ""
 
 
 def _record_teammate_reject(
@@ -3195,6 +3238,7 @@ def _record_teammate_reject(
     metadata: ConversationCardMetadata,
     sender: Mapping[str, Any],
     refusal: str | None,
+    resend_name: str = "",
     now: float | None = None,
 ) -> str:
     """Record a teammate's rejected message and tell the owner; never raises.
@@ -3216,7 +3260,10 @@ def _record_teammate_reject(
     CONTENT LAW. Sender name, conversation name, time, count and the coarse
     refusal class; never the body, a category or the screener's reason. The
     body names the one path that works: ask the person to send it to the owner
-    directly (a reject is terminal; see ``lop team-bridge rejections``).
+    directly (a reject is terminal; see ``lop team-bridge rejections``). For an
+    agent sender the item still names the agent as the sender, but the person
+    to ask is ``resend_name``, the member behind it (see
+    :func:`teammate_reject_resend_name`), never the agent.
 
     BEST-EFFORT. Called after the hub confirmed the reject; any failure here
     is logged as a closed code and the reject stands unchanged. Returns a
@@ -3233,6 +3280,10 @@ def _record_teammate_reject(
     sender_name = _display_safe(metadata.sender_label or "", limit=_REJECT_SENDER_MAX)
     conversation_name = _display_safe(
         metadata.conversation_label or "", limit=_REJECT_CONVERSATION_MAX
+    )
+    is_agent = kind == "agent"
+    person_name = (
+        _display_safe(resend_name or "", limit=_REJECT_SENDER_MAX) if is_agent else sender_name
     )
     endpoint = str(owner.endpoint_id)
     try:
@@ -3253,6 +3304,7 @@ def _record_teammate_reject(
             sender_account_id=account,
             sender_kind=kind,
             sender_name=sender_name,
+            resend_to_name=person_name,
             refusal_class=refusal,
             burst=burst,
             now=at,
@@ -3271,13 +3323,19 @@ def _record_teammate_reject(
                 teammate_reject_prefix(endpoint), limit=TEAMMATE_REJECT_NOTICE_CAP + 1
             )
             if len(standing) >= TEAMMATE_REJECT_NOTICE_CAP:
-                waiting = store.unnotified_teammate_rejects(owner)
+                generation = int(at * 1000)
+                for more in notifications.unread_with_key_prefix(
+                    teammate_reject_overflow_prefix(endpoint), limit=1
+                ):
+                    tail = str(more.get("key") or "").rsplit(":", 1)[-1]
+                    generation = int(tail) if tail.isdigit() else generation
+                waiting = store.unnotified_teammate_rejects(owner, since=generation / 1000)
                 notifications.notify(
                     session_id,
                     title=t(_k.notify_teammate_reject_more_title()),
                     body_md=t(_k.notify_teammate_reject_more_body(count=max(waiting, 1))),
                     priority="normal",
-                    key=teammate_reject_overflow_key(endpoint),
+                    key=teammate_reject_overflow_key(endpoint, generation),
                 )
                 logger.info("bridge: teammate reject notice code=overflow")
                 return "overflow"
@@ -3296,20 +3354,32 @@ def _record_teammate_reject(
             "unsafe_content": _k.notify_teammate_reject_class_unsafe_content,
             "out_of_scope": _k.notify_teammate_reject_class_out_of_scope,
         }.get(refusal or "", _k.notify_teammate_reject_class_unspecified)
+        latest = datetime.fromtimestamp(at, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        if is_agent:
+            body = _k.notify_teammate_reject_agent_body(
+                count=count,
+                sender=shown_sender,
+                person=(
+                    _md_plain(person_name)
+                    if person_name
+                    else t(_k.notify_teammate_reject_unnamed_person())
+                ),
+                conversation=shown_room,
+                latest=latest,
+                reason=t(class_words()),
+            )
+        else:
+            body = _k.notify_teammate_reject_body(
+                count=count,
+                sender=shown_sender,
+                conversation=shown_room,
+                latest=latest,
+                reason=t(class_words()),
+            )
         notifications.notify(
             session_id,
             title=t(_k.notify_teammate_reject_title(sender=sender_name or shown_sender)),
-            body_md=t(
-                _k.notify_teammate_reject_body(
-                    count=count,
-                    sender=shown_sender,
-                    conversation=shown_room,
-                    latest=datetime.fromtimestamp(at, tz=timezone.utc).strftime(
-                        "%Y-%m-%d %H:%M UTC"
-                    ),
-                    reason=t(class_words()),
-                )
-            ),
+            body_md=t(body),
             priority="high" if opening else "normal",
             key=key,
         )
@@ -5497,6 +5567,7 @@ async def handle_conversation_available(
                 # (operator report 2026-12-18). Best-effort; the reject stands.
                 import asyncio
 
+                resend_name = await teammate_reject_resend_name(client, owner, sender)
                 await asyncio.to_thread(
                     _record_teammate_reject,
                     store,
@@ -5508,6 +5579,7 @@ async def handle_conversation_available(
                     metadata=metadata,
                     sender=sender,
                     refusal=refusal_class(getattr(receipt, "categories", ())),
+                    resend_name=resend_name,
                 )
             return {
                 "action": "rejected",

@@ -99,6 +99,7 @@ def collect(
         if withheld is None:
             item["sender_name"] = holds_cli._printable(row["sender_name"])
             item["conversation_name"] = holds_cli._printable(row["conversation_name"])
+            item["resend_to_name"] = holds_cli._printable(row["resend_to_name"])
             item["refusal_class"] = row["refusal_class"]
         items.append(item)
     return {
@@ -137,13 +138,19 @@ def render(answer: dict[str, Any]) -> str:
             lines.append(  # i18n: ignore developer CLI output
                 f"  reason:        {item['refusal_class'] or 'unspecified'}"
             )
+        # An agent row names the PERSON behind the agent (review round 1,
+        # MAJOR-1): asking the agent again would be screened the same way.
+        person = item.get("resend_to_name") or ""
+        if not person and item["sender_kind"] == "agent":
+            person = "the person behind this agent"
         lines.append(  # i18n: ignore developer CLI output
-            f"  ask to resend: {item['resend_to_account_id']}"
+            f"  ask to resend: {person + ' ' if person else ''}{item['resend_to_account_id']}"
         )
     lines.append("")
     lines.append(  # i18n: ignore developer CLI output
         "A turned-away message cannot be delivered from here: the reject is final. "
-        "If one mattered, ask the sender to send it to you directly."
+        "If one mattered, ask the person who sent it (for an agent, the person "
+        "behind it) to send it to you directly."
     )
     return "\n".join(lines)
 
