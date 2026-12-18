@@ -9,6 +9,7 @@ while a historical transcript row is displayed.
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -41,10 +42,14 @@ def quota_model_entry(
     try:
         rows = controller.initial_catalogue()
     except Exception:  # noqa: BLE001 — a broken frame falls back to the registry row
+        if getattr(controller, "_strict_reads", False):
+            raise
         rows = []
-    for row in rows:
-        if row.provider == provider and row.model_id == model_id:
-            return row
+    matches = [row for row in rows if row.provider == provider and row.model_id == model_id]
+    if getattr(controller, "_strict_reads", False) and len(matches) > 1:
+        raise ValueError("ambiguous cached model-entry evidence")
+    if matches:
+        return matches[0]
     return controller.entry_for(provider, model_id)
 
 
@@ -59,19 +64,29 @@ def quota_api_key_present(controller: "ProviderController", provider: str) -> bo
     store provider rows are deliberately not consulted because reading them
     can start a broker from this local evidence path.
     """
+    strict = bool(getattr(controller, "_strict_reads", False))
     try:
-        if resolve_env_key(provider):
+        env_key = resolve_env_key(provider)
+        if strict and env_key is not None and not isinstance(env_key, str):
+            raise ValueError("ambiguous environment-key evidence")
+        if env_key:
             return True
     except Exception:  # noqa: BLE001 — an unreadable env answer cannot prove absence
+        if strict:
+            raise
         return True
     try:
         rows = controller.auth_store.list_credentials(credential_provider_id(provider))
     except Exception:  # noqa: BLE001 — unreadable store cannot prove the absence
+        if strict:
+            raise
         return True
+    if strict and not isinstance(rows, list):
+        raise ValueError("ambiguous credential-row evidence")
     return any(getattr(row, "credential_type", None) == "api_key" for row in rows)
 
 
-def cached_radient_facts(provider: str) -> "RecoveryFacts | None":
+def cached_radient_facts(provider: str, *, strict: bool = False) -> "RecoveryFacts | None":
     """Return only Radient facts a previous probe cached; never probe here.
 
     The verdict classifies from these facts, never from sentence text. ``None``
@@ -85,6 +100,8 @@ def cached_radient_facts(provider: str) -> "RecoveryFacts | None":
 
         return recovery_facts_cached()
     except Exception:  # noqa: BLE001 — an unreadable Radient read degrades to neutral
+        if strict:
+            raise
         return None
 
 
@@ -103,8 +120,12 @@ def build_provider_limit_metadata(
     Direct billing evidence comes from the existing incident classification or
     the matching typed ``ProviderFailure``; it needs no account read. Quota
     evidence comes only from the active session's committed cache and the
-    shared quota verdict. Healthy, unknown, stale, incomplete, mixed-credential,
-    and unattributed cases return ``None`` so callers omit the additive object.
+    shared quota verdict under STRICT account/cache reads. Healthy, unknown,
+    stale, incomplete, mixed-credential, unreadable, and unattributed cases
+    return ``None`` so callers omit the additive object. Cached output pairing
+    is deliberate: subscription requires ``limit_reached`` plus a finite reset
+    strictly after the failure; balance and Radient require ``depleted``.
+    ``unverified`` and every other ambiguous pairing are never emitted.
 
     ``auth_store`` belongs to the session and is deliberately NOT closed here.
     The controller and its new WAL-aware, SQL-read-only cache handle are opened
@@ -182,7 +203,13 @@ def build_provider_limit_metadata(
     cache = UsageCacheStore(root / "usage_cache.db", read_only=True, wal_aware=True)
     controller: ProviderController | None = None
     try:
-        controller = ProviderController(auth_store, root, usage_cache=cache)
+        controller = ProviderController(
+            auth_store,
+            root,
+            usage_cache=cache,
+            strict_reads=True,
+            strict_provider=provider,
+        )
         reports = controller.cached_usage_reports(provider)
         expected = controller.expected_oauth_identities(provider)
         verdict = evaluate_quota_notice(
@@ -193,7 +220,7 @@ def build_provider_limit_metadata(
             api_key_present=bool(expected) and quota_api_key_present(controller, provider),
             entry=quota_model_entry(controller, provider, model_id),
             now_ms=observed_at_ms,
-            radient_facts=cached_radient_facts(provider),
+            radient_facts=cached_radient_facts(provider, strict=True),
             resend_available=False,
         )
     finally:
@@ -202,13 +229,24 @@ def build_provider_limit_metadata(
         else:
             cache.close()
 
-    if verdict.state not in {"limit_reached", "depleted", "unverified"}:
-        return None
-    if verdict.kind not in {"subscription", "balance", "radient"}:
+    # Validate the PAIR, not two independent enums. In particular, an unspent
+    # rolling row must not lend a reset-less spent lifetime cap a subscription.
+    if verdict.kind == "subscription":
+        if verdict.state != "limit_reached" or not _definite_future_reset(
+            verdict.resets_at_ms, observed_at_ms
+        ):
+            return None
+    elif verdict.kind == "balance":
+        if verdict.state != "depleted":
+            return None
+    elif verdict.kind == "radient":
+        if verdict.state != "depleted":
+            return None
+    else:
         return None
     # Every account supports the verdict, so the OLDEST report is the honest
-    # evidence timestamp for the set. Future/zero timestamps are ambiguous and
-    # omit metadata rather than giving a historical row an impossible provenance.
+    # evidence timestamp for the set. Reports fetched AFTER the failure, or with
+    # zero timestamps, are ambiguous and cannot explain this incident.
     if not reports or any(
         report.fetched_at <= 0 or report.fetched_at > observed_at_ms for report in reports
     ):
@@ -224,6 +262,16 @@ def build_provider_limit_metadata(
         observed_at_ms=observed_at_ms,
         evidence_at_ms=evidence_at_ms,
         source="cached",
+    )
+
+
+def _definite_future_reset(value: int | float | None, observed_at_ms: int) -> bool:
+    """Whether a subscription reset is finite and strictly after the failure."""
+    return (
+        value is not None
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > observed_at_ms
     )
 
 

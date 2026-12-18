@@ -8021,6 +8021,9 @@ class Session:
         #: Typed evidence about the failed request, carried beside the raw error
         #: so the journal need not invent a second billing/quota classifier.
         self._pending_incident_failure: ProviderFailure | None = None
+        #: Failure-observed epoch ms captured at the AgentEndEvent boundary.
+        #: Delayed persistence must not admit evidence newer than this instant.
+        self._pending_incident_observed_at_ms: int | None = None
         #: Journal notices (model switch / session incident) whose LIVE append
         #: arrived while a turn owned the message list. They are already on
         #: disk; only the live splice is parked, because appending one between
@@ -31265,6 +31268,9 @@ class Session:
                         self._held_context_tokens = None
                     continue
                 if isinstance(event, AgentEndEvent):
+                    # Capture BEFORE snapshot work or recovery awaits: cache
+                    # commits after this instant cannot explain the failure.
+                    end_observed_at_ms = int(time.time() * 1000)
                     new_messages = list(event.messages)
                     # Turn supplements: accumulate EVERY run's messages (see
                     # ``_turn_items``). Snapshotted now because compaction prunes tool
@@ -31338,6 +31344,7 @@ class Session:
                             self._pending_incident_failure = getattr(
                                 event, "provider_failure", None
                             )
+                            self._pending_incident_observed_at_ms = end_observed_at_ms
                         self._abort_requested = True
                         self._continuation_queue.clear()
                         self._held_end = None
@@ -31593,10 +31600,12 @@ class Session:
             pending_incident_model = self._pending_incident_model
             pending_incident_from = self._pending_incident_failover_from
             pending_incident_failure = self._pending_incident_failure
+            pending_incident_observed_at_ms = self._pending_incident_observed_at_ms
             self._pending_incident = None
             self._pending_incident_model = ""
             self._pending_incident_failover_from = ""
             self._pending_incident_failure = None
+            self._pending_incident_observed_at_ms = None
             if pending_incident:
                 # Split here rather than pass the pair down: ``journal_incident``
                 # speaks ``provider``/``model`` because that is what
@@ -31609,6 +31618,7 @@ class Session:
                     model=failing_model_id,
                     failover_from=pending_incident_from,
                     provider_failure=pending_incident_failure,
+                    observed_at_ms=pending_incident_observed_at_ms,
                 )
 
             await self._refresh_context_metadata()
@@ -35256,6 +35266,7 @@ class Session:
         model: str = "",
         failover_from: str = "",
         provider_failure: ProviderFailure | None = None,
+        observed_at_ms: int | None = None,
     ) -> bool:
         """Persist and surface WHY the session last failed.
 
@@ -35328,6 +35339,11 @@ class Session:
         Only the file's mtime is put back — see
         :meth:`Transcript._write_entries` for the bound on that restore.
         """
+        if observed_at_ms is None:
+            # Direct callers sample ONCE at method entry, before any remedy or
+            # evidence await. Pending flushes instead supply the earlier
+            # AgentEndEvent boundary captured above.
+            observed_at_ms = int(time.time() * 1000)
         from local_operator.incidents import classify_incident
 
         if self._disposed or not raw:
@@ -35402,7 +35418,7 @@ class Session:
                     provider=failing_provider,
                     model_id=failing_model_id,
                     auth_store=self._auth_store,
-                    observed_at_ms=int(time.time() * 1000),
+                    observed_at_ms=observed_at_ms,
                     provider_failure=provider_failure,
                 )
                 if metadata is not None:

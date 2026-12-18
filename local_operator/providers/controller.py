@@ -583,6 +583,8 @@ class ProviderController:
         *,
         login_callbacks: LoginCallbackFactory | None = None,
         usage_cache: UsageCacheStore | None = None,
+        strict_reads: bool = False,
+        strict_provider: str | None = None,
     ) -> None:
         self.auth_store = auth_store
         # The config ROOT the store-first readers resolve under. Only the path is
@@ -601,6 +603,12 @@ class ProviderController:
         # lop session on this machine: several terminals run at once, and one
         # process's refresh is every process's answer.
         self._usage_cache = usage_cache
+        #: Incident evidence opts into strict account/cache reads. Interactive
+        #: desktop/TUI callers keep their established fail-open behavior.
+        self._strict_reads = strict_reads
+        #: Strict incident reads cover ONLY the failing provider's account set;
+        #: unrelated registry rows cannot poison or satisfy this incident.
+        self._strict_provider = credential_provider_id(strict_provider) if strict_provider else None
         #: Selected account scopes captured by live catalogue reads. The
         #: first-frame path uses these plus nonsecret store metadata, never
         #: bearer decryption, token rotation or inference quota evidence.
@@ -801,6 +809,8 @@ class ProviderController:
                 extractor = extractor_factory(storage) if extractor_factory is not None else None
                 return any(c.provider == storage and extractor and extractor(c.data) for c in rows)
             except Exception:  # noqa: BLE001 - locked/inaccessible is not usable
+                if self._strict_reads:
+                    raise
                 return False
         return any(c.provider == storage for c in rows)
 
@@ -835,7 +845,8 @@ class ProviderController:
                 ):
                     return False
             except (sqlite3.Error, OSError):
-                pass
+                if self._strict_reads:
+                    raise
         if self.has_any_credential(provider):
             return True
         return bool(resolve_env_key(provider))
@@ -865,7 +876,12 @@ class ProviderController:
         failures degrade here; everything else raises and gets fixed.
         """
         try:
-            stored_rows = self.auth_store.list_credentials(provider=None)
+            read_provider = (
+                self._strict_provider
+                if self._strict_reads and self._strict_provider is not None
+                else None
+            )
+            stored_rows = self.auth_store.list_credentials(provider=read_provider)
             stored = {row.provider for row in stored_rows}
             if "meta-muse" in stored and not self.has_any_credential("meta-muse"):
                 stored.discard("meta-muse")
@@ -880,10 +896,18 @@ class ProviderController:
             raise
         except (sqlite3.Error, OSError):
             # Locked, busy, corrupt, or unreadable on disk — genuinely unknowable.
+            if self._strict_reads:
+                raise
             return None
         usable: set[str] = set()
         for definition in PROVIDER_REGISTRY:
             storage = credential_provider_id(definition.id)
+            if (
+                self._strict_reads
+                and self._strict_provider is not None
+                and storage != self._strict_provider
+            ):
+                continue
             # If the user has an active OAuth sign-in under the base provider
             # (e.g. `radient` OAuth), suppress secondary legacy API-key flavours
             # (`radient-key`) from being treated as usable alternatives.
@@ -2083,6 +2107,23 @@ class ProviderController:
         now_ms = int(time.time() * 1000)
         return max(0, now_ms - fetched_at)
 
+    def _read_usage_cache(self, cache: UsageCacheStore, key: str) -> list[UsageReport] | None:
+        """Read one cache row under the controller's fail-open/strict contract.
+
+        Strict incident evidence distinguishes an absent row from an unreadable
+        or partially undecodable payload. Existing interactive callers retain
+        the original exception-safe ``get`` behavior.
+        """
+        if self._strict_reads:
+            readable, reports = cache.read_reports_read_only(key, include_expired=True, strict=True)
+            if not readable:
+                raise RuntimeError("strict incident evidence could not read usage cache")
+            return reports
+        try:
+            return cache.get(key, include_expired=True)
+        except Exception:  # noqa: BLE001 — a bad read is an empty open
+            return None
+
     def cached_usage_reports(self, provider: str | None = None) -> list[UsageReport]:
         """The cached usage reports for ``provider`` (or all providers), any age.
 
@@ -2106,12 +2147,11 @@ class ProviderController:
                 reports.extend(self._passive_usage_reports(target))
                 continue
             if cache is None:
+                if self._strict_reads:
+                    raise RuntimeError("strict incident evidence has no usage cache")
                 continue
             key = self._usage_cache_key(target)
-            try:
-                cached = cache.get(key, include_expired=True)
-            except Exception:  # noqa: BLE001 — a bad read is an empty open
-                cached = None
+            cached = self._read_usage_cache(cache, key)
             reports.extend(self._with_preflight_readings(target, cached or [], cache))
         return reports
 
@@ -2173,13 +2213,19 @@ class ProviderController:
                 if label:
                     rows_by_label.setdefault(label, []).append(row)
         except Exception:  # noqa: BLE001 — refs are labels; the fill still runs
+            if self._strict_reads:
+                raise
             rows_by_label = {}
         merged = list(reports)
         position = {report.identity: i for i, report in enumerate(merged) if report.identity}
         for identity in dict.fromkeys(expected):
             if expected.count(identity) > 1:
+                if self._strict_reads:
+                    raise ValueError("ambiguous expected-account evidence")
                 continue
             stored = rows_by_label.get(identity, [])
+            if self._strict_reads and len(stored) != 1:
+                raise ValueError("ambiguous preflight account mapping")
             row = stored[0] if len(stored) == 1 else None
             # A row with no email or account id is labelled by its identity_key
             # here, but the preflight's accesses carry no such fallback and key
@@ -2189,10 +2235,7 @@ class ProviderController:
                 labels.append(f"cred:{row.id}")
             reading = None
             for label in dict.fromkeys(labels):
-                try:
-                    rows = cache.get(account_preflight_key(storage, label), include_expired=True)
-                except Exception:  # noqa: BLE001 — a bad read keeps the set row's answer
-                    rows = None
+                rows = self._read_usage_cache(cache, account_preflight_key(storage, label))
                 if rows and not (rows[0].identity and rows[0].identity != label):
                     reading = rows[0]
                     break
@@ -2312,14 +2355,33 @@ class ProviderController:
             try:
                 secrets = override_keys(provider)
             except Exception:  # noqa: BLE001 — overrides are optional context
+                if self._strict_reads:
+                    raise
                 secrets = ()
+            if self._strict_reads and not isinstance(secrets, (list, tuple)):
+                raise ValueError("ambiguous override-key evidence")
             if isinstance(secrets, (list, tuple)):
                 for secret in secrets:
                     parts.append(fingerprint_secret(str(secret)))
         try:
             rows = self.auth_store.list_credentials(storage)
         except Exception:  # noqa: BLE001 — an unreadable store fingerprints empty
+            if self._strict_reads:
+                raise
             rows = []
+        if self._strict_reads:
+            if not isinstance(rows, list):
+                raise ValueError("ambiguous credential-row evidence")
+            current_ids = getattr(self.auth_store, "current_credential_ids", None)
+            if not callable(current_ids):
+                raise RuntimeError("strict incident evidence lacks authoritative inventory")
+            authoritative = current_ids(storage)
+            if authoritative is None:
+                raise RuntimeError("strict incident evidence inventory is unavailable")
+            if not isinstance(authoritative, (set, frozenset)):
+                raise ValueError("ambiguous authoritative inventory evidence")
+            if {int(row.id) for row in rows} != set(authoritative):
+                raise ValueError("ambiguous credential inventory evidence")
         for row in rows:
             if getattr(row, "credential_type", None) == "oauth":
                 identity = getattr(row, "identity_key", None)
@@ -2332,7 +2394,11 @@ class ProviderController:
         try:
             env_key = resolve_env_key(storage)
         except Exception:  # noqa: BLE001
+            if self._strict_reads:
+                raise
             env_key = None
+        if self._strict_reads and env_key is not None and not isinstance(env_key, str):
+            raise ValueError("ambiguous environment-key evidence")
         if env_key:
             parts.append(fingerprint_secret(env_key))
         return fingerprint_accounts(parts)
@@ -2511,6 +2577,8 @@ class ProviderController:
             try:
                 accesses = enumerator(storage)
             except Exception:  # noqa: BLE001 — identities are labels, never fatal
+                if self._strict_reads:
+                    raise
                 return []
             identities: list[str] = []
             for access in accesses:
@@ -2529,6 +2597,8 @@ class ProviderController:
         try:
             rows = self.auth_store.list_credentials(storage)
         except Exception:  # noqa: BLE001
+            if self._strict_reads:
+                raise
             return []
         labels: list[str] = []
         for row in rows:
@@ -3411,6 +3481,8 @@ class ProviderController:
         """
         entries: list[CatalogueEntry] = []
         usable = self.usable_providers()
+        if usable is None and self._strict_reads:
+            raise RuntimeError("strict incident evidence could not read account inventory")
         # ONE config read for the whole frame, and only when a local provider is in
         # the registry at all: the endpoint resolution below reads config.yml per
         # provider when it is not handed one, and this method runs on the keystroke
@@ -3420,6 +3492,12 @@ class ProviderController:
         values: Mapping[str, Any] | None = None
         listed: list[tuple[ProviderDefinition, list[DiscoveredModel]]] = []
         for definition in _chat_providers():
+            if (
+                self._strict_reads
+                and self._strict_provider is not None
+                and credential_provider_id(definition.id) != self._strict_provider
+            ):
+                continue
             if definition.local_setup and values is None:
                 from local_operator.providers.local import config_values
 
@@ -3437,6 +3515,8 @@ class ProviderController:
                 try:
                     credential_rows = self.auth_store.list_credentials(definition.id)
                 except (sqlite3.Error, OSError):
+                    if self._strict_reads:
+                        raise
                     credential_rows = []
                 scopes = {
                     str(
@@ -3452,6 +3532,8 @@ class ProviderController:
                 if len(scopes) == 1:
                     account_scope = next(iter(scopes))
                 elif account_scope not in scopes:
+                    if self._strict_reads:
+                        raise ValueError("ambiguous catalogue account scope")
                     account_scope = None
             elif has_api_key_override:
                 # Live cascade tier 1/2 (CLI/config key) outranks OAuth. Never
@@ -3586,6 +3668,8 @@ class ProviderController:
             default_window = spec.default_context_window
             maximum_window = spec.max_context_window
         usable = self.usable_providers()
+        if usable is None and self._strict_reads:
+            raise RuntimeError("strict incident evidence could not read account inventory")
         return CatalogueEntry(
             provider=definition.id,
             model_id=model_id,

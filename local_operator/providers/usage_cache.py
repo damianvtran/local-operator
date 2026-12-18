@@ -611,14 +611,16 @@ class UsageCacheStore:
             return None
 
     def read_reports_read_only(
-        self, key: str, *, include_expired: bool = False
+        self, key: str, *, include_expired: bool = False, strict: bool = False
     ) -> tuple[bool, list[UsageReport]]:
         """``(readable, reports)`` for ``key`` on the read-only seam path.
 
         Unlike :meth:`get`, a read failure is NOT folded into an empty result:
         ``readable=False`` means the query failed or a stored payload would not
         decode, which the seam reports as UNAVAILABLE rather than as an absence
-        of data. ``(True, [])`` is a genuinely absent key.
+        of data. ``(True, [])`` is a genuinely absent key. ``strict=True`` also
+        rejects a payload when ANY account row is undecodable; the default keeps
+        the display seam's skip-bad-rows behavior for existing callers.
         """
         conn = self._connect()
         if conn is None:
@@ -641,7 +643,10 @@ class UsageCacheStore:
             return False, []
         if not isinstance(data, list):
             return False, []
-        reports = [r for r in (report_from_dict(item) for item in data) if r is not None]
+        decoded = [report_from_dict(item) for item in data]
+        if strict and any(report is None for report in decoded):
+            return False, []
+        reports = [report for report in decoded if report is not None]
         return True, reports
 
     @staticmethod

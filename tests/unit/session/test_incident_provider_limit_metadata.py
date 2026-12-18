@@ -8,6 +8,7 @@ transcript payload back; no renderer or live provider is involved.
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -26,7 +27,12 @@ from local_operator.providers.auth_store import AuthStore
 from local_operator.providers.controller import ProviderController
 from local_operator.providers.failover import ProviderError, stream_with_failover
 from local_operator.providers.usage import UsageAmount, UsageLimit, UsageReport
-from local_operator.providers.usage_cache import USAGE_REPORT_TTL_MS, UsageCacheStore
+from local_operator.providers.usage_cache import (
+    USAGE_REPORT_TTL_MS,
+    UsageCacheStore,
+    fingerprint_accounts,
+    provider_cache_key,
+)
 from local_operator.session_factory import attach_auth_dispose
 
 from .test_session import MODEL, ScriptedStream, make_session
@@ -224,12 +230,19 @@ class _Auth:
 class _BillingWalk:
     """Real failover path whose text classifier and typed kind disagree."""
 
-    def __init__(self, error: ProviderError) -> None:
+    def __init__(
+        self,
+        error: ProviderError,
+        provider: str = "deepseek",
+        model_id: str = "deepseek-chat",
+    ) -> None:
         self.error = error
+        self.provider = provider
+        self.model_id = model_id
 
     def __call__(self, request: Any, signal: Any) -> Any:
         routed = request.model_copy(
-            update={"model": ModelSpec(provider="deepseek", model_id="deepseek-chat")}
+            update={"model": ModelSpec(provider=self.provider, model_id=self.model_id)}
         )
         error = self.error
 
@@ -786,3 +799,300 @@ async def test_evidence_exception_still_journals_and_closes_the_controller(
         assert closed == [True]
     finally:
         rig.close()
+
+
+@pytest.mark.asyncio
+async def test_credential_read_fault_cannot_select_empty_account_cache_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-M1: an unreadable real account must never read the empty-account row."""
+    rig = _CachedRig(
+        tmp_path,
+        "deepseek",
+        [{"type": "api_key", "key": "synthetic-deepseek-key"}],
+    )
+    try:
+        real_key = rig.key("deepseek")
+        empty_key = provider_cache_key("deepseek", fingerprint_accounts([]))
+        assert real_key != empty_key
+        rig.writer.set(
+            real_key,
+            "deepseek",
+            [
+                _window(
+                    "deepseek",
+                    identity=None,
+                    fraction=0.25,
+                    fetched_at=NOW_MS - 1_000,
+                    resets_at_ms=NOW_MS + 3_600_000,
+                )
+            ],
+            expires_at_ms=NOW_MS + USAGE_REPORT_TTL_MS,
+        )
+        rig.writer.set(
+            empty_key,
+            "deepseek",
+            [_balance("deepseek", remaining=0.0, fetched_at=NOW_MS - 1_000)],
+            expires_at_ms=NOW_MS + USAGE_REPORT_TTL_MS,
+        )
+        model = MODEL.model_copy(update={"provider": "deepseek", "model_id": "deepseek-chat"})
+        session = make_session(tmp_path, ScriptedStream([]), model=model)
+        attach_auth_dispose(session, rig.store)
+        try:
+            await session.journal_incident(
+                "429 quota exceeded", provider="deepseek", model="deepseek-chat"
+            )
+            baseline = _incident_details(tmp_path)
+
+            def read_fault(*args: Any, **kwargs: Any) -> Any:
+                raise sqlite3.OperationalError("synthetic credential read fault")
+
+            monkeypatch.setattr(rig.store, "list_credentials", read_fault)
+            await session.journal_incident(
+                "429 quota exceeded", provider="deepseek", model="deepseek-chat"
+            )
+            faulted = _incident_details(tmp_path)
+        finally:
+            await session.dispose()
+
+        assert "provider_limit" not in baseline
+        assert "provider_limit" not in faulted
+    finally:
+        rig.close()
+
+
+@pytest.mark.asyncio
+async def test_silent_inventory_failure_cannot_use_empty_account_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An empty-looking result is not authoritative when inventory is unknown."""
+    rig = _CachedRig(
+        tmp_path,
+        "deepseek",
+        [{"type": "api_key", "key": "synthetic-deepseek-key"}],
+    )
+    try:
+        empty_key = provider_cache_key("deepseek", fingerprint_accounts([]))
+        rig.writer.set(
+            empty_key,
+            "deepseek",
+            [_balance("deepseek", remaining=0.0, fetched_at=NOW_MS - 1_000)],
+            expires_at_ms=NOW_MS + USAGE_REPORT_TTL_MS,
+        )
+        monkeypatch.setattr(rig.store, "list_credentials", lambda *args, **kwargs: [])
+        monkeypatch.setattr(rig.store, "current_credential_ids", lambda provider: None)
+        details = await _journal(
+            tmp_path,
+            "429 quota exceeded",
+            provider="deepseek",
+            model="deepseek-chat",
+            auth_store=rig.store,
+        )
+        assert "provider_limit" not in details
+    finally:
+        rig.close()
+
+
+@pytest.mark.asyncio
+async def test_post_failure_cache_commit_cannot_explain_earlier_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-M2: delayed journalling uses the AgentEndEvent observation time."""
+    clock = {"now_ms": NOW_MS}
+    monkeypatch.setattr(
+        "local_operator.session.session.time.time", lambda: clock["now_ms"] / 1000.0
+    )
+    email = "synthetic@example.invalid"
+    rig = _CachedRig(
+        tmp_path,
+        "anthropic",
+        [{"type": "oauth", "access": "synthetic", "refresh": "synthetic-r", "email": email}],
+    )
+    session: Any = None
+    try:
+        key = rig.key("anthropic")
+        reset = NOW_MS + 3_600_000
+        rig.seed(
+            "anthropic",
+            [
+                _window(
+                    "anthropic",
+                    identity=email,
+                    fraction=0.25,
+                    fetched_at=NOW_MS - 1_000,
+                    resets_at_ms=reset,
+                )
+            ],
+        )
+        error = ProviderError(429, "quota exceeded", retryable=False)
+        session = make_session(
+            tmp_path,
+            _BillingWalk(error, provider="anthropic", model_id="claude-synthetic"),
+            model=MODEL,
+        )
+        attach_auth_dispose(session, rig.store)
+
+        async def no_recovery(error: str) -> bool:
+            return False
+
+        async def commit_after_failure(error: str) -> None:
+            clock["now_ms"] = NOW_MS + 5_000
+            rig.writer.set(
+                key,
+                "anthropic",
+                [
+                    _window(
+                        "anthropic",
+                        identity=email,
+                        fraction=1.0,
+                        fetched_at=clock["now_ms"],
+                        resets_at_ms=reset,
+                    )
+                ],
+                expires_at_ms=NOW_MS + USAGE_REPORT_TTL_MS,
+            )
+            clock["now_ms"] = NOW_MS + 20_000
+
+        monkeypatch.setattr(session, "_recover_if_request_too_large", no_recovery)
+        monkeypatch.setattr(session, "_degrade_if_image_rejected", commit_after_failure)
+        await session.prompt("synthetic delayed quota failure")
+        details = _incident_details(tmp_path)
+        latest = rig.writer.get(key, include_expired=True)
+
+        assert latest is not None and latest[0].fetched_at == NOW_MS + 5_000
+        assert clock["now_ms"] == NOW_MS + 20_000
+        assert "anthropic/claude-synthetic" in details["text"]
+        assert "provider_limit" not in details
+    finally:
+        if session is not None:
+            await session.dispose()
+        rig.close()
+
+
+@pytest.mark.asyncio
+async def test_resetless_mixed_windows_omit_subscription_metadata(tmp_path: Path) -> None:
+    """R1-M3: a rolling row cannot lend a reset-less spent cap a subscription."""
+    email = "synthetic@example.invalid"
+    report = UsageReport(
+        provider="anthropic",
+        fetched_at=NOW_MS - 1_000,
+        identity=email,
+        limits=[
+            UsageLimit(
+                id="anthropic:lifetime-cap",
+                label="Lifetime cap",
+                amount=UsageAmount(used=100.0, limit=100.0, used_fraction=1.0),
+                window="lifetime",
+                resets_at_ms=None,
+                shared=True,
+            ),
+            UsageLimit(
+                id="anthropic:rolling",
+                label="5 hour",
+                amount=UsageAmount(used=25.0, limit=100.0, used_fraction=0.25),
+                window="5 hour",
+                resets_at_ms=NOW_MS + 3_600_000,
+                shared=True,
+            ),
+        ],
+    )
+    from local_operator.providers.quota_notice import evaluate_quota_notice
+
+    verdict = evaluate_quota_notice(
+        provider="anthropic",
+        model="claude-synthetic",
+        reports=[report],
+        expected_identities=[email],
+        now_ms=NOW_MS,
+    )
+    assert (verdict.state, verdict.kind, verdict.resets_at_ms) == (
+        "limit_reached",
+        "subscription",
+        None,
+    )
+
+    rig = _CachedRig(
+        tmp_path,
+        "anthropic",
+        [{"type": "oauth", "access": "synthetic", "refresh": "synthetic-r", "email": email}],
+    )
+    try:
+        rig.seed("anthropic", [report])
+        details = await _journal(
+            tmp_path,
+            "429 quota exceeded",
+            provider="anthropic",
+            model="claude-synthetic",
+            auth_store=rig.store,
+        )
+        assert "provider_limit" not in details
+    finally:
+        rig.close()
+
+
+@pytest.mark.asyncio
+async def test_unverified_radient_evidence_is_not_emitted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    facts = rr.RecoveryFacts(
+        signed_in=True, verification=rr.VerificationFacts(signup_grant="pending")
+    )
+
+    def cached_facts(provider: str, **kwargs: Any) -> rr.RecoveryFacts:
+        return facts
+
+    monkeypatch.setattr(
+        "local_operator.providers.quota_evidence.cached_radient_facts", cached_facts
+    )
+    email = "synthetic@example.invalid"
+    rig = _CachedRig(
+        tmp_path,
+        "radient",
+        [{"type": "oauth", "access": "synthetic", "refresh": "synthetic-r", "email": email}],
+    )
+    try:
+        rig.seed(
+            "radient",
+            [_balance("radient", identity=email, remaining=0.0, fetched_at=NOW_MS - 1_000)],
+        )
+        details = await _journal(
+            tmp_path,
+            "429 quota exceeded",
+            provider="radient",
+            model="auto",
+            auth_store=rig.store,
+        )
+        assert "provider_limit" not in details
+    finally:
+        rig.close()
+
+
+@pytest.mark.asyncio
+async def test_direct_journal_samples_observation_before_any_await(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = {"now_ms": NOW_MS}
+    monkeypatch.setattr(
+        "local_operator.session.session.time.time", lambda: clock["now_ms"] / 1000.0
+    )
+
+    async def delayed_remedy() -> str:
+        clock["now_ms"] = NOW_MS + 5_000
+        return ""
+
+    monkeypatch.setattr(rr, "usage_limit_recovery_line", delayed_remedy)
+    model = MODEL.model_copy(update={"provider": "radient", "model_id": "auto"})
+    session = make_session(tmp_path, ScriptedStream([]), model=model)
+    try:
+        await session.journal_incident(
+            "out of credits (HTTP 402): insufficient credits",
+            provider="radient",
+            model="auto",
+        )
+        details = _incident_details(tmp_path)
+    finally:
+        await session.dispose()
+
+    assert clock["now_ms"] == NOW_MS + 5_000
+    assert details["provider_limit"]["observed_at_ms"] == NOW_MS
+    assert details["provider_limit"]["evidence_at_ms"] == NOW_MS
