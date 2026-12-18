@@ -118,6 +118,11 @@ logger = logging.getLogger("local_operator.model.configure")
 #: returns to the primary so a later expiry in the same session re-announces.
 SIGN_IN_REQUIRED_TOKEN = "auth:sign-in-required"
 
+#: Quota-latch token PREFIX of the per-credential "1 of N sign-ins is signed
+#: out" notice (``SessionStreamFn._announce_partial_sign_out``); the row id
+#: follows it, and the token is dropped once that row is no longer dead.
+PARTIAL_SIGN_OUT_TOKEN = "auth-partial:"
+
 if TYPE_CHECKING:
     # Import-time cost only for type checkers: the listing clients pull in the
     # whole requests/provider surface, and this module is on the CLI startup
@@ -5003,6 +5008,10 @@ class SessionStreamFn:
         # message-boundary flag also gates effort CLASSIFICATION, and a hub
         # nudge must not re-grade the turn. See :meth:`request_reprobe`.
         self._reprobe_pending = False
+        # Wall-clock ms of the last primary re-check while pinned (a boundary
+        # preflight or a mid-turn re-probe); the interval in
+        # ``_arm_midturn_reprobe`` counts from the later of this and the pin.
+        self._last_reprobe_ms = 0
         self._primary_selector: str | None = None
         self._usage_checked_selector: str | None = None
         self._usage_checked_at = 0.0
@@ -5980,6 +5989,38 @@ class SessionStreamFn:
             self.withdraw_fallback()
         self._reprobe_pending = True
 
+    def _arm_midturn_reprobe(self, now_ms: int | None = None) -> bool:
+        """Arm a re-probe when a fallback has been pinned for a full interval.
+
+        Why: ``begin_message`` is the only boundary that re-checks the
+        primary, and a run that answers job results, peer messages and wakes
+        inside one turn (or a subagent, whose task is one message) never meets
+        another. The 2026-12-17 incident rode DeepSeek for ~15 h of one turn
+        past the primary's reset. Called between requests only, so a route
+        still never changes mid-stream. The interval is the existing
+        ``FALLBACK_FAILURE_COOLDOWN_MS``: one primary round trip per 5 min on a
+        transport pin, which still also honours ``primary_retry_due()`` inside
+        ``preflight_usage``.
+        """
+        from local_operator.providers.failover import FALLBACK_FAILURE_COOLDOWN_MS
+
+        state = self._route_state
+        if state.active is None:
+            return False
+        now = int(time.time() * 1000) if now_ms is None else now_ms
+        since = max(state.activated_at_ms, self._last_reprobe_ms)
+        if now - since < FALLBACK_FAILURE_COOLDOWN_MS:
+            return False
+        logger.info(
+            "fallback %s pinned %ds: re-probing primary %s mid-turn",
+            state.active.selector,
+            (now - state.activated_at_ms) // 1000,
+            self._primary_selector,
+        )
+        self._last_reprobe_ms = now
+        self._reprobe_pending = True
+        return True
+
     @property
     def route_quota_pinned(self) -> bool:
         """Whether the active fallback was pinned on a QUOTA verdict."""
@@ -6552,6 +6593,9 @@ class SessionStreamFn:
         # dead-grant verdict itself and dedupes on its latch token, so a live
         # primary stays silent and a multi-hop walk still speaks once.
         await self._announce_sign_in_required()
+        # A PARTIAL sign-out is the remedy the all-dead notice above skips: a
+        # signed-out sibling may hold exactly the quota this fallback replaces.
+        await self._announce_partial_sign_out()
 
     async def _announce_sign_in_required(self) -> None:
         """Tell the user ONCE, in their language, that the primary needs a sign-in.
@@ -6593,6 +6637,72 @@ class SessionStreamFn:
             await self._announce_quota_change(primary, SIGN_IN_REQUIRED_TOKEN, text)
         except Exception as exc:  # noqa: BLE001 - a notice must never fail the turn
             logger.debug("sign-in notice failed (%s)", type(exc).__name__)
+
+    async def _announce_partial_sign_out(self) -> None:
+        """Tell the operator ONCE per credential that one of several logins is signed out.
+
+        :meth:`_announce_sign_in_required` speaks only when EVERY row is dead,
+        so a dead second account beside a live (or exhausted) one was simply
+        skipped -- the 2026-12-17 incident, where that account held most of
+        the week's quota while sessions sat on a fallback. Latched per
+        credential on ``auth-partial:<id>``; a token whose row is no longer
+        dead (it was signed in again) is dropped here, so a later sign-out of
+        the same row announces again. The identity goes through the shared
+        display mask (``d***@example.com``), never raw.
+        """
+        primary = self._primary_selector
+        if not primary:
+            return
+        provider = primary.split("/", 1)[0]
+        try:
+            from local_operator.i18n.keys import wire_providers_reauth
+            from local_operator.i18n.messages import render
+            from local_operator.i18n.resolve import resolve_language
+            from local_operator.network.credentials.offers import mask_label
+            from local_operator.providers.auth_store import credential_identity
+            from local_operator.providers.failover import dead_grant_rows
+            from local_operator.providers.login_catalog import picker_label
+
+            dead, total = await asyncio.to_thread(
+                dead_grant_rows, self._auth_store, self._storage_provider(provider)
+            )
+            dead_tokens = {f"{PARTIAL_SIGN_OUT_TOKEN}{row.id}" for row in dead}
+            announced = self._last_quota_state.get(primary)
+            if announced is not None:
+                for token in [
+                    t
+                    for t in announced
+                    if t.startswith(PARTIAL_SIGN_OUT_TOKEN) and t not in dead_tokens
+                ]:
+                    announced.discard(token)
+            if not dead or len(dead) >= total:
+                # None dead, or ALL dead: the whole-provider sign-in notice
+                # owns that case and names the same remedy.
+                return
+            label = picker_label(provider, provider)
+            for row in dead:
+                identity = mask_label(credential_identity(row) or "") or f"#{row.id}"
+                message = wire_providers_reauth.partial_sign_out(
+                    total=str(total), label=label, identity=identity, provider=provider
+                )
+                text = render(message.code, dict(message.params), locale=resolve_language())
+                await self._announce_quota_change(
+                    primary, f"{PARTIAL_SIGN_OUT_TOKEN}{row.id}", text
+                )
+        except Exception as exc:  # noqa: BLE001 - a notice must never fail the turn
+            logger.debug("partial sign-out notice failed (%s)", type(exc).__name__)
+
+    def _log_pin_kept(self, branch: str) -> None:
+        """Name the preflight branch that left a fallback pinned.
+
+        These returns were silent, so "why did it not come back" could not be
+        answered from runtime.log. Only while a fallback is active: on the
+        primary these branches are routine.
+        """
+        active = self._route_state.active
+        if active is None:
+            return
+        logger.info("fallback %s kept for %s: %s", active.selector, self._primary_selector, branch)
 
     async def _on_route_settle(self, target: Any, reason: str) -> None:
         """Forward the effective-route edge (fallback pinned / primary back)."""
@@ -7141,6 +7251,10 @@ class SessionStreamFn:
             self._message_boundary_pending = False
         if recheck_due:
             self._quota_recheck_for = None
+        if self._route_state.active is not None:
+            # A boundary re-check counts as the interval's probe, so a chatty
+            # session is not re-probed twice (boundary + mid-turn) per window.
+            self._last_reprobe_ms = int(time.time() * 1000)
 
         retry = RetrySettings.from_settings(self._settings)
         # Bypassing the TTL memo and ``primary_retry_at_ms`` cooldown on a
@@ -7178,6 +7292,7 @@ class SessionStreamFn:
             # the primary's window reopening. Transport pins — and quota pins
             # when usage-aware fallback is off — keep the cooldown because
             # recovery is not observable without retrying the primary.
+            self._log_pin_kept("primary retry cooldown not yet due")
             return
         if not retry.usage_aware_fallback:
             if self._route_state.active is not None:
@@ -7235,11 +7350,24 @@ class SessionStreamFn:
                 access = await self._auth_store.get_oauth_access(
                     model.provider, self._session_id, model_id=model.model_id
                 )
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 - preflight fails open
+                self._log_pin_kept(f"credential lookup failed ({type(exc).__name__})")
                 return
             if access is None:
                 storage = self._storage_provider(model.provider)
                 rows = self._auth_store.list_credentials(storage)
+                # A signed-out (dead-grant) row can never serve and is not
+                # "blocked", so letting it into the all-blocked test below made
+                # one logged-out sibling veto the recovery of every live row: the
+                # pin then stayed with no probe and no notice. Judge recovery
+                # over the LIVE rows, and tell the operator about the dead one.
+                is_dead = getattr(self._auth_store, "grant_is_dead", None)
+                dead_ids = (
+                    {row.id for row in rows if is_dead(row.id)} if callable(is_dead) else set()
+                )
+                if dead_ids:
+                    await self._announce_partial_sign_out()
+                rows = [row for row in rows if row.id not in dead_ids]
                 if rows and all(
                     self._auth_store.is_blocked_for_model(row.id, storage, model.model_id)
                     for row in rows
@@ -7300,6 +7428,11 @@ class SessionStreamFn:
                             )
                 else:
                     self._route_state.cancel_primary_probe()
+                    self._log_pin_kept(
+                        "no live credential"
+                        if not rows
+                        else "no credential resolved while some row is unblocked"
+                    )
                 return
             if access.kind != "oauth" or access.credential_id in attempted_ids:
                 return
@@ -7324,6 +7457,7 @@ class SessionStreamFn:
                 credential_id=access.credential_id,
             )
             if report is None:
+                self._log_pin_kept("usage report unavailable")
                 return
             health = usage_health(
                 report,
@@ -7344,6 +7478,7 @@ class SessionStreamFn:
                 # Fail-open, indeterminate: NOT a transition. Leave the latch as
                 # it stands so an unreadable probe between two low readings does
                 # not reset the dedup and let the next low reading re-announce.
+                self._log_pin_kept("usage health unknown")
                 return
 
             shared_remaining, tier_binding = shared_tier_saturation(
@@ -8586,6 +8721,7 @@ class SessionStreamFn:
             )
             self._note_cache_prefix(request)
         if request.purpose == "turn" and not request.same_route_retry:
+            self._arm_midturn_reprobe()
             await self.preflight_usage(request.model)
         current_credential_id = (
             self._auth_store.session_credential_id(request.model.provider, self._session_id)

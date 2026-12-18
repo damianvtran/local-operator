@@ -18,5 +18,10 @@
     "role": "status word in a table column",
     "tone": "terse",
     "note": "As status_sign_in_required, caused by a Google Workspace session-length policy. 'Workspace' is the product name Google Workspace."
+  },
+  "wire.providers.reauth.partial_sign_out": {
+    "role": "warning sentence",
+    "tone": "plain, calm, actionable",
+    "note": "Shown once per signed-out account when a provider has several stored sign-ins and one of them was refused for good while another still works. {total} is the number of stored sign-ins for that provider (always 2 or more); {label} is the provider's product name (e.g. 'Anthropic'); {identity} is a masked account label such as 'd***@example.com' and stays verbatim; {provider} is the provider id used in commands. '/login {provider}' and 'lop login {provider}' are commands: keep them verbatim."
   }
 }

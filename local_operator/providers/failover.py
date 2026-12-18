@@ -3903,8 +3903,11 @@ class FailoverRouteState:
     """Session-sticky fallback route with a primary-probe cooldown.
 
     A successful fallback stays active for later model calls in the same user
-    message. At later message boundaries, quota-aware preflight may return to
-    the primary only after ``primary_retry_at_ms``. Without that suppression a
+    message until ``FALLBACK_FAILURE_COOLDOWN_MS`` has passed since the pin or
+    the last re-probe; then the next turn request re-probes the primary (never
+    mid-stream). At message boundaries, and at those mid-turn re-probes,
+    quota-aware preflight may return to the primary only after
+    ``primary_retry_at_ms``. Without that suppression a
     healthy quota endpoint would make a transport-broken primary consume the
     full prompt once per user message before failing over again.
     """
@@ -3930,6 +3933,12 @@ class FailoverRouteState:
     #: primary still fails (clock skew, stale usage cache, 429, or 5xx).
     primary_probe_pending: bool = False
     primary_probe_reason: str = "primary model recovered"
+    #: Wall-clock ms the CURRENT pin was placed (0 when on the primary). The
+    #: mid-turn re-probe (``SessionStreamFn._arm_midturn_reprobe``) measures
+    #: its interval from here, so a run that never meets a message boundary
+    #: (a long ``wait``, a subagent's single task) still re-checks the primary
+    #: once per interval instead of riding the fallback to the end of the run.
+    activated_at_ms: int = 0
     #: The selector a CHILD was launched on when the launch resolved an
     #: explicit model (a role tier, or a resumed child's recorded tier) —
     #: ``None`` on every parent session and every inherit-child, which is the
@@ -4082,6 +4091,7 @@ class FailoverRouteState:
             )
         self.quota_pinned = quota
         self.active = target
+        self.activated_at_ms = int(time.time() * 1000)
         if self.on_change is not None:
             result = self.on_change(target, reason)
             if inspect.isawaitable(result):
@@ -4129,6 +4139,7 @@ class FailoverRouteState:
         self.active = None
         self.primary_retry_at_ms = 0
         self.quota_pinned = False
+        self.activated_at_ms = 0
         self.cancel_primary_probe()
 
     async def clear_settled(self, reason: str) -> None:
@@ -7715,6 +7726,28 @@ def dead_grant_reason(auth: Any, provider: str) -> tuple[bool, str | None]:
     except Exception:  # noqa: BLE001 - diagnosis must never mask the real failure
         return False, None
     return True, (reasons.pop() if len(reasons) == 1 else None)
+
+
+def dead_grant_rows(auth: Any, provider: str) -> tuple[list[Any], int]:
+    """``(dead_rows, enabled_count)``: the signed-out OAuth rows of ``provider``.
+
+    The PARTIAL counterpart of :func:`dead_grant_reason`, which answers only
+    when every row is dead. One signed-out account beside a live one is
+    silent there by design (the provider can still serve), yet it is exactly
+    the remedy an operator needs when the live account runs out: on
+    2026-12-17 a logged-out second Anthropic account with 71% of its week left
+    went unnoticed while sessions ran on a fallback for hours. Same duck typing
+    and same fail-quiet contract: any error answers "none dead".
+    """
+    is_dead = getattr(auth, "grant_is_dead", None)
+    if not callable(is_dead) or not isinstance(auth, CredentialLister):
+        return [], 0
+    try:
+        rows = [row for row in auth.list_credentials(provider) if row.disabled_cause is None]
+        dead = [row for row in rows if row.credential_type == "oauth" and is_dead(row.id)]
+    except Exception:  # noqa: BLE001 - diagnosis must never mask the real failure
+        return [], 0
+    return dead, len(rows)
 
 
 def sign_in_required_text(
