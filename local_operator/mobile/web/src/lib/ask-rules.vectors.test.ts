@@ -1,8 +1,10 @@
 // The ask rules, run against the SAME cases as the phone app.
 //
-// `ask-rules.vectors.json` is vendored byte-for-byte from
-// local-operator-mobile `fixtures/relay/synthetic/ask-rules.vectors.json` (pinned
-// by sha256 in `parity-sources.json`, which `pnpm check` verifies). A framework-
+// `ask-rules.vectors.json` is vendored byte-for-byte from the CANONICAL copy:
+// damianvtran/local-operator-mobile `fixtures/relay/synthetic/ask-rules.vectors.json`
+// at f28b19bbc87e62d51f4b999250d10def77964ac4 (PR #528; unchanged through #529,
+// cbe0bdde). Pinned by sha256 in `parity-sources.json`, which `pnpm check` verifies.
+// Change a rule in the app first, then re-vendor and re-pin; never edit this copy. A framework-
 // free runner: read a case, call the named function, compare. A failure here is a
 // DIVERGENCE from the app, never a reason to edit the vectors in this repo.
 import { createHash } from "node:crypto";
