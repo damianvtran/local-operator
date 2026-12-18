@@ -6655,13 +6655,13 @@ class SessionStreamFn:
             return
         provider = primary.split("/", 1)[0]
         try:
-            from local_operator.i18n.keys import wire_providers_reauth
-            from local_operator.i18n.messages import render
             from local_operator.i18n.resolve import resolve_language
             from local_operator.network.credentials.offers import mask_label
             from local_operator.providers.auth_store import credential_identity
-            from local_operator.providers.failover import dead_grant_rows
-            from local_operator.providers.login_catalog import picker_label
+            from local_operator.providers.failover import (
+                dead_grant_rows,
+                partial_sign_out_text,
+            )
 
             dead, total = await asyncio.to_thread(
                 dead_grant_rows, self._auth_store, self._storage_provider(provider)
@@ -6679,13 +6679,9 @@ class SessionStreamFn:
                 # None dead, or ALL dead: the whole-provider sign-in notice
                 # owns that case and names the same remedy.
                 return
-            label = picker_label(provider, provider)
             for row in dead:
                 identity = mask_label(credential_identity(row) or "") or f"#{row.id}"
-                message = wire_providers_reauth.partial_sign_out(
-                    total=str(total), label=label, identity=identity, provider=provider
-                )
-                text = render(message.code, dict(message.params), locale=resolve_language())
+                text = partial_sign_out_text(provider, total, identity, locale=resolve_language())
                 await self._announce_quota_change(
                     primary, f"{PARTIAL_SIGN_OUT_TOKEN}{row.id}", text
                 )

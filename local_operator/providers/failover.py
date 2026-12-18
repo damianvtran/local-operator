@@ -7750,6 +7750,27 @@ def dead_grant_rows(auth: Any, provider: str) -> tuple[list[Any], int]:
     return dead, len(rows)
 
 
+def partial_sign_out_text(provider: str, total: int, identity: str, *, locale: str) -> str:
+    """The keyed "1 of N sign-ins is signed out" sentence, rendered in ``locale``.
+
+    Rendered HERE, beside :func:`sign_in_required_text`, for the same reason:
+    the ``wire.providers.reauth`` namespace is deferred from the eager client
+    bundle, so only finished text may leave this module. ``identity`` must
+    already be display-masked by the caller.
+    """
+    from local_operator.i18n.keys import wire_providers_reauth
+    from local_operator.i18n.messages import render
+    from local_operator.providers.login_catalog import picker_label
+
+    message = wire_providers_reauth.partial_sign_out(
+        total=str(total),
+        label=picker_label(provider, provider),
+        identity=identity,
+        provider=provider,
+    )
+    return render(message.code, dict(message.params), locale=locale)
+
+
 def sign_in_required_text(
     provider: str, reason: str | None, *, locale: str, display: bool = False
 ) -> str:
