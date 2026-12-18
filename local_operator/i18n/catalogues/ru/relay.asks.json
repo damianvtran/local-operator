@@ -99,5 +99,15 @@
   "relay.asks.chip.withdrawn": "отозван",
   "relay.asks.chip.expired": "устарел",
   "relay.asks.chip.label": "Вопрос {id}, {state}: {question}. Активируйте, чтобы показать.",
-  "relay.asks.chip.label_bare": "Вопрос {id}, {state}. Активируйте, чтобы показать."
+  "relay.asks.chip.label_bare": "Вопрос {id}, {state}. Активируйте, чтобы показать.",
+  "relay.asks.arrival.one": "Новый вопрос от {name}",
+  "relay.asks.arrival.one_unnamed": "Новый вопрос",
+  "relay.asks.arrival.many_same": "{count, plural, one {# новый вопрос от {name}} few {# новых вопроса от {name}} many {# новых вопросов от {name}} other {# нового вопроса от {name}}}",
+  "relay.asks.arrival.many_mixed": "{count, plural, one {# новый вопрос} few {# новых вопроса} many {# новых вопросов} other {# нового вопроса}}",
+  "relay.asks.arrival.urgent": "Срочно",
+  "relay.asks.arrival.answer": "Ответить",
+  "relay.asks.arrival.close": "Закрыть",
+  "relay.asks.arrival.announce": "{title}. {question}",
+  "relay.asks.dock.out_of_date": "может быть неактуально",
+  "relay.asks.bell.waiting": "Входящие, {count, plural, one {# вопрос ждёт} few {# вопроса ждут} many {# вопросов ждут} other {# вопроса ждут}}"
 }

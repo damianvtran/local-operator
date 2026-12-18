@@ -99,5 +99,15 @@
   "relay.asks.chip.withdrawn": "đã rút lại",
   "relay.asks.chip.expired": "đã hết hạn",
   "relay.asks.chip.label": "Câu hỏi {id}, {state}: {question}. Kích hoạt để xem.",
-  "relay.asks.chip.label_bare": "Câu hỏi {id}, {state}. Kích hoạt để xem."
+  "relay.asks.chip.label_bare": "Câu hỏi {id}, {state}. Kích hoạt để xem.",
+  "relay.asks.arrival.one": "Câu hỏi mới từ {name}",
+  "relay.asks.arrival.one_unnamed": "Câu hỏi mới",
+  "relay.asks.arrival.many_same": "{count, plural, other {# câu hỏi mới từ {name}}}",
+  "relay.asks.arrival.many_mixed": "{count, plural, other {# câu hỏi mới}}",
+  "relay.asks.arrival.urgent": "Khẩn cấp",
+  "relay.asks.arrival.answer": "Trả lời",
+  "relay.asks.arrival.close": "Đóng",
+  "relay.asks.arrival.announce": "{title}. {question}",
+  "relay.asks.dock.out_of_date": "có thể đã cũ",
+  "relay.asks.bell.waiting": "Hộp thư, {count, plural, other {# câu hỏi đang chờ}}"
 }

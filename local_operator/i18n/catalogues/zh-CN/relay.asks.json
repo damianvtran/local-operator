@@ -99,5 +99,15 @@
   "relay.asks.chip.withdrawn": "已撤回",
   "relay.asks.chip.expired": "已过期",
   "relay.asks.chip.label": "问题 {id}，{state}：{question}。激活以显示。",
-  "relay.asks.chip.label_bare": "问题 {id}，{state}。激活以显示。"
+  "relay.asks.chip.label_bare": "问题 {id}，{state}。激活以显示。",
+  "relay.asks.arrival.one": "来自 {name} 的新问题",
+  "relay.asks.arrival.one_unnamed": "新问题",
+  "relay.asks.arrival.many_same": "{count, plural, other {来自 {name} 的 # 个新问题}}",
+  "relay.asks.arrival.many_mixed": "{count, plural, other {# 个新问题}}",
+  "relay.asks.arrival.urgent": "紧急",
+  "relay.asks.arrival.answer": "回答",
+  "relay.asks.arrival.close": "关闭",
+  "relay.asks.arrival.announce": "{title}。{question}",
+  "relay.asks.dock.out_of_date": "可能不是最新的",
+  "relay.asks.bell.waiting": "收件箱，{count, plural, other {# 个问题等待回答}}"
 }
