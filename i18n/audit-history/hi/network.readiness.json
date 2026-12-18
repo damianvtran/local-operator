@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "network.readiness",
-  "history_sha256": "479d0ba2443b2b3212b4124cc54930f2195c9e4649c4cf85c787318d75a14ec6",
+  "history_sha256": "299eaeaecbce19ccbad299dc7eee85fa2f1a22c5ea23b1ba0bcd37433dedb5d3",
   "entries": [
     {
       "locale": "hi",
@@ -75,6 +75,27 @@
       },
       "status": "passed",
       "note": "Independent audit, 8 new keys: PASS 0 findings. Hedges (पुरानी हो सकती है, समय दर्ज नहीं, नहीं जाँचा गया) kept; आप imperative; क्रेडेंशियल्स/सिंक consistent; command and placeholders byte-identical; references_present unchanged."
+    },
+    {
+      "locale": "hi",
+      "namespace": "network.readiness",
+      "source_sha256": "30fb768db0b1c8e75e3df94f3243bf55c5086fe980ebf355c07ecf19c17c6019",
+      "translation_sha256": "b45616d4f4b7dc3a7dc9ba20c5488c4f2c84dfce45adabbdbab1e86f05ddcf3b",
+      "context_sha256": "529dcac31a296788d6e8d33e9e3010ce23c9a33da4c1b69dc8e6ad70137048d5",
+      "translator": {
+        "agent": "i18n-translator (lopdev)",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-18",
+        "run_id": "035694b25747"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt (direct LLM reasoning, no MT service) for branch fix/readiness-mcp-ref-evidence @ a34ec2afc0: 3 new mismatched-network MCP readiness keys (mcp.ref_other_network_remedy, ref_refused_other_network, ref_refused_other_network_undated); the 8 earlier per-reference keys unchanged. Placeholders kept in en first-appearance order; `lop network mcp credentials --repair` byte-identical; {when} (English clock/age phrase) left untranslated; 'may be out of date' and 'not recorded' hedges kept; remedy stays definite that neither --repair nor a re-share can retry it in this version and a network-targeted sync is required; no retry advice added. network.readiness must not ship for this locale until an independent i18n-auditor appends a passed receipt against this source hash."
     }
   ]
 }
