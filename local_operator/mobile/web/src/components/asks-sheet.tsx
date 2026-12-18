@@ -130,8 +130,11 @@ const RECEIPT_KEY = {
 /** The body's own padding (`p-3`), so "scroll to the card" lands the card where
     it sits at rest instead of flush against the sheet's header. */
 const BODY_PAD_PX = 12;
-/** The queue panel's height, as a share of the column (the sheet's own cap is 0.85). */
+/** The queue panel's MINIMUM height, as a share of the column (the sheet's own cap, 0.85, stays
+ *  the ceiling, so a short column grows the panel instead of spilling its footer). */
 const QUEUE_PANEL_FRACTION = 0.74;
+/** How long before the one retry of a read that did not list an ask a cue announced. */
+const GHOST_RETRY_MS = 1500;
 
 /** The start of an ask's first question, one line of it, for a collapsed row. */
 function questionStart(row: PendingAsk): string {
@@ -214,6 +217,12 @@ export function AsksSheet({
 	const ownProjection = useProjection(currentSessionId).projection;
 	const rowsSignature = askRowsSignature(crossConversation ? undefined : ownProjection?.asks);
 
+	/** The asks the sheet is announcing as new, and how many reads in a row have not listed them. */
+	const arrivedRef = useRef<string[]>([]);
+	const misses = useRef(new Map<string, number>());
+	const retryTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+	const loadRef = useRef<() => Promise<void>>(async () => {});
+
 	const load = useCallback(async () => {
 		/* THE READ IS BOUNDED (U6). `AbortSignal.timeout` is the platform's own
 		   answer and needs no bookkeeping of its own; where the engine lacks it
@@ -226,6 +235,26 @@ export function AsksSheet({
 		try {
 			const answer = await getAsks(signal);
 			setRows(Array.isArray(answer.asks) ? answer.asks : []);
+			/* A CUE'S ASK THAT TWO READS IN A ROW DO NOT LIST IS A GHOST (withdrawn before
+			   it was ever shown): acknowledge it, or the strip and the caught-up close
+			   would wait on a Show that has nothing to show. One retry, because the cue can
+			   outrun the aggregate. */
+			const listed = new Set((Array.isArray(answer.asks) ? answer.asks : []).map((row) => row.ask_id));
+			let retry = false;
+			for (const id of arrivedRef.current) {
+				if (listed.has(id)) {
+					misses.current.delete(id);
+					continue;
+				}
+				const count = (misses.current.get(id) ?? 0) + 1;
+				misses.current.set(id, count);
+				if (count >= 2) acknowledgeAskArrivals([id]);
+				else retry = true;
+			}
+			if (retry) {
+				if (retryTimer.current !== undefined) clearTimeout(retryTimer.current);
+				retryTimer.current = setTimeout(() => void loadRef.current(), GHOST_RETRY_MS);
+			}
 			setReadOk(true);
 			setError("");
 			/* The transcript's chips read the same list for the one state no live
@@ -247,6 +276,9 @@ export function AsksSheet({
 		}
 	}, []);
 
+	loadRef.current = load;
+	useEffect(() => () => clearTimeout(retryTimer.current), []);
+
 	/* A NEW OPENING RE-READS, and so does a changed population (a new ask, or
 	   one settled on another surface, lapsed ones included). ONE effect for all
 	   triggers: two effects keyed on `open` would each fire on the opening
@@ -267,6 +299,9 @@ export function AsksSheet({
 			setReadNow(false);
 			setReadOk(false);
 			setTall(false);
+			keptAfterLine.current = null;
+			misses.current.clear();
+			clearTimeout(retryTimer.current);
 			return;
 		}
 		if (!wasOpen.current) {
@@ -621,6 +656,8 @@ export function AsksSheet({
 
 	/* "Sent" is only the word for a count of answers: once the sitting has declined
 	   or dismissed anything the line is the neutral "Done". */
+	/* The last line said in a queue, so its room can be kept when it lapses. */
+	const keptAfterLine = useRef<string | null>(null);
 	const afterLine =
 		after === null
 			? null
@@ -631,6 +668,8 @@ export function AsksSheet({
 					: after.phase === "next"
 						? messageRuntime.t("relay.asks.queue.sent_next", { done: String(after.done), total: String(after.total), id: after.next })
 						: messageRuntime.t("relay.asks.queue.sent", { done: String(after.done), total: String(after.total) });
+
+	if (afterLine !== null) keptAfterLine.current = afterLine;
 
 	/* ---- questions that arrive while the sheet is open ---- */
 
@@ -668,11 +707,14 @@ export function AsksSheet({
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [unknownNew]);
 
+	arrivedRef.current = newIds;
 	const holdClose = newIds.length > 0;
-	/* Latched when the sheet becomes a queue (two asks, a send under way, an arrival). */
+	/* Latched when the sheet becomes a queue (two asks or an arrival). NOT on `after`: a
+	   lone ask also says "Sent", and fixing a lone ask's panel then grew it by a third
+	   under the reader (it holds its own height instead, `holdHeight`). */
 	useLayoutEffect(() => {
-		if (open && !tall && shownView === "step" && (shownRows.length >= 2 || after !== null || newIds.length > 0)) setTall(true);
-	}, [open, tall, shownView, shownRows.length, after, newIds.length]);
+		if (open && !tall && shownView === "step" && (shownRows.length >= 2 || newIds.length > 0)) setTall(true);
+	}, [open, tall, shownView, shownRows.length, newIds.length]);
 	/* "All caught up": the sheet closes itself `CAUGHT_UP_CLOSE_MS` later, unless the
 	   reader asked for less motion (then it stays, announced) or a question arrived
 	   meanwhile (then the line goes and the queue is shown). A new ask whose row the
@@ -970,7 +1012,20 @@ export function AsksSheet({
 	const headerDetail = (
 			<div className="flex flex-col">
 				<div role="status" data-testid="ask-sheet-after-live" className="empty:hidden">
-				{afterLine === null ? null : (
+				{afterLine === null ? (
+					/* THE LINE'S ROOM STAYS once a queue has shown it: when "Next: a-xxxx" lapses,
+					   removing the row moved the open card up ~45 px under a reader about to tap it. */
+					tall && keptAfterLine.current !== null ? (
+						<div
+							aria-hidden
+							data-testid="ask-sheet-after-slot"
+							className="invisible mx-3 mb-2 flex items-center gap-x-2 rounded-md border border-transparent px-3 py-2"
+						>
+							<span className="text-body-sm font-medium">✓</span>
+							<span className="min-w-0 flex-1 text-start text-body-sm">{keptAfterLine.current}</span>
+						</div>
+					) : null
+				) : (
 					<div
 						data-testid="ask-sheet-after"
 						className="mx-3 mb-2 flex items-center gap-x-2 rounded-md border border-success-border bg-success-wash px-3 py-2"
@@ -1041,6 +1096,7 @@ export function AsksSheet({
 			/* A QUEUE'S PANEL DOES NOT RESIZE: the card keeps its place when a strip rides in
 			   or the Sent hold swaps the footer. */
 			fixedHeight={tall ? QUEUE_PANEL_FRACTION : undefined}
+			holdHeight={!tall && after !== null}
 			/* THE ANSWERING CONTROLS ARE PINNED, outside the scroller: content may
 			   scroll, the control that answers the card may not. The bar is empty (and
 			   collapsed) unless the open ask has something to answer with.

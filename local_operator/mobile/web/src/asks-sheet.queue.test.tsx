@@ -375,15 +375,17 @@ describe("the panel does not resize under the open card", () => {
 	beforeEach(() => document.documentElement.style.setProperty("--lo-vvh", "800px"));
 	afterEach(() => document.documentElement.style.removeProperty("--lo-vvh"));
 
-	it("keeps one fixed height across an arrival and the Sent hold", async () => {
+	it("keeps one height across an arrival and the Sent hold", async () => {
 		render(sheet());
 		await screen.findByTestId("ask-card");
 		const fixed = height();
-		/* Unfixed, the panel is auto-height: a strip in the footer would grow it upward. */
 		const [floor, cap] = fixed.split("|");
 		expect(floor).toContain("800px");
 		expect(floor).toContain("0.74");
-		expect(cap).toBe(floor);
+		/* A FLOOR, not an exact height: at a short column (landscape, keyboard up) the chrome is
+		   taller than 0.74 of it, and a cap equal to the floor spilled the footer out of the panel
+		   (390x390: Decline and Dismiss clipped). The ceiling stays the sheet's 0.85. */
+		expect(cap).toContain("0.85");
 		reads.mockResolvedValue({ asks: [ask("a-1"), ask("a-2"), ask("a-3")] });
 		act(() => noteAskArrivals([{ askId: "a-3", sessionId: "mine" }]));
 		await screen.findByTestId("ask-sheet-arrived");
@@ -396,12 +398,73 @@ describe("the panel does not resize under the open card", () => {
 		expect(height()).toBe(fixed);
 	});
 
-	it("is not fixed for a lone question (nothing to step to)", async () => {
+	it("holds a lone question's own height through the Sent hold, and is not fixed to the queue's", async () => {
 		reads.mockResolvedValue({ asks: [ask("a-1")] });
+		/* happy-dom lays nothing out: stand in for the browser's measurement of the resting panel. */
+		const measure = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+			const h = this.classList.contains("lo-sheet-panel") ? 480 : 0;
+			return { height: h, width: 0, top: 0, left: 0, right: 0, bottom: h, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+		});
+		try {
+			render(sheet());
+			await screen.findByTestId("ask-card");
+			expect(height()).not.toContain("0.74");
+			expect(getComputedStyle(panel()).maxHeight).toContain("0.85");
+			expect(getComputedStyle(panel()).minHeight).toBe("");
+			type("yes");
+			vi.useFakeTimers({ shouldAdvanceTime: true });
+			send();
+			await screen.findByTestId("ask-sheet-after");
+			/* The Sent line goes in and the footer goes out; the panel keeps the 480 px it had
+			   (it used to jump to the queue's 0.74 here: +144 px, then 300 px of white). */
+			expect(getComputedStyle(panel()).minHeight).toBe("480px");
+			expect(height()).not.toContain("0.74");
+		} finally {
+			measure.mockRestore();
+		}
+	});
+
+	it("keeps the Sent / Next line's room when the line lapses, so the card does not jump up under a tap", async () => {
+		vi.useFakeTimers({ shouldAdvanceTime: true });
 		render(sheet());
 		await screen.findByTestId("ask-card");
-		expect(height()).not.toContain("0.74");
-		expect(getComputedStyle(panel()).maxHeight).toContain("0.85");
+		expect(screen.queryByTestId("ask-sheet-after-slot")).toBeNull();
+		type("yes");
+		send();
+		await screen.findByTestId("ask-sheet-after");
+		await act(async () => { vi.advanceTimersByTime(1300); });
+		expect(screen.getByTestId("ask-sheet-after").textContent).toContain("Next: a-2");
+		const before = screen.getByTestId("ask-sheet-after").textContent;
+		await act(async () => { vi.advanceTimersByTime(4100); });
+		expect(screen.queryByTestId("ask-sheet-after")).toBeNull();
+		const slot = screen.getByTestId("ask-sheet-after-slot");
+		/* Same box, invisible and off the accessibility tree: nothing is announced and nothing moves. */
+		expect(slot.textContent).toContain("Next: a-2");
+		expect(before).toContain("Next: a-2");
+		expect(slot.getAttribute("aria-hidden")).toBe("true");
+		expect(slot.className).toContain("invisible");
+	});
+});
+
+describe("an arrival no read ever lists", () => {
+	it("is dropped after two reads in a row miss it, so the caught-up close is not held on a Show with nothing to show", async () => {
+		vi.useFakeTimers({ shouldAdvanceTime: true });
+		const onClose = vi.fn();
+		reads.mockResolvedValue({ asks: [ask("a-1")] });
+		render(sheet(onClose));
+		await screen.findByTestId("ask-card");
+		act(() => noteAskArrivals([{ askId: "a-9", sessionId: "mine" }]));
+		await screen.findByTestId("ask-sheet-arrived");
+		/* The first read after the cue misses it: still announced (the cue can outrun the aggregate). */
+		expect(screen.getByTestId("ask-sheet-arrived")).toBeTruthy();
+		await act(async () => { vi.advanceTimersByTime(1600); });
+		await waitFor(() => expect(screen.queryByTestId("ask-sheet-arrived")).toBeNull());
+		type("yes");
+		send();
+		await screen.findByText("Sent · 1 of 1 done");
+		await act(async () => { vi.advanceTimersByTime(1300); });
+		await act(async () => { vi.advanceTimersByTime(4100); });
+		expect(onClose).toHaveBeenCalledTimes(1);
 	});
 });
 

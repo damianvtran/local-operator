@@ -105,14 +105,6 @@ export function columnFloor(fraction: number): { minHeight: string } {
 	};
 }
 
-/** A panel that is exactly this share of the column, whatever it holds: the floor and
- *  the cap are the same number. Spelled as `min-height` + `max-height`, not `height`,
- *  because an inline `height: calc(var(...))` is dropped by the happy-dom layer and a
- *  test could not fail on it. */
-export function columnHeight(fraction: number): { minHeight: string; maxHeight: string } {
-	return { ...columnFloor(fraction), ...columnCap(fraction) };
-}
-
 /** `max-height` in column units — see the module docstring for why not `dvh`. */
 export function columnCap(fraction: number): { maxHeight: string } {
 	return {

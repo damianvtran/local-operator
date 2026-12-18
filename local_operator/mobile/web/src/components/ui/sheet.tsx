@@ -14,7 +14,7 @@ import { useScrollCues } from "../../lib/use-scroll-cues";
  * a scrim or ✕ receives it — dismissing the sheet the user never touched. The
  * guard below swallows exactly that one click; every other path is unchanged.
  */
-import { useCallback, useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { cn } from "../../lib/cn";
 import { useModalLayer } from "./use-modal-layer";
 import {
@@ -22,7 +22,6 @@ import {
 	SHEET_READING_MIN_FRACTION,
 	columnBox,
 	columnCap,
-	columnHeight,
 	columnFloor,
 } from "../../lib/column";
 
@@ -40,6 +39,7 @@ export function Sheet({
 	scrollerRef,
 	closeFocusSignal,
 	fixedHeight,
+	holdHeight,
 }: {
 	open: boolean;
 	onClose: () => void;
@@ -74,9 +74,17 @@ export function Sheet({
 	    just left (the asks sheet's last answer), so the reader's place is not
 	    dropped on the page behind. 0/undefined does nothing. */
 	closeFocusSignal?: number;
-	/** A fraction of the column: the panel is that tall whatever it holds (still under
-	    the 0.85 cap), so what changes inside it never moves what sits above. */
+	/** A fraction of the column: the panel is AT LEAST that tall (a `min-height`; the
+	    0.85 cap stays the ceiling), so what changes inside it never moves what sits
+	    above. Not an exact height on purpose: at a short column (landscape, keyboard
+	    up) the chrome is taller than the fraction and must be allowed to grow into
+	    the cap rather than spill out of the panel. */
 	fixedHeight?: number;
+	/** Keep the height the panel had until now (a `min-height` in px) while true: for
+	    content that is about to swap for something shorter or taller (a lone ask's
+	    "Sent" hold) and must not resize the sheet under the reader. Ignored when
+	    `fixedHeight` is set. */
+	holdHeight?: boolean;
 	children: ReactNode;
 	returnFocusRef?: RefObject<HTMLElement | null>;
 	/** Where focus lands when the sheet opens. Defaults to the ✕; the slash
@@ -101,6 +109,12 @@ export function Sheet({
 	);
 	const [dragY, setDragY] = useState(0);
 	const panelRef = useRef<HTMLDivElement>(null);
+	/* The panel's height as of the last commit that was not holding: the hold reads it
+	   during the render that starts it, before the new content has been laid out. */
+	const restingHeight = useRef(0);
+	useLayoutEffect(() => {
+		if (!holdHeight) restingHeight.current = panelRef.current?.getBoundingClientRect().height ?? 0;
+	});
 	const drag = useRef<{ y: number; at: number; pointer: number } | null>(null);
 	/* Only the title/grabber drags, never the content scroller. A tap still
 	   closes through ✕; horizontal travel is irrelevant and scrolling content
@@ -218,7 +232,7 @@ export function Sheet({
 				   tall — 85dvh of an 844px layout viewport — so 237px of it sat above
 				   the top of the screen with the ✕ in that lost part. 0.85 is the
 				   fraction it always was; only the unit changes. */
-				style={{ ...columnCap(0.85), ...(fixedHeight === undefined ? {} : columnHeight(fixedHeight)), transform: dragY ? `translateY(${dragY}px)` : undefined, transition: drag.current ? "none" : "transform 180ms var(--ease-out-quart)" }}
+				style={{ ...columnCap(0.85), ...(fixedHeight !== undefined ? columnFloor(fixedHeight) : holdHeight && restingHeight.current > 0 ? { minHeight: `${restingHeight.current}px` } : {}), transform: dragY ? `translateY(${dragY}px)` : undefined, transition: drag.current ? "none" : "transform 180ms var(--ease-out-quart)" }}
 			>
 				<div {...dragHandlers} className="shrink-0 touch-none py-2"><div aria-hidden className="lo-grabber mx-auto h-1 w-9 rounded-full" /></div>
 				{title ? (
