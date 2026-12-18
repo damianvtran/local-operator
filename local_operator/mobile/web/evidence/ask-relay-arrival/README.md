@@ -42,11 +42,15 @@ head) on the right**: the same scenario driven against two builds of the same pa
 | 01 | an ask arrives in the conversation that is open | nothing; dock only | banner "New question" (no name, same conversation), Answer, close |
 | 02 | an ask arrives in another conversation | nothing | banner "New question from Release notes" |
 | 03 | two asks 0.6 s apart on the list | row chip only | one merged banner "2 new questions from Release notes" |
-| 04 | urgent ask at 200 % text | nothing | stacked card, Urgent tag, Answer on its own row |
+| 04 | urgent ask at 200 % text | nothing | stacked card as the app's: title and close on one row, accent Urgent tag, two question lines, full-width Answer; the header bell is hidden at large text |
 | 05 | dark theme, ask on the list | nothing | banner |
-| 06 | stream dropped ~22 s ago | dock hidden behind an **open sheet** (see 07) | dock stays, "1 question may be out of date" |
+| 06 | stream dropped ~22 s ago (the status line now wraps to two lines beside the bell) | dock hidden behind an **open sheet** (see 07) | dock stays, "1 question may be out of date" |
 | 07 | two asks in two conversations, banner long gone | the sheet has **opened by itself** over the conversation | no sheet; dock "1 question"; bell badge 2 |
 | 08 | AFTER only: Answer tapped on the list | n/a | the conversation opens with the sheet on that ask |
+| 09 | AFTER only: nothing waiting | n/a | no bell in the header (it draws only while something waits) |
+
+Frames 04, 06, 07 were re-captured after review round 1 (head 56d6e08770); 09 is new. The
+stale frame's "15 seconds" vs "20 seconds" is the elapsed timer at capture time.
 
 06 and 07 are the defect in Ben's report running in reverse: on `origin/main` the
 page opens the sheet on entry; the PR never does.
