@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "es",
   "namespace": "cli.team_bridge",
-  "history_sha256": "a1184a651885b35db9ce465d82262e9433cb88aaa11ba519e83a7cbbe15f66e3",
+  "history_sha256": "f39b7ed26568923f31cd0071deb6101839c2d45f4622494d339cdcad112833ae",
   "entries": [
     {
       "locale": "es",
@@ -272,6 +272,38 @@
           "base": "ad03a820c2b1"
         }
       }
+    },
+    {
+      "locale": "es",
+      "namespace": "cli.team_bridge",
+      "source_sha256": "d6686159815aa3042071c5024ed721c2f644e6c84d275209ab104c7f90f722de",
+      "context_sha256": "a3bda9185a09029e1bb6063ef6eb3e12078e3370183ea2b95be98dcf09e8f703",
+      "target_sha256": "f4ffe0b688ea1d6929e3482d7cec247b69a050f9e4e135e3ce5d21449765af5a",
+      "translator": {
+        "agent": "i18n-translator (team lopdev), commit a838fc4f6 'translate teammate-reject notice keys', PR #5468",
+        "model": "unrecorded - the translator's serving model is not available to this auditor; not inferred",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (team lopdev), independent subagent; not the translator, edited only the small wording corrections listed in the note",
+        "session": "53116a745875",
+        "model": "anthropic/claude-sonnet-5-5",
+        "fallback": "none observed (harness system prompt: Model: anthropic/claude-sonnet-5-5)",
+        "date": "2026-12-18",
+        "result": "passed",
+        "findings": 2,
+        "unresolved_blocker_major": 0,
+        "severity_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 1,
+          "nit": 1
+        }
+      },
+      "status": "passed",
+      "note": "Independent audit of PR #5468 (damianvtran/local-operator, branch fix/bridge-screening-rejection-visibility) at translations a838fc4f6 over English source 9d6ddfa8f; the 12 cli.team_bridge.notify.teammate_reject_* keys (notify.teammate_reject_title/_body/_more_title/_more_body/_unnamed_sender/_unnamed_conversation/_class_manipulation/_class_personal_info/_class_abusive/_class_unsafe_content/_class_out_of_scope/_class_unspecified) were audited for accuracy, fluency, register, placeholders ({sender} {conversation} {count} {latest} {reason}), ICU plural arms for the locale's CLDR categories, command backticks, and consistency with cli.team_bridge screening/reject terms (ui.ownerAudit has no catalogue in this core tree; tui.community, wire.bridge_taint and wire.tool_rows.bridge used as terminology anchors). Nothing implies deletion, a report to anyone, or malice beyond the English. Findings: minor es-1 'compañero' where the shipped term is 'compañero de equipo' (FIXED in unnamed_sender, more_title, more_body). nit es-2 class_unsafe_content 'peligroso' equals tui.community 'Contenido peligroso o ilegal'; kept. The other keys in cli.team_bridge are unchanged and keep their earlier passed audits; this receipt rebinds the namespace to the current English source hash. No native-speaker review claimed; rendered fit not verified.",
+      "round": "pr5468-teammate-reject",
+      "keys_audited": 12
     }
   ]
 }
