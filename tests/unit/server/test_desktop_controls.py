@@ -1278,6 +1278,79 @@ async def test_provider_census_state_and_identity_track_the_store(desktop):
     assert cleared["stored_credentials"] == 0
 
 
+async def test_provider_census_sign_in_overlay_is_tri_state_and_redacted(
+    desktop, monkeypatch
+):
+    import local_operator.providers.controller as controller_module
+
+    monkeypatch.setattr(controller_module, "resolve_env_key", lambda _provider: None)
+    client, app = desktop
+    initial = await _census_row(client, "openai")
+    assert "sign_in_required" not in initial
+    store = app.state.desktop_auth.store
+
+    stored = store.upsert_credential(
+        "openai",
+        {
+            "type": "oauth",
+            "email": "person@example.com",
+            "access": "raw-access-never-emit",
+            "refresh": "raw-refresh-never-emit",
+        },
+    )
+    healthy_response = await client.get("/v1/auth/providers")
+    healthy = await _census_row(client, "openai")
+    assert healthy["sign_in_required"] is False
+
+    assert store._mark_grant_dead(
+        stored.id,
+        rejected_refresh_token=None,
+        reason="session_policy_never_emit",
+    )
+    dead_response = await client.get("/v1/auth/providers")
+    dead = await _census_row(client, "openai")
+    assert dead["sign_in_required"] is True
+    assert (dead["state"], dead["account_count"], dead["configured"]) == (
+        "logged_in",
+        1,
+        True,
+    )
+    raw_keys = {
+        "grants",
+        "reason",
+        "grant_dead_at",
+        "grant_dead_reason",
+        "access",
+        "refresh",
+        "expires",
+        "refresh_expires",
+        "tokens",
+    }
+    assert raw_keys.isdisjoint(dead)
+    for response in (healthy_response, dead_response):
+        assert "raw-access-never-emit" not in response.text
+        assert "raw-refresh-never-emit" not in response.text
+        assert "session_policy_never_emit" not in response.text
+
+    store.upsert_credential("openrouter", {"type": "api_key", "key": "api-only"})
+    api_only = await _census_row(client, "openrouter")
+    assert "sign_in_required" not in api_only
+
+
+async def test_provider_census_unreadable_store_never_becomes_sign_in_false(
+    desktop, monkeypatch
+):
+    client, app = desktop
+    await _census_row(client, "openai")  # Build the lazy host before breaking its store.
+
+    def locked(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("synthetic unreadable store")
+
+    monkeypatch.setattr(app.state.desktop_auth.store, "list_credentials", locked)
+    response = await client.get("/v1/auth/providers")
+    assert response.status_code == 503
+
+
 async def test_provider_census_reports_an_environment_key_without_a_login(desktop, monkeypatch):
     """An env key runs a turn, so `has_credential` is true — but it is not a login.
 

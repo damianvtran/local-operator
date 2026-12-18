@@ -330,6 +330,10 @@ async def providers(host: DesktopAuth = Depends(get_desktop_auth)):
                     ),
                 }
             )
+            if view_row.sign_in_required is not None:
+                # Explicit false is meaningful; None is not applicable and is
+                # omitted rather than emitted as null. No grant data leaves here.
+                rows[-1]["sign_in_required"] = view_row.sign_in_required
         return _reply({"providers": rows})
     finally:
         controller.close()
