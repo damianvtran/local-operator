@@ -10,6 +10,7 @@ THE SAME BYTES it reads sessions from.
 
 from __future__ import annotations
 
+import io
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -19,6 +20,8 @@ from itertools import count
 from typing import Any
 
 import pytest
+from starlette.datastructures import FormData, Headers, UploadFile
+from starlette.requests import Request
 from starlette.testclient import TestClient
 
 from local_operator.clients._http import APIError
@@ -596,8 +599,9 @@ def _injected_multipart(media_type: str) -> bytes:
     """A multipart body whose audio part declares ``media_type`` verbatim.
 
     httpx refuses to build a header with a bare LF in it, so the body is written
-    by hand: python-multipart accepts the LF inside a part-header VALUE, which is
-    how a caller controls ``UploadFile.content_type``.
+    by hand: ``python-multipart<=0.0.36`` accepted a bare LF inside a
+    part-header VALUE (reaching ``UploadFile.content_type``), whereas
+    ``>=0.0.37`` rejects it at the multipart parser boundary.
     """
     boundary = "probe-not-closed"
     return (
@@ -617,8 +621,11 @@ def test_a_forged_media_type_cannot_split_the_refusal_line(
 
     Logged before the allowlist check, ``audio/x\\nFAKE status=200 code=ok``
     rendered as TWO lines in ``mobile.log`` — the second reading as a successful
-    call to any ``grep``, which is the triage this line exists to support. Only
-    an allowlisted media type is echoed now; anything else is ``other``.
+    call to any ``grep``, which is the triage this line exists to support. On
+    ``python-multipart>=0.0.37``, bare LF in a part-header value is rejected at
+    the multipart parser boundary (``code=stt_invalid_multipart``, ``media=-``);
+    on ``<=0.0.36``, the part reaches the MIME allowlist and logs
+    ``media=other``.
     """
     client = _logged_in()
     with caplog.at_level("WARNING", logger="local_operator.mobile.daemon"):
@@ -632,13 +639,87 @@ def test_a_forged_media_type_cannot_split_the_refusal_line(
     lines = _refusal_lines(caplog)
     assert len(lines) == 1
     line = lines[0]
-    assert "media=other" in line
+    assert ("code=stt_invalid_multipart" in line and "media=-" in line) or (
+        "code=stt_unsupported_media" in line and "media=other" in line
+    )
     # Neither the forged record's break nor the tokens that made it read as a
     # successful call.
     assert "\n" not in line
     assert "\r" not in line
     assert "status=200" not in line
     assert "code=ok" not in line
+
+
+def test_forged_media_type_allowlist_defense_in_depth(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Keep the daemon's MIME allowlist tested even when the parser blocks LF.
+
+    ``python-multipart>=0.0.37`` rejects bare LF before constructing an
+    ``UploadFile``. Exercise both a valid-framing forged Content-Type over HTTP
+    and a direct ``UploadFile.content_type`` containing literal LF/CR so the
+    daemon's own ``media=other`` allowlist stays pinned regardless of parser
+    version.
+    """
+    client = _logged_in()
+
+    # Part A: valid RFC multipart framing with an unallowlisted media type and
+    # fake log tokens in parameters — must always reach the MIME allowlist.
+    with caplog.at_level("WARNING", logger="local_operator.mobile.daemon"):
+        response = client.post(
+            "/api/transcribe",
+            content=_injected_multipart("audio/x-forged; FAKE status=200 code=ok"),
+            headers={"content-type": "multipart/form-data; boundary=probe-not-closed"},
+        )
+
+    assert response.status_code == 422
+    lines = _refusal_lines(caplog)
+    assert len(lines) == 1
+    line = lines[0]
+    assert "code=stt_unsupported_media" in line
+    assert "media=other" in line
+    assert "\n" not in line
+    assert "\r" not in line
+    assert "status=200" not in line
+    assert "code=ok" not in line
+
+    # Part B: direct forged UploadFile.content_type with literal LF and CR so
+    # daemon.py's refusal allowlist is exercised directly even under
+    # python-multipart>=0.0.37.
+    for forged in (
+        "audio/x\nFAKE status=200 code=ok",
+        "audio/x\r\nFAKE status=200 code=ok",
+        "audio/x\rFAKE status=200 code=ok",
+    ):
+
+        async def _forged_form(
+            self: Request,
+            *_args: Any,
+            _media_type: str = forged,
+            **_kwargs: Any,
+        ) -> FormData:
+            upload = UploadFile(
+                io.BytesIO(b"not-really-audio"),
+                filename="a.wav",
+                headers=Headers({"content-type": _media_type}),
+            )
+            return FormData([("audio", upload)])
+
+        monkeypatch.setattr(Request, "form", _forged_form)
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="local_operator.mobile.daemon"):
+            response = client.post("/api/transcribe")
+
+        assert response.status_code == 422
+        lines = _refusal_lines(caplog)
+        assert len(lines) == 1
+        line = lines[0]
+        assert "code=stt_unsupported_media" in line
+        assert "media=other" in line
+        assert "\n" not in line
+        assert "\r" not in line
+        assert "status=200" not in line
+        assert "code=ok" not in line
 
 
 def test_control_characters_in_a_transport_detail_cannot_split_the_line(
