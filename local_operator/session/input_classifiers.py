@@ -46,6 +46,7 @@ _PROFILE_BENIGN_INPUTS = frozenset(
         "session_credential_redaction",
         "todo_reminder",
         "project_reminder",
+        "owed_reply_reminder",
         "profile_proposal_result",
     }
 )

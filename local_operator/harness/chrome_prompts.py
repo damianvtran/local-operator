@@ -123,6 +123,23 @@ WORDLESS_STOP_RECOVERY_PROMPT = (
 )
 
 
+#: What the session tells the model when a turn that a person's message entered
+#: is about to end without a reply to it (``Session._owed_reply_continuation``).
+#: ``{messages}`` is one ``<owed-operator-message>`` element per pending message,
+#: newest last (``session.owed_reply.recovery_prompt``). Rides a non-persisted
+#: ``owed_reply_reminder`` custom row, so it is never replayed as her words.
+OWED_REPLY_RECOVERY_PROMPT = (
+    "Harness notice: the operator wrote to you and this turn is about to end "
+    "without a reply to them.\n"
+    "{messages}\n"
+    "Reply to them now, in text: answer the question or give the status they "
+    "asked for, in full. Status or bookkeeping lines (\"idle until\u2026\", "
+    "\"records current\", \"will report when\u2026\", \"report delivered\", an apology "
+    "that a reply was buried) do not count. Do not call wait, sleep or other "
+    "blocking tools before this reply."
+)
+
+
 #: What the loop tells the model after a turn was cut off at the output limit
 #: with NOTHING produced, on a model the loop has no cheaper rung to retreat to
 #: (the router's ``auto`` sentinel: the level is delegated to the server, so

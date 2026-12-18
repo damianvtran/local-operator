@@ -155,10 +155,13 @@ from local_operator.harness.message_types import (
     SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
     SESSION_MODEL_SWITCH_MESSAGE_TYPE,
     SESSION_SEND_NOTICE_MESSAGE_TYPE,
+    OWED_REPLY_REMINDER_MESSAGE_TYPE,
     TEAM_BRIDGE_MESSAGE_TYPE,
     TODO_REMINDER_MESSAGE_TYPE,
 )
 from local_operator.harness.redaction import current_tool_source, set_shape_hit_reporter
+from local_operator.session import owed_reply as _owed
+from local_operator.session.owed_reply import OwedMessage
 
 # Hoisted to the harness so the evaluation runner can render a transcript
 # through this same function without importing session code. Only these three
@@ -6042,6 +6045,27 @@ class Session:
         # Unlike the supplement's typed-user bit this excludes a delegating
         # agent. Unlike the notification origin it never carries across runs.
         self._run_direct_input: bool = False
+        #: The operator messages this thread has not answered yet
+        #: (``session/owed_reply.py``). Unlike the ``_run_*`` facts it DOES
+        #: carry across runs: a turn that dies before the model answers leaves
+        #: it open, and the next successful turn is made to answer it.
+        self._owed_reply: list[OwedMessage] = []
+        #: Forced owed-reply steps spent in THIS run (reset per run).
+        self._owed_reply_forced_this_run = 0
+        #: The context tail id when this run opened: the backward scan for a
+        #: reply stops there when the pending message itself is not in context
+        #: (a debt rebuilt from the transcript marker after a respawn).
+        self._owed_reply_run_floor_id: str | None = None
+        #: Whether the transcript marker has been read back (once per process).
+        self._owed_reply_restored = False
+        #: Whether an open-debt marker is on disk and needs a closing entry.
+        self._owed_reply_marker_open = False
+        #: Exceptions already journalled by :meth:`journal_turn_failure`, by id,
+        #: so the serving drain and the background wrapper never narrate one
+        #: failure twice.
+        self._journalled_turn_failures: set[int] = set()
+        #: Whether a store refusal at turn setup was already narrated as skew.
+        self._store_skew_reported = False
         self._run_control_input = False
         self._run_loop_iteration = False
         #: The owner's own typed words in THIS run (see ``_note_run_input``):
@@ -20881,6 +20905,9 @@ class Session:
         what the ``abort`` control op now does.
         """
         self._abort_requested = True
+        # A person pressing stop has withdrawn the question: forcing a reply
+        # to it on the next turn would answer something they cancelled.
+        self._owed_reply.clear()
         # Bumped on EVERY abort, before the signal fires. Work already queued
         # on ``_turn_lock`` samples this on arrival and compares here, so one
         # press stops the running turn AND the backlog behind it instead of
@@ -22356,6 +22383,9 @@ class Session:
         active scoped budgets and any ``ChildSurface.tool_gate`` stashed on
         ``self._loop_surface_tool_gate``, returning the first non-None refusal.
         """
+        owed = self._owed_reply_tool_refusal(tool_name, arguments)
+        if owed is not None:
+            return owed
         stream_budgets = getattr(self._stream_fn, "_scoped_request_budgets", ()) or ()
         seen: set[int] = set()
         for budget in (*stream_budgets, *self._scoped_request_budgets):
@@ -26002,6 +26032,7 @@ class Session:
                         self._run_control_input = (
                             not _is_remote_prompt(message) or _input_surface_of(message) == "mobile"
                         )
+                        self._note_owed_reply(message)
                     self._advance_input_epoch()
                 else:
                     self._adopt_delegated_person_stamp(delegated)
@@ -26173,6 +26204,196 @@ class Session:
         tools already had. It does stop the NEXT body turn from starting.
         """
         return self._pending_body_turn is not None and self._person_steer_queued()
+
+    # -- owed operator reply (session/owed_reply.py) ---------------------------
+
+    def _note_owed_reply(self, message: AgentMessage) -> None:
+        """Record that a person's message now waits for a text reply.
+
+        Called ONLY from the person branch of :meth:`_note_run_input`, so an
+        ask answer, a delegation, a machine input, a harness continuation and
+        every delivery (wake, job result, peer, hub note) never create a debt.
+        A headless run or a side conversation has nobody reading the reply; a
+        child owes one only for the operator's own composer row into it (the
+        ``hub_receipt{actor: "operator"}`` marker), never for a row that merely
+        lost its delegation mark.
+        """
+        if self._headless_host or self._side_conversation:
+            return
+        if self._parent_session_id:
+            from local_operator.harness.comms import OPERATOR_ACTOR
+            from local_operator.harness.hub_receipts import HUB_RECEIPT_MARKER_KEY
+
+            payload = getattr(message, "provider_payload", None)
+            marker = payload.get(HUB_RECEIPT_MARKER_KEY) if isinstance(payload, Mapping) else None
+            if not (isinstance(marker, Mapping) and marker.get("actor") == OPERATOR_ACTOR):
+                return
+        message_id = str(getattr(message, "id", "") or "")
+        if not message_id or any(item.message_id == message_id for item in self._owed_reply):
+            return
+        self._owed_reply.append(
+            _owed.owed_message(message_id, str(getattr(message, "text", "") or ""))
+        )
+
+    def _owed_reply_answered(self) -> bool:
+        """Whether an assistant message since the newest pending message pays the debt.
+
+        Scans the live context backwards and stops at the newest pending
+        message (anything earlier was written before she spoke) or at this
+        run's opening tail (a debt rebuilt after a respawn, whose row is from an
+        earlier run). The assistant message of a tool batch is appended BEFORE
+        its tools run (``AgentLoop``), so the tool gate sees the batch's own
+        narration.
+        """
+        stops = {item.message_id for item in self._owed_reply}
+        if self._owed_reply_run_floor_id:
+            stops.add(self._owed_reply_run_floor_id)
+        for message in reversed(self._context.messages):
+            if getattr(message, "id", None) in stops:
+                return False
+            if isinstance(message, Message) and message.role == "assistant":
+                if _owed.answers_operator(message.text, has_tool_calls=bool(message.tool_calls)):
+                    return True
+        return False
+
+    def _settle_owed_reply_if_answered(self) -> bool:
+        if self._owed_reply and self._owed_reply_answered():
+            self._owed_reply.clear()
+        return not self._owed_reply
+
+    def _owed_reply_tool_refusal(
+        self, tool_name: str, arguments: Mapping[str, Any] | None
+    ) -> str | None:
+        """Refuse a blocking tool while a reply is owed (wait, hub ask, long shell)."""
+        if not self._owed_reply or self._output_contract is not None:
+            return None
+        if not _owed.blocking_call(tool_name, arguments):
+            return None
+        if self._settle_owed_reply_if_answered():
+            return None
+        newest = max(self._owed_reply, key=lambda item: item.received_at)
+        return _owed.refusal_text(newest)
+
+    async def _owed_reply_continuation(self) -> list[AgentMessage]:
+        """Force one more model step when the turn would end without her reply.
+
+        Bounded twice: :data:`~local_operator.session.owed_reply.MAX_OWED_REPLY_RECOVERIES`
+        per message and ``MAX_OWED_REPLY_FORCED_STEPS_PER_RUN`` per run. When
+        spent the turn ends normally and a visible incident says the message
+        went unanswered, so it can never be silent again and never loop.
+        """
+        if not self._owed_reply:
+            return []
+        if self._abort_requested or self._disposed:
+            self._owed_reply.clear()
+            return []
+        # A runtime that is leaving (or a supervisor's boundary cancel) keeps
+        # the debt: the successor's next turn is the one that must answer.
+        if self._graceful_cancel_requested:
+            return []
+        if self._body_turn_cut_for_person():
+            self._owed_reply.clear()
+            return []
+        if self._output_contract is not None:
+            return []
+        if self._settle_owed_reply_if_answered():
+            await self._sync_owed_reply_marker()
+            return []
+        spent = self._owed_reply_forced_this_run >= _owed.MAX_OWED_REPLY_FORCED_STEPS_PER_RUN
+        if spent or all(
+            item.recoveries >= _owed.MAX_OWED_REPLY_RECOVERIES for item in self._owed_reply
+        ):
+            pending = list(self._owed_reply)
+            self._owed_reply.clear()
+            await self._sync_owed_reply_marker()
+            await self.journal_incident(
+                "turn ended without answering the operator's message",
+                rendered=_owed.unanswered_notice(pending),
+            )
+            return []
+        for item in self._owed_reply:
+            item.recoveries += 1
+        self._owed_reply_forced_this_run += 1
+        return [
+            CustomMessage(
+                custom_type=OWED_REPLY_REMINDER_MESSAGE_TYPE,
+                attribution="system",
+                details={"text": _owed.recovery_prompt(self._owed_reply)},
+            )
+        ]
+
+    async def _sync_owed_reply_marker(self) -> None:
+        """Close an open transcript marker once the debt is gone (best-effort)."""
+        if not self._owed_reply_marker_open or self._owed_reply:
+            return
+        try:
+            await self._transcript.append_custom(_owed.OWED_REPLY_MARKER_TYPE, {"messages": []})
+            self._owed_reply_marker_open = False
+        except Exception:  # noqa: BLE001 — bookkeeping must never fail a turn
+            logger.debug("could not close the owed-reply marker", exc_info=True)
+
+    async def _open_owed_reply_run(self) -> None:
+        """Per-run owed-reply setup: restore a respawn's debt, reset run budgets."""
+        self._owed_reply_forced_this_run = 0
+        tail = self._context.messages[-1] if self._context.messages else None
+        self._owed_reply_run_floor_id = str(getattr(tail, "id", "") or "") or None
+        if not self._owed_reply_restored:
+            self._owed_reply_restored = True
+            try:
+                details = self._transcript.latest_custom(_owed.OWED_REPLY_MARKER_TYPE)
+            except Exception:  # noqa: BLE001 — an unreadable marker restores nothing
+                details = None
+            rows = details.get("messages") if isinstance(details, dict) else None
+            if isinstance(rows, list) and rows:
+                self._owed_reply_marker_open = True
+                known = {item.message_id for item in self._owed_reply}
+                for raw in rows:
+                    item = OwedMessage.from_details(raw)
+                    if item is not None and item.message_id not in known:
+                        # A fresh budget: the runtime that spent it is gone.
+                        item.recoveries = 0
+                        self._owed_reply.append(item)
+        await self._sync_owed_reply_marker()
+        from local_operator.session.runtime import build_skew
+
+        skew = build_skew.check_install_skew()
+        if skew:
+            await self.journal_incident("build skew", rendered=skew)
+
+    async def journal_turn_failure(self, exc: BaseException) -> bool:
+        """Make a turn that died before the model answered VISIBLE.
+
+        The two places a turn can die without an error event -- the serving
+        drain's "prompt failed after admission" arm and the background-task
+        wrapper -- call this, so a ``session_incident`` row (and the operator
+        notification that rides it) appears instead of silence. A store that
+        refuses this build's schema generation is named as build skew with the
+        restart advice. An open debt stays open and is written to the
+        transcript, so a respawned runtime rebuilds it and the next successful
+        turn still answers her. Once per exception object.
+        """
+        if id(exc) in self._journalled_turn_failures:
+            return False
+        self._journalled_turn_failures.add(id(exc))
+        from local_operator.session.runtime import build_skew
+
+        if build_skew.is_store_skew(exc):
+            rendered = build_skew.store_skew_text(exc)
+        else:
+            rendered = (
+                "[session incident] this turn failed before the model answered: "
+                f"{type(exc).__name__}: {exc}"
+            )
+        if self._owed_reply:
+            try:
+                await self._transcript.append_custom(
+                    _owed.OWED_REPLY_MARKER_TYPE,
+                    {"messages": [item.to_details() for item in self._owed_reply]},
+                )
+                self._owed_reply_marker_open = True
+            except Exception:  # noqa: BLE001 — the incident below still lands
+                logger.debug("could not write the owed-reply marker", exc_info=True)
+        return await self.journal_incident(str(exc) or type(exc).__name__, rendered=rendered)
 
     def _body_turn_cut_for_person(self) -> bool:
         """Whether the loop's boundary-cancel hook must END the body turn now.
@@ -29294,8 +29515,16 @@ class Session:
         presented = [*held.unanswered]
         if not retire and not initial and not held.unanswered:
             presented.extend(held.answered)
+        await self._open_owed_reply_run()
         for message in (*initial, *presented):
             self._note_run_input(message)
+        if held.answered:
+            # A row the model already answered owes nothing, even when it is
+            # noted to keep the run's trigger record honest.
+            answered_ids = {getattr(message, "id", None) for message in held.answered}
+            self._owed_reply = [
+                item for item in self._owed_reply if item.message_id not in answered_ids
+            ]
         # Use actual opening inputs, not _run_triggers: the latter also tracks
         # mid-turn steering and already-answered rows that did not open a run.
         opening = (*initial, *held.unanswered)
@@ -31232,12 +31461,28 @@ class Session:
             # Snapshot this turn's speaker, not the team name or a job label. A
             # child inherits team lineage, not the manager's profile; only the
             # closed workflow class may reach the trace.
-            _guard_rt.begin_active_trace(
-                workflow_class=_guard_rt._act.workflow_class_of(
-                    self._subagent_role if self._job_id is not None else self.active_agent
-                ),
-                team_id=_guard_team_id or None,
-            )
+            try:
+                _guard_rt.begin_active_trace(
+                    workflow_class=_guard_rt._act.workflow_class_of(
+                        self._subagent_role if self._job_id is not None else self.active_agent
+                    ),
+                    team_id=_guard_team_id or None,
+                )
+            except Exception as _guard_trace_exc:  # noqa: BLE001 -- telemetry never fails setup
+                # Live root cause (Dec 15-18): a runtime on an older build met a
+                # Guard store a newer build had written, the refusal escaped
+                # here, and the operator's message got neither a reply nor an
+                # error row. The turn proceeds untraced; a store refusal is
+                # still named, once, so the thread can be restarted.
+                logger.warning("guard trace setup failed", exc_info=True)
+                from local_operator.session.runtime import build_skew as _skew
+
+                if _skew.is_store_skew(_guard_trace_exc) and not self._store_skew_reported:
+                    self._store_skew_reported = True
+                    await self.journal_incident(
+                        str(_guard_trace_exc) or "guard store refused",
+                        rendered=_skew.store_skew_text(_guard_trace_exc),
+                    )
             try:
                 _guard_eff_model = getattr(self, "effective_model", None) or getattr(
                     self, "_model", None
@@ -32335,8 +32580,16 @@ class Session:
                 await coro
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as exc:
                 logger.warning("background session task failed", exc_info=True)
+                if self._owed_reply:
+                    # A background TURN (a wake, a held prompt) died with a
+                    # person still waiting: make it visible. Other background
+                    # work (aside persistence, titles) stays log-only.
+                    try:
+                        await self.journal_turn_failure(exc)
+                    except Exception:  # noqa: BLE001 -- the log line above stands
+                        logger.debug("could not journal the background failure", exc_info=True)
 
         if self._task_group is not None:
             task = self._task_group.create_task(_guarded())
@@ -41086,6 +41339,11 @@ class Session:
             warm_nudge = self._handle_active_warm_verify_yield()
             if warm_nudge:
                 return warm_nudge
+        # Before todos: an unanswered operator outranks the model's own plan,
+        # and a todo nudge answered in prose would otherwise end the turn.
+        owed = await self._owed_reply_continuation()
+        if owed:
+            return owed
         todos = await self._todo_continuation()
         projects = await self._project_continuation(allow_sync_fork=not todos)
         if todos or projects:

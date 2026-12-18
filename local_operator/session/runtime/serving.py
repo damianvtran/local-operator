@@ -6561,6 +6561,17 @@ class ServingSessionHandle(SessionHandle):
                     DeclaredMcpToolsUnavailable,
                 )
 
+                if not isinstance(exc, DeclaredMcpToolsUnavailable):
+                    # A turn that RAISES emits no error event, so without a
+                    # journalled incident the thread shows nothing at all: the
+                    # operator's message just never gets a reply (Dec 15-18).
+                    # Probed: a legacy/test handle has no such method.
+                    journal_failure = getattr(self._session, "journal_turn_failure", None)
+                    if callable(journal_failure):
+                        try:
+                            await journal_failure(exc)
+                        except Exception:  # noqa: BLE001 — the rejection above stands
+                            logger.debug("could not journal the failed prompt", exc_info=True)
                 if isinstance(exc, DeclaredMcpToolsUnavailable):
                     # An EXPECTED refusal whose message already names the tools,
                     # servers and reason: exec prints it as ``exec failed: …``.

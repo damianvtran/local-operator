@@ -62,6 +62,7 @@ from local_operator.harness.message_types import (
 )
 from local_operator.harness.message_types import (
     HUB_MESSAGE_TYPE,
+    OWED_REPLY_REMINDER_MESSAGE_TYPE,
     PEER_FAMILY_INPUT_TYPES,
     PEER_MESSAGE_MESSAGE_TYPE,
     PROJECT_REMINDER_MESSAGE_TYPE,
@@ -544,6 +545,14 @@ def _default_convert_to_llm(messages: list[AgentMessage]) -> list[Message]:
                     id=message.id,
                 )
             )
+        elif message.custom_type == OWED_REPLY_REMINDER_MESSAGE_TYPE:
+            # The owed-reply force (``Session._owed_reply_continuation``): the
+            # model must read it or the forced step has nothing to answer.
+            # EVERY one renders, not only the newest: each quotes a message
+            # that was really sent, and none goes stale the way a todo list
+            # does, so dropping an earlier one would only rewrite history the
+            # provider has already cached.
+            out.append(_injected_user_message(message.details.get("text", ""), message.id))
         elif isinstance(message, CustomMessage) and message.custom_type in PEER_FAMILY_INPUT_TYPES:
             # THE A1-CLASS DEFENCE, and deliberately the LAST arm: every type
             # the session declares as family input (``harness/message_types.py``

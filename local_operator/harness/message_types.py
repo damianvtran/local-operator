@@ -728,6 +728,15 @@ def validate_bridge_meta(raw: Any) -> dict[str, Any]:
 #: the tool layer.
 TODO_REMINDER_MESSAGE_TYPE = "todo_reminder"
 
+#: The custom-message type of the owed-reply force
+#: (``Session._owed_reply_continuation``): a turn a person's message entered is
+#: about to end without a reply to it, and this row quotes the message back. A
+#: CUSTOM type, never a plain user row, for two reasons: ``_note_run_input``
+#: only records a debt for a typed user row, so the reminder can never re-arm
+#: the debt it is collecting; and it is not in ``_PERSISTABLE_CUSTOM_TYPES``, so
+#: a resume never replays it as words the operator typed.
+OWED_REPLY_REMINDER_MESSAGE_TYPE = "owed_reply_reminder"
+
 #: The custom-message type of a queued ask's ANSWER (design
 #: ``docs/design/ask-nonblocking.md`` §2.3). It carries
 #: ``status ∈ {answered, late, declined}``: a DECLINE deliberately rides the same
@@ -897,5 +906,6 @@ MODEL_VISIBLE_INJECTED_TYPES = frozenset(
         ASK_TIMEOUT_MESSAGE_TYPE,
         TODO_REMINDER_MESSAGE_TYPE,
         PROJECT_REMINDER_MESSAGE_TYPE,
+        OWED_REPLY_REMINDER_MESSAGE_TYPE,
     }
 )
