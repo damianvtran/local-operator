@@ -111,7 +111,10 @@ THE CHANNEL OPS work the conversation domain AS THIS SESSION'S AGENT:
   admitted bodies. A null body also carries ``body_state`` so it is never read
   as a blank message: ``held`` (screening has not released it; only a coarse
   ``hold_class`` and ``held_for_s`` are shown), ``not_admitted``,
-  ``rejected`` (hub-supplied only, never derived here), or ``unavailable``
+  ``rejected`` (screening turned it away for good: from the hub, or from this
+  machine's own reject of a TEAMMATE's message in this conversation — the bare
+  state only, never a category or reason; anyone else's local reject stays
+  ``not_admitted``; operator-authorized 2026-12-18), or ``unavailable``
   (the agent's own post could not be read back in this read: the read-back
   failed, or the page held more own posts than one read fetches). It means this agent
   has not been given that message; it is NOT an empty message and its content
@@ -5512,7 +5515,7 @@ async def execute_bridge(
                 is_external_channel=external_taint,
             )
             await _settle_read_bodies(runtime, channel_id, result["messages"], restored)
-            await _annotate_body_state(runtime, result["messages"])
+            await _annotate_body_state(runtime, result["messages"], conversation_id=channel_id)
             await _annotate_edit_state(runtime, result["messages"])
             _mark_non_member_senders(result["messages"])
             _label_own_session_posts(runtime, endpoint_id, channel_id, result["messages"])
@@ -5607,7 +5610,7 @@ async def execute_bridge(
         await _settle_read_bodies(
             runtime, channel_id, thread_rows, restored, thread=(thread_root_id, root)
         )
-        await _annotate_body_state(runtime, thread_rows)
+        await _annotate_body_state(runtime, thread_rows, conversation_id=channel_id)
         await _annotate_edit_state(runtime, thread_rows)
         _mark_non_member_senders(thread_rows)
         _label_own_session_posts(runtime, endpoint_id, channel_id, thread_rows)
@@ -6089,19 +6092,33 @@ async def _annotate_edit_state(runtime: BridgeRuntime, rows: list[Any]) -> None:
             row["edit_state"] = "held"
 
 
-async def _annotate_body_state(runtime: BridgeRuntime, rows: list[Any]) -> None:
+async def _annotate_body_state(
+    runtime: BridgeRuntime, rows: list[Any], *, conversation_id: str | None = None
+) -> None:
     """Say WHY a row's ``body`` is still null, in place (``body_state``).
 
     WHY. An agent read ``body: null`` as a blank message. The hub sends it for a
     message this endpoint has not been given: held in screening, or not
     admitted. The agent must learn that, and nothing more.
 
-    WHAT IT NEVER DOES. It never fetches or returns another member's body, never
-    reads ``screening_receipts`` (so ``rejected`` can only come from the hub —
-    deriving it here would disclose moderation outcomes), and never emits the
-    hold code, categories or reasons: only a coarse class and an age. A row that
-    already has a body gets nothing, and a stray hub ``body_state`` on it is
-    removed.
+    REJECTED IS DERIVED HERE TOO (operator authorization, 2026-12-18). The hub
+    never projects ``rejected`` to the recipient endpoint, so a message this
+    machine's screening refused read ``not_admitted`` exactly like one that
+    never arrived, and a chief of staff told its owner twice that a refused
+    message "never arrived". :meth:`Store.reject_states_readonly` now answers
+    the bare fact for ``conversation_id`` (the conversation being read; ``None``
+    reads no rejects), and the row gets exactly ``{"state": "rejected"}``.
+    Only a TEAMMATE's recorded reject counts (review round 1, MINOR-2): an
+    outsider's refused message stays ``not_admitted``, so the agent cannot
+    tell an external prober whether a message got through. Precedence: a hub
+    ``held``/``rejected`` wins; then a local hold; then a
+    local reject, which beats a hub ``not_admitted``; a never-received message
+    stays ``not_admitted``. An owner Discard is not a reject here.
+
+    WHAT IT NEVER DOES. It never fetches or returns another member's body, and
+    never emits the hold code, categories or reasons: only a coarse class and
+    an age (and the bare ``rejected``). A row that already has a body gets
+    nothing, and a stray hub ``body_state`` on it is removed.
 
     DELAY IS NOT A HOLD, AND IT NEEDS PROOF. The receiver runs only while the
     host is awake, so a lid-closed laptop admits bodies hours after they were
@@ -6156,6 +6173,20 @@ async def _annotate_body_state(runtime: BridgeRuntime, rows: list[Any]) -> None:
     holds: dict[str, dict[str, Any]] = {}
     store: Store | None = None
     holds_read = False
+    rejected: set[str] = set()
+    if conversation_id and any(
+        (_hub_body_state(row.get("body_state")) or {}).get("state") in (None, "not_admitted")
+        for row in pending
+    ):
+        try:
+            rejected = await asyncio.to_thread(
+                Store(Path(runtime.config_dir)).reject_states_readonly,
+                runtime.owner,
+                [row["id"] for row in pending],
+                conversation_id,
+            )
+        except (StoreRefused, OSError):
+            rejected = set()  # no local evidence: the row keeps its other state
     if any(_hub_body_state(row.get("body_state")) is None for row in pending):
         store = Store(Path(runtime.config_dir))
         try:
@@ -6190,7 +6221,10 @@ async def _annotate_body_state(runtime: BridgeRuntime, rows: list[Any]) -> None:
     for row in pending:
         from_hub = _hub_body_state(row.get("body_state"))
         if from_hub is not None:
-            row["body_state"] = from_hub
+            if from_hub["state"] == "not_admitted" and row["id"] in rejected:
+                row["body_state"] = {"state": "rejected"}
+            else:
+                row["body_state"] = from_hub
             continue
         hold = holds.get(row["id"])
         sender = row.get("sender")
@@ -6214,6 +6248,8 @@ async def _annotate_body_state(runtime: BridgeRuntime, rows: list[Any]) -> None:
             # was never tried. Either way the text exists and is ours, it just
             # could not be read back in THIS read.
             row["body_state"] = {"state": "unavailable"}
+        elif row["id"] in rejected:
+            row["body_state"] = {"state": "rejected"}
         else:
             state = {"state": "not_admitted"}
             # NO HOLD ROW IS NOT EVIDENCE OF ANYTHING: a message this machine

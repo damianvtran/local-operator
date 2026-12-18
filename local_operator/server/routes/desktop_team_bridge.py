@@ -5002,6 +5002,52 @@ async def list_holds(
     return reply(payload)
 
 
+@router.get("/v1/desktop/team-bridge/rejections", response_model=CRUDResponse[Any])
+async def list_teammate_rejections(
+    request: Request,
+    response: Response,
+    expected_account_id: str | None = Query(default=None),
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Teammates' messages this machine's screening turned away (kept 7 days).
+
+    WHY (operator report 2026-12-18): a teammate's reject raised nothing the
+    owner could find. Rows carry ids, display names, the coarse refusal class
+    and ``resend_to_account_id`` (the sender's account) for the "ask them to
+    send it to you directly" follow-up. No body, category or reason, and no
+    deliver route: the hub's reject is terminal and a committed reject receipt
+    cannot be superseded, so a reject is never turned into a deliverable here.
+    """
+
+    response.headers["Cache-Control"] = OWNER_AUDIT_CACHE_CONTROL
+    if set(request.query_params) - HOLDS_QUERY_PARAMS or not is_account_id(
+        expected_account_id or ""
+    ):
+        _raise_read("invalid_request")
+    from local_operator.team_bridge.client import BridgeRefusal, BridgeSignInRequired
+    from local_operator.team_bridge.read_context import (
+        ReadRefused,
+        recheck_read_owner,
+        wire_for,
+    )
+    from local_operator.team_bridge.store import Store
+
+    wire = wire_for(config_manager.config_dir)
+    owner = await _hold_owner(config_manager, str(expected_account_id), wire=wire)
+    rows = await asyncio.to_thread(
+        Store(config_manager.config_dir).teammate_rejects_readonly, owner
+    )
+    try:
+        await recheck_read_owner(config_manager.config_dir, owner, wire=wire)
+    except BridgeSignInRequired as exc:
+        _raise_sign_in(exc)
+    except BridgeRefusal as exc:
+        _raise_bridge(exc)
+    except ReadRefused as exc:
+        _raise_read(exc.code)
+    return reply({"items": rows, "count": len(rows)})
+
+
 async def _decide_hold(
     request: Request,
     response: Response,

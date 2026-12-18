@@ -20431,6 +20431,12 @@ def main() -> int:
                 )
 
                 return team_bridge_holds(args)
+            if getattr(args, "team_bridge_command", None) == "rejections":
+                from local_operator.team_bridge.rejections_cli import (
+                    main as team_bridge_rejections,
+                )
+
+                return team_bridge_rejections(args)
             if getattr(args, "team_bridge_command", None) == "setup":
                 from local_operator.team_bridge.setup_cli import (
                     main as team_bridge_setup,

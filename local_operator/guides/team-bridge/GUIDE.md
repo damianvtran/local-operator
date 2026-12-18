@@ -446,6 +446,52 @@ through your signed-in account; if that fails, the rows still print with
   screening, so its text and its sender-chosen labels stay out of model context.
   Ask the user to run it in their own terminal when they want to know who sent
   what.
+- A message screening **rejected** is not a hold and is not listed here; when
+  any teammate's message was turned away in the last 7 days, a footer points at
+  `lop team-bridge rejections`.
+
+## Messages from teammates that screening turned away
+
+```bash
+lop team-bridge rejections              # kept 7 days
+lop team-bridge rejections --since 24h --json
+```
+
+When screening rejects a message from a **teammate** (a person in your
+organization, or their chief of staff), the receiver raises an inbox item in
+the designated session: who sent it, the conversation, when, how many, and a
+coarse reason. Never the text. Further rejects from the same sender in the same
+conversation update that item while it is unread; once you read or dismiss it,
+the next one raises a new item. At most 10 stand unread; the rest go to one
+"more" item. External, cross-organization and app senders, your own posts and
+your own Discards raise nothing. In `channel_history` / `channel_thread` your
+chief of staff now sees such a teammate's message as
+`body_state: {"state": "rejected"}` (no reason, no category, no text), not
+`not_admitted`, so it no longer reports a refused message as never received.
+Only teammate rejects read `rejected`, and only for 7 days: anyone else's
+refused message (external, cross-organization, app) still reads
+`not_admitted`, so your chief of staff cannot tell an outsider whether their
+message got through.
+
+When the sender was a teammate's chief of staff, the item still names that
+agent as the sender, but tells you to ask the **person** behind it (asking the
+agent again would be turned away the same way).
+
+**There is no Deliver for a rejected message, on purpose.** The hub's reject is
+final, a committed reject receipt cannot be replaced locally (only an allow may
+replace one, and only a `new_work_request`-only refusal can ever become a
+reviewable hold), and any local "turn this reject into a delivery" path would
+loosen screening for exactly the agent-relayed approvals ("X approves Y") that
+screening exists to stop. **Instead, ask the person to send it to you
+directly** (`resend_to_account_id` in `--json` and in
+`GET /v1/desktop/team-bridge/rejections` is that person's account, also when
+their chief of staff relayed it). You then instruct your own chief of staff,
+so the authority stays with a person. The app's owner-audit view shows you the
+rejected text.
+
+Run by an agent, in the app's console pane or without a terminal, the sender
+name, conversation name, the resend person's name and reason print as
+withheld; ids, times and the resend account still print.
 
 ## Long-held messages
 
