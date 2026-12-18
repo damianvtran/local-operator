@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import json
+from pathlib import Path
 
 import pytest
 
@@ -83,7 +84,7 @@ def test_put_failure_returns_none_and_caller_keeps_inline(tmp_path, monkeypatch)
     def boom(*_args, **_kwargs):
         raise OSError("read-only file system")
 
-    monkeypatch.setattr("pathlib.Path.write_bytes", boom)
+    monkeypatch.setattr("local_operator.session.attachments._atomic_write_bytes", boom)
     assert store.put(PNG_B64, "image/png") is None
 
 
@@ -432,3 +433,263 @@ def test_cache_media_prefers_the_bytes_and_says_so_on_a_mismatch(
         0.522449
     ), "agreement is silent, and the bytes still supply the value"
     assert not any("keeping the bytes" in record.message for record in caplog.records)
+
+
+def test_describe_blob_raw_flat_and_sharded(tmp_path, monkeypatch):
+    """``describe_blob`` resolves both flat and sharded layouts with legacy digest checks."""
+    flat_root = tmp_path / "flat"
+    store_flat = AttachmentStore(flat_root)
+    ref = store_flat.put_bytes(PNG_BYTES, "image/png")
+    assert ref is not None
+
+    desc = store_flat.describe_blob(ref.digest)
+    assert desc is not None
+    assert desc.path == flat_root / f"{ref.digest}.bin"
+    assert desc.mime_type == "image/png"
+    assert desc.expected_disk_sha256 == ref.digest
+    assert desc.encoding == "raw"
+    assert desc.tier == "raw"
+    assert desc.size_bytes == len(PNG_BYTES)
+
+    monkeypatch.setenv("LOP_SHARD_ATTACHMENTS", "1")
+    sharded_root = tmp_path / "sharded"
+    store_sharded = AttachmentStore(sharded_root)
+    sref = store_sharded.put_bytes(PNG_BYTES, "image/png")
+    assert sref is not None
+    sdesc = store_sharded.describe_blob(sref.digest)
+    assert sdesc is not None
+    assert sdesc.path == sharded_root / sref.digest[:2] / f"{sref.digest}.bin"
+    assert sdesc.tier == "raw"
+
+
+def test_get_and_get_bytes_support_lossless_zstd_and_lossy_webp(tmp_path):
+    """Additive ``stored_sha256``/``encoding``/``tier`` metadata round-trips transparently."""
+    import hashlib
+
+    from local_operator.session.compression import zstd_decoder
+
+    zstd_mod = zstd_decoder()
+    assert zstd_mod is not None
+    store = AttachmentStore(tmp_path)
+
+    # Lossless zstd blob
+    orig_html = ("<html><body>" + "hello world " * 2000 + "</body></html>").encode("utf-8")
+    ref = store.put_bytes(orig_html, "text/html")
+    assert ref is not None
+    compressed = bytes(zstd_mod.compress(orig_html, level=3))
+    stored_sha = hashlib.sha256(compressed).hexdigest()
+    (tmp_path / f"{ref.digest}.bin").write_bytes(compressed)
+    (tmp_path / f"{ref.digest}.json").write_text(
+        json.dumps(
+            {
+                "digest": ref.digest,
+                "mime_type": "text/html",
+                "bytes": len(compressed),
+                "encoding": "zstd",
+                "stored_sha256": stored_sha,
+                "original_mime_type": "text/html",
+                "original_bytes": len(orig_html),
+                "tier": "lossless",
+                "compressed_at": 1797520000,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    desc = store.describe_blob(ref.digest)
+    assert desc is not None
+    assert desc.encoding == "zstd"
+    assert desc.tier == "lossless"
+    assert desc.expected_disk_sha256 == stored_sha
+    assert desc.original_bytes == len(orig_html)
+
+    got_bytes = store.get_bytes(ref.digest)
+    assert got_bytes == (orig_html, "text/html")
+    got_b64 = store.get(ref.digest)
+    assert got_b64 is not None
+    assert base64.b64decode(got_b64[0]) == orig_html
+    assert got_b64[1] == "text/html"
+
+    # Corrupting compressed payload fails stored_sha256 check cleanly.
+    (tmp_path / f"{ref.digest}.bin").write_bytes(compressed[:-1] + bytes([compressed[-1] ^ 0xFF]))
+    assert store.get_bytes(ref.digest) is None
+    assert store.get(ref.digest) is None
+
+    # Lossy WebP blob under the original PNG logical digest.
+    png_ref = store.put_bytes(PNG_BYTES, "image/png")
+    assert png_ref is not None
+    fake_webp = b"RIFF\x10\x00\x00\x00WEBPVP8 " + b"\x00" * 32
+    webp_sha = hashlib.sha256(fake_webp).hexdigest()
+    (tmp_path / f"{png_ref.digest}.bin").write_bytes(fake_webp)
+    (tmp_path / f"{png_ref.digest}.json").write_text(
+        json.dumps(
+            {
+                "digest": png_ref.digest,
+                "mime_type": "image/webp",
+                "bytes": len(fake_webp),
+                "encoding": "raw",
+                "stored_sha256": webp_sha,
+                "original_mime_type": "image/png",
+                "original_bytes": len(PNG_BYTES),
+                "tier": "lossy",
+                "compressed_at": 1797520000,
+            }
+        ),
+        encoding="utf-8",
+    )
+    wdesc = store.describe_blob(png_ref.digest)
+    assert wdesc is not None
+    assert wdesc.mime_type == "image/webp"
+    assert wdesc.tier == "lossy"
+    assert wdesc.expected_disk_sha256 == webp_sha
+    assert store.get_bytes(png_ref.digest) == (fake_webp, "image/webp")
+
+
+def test_describe_blob_fails_closed_on_corrupt_or_unknown_metadata(tmp_path):
+    """Unknown encoding/tier, missing stored_sha256, or forged lossless payload return None."""
+    import hashlib
+
+    from local_operator.session.compression import zstd_decoder
+
+    zstd_mod = zstd_decoder()
+    assert zstd_mod is not None
+    store = AttachmentStore(tmp_path)
+    ref = store.put_bytes(PNG_BYTES, "image/png")
+    assert ref is not None
+    meta_path = tmp_path / f"{ref.digest}.json"
+
+    # Unknown encoding
+    meta_path.write_text(
+        json.dumps({"digest": ref.digest, "mime_type": "image/png", "encoding": "brotli"}),
+        encoding="utf-8",
+    )
+    assert store.describe_blob(ref.digest) is None
+    assert store.get_bytes(ref.digest) is None
+
+    # Non-raw tier without stored_sha256
+    meta_path.write_text(
+        json.dumps({"digest": ref.digest, "mime_type": "image/webp", "tier": "lossy"}),
+        encoding="utf-8",
+    )
+    assert store.describe_blob(ref.digest) is None
+
+    # Lossless zstd whose compressed bytes match stored_sha256, but decoded bytes != digest
+    wrong_plain = b"completely different payload" * 100
+    wrong_zst = bytes(zstd_mod.compress(wrong_plain, level=3))
+    (tmp_path / f"{ref.digest}.bin").write_bytes(wrong_zst)
+    meta_path.write_text(
+        json.dumps(
+            {
+                "digest": ref.digest,
+                "mime_type": "text/plain",
+                "encoding": "zstd",
+                "tier": "lossless",
+                "stored_sha256": hashlib.sha256(wrong_zst).hexdigest(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert store.describe_blob(ref.digest) is not None
+    assert store.get_bytes(ref.digest) is None
+
+
+def test_put_bytes_and_adopt_file_republish_after_json_unlink_and_refresh_mtime(tmp_path):
+    """B1: missing sidecar triggers atomic republish; valid reuse refreshes mtime on both files."""
+    import hashlib
+    import os
+
+    store = AttachmentStore(tmp_path / "attachments")
+    payload = b"hello-republish-test" * 64
+    ref = store.put_bytes(payload, "text/plain")
+    assert ref is not None
+    bin_path = store.path_for(ref.digest)
+    meta_path = bin_path.with_suffix(".json")
+
+    # (a) Simulate `.json`-first GC unlink leaving `.bin` behind: put_bytes MUST republish.
+    meta_path.unlink()
+    assert not store.has(ref.digest)
+    assert store.get_bytes(ref.digest) is None
+    republished = store.put_bytes(payload, "text/plain")
+    assert republished is not None and republished.digest == ref.digest
+    assert store.has(ref.digest)
+    assert store.get_bytes(ref.digest) == (payload, "text/plain")
+
+    # (b) Re-putting an aged 48h blob refreshes mtime on BOTH `.bin` and `.json`.
+    old_ts = 1_700_000_000.0
+    os.utime(bin_path, (old_ts, old_ts))
+    os.utime(meta_path, (old_ts, old_ts))
+    assert store.put_bytes(payload, "text/plain") is not None
+    assert bin_path.stat().st_mtime > old_ts + 3600
+    assert meta_path.stat().st_mtime > old_ts + 3600
+
+    # (c) adopt_file also republishes after `.json` unlink and refreshes mtime on valid reuse.
+    meta_path.unlink()
+    staged = tmp_path / "staged.part"
+    staged.write_bytes(payload)
+    full_sha = "sha256:" + hashlib.sha256(payload).hexdigest()
+    adopted = store.adopt_file(staged, "text/plain", expected_sha256=full_sha)
+    assert adopted is not None and adopted.digest == ref.digest
+    assert store.has(ref.digest)
+    assert store.get_bytes(ref.digest) == (payload, "text/plain")
+
+    os.utime(bin_path, (old_ts, old_ts))
+    os.utime(meta_path, (old_ts, old_ts))
+    staged2 = tmp_path / "staged2.part"
+    staged2.write_bytes(payload)
+    adopted2 = store.adopt_file(staged2, "text/plain", expected_sha256=full_sha)
+    assert adopted2 is not None and not staged2.exists()
+    assert bin_path.stat().st_mtime > old_ts + 3600
+    assert meta_path.stat().st_mtime > old_ts + 3600
+
+    # (d) adopt_file supports Tier-1 lossy WebP persisted under logical digest.
+    logical = "ab" * 16
+    fake_webp = b"RIFF\x18\x00\x00\x00WEBPVP8 " + b"\x11" * 32
+    webp_sha = "sha256:" + hashlib.sha256(fake_webp).hexdigest()
+    staged_webp = tmp_path / "staged.webp"
+    staged_webp.write_bytes(fake_webp)
+    lossy_ref = store.adopt_file(
+        staged_webp,
+        "image/webp",
+        expected_sha256=webp_sha,
+        logical_digest=logical,
+        tier="lossy",
+    )
+    assert lossy_ref is not None and lossy_ref.digest == logical
+    assert store.get_bytes(logical) == (fake_webp, "image/webp")
+    desc = store.describe_blob(logical)
+    assert desc is not None and desc.tier == "lossy" and desc.mime_type == "image/webp"
+
+
+def test_put_bytes_and_adopt_file_colocate_sidecar_with_existing_sharded_bin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Republishing into a store with a pre-existing sharded `.bin` keeps `.json` co-located."""
+    import hashlib
+
+    monkeypatch.delenv("LOP_SHARD_ATTACHMENTS", raising=False)
+    store = AttachmentStore(tmp_path / "attachments")
+
+    payload_a = b"sharded-put-bytes-colocation-payload"
+    digest_a = hashlib.sha256(payload_a).hexdigest()[:32]
+    shard_a = tmp_path / "attachments" / digest_a[:2]
+    shard_a.mkdir(parents=True, exist_ok=True)
+    (shard_a / f"{digest_a}.bin").write_bytes(payload_a)
+    ref_a = store.put_bytes(payload_a, "text/plain")
+    assert ref_a is not None and ref_a.digest == digest_a
+    assert (shard_a / f"{digest_a}.json").is_file()
+    assert not (tmp_path / "attachments" / f"{digest_a}.json").exists()
+    assert store.get_bytes(digest_a) == (payload_a, "text/plain")
+
+    payload_b = b"sharded-adopt-file-colocation-payload"
+    sha_b = hashlib.sha256(payload_b).hexdigest()
+    digest_b = sha_b[:32]
+    shard_b = tmp_path / "attachments" / digest_b[:2]
+    shard_b.mkdir(parents=True, exist_ok=True)
+    (shard_b / f"{digest_b}.bin").write_bytes(payload_b)
+    staged_b = tmp_path / "staged_b.bin"
+    staged_b.write_bytes(payload_b)
+    ref_b = store.adopt_file(staged_b, "text/plain", expected_sha256=sha_b)
+    assert ref_b is not None and ref_b.digest == digest_b
+    assert (shard_b / f"{digest_b}.json").is_file()
+    assert not (tmp_path / "attachments" / f"{digest_b}.json").exists()
+    assert store.get_bytes(digest_b) == (payload_b, "text/plain")

@@ -6011,10 +6011,67 @@ def _store_maintenance_thread_main(
                 compression_worker = None
                 logger.debug("compression sweep worker could not start", exc_info=True)
         _run_delegated_sweeps(config_manager, config_dir, live_dir, stop_event)
+        # When delegated retention is disabled, its loop returns immediately;
+        # continue running the 6h attachment GC loop on this same thread.
+        _run_attachment_gc_sweeps(config_dir, live_dir, stop_event)
         if compression_worker is not None and stop_event.is_set():
             compression_worker.join(timeout=1.0)
     finally:
         done_event.set()
+
+
+def _run_attachment_gc_step(
+    config_dir: Path,
+    live_dir: Path | None,
+    stop_event: threading.Event,
+) -> bool:
+    """Run one locked, freshness-gated attachment GC pass; return whether backlog remains."""
+    if stop_event.is_set():
+        return False
+    try:
+        from local_operator.session.attachment_gc import run_attachment_gc_if_due
+
+        result = run_attachment_gc_if_due(
+            config_dir,
+            live_dir=live_dir,
+            should_stop=stop_event.is_set,
+        )
+        if result is None or not result.budget_exhausted:
+            return False
+        made_progress = (
+            result.blobs_examined > 0
+            or (
+                result.project_orphans_deleted
+                + result.project_images_transcoded
+                + result.project_text_compressed
+            )
+            > 0
+        )
+        return made_progress
+    except Exception:  # noqa: BLE001 — housekeeping never fails session start
+        logger.debug("attachment gc pass failed", exc_info=True)
+        return False
+
+
+def _run_attachment_gc_sweeps(
+    config_dir: Path,
+    live_dir: Path | None,
+    stop_event: threading.Event,
+) -> None:
+    """Recurring 6h attachment GC loop on the store-maintenance thread."""
+    if stop_event.is_set():
+        return
+    try:
+        from local_operator.session.attachment_gc import run_attachment_gc_sweeps
+
+        run_attachment_gc_sweeps(
+            config_dir,
+            live_dir=live_dir,
+            should_stop=stop_event.is_set,
+            wait=stop_event.wait,
+        )
+    except Exception:  # noqa: BLE001 — housekeeping never fails session start
+        logger.debug("attachment gc sweeps failed", exc_info=True)
 
 
 def _run_compression_sweeps(
@@ -6070,9 +6127,29 @@ def _run_delegated_sweeps(
         return
     try:
         from local_operator.session.delegated_retention import (
+            STEADY_SWEEP_S,
             live_policy_provider,
             run_sweeps,
         )
+
+        def _wait_with_attachment_gc(seconds: float) -> bool:
+            if stop_event.is_set():
+                return True
+            if seconds >= STEADY_SWEEP_S:
+                # Piggyback the 6h attachment GC check onto the steady-state wait
+                # so one maintenance thread serves both without spawning another.
+                needs_drain = _run_attachment_gc_step(config_dir, live_dir, stop_event)
+                if needs_drain and not stop_event.is_set():
+                    from local_operator.session.attachment_gc import DRAIN_RESUME_S
+
+                    remaining = float(seconds)
+                    while needs_drain and remaining > DRAIN_RESUME_S and not stop_event.is_set():
+                        if stop_event.wait(DRAIN_RESUME_S):
+                            return True
+                        remaining -= DRAIN_RESUME_S
+                        needs_drain = _run_attachment_gc_step(config_dir, live_dir, stop_event)
+                    return stop_event.wait(max(0.0, remaining))
+            return stop_event.wait(seconds)
 
         run_sweeps(
             config_dir,
@@ -6081,7 +6158,7 @@ def _run_delegated_sweeps(
             actor="startup",
             trigger="session-startup",
             should_stop=stop_event.is_set,
-            wait=stop_event.wait,
+            wait=_wait_with_attachment_gc,
         )
     except Exception:  # noqa: BLE001 — housekeeping never fails session start
         logger.debug("delegated session sweeps failed", exc_info=True)
