@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "cli.update_daemons",
-  "history_sha256": "9f23dda3d655a157e54c02e5bf399baa53bd0e9e5cbe3ad4cf648a49811d5e55",
+  "history_sha256": "f44894494018342a60f6b363865531c3c49cf591d649a5ad4540159480bd78b3",
   "entries": [
     {
       "locale": "hi",
@@ -29,6 +29,46 @@
       "status": "passed",
       "keys_audited": 3,
       "note": "3/3 keys; placeholders/backticks/indent byte-checked; 'सेवा'/'बिल्ड' match glossary and cli.daemon_build; आप imperative 'चलाएँ'; no danda (terse CLI)."
+    },
+    {
+      "locale": "hi",
+      "namespace": "cli.update_daemons",
+      "source_sha256": "cca6124b02c365e63df15644a46121d8a9c8b0435df929a4411f9bf7390bdca7",
+      "target_sha256": "3d46118f9be984f9a7d78d1e363b354e15f55df250aeb90f6a771130b36728db",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5470 translator-only pass; independent of the English author)",
+        "session": "e7c964fcddd4",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt, PR #5470 (fix/pipx-migrate-uv-tool) at English head 79693edc7d. New keys translated: cli.update_daemons.migrate_needs_uv, cli.update_daemons.migrate_next_update, cli.update_daemons.migrate_next_services, cli.update_daemons.inplace_daemons_advice; the other 3 keys in the namespace are unchanged from the last passed row. Independent audit NOT completed: hi must not be treated as carrying an audited cli.update_daemons until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and i18n/style-guides/hi.md. Placeholders ({kind}/{installer}), backticked commands, PATH, uv, lop preserved byte-for-byte. The status label 'install:' in install_inplace_no_pointer is kept verbatim because the neighbouring `install: …` status lines are hardcoded English. No rendered, pseudo, RTL-visual or native-speaker audit claimed."
+    },
+    {
+      "locale": "hi",
+      "namespace": "cli.update_daemons",
+      "source_sha256": "7c41bcc744ace06420d6765a3b07230898e00c7381882ad550f14866e9605a0a",
+      "target_sha256": "a5b1e7086480b8ab1dccff79967d3f49c7b90da33f9a7e0e08c83c5d0735b27e",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5470 translator-only pass; independent of the English author)",
+        "session": "e7c964fcddd4",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Supersedes the translator-only row appended immediately before it in this same uncommitted pass: that row's source_sha256 cca6124b02c3… and target_sha256 3d46118f9be9… were hashed by mistake from the installed pipx runtime's catalogues, not this checkout, so it is stale from birth and carries no translation claim. Translator-only receipt, PR #5470 (fix/pipx-migrate-uv-tool) at English head 79693edc7d. New keys translated: cli.update_daemons.migrate_needs_uv, cli.update_daemons.migrate_next_update, cli.update_daemons.migrate_next_services, cli.update_daemons.inplace_daemons_advice; the other 3 keys in the namespace are unchanged from the last passed row. Independent audit NOT completed: hi must not be treated as carrying an audited cli.update_daemons until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and i18n/style-guides/hi.md. Placeholders ({kind}/{installer}), backticked commands, PATH, uv, lop preserved byte-for-byte. The status label 'install:' in install_inplace_no_pointer is kept verbatim because the neighbouring `install: …` status lines are hardcoded English. No rendered, pseudo, RTL-visual or native-speaker audit claimed."
     }
   ]
 }

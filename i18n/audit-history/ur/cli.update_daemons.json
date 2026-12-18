@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "cli.update_daemons",
-  "history_sha256": "29b0d2ab1478290e324a457bd4c3743ea33d925cfea13a9d3c3526c6a099e06a",
+  "history_sha256": "60beddde0980ad66aba9f8abd1636b7a19b78152963b6f276b6f4fbbd0d16f4b",
   "entries": [
     {
       "locale": "ur",
@@ -29,6 +29,46 @@
       "status": "passed",
       "keys_audited": 3,
       "note": "3/3 keys; placeholders/backticks/indent byte-checked; storage order logical, zero Cf/bidi control chars; 'سروس' per glossary; feminine agreement (اپ ڈیٹ ... ہو گئی، سروسز ... چل رہی ہیں) correct; آپ imperative 'چلائیں'. Nit: 'بلڈ' (78 corpus uses) vs 'بِلڈ' with zer in cli.daemon_build (6 uses) — pre-existing corpus drift, same word, not introduced here. TUI/terminal bidi rendering not verified (storage only)."
+    },
+    {
+      "locale": "ur",
+      "namespace": "cli.update_daemons",
+      "source_sha256": "cca6124b02c365e63df15644a46121d8a9c8b0435df929a4411f9bf7390bdca7",
+      "target_sha256": "b01391e349fd96259ab76b97f7e75d6fc2e2e671adc46bd2c4a575dd00516053",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5470 translator-only pass; independent of the English author)",
+        "session": "e7c964fcddd4",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt, PR #5470 (fix/pipx-migrate-uv-tool) at English head 79693edc7d. New keys translated: cli.update_daemons.migrate_needs_uv, cli.update_daemons.migrate_next_update, cli.update_daemons.migrate_next_services, cli.update_daemons.inplace_daemons_advice; the other 3 keys in the namespace are unchanged from the last passed row. Independent audit NOT completed: ur must not be treated as carrying an audited cli.update_daemons until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and i18n/style-guides/ur.md. Placeholders ({kind}/{installer}), backticked commands, PATH, uv, lop preserved byte-for-byte. The status label 'install:' in install_inplace_no_pointer is kept verbatim because the neighbouring `install: …` status lines are hardcoded English. No rendered, pseudo, RTL-visual or native-speaker audit claimed."
+    },
+    {
+      "locale": "ur",
+      "namespace": "cli.update_daemons",
+      "source_sha256": "7c41bcc744ace06420d6765a3b07230898e00c7381882ad550f14866e9605a0a",
+      "target_sha256": "024ca3b4ef96de0ed661ac041d8b51eec42f6a55a14b760d34f2da6d11fe8a7d",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5470 translator-only pass; independent of the English author)",
+        "session": "e7c964fcddd4",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Supersedes the translator-only row appended immediately before it in this same uncommitted pass: that row's source_sha256 cca6124b02c3… and target_sha256 b01391e349fd… were hashed by mistake from the installed pipx runtime's catalogues, not this checkout, so it is stale from birth and carries no translation claim. Translator-only receipt, PR #5470 (fix/pipx-migrate-uv-tool) at English head 79693edc7d. New keys translated: cli.update_daemons.migrate_needs_uv, cli.update_daemons.migrate_next_update, cli.update_daemons.migrate_next_services, cli.update_daemons.inplace_daemons_advice; the other 3 keys in the namespace are unchanged from the last passed row. Independent audit NOT completed: ur must not be treated as carrying an audited cli.update_daemons until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and i18n/style-guides/ur.md. Placeholders ({kind}/{installer}), backticked commands, PATH, uv, lop preserved byte-for-byte. The status label 'install:' in install_inplace_no_pointer is kept verbatim because the neighbouring `install: …` status lines are hardcoded English. No rendered, pseudo, RTL-visual or native-speaker audit claimed."
     }
   ]
 }

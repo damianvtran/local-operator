@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "cli.update_daemons",
-  "history_sha256": "2bbe8473127a094bd3d5dda60bff430b3e3ee2afb33bba6143afeb97655d6616",
+  "history_sha256": "00befb37b907e10d9851c90e180866d498228e1210e3294c0a8fe61b99876fed",
   "entries": [
     {
       "locale": "zh-CN",
@@ -29,6 +29,46 @@
       "status": "passed",
       "keys_audited": 3,
       "note": "3/3 keys; placeholders/backticks/indent byte-checked; full-width colon ：, no final 。; '构建' matches cli.daemon_build (changed from 旧版本); 请 on the next-step directive per zh-CN guide; no spaces around code span matches corpus."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "cli.update_daemons",
+      "source_sha256": "cca6124b02c365e63df15644a46121d8a9c8b0435df929a4411f9bf7390bdca7",
+      "target_sha256": "d570facc9cd5b547fe1dab4ad6cd13d9c4a1d3bd3d62d601f3d406b5e3bd83e5",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5470 translator-only pass; independent of the English author)",
+        "session": "e7c964fcddd4",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt, PR #5470 (fix/pipx-migrate-uv-tool) at English head 79693edc7d. New keys translated: cli.update_daemons.migrate_needs_uv, cli.update_daemons.migrate_next_update, cli.update_daemons.migrate_next_services, cli.update_daemons.inplace_daemons_advice; the other 3 keys in the namespace are unchanged from the last passed row. Independent audit NOT completed: zh-CN must not be treated as carrying an audited cli.update_daemons until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and i18n/style-guides/zh-CN.md. Placeholders ({kind}/{installer}), backticked commands, PATH, uv, lop preserved byte-for-byte. The status label 'install:' in install_inplace_no_pointer is kept verbatim because the neighbouring `install: …` status lines are hardcoded English. No rendered, pseudo, RTL-visual or native-speaker audit claimed."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "cli.update_daemons",
+      "source_sha256": "7c41bcc744ace06420d6765a3b07230898e00c7381882ad550f14866e9605a0a",
+      "target_sha256": "68d491c42f451937c0a62d11cde8b7ad37e63138edd489513546fc4a6047d6f0",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5470 translator-only pass; independent of the English author)",
+        "session": "e7c964fcddd4",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Supersedes the translator-only row appended immediately before it in this same uncommitted pass: that row's source_sha256 cca6124b02c3… and target_sha256 d570facc9cd5… were hashed by mistake from the installed pipx runtime's catalogues, not this checkout, so it is stale from birth and carries no translation claim. Translator-only receipt, PR #5470 (fix/pipx-migrate-uv-tool) at English head 79693edc7d. New keys translated: cli.update_daemons.migrate_needs_uv, cli.update_daemons.migrate_next_update, cli.update_daemons.migrate_next_services, cli.update_daemons.inplace_daemons_advice; the other 3 keys in the namespace are unchanged from the last passed row. Independent audit NOT completed: zh-CN must not be treated as carrying an audited cli.update_daemons until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and i18n/style-guides/zh-CN.md. Placeholders ({kind}/{installer}), backticked commands, PATH, uv, lop preserved byte-for-byte. The status label 'install:' in install_inplace_no_pointer is kept verbatim because the neighbouring `install: …` status lines are hardcoded English. No rendered, pseudo, RTL-visual or native-speaker audit claimed."
     }
   ]
 }

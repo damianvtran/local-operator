@@ -1,5 +1,9 @@
 {
   "cli.update_daemons.incomplete_heading": "اپ ڈیٹ انسٹال ہو گئی، لیکن یہ سروسز ابھی بھی پرانے بلڈ پر چل رہی ہیں:",
   "cli.update_daemons.incomplete_row": "  {name}: {remedy}",
-  "cli.update_daemons.remedy_fallback": "وجہ اور اسے نئے بلڈ پر منتقل کرنے کا طریقہ جاننے کے لیے `lop services status` چلائیں"
+  "cli.update_daemons.remedy_fallback": "وجہ اور اسے نئے بلڈ پر منتقل کرنے کا طریقہ جاننے کے لیے `lop services status` چلائیں",
+  "cli.update_daemons.migrate_needs_uv": "منتقلی سے انکار: جنریشن لے آؤٹ `uv` سے بنتا ہے، اور PATH پر `uv` نہیں ملا۔ `uv` انسٹال کریں، پھر `lop install migrate` دوبارہ چلائیں؛ کچھ بھی کاپی نہیں کیا گیا",
+  "cli.update_daemons.migrate_next_update": "{installer} اب PATH پر موجود `lop` کو تبدیل نہیں کرتا؛ اسے `lop update` سے اپ ڈیٹ کریں (`uv` درکار ہے)",
+  "cli.update_daemons.migrate_next_services": "اگلا قدم: serve ڈیمن اور زیرِ نگرانی ڈیمنز کو اس جنریشن پر منتقل کرنے کے لیے `lop services restart` چلائیں، پھر فارغ سیشنز منتقل کرنے کے لیے `lop refresh --all` چلائیں",
+  "cli.update_daemons.inplace_daemons_advice": "انسٹالیشن اپنی جگہ پر ہی بدل دی گئی، اس لیے چلتے ڈیمنز ابھی بھی پچھلے بلڈ پر ہیں اور `lop update` انہیں یہاں سے منتقل نہیں کر سکتا۔ `lop install migrate` اور پھر `lop services restart` چلائیں، یا ایپ اور اس کے ڈیمنز دوبارہ شروع کریں"
 }

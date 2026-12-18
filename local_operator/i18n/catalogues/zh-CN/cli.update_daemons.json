@@ -1,5 +1,9 @@
 {
   "cli.update_daemons.incomplete_heading": "更新已安装，但以下服务仍在运行旧构建：",
   "cli.update_daemons.incomplete_row": "  {name}：{remedy}",
-  "cli.update_daemons.remedy_fallback": "请运行`lop services status`查看原因以及如何将其切换到新构建"
+  "cli.update_daemons.remedy_fallback": "请运行`lop services status`查看原因以及如何将其切换到新构建",
+  "cli.update_daemons.migrate_needs_uv": "拒绝迁移：代次布局需用`uv`构建，但在PATH中未找到`uv`。请安装`uv`，然后重新运行`lop install migrate`；未复制任何内容",
+  "cli.update_daemons.migrate_next_update": "{installer}不再更改PATH上的`lop`；请使用`lop update`更新它（需要`uv`）",
+  "cli.update_daemons.migrate_next_services": "下一步：请运行`lop services restart`，将serve守护进程和受监督的守护进程切换到此代次，然后运行`lop refresh --all`切换空闲会话",
+  "cli.update_daemons.inplace_daemons_advice": "安装已被原地替换，因此运行中的守护进程仍在旧构建上，`lop update`无法从这里将它们切换到新构建。请运行`lop install migrate`，然后运行`lop services restart`，或重启应用及其守护进程"
 }

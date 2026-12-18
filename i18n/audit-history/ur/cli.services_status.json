@@ -1,0 +1,48 @@
+{
+  "schema": 1,
+  "locale": "ur",
+  "namespace": "cli.services_status",
+  "history_sha256": "e356a123eb389369c501a923984c6ca22b5a80049fdd7a80849b4082e7492fcb",
+  "entries": [
+    {
+      "locale": "ur",
+      "namespace": "cli.services_status",
+      "source_sha256": "ae14884d1c5a795724b95b29f8abe620975e96cc895384923788faa1b22611df",
+      "target_sha256": "3ae5959989b421ec59e5316f931d7917e14e6c74e0447b31236e12662eb59d32",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5470 translator-only pass; independent of the English author)",
+        "session": "e7c964fcddd4",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt, PR #5470 (fix/pipx-migrate-uv-tool) at English head 79693edc7d. New keys translated: cli.services_status.restart_inplace_no_pointer, cli.services_status.install_inplace_no_pointer, cli.services_status.serve_inplace_no_pointer; the other 14 keys in the namespace are unchanged from the last passed row. Independent audit NOT completed: ur must not be treated as carrying an audited cli.services_status until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and i18n/style-guides/ur.md. Placeholders ({kind}/{installer}), backticked commands, PATH, uv, lop preserved byte-for-byte. The status label 'install:' in install_inplace_no_pointer is kept verbatim because the neighbouring `install: …` status lines are hardcoded English. No rendered, pseudo, RTL-visual or native-speaker audit claimed."
+    },
+    {
+      "locale": "ur",
+      "namespace": "cli.services_status",
+      "source_sha256": "aa53f9ead8343719f127990deb0b3c0cf9712d5f1882b75900b1a36b75ca627f",
+      "target_sha256": "1ce6d84f5288f7949268cbeeaf9b6cb6de7be5a90b099c2e29beb91a99392d2a",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5470 translator-only pass; independent of the English author)",
+        "session": "e7c964fcddd4",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Supersedes the translator-only row appended immediately before it in this same uncommitted pass: that row's source_sha256 ae14884d1c5a… and target_sha256 3ae5959989b4… were hashed by mistake from the installed pipx runtime's catalogues, not this checkout, so it is stale from birth and carries no translation claim. Translator-only receipt, PR #5470 (fix/pipx-migrate-uv-tool) at English head 79693edc7d. New keys translated: cli.services_status.restart_inplace_no_pointer, cli.services_status.install_inplace_no_pointer, cli.services_status.serve_inplace_no_pointer; the other 14 keys in the namespace are unchanged from the last passed row. Independent audit NOT completed: ur must not be treated as carrying an audited cli.services_status until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and i18n/style-guides/ur.md. Placeholders ({kind}/{installer}), backticked commands, PATH, uv, lop preserved byte-for-byte. The status label 'install:' in install_inplace_no_pointer is kept verbatim because the neighbouring `install: …` status lines are hardcoded English. No rendered, pseudo, RTL-visual or native-speaker audit claimed."
+    }
+  ]
+}
