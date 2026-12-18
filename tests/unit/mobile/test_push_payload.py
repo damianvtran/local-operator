@@ -1599,6 +1599,36 @@ def test_notification_emit_key_is_sha256_and_disjoint_per_item_and_revision() ->
     assert not k1.startswith(push_payload.ATTENTION_KEY_PREFIX)
 
 
+def test_ask_emit_key_is_sha256_disjoint_and_per_session_and_ask() -> None:
+    key = push_payload.ask_emit_key("s-1", "a-3f07")
+    assert re.fullmatch(r"[0-9a-f]{64}", key)
+    assert key == hashlib.sha256(b"lo-push-v1:ask:s-1:a-3f07").hexdigest()
+    # Ask ids are minted per session, so the session is part of the identity.
+    assert push_payload.ask_emit_key("s-2", "a-3f07") != key
+    assert push_payload.ask_emit_key("s-1", "a-9a2c") != key
+    assert key != push_payload.notification_emit_key("a-3f07", 1)
+    assert not key.startswith(push_payload.ATTENTION_KEY_PREFIX)
+
+
+def test_ask_payload_is_the_completion_shape_with_no_new_field() -> None:
+    """Version skew: the cloud validates ``extra="forbid"``, so the ask rides
+    ``completion_token`` rather than a field of its own."""
+    ask = push_payload.ask_payload(
+        computer="c" * 22,
+        conversation="h" * 22,
+        ask_id="a-3f07",
+        emit_id="e" * 32,
+        count=1,
+        sound="soft-pulse",
+    )
+    baseline = completion_payload(**COMPLETION_INPUT)
+    assert set(ask) - {push_payload.URGENCY_FIELD} == set(baseline)
+    assert ask["type"] == TYPE_COMPLETION
+    assert ask["kind"] == "ask"
+    assert ask["completion_token"] == "ask:a-3f07"
+    assert ask[push_payload.URGENCY_FIELD] == push_payload.URGENCY_HIGH
+
+
 def test_needs_you_alert_copy_previews_on_and_off_with_prefix_dedupe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
