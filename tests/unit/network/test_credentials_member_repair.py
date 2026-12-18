@@ -501,3 +501,209 @@ def test_a_grant_with_no_token_is_a_failed_validation(
     assert grant["code"] == "no_token"
     # No durable verdict is invented: there is nothing a person can act on.
     assert key not in mcp_state.load(NETWORK, root)
+
+
+# ---------------------------------------------------------------------------
+# Review round 1, R1-M1: the member ``--repair`` re-pulls a PRESENT ref whose
+# recorded evidence is an owner refusal — the retry readiness names for it.
+# ---------------------------------------------------------------------------
+
+REF = "NOTES_TOKEN"
+REF_VALUE = "ref-copy-value-never-printed"
+OTHER_KEY = "secret:OTHER_TOKEN"
+
+
+def _ref_root(root: Path, monkeypatch: pytest.MonkeyPatch, *, present: bool) -> str:
+    """A holder of ``secret:NOTES_TOKEN`` owned by PEER, with a notes server."""
+    import json
+
+    from local_operator.network import identity as identity_mod
+    from local_operator.network.credentials.types import credential_key_for_secret
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+    monkeypatch.setattr(
+        identity_mod,
+        "load",
+        lambda *args, **kwargs: SimpleNamespace(device_id=SELF, name="laptop"),
+    )
+    store.save(_record(), root)
+    key = credential_key_for_secret(REF)
+    _place(root, key, kind="store-secret")
+    (root / "mcp.json").write_text(
+        json.dumps(
+            {"mcpServers": {"notes": {"command": "/bin/echo", "env": {"T": "${" + REF + "}"}}}}
+        ),
+        encoding="utf-8",
+    )
+    if present:
+        from local_operator.secrets import access
+
+        secret_store = access.open_store(root, create=True)
+        secret_store.initialize()
+        secret_store.set(REF, b"stale-local-copy")
+    # An unrelated key's evidence: the repair must leave it byte-for-byte alone.
+    mcp_state.record(
+        NETWORK, OTHER_KEY, state="synced", owner_device=PEER, owner_name="macbook", root=root
+    )
+    return key
+
+
+def _servers() -> list[dict[str, Any]]:
+    return [{"name": "notes", "url": "", "refs": [{"id": REF}]}]
+
+
+def _recording_relay(monkeypatch: pytest.MonkeyPatch, answer: Any = None) -> list[tuple[str, str]]:
+    from local_operator.network import cli as net_cli
+
+    calls: list[tuple[str, str]] = []
+
+    def relay(op: str, *, timeout: float = 5.0, **fields: Any) -> dict[str, Any]:
+        calls.append((op, str(fields.get("credential_key") or "")))
+        if op == "credential_sync_pull":
+            if answer is not None:
+                return answer(str(fields["credential_key"]))
+            return {"ok": True, "state": "synced", "code": ""}
+        return {"kind": "ack", "changed": [], "owners": 0}
+
+    monkeypatch.setattr(net_cli, "_relay_answer", relay)
+    monkeypatch.setattr(
+        net_cli,
+        "_direct_copy_pull",
+        lambda *args, **kwargs: pytest.fail("the fallback dialled over a working relay"),
+    )
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("state", "code"),
+    [
+        ("revoked", "not_a_holder"),
+        ("expired", "no_local_credential"),
+        ("unauthorized", "grant_invalid"),
+        ("unavailable", "not_copyable"),
+    ],
+)
+def test_member_repair_re_pulls_a_present_ref_the_owner_refused(
+    state: str, code: str, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RED on f443f560: a present ref was skipped, so the remedy was a no-op."""
+    from local_operator.network import cli as net_cli
+
+    key = _ref_root(root, monkeypatch, present=True)
+    mcp_state.record(
+        NETWORK, key, state=state, code=code, owner_device=PEER, owner_name="macbook", root=root
+    )
+    calls = _recording_relay(monkeypatch)
+
+    receipt = net_cli._member_repair_receipt(root, _servers())
+
+    assert [call for call in calls if call[0] == "credential_sync_pull"] == [
+        ("credential_sync_pull", key)
+    ]
+    assert receipt["notes"]["pulled"] == [{"key": key, "ok": True, "state": "synced", "code": ""}]
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        None,
+        {"state": "synced"},
+        {"state": "held", "until": 9e12},
+        {"state": "unavailable", "code": "owner_offline"},
+        {"state": "unavailable", "code": "owner_unreachable"},
+        # A refusal recorded against an EARLIER owner says nothing about this share.
+        {"state": "revoked", "code": "not_a_holder", "owner_device": "d_" + "9" * 32},
+    ],
+)
+def test_member_repair_leaves_a_present_ref_without_a_current_refusal_alone(
+    evidence: dict[str, Any] | None, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.network import cli as net_cli
+
+    key = _ref_root(root, monkeypatch, present=True)
+    if evidence is not None:
+        fields = {"owner_device": PEER, "owner_name": "macbook", **evidence}
+        mcp_state.record(NETWORK, key, root=root, **fields)
+    calls = _recording_relay(monkeypatch)
+
+    receipt = net_cli._member_repair_receipt(root, _servers())
+
+    assert [op for op, _key in calls] == ["credential_placement"]
+    assert receipt["notes"]["pulled"] == []
+
+
+def test_member_repair_still_pulls_a_missing_ref_once(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.network import cli as net_cli
+
+    key = _ref_root(root, monkeypatch, present=False)
+    calls = _recording_relay(monkeypatch)
+
+    net_cli._member_repair_receipt(root, _servers())
+
+    assert calls == [("credential_placement", ""), ("credential_sync_pull", key)]
+
+
+def test_member_repair_pull_records_synced_and_readiness_clears_the_refusal(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The remedy end to end: refusal → repair → real ``pull_now`` → green row.
+
+    The relay op is routed to a real ``SyncEngine.pull_now`` over the scripted
+    link, so the ``synced`` record is written by the production path, then the
+    readiness fact and row are recomputed from the same root.
+    """
+    import json
+
+    from local_operator.network import cli as net_cli
+    from local_operator.network import readiness
+    from tests.unit.network.test_readiness import _FakeViewer
+
+    key = _ref_root(root, monkeypatch, present=True)
+    mcp_state.record(
+        NETWORK,
+        key,
+        state="revoked",
+        code="not_a_holder",
+        owner_device=PEER,
+        owner_name="macbook",
+        root=root,
+    )
+    other_before = mcp_state.load(NETWORK, root)[OTHER_KEY]
+
+    def _rows() -> dict[str, Any]:
+        (server,) = readiness.mcp_servers_fact(root, read_only=True)["servers"]
+        member = SimpleNamespace(device_id=SELF)
+        (row,) = readiness.mcp_credential_rows(
+            member,
+            {"mcp": {"servers": [server]}},
+            viewer=_FakeViewer(),
+            peer_label="laptop",
+        )
+        return row
+
+    before = _rows()
+    assert before["ok"] is False and before["code"] == readiness.CODE_OBSERVED_FAILURE
+
+    link = FakeLink()
+    link.copy_value = {"name": REF, "value": REF_VALUE.encode().hex(), "description": ""}
+    engine = _engine(root, link)
+    calls = _recording_relay(monkeypatch, answer=engine.pull_now)
+
+    receipt = net_cli._member_repair_receipt(root, _servers())
+
+    assert [call for call in calls if call[0] == "credential_sync_pull"] == [
+        ("credential_sync_pull", key)
+    ]
+    assert receipt["notes"]["pulled"] == [{"key": key, "ok": True, "state": "synced", "code": ""}]
+    evidence = mcp_state.load(NETWORK, root)
+    assert evidence[key]["state"] == "synced" and evidence[key]["owner_device"] == PEER
+    # No state change to an unrelated key, and no value in the receipt.
+    assert evidence[OTHER_KEY] == other_before
+    assert REF_VALUE not in json.dumps(receipt)
+
+    after = _rows()
+    assert after["ok"] is True and not after.get("code"), after
+    assert "last accepted" in after["detail"]
+    assert REF_VALUE not in json.dumps(after)

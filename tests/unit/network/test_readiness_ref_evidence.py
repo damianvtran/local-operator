@@ -329,7 +329,15 @@ def test_peer_fact_attaches_owner_matched_evidence(
     )
     ref = _fact_ref(root)
     assert ref["set"] is True
-    assert set(ref["evidence"]) == {"state", "code", "owner_device", "owner_name", "at"}
+    assert set(ref["evidence"]) == {
+        "state",
+        "code",
+        "owner_device",
+        "owner_name",
+        "at",
+        "network_id",
+    }
+    assert ref["evidence"]["network_id"] == NETWORK
     assert ref["evidence"]["state"] == "revoked" and ref["evidence"]["owner_device"] == OWNER
     # And the viewer reads it end to end as a fresh refusal.
     row = _row({**readiness.mcp_servers_fact(root)["servers"][0], "name": "notes"})
@@ -419,9 +427,259 @@ def test_fact_and_row_never_dial_or_read_a_value(
     monkeypatch.setattr(socket.socket, "connect", boom)
     monkeypatch.setattr(SecretStore, "get", boom)
     monkeypatch.setattr(SecretStore, "read_for_copy", boom)
+    # Readiness is read-only even though repair now re-pulls a refused ref (R1-M1):
+    # neither the pull primitive nor the CLI relay seam may run from here.
+    from local_operator.network import cli as net_cli
+    from local_operator.network.credentials import sync
+
+    monkeypatch.setattr(sync.SyncEngine, "pull_now", boom)
+    monkeypatch.setattr(net_cli, "_relay_answer", boom)
+    monkeypatch.setattr(net_cli, "_direct_copy_pull", boom)
     fact = readiness.mcp_servers_fact(root, read_only=True)
     assert fact["servers"][0]["refs"][0]["set"] is True  # the real store answered
     row = _row(fact["servers"][0])
     assert SENTINEL not in json.dumps(fact) and SENTINEL not in json.dumps(row)
     assert row["ok"] is False and row["code"] == readiness.CODE_OBSERVED_FAILURE
     assert row["observed"]["ref_evidence"][0]["state"] == "expired"
+
+
+# ---------------------------------------------------------------------------
+# Review round 1 (2026-12-18): mixed evidence, every network, typed fields.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "b_evidence",
+    [
+        None,
+        _evidence("unavailable", code="owner_offline"),
+        _evidence("unavailable", code="owner_unreachable"),
+        _evidence("unavailable", code=""),
+        {**_evidence("held"), "until": 9e12},
+    ],
+    ids=["none", "owner_offline", "owner_unreachable", "unavailable-blank", "held"],
+)
+def test_mixed_evidence_keeps_the_presence_only_row(b_evidence: dict[str, Any] | None) -> None:
+    """M-1/D1, RED on f443f560: one synced ref read the whole server as accepted."""
+    now = time.time()
+    if b_evidence is not None:
+        b_evidence = {**b_evidence, "at": now - 10}
+    row = _row(
+        _stdio(
+            _ref("A_TOKEN", evidence=_evidence("synced", at=now - 60)),
+            _ref("B_TOKEN", evidence=b_evidence),
+        )
+    )
+    assert row["ok"] is True and row.get("code") is None, row
+    assert row["detail"] == PRESENT  # the #5020 sentence, byte for byte
+    assert row["remedies"] == []
+    assert row["observed"]["server"] == "notes"
+    assert row["observed"]["refs"] == ["A_TOKEN", "B_TOKEN"]
+    readings = row["observed"]["ref_evidence"]
+    assert readings[0]["id"] == "A_TOKEN" and readings[0]["state"] == "synced"
+    assert [reading["id"] for reading in readings] == (
+        ["A_TOKEN"] if b_evidence is None else ["A_TOKEN", "B_TOKEN"]
+    )
+
+
+def test_every_ref_synced_keeps_the_accepted_row_naming_each() -> None:
+    now = time.time()
+    row = _row(
+        _stdio(
+            _ref("A_TOKEN", evidence=_evidence("synced", at=now - 60)),
+            _ref("B_TOKEN", evidence=_evidence("synced", at=now - 30)),
+        )
+    )
+    assert row["ok"] is True
+    assert "its copy of A_TOKEN, B_TOKEN from macbook was last accepted" in row["detail"]
+
+
+@pytest.mark.parametrize(
+    ("evidence", "refused"),
+    [
+        ({"state": "revoked"}, True),
+        ({"state": "expired"}, True),
+        ({"state": "unauthorized", "code": "grant_invalid"}, True),
+        ({"state": "unavailable", "code": "not_copyable"}, True),
+        ({"state": "unavailable", "code": "apply_failed"}, True),
+        ({"state": "unavailable", "code": "owner_offline"}, False),
+        ({"state": "unavailable", "code": "owner_unreachable"}, False),
+        ({"state": "unavailable", "code": ""}, False),
+        ({"state": "held"}, False),
+        ({"state": "synced"}, False),
+        ({"state": ["revoked"]}, False),
+        ({"state": "unavailable", "code": ["owner_offline"]}, False),
+        (None, False),
+    ],
+)
+def test_ref_evidence_refused_is_the_shared_predicate(
+    evidence: dict[str, Any] | None, refused: bool
+) -> None:
+    assert readiness.ref_evidence_refused(evidence) is refused
+
+
+def test_non_string_evidence_fields_are_dropped_not_stringified() -> None:
+    """R1-n2: ``{"code": ["x"]}`` must not reach the row as ``"['x']"``."""
+    evidence = {**_evidence("revoked", at=time.time() - 30), "code": ["x"], "owner_name": 7}
+    row = _row(_stdio(_ref(evidence=evidence)))
+    assert row["ok"] is False
+    (reading,) = row["observed"]["ref_evidence"]
+    assert reading["code"] == ""
+    assert "['x']" not in json.dumps(row)
+    # owner_name (an int) is dropped, so the sentence falls back to the device id.
+    assert f": {OWNER} refused its last sync" in row["detail"], row["detail"]
+
+
+def test_peer_fact_drops_non_string_evidence_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _peer_root(tmp_path, monkeypatch)
+    path = mcp_state.mcp_auth_path(NETWORK, root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "entries": {
+                    credential_key_for_secret(REF): {
+                        "state": "revoked",
+                        "code": ["x"],
+                        "owner_device": OWNER,
+                        "owner_name": {"n": 1},
+                        "at": "soon",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    evidence = _fact_ref(root)["evidence"]
+    assert evidence == {"state": "revoked", "owner_device": OWNER, "network_id": NETWORK}
+
+
+SECOND = "n_" + "b" * 24
+
+
+def _second_network(root: Path, *, name: str, holder: bool) -> None:
+    """A second network record carrying the same secret, owned by the same peer."""
+    from local_operator.network.credentials import placement as placement_mod
+
+    record = _record()
+    record.network_id = SECOND
+    record.name = name
+    net_store.save(record, root)
+    with placement_mod.mutate(SECOND, root=root, self_device=OWNER) as document:
+        document.declare(
+            credential_key_for_secret(REF),
+            owner_device=OWNER,
+            owner_device_name="macbook",
+            provider="secret",
+            kind="store-secret",
+            by=OWNER,
+        )
+        if holder:
+            document.grant(credential_key_for_secret(REF), SELF, by=OWNER)
+
+
+def _record_in(network_id: str, root: Path, state: str, *, at: float, code: str = "") -> None:
+    mcp_state.record(
+        network_id,
+        credential_key_for_secret(REF),
+        state=state,
+        code=code,
+        owner_device=OWNER,
+        owner_name="macbook",
+        root=root,
+    )
+    # ``record`` stamps now; pin the stamp so "most recent" is deterministic.
+    path = mcp_state.mcp_auth_path(network_id, root)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["entries"][credential_key_for_secret(REF)]["at"] = at
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+# The first record is "home-net"; "a-net" sorts BEFORE it and "z-net" after, so
+# each case runs with the second network first and last in ``list_networks``.
+ORDERS = pytest.mark.parametrize("second_name", ["a-net", "z-net"])
+
+
+@ORDERS
+def test_multi_network_refusal_behind_a_non_holder_network_still_fails(
+    second_name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-M2, RED on f443f560 for ``a-net``: the first network hid the refusal."""
+    root = _peer_root(tmp_path, monkeypatch)
+    _second_network(root, name=second_name, holder=False)
+    # This device holds the share only in home-net; it is refused there.
+    _record_in(NETWORK, root, "revoked", code="not_a_holder", at=time.time() - 30)
+    # Evidence in a network where this device is NOT a holder never counts, not
+    # even a newer ``synced``.
+    _record_in(SECOND, root, "synced", at=time.time() - 5)
+    evidence = _fact_ref(root)["evidence"]
+    assert evidence["state"] == "revoked" and evidence["network_id"] == NETWORK
+    row = _row(readiness.mcp_servers_fact(root)["servers"][0])
+    assert row["ok"] is False and row["code"] == readiness.CODE_OBSERVED_FAILURE, row
+
+
+@ORDERS
+@pytest.mark.parametrize("refused_in", ["home", "second"])
+def test_multi_network_refusal_wins_over_a_later_synced(
+    second_name: str, refused_in: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _peer_root(tmp_path, monkeypatch)
+    _second_network(root, name=second_name, holder=True)
+    refused, synced = (NETWORK, SECOND) if refused_in == "home" else (SECOND, NETWORK)
+    _record_in(refused, root, "unauthorized", code="grant_invalid", at=time.time() - 120)
+    _record_in(synced, root, "synced", at=time.time() - 5)
+    evidence = _fact_ref(root)["evidence"]
+    assert evidence["state"] == "unauthorized" and evidence["network_id"] == refused
+    row = _row(readiness.mcp_servers_fact(root)["servers"][0])
+    assert row["ok"] is False and row["code"] == readiness.CODE_OBSERVED_FAILURE, row
+
+
+@ORDERS
+@pytest.mark.parametrize("newer_in", ["home", "second"])
+def test_multi_network_synced_in_both_reads_the_latest(
+    second_name: str, newer_in: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _peer_root(tmp_path, monkeypatch)
+    _second_network(root, name=second_name, holder=True)
+    newer, older = (NETWORK, SECOND) if newer_in == "home" else (SECOND, NETWORK)
+    newest_at = time.time() - 60
+    _record_in(older, root, "synced", at=time.time() - 3000)
+    _record_in(newer, root, "synced", at=newest_at)
+    evidence = _fact_ref(root)["evidence"]
+    assert evidence["state"] == "synced" and evidence["network_id"] == newer
+    assert evidence["at"] == newest_at
+    row = _row(readiness.mcp_servers_fact(root)["servers"][0])
+    assert row["ok"] is True and "1 min ago" in row["detail"], row
+
+
+def test_network_list_is_read_once_per_fact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-n1: two servers referencing secrets read the network list once."""
+    root = _peer_root(tmp_path, monkeypatch)
+    (root / "mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "notes": {"command": "/bin/echo", "env": {"T": "${" + REF + "}"}},
+                    "wiki": {"command": "/bin/echo", "env": {"W": "${WIKI_TOKEN}"}},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    calls: list[int] = []
+    real = net_store.list_networks
+
+    def counting(*args: Any, **kwargs: Any) -> Any:
+        import traceback
+
+        if any(frame.name == "networks" for frame in traceback.extract_stack()):
+            calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(net_store, "list_networks", counting)
+    readiness.mcp_servers_fact(root)
+    assert len(calls) == 1

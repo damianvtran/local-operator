@@ -15627,6 +15627,20 @@ def _member_repair_receipt(
             return None
         return found
 
+    def _ref_refused_here(ref_id: str) -> bool:
+        # The readiness reading, not a second one: same guards (placement entry,
+        # this device a holder, a peer owner, evidence naming that owner), same
+        # every-network selection and the same refusal predicate.
+        from local_operator.network.readiness import (
+            latest_ref_evidence,
+            ref_evidence_refused,
+        )
+
+        try:
+            return ref_evidence_refused(latest_ref_evidence(root, ref_id))
+        except Exception:  # noqa: BLE001 — unreadable evidence is no refusal to retry
+            return False
+
     for server in servers:
         name = str(server.get("name") or "")
         if not name:
@@ -15637,17 +15651,29 @@ def _member_repair_receipt(
         # A server this device OWNS has nothing to pull; the owner path above
         # already handled it. The entry check below is what decides that.
 
-        # 2. REFERENCE COPIES, only for a key the local store does NOT hold and a
-        #    PEER owns. ``credential_source`` is the same read-only answer the
-        #    status rows use.
+        # 2. REFERENCE COPIES, for a key a PEER owns that the local store does NOT
+        #    hold — or holds, but whose last sync the owner REFUSED. ``credential_
+        #    source`` is the same read-only answer the status rows use.
+        #
+        #    WHY THE REFUSED-BUT-PRESENT ARM (review round 1, R1-M1): readiness
+        #    reads a present ref with a recorded owner refusal as red and names
+        #    this repair as the retry. Skipping every present ref made that remedy
+        #    a no-op, so the row could never clear. The pull is ``pull_now``,
+        #    which records ``synced`` on ``applied``/``in_sync`` — the record that
+        #    clears the refusal. ONLY a refusal triggers it, by readiness's own
+        #    predicate and evidence selection: a present ref with no, synced,
+        #    held or owner-absent evidence is still left alone (no new dial).
         for ref in server.get("refs") or []:
             if not isinstance(ref, Mapping):
                 continue
             ref_id = str(ref.get("id") or "")
-            if not ref_id or credential_source(ref_id, root) == "encrypted":
+            if not ref_id:
                 continue
+            present = credential_source(ref_id, root) == "encrypted"
             key = credential_key_for_secret(ref_id)
             if _held_by_peer(key) is None:
+                continue
+            if present and not _ref_refused_here(ref_id):
                 continue
             try:
                 detail = _relay_answer("credential_sync_pull", timeout=30.0, credential_key=key)
