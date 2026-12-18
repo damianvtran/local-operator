@@ -2380,9 +2380,13 @@ def _next_env_untracked_on_disk(real: str, witness: _NextEnvWitness, names: set[
     # The folded key also covers names absent on this filesystem, but cannot
     # model every filesystem's equivalence. Test raw, deduplicated basenames
     # against the witnessed inode without following links or leaving the root.
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    directory = getattr(os, "O_DIRECTORY", 0)
+    if not nofollow or not directory:
+        return False
     root_stamp, candidate = witness
     try:
-        fd = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fd = os.open(real, os.O_RDONLY | directory | nofollow)
         try:
             if _remnant_stamp(os.fstat(fd)) != root_stamp:
                 return False

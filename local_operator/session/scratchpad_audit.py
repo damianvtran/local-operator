@@ -57,7 +57,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from local_operator.scratchpad import SCRATCHPAD_DIRNAME, scratchpad_budget_bytes
+from local_operator.scratchpad import (
+    SCRATCHPAD_DIRNAME,
+    scratchpad_budget_bytes,
+    stat_allocated_bytes,
+)
 
 #: How deep below the pad a shape may sit. Eight is the content layer's own
 #: bound (``CONTENT_MAX_DEPTH``), so the audit reports as shapes what the
@@ -216,7 +220,7 @@ class _Walk:
             if key in self._seen:
                 return 0
             self._seen.add(key)
-        return info.st_blocks * 512
+        return stat_allocated_bytes(info)
 
     def charge(self, tree: str, depth: int = 0) -> bool:
         """Add ``tree``'s allocated bytes; False when a bound was reached.

@@ -177,3 +177,52 @@ jobs:
         env:
           LOP_SMOKE_USE_UV: "1"
         run: python scripts/smoke_wheel.py --wheel dist/release-gate/local_operator-*.whl
+
+  # Run the self-contained native Windows functional smoke suite against the
+  # single built release wheel outside the repository checkout.
+  release-windows-functional:
+    name: Windows functional smoke (built wheel)
+    needs: [release-artifact-build]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+
+      - name: Download built release wheel
+        uses: actions/download-artifact@v8
+        with:
+          name: release-gate-wheel
+          path: dist/release-gate
+
+      - name: Install built release wheel and smoke test runner
+        shell: pwsh
+        run: |
+          $wheels = @(Get-ChildItem dist/release-gate/local_operator-*.whl)
+          if ($wheels.Count -ne 1) { throw "Expected 1 wheel in dist/release-gate, found $($wheels.Count)" }
+          uv pip install --system --python (Get-Command python).Source $wheels[0].FullName pytest pytest-asyncio
+
+      - name: Run native Windows functional smoke suite against installed wheel
+        shell: pwsh
+        run: |
+          $smokeDir = Join-Path $env:RUNNER_TEMP "win-smoke"
+          New-Item -ItemType Directory -Force $smokeDir | Out-Null
+          Copy-Item tests/unit/test_windows_functional_smoke.py -Destination $smokeDir
+          Set-Location $smokeDir
+          python -c "import local_operator, pathlib; p = pathlib.Path(local_operator.__file__).resolve(); assert 'site-packages' in str(p), p; print('WHEEL:', p)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:HOME = Join-Path $env:RUNNER_TEMP "lop-win-smoke-home"
+          $env:USERPROFILE = $env:HOME
+          $env:LOCAL_OPERATOR_CONFIG_DIR = Join-Path $env:HOME ".local-operator"
+          New-Item -ItemType Directory -Force $env:HOME | Out-Null
+          python -m pytest test_windows_functional_smoke.py -q

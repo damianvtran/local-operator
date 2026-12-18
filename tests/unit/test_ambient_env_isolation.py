@@ -49,6 +49,8 @@ _HARMLESS: dict[str, str] = {
     "SHELL": "which shell to spawn for bash; a name, not a resource",
     "COMSPEC": "Windows shell name",
     "SystemRoot": "Windows system dir",
+    "SYSTEMROOT": "Windows system dir (read by _is_legacy_wsl_bash)",
+    "WINDIR": "Windows system dir (read by _is_legacy_wsl_bash)",
     "LOCALAPPDATA": "Windows app-data root (HOME analogue; tests redirect HOME)",
     "TMPDIR": "scratch root; pytest's tmp_path already lives under it",
     "USER": "display only (banner / peer messaging labels)",
