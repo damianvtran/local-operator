@@ -46,19 +46,22 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import ipaddress
 import json
 import logging
 import math
 import os
+import re
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, runtime_checkable
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, urlsplit
 
 from pydantic import AnyUrl
 
@@ -942,6 +945,168 @@ BROWSER_OPEN_TIMEOUT_S = 5.0
 _BROWSER_OPEN_SNIPPET = "import sys, webbrowser; sys.exit(0 if webbrowser.open(sys.argv[1]) else 1)"
 
 
+class McpAuthorizationUrlError(ValueError):
+    """A sanitized refusal for an untrusted MCP authorization URL.
+
+    The discovered URL is deliberately not an exception argument: it can carry
+    userinfo or other sensitive query data into logs and desktop failures.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("MCP OAuth authorization URL refused by Local Operator safety policy")
+
+
+_AUTHORIZATION_HOSTNAME_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_IPV4_MAX = 0xFFFFFFFF
+
+
+def _ascii_digits(value: str) -> bool:
+    return bool(value) and all("0" <= char <= "9" for char in value)
+
+
+def _ends_in_number(host: str) -> bool:
+    """Whether host parsing must use the numeric IPv4 rules.
+
+    Keep every ``0x``-prefixed final label in this lane, even when its digits
+    are invalid: otherwise a malformed numeric authority could fall back to
+    DNS-label validation and be accepted under a different interpretation.
+    """
+    last = host.rsplit(".", 1)[-1]
+    return _ascii_digits(last) or last.lower().startswith("0x")
+
+
+def _parse_ipv4_number(part: str) -> int | None:
+    """Parse one WHATWG IPv4 number without sockets or platform variation."""
+    if not part:
+        return None
+    radix = 10
+    digits = part
+    if len(part) >= 2 and part[:2].lower() == "0x":
+        radix = 16
+        digits = part[2:]
+        # WHATWG records a validation error for a bare prefix. Local Operator
+        # deliberately refuses it as a malformed numeric authority.
+        if not digits:
+            return None
+    elif len(part) >= 2 and part[0] == "0":
+        radix = 8
+        digits = part[1:]
+
+    allowed = (
+        "0123456789abcdefABCDEF" if radix == 16 else ("01234567" if radix == 8 else "0123456789")
+    )
+    if not digits or any(char not in allowed for char in digits):
+        return None
+
+    # Do not use int(part, 0): its accepted spelling differs from browsers,
+    # and its integer-string digit limit is interpreter-dependent. Manual
+    # ASCII/radix parsing is deterministic and bounds every intermediate.
+    value = 0
+    for char in digits:
+        digit = int(char, 16) if radix == 16 else ord(char) - ord("0")
+        value = value * radix + digit
+        if value > _IPV4_MAX:
+            return None
+    return value
+
+
+def _parse_whatwg_ipv4(host: str) -> int | None:
+    """Return the value of a valid WHATWG IPv4 spelling, otherwise ``None``.
+
+    One through four parts and the spec's shortened-form range checks are
+    supported. The value is for validation only: callers must retain the
+    original URL and query rather than canonicalizing the host.
+    """
+    parts = host.split(".")
+    if not host or len(parts) > 4 or any(not part for part in parts):
+        return None
+    numbers: list[int] = []
+    for part in parts:
+        number = _parse_ipv4_number(part)
+        if number is None:
+            return None
+        numbers.append(number)
+    if not numbers or any(number > 255 for number in numbers[:-1]):
+        return None
+    if numbers[-1] >= 256 ** (5 - len(numbers)):
+        return None
+
+    value = numbers[-1]
+    for index, number in enumerate(numbers[:-1]):
+        value += number * 256 ** (3 - index)
+    return value
+
+
+def validate_authorization_url(url: str) -> str:
+    """Return ``url`` only when it is safe to launch and publish for MCP OAuth.
+
+    Discovery metadata is untrusted. HTTPS is allowed; plain HTTP is limited to
+    the literal loopback hosts used by the existing callback fixtures. Userinfo
+    (including an empty username/password), malformed authorities and ports,
+    control characters, and non-HTTP schemes are refused without echoing the
+    input. This function must run before *both* the browser launcher and the
+    authorization observer; keeping it here also protects non-desktop callers.
+    """
+    try:
+        if (
+            not isinstance(url, str)
+            or not url
+            or "\\" in url
+            or any(ch.isspace() or unicodedata.category(ch).startswith("C") for ch in url)
+        ):
+            raise ValueError
+        parsed = urlsplit(url)
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").lower()
+        port = parsed.port  # Access validates numeric syntax and the port range.
+        has_userinfo = (
+            parsed.username is not None or parsed.password is not None or "@" in parsed.netloc
+        )
+    except Exception:
+        # Parser exceptions can quote the supplied URL; never chain them into
+        # the public failure or a log record.
+        raise McpAuthorizationUrlError() from None
+
+    # The literal HTTP allowlist check deliberately precedes numeric parsing:
+    # browser canonicalization must never turn an alternate HTTP spelling into
+    # an allowed loopback destination.
+    if (
+        scheme not in {"http", "https"}
+        or not host
+        or has_userinfo
+        or port == 0
+        or parsed.netloc.endswith(":")
+        or "://" in parsed.netloc
+        or any(not label for label in host.split("."))
+        or (scheme == "http" and host not in LOOPBACK_HOSTS)
+    ):
+        raise McpAuthorizationUrlError()
+
+    # Validate numeric hosts with the explicit WHATWG-style parser above;
+    # it never rewrites the URL. DNS labels and IPv6 are checked without
+    # resolving the host. LOOPBACK_HOSTS is defined with the callback constants
+    # below; the module is fully initialized before any SDK handler calls this.
+    if ":" in host:
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            raise McpAuthorizationUrlError() from None
+    elif _ends_in_number(host):
+        try:
+            numeric_host = _parse_whatwg_ipv4(host)
+        except Exception:
+            # Keep even an unexpected parser failure on the same sanitized
+            # refusal path as an ordinary malformed numeric authority.
+            raise McpAuthorizationUrlError() from None
+        if numeric_host is None:
+            raise McpAuthorizationUrlError()
+    elif host in {"http", "https"} or any(
+        not _AUTHORIZATION_HOSTNAME_LABEL_RE.fullmatch(label) for label in host.split(".")
+    ):
+        raise McpAuthorizationUrlError()
+    return url
+
+
 async def open_browser_quietly(url: str, *, force_quiet: bool = False) -> bool:
     """Open ``url`` in a browser without letting it print over the frame.
 
@@ -963,6 +1128,14 @@ async def open_browser_quietly(url: str, *, force_quiet: bool = False) -> bool:
     user should see, and paying for an interpreter start to hide it would be
     backwards. A running tool may opt in regardless of terminal logging so
     a foreground browser launcher cannot block its session's event loop.
+
+    This helper applies NO URL policy: it launches whatever it is given. It is
+    shared by callers whose URLs are not MCP authorization requests — the TUI
+    link opener (which admits any http(s) host a user can click) and the
+    native-plugin launcher (a service-supplied loopback ``/launch`` alias) — so
+    a policy here would refuse their legitimate links. A URL that came from MCP
+    discovery metadata must be launched through
+    :func:`open_authorization_url_quietly` instead.
     """
     from local_operator.logger import console_is_silenced
 
@@ -1036,6 +1209,37 @@ async def open_browser_quietly(url: str, *, force_quiet: bool = False) -> bool:
         return True
     await process.wait()
     return process.returncode == 0
+
+
+async def open_authorization_url_quietly(url: str, *, force_quiet: bool = False) -> bool:
+    """Open an MCP authorization ``url`` in a browser, if the safety policy admits it.
+
+    The one launch entry point for URLs taken from MCP discovery metadata, which
+    is untrusted input. It runs :func:`validate_authorization_url` and only then
+    delegates to :func:`open_browser_quietly`; a refusal logs one fixed warning
+    (never the URL, which can carry userinfo or query data) and returns
+    ``False`` without reaching either launcher arm.
+
+    The policy lives HERE and not in :func:`open_browser_quietly` because that
+    helper is shared with callers whose URLs are not authorization requests (see
+    its docstring); gating it would refuse a plain ``http://`` link in the TUI.
+
+    ``False`` is ambiguous between "refused" and "no browser was found", so a
+    caller that publishes the URL when this returns ``False`` must validate it
+    first and refuse to continue, as :meth:`LoopbackAuthFlow.redirect_handler`
+    does before it starts a listener, a notice, or an observer.
+    """
+    try:
+        url = validate_authorization_url(url)
+    except McpAuthorizationUrlError:
+        logger.warning("Browser launch refused by URL safety policy")
+        return False
+    # ``force_quiet`` is forwarded only when set so the default call keeps the
+    # exact ``open_browser_quietly(url)`` shape that every test seam replacing the
+    # launcher already mimics.
+    if force_quiet:
+        return await open_browser_quietly(url, force_quiet=True)
+    return await open_browser_quietly(url)
 
 
 @runtime_checkable
@@ -3213,12 +3417,18 @@ class LoopbackAuthFlow:
         """
         if not self.interactive:
             raise McpAuthRequiredError(self.server_url or self.redirect_uri)
+        # Validate before the listener, launcher, notification, and observer.
+        # The observer is a second publication path, so checking only
+        # webbrowser.open would leave the discovered URL exposed there.
+        authorization_url = validate_authorization_url(authorization_url)
         await self._start_server()
         lines = [
             "\nMCP OAuth authorization required. Open this URL in a browser:",
             f"  <{authorization_url}>",
         ]
-        opened = await open_browser_quietly(authorization_url)
+        # The validated entry point, never the generic helper: the policy then
+        # travels with the launcher instead of depending on the check above.
+        opened = await open_authorization_url_quietly(authorization_url)
         if opened:
             lines.append("(opened in your default browser)")
         observer = AUTHORIZATION_OBSERVER.get()
