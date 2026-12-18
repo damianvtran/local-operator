@@ -46,19 +46,22 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import ipaddress
 import json
 import logging
 import math
 import os
+import re
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, runtime_checkable
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, urlsplit
 
 from pydantic import AnyUrl
 
@@ -942,6 +945,78 @@ BROWSER_OPEN_TIMEOUT_S = 5.0
 _BROWSER_OPEN_SNIPPET = "import sys, webbrowser; sys.exit(0 if webbrowser.open(sys.argv[1]) else 1)"
 
 
+class McpAuthorizationUrlError(ValueError):
+    """A sanitized refusal for an untrusted MCP authorization URL.
+
+    The discovered URL is deliberately not an exception argument: it can carry
+    userinfo or other sensitive query data into logs and desktop failures.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("MCP OAuth authorization URL refused by Local Operator safety policy")
+
+
+_AUTHORIZATION_HOSTNAME_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+
+
+def validate_authorization_url(url: str) -> str:
+    """Return ``url`` only when it is safe to launch and publish for MCP OAuth.
+
+    Discovery metadata is untrusted. HTTPS is allowed; plain HTTP is limited to
+    the literal loopback hosts used by the existing callback fixtures. Userinfo
+    (including an empty username/password), malformed authorities and ports,
+    control characters, and non-HTTP schemes are refused without echoing the
+    input. This function must run before *both* the browser launcher and the
+    authorization observer; keeping it here also protects non-desktop callers.
+    """
+    try:
+        if (
+            not isinstance(url, str)
+            or not url
+            or "\\" in url
+            or any(ch.isspace() or unicodedata.category(ch).startswith("C") for ch in url)
+        ):
+            raise ValueError
+        parsed = urlsplit(url)
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").lower()
+        port = parsed.port  # Access validates numeric syntax and the port range.
+        has_userinfo = (
+            parsed.username is not None or parsed.password is not None or "@" in parsed.netloc
+        )
+    except Exception:
+        # Parser exceptions can quote the supplied URL; never chain them into
+        # the public failure or a log record.
+        raise McpAuthorizationUrlError() from None
+
+    if (
+        scheme not in {"http", "https"}
+        or not host
+        or has_userinfo
+        or port == 0
+        or parsed.netloc.endswith(":")
+        or "://" in parsed.netloc
+        or (scheme == "http" and host not in LOOPBACK_HOSTS)
+    ):
+        raise McpAuthorizationUrlError()
+
+    # Validate literal IPs and DNS labels without resolving the host. In
+    # particular, a name that merely resolves to loopback is not an HTTP
+    # exception, and a deceptive suffix such as 127.0.0.1.example is not one
+    # either. LOOPBACK_HOSTS is defined with the callback constants below; the
+    # module is fully initialized before any SDK handler can call this guard.
+    if ":" in host or host.replace(".", "").isdigit():
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            raise McpAuthorizationUrlError() from None
+    elif host in {"http", "https"} or any(
+        not _AUTHORIZATION_HOSTNAME_LABEL_RE.fullmatch(label) for label in host.split(".")
+    ):
+        raise McpAuthorizationUrlError()
+    return url
+
+
 async def open_browser_quietly(url: str, *, force_quiet: bool = False) -> bool:
     """Open ``url`` in a browser without letting it print over the frame.
 
@@ -964,6 +1039,15 @@ async def open_browser_quietly(url: str, *, force_quiet: bool = False) -> bool:
     backwards. A running tool may opt in regardless of terminal logging so
     a foreground browser launcher cannot block its session's event loop.
     """
+    # Keep a guard at this lowest-level launch seam as well as in the OAuth
+    # redirect handler: other callers use this helper directly, and a False
+    # return must never be followed by publication of the refused URL.
+    try:
+        url = validate_authorization_url(url)
+    except McpAuthorizationUrlError:
+        logger.warning("Browser launch refused by URL safety policy")
+        return False
+
     from local_operator.logger import console_is_silenced
 
     if not force_quiet and not console_is_silenced():
@@ -3213,6 +3297,10 @@ class LoopbackAuthFlow:
         """
         if not self.interactive:
             raise McpAuthRequiredError(self.server_url or self.redirect_uri)
+        # Validate before the listener, launcher, notification, and observer.
+        # The observer is a second publication path, so checking only
+        # webbrowser.open would leave the discovered URL exposed there.
+        authorization_url = validate_authorization_url(authorization_url)
         await self._start_server()
         lines = [
             "\nMCP OAuth authorization required. Open this URL in a browser:",
