@@ -1,0 +1,62 @@
+{
+ "schema": 1,
+ "audit_id": "relayarrival-r1-66c81f20be9f",
+ "audit_kind": "independent semantic audit of the relay ask arrival-banner, out-of-date mark and inbox-bell delta (10 new keys); the 101 unchanged keys carried by byte proof",
+ "locale": "ru",
+ "namespace": "relay.asks",
+ "status": "passed",
+ "verdict": "passed",
+ "pr": "https://github.com/damianvtran/local-operator/pull/5448 (branch feat/ask-relay-arrival)",
+ "audited_revision": "986e0e886c (catalogue bytes unchanged by this audit)",
+ "catalogue_state": "986e0e886c bytes; no edits made by the audit",
+ "scope": "the 10 new keys read against the en source, en/relay.asks.context.json, i18n/glossary.md, i18n/style-guides/ru.md, the shipped relay.asks.dock.waiting / card.urgent / status.* / chip.* words of the same locale, the inbox term in cli.team_bridge.status.last_check and wire.tool_rows.bridge.expanded.inbox_only, and local-operator-mobile origin/main src/i18n/catalogues/ru/mobile.asks.json (arrival.*, bar.may_be_out_of_date) and mobile.chrome.json (destination.inbox, inbox_count); the 101 other keys are byte-identical in en and ru to origin/main d056671f4d, whose last ledger row was passed with source d417c862f4b4af8f52dec92942b50c2d6e9f872d332d8d0b6b0ea89402b8ba5b and the target hash recorded in its note, recomputed from origin/main",
+ "keys_audited": [
+  "relay.asks.arrival.one",
+  "relay.asks.arrival.one_unnamed",
+  "relay.asks.arrival.many_same",
+  "relay.asks.arrival.many_mixed",
+  "relay.asks.arrival.urgent",
+  "relay.asks.arrival.answer",
+  "relay.asks.arrival.close",
+  "relay.asks.arrival.announce",
+  "relay.asks.dock.out_of_date",
+  "relay.asks.bell.waiting"
+ ],
+ "keys_total": 111,
+ "keys_edited_by_audit": [],
+ "mechanical_checks": [
+  "key set and order parity with en (111 keys); the 101 pre-existing keys byte-identical to origin/main in en and the locale",
+  "9 copied keys (arrival.* x8, dock.out_of_date) string-identical to mobile.asks.arrival.* / mobile.asks.bar.may_be_out_of_date at local-operator-mobile origin/main 2c09b9fe",
+  "ICU argument names parity (count, name, title, question)",
+  "plural categories for ru: one/few/many/other; bell.waiting arms are identical to the same locale's relay.asks.dock.waiting arms",
+  "NFC; no bidi/zero-width/control characters; no ASCII ellipsis",
+  "every key rendered through local_operator.i18n.messages.render for count 1, 2, 5, 12, 22, 100 (plural keys) and cell width via rich.cells.cell_len against context maxCells: none over",
+  "inbox term compared with the shipped catalogues of the same locale: Входящие (same as cli.team_bridge and mobile.chrome.destination.inbox)"
+ ],
+ "translator": {
+  "agent": "i18n-translator (lopdev team role, same team as this auditor; commit 986e0e886c feat(i18n): translate relay ask arrival keys, PR #5448)",
+  "model": "anthropic/claude-sonnet-5-5",
+  "fallback": "not recorded in the commit",
+  "date": "2026-12-18"
+ },
+ "auditor": {
+  "agent": "independent i18n auditor (lopdev i18n-auditor task, session 66c81f20be9f; not the translator and did not write or edit the translation or the English source; SAME MODEL as the translator, a separate agent session with no shared context)",
+  "session": "66c81f20be9f",
+  "model": "anthropic/claude-sonnet-5-5",
+  "fallback": "none observed in this session",
+  "date": "2026-12-18",
+  "result": "passed",
+  "findings": 0,
+  "unresolved_blocker_major": 0,
+  "minor": 0,
+  "nit": 0
+ },
+ "findings_note": "No blocker, major, minor or nit findings. Observation, not a defect: the mobile audit trail for the 9 copied keys was not found in local-operator-mobile origin/main (no i18n receipt mentions mobile.asks); they were therefore read in full here, not accepted on provenance.",
+ "report": "lopdev i18n-auditor report to the manager (not posted to GitHub)",
+ "source_sha256": "6b7ec92cd029f31f6e3281452f6147911e4a39d1a0c73b5e589f147f0e0ffca4",
+ "target_sha256": "1a1731a5c71b24d83394cff90dbc50b4356a2285baa601dba1672d6ae93acc7a",
+ "input_paths": {
+  "en": "local_operator/i18n/catalogues/en/relay.asks.json",
+  "target": "local_operator/i18n/catalogues/ru/relay.asks.json"
+ }
+}
