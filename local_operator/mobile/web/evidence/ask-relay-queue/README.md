@@ -59,3 +59,22 @@ the panel top; panel 624.5 tall in both):
 
 The strip's bottom is 12 px above Send (strip bottom 508.5, Send top 520.5). During the Sent hold the panel is still 624.5 tall (the card moves down because the Sent line is
 drawn above it, inside the scroller).
+
+## Remediation round 2 (panel height at short columns, lone ask, Next line)
+
+The "BEFORE" side of frames 07-09 is the previous head of this PR (`a8cdb8eac4` behaviour: panel
+min-height AND max-height both 0.74 of the column, a lone ask also fixed on "Sent"), built from the same
+tree with those lines reverted. It is NOT `origin/main`. Heights are `getBoundingClientRect()` in the
+frame page (`measure` steps; panel top coordinates are not meaningful in a backgrounded tab, so only
+heights and offsets are used).
+
+| frame | what | previous head | this head |
+|---|---|---|---|
+| 07 | 390x390 (landscape), two asks | panel 288.6 (0.74), Dismiss button bottom 47.6 px below the panel, label clipped | panel 331.5 (the 0.85 cap), Dismiss label fully visible; its 44 px touch box ends 4.7 px past the cap |
+| 08 | 390x540 (keyboard up), two asks + arrival strip | panel 399.6, Dismiss bottom 44.6 px below the panel | panel 459 (0.85 cap), everything inside (8 px to spare) |
+| 09 | lone ask, answered ("Sent" hold) | panel 480.1 -> 624.5 (+144.4) | panel 480.1 -> 480.1 |
+
+Next line (two asks, send, `Sent` 1.2 s, `Next: a-9a2c`, lapse at 4 s): the card's offset from the panel
+top is 179.5 px with the line shown and 179.5 px after it lapses (the slot keeps its room, invisible).
+The previous head's 45 px jump was measured in round 1 review, not re-measured here; the unit test
+for the slot fails when the slot is removed.
