@@ -263,7 +263,8 @@ def test_one_notice_per_fallback_episode() -> None:
 
     asyncio.run(relay(_recovery_event()))
     asyncio.run(relay(_fallback_event()))
-    notices = [e for e in emitted if isinstance(e, NoticeEvent)]
+    # The recovery speaks too (``info``); the DESCENT notices are the warnings.
+    notices = [e for e in emitted if isinstance(e, NoticeEvent) and e.kind == "warning"]
     assert len(notices) == 2, "a new episode after a recovery is news again"
     assert job.model_fallback is True
 
@@ -855,4 +856,87 @@ async def test_a_level_equal_to_the_origin_default_is_not_stamped(tmp_path, monk
     row = Session._job_result_message("designer1", "x", job).details["text"]
     assert f"(pinned {PIN}, ran on {EFFECTIVE} — provider failure)" in row
     assert "effort" not in row
+    await session.dispose()
+
+
+def test_a_pinned_childs_return_is_announced_once_on_the_parent_stream() -> None:
+    """Both edges reach the parent: the descent (warning) AND the return (info).
+
+    Before, the parent heard only the descent, so a child that came back to its
+    pin looked, from the parent, exactly like one still on the fallback."""
+    job = _pinned_job()
+    emitted: list[Any] = []
+    relay = _relay(job, emitted)
+    asyncio.run(relay(_fallback_event()))
+    asyncio.run(relay(_recovery_event()))
+    asyncio.run(relay(_recovery_event()))  # a repeat edge is not a new return
+    notices = [e for e in emitted if isinstance(e, NoticeEvent)]
+    assert [n.kind for n in notices] == ["warning", "info"]
+    assert notices[1].text == (
+        "subagent 'round1-designer' (designer) back on pinned "
+        + _display(PIN)
+        + " (was "
+        + _display(EFFECTIVE)
+        + ")."
+    )
+
+
+def test_an_unpinned_childs_recovery_is_silent() -> None:
+    """Inherit-by-design children carry no pin state, so no return notice."""
+    job = _pinned_job()
+    job.owns_model = False
+    job.requested_model_label = None
+    emitted: list[Any] = []
+    relay = _relay(job, emitted)
+    asyncio.run(relay(_fallback_event()))
+    asyncio.run(relay(_recovery_event()))
+    assert [e for e in emitted if isinstance(e, NoticeEvent)] == []
+
+
+def _display(selector: str) -> str:
+    from local_operator.harness.subagent import _display_model_name
+
+    return _display_model_name(selector).replace(" ", "\u00a0")
+
+
+@pytest.mark.asyncio
+async def test_pinned_child_of_fallen_back_parent_starts_on_pin(tmp_path, monkeypatch) -> None:
+    """A parent riding a fallback must not hand it to a pinned child (AC2).
+
+    The child's tier wins over the parent's CURRENT route; an inherit child
+    starts on the parent's SELECTED model and makes its own failover walk
+    (``fork`` gives it a fresh route state), never on the parent's pin."""
+    from local_operator.providers.failover import FallbackTarget
+    from tests.unit.session.test_pinned_subagent_model import (
+        MODEL,
+        make_session,
+        wait_for,
+        write_tiers,
+    )
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
+    write_tiers(tmp_path / "config", hi="openrouter/moonshotai/kimi-k3")
+    session = make_session(tmp_path)
+    await session._on_route_settled(FallbackTarget("deepseek/deepseek-flash", None), "quota")
+    assert session.effective_model_label == "deepseek/deepseek-flash"
+    stream = session._stream_fn
+
+    pinned_id = session._launch_subagent(
+        label="designer", prompt="review it", agent="designer", effort="hi"
+    )
+    pinned = session.jobs.get(pinned_id)
+    assert pinned is not None
+    await wait_for(lambda: pinned.status == "completed")
+    served = [f"{r.model.provider}/{r.model.model_id}" for r in stream.requests]
+    assert served[0] == "openrouter/moonshotai/kimi-k3"
+    assert pinned.model_label == "openrouter/moonshotai/kimi-k3"
+
+    stream.requests.clear()
+    inherit_id = session._launch_subagent(label="helper", prompt="do it")
+    inherit = session.jobs.get(inherit_id)
+    assert inherit is not None
+    await wait_for(lambda: inherit.status == "completed")
+    served = [f"{r.model.provider}/{r.model.model_id}" for r in stream.requests]
+    assert served[0] == f"{MODEL.provider}/{MODEL.model_id}"
+    assert "deepseek/deepseek-flash" not in served
     await session.dispose()

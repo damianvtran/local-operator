@@ -677,3 +677,87 @@ async def test_hub_reprobe_withdraws_the_displayed_fallback_and_relays_the_pin(t
 
     session.request_route_reprobe(withdraw=True, launch_pin="anthropic/fable-5.2")
     assert stream.pins == [None, "anthropic/fable-5.2"]
+
+
+def _switch_rows(session: Session) -> list[dict[str, Any]]:
+    """Persisted ``session_model_switch`` rows, in transcript order."""
+    rows: list[dict[str, Any]] = []
+    for entry in session._transcript.entries():
+        payload = entry.payload if isinstance(entry.payload, dict) else {}
+        message = payload.get("message", payload)
+        if isinstance(message, dict) and message.get("custom_type") == "session_model_switch":
+            rows.append(message.get("details") or {})
+    return rows
+
+
+@pytest.mark.asyncio
+async def test_env_model_line_names_effective_fallback(tmp_path):
+    """The env head's ``Model:`` names the SERVING model on both edges.
+
+    It named the selection, so a run served by DeepSeek read "Model: Opus" on
+    every call and told its operator it had switched back (2026-12-18)."""
+    stream = RoutedStream()
+    session = _session(tmp_path, stream)
+    session._system_blocks_provider = lambda label: [f"Model: {label}"]
+    session._blocks_provider_takes_label = True
+    session._blocks_provider_arity_certain = True
+    assert session._system_blocks() == ["Model: test/m"]
+    await stream.route_handler(FallbackTarget("zai/glm-5.3", None), "provider failure")
+    assert session._system_blocks() == ["Model: zai/glm-5.3"]
+    assert session._system_blocks(session.model) == ["Model: zai/glm-5.3"]
+    await stream.route_handler(None, "primary model recovered")
+    assert session._system_blocks() == ["Model: test/m"]
+
+
+@pytest.mark.asyncio
+async def test_fallback_and_return_switches_are_persisted_for_the_model(tmp_path):
+    stream = RoutedStream()
+    session = _session(tmp_path, stream)
+    await stream.route_handler(FallbackTarget("zai/glm-5.3", None), "provider failure: quota")
+    await stream.route_handler(None, "primary model recovered")
+    rows = _switch_rows(session)
+    assert [(r["new_label"], r["previous_label"], r["transient"]) for r in rows] == [
+        ("zai/glm-5.3", "test/m", True),
+        ("test/m", "zai/glm-5.3", False),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_withdraw_fallback_journals_return_switch(tmp_path):
+    """A hub/operator withdrawal told neither the model nor the canonical state."""
+    stream = ReprobeStream()
+    session = _session(tmp_path, stream)
+    await stream.route_handler(FallbackTarget("zai/glm-5.3", None), "provider failure")
+    assert session.frontend_state.effective_model_label == "zai/glm-5.3"
+
+    session.request_route_reprobe(withdraw=True)
+    # Canonical state moves in the same step, before any background work.
+    assert session.frontend_state.effective_model_label == "test/m"
+    await _drain_background(session)
+    rows = _switch_rows(session)
+    assert rows[-1]["new_label"] == "test/m"
+    assert rows[-1]["previous_label"] == "zai/glm-5.3"
+    assert rows[-1]["transient"] is False
+    assert "re-probe requested" in rows[-1]["text"]
+    assert any(
+        getattr(m, "custom_type", None) == "session_model_switch"
+        and m.details.get("new_label") == "test/m"
+        for m in session._context.messages
+    )
+
+
+@pytest.mark.asyncio
+async def test_frontend_state_effective_model_after_switch_withdraw_is_journalled_once(tmp_path):
+    """A /model switch away from a pinned fallback journals ONE switch record
+    (the switch's own, no reason line), not a second one from the withdrawal."""
+    stream = RoutedStream()
+    session = _session(tmp_path, stream)
+    await stream.route_handler(FallbackTarget("zai/glm-5.3", None), "provider failure")
+    session.set_model(
+        ModelSpec(provider="deepseek", model_id="deepseek-flash", context_window=128_000),
+        explicit=True,
+    )
+    await _drain_background(session)
+    assert session.frontend_state.effective_model_label == "deepseek/deepseek-flash"
+    after = [r for r in _switch_rows(session) if r["new_label"] == "deepseek/deepseek-flash"]
+    assert len(after) == 1 and "Reason:" not in after[0]["text"]
