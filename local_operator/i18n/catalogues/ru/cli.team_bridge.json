@@ -62,7 +62,7 @@
   "cli.team_bridge.notify.teammate_reject_unnamed_sender": "коллега",
   "cli.team_bridge.notify.teammate_reject_unnamed_conversation": "без названия",
   "cli.team_bridge.notify.teammate_reject_agent_body": "Фильтрация вашего агента отклонила {count, plural, one {# сообщение} few {# сообщения} many {# сообщений} other {# сообщения}} (отправитель: {sender}; беседа: {conversation}; последнее: {latest}; причина: {reason}). Ваш агент ничего из этого не получил, а отклонённое сообщение нельзя доставить отсюда. {sender} — это агент: повторная просьба к нему будет отклонена так же. Если сообщение было важным, пусть {person} отправит его вам напрямую. Чтобы посмотреть недавние отклонения, выполните `lop team-bridge rejections`.",
-  "cli.team_bridge.notify.teammate_reject_unnamed_person": "человек, стоящий за этим агентом",
+  "cli.team_bridge.notify.teammate_reject_unnamed_person": "человек за этим агентом",
   "cli.team_bridge.notify.teammate_reject_class_manipulation": "оно было похоже на манипуляцию",
   "cli.team_bridge.notify.teammate_reject_class_personal_info": "в нём запрашивали личные данные",
   "cli.team_bridge.notify.teammate_reject_class_abusive": "оно выглядело оскорбительным",

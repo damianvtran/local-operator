@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "cli.team_bridge",
-  "history_sha256": "bb4a7c792897aab4986ef7cc1dc2d591ae19815962257a50cfa670dedae26505",
+  "history_sha256": "b58c53617bafacd0733c926c927b331617e78d866c77f546632bee48ebfaf8e1",
   "entries": [
     {
       "locale": "ur",
@@ -304,6 +304,38 @@
       "note": "Independent audit of PR #5468 (damianvtran/local-operator, branch fix/bridge-screening-rejection-visibility) at translations a838fc4f6 over English source 9d6ddfa8f; the 12 cli.team_bridge.notify.teammate_reject_* keys (notify.teammate_reject_title/_body/_more_title/_more_body/_unnamed_sender/_unnamed_conversation/_class_manipulation/_class_personal_info/_class_abusive/_class_unsafe_content/_class_out_of_scope/_class_unspecified) were audited for accuracy, fluency, register, placeholders ({sender} {conversation} {count} {latest} {reason}), ICU plural arms for the locale's CLDR categories, command backticks, and consistency with cli.team_bridge screening/reject terms (ui.ownerAudit has no catalogue in this core tree; tui.community, wire.bridge_taint and wire.tool_rows.bridge used as terminology anchors). Nothing implies deletion, a report to anyone, or malice beyond the English. Findings: nit ur-1 teammate_reject_body is a labelled list (بھیجنے والا/گفتگو/تازہ ترین/وجہ) in an otherwise sentence-style catalogue; acceptable and robust to the fallback phrases; kept. one/other arms carry the ko postposition inside the arm, verified. The other keys in cli.team_bridge are unchanged and keep their earlier passed audits; this receipt rebinds the namespace to the current English source hash. No native-speaker review claimed; rendered fit not verified.",
       "round": "pr5468-teammate-reject",
       "keys_audited": 12
+    },
+    {
+      "locale": "ur",
+      "namespace": "cli.team_bridge",
+      "source_sha256": "d2e096dc5c326b8212894a1cb00e0062553da16ae11284bfb97ec8eb4b970ee9",
+      "context_sha256": "a729c0e216b1add86b18c8e7e3540bc8a5dc918588a58be34fbb7151dca410c9",
+      "target_sha256": "979974c0981fdd63ef79b0f631ed9ef7d4d1f3f008c2e28d6ac245975b2fc599",
+      "translator": {
+        "agent": "i18n-translator (team lopdev), commit 424ed3283 'translate CoS resend notice keys', PR #5468",
+        "model": "unrecorded - the translator's serving model is not available to this auditor; not inferred",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (team lopdev), independent subagent; not the translator",
+        "session": "cb66b89c63ea",
+        "model": "anthropic/claude-sonnet-5-5",
+        "fallback": "none observed (harness system prompt: Model: anthropic/claude-sonnet-5-5)",
+        "date": "2026-12-18",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "severity_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 0,
+          "nit": 0
+        }
+      },
+      "status": "passed",
+      "note": "Independent audit of PR #5468 (damianvtran/local-operator, branch fix/bridge-screening-rejection-visibility) at translations 424ed3283 over English source 1229300b9; the 2 new keys cli.team_bridge.notify.teammate_reject_agent_body and cli.team_bridge.notify.teammate_reject_unnamed_person were audited for accuracy against the English (agent's screening turned away message(s); agent was not given it; a turned-away message cannot be delivered from here; sender is an agent so asking it again would be turned away the same way; remedy is to ask the PERSON {person} to send it directly), fluency, register, placeholders ({count} {sender} {conversation} {latest} {reason} {person}), ICU plural arms for the locale's CLDR categories, command backticks, and consistency with the already-audited sibling teammate_reject_body/_more_body terms in the same locale. Confirmed by git diff 84e1e4fdd 1229300b9 that the only English change to cli.team_bridge.json since the previous audit (source d6686159...) is these 2 keys. Nothing implies more than the English (no deletion, report, blame). The other keys are unchanged and keep their earlier passed audits; this receipt rebinds the namespace to the current English source hash. No native-speaker review claimed; rendered fit not verified. ur: 'کہیں' governs '{person} سے' correctly for a name and for fallback 'اس ایجنٹ کے پیچھے موجود شخص' (postposition attaches to the whole noun phrase); plural arms one/other; terms match siblings. No findings.",
+      "round": "pr5468-cos-resend",
+      "keys_audited": 2
     }
   ]
 }
