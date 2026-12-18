@@ -1002,9 +1002,7 @@ def _is_usage_limit(
         return False
     lowered = message.lower()
     if status is None and (
-        is_input_refusal(message)
-        or is_context_overflow(message)
-        or is_request_too_large(message)
+        is_input_refusal(message) or is_context_overflow(message) or is_request_too_large(message)
     ):
         return False
     if any(marker in lowered for marker in _USAGE_LIMIT_MARKERS):

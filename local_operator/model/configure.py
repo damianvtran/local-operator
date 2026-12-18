@@ -105,9 +105,7 @@ from local_operator.model.registry import (
     unknown_model_info,
 )
 from local_operator.model.speed import supports_fast_mode
-from local_operator.providers.registry import (
-    env_secret_is_oauth as _env_secret_is_oauth,
-)
+from local_operator.providers.registry import env_secret_is_oauth as _env_secret_is_oauth
 from local_operator.session.request_observation import (
     RequestSubscriberHolder,
     build_request_final_observation,
@@ -5769,12 +5767,17 @@ class SessionStreamFn:
         child._scoped_request_budgets = list(getattr(self, "_scoped_request_budgets", ()))
         if inherit_route_state:
             parent_selector = self._primary_selector
-            if primary_selector is None or parent_selector is None or parent_selector == primary_selector:
+            if (
+                primary_selector is None
+                or parent_selector is None
+                or parent_selector == primary_selector
+            ):
                 src = self._route_state
                 dst = child._route_state
                 dst.active = src.active
                 dst.primary_retry_at_ms = src.primary_retry_at_ms
                 dst.quota_pinned = src.quota_pinned
+                dst.activated_at_ms = src.activated_at_ms
                 dst.target_retry_at_ms = dict(src.target_retry_at_ms)
                 dst.fast_refused = set(src.fast_refused)
                 dst.route_epoch_ms = src.route_epoch_ms
@@ -5865,7 +5868,9 @@ class SessionStreamFn:
         # Always merge still-active fallback target benches (advisory).
         for key, deadline in c_state.target_retry_at_ms.items():
             if deadline > now_ms:
-                p_state.target_retry_at_ms[key] = max(p_state.target_retry_at_ms.get(key, 0), deadline)
+                p_state.target_retry_at_ms[key] = max(
+                    p_state.target_retry_at_ms.get(key, 0), deadline
+                )
         if c_state.active is not None:
             if c_state.settled_fault_kind not in ("quota", "server"):
                 return
@@ -5874,6 +5879,7 @@ class SessionStreamFn:
             p_state.active = c_state.active
             p_state.primary_retry_at_ms = max(p_state.primary_retry_at_ms, retry_at)
             p_state.quota_pinned = c_state.quota_pinned
+            p_state.activated_at_ms = c_state.activated_at_ms or c_state.settled_at_ms
             p_state.settled_at_ms = c_state.settled_at_ms
             p_state.settled_fault_kind = c_state.settled_fault_kind
             p_state.settled_verified = True
@@ -7499,7 +7505,10 @@ class SessionStreamFn:
         if existing is not None and not existing.done():
             return
         now = time.monotonic()
-        if now - getattr(self, "_bg_usage_refresh_started_at", 0.0) < self.BACKGROUND_USAGE_REFRESH_MIN_GAP_S:
+        if (
+            now - getattr(self, "_bg_usage_refresh_started_at", 0.0)
+            < self.BACKGROUND_USAGE_REFRESH_MIN_GAP_S
+        ):
             return
         try:
             loop = asyncio.get_running_loop()
@@ -7509,9 +7518,7 @@ class SessionStreamFn:
 
         async def _refresh() -> None:
             try:
-                await self.preflight_usage(
-                    model, consume_boundary=False, non_blocking_sticky=False
-                )
+                await self.preflight_usage(model, consume_boundary=False, non_blocking_sticky=False)
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001
@@ -7586,6 +7593,7 @@ class SessionStreamFn:
         if (
             self._in_stream_call_preflight
             and live_quota_reprobe
+            and not reprobe
             and self._route_state.active is not None
             and not self._route_state.primary_probe_pending
             and not self._route_state.primary_retry_due()
@@ -7778,10 +7786,7 @@ class SessionStreamFn:
                 # primary uses an API key, has no usage endpoint, or returns an
                 # indeterminate report — once primary cooldown is due, arm one
                 # wire probe matching ``usageAwareFallback: false``.
-                if (
-                    self._route_state.active is not None
-                    and self._route_state.primary_retry_due()
-                ):
+                if self._route_state.active is not None and self._route_state.primary_retry_due():
                     self._route_state.schedule_primary_probe("primary model recovered")
                     return True
                 return False
@@ -8303,9 +8308,7 @@ class SessionStreamFn:
                             or rec_health.remaining_fraction
                             >= self.RECOVERY_HYSTERESIS_PERCENT / 100.0
                         ):
-                            self._route_state.schedule_primary_probe(
-                                "recovered account has quota"
-                            )
+                            self._route_state.schedule_primary_probe("recovered account has quota")
                     return False
                 # Recovered but depleted: the shared policy re-blocks and
                 # activates the fallback; whether a sibling then takes over

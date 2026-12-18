@@ -6225,7 +6225,9 @@ class AuthStore:
             if (storage, child_session_id) not in self._sticky:
                 self._sticky[(storage, child_session_id)] = cid
                 if isinstance(success_at, dict) and (storage, parent_session_id) in success_at:
-                    success_at[(storage, child_session_id)] = success_at[(storage, parent_session_id)]
+                    success_at[(storage, child_session_id)] = success_at[
+                        (storage, parent_session_id)
+                    ]
         # Also copy any live AccountAffinityReceipt entries one-way so
         # wire-affinity providers (Anthropic/OpenAI/Google) hit the parent's
         # prompt cache on the fork's very first turn.

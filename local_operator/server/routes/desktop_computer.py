@@ -194,9 +194,7 @@ def _session_answer(
             session_id=session_id,
             binding=binding,
             root_key=(
-                cached_root_key
-                if cached_root_key is not None
-                else session_registry.root_key(root)
+                cached_root_key if cached_root_key is not None else session_registry.root_key(root)
             ),
             revision=record.revision if record is not None else "",
             created=created,

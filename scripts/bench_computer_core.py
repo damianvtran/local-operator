@@ -437,6 +437,7 @@ async def _bench_voice_admission_and_steering(
         unregister_live_controller(ctrl)
         await pool.close()
     results.append(_summarize("3. active_worker_mid_turn_voice_steer", samples, rss0, fd0))
+    results.extend(await _bench_asgi_messages_routes(root, warmup, n))
 
     # 4. Parent-streaming mid-turn voice steer (stream preemption -> steer dispatch)
     rss0, fd0 = _rss_mb(), _open_fd_count()
@@ -486,6 +487,161 @@ async def _bench_voice_admission_and_steering(
         if i >= warmup:
             samples.append(dt_ms)
     results.append(_summarize("4. parent_streaming_mid_turn_steer_preempt", samples, rss0, fd0))
+    return results
+
+
+async def _bench_asgi_messages_routes(root: Path, warmup: int, n: int) -> list[dict[str, Any]]:
+    """Measure real FastAPI/ASGI ``POST /v1/desktop/sessions/{id}/messages`` latency.
+
+    Exercises real Pydantic validation, ``is_session_sealed``, SSE
+    ``announce_admission``, ``DesktopSessions.session(join_warm=True)``,
+    ``DesktopReceipts.run_prompt`` SQLite claim, synchronous in-process
+    ``ComputerUseWorkerController.steer`` (for ``mode='steer'``), SSE
+    ``computer_worker_steered``, and HTTP 200 JSON serialization.
+    """
+    from fastapi import FastAPI
+
+    from local_operator.computer_use.trajectory import TrajectoryStore
+    from local_operator.computer_use.worker import (
+        ComputerUseWorkerController,
+        ComputerUseWorkerRecord,
+        register_live_controller,
+        unregister_live_controller,
+    )
+    from local_operator.server.desktop import require_desktop
+    from local_operator.server.routes import desktop_sessions as ds_routes
+    from local_operator.server.utils.desktop_receipts import DesktopReceipts
+    from local_operator.server.utils.desktop_sessions import (
+        ADMISSION_ACCEPTED_FRAME,
+        DesktopSessionBridge,
+        DesktopSessions,
+        write_desktop_marker,
+    )
+
+    sess_id = "c0ffee123456"
+    sess_dir = root / "sessions" / sess_id
+    sess_dir.mkdir(parents=True, exist_ok=True)
+    (sess_dir / "meta.json").write_text(
+        json.dumps({"id": sess_id, "name": "Computer", "cwd": str(root)}), encoding="utf-8"
+    )
+    write_desktop_marker(sess_dir, root, shape="computer")
+
+    class _FastWarmRemote:
+        is_cold = False
+
+        def __init__(self) -> None:
+            self.admitted: list[tuple[str, bool]] = []
+
+        async def attach_existing(self, **_kwargs: Any) -> bool:
+            return True
+
+        async def admit_prompt(self, text: str, **kwargs: Any) -> tuple[str, bool]:
+            self.admitted.append((text, bool(kwargs.get("steer", False))))
+            return ("admitted", False)
+
+        async def dispose(self) -> None:
+            return None
+
+    class _CfgMgr:
+        config_dir = root
+
+    app = FastAPI()
+    app.dependency_overrides[require_desktop] = lambda: None
+    app.include_router(ds_routes.router)
+    app.state.config_manager = _CfgMgr()
+
+    pool = DesktopSessions(root)
+    receipts = DesktopReceipts(root / "desktop-receipts.db")
+    receipts.initialize()
+    app.state.desktop_sessions = pool
+    app.state.desktop_receipts = receipts
+
+    bridge = DesktopSessionBridge(root, sess_id, cwd=str(root))
+    fast_remote = _FastWarmRemote()
+    bridge.remote = fast_remote  # type: ignore[assignment]
+    bridge.users = 1  # Keep warm bridge pinned across benchmark requests
+    pool.bridges[sess_id] = bridge
+    sub = bridge.subscribe()
+
+    results: list[dict[str, Any]] = []
+    transport = httpx.ASGITransport(app=app)
+    ctrl = ComputerUseWorkerController(config_dir=root, session_id=sess_id)
+    traj = TrajectoryStore(sess_dir, "w-asgi", sess_id)
+    wrec = ComputerUseWorkerRecord(
+        worker_id="w-asgi",
+        session_id=sess_id,
+        goal="asgi-bench",
+        trajectory=traj,
+        state="running",
+        generation=1,
+    )
+    ctrl._workers["w-asgi"] = wrec
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 2b. Real ASGI POST /v1/desktop/sessions/{id}/messages (mode='prompt')
+            import uuid as _uuid
+
+            rss0, fd0 = _rss_mb(), _open_fd_count()
+            samples: list[float] = []
+            for i in range(warmup + n):
+                req_id = str(_uuid.uuid4())
+                t0 = time.perf_counter_ns()
+                r = await client.post(
+                    f"/v1/desktop/sessions/{sess_id}/messages",
+                    json={"request_id": req_id, "text": f"hello {i}", "mode": "prompt"},
+                )
+                dt_ms = (time.perf_counter_ns() - t0) / 1e6
+                assert r.status_code == 200, f"prompt status={r.status_code} body={r.text}"
+                body = r.json()["result"]
+                assert body["status"] == "admitted" and body["command_id"] == req_id
+                frame, _ = sub.queue.get_nowait()
+                assert (
+                    frame["type"] == ADMISSION_ACCEPTED_FRAME
+                    and frame["payload"]["request_id"] == req_id
+                )
+                if i >= warmup:
+                    samples.append(dt_ms)
+            results.append(_summarize("2b. asgi_warm_messages_prompt_ack", samples, rss0, fd0))
+
+            # 3b. Real ASGI POST /v1/desktop/sessions/{id}/messages (mode='steer' + active worker)
+            register_live_controller(ctrl)
+            rss0, fd0 = _rss_mb(), _open_fd_count()
+            samples = []
+            for i in range(warmup + n):
+                req_id = str(_uuid.uuid4())
+                prev_gen = wrec.generation
+                t0 = time.perf_counter_ns()
+                r = await client.post(
+                    f"/v1/desktop/sessions/{sess_id}/messages",
+                    json={"request_id": req_id, "text": f"steer {i}", "mode": "steer"},
+                )
+                dt_ms = (time.perf_counter_ns() - t0) / 1e6
+                assert r.status_code == 200, f"steer status={r.status_code} body={r.text}"
+                assert wrec.generation == prev_gen + 1
+                frames = []
+                while not sub.queue.empty():
+                    f, _ = sub.queue.get_nowait()
+                    frames.append(f)
+                assert any(
+                    f["type"] == ADMISSION_ACCEPTED_FRAME and f["payload"]["request_id"] == req_id
+                    for f in frames
+                )
+                assert any(
+                    f["type"] == "computer_worker_steered"
+                    and f.get("payload", {}).get("worker_id") == "w-asgi"
+                    and f.get("payload", {}).get("generation") == prev_gen + 1
+                    and f.get("payload", {}).get("request_id") == req_id
+                    for f in frames
+                )
+                if i >= warmup:
+                    samples.append(dt_ms)
+            results.append(_summarize("3b. asgi_warm_messages_steer_worker", samples, rss0, fd0))
+    finally:
+        unregister_live_controller(ctrl)
+        bridge.remote = None
+        bridge.users = 0
+        await pool.close()
+        receipts.close()
     return results
 
 
@@ -880,9 +1036,9 @@ def _render_markdown(rows: list[dict[str, Any]]) -> str:
 
 async def _run(args: argparse.Namespace) -> None:
     with tempfile.TemporaryDirectory(prefix="lop-core-bench-") as tmp:
-        root = Path(tmp) / ".local-operator"
+        root = Path(tmp).resolve() / ".local-operator"
         root.mkdir(parents=True, exist_ok=True)
-        os.environ["HOME"] = tmp
+        os.environ["HOME"] = str(Path(tmp).resolve())
         os.environ["LOCAL_OPERATOR_CONFIG_DIR"] = str(root)
 
         companion: _SyntheticCompanion | None = None

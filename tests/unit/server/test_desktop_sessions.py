@@ -5661,9 +5661,7 @@ async def test_a_move_preserves_computer_shape_and_ordinary_marker_bytes(move_ap
         json=_move_body(str(after)),
     )
     assert response.status_code == 200, response.text
-    assert ordinary_marker.read_bytes() == json.dumps(
-        {"version": 1, "cwd": str(after)}
-    ).encode()
+    assert ordinary_marker.read_bytes() == json.dumps({"version": 1, "cwd": str(after)}).encode()
 
 
 @pytest.mark.asyncio
