@@ -59,11 +59,15 @@ from local_operator.clients.stt import (
     resolve_backend_key,
     transcribe_with_backend,
 )
-from local_operator.stt import VoiceLockConfig
+from local_operator.stt import SpeakerIsolationResult, VoiceLockConfig
 from local_operator.stt.cleanup import resolve_cleanup
 from local_operator.stt.voice_lock import (
+    DEGRADED_PASSTHROUGH_OUTCOME,
+    VoiceLockRejection,
     classify_voiceprint_api_error,
     configured_voice_lock,
+    degraded_reason_for_voiceprint_api_error,
+    degraded_reason_for_voiceprint_error,
 )
 
 logger = logging.getLogger(__name__)
@@ -388,25 +392,141 @@ async def transcribe_audio(
         effective_voice_lock = configured_voice_lock(config_root)
 
     if effective_voice_lock is not None and effective_voice_lock.mode == "voiceprint":
-        # Voiceprint mode NEVER falls back to BYOK providers even if cached
-        # availability named ElevenLabs/OpenAI (RFC §10.1 / B3).
-        path = backend if backend is not None else "provider_stt_radient"
-    else:
-        answer = (
-            availability
-            if availability is not None
-            else await stt_availability(resolver=resolver, config_root=config_root, store=store)
+        best_effort_attended = (
+            effective_voice_lock.fail_mode == "degraded_passthrough" and attended_composer is True
         )
-        if not answer.get("available"):
-            raise SttBackendUnavailable(
-                "Voice input isn't available on this machine.",
-                path=str(answer.get("path") or ""),
-                reason=str(answer.get("reason") or ""),
+        # Try personal-OAuth Radient voiceprint first (or explicit backend seam).
+        path = backend if backend is not None else "provider_stt_radient"
+        if resolve_backend_key(path) is None:
+            raise SttBackendUnavailable("Voice input isn't available on this machine.", path=path)
+        dispatch_kwargs: dict[str, Any] = {
+            "language": language,
+            "prompt": prompt,
+            "model": model,
+            "cleanup": cleanup,
+            "config_root": config_root,
+            "store": store,
+            "radient_transport": radient_transport,
+            "voice_lock": effective_voice_lock,
+            "attended_composer": attended_composer,
+        }
+        fallback_reason: str | None = None
+        try:
+            outcome = await transcribe_with_backend(
+                path,
+                audio,
+                mime,
+                **dispatch_kwargs,
             )
-        path = backend if backend is not None else str(answer.get("path") or "")
+        except VoiceLockRejection as exc:
+            fallback_reason = (
+                degraded_reason_for_voiceprint_error(exc.code, exc.status_code)
+                if best_effort_attended
+                else None
+            )
+            if fallback_reason is None:
+                raise
+        except APIError as exc:
+            fallback_reason = (
+                degraded_reason_for_voiceprint_api_error(exc) if best_effort_attended else None
+            )
+            if fallback_reason is None:
+                raise
+
+        if fallback_reason is not None:
+            logger.warning(
+                "Mobile Voice Lock voiceprint falling back to persisted STT path "
+                "(degraded_reason=%s)",
+                fallback_reason,
+            )
+            # S-3: re-read standard persisted availability so ambient env
+            # RADIENT_API_KEY is never trusted over a phone tunnel.
+            fallback_avail = (
+                availability
+                if availability is not None
+                else await stt_availability(
+                    resolver=resolver, config_root=config_root, store=store
+                )
+            )
+            if not fallback_avail.get("available"):
+                raise SttBackendUnavailable(
+                    "Voice input isn't available on this machine.",
+                    path=str(fallback_avail.get("path") or ""),
+                    reason=str(fallback_avail.get("reason") or ""),
+                )
+            fallback_path = (
+                backend if backend is not None else str(fallback_avail.get("path") or "")
+            )
+            if resolve_backend_key(fallback_path) is None:
+                raise SttBackendUnavailable(
+                    "Voice input isn't available on this machine.", path=fallback_path
+                )
+            outcome = await transcribe_with_backend(
+                fallback_path,
+                audio,
+                mime,
+                language=language,
+                prompt=prompt,
+                model=model,
+                cleanup=cleanup,
+                config_root=config_root,
+                store=store,
+                radient_transport=radient_transport,
+                voice_lock=VoiceLockConfig(mode="off"),
+                attended_composer=False,
+            )
+            degraded_iso = SpeakerIsolationResult(
+                applied=False,
+                mode="voiceprint",
+                outcome=DEGRADED_PASSTHROUGH_OUTCOME,
+                degraded=True,
+                profile_id=effective_voice_lock.profile_id,
+                sensitivity=effective_voice_lock.sensitivity,
+                degraded_reason=fallback_reason,
+            )
+            return SttOutcome(
+                text=outcome.text,
+                provider=outcome.provider,
+                model=outcome.model,
+                path=outcome.path or fallback_path,
+                raw_text=outcome.raw_text,
+                raw_unavailable=outcome.raw_unavailable,
+                language=outcome.language,
+                cleanup=outcome.cleanup,
+                removed=outcome.removed,
+                speaker_isolation=degraded_iso,
+            )
+
+        if not outcome.path:
+            outcome = SttOutcome(
+                text=outcome.text,
+                provider=outcome.provider,
+                model=outcome.model,
+                path=path,
+                raw_text=outcome.raw_text,
+                raw_unavailable=outcome.raw_unavailable,
+                language=outcome.language,
+                cleanup=outcome.cleanup,
+                removed=outcome.removed,
+                speaker_isolation=outcome.speaker_isolation,
+            )
+        return outcome
+
+    answer = (
+        availability
+        if availability is not None
+        else await stt_availability(resolver=resolver, config_root=config_root, store=store)
+    )
+    if not answer.get("available"):
+        raise SttBackendUnavailable(
+            "Voice input isn't available on this machine.",
+            path=str(answer.get("path") or ""),
+            reason=str(answer.get("reason") or ""),
+        )
+    path = backend if backend is not None else str(answer.get("path") or "")
     if resolve_backend_key(path) is None:
         raise SttBackendUnavailable("Voice input isn't available on this machine.", path=path)
-    dispatch_kwargs: dict[str, Any] = {
+    dispatch_kwargs = {
         "language": language,
         "prompt": prompt,
         "model": model,

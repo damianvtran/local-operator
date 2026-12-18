@@ -747,3 +747,271 @@ async def test_the_settings_key_changes_the_radient_output(
     )
     assert auto.text == "Hello."
     assert auto.cleanup == "client.rules.v2"
+
+
+# ---------------------------------------------------------------------------
+# Voice Lock attended best-effort fallback & S-2/S-3 invariants
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_mobile_voiceprint_attended_fallback_rechecks_persisted_availability_no_ambient_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-3: attended best-effort fallback re-checks persisted availability and ignores ambient env."""
+    from local_operator.providers import radient_credentials
+    from local_operator.stt import VoiceLockConfig
+
+    async def no_oauth(*args: Any, **kwargs: Any) -> Any:
+        return None
+
+    monkeypatch.setattr(radient_credentials, "resolve_radient_oauth_access", no_oauth)
+    # Ambient env keys WITHOUT a persisted credential must NOT authorize fallback over a tunnel.
+    monkeypatch.setenv("RADIENT_API_KEY", "ambient-env-only-key")
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "ambient-el-key")
+
+    voiceprint_default = VoiceLockConfig(mode="voiceprint", fail_mode="degraded_passthrough")
+
+    with pytest.raises(SttBackendUnavailable):
+        await transcribe_audio(
+            b"RIFFfake",
+            "audio/wav",
+            config_root=tmp_path,
+            voice_lock=voiceprint_default,
+            attended_composer=True,
+        )
+
+    # Storing a PERSISTED ElevenLabs key makes fallback executable and runs with mode="off".
+    store_provider_key("ELEVENLABS_API_KEY", "persisted-el-key", base=tmp_path)
+    mobile_stt._reset_availability_cache()
+
+    seen_byo: list[dict[str, Any]] = []
+
+    async def fake_byo_executor(backend: str, audio: bytes, mime: str, **kwargs: Any) -> Any:
+        seen_byo.append({"backend": backend, "kwargs": dict(kwargs)})
+        return SimpleNamespace(
+            text="Fallback via ElevenLabs",
+            path="provider_stt_elevenlabs",
+            raw_text="Fallback via ElevenLabs",
+            raw_unavailable="",
+            language="eng",
+            cleanup="none",
+            removed=(),
+            speaker_isolation=None,
+        )
+
+    monkeypatch.setattr(stt_backends, "byo_executor", lambda: fake_byo_executor)
+
+    outcome = await transcribe_audio(
+        b"RIFFfake",
+        "audio/wav",
+        config_root=tmp_path,
+        voice_lock=voiceprint_default,
+        attended_composer=True,
+    )
+    assert outcome.text == "Fallback via ElevenLabs"
+    assert outcome.path == "provider_stt_elevenlabs"
+    assert outcome.speaker_isolation is not None
+    assert outcome.speaker_isolation.applied is False
+    assert outcome.speaker_isolation.mode == "voiceprint"
+    assert outcome.speaker_isolation.outcome == "degraded_passthrough"
+    assert outcome.speaker_isolation.degraded is True
+    assert outcome.speaker_isolation.degraded_reason == "personal_auth_required"
+    assert len(seen_byo) == 1
+    assert "voice_lock" not in seen_byo[0]["kwargs"]
+
+
+@pytest.mark.asyncio
+async def test_mobile_voiceprint_fallback_strictly_gated_on_attended_and_fail_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fallback runs ONLY when fail_mode=='degraded_passthrough' AND attended_composer is True."""
+    from local_operator.stt import VoiceLockConfig
+    from local_operator.stt.voice_lock import CODE_PERSONAL_AUTH_REQUIRED, VoiceLockRejection
+
+    dispatches: list[dict[str, Any]] = []
+
+    async def fake_dispatch(path: str, audio: bytes, mime: str, **kwargs: Any) -> SttOutcome:
+        dispatches.append({"path": path, **kwargs})
+        vl = kwargs.get("voice_lock")
+        if vl is not None and vl.mode == "voiceprint":
+            raise VoiceLockRejection(
+                CODE_PERSONAL_AUTH_REQUIRED,
+                status_code=403,
+                detail="personal OAuth required",
+            )
+        return SttOutcome(text="fallback ok", provider="radient", path=path)
+
+    monkeypatch.setattr(mobile_stt, "transcribe_with_backend", fake_dispatch)
+    avail = {"available": True, "path": "provider_stt_radient", "reason": ""}
+
+    # 1. attended_composer=False -> fails closed even with fail_mode="degraded_passthrough".
+    with pytest.raises(VoiceLockRejection) as caught_unattended:
+        await transcribe_audio(
+            b"RIFFfake",
+            "audio/wav",
+            availability=avail,
+            voice_lock=VoiceLockConfig(mode="voiceprint", fail_mode="degraded_passthrough"),
+            attended_composer=False,
+        )
+    assert caught_unattended.value.code == CODE_PERSONAL_AUTH_REQUIRED
+    assert len(dispatches) == 1
+
+    # 2. fail_mode="closed" -> fails closed even with attended_composer=True.
+    dispatches.clear()
+    with pytest.raises(VoiceLockRejection) as caught_closed:
+        await transcribe_audio(
+            b"RIFFfake",
+            "audio/wav",
+            availability=avail,
+            voice_lock=VoiceLockConfig(mode="voiceprint", fail_mode="closed"),
+            attended_composer=True,
+        )
+    assert caught_closed.value.code == CODE_PERSONAL_AUTH_REQUIRED
+    assert len(dispatches) == 1
+
+    # 3. fail_mode="degraded_passthrough" AND attended_composer=True -> falls back with mode="off".
+    dispatches.clear()
+    outcome = await transcribe_audio(
+        b"RIFFfake",
+        "audio/wav",
+        availability=avail,
+        voice_lock=VoiceLockConfig(mode="voiceprint", fail_mode="degraded_passthrough"),
+        attended_composer=True,
+    )
+    assert outcome.text == "fallback ok"
+    assert outcome.speaker_isolation is not None
+    assert outcome.speaker_isolation.degraded is True
+    assert outcome.speaker_isolation.outcome == "degraded_passthrough"
+    assert outcome.speaker_isolation.degraded_reason == "personal_auth_required"
+    assert len(dispatches) == 2
+    assert dispatches[0]["voice_lock"].mode == "voiceprint"
+    assert dispatches[1]["voice_lock"] == VoiceLockConfig(mode="off")
+    assert dispatches[1]["attended_composer"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "terminal_error",
+    [
+        TimeoutError("timed out after upload"),
+        APIError("transport timeout", status_code=None),
+        APIError("quota exhausted", status_code=402, body='{"error_code":"stt_quota"}'),
+        APIError("payload too large", status_code=413, body='{"error_code":"payload_too_large"}'),
+        APIError("bad gateway", status_code=502),
+        APIError("internal error", status_code=500),
+        APIError("bad request", status_code=400, body='{"error_code":"bad_request"}'),
+    ],
+)
+async def test_mobile_voiceprint_s3_never_reuploads_on_terminal_or_timeout_failures(
+    monkeypatch: pytest.MonkeyPatch,
+    terminal_error: Exception,
+) -> None:
+    """S-3: never fall back or re-upload on timeout, transport error, 402/413/5xx, or unack."""
+    from local_operator.stt import VoiceLockConfig
+    from local_operator.stt.voice_lock import CODE_ISOLATION_UNACKNOWLEDGED, VoiceLockRejection
+
+    calls = 0
+
+    async def failing_dispatch(path: str, audio: bytes, mime: str, **kwargs: Any) -> SttOutcome:
+        nonlocal calls
+        calls += 1
+        raise terminal_error
+
+    monkeypatch.setattr(mobile_stt, "transcribe_with_backend", failing_dispatch)
+    avail = {"available": True, "path": "provider_stt_radient", "reason": ""}
+    vl = VoiceLockConfig(mode="voiceprint", fail_mode="degraded_passthrough")
+
+    with pytest.raises(type(terminal_error)):
+        await transcribe_audio(
+            b"RIFFfake",
+            "audio/wav",
+            availability=avail,
+            voice_lock=vl,
+            attended_composer=True,
+        )
+    assert calls == 1
+
+    # Also verify CODE_ISOLATION_UNACKNOWLEDGED never falls back.
+    unack_calls = 0
+
+    async def unack_dispatch(path: str, audio: bytes, mime: str, **kwargs: Any) -> SttOutcome:
+        nonlocal unack_calls
+        unack_calls += 1
+        raise VoiceLockRejection(
+            CODE_ISOLATION_UNACKNOWLEDGED, status_code=502, detail="unacknowledged"
+        )
+
+    monkeypatch.setattr(mobile_stt, "transcribe_with_backend", unack_dispatch)
+    with pytest.raises(VoiceLockRejection) as caught:
+        await transcribe_audio(
+            b"RIFFfake",
+            "audio/wav",
+            availability=avail,
+            voice_lock=vl,
+            attended_composer=True,
+        )
+    assert caught.value.code == CODE_ISOLATION_UNACKNOWLEDGED
+    assert unack_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_clients_stt_s2_clears_raw_text_when_background_words_filtered_on_degraded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-2: ``clients/stt.py`` clears ``raw_text`` when ``background_words_filtered > 0``."""
+    from local_operator.clients import radient as radient_module
+    from local_operator.providers import radient_credentials
+    from local_operator.providers.auth_store import OAuthAccess
+    from local_operator.stt import VoiceLockConfig
+    from local_operator.stt.voice_lock import RAW_UNAVAILABLE_VOICE_LOCK_FILTERED
+
+    class _FakeRadientClient:
+        def __init__(self, api_key: Any, base_url: str) -> None:
+            pass
+
+        def create_transcription(self, **kwargs: Any) -> Any:
+            return SimpleNamespace(
+                text="Filtered speech.",
+                raw_text="Filtered speech plus bystander.",
+                raw_unavailable="",
+                provider="elevenlabs",
+                model="scribe_v3",
+                language="eng",
+                speaker_isolation={
+                    "applied": False,
+                    "mode": "voiceprint",
+                    "outcome": "degraded_passthrough",
+                    "degraded": True,
+                    "degraded_reason": "low_confidence_short_audio",
+                    "background_words_filtered": 3,
+                },
+            )
+
+    async def fake_oauth(*args: Any, **kwargs: Any) -> OAuthAccess:
+        return OAuthAccess(
+            access_token="tok",
+            credential_id=1,
+            kind="oauth",
+            account_id="acct_1",
+            credential_invalid=False,
+        )
+
+    monkeypatch.setattr(radient_module, "RadientClient", _FakeRadientClient)
+    monkeypatch.setattr(radient_credentials, "resolve_radient_oauth_access", fake_oauth)
+
+    outcome = await transcribe_with_backend(
+        "provider_stt_radient",
+        b"RIFFfake",
+        "audio/wav",
+        cleanup="off",
+        config_root=tmp_path,
+        voice_lock=VoiceLockConfig(mode="voiceprint", fail_mode="degraded_passthrough"),
+        attended_composer=True,
+    )
+    assert outcome.text == "Filtered speech."
+    assert outcome.raw_text is None
+    assert outcome.raw_unavailable == RAW_UNAVAILABLE_VOICE_LOCK_FILTERED
+    assert outcome.speaker_isolation is not None
+    assert outcome.speaker_isolation.degraded is True
+    assert outcome.speaker_isolation.degraded_reason == "low_confidence_short_audio"

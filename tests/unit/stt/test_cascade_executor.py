@@ -756,3 +756,234 @@ async def test_run_radient_rung_reuses_keep_alive_socket_with_fresh_auth_and_clo
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+# ---------------------------------------------------------------------------
+# Voice Lock attended best-effort fallback & S-3 no-reupload invariants
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_voiceprint_attended_best_effort_fallback_uses_mode_off_never_org_key_with_voiceprint(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Attended best-effort falls back on zero-prior-spend failures with ``mode='off'``."""
+    from local_operator.stt import VoiceLockConfig
+
+    async def no_oauth(*args: Any, **kwargs: Any) -> Any:
+        return None
+
+    monkeypatch.setattr(cascade, "resolve_radient_oauth_access", no_oauth)
+    rig.behaviors["radient"]["text"] = "org key plain transcript"
+
+    vl_best_effort = VoiceLockConfig(
+        mode="voiceprint",
+        profile_id="vp_user_1",
+        sensitivity="strict",
+        fail_mode="degraded_passthrough",
+    )
+
+    # 1. Missing personal OAuth -> zero-prior-spend personal_auth_required -> falls back to
+    #    standard cascade using org Radient key WITHOUT speaker_isolation="voiceprint".
+    outcome = await rig.run(voice_lock=vl_best_effort, attended_composer=True)
+    assert outcome.text == "org key plain transcript"
+    assert outcome.path == AudioPath.PROVIDER_STT_RADIENT
+    assert outcome.speaker_isolation is not None
+    assert outcome.speaker_isolation.applied is False
+    assert outcome.speaker_isolation.mode == "voiceprint"
+    assert outcome.speaker_isolation.outcome == "degraded_passthrough"
+    assert outcome.speaker_isolation.degraded is True
+    assert outcome.speaker_isolation.degraded_reason == "personal_auth_required"
+    assert outcome.speaker_isolation.profile_id == "vp_user_1"
+    assert outcome.speaker_isolation.sensitivity == "strict"
+    assert [a.outcome for a in outcome.attempts] == ["failed", "ok"]
+    # The org key Radient call MUST NOT carry speaker_isolation="voiceprint".
+    rad_client = rig.client("radient")
+    assert len(rad_client.calls) == 1
+    assert "speaker_isolation" not in rad_client.calls[0]
+
+    # 2. Pinned BYOK rung (only=ELEVENLABS) under attended best-effort falls back with
+    #    degraded_reason="unsupported_provider" and mode="off" (no first_speaker/voiceprint).
+    rig.clients.clear()
+    byok_outcome = await rig.run(
+        {"elevenlabs": "el-key"},
+        only=AudioPath.PROVIDER_STT_ELEVENLABS,
+        voice_lock=vl_best_effort,
+        attended_composer=True,
+    )
+    assert byok_outcome.text == "elevenlabs text"
+    assert byok_outcome.path == AudioPath.PROVIDER_STT_ELEVENLABS
+    assert byok_outcome.speaker_isolation is not None
+    assert byok_outcome.speaker_isolation.degraded is True
+    assert byok_outcome.speaker_isolation.outcome == "degraded_passthrough"
+    assert byok_outcome.speaker_isolation.degraded_reason == "unsupported_provider"
+
+    # 3. Same pinned BYOK rung fails closed when attended_composer=False or fail_mode="closed".
+    with pytest.raises(cascade.SttUnavailable) as caught_unattended:
+        await rig.run(
+            {"elevenlabs": "el-key"},
+            only=AudioPath.PROVIDER_STT_ELEVENLABS,
+            voice_lock=vl_best_effort,
+            attended_composer=False,
+        )
+    assert caught_unattended.value.status_code == 400
+    assert caught_unattended.value.code == "speaker_isolation_unsupported_provider"
+
+    with pytest.raises(cascade.SttUnavailable) as caught_closed:
+        await rig.run(
+            {"elevenlabs": "el-key"},
+            only=AudioPath.PROVIDER_STT_ELEVENLABS,
+            voice_lock=VoiceLockConfig(mode="voiceprint", fail_mode="closed"),
+            attended_composer=True,
+        )
+    assert caught_closed.value.status_code == 400
+    assert caught_closed.value.code == "speaker_isolation_unsupported_provider"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status_code", "error_code", "expected_reason"),
+    [
+        (404, "voice_profile_not_found", "profile_not_found"),
+        (409, "voice_profile_recalibration_required", "profile_recalibration_required"),
+        (403, "consent_required", "consent_required"),
+        (503, "isolation_unavailable", "verifier_unavailable"),
+        (400, "audio_duration_exceeded", "audio_duration_exceeded"),
+    ],
+)
+async def test_voiceprint_attended_fallback_maps_zero_prior_spend_api_errors(
+    rig: Rig,
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
+    error_code: str,
+    expected_reason: str,
+) -> None:
+    """Zero-prior-spend APIErrors fall back to standard cascade under attended best-effort."""
+    import json
+
+    from local_operator.providers.auth_store import OAuthAccess
+    from local_operator.stt import VoiceLockConfig
+
+    async def fake_oauth(*args: Any, **kwargs: Any) -> OAuthAccess:
+        return OAuthAccess(
+            access_token="oauth-tok",
+            credential_id=1,
+            kind="oauth",
+            account_id="acct_1",
+            credential_invalid=False,
+        )
+
+    monkeypatch.setattr(cascade, "resolve_radient_oauth_access", fake_oauth)
+    rig.behaviors["radient"]["error"] = APIError(
+        f"upstream {error_code}",
+        status_code=status_code,
+        body=json.dumps({"error": error_code, "error_code": error_code}),
+    )
+
+    outcome = await rig.run(
+        {"elevenlabs": "el-key"},
+        voice_lock=VoiceLockConfig(mode="voiceprint", fail_mode="degraded_passthrough"),
+        attended_composer=True,
+    )
+    assert outcome.text == "elevenlabs text"
+    assert outcome.path == AudioPath.PROVIDER_STT_ELEVENLABS
+    assert outcome.speaker_isolation is not None
+    assert outcome.speaker_isolation.degraded is True
+    assert outcome.speaker_isolation.outcome == "degraded_passthrough"
+    assert outcome.speaker_isolation.degraded_reason == expected_reason
+
+    # Unattended caller MUST NOT fall back on the exact same error.
+    with pytest.raises(cascade.SttUnavailable) as caught:
+        await rig.run(
+            {"elevenlabs": "el-key"},
+            voice_lock=VoiceLockConfig(mode="voiceprint", fail_mode="degraded_passthrough"),
+            attended_composer=False,
+        )
+    assert caught.value.status_code == status_code
+    assert caught.value.code == error_code
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure_kind", "expected_status", "expected_code"),
+    [
+        ("timeout", 503, "isolation_unavailable"),
+        ("transport", 503, "isolation_unavailable"),
+        ("unacknowledged", 502, "isolation_unacknowledged"),
+        ("quota_402", 402, "stt_quota"),
+        ("payload_413", 413, "payload_too_large"),
+        ("generic_502", 503, "isolation_unavailable"),
+        ("bad_request_400", 400, "bad_request"),
+    ],
+)
+async def test_voiceprint_s3_never_reuploads_even_under_attended_best_effort(
+    rig: Rig,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_kind: str,
+    expected_status: int,
+    expected_code: str,
+) -> None:
+    """S-3: timeout, transport error, unacknowledged 200, 402/413/generic 5xx never fall back."""
+    import json
+
+    from local_operator.providers.auth_store import OAuthAccess
+    from local_operator.stt import VoiceLockConfig
+
+    async def fake_oauth(*args: Any, **kwargs: Any) -> OAuthAccess:
+        return OAuthAccess(
+            access_token="oauth-tok",
+            credential_id=1,
+            kind="oauth",
+            account_id="acct_1",
+            credential_invalid=False,
+        )
+
+    monkeypatch.setattr(cascade, "resolve_radient_oauth_access", fake_oauth)
+
+    if failure_kind == "timeout":
+
+        async def hang(*args: Any, **kwargs: Any) -> Any:
+            raise asyncio.TimeoutError
+
+        monkeypatch.setattr(cascade, "_run_radient_rung", hang)
+    elif failure_kind == "transport":
+        rig.behaviors["radient"]["error"] = APIError("connection reset", status_code=None)
+    elif failure_kind == "unacknowledged":
+        rig.behaviors["radient"]["result"] = RadientTranscriptionResponseData(
+            text="unfiltered legacy text",
+            provider="elevenlabs",
+            status="completed",
+            speaker_isolation=None,
+        )
+    elif failure_kind == "quota_402":
+        rig.behaviors["radient"]["error"] = APIError(
+            "out of credits",
+            status_code=402,
+            body=json.dumps({"error": "out of credits", "error_code": "stt_quota"}),
+        )
+    elif failure_kind == "payload_413":
+        rig.behaviors["radient"]["error"] = APIError(
+            "too large",
+            status_code=413,
+            body=json.dumps({"error": "too large", "error_code": "payload_too_large"}),
+        )
+    elif failure_kind == "generic_502":
+        rig.behaviors["radient"]["error"] = APIError("bad gateway", status_code=502)
+    elif failure_kind == "bad_request_400":
+        rig.behaviors["radient"]["error"] = APIError(
+            "bad request",
+            status_code=400,
+            body=json.dumps({"error": "bad request", "error_code": "bad_request"}),
+        )
+
+    with pytest.raises(cascade.SttUnavailable) as caught:
+        await rig.run(
+            {"elevenlabs": "el-key", "openai-key": "oai-key"},
+            voice_lock=VoiceLockConfig(mode="voiceprint", fail_mode="degraded_passthrough"),
+            attended_composer=True,
+        )
+
+    assert caught.value.status_code == expected_status
+    assert caught.value.code == expected_code
+    # ZERO BYOK clients constructed -> zero re-uploads.
+    assert [c for c in rig.clients if getattr(c, "kind", "radient") != "radient"] == []

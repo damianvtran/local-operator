@@ -799,3 +799,60 @@ def test_a_shape_refusal_sets_the_request_logs_reason(tmp_path: Any) -> None:
     assert transcribes, entries
     assert transcribes[-1]["status"] == 422
     assert transcribes[-1]["reason"] == "stt_audio_missing"
+
+
+def test_mobile_route_serializes_degraded_reason_and_honors_closed_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``/api/transcribe`` echoes ``speaker_isolation.degraded_reason`` and passes fail_mode."""
+    from local_operator.stt import SpeakerIsolationResult
+    from local_operator.stt.voice_lock import CODE_ISOLATION_UNAVAILABLE, VoiceLockRejection
+
+    calls = _stub_dispatch(
+        monkeypatch,
+        outcome=SttOutcome(
+            text="Fallback phone transcript.",
+            provider="elevenlabs",
+            path="provider_stt_elevenlabs",
+            speaker_isolation=SpeakerIsolationResult(
+                applied=False,
+                mode="voiceprint",
+                outcome="degraded_passthrough",
+                degraded=True,
+                profile_id="default",
+                sensitivity="standard",
+                degraded_reason="verifier_unavailable",
+            ),
+        ),
+    )
+    client = _logged_in()
+    resp = client.post(
+        "/api/transcribe",
+        data={"speaker_isolation": "voiceprint"},
+        **_audio(),
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["text"] == "Fallback phone transcript."
+    assert body["speaker_isolation"]["degraded"] is True
+    assert body["speaker_isolation"]["outcome"] == "degraded_passthrough"
+    assert body["speaker_isolation"]["degraded_reason"] == "verifier_unavailable"
+    assert calls[0]["attended_composer"] is True
+    assert calls[0]["voice_lock"].mode == "voiceprint"
+    assert calls[0]["voice_lock"].fail_mode == "degraded_passthrough"
+
+    # Strict opt-in isolation_fail_mode="closed" passes fail_mode="closed" and surfaces 503.
+    closed_calls = _stub_dispatch(
+        monkeypatch,
+        error=VoiceLockRejection(
+            CODE_ISOLATION_UNAVAILABLE, status_code=503, detail="Verifier down."
+        ),
+    )
+    resp_closed = client.post(
+        "/api/transcribe",
+        data={"speaker_isolation": "voiceprint", "isolation_fail_mode": "closed"},
+        **_audio(),
+    )
+    assert resp_closed.status_code == 503
+    assert resp_closed.json()["code"] == CODE_ISOLATION_UNAVAILABLE
+    assert closed_calls[0]["voice_lock"].fail_mode == "closed"

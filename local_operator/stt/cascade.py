@@ -110,11 +110,14 @@ from local_operator.stt.voice_lock import (
     CODE_ISOLATION_UNAVAILABLE,
     CODE_PERSONAL_AUTH_REQUIRED,
     CODE_SPEAKER_ISOLATION_UNSUPPORTED_PROVIDER,
+    DEGRADED_PASSTHROUGH_OUTCOME,
     RAW_UNAVAILABLE_VOICE_LOCK_FILTERED,
     TERMINAL_EMPTY_OUTCOMES,
     VoiceLockRejection,
     classify_voiceprint_api_error,
     configured_voice_lock,
+    degraded_reason_for_voiceprint_api_error,
+    degraded_reason_for_voiceprint_error,
     validate_voiceprint_response,
 )
 
@@ -575,12 +578,16 @@ async def _run_radient_rung(
     raw_text = normalized.raw_text
     raw_unavailable = normalized.raw_unavailable
     removed = normalized.removed
-    if speaker_isolation is not None and speaker_isolation.applied:
-        # Never resurrect raw_text when Voice Lock filtered the transcript;
-        # bystander-only / insufficient-audio outcomes are terminal empty success.
+    if speaker_isolation is not None and (
+        speaker_isolation.applied or speaker_isolation.background_words_filtered > 0
+    ):
+        # S-2: never resurrect raw_text whenever Voice Lock filtered bystander
+        # words (including mixed-cluster degraded passthrough where applied=False
+        # with background_words_filtered > 0). Bystander-only / insufficient-audio
+        # verified outcomes remain terminal empty success.
         raw_text = None
         raw_unavailable = raw_unavailable or RAW_UNAVAILABLE_VOICE_LOCK_FILTERED
-        if speaker_isolation.outcome in TERMINAL_EMPTY_OUTCOMES:
+        if speaker_isolation.applied and speaker_isolation.outcome in TERMINAL_EMPTY_OUTCOMES:
             text = ""
             removed = ()
 
@@ -651,7 +658,9 @@ async def _run_elevenlabs_rung(
                 language, detected, getattr(result, "language_probability", None)
             ),
         )
-    isolated = speaker_isolation is not None and speaker_isolation.applied
+    isolated = speaker_isolation is not None and (
+        speaker_isolation.applied or speaker_isolation.background_words_filtered > 0
+    )
     raw_text = None if isolated else (result.text if cleaned else getattr(result, "raw_text", None))
     raw_unavailable = (
         getattr(result, "raw_unavailable", "") or RAW_UNAVAILABLE_VOICE_LOCK_FILTERED
@@ -872,144 +881,210 @@ async def transcribe_audio(
             else (configured_voice_lock(config_dir) if config_dir is not None else None)
         )
 
-        # --- Strict fail-closed voiceprint path (RFC §10.1 / B3) -----------
+        # --- Voiceprint path (strict fail-closed, or attended best-effort) --
+        fallback_degraded_reason: str | None = None
+        voiceprint_attempts: list[SttAttempt] = []
         if effective_voice_lock is not None and effective_voice_lock.mode == "voiceprint":
-            if only is not None and only != AudioPath.PROVIDER_STT_RADIENT:
-                detail = (
-                    "Voice Lock (voiceprint) requires personal Radient transcription "
-                    "and cannot run on a non-Radient BYOK provider."
-                )
-                raise SttUnavailable(
-                    detail,
-                    resolution=resolution,
-                    attempts=(
-                        SttAttempt(
-                            path=AudioPath.PROVIDER_STT_RADIENT,
-                            outcome="failed",
-                            detail=detail,
-                        ),
-                    ),
-                    status_code=400,
-                    detail=detail,
-                    code=CODE_SPEAKER_ISOLATION_UNSUPPORTED_PROVIDER,
-                )
-            try:
-                rung = await asyncio.wait_for(
-                    _run_radient_rung(
-                        audio_path,
-                        config_dir=config_dir,
-                        base_url=radient_base,
-                        store=store,
-                        language=language,
-                        prompt=prompt,
-                        correlation_session_id=correlation_session_id,
-                        cleanup=mode,
-                        voice_lock=effective_voice_lock,
-                        attended_composer=attended_composer,
-                    ),
-                    timeout=STT_ATTEMPT_TIMEOUT_S,
-                )
-            except VoiceLockRejection as exc:
-                detail = scrub_secrets(exc.detail)
-                raise SttUnavailable(
-                    detail,
-                    resolution=resolution,
-                    attempts=(
-                        SttAttempt(
-                            path=AudioPath.PROVIDER_STT_RADIENT,
-                            outcome="failed",
-                            detail=detail,
-                        ),
-                    ),
-                    status_code=exc.status_code,
-                    detail=detail,
-                    code=exc.code,
-                ) from None
-            except asyncio.TimeoutError:
-                detail = f"Radient Voice Lock did not respond within {STT_ATTEMPT_TIMEOUT_S:.0f} s."
-                timeout_err = APIError(detail, status_code=None)
-                raise SttUnavailable(
-                    detail,
-                    resolution=resolution,
-                    attempts=(
-                        SttAttempt(
-                            path=AudioPath.PROVIDER_STT_RADIENT,
-                            outcome="failed",
-                            detail=detail,
-                        ),
-                    ),
-                    error=timeout_err,
-                    status_code=503,
-                    detail=detail,
-                    code=CODE_ISOLATION_UNAVAILABLE,
-                ) from None
-            except APIError as exc:
-                status_code, err_code, detail = classify_voiceprint_api_error(exc)
-                detail = scrub_secrets(detail)
-                raise SttUnavailable(
-                    detail,
-                    resolution=resolution,
-                    attempts=(
-                        SttAttempt(
-                            path=AudioPath.PROVIDER_STT_RADIENT,
-                            outcome="failed",
-                            detail=detail,
-                        ),
-                    ),
-                    error=exc,
-                    status_code=status_code,
-                    detail=detail,
-                    code=err_code,
-                ) from None
-            except ValueError as exc:
-                # Client-side request validation failures (e.g. prompt > 1000
-                # chars) are 400 bad_request, not a 503 verifier outage.
-                detail = scrub_secrets(str(exc) or "Invalid transcription request.")
-                raise SttUnavailable(
-                    detail,
-                    resolution=resolution,
-                    attempts=(
-                        SttAttempt(
-                            path=AudioPath.PROVIDER_STT_RADIENT,
-                            outcome="failed",
-                            detail=detail,
-                        ),
-                    ),
-                    status_code=400,
-                    detail=detail,
-                    code="bad_request",
-                ) from None
-            except Exception as exc:
-                detail = scrub_secrets(str(exc) or exc.__class__.__name__)
-                raise SttUnavailable(
-                    detail,
-                    resolution=resolution,
-                    attempts=(
-                        SttAttempt(
-                            path=AudioPath.PROVIDER_STT_RADIENT,
-                            outcome="failed",
-                            detail=detail,
-                        ),
-                    ),
-                    status_code=503,
-                    detail=detail,
-                    code=CODE_ISOLATION_UNAVAILABLE,
-                ) from None
-            return SttOutcome(
-                text=rung.text,
-                path=AudioPath.PROVIDER_STT_RADIENT,
-                attempts=(SttAttempt(path=AudioPath.PROVIDER_STT_RADIENT, outcome="ok"),),
-                cost=rung.cost,
-                provider=rung.provider,
-                model=rung.model,
-                audio_duration_s=rung.audio_duration_s,
-                raw_text=rung.raw_text,
-                raw_unavailable=rung.raw_unavailable,
-                language=rung.language,
-                cleanup=rung.cleanup,
-                removed=rung.removed,
-                speaker_isolation=rung.speaker_isolation,
+            best_effort_attended = (
+                effective_voice_lock.fail_mode == "degraded_passthrough"
+                and attended_composer is True
             )
+            if only is not None and only != AudioPath.PROVIDER_STT_RADIENT:
+                if best_effort_attended:
+                    logger.warning(
+                        "Voice Lock voiceprint falling back to standard cascade "
+                        "(degraded_reason=%s)",
+                        "unsupported_provider",
+                    )
+                    fallback_degraded_reason = "unsupported_provider"
+                else:
+                    detail = (
+                        "Voice Lock (voiceprint) requires personal Radient transcription "
+                        "and cannot run on a non-Radient BYOK provider."
+                    )
+                    raise SttUnavailable(
+                        detail,
+                        resolution=resolution,
+                        attempts=(
+                            SttAttempt(
+                                path=AudioPath.PROVIDER_STT_RADIENT,
+                                outcome="failed",
+                                detail=detail,
+                            ),
+                        ),
+                        status_code=400,
+                        detail=detail,
+                        code=CODE_SPEAKER_ISOLATION_UNSUPPORTED_PROVIDER,
+                    )
+            else:
+                try:
+                    rung = await asyncio.wait_for(
+                        _run_radient_rung(
+                            audio_path,
+                            config_dir=config_dir,
+                            base_url=radient_base,
+                            store=store,
+                            language=language,
+                            prompt=prompt,
+                            correlation_session_id=correlation_session_id,
+                            cleanup=mode,
+                            voice_lock=effective_voice_lock,
+                            attended_composer=attended_composer,
+                        ),
+                        timeout=STT_ATTEMPT_TIMEOUT_S,
+                    )
+                except VoiceLockRejection as exc:
+                    detail = scrub_secrets(exc.detail)
+                    reason = (
+                        degraded_reason_for_voiceprint_error(exc.code, exc.status_code)
+                        if best_effort_attended
+                        else None
+                    )
+                    if reason is not None:
+                        logger.warning(
+                            "Voice Lock voiceprint falling back to standard cascade "
+                            "(degraded_reason=%s)",
+                            reason,
+                        )
+                        fallback_degraded_reason = reason
+                        voiceprint_attempts.append(
+                            SttAttempt(
+                                path=AudioPath.PROVIDER_STT_RADIENT,
+                                outcome="failed",
+                                detail=detail,
+                            )
+                        )
+                    else:
+                        raise SttUnavailable(
+                            detail,
+                            resolution=resolution,
+                            attempts=(
+                                SttAttempt(
+                                    path=AudioPath.PROVIDER_STT_RADIENT,
+                                    outcome="failed",
+                                    detail=detail,
+                                ),
+                            ),
+                            status_code=exc.status_code,
+                            detail=detail,
+                            code=exc.code,
+                        ) from None
+                except asyncio.TimeoutError:
+                    detail = (
+                        f"Radient Voice Lock did not respond within {STT_ATTEMPT_TIMEOUT_S:.0f} s."
+                    )
+                    timeout_err = APIError(detail, status_code=None)
+                    raise SttUnavailable(
+                        detail,
+                        resolution=resolution,
+                        attempts=(
+                            SttAttempt(
+                                path=AudioPath.PROVIDER_STT_RADIENT,
+                                outcome="failed",
+                                detail=detail,
+                            ),
+                        ),
+                        error=timeout_err,
+                        status_code=503,
+                        detail=detail,
+                        code=CODE_ISOLATION_UNAVAILABLE,
+                    ) from None
+                except APIError as exc:
+                    status_code, err_code, detail = classify_voiceprint_api_error(exc)
+                    detail = scrub_secrets(detail)
+                    reason = (
+                        degraded_reason_for_voiceprint_api_error(exc)
+                        if best_effort_attended
+                        else None
+                    )
+                    if reason is not None:
+                        logger.warning(
+                            "Voice Lock voiceprint falling back to standard cascade "
+                            "(degraded_reason=%s)",
+                            reason,
+                        )
+                        fallback_degraded_reason = reason
+                        voiceprint_attempts.append(
+                            SttAttempt(
+                                path=AudioPath.PROVIDER_STT_RADIENT,
+                                outcome="failed",
+                                detail=detail,
+                            )
+                        )
+                    else:
+                        raise SttUnavailable(
+                            detail,
+                            resolution=resolution,
+                            attempts=(
+                                SttAttempt(
+                                    path=AudioPath.PROVIDER_STT_RADIENT,
+                                    outcome="failed",
+                                    detail=detail,
+                                ),
+                            ),
+                            error=exc,
+                            status_code=status_code,
+                            detail=detail,
+                            code=err_code,
+                        ) from None
+                except ValueError as exc:
+                    # Client-side request validation failures (e.g. prompt > 1000
+                    # chars) are 400 bad_request, not a 503 verifier outage.
+                    detail = scrub_secrets(str(exc) or "Invalid transcription request.")
+                    raise SttUnavailable(
+                        detail,
+                        resolution=resolution,
+                        attempts=(
+                            SttAttempt(
+                                path=AudioPath.PROVIDER_STT_RADIENT,
+                                outcome="failed",
+                                detail=detail,
+                            ),
+                        ),
+                        status_code=400,
+                        detail=detail,
+                        code="bad_request",
+                    ) from None
+                except Exception as exc:
+                    detail = scrub_secrets(str(exc) or exc.__class__.__name__)
+                    raise SttUnavailable(
+                        detail,
+                        resolution=resolution,
+                        attempts=(
+                            SttAttempt(
+                                path=AudioPath.PROVIDER_STT_RADIENT,
+                                outcome="failed",
+                                detail=detail,
+                            ),
+                        ),
+                        status_code=503,
+                        detail=detail,
+                        code=CODE_ISOLATION_UNAVAILABLE,
+                    ) from None
+                else:
+                    return SttOutcome(
+                        text=rung.text,
+                        path=AudioPath.PROVIDER_STT_RADIENT,
+                        attempts=(SttAttempt(path=AudioPath.PROVIDER_STT_RADIENT, outcome="ok"),),
+                        cost=rung.cost,
+                        provider=rung.provider,
+                        model=rung.model,
+                        audio_duration_s=rung.audio_duration_s,
+                        raw_text=rung.raw_text,
+                        raw_unavailable=rung.raw_unavailable,
+                        language=rung.language,
+                        cleanup=rung.cleanup,
+                        removed=rung.removed,
+                        speaker_isolation=rung.speaker_isolation,
+                    )
+
+        # Standard cascade walk: when falling back from attended best-effort
+        # voiceprint, NEVER pass voiceprint to fallback rungs (mode="off").
+        walk_voice_lock = (
+            VoiceLockConfig(mode="off")
+            if fallback_degraded_reason is not None
+            else effective_voice_lock
+        )
 
         walkable = (*STT_RUNG_PATHS, GROQ_STT_RUNG) if include_groq else STT_RUNG_PATHS
         candidates = [
@@ -1025,7 +1100,7 @@ async def transcribe_audio(
             )
 
         deadline = time.monotonic() + STT_OVERALL_TIMEOUT_S
-        attempts: list[SttAttempt] = []
+        attempts: list[SttAttempt] = list(voiceprint_attempts)
         failures: list[tuple[AudioPath, Optional[APIError]]] = []
         audio: bytes | None = None
         mime = ""
@@ -1056,8 +1131,8 @@ async def transcribe_audio(
                         "correlation_session_id": correlation_session_id,
                         "cleanup": mode,
                     }
-                    if effective_voice_lock is not None and effective_voice_lock.mode != "off":
-                        radient_kwargs["voice_lock"] = effective_voice_lock
+                    if walk_voice_lock is not None and walk_voice_lock.mode != "off":
+                        radient_kwargs["voice_lock"] = walk_voice_lock
                         radient_kwargs["attended_composer"] = attended_composer
                     attempt = _run_radient_rung(audio_path, **radient_kwargs)
                 else:
@@ -1084,8 +1159,8 @@ async def transcribe_audio(
                             "cleanup": mode,
                             "timeout_s": attempt_timeout,
                         }
-                        if effective_voice_lock is not None and effective_voice_lock.mode != "off":
-                            el_kwargs["voice_lock"] = effective_voice_lock
+                        if walk_voice_lock is not None and walk_voice_lock.mode != "off":
+                            el_kwargs["voice_lock"] = walk_voice_lock
                         attempt = _run_elevenlabs_rung(audio, **el_kwargs)
                     elif path == AudioPath.PROVIDER_STT_GROQ:
                         attempt = _run_groq_rung(
@@ -1130,6 +1205,17 @@ async def transcribe_audio(
                 failures.append((path, exc if isinstance(exc, APIError) else None))
                 continue
             attempts.append(SttAttempt(path=path, outcome="ok"))
+            outcome_speaker_isolation = rung.speaker_isolation
+            if fallback_degraded_reason is not None and effective_voice_lock is not None:
+                outcome_speaker_isolation = SpeakerIsolationResult(
+                    applied=False,
+                    mode="voiceprint",
+                    outcome=DEGRADED_PASSTHROUGH_OUTCOME,
+                    degraded=True,
+                    profile_id=effective_voice_lock.profile_id,
+                    sensitivity=effective_voice_lock.sensitivity,
+                    degraded_reason=fallback_degraded_reason,
+                )
             return SttOutcome(
                 text=rung.text,
                 path=path,
@@ -1143,7 +1229,7 @@ async def transcribe_audio(
                 language=rung.language,
                 cleanup=rung.cleanup,
                 removed=rung.removed,
-                speaker_isolation=rung.speaker_isolation,
+                speaker_isolation=outcome_speaker_isolation,
             )
 
         chosen = _choose_final_failure(failures)

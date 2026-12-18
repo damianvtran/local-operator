@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -46,6 +47,7 @@ __all__ = [
     "DEFAULT_VOICE_LOCK_PROFILE_ID",
     "DEFAULT_VOICE_LOCK_SENSITIVITY",
     "DEGRADED_PASSTHROUGH_OUTCOME",
+    "DEGRADED_REASONS",
     "ENROLLMENT_QUALITY_REASON_CODES",
     "RAW_UNAVAILABLE_NO_VERBATIM_AND_VOICE_LOCK_FILTERED",
     "RAW_UNAVAILABLE_VOICE_LOCK_FILTERED",
@@ -67,6 +69,8 @@ __all__ = [
     "VoiceLockSensitivity",
     "classify_voiceprint_api_error",
     "configured_voice_lock",
+    "degraded_reason_for_voiceprint_api_error",
+    "degraded_reason_for_voiceprint_error",
     "extract_radient_enrollment_error",
     "extract_radient_error_code",
     "reconstruct_first_speaker",
@@ -95,7 +99,7 @@ VOICE_LOCK_FAIL_MODES: tuple[VoiceLockFailMode, ...] = ("closed", "degraded_pass
 DEFAULT_VOICE_LOCK_MODE: VoiceLockMode = "off"
 DEFAULT_VOICE_LOCK_PROFILE_ID: str = "default"
 DEFAULT_VOICE_LOCK_SENSITIVITY: VoiceLockSensitivity = "standard"
-DEFAULT_VOICE_LOCK_FAIL_MODE: VoiceLockFailMode = "closed"
+DEFAULT_VOICE_LOCK_FAIL_MODE: VoiceLockFailMode = "degraded_passthrough"
 
 #: Exact ``raw_unavailable`` tokens matching agent-server (RFC §5.3 / M5).
 RAW_UNAVAILABLE_VOICE_LOCK_FILTERED = "voice_lock_filtered"
@@ -108,6 +112,27 @@ VERIFIED_VOICEPRINT_OUTCOMES: frozenset[str] = frozenset(
 #: Verified outcomes that MUST yield an empty terminal transcript without error or fallback.
 TERMINAL_EMPTY_OUTCOMES: frozenset[str] = frozenset({"no_target_speech", "insufficient_audio"})
 DEGRADED_PASSTHROUGH_OUTCOME = "degraded_passthrough"
+
+#: Closed vocabulary of ``speaker_isolation.degraded_reason`` enum tokens shared
+#: between ``agent-server`` and the daemon/clients.
+DEGRADED_REASONS: frozenset[str] = frozenset(
+    {
+        "insufficient_audio",
+        "low_confidence_short_audio",
+        "no_speaker_spans",
+        "profile_not_found",
+        "profile_recalibration_required",
+        "audio_duration_exceeded",
+        "audio_decode_failed",
+        "verifier_unavailable",
+        "personal_auth_required",
+        "unsupported_provider",
+        "consent_required",
+    }
+)
+#: Wire parse shape for ``degraded_reason`` tokens (bounded snake_case ASCII,
+#: normalized to lowercase; rejects whitespace, punctuation, and oversized prose).
+_DEGRADED_REASON_RE = re.compile(r"^[a-z0-9_]{1,64}\Z")
 
 #: Wire error codes aligned with agent-server ``internal/errors/errors.go`` and RFC §10.1.
 CODE_PERSONAL_AUTH_REQUIRED = "personal_auth_required"
@@ -207,6 +232,16 @@ def _nonneg_int(raw: Any) -> int:
     return raw if raw >= 0 else 0
 
 
+def _opt_degraded_reason(raw: Any, *, degraded: bool) -> str | None:
+    """Parse an optional ``degraded_reason`` token; only kept when ``degraded`` is True."""
+    if not degraded or not isinstance(raw, str):
+        return None
+    token = raw.lower()
+    if not _DEGRADED_REASON_RE.fullmatch(token):
+        return None
+    return token
+
+
 @dataclass(frozen=True)
 class SpeakerIsolationResult:
     """Wire representation of ``speaker_isolation`` metadata (RFC §5.3).
@@ -231,6 +266,15 @@ class SpeakerIsolationResult:
     unassigned_words_dropped: int = 0
     background_words_filtered: int = 0
     filter_latency_ms: int | None = None
+    degraded_reason: str | None = None
+
+    def __post_init__(self) -> None:
+        # Enforce closed regex + degraded=False clearing on direct construction
+        # as well as ``from_mapping`` so unvalidated or non-degraded reasons
+        # never leak into wire serialization.
+        cleaned = _opt_degraded_reason(self.degraded_reason, degraded=self.degraded)
+        if cleaned != self.degraded_reason:
+            object.__setattr__(self, "degraded_reason", cleaned)
 
     @classmethod
     def from_mapping(cls, raw: Any) -> SpeakerIsolationResult | None:
@@ -294,6 +338,7 @@ class SpeakerIsolationResult:
             unassigned_words_dropped=_nonneg_int(raw.get("unassigned_words_dropped")),
             background_words_filtered=_nonneg_int(raw.get("background_words_filtered")),
             filter_latency_ms=filter_latency_ms,
+            degraded_reason=_opt_degraded_reason(raw.get("degraded_reason"), degraded=degraded),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -325,6 +370,8 @@ class SpeakerIsolationResult:
             payload["top_match_confidence"] = self.top_match_confidence
         if self.filter_latency_ms is not None:
             payload["filter_latency_ms"] = self.filter_latency_ms
+        if self.degraded and self.degraded_reason:
+            payload["degraded_reason"] = self.degraded_reason
         return payload
 
 
@@ -367,7 +414,7 @@ def resolve_voice_lock_sensitivity(value: str | None) -> VoiceLockSensitivity:
 
 
 def resolve_voice_lock_fail_mode(value: str | None) -> VoiceLockFailMode:
-    """Validate a Voice Lock fail mode, defaulting to fail-closed ``"closed"``."""
+    """Validate a Voice Lock fail mode, defaulting absent/empty to ``"degraded_passthrough"``."""
     if value is None or not str(value).strip():
         return DEFAULT_VOICE_LOCK_FAIL_MODE
     fail_mode = str(value).strip().lower()
@@ -444,9 +491,11 @@ def configured_voice_lock(source: Any) -> VoiceLockConfig:
 
     Re-reads the file per call (matching :func:`~local_operator.stt.cleanup.configured_cleanup`)
     so edits from Settings, the TUI, or another process take effect immediately
-    on the next dictation take without restarting the daemon. Unreadable or
-    invalid hand-edited values fall back to safe fail-closed defaults
-    (``mode="off"``, ``fail_mode="closed"``).
+    on the next dictation take without restarting the daemon. Unset/empty
+    ``fail_mode`` resolves to :data:`DEFAULT_VOICE_LOCK_FAIL_MODE`
+    (``"degraded_passthrough"``), while any non-empty malformed ``fail_mode``
+    value (e.g. a hand-edited typo or non-string YAML scalar) fails strictly
+    closed (``"closed"``) rather than silently widening to passthrough (S-7).
     """
     try:
         from local_operator.config import read_config_values
@@ -482,11 +531,18 @@ def configured_voice_lock(source: Any) -> VoiceLockConfig:
         sensitivity = resolve_voice_lock_sensitivity(_safe_str("sensitivity"))
     except InvalidVoiceLockConfig:
         sensitivity = DEFAULT_VOICE_LOCK_SENSITIVITY
-    try:
-        fail_mode = resolve_voice_lock_fail_mode(_safe_str("fail_mode"))
-    except InvalidVoiceLockConfig:
-        # Fail closed on any malformed fail_mode value.
-        fail_mode = DEFAULT_VOICE_LOCK_FAIL_MODE
+    raw_fail_mode = vl.get("fail_mode")
+    if raw_fail_mode is None or (isinstance(raw_fail_mode, str) and not raw_fail_mode.strip()):
+        fail_mode: VoiceLockFailMode = DEFAULT_VOICE_LOCK_FAIL_MODE
+    elif isinstance(raw_fail_mode, str):
+        try:
+            fail_mode = resolve_voice_lock_fail_mode(raw_fail_mode)
+        except InvalidVoiceLockConfig:
+            # S-7: any non-empty malformed fail_mode fails strictly closed.
+            fail_mode = "closed"
+    else:
+        # S-7: non-string YAML scalars/collections fail strictly closed.
+        fail_mode = "closed"
     return VoiceLockConfig(
         mode=mode,
         profile_id=profile_id,
@@ -696,6 +752,71 @@ def classify_voiceprint_api_error(exc: Any) -> tuple[int, str, str]:
         return 503, code or CODE_ISOLATION_UNAVAILABLE, message
 
     return 502, code or CODE_ISOLATION_UNAVAILABLE, message
+
+
+#: Mapping from zero-prior-spend Voice Lock machine error codes onto closed
+#: :data:`DEGRADED_REASONS` tokens eligible for attended best-effort fallback.
+_DEGRADED_REASON_BY_ERROR_CODE: dict[str, str] = {
+    CODE_PERSONAL_AUTH_REQUIRED: "personal_auth_required",
+    CODE_SPEAKER_ISOLATION_UNSUPPORTED_PROVIDER: "unsupported_provider",
+    CODE_SPEAKER_ISOLATION_UNSUPPORTED_MODEL: "unsupported_provider",
+    CODE_VOICE_PROFILE_NOT_FOUND: "profile_not_found",
+    CODE_VOICE_PROFILE_RECALIBRATION_REQUIRED: "profile_recalibration_required",
+    CODE_CONSENT_REQUIRED: "consent_required",
+    CODE_CONSENT_VERSION_STALE: "consent_required",
+    CODE_ISOLATION_UNAVAILABLE: "verifier_unavailable",
+    CODE_AUDIO_DURATION_EXCEEDED: "audio_duration_exceeded",
+    CODE_ENROLLMENT_AUDIO_INVALID: "audio_decode_failed",
+}
+
+#: Pre-STT HTTP statuses whose default voiceprint code represents a known
+#: zero-prior-spend refusal even when an upstream body omitted ``error_code``.
+_ZERO_SPEND_DEFAULT_STATUSES = frozenset({401, 403, 404, 409, 503})
+
+
+def degraded_reason_for_voiceprint_error(
+    code: str,
+    status_code: int | None = None,
+) -> str | None:
+    """Classify a zero-prior-spend Voice Lock error for attended best-effort fallback.
+
+    Returns a closed :data:`DEGRADED_REASONS` token when the failure occurred
+    before billable transcription and is eligible for attended composer
+    best-effort fallback. Returns ``None`` for terminal failures that must never
+    re-upload or fall back:
+
+    * ``isolation_unacknowledged`` (HTTP 200 tamper / unacknowledged metadata),
+    * HTTP 402 / quota or credit refusals,
+    * HTTP 400 ``bad_request``, HTTP 413 ``payload_too_large``, or 2xx responses,
+    * any unrecognized error code.
+    """
+    if status_code is not None and (status_code in (402, 413) or 200 <= status_code < 300):
+        return None
+    normalized = (code or "").strip().lower()
+    if not normalized or normalized == CODE_ISOLATION_UNACKNOWLEDGED:
+        return None
+    return _DEGRADED_REASON_BY_ERROR_CODE.get(normalized)
+
+
+def degraded_reason_for_voiceprint_api_error(exc: Any) -> str | None:
+    """Classify an upstream ``APIError`` for attended best-effort fallback.
+
+    Transport errors (``status_code is None``, including ``requests`` timeouts
+    and dropped connections after upload) and generic 500/502/504 responses
+    without an explicit Voice Lock error code return ``None`` so the client
+    never re-uploads audio that may already have been billed.
+    """
+    raw_status = getattr(exc, "status_code", None)
+    if raw_status is None:
+        return None
+    raw_code = extract_radient_error_code(exc)
+    if raw_code:
+        effective_code = raw_code
+    elif raw_status in _ZERO_SPEND_DEFAULT_STATUSES:
+        effective_code = _default_code_for_status(raw_status)
+    else:
+        return None
+    return degraded_reason_for_voiceprint_error(effective_code, raw_status)
 
 
 def _valid_word_timestamps(start: Any, end: Any, audio_duration_s: float | None) -> bool:

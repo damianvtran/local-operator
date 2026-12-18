@@ -386,10 +386,12 @@ def _transcribe_radient_sync(
     raw_text = normalized.raw_text
     raw_unavailable = normalized.raw_unavailable
     removed = normalized.removed
-    if speaker_isolation is not None and speaker_isolation.applied:
+    if speaker_isolation is not None and (
+        speaker_isolation.applied or speaker_isolation.background_words_filtered > 0
+    ):
         raw_text = None
         raw_unavailable = raw_unavailable or RAW_UNAVAILABLE_VOICE_LOCK_FILTERED
-        if speaker_isolation.outcome in TERMINAL_EMPTY_OUTCOMES:
+        if speaker_isolation.applied and speaker_isolation.outcome in TERMINAL_EMPTY_OUTCOMES:
             text = ""
             removed = ()
 

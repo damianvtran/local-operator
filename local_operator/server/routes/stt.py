@@ -133,6 +133,7 @@ class SttSpeakerIsolationPayload(BaseModel):
     mode: str
     outcome: str
     degraded: bool = False
+    degraded_reason: Optional[str] = None
     profile_id: Optional[str] = None
     model_id: Optional[str] = None
     sensitivity: Optional[str] = None
