@@ -1,0 +1,729 @@
+"""Real ASGI/DesktopSessions tests for the shortcut Computer session ensure route."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import json
+import os
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+
+from local_operator.config import ConfigManager
+from local_operator.server import desktop as desktop_mod
+from local_operator.server.desktop import require_desktop
+from local_operator.server.routes import desktop_computer
+from local_operator.server.utils.desktop_sessions import DesktopSessions
+from local_operator.wakes.lock import WakeLockUnavailable, WakeWriteLock
+
+ROUTE = "/v1/desktop/computer/session"
+MODEL = {"provider": "deepseek", "model_id": "deepseek-flash", "reasoning_effort": "max"}
+
+
+@pytest.fixture(autouse=True)
+def isolated_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / "home"
+    home.mkdir()
+    root = tmp_path / "config"
+    root.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+    for name in list(os.environ):
+        if name.startswith(("CMUX_", "LOP_")):
+            monkeypatch.delenv(name)
+    return root
+
+
+@pytest.fixture()
+def registry():
+    return importlib.import_module("local_operator.computer_use.session_registry")
+
+
+@asynccontextmanager
+async def running_app(root: Path, *, authorize: bool = True):
+    app = FastAPI()
+    app.state.config_dir = root
+    app.state.config_manager = ConfigManager(root)
+    if authorize:
+        app.dependency_overrides[require_desktop] = lambda: None
+    app.include_router(desktop_computer.router)
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost"
+        ) as client:
+            yield app, client
+    finally:
+        pool = getattr(app.state, "desktop_sessions", None)
+        if pool is not None:
+            await pool.close()
+        receipts = getattr(app.state, "desktop_receipts", None)
+        if receipts is not None:
+            receipts.close()
+
+
+def session_dirs(root: Path) -> list[Path]:
+    directory = root / "sessions"
+    return sorted(directory.iterdir()) if directory.exists() else []
+
+
+def result(response: Any) -> dict[str, Any]:
+    assert response.status_code == 200, response.text
+    return response.json()["result"]
+
+
+@pytest.mark.asyncio()
+async def test_empty_probe_returns_null_and_creates_no_session_record_or_receipt(
+    isolated_root: Path, registry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with running_app(isolated_root) as (app, client):
+        response = await client.post(
+            ROUTE, json={"binding": "default", "create": False, "cwd": "/does/not/exist"}
+        )
+        root_key = registry.root_key(isolated_root)
+        assert result(response) == {
+            "session_id": None,
+            "binding": "default",
+            "root_key": root_key,
+            "revision": "",
+            "created": False,
+            "replayed": False,
+        }
+        assert len(root_key) == 64 and str(isolated_root.resolve()) not in root_key
+        monkeypatch.setenv("LOCAL_OPERATOR_RELAY_URL", "https://relay.invalid/one")
+        monkeypatch.setenv("LOCAL_OPERATOR_RELAY_TOKEN", "synthetic-one")
+        repeated = result(await client.post(ROUTE, json={"binding": "default", "create": False}))
+        assert repeated["root_key"] == root_key and repeated["revision"] == ""
+        monkeypatch.setenv("LOCAL_OPERATOR_RELAY_URL", "https://relay.invalid/two")
+        monkeypatch.setenv("LOCAL_OPERATOR_RELAY_TOKEN", "synthetic-two")
+        assert (
+            result(await client.post(ROUTE, json={"binding": "default", "create": False}))[
+                "root_key"
+            ]
+            == root_key
+        )
+        assert session_dirs(isolated_root) == []
+        assert not (isolated_root / "computer-use").exists()
+        assert not (isolated_root / "desktop-receipts.db").exists()
+        assert getattr(app.state, "desktop_sessions", None) is None
+
+
+@pytest.mark.asyncio()
+async def test_first_create_then_typed_voice_style_reuse_preserves_identity_and_hints(
+    isolated_root: Path, registry
+) -> None:
+    first_cwd = isolated_root / "first"
+    second_cwd = isolated_root / "second"
+    first_cwd.mkdir()
+    second_cwd.mkdir()
+    async with running_app(isolated_root) as (_app, client):
+        created = result(
+            await client.post(
+                ROUTE,
+                json={"binding": "default", "create": True, "cwd": str(first_cwd), "model": MODEL},
+            )
+        )
+        assert created["created"] is True and created["replayed"] is False
+        session_id = created["session_id"]
+        assert created["binding"] == "default"
+        assert created["root_key"] == registry.root_key(isolated_root)
+        persisted = registry.read_record(isolated_root, "default")
+        assert persisted is not None
+        assert created["revision"] == persisted.revision
+        assert persisted.revision != persisted.request_id
+        marker = isolated_root / "sessions" / session_id / "desktop.json"
+        original_marker = json.loads(marker.read_text(encoding="utf-8"))
+        assert original_marker["cwd"] == str(first_cwd.resolve())
+        assert original_marker["model"]["model_id"] == "deepseek-flash"
+        assert len(session_dirs(isolated_root)) == 1
+
+        # New typed/voice hints, even semantically invalid ones, are not admissions
+        # on a valid-record reuse.
+        for create in (True, True, False):
+            reused = result(
+                await client.post(
+                    ROUTE,
+                    json={
+                        "binding": "default",
+                        "create": create,
+                        "cwd": str(second_cwd),
+                        "model": {"provider": "no-such-provider", "model_id": "ignored"},
+                    },
+                )
+            )
+            assert reused == {
+                "session_id": session_id,
+                "binding": "default",
+                "root_key": registry.root_key(isolated_root),
+                "revision": created["revision"],
+                "created": False,
+                "replayed": False,
+            }
+        assert json.loads(marker.read_text(encoding="utf-8")) == original_marker
+        assert len(session_dirs(isolated_root)) == 1
+
+        other = result(
+            await client.post(
+                ROUTE, json={"binding": "voice-always", "create": True, "cwd": str(second_cwd)}
+            )
+        )
+        assert other["session_id"] != session_id
+        assert other["revision"] != created["revision"]
+        assert len(session_dirs(isolated_root)) == 2
+
+
+@pytest.mark.asyncio()
+async def test_valid_probe_after_restart_is_read_only(isolated_root: Path, registry) -> None:
+    async with running_app(isolated_root) as (_app, client):
+        created = result(
+            await client.post(
+                ROUTE, json={"binding": "default", "create": True, "cwd": str(isolated_root)}
+            )
+        )
+
+    async with running_app(isolated_root) as (_app, client):
+        before = {
+            str(path.relative_to(isolated_root)): path.read_bytes()
+            for path in isolated_root.rglob("*")
+            if path.is_file()
+        }
+        probed = result(await client.post(ROUTE, json={"binding": "default", "create": False}))
+        assert probed == {
+            "session_id": created["session_id"],
+            "binding": "default",
+            "root_key": registry.root_key(isolated_root),
+            "revision": created["revision"],
+            "created": False,
+            "replayed": False,
+        }
+        after = {
+            str(path.relative_to(isolated_root)): path.read_bytes()
+            for path in isolated_root.rglob("*")
+            if path.is_file()
+        }
+        assert after == before
+
+
+@pytest.mark.asyncio()
+async def test_omitted_cwd_defaults_to_isolated_home(isolated_root: Path) -> None:
+    async with running_app(isolated_root) as (_app, client):
+        created = result(await client.post(ROUTE, json={"binding": "default", "create": True}))
+        marker = isolated_root / "sessions" / created["session_id"] / "desktop.json"
+        assert json.loads(marker.read_text(encoding="utf-8"))["cwd"] == str(
+            (isolated_root.parent / "home").resolve()
+        )
+
+
+class SimulatedCrash(BaseException):
+    pass
+
+
+@pytest.mark.asyncio()
+async def test_finished_receipt_recovers_same_id_after_restart_before_registry_persist(
+    isolated_root: Path, monkeypatch: pytest.MonkeyPatch, registry
+) -> None:
+    real_write = registry.write_record
+
+    def crash_before_id_persist(root, record, *, replace=None):
+        if record.session_id is not None:
+            raise SimulatedCrash()
+        return real_write(root, record, replace=replace)
+
+    monkeypatch.setattr(registry, "write_record", crash_before_id_persist)
+    async with running_app(isolated_root) as (_app, client):
+        with pytest.raises(SimulatedCrash):
+            await client.post(
+                ROUTE, json={"binding": "default", "create": True, "cwd": str(isolated_root)}
+            )
+    session_id = session_dirs(isolated_root)[0].name
+    persisted = registry.read_record(isolated_root, "default")
+    assert persisted is not None and persisted.session_id is None
+    monkeypatch.setattr(registry, "write_record", real_write)
+
+    async with running_app(isolated_root) as (_app, client):
+        replayed = result(
+            await client.post(
+                ROUTE,
+                json={
+                    "binding": "default",
+                    "create": True,
+                    "cwd": str(isolated_root / "new-hints-are-ignored"),
+                },
+            )
+        )
+        assert replayed == {
+            "session_id": session_id,
+            "binding": "default",
+            "root_key": registry.root_key(isolated_root),
+            "revision": persisted.revision,
+            "created": False,
+            "replayed": True,
+        }
+        recovered = registry.read_record(isolated_root, "default")
+        assert recovered is not None
+        assert (recovered.request_id, recovered.revision) == (
+            persisted.request_id,
+            persisted.revision,
+        )
+        assert [path.name for path in session_dirs(isolated_root)] == [session_id]
+
+
+@pytest.mark.asyncio()
+async def test_pending_crash_receipt_fails_closed_without_duplicating_conversation(
+    isolated_root: Path, monkeypatch: pytest.MonkeyPatch, registry
+) -> None:
+    real_create = DesktopSessions.create
+
+    async def create_then_crash(self, *args, **kwargs):
+        await real_create(self, *args, **kwargs)
+        raise SimulatedCrash()
+
+    monkeypatch.setattr(DesktopSessions, "create", create_then_crash)
+    async with running_app(isolated_root) as (_app, client):
+        with pytest.raises(SimulatedCrash):
+            await client.post(
+                ROUTE, json={"binding": "default", "create": True, "cwd": str(isolated_root)}
+            )
+    before = [path.name for path in session_dirs(isolated_root)]
+    assert len(before) == 1
+    persisted = registry.read_record(isolated_root, "default")
+    assert persisted is not None and persisted.session_id is None
+    monkeypatch.setattr(DesktopSessions, "create", real_create)
+
+    async with running_app(isolated_root) as (_app, client):
+        for create in (False, True, True):
+            refusal = await client.post(
+                ROUTE, json={"binding": "default", "create": create, "cwd": str(isolated_root)}
+            )
+            assert refusal.status_code == 409, refusal.text
+            assert refusal.json()["detail"]["code"] == "computer_session_indeterminate"
+            assert [path.name for path in session_dirs(isolated_root)] == before
+            current = registry.read_record(isolated_root, "default")
+            assert current is not None
+            assert (current.request_id, current.revision) == (
+                persisted.request_id,
+                persisted.revision,
+            )
+
+
+@pytest.mark.asyncio()
+async def test_failure_before_claim_clears_only_empty_record_and_corrected_hints_retry(
+    isolated_root: Path, registry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cleared = []
+    real_clear = registry.clear_record
+
+    def capture_clear(root, expected):
+        cleared.append(expected)
+        return real_clear(root, expected)
+
+    monkeypatch.setattr(registry, "clear_record", capture_clear)
+    async with running_app(isolated_root) as (_app, client):
+        refused = await client.post(
+            ROUTE,
+            json={
+                "binding": "default",
+                "create": True,
+                "cwd": str(isolated_root / "missing"),
+            },
+        )
+        assert refused.status_code == 409, refused.text
+        assert registry.read_record(isolated_root, "default") is None
+        assert session_dirs(isolated_root) == []
+
+        corrected = result(
+            await client.post(
+                ROUTE,
+                json={
+                    "binding": "default",
+                    "create": True,
+                    "cwd": str(isolated_root),
+                    "model": MODEL,
+                },
+            )
+        )
+        assert corrected["created"] is True and corrected["replayed"] is False
+        assert len(cleared) == 1
+        assert corrected["revision"] != cleared[0].revision
+        assert len(session_dirs(isolated_root)) == 1
+
+
+@pytest.mark.asyncio()
+async def test_confirmed_deletion_allows_one_converged_replacement(
+    isolated_root: Path, registry
+) -> None:
+    async with running_app(isolated_root) as (_app, client):
+        first = result(
+            await client.post(
+                ROUTE, json={"binding": "default", "create": True, "cwd": str(isolated_root)}
+            )
+        )
+    previous = registry.read_record(isolated_root, "default")
+    assert previous is not None and previous.revision == first["revision"]
+    shutil.rmtree(isolated_root / "sessions" / first["session_id"])
+
+    def file_snapshot() -> dict[str, bytes]:
+        return {
+            str(path.relative_to(isolated_root)): path.read_bytes()
+            for path in isolated_root.rglob("*")
+            if path.is_file()
+        }
+
+    async with running_app(isolated_root) as (_app, client):
+        # Restarted app + deleted record: the probe must not clear the record,
+        # create a receipt/pool database, or change any other durable byte.
+        before_probe = file_snapshot()
+        probe = result(await client.post(ROUTE, json={"binding": "default", "create": False}))
+        assert probe == {
+            "session_id": None,
+            "binding": "default",
+            "root_key": registry.root_key(isolated_root),
+            "revision": previous.revision,
+            "created": False,
+            "replayed": False,
+        }
+        assert file_snapshot() == before_probe
+
+        replacement = result(
+            await client.post(
+                ROUTE, json={"binding": "default", "create": True, "cwd": str(isolated_root)}
+            )
+        )
+        assert replacement["session_id"] != first["session_id"]
+        assert replacement["created"] is True and replacement["replayed"] is False
+        assert replacement["revision"] != previous.revision
+        current = registry.read_record(isolated_root, "default")
+        assert current is not None
+        assert current.request_id != previous.request_id
+        assert current.revision == replacement["revision"]
+        assert len(session_dirs(isolated_root)) == 1
+
+        reused = result(
+            await client.post(
+                ROUTE, json={"binding": "default", "create": True, "cwd": str(isolated_root)}
+            )
+        )
+        assert reused["session_id"] == replacement["session_id"]
+        assert reused["revision"] == replacement["revision"]
+        assert reused["created"] is False and reused["replayed"] is False
+        assert len(session_dirs(isolated_root)) == 1
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "record-corrupt",
+        "record-future",
+        "record-symlink",
+        "marker-corrupt",
+        "marker-future",
+        "marker-model-null",
+        "marker-symlink",
+        "session-symlink",
+        "unknown-owner",
+    ],
+)
+@pytest.mark.asyncio()
+async def test_unknown_or_corrupt_state_fails_closed_without_replacement(
+    isolated_root: Path, monkeypatch: pytest.MonkeyPatch, registry, kind: str
+) -> None:
+    async with running_app(isolated_root) as (_app, client):
+        created = result(
+            await client.post(
+                ROUTE, json={"binding": "default", "create": True, "cwd": str(isolated_root)}
+            )
+        )
+        session_id = created["session_id"]
+        record_path = registry.record_path(isolated_root, "default")
+        session_dir = isolated_root / "sessions" / session_id
+        marker = session_dir / "desktop.json"
+
+        if kind == "record-corrupt":
+            record_path.write_text("{broken", encoding="utf-8")
+        elif kind == "record-future":
+            payload = json.loads(record_path.read_text(encoding="utf-8"))
+            payload["schema_version"] = 99
+            record_path.write_text(json.dumps(payload), encoding="utf-8")
+        elif kind == "record-symlink":
+            backup = isolated_root / "record-backup.json"
+            record_path.rename(backup)
+            record_path.symlink_to(backup)
+        elif kind == "marker-corrupt":
+            marker.write_text("{broken", encoding="utf-8")
+        elif kind == "marker-future":
+            payload = json.loads(marker.read_text(encoding="utf-8"))
+            payload["version"] = 99
+            marker.write_text(json.dumps(payload), encoding="utf-8")
+        elif kind == "marker-model-null":
+            payload = json.loads(marker.read_text(encoding="utf-8"))
+            payload["model"] = None
+            marker.write_text(json.dumps(payload), encoding="utf-8")
+        elif kind == "marker-symlink":
+            backup = session_dir / "marker-backup"
+            marker.rename(backup)
+            marker.symlink_to(backup)
+        elif kind == "session-symlink":
+            backup = isolated_root / "sessions" / "held-session"
+            session_dir.rename(backup)
+            session_dir.symlink_to(backup, target_is_directory=True)
+        else:
+            monkeypatch.setattr(registry, "_current_uid", lambda: 987654321)
+
+        before = [path.name for path in session_dirs(isolated_root)]
+        refusal = await client.post(
+            ROUTE, json={"binding": "default", "create": True, "cwd": str(isolated_root)}
+        )
+        assert refusal.status_code == 409, refusal.text
+        assert refusal.json()["detail"]["code"].startswith("computer_session_")
+        assert [path.name for path in session_dirs(isolated_root)] == before
+
+
+@pytest.mark.asyncio()
+async def test_invalid_binding_cwd_and_model_leave_no_binding_or_hidden_session(
+    isolated_root: Path, registry
+) -> None:
+    async with running_app(isolated_root) as (_app, client):
+        for index, binding in enumerate(("../default", "default/other", "..", "a" * 65, "Default")):
+            response = await client.post(
+                ROUTE, json={"binding": binding, "create": True, "cwd": str(isolated_root)}
+            )
+            assert response.status_code == 422, (binding, response.text)
+            assert registry.read_record(isolated_root, f"invalid-{index}") is None
+        assert not (isolated_root / "computer-use").exists()
+
+        bad_model = await client.post(
+            ROUTE,
+            json={
+                "binding": "bad-model",
+                "create": True,
+                "cwd": str(isolated_root),
+                "model": {"provider": "no-such-provider", "model_id": "no-such-model"},
+            },
+        )
+        assert bad_model.status_code == 422, bad_model.text
+        assert registry.read_record(isolated_root, "bad-model") is None
+        assert session_dirs(isolated_root) == []
+
+
+@pytest.mark.asyncio()
+async def test_route_keeps_real_require_desktop_auth(
+    isolated_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(desktop_mod, "_SPAWN_BEARER", None)
+    monkeypatch.setattr(desktop_mod, "_CLAIMED", None)
+    monkeypatch.delenv("LOCAL_OPERATOR_DESKTOP_TOKEN", raising=False)
+    monkeypatch.delenv("LOCAL_OPERATOR_DESKTOP_ORIGINS", raising=False)
+    async with running_app(isolated_root, authorize=False) as (_app, client):
+        body = {"binding": "default", "create": False, "cwd": str(isolated_root)}
+        assert (await client.post(ROUTE, json=body)).status_code == 503
+
+        token = "synthetic-desktop-token"
+        origin = "http://localhost:5187"
+        monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", token)
+        monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_ORIGINS", origin)
+        assert (await client.post(ROUTE, json=body, headers={"Origin": origin})).status_code == 401
+        assert (
+            await client.post(
+                ROUTE,
+                json=body,
+                headers={"Origin": origin, "Authorization": "Bearer wrong"},
+            )
+        ).status_code == 401
+        allowed = await client.post(
+            ROUTE,
+            json=body,
+            headers={"Origin": origin, "Authorization": f"Bearer {token}"},
+        )
+        assert result(allowed)["session_id"] is None
+        assert session_dirs(isolated_root) == []
+
+
+@pytest.mark.asyncio()
+async def test_twelve_concurrent_independent_apps_converge_on_one_session(
+    isolated_root: Path, registry
+) -> None:
+    async with (
+        running_app(isolated_root) as (_app1, client1),
+        running_app(isolated_root) as (_app2, client2),
+    ):
+        clients = (client1, client2)
+        responses = await asyncio.gather(
+            *[
+                clients[index % 2].post(
+                    ROUTE,
+                    json={
+                        "binding": "default",
+                        "create": True,
+                        "cwd": str(isolated_root),
+                        "model": MODEL if index == 0 else None,
+                    },
+                )
+                for index in range(12)
+            ]
+        )
+        payloads = [result(response) for response in responses]
+        assert len({payload["session_id"] for payload in payloads}) == 1
+        assert sum(payload["created"] for payload in payloads) == 1
+        assert sum(payload["replayed"] for payload in payloads) == 0
+        assert len({payload["revision"] for payload in payloads}) == 1
+        assert {payload["root_key"] for payload in payloads} == {registry.root_key(isolated_root)}
+        assert len(session_dirs(isolated_root)) == 1
+
+
+@pytest.mark.asyncio()
+async def test_lock_contention_maps_to_one_retryable_typed_refusal(
+    isolated_root: Path, registry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    held = registry.make_lock(isolated_root, "default")
+    held.acquire()
+    try:
+        # Test-only zero wait: the product retains the measured/shared 15 s bound.
+        monkeypatch.setattr(registry, "LOCK_WAIT_S", 0)
+        async with running_app(isolated_root) as (_app, client):
+            refusal = await client.post(
+                ROUTE, json={"binding": "default", "create": True, "cwd": str(isolated_root)}
+            )
+        assert refusal.status_code == 503, refusal.text
+        assert refusal.json()["detail"]["code"] == "computer_session_lock_busy"
+        assert refusal.json()["detail"]["retryable"] is True
+        assert refusal.json()["detail"]["retry_after_ms"] > 0
+        assert refusal.headers["Retry-After"]
+        assert session_dirs(isolated_root) == []
+    finally:
+        held.release()
+
+
+@pytest.mark.asyncio()
+async def test_lock_unavailable_maps_to_retryable_typed_refusal(
+    isolated_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unavailable(self):
+        raise WakeLockUnavailable("synthetic lock open refusal")
+
+    monkeypatch.setattr(WakeWriteLock, "acquire", unavailable)
+    async with running_app(isolated_root) as (_app, client):
+        refusal = await client.post(
+            ROUTE, json={"binding": "default", "create": True, "cwd": str(isolated_root)}
+        )
+    assert refusal.status_code == 503, refusal.text
+    assert refusal.json()["detail"]["code"] == "computer_session_lock_unavailable"
+    assert refusal.json()["detail"]["retryable"] is True
+    assert session_dirs(isolated_root) == []
+
+
+@pytest.mark.asyncio()
+async def test_ten_real_create_lock_holds_are_measured_and_bindings_stay_independent(
+    isolated_root: Path, monkeypatch: pytest.MonkeyPatch, registry
+) -> None:
+    holds: list[float] = []
+    active: dict[int, float] = {}
+    real_acquire = WakeWriteLock.acquire
+    real_release = WakeWriteLock.release
+
+    def acquire(self):
+        real_acquire(self)
+        active[id(self)] = time.perf_counter()
+
+    def release(self):
+        started = active.pop(id(self), None)
+        real_release(self)
+        if started is not None:
+            holds.append(time.perf_counter() - started)
+
+    monkeypatch.setattr(WakeWriteLock, "acquire", acquire)
+    monkeypatch.setattr(WakeWriteLock, "release", release)
+    async with running_app(isolated_root) as (_app, client):
+        payloads = [
+            result(
+                await client.post(
+                    ROUTE,
+                    json={"binding": f"binding-{index}", "create": True, "cwd": str(isolated_root)},
+                )
+            )
+            for index in range(10)
+        ]
+
+    assert len({payload["session_id"] for payload in payloads}) == 10
+    assert len({payload["revision"] for payload in payloads}) == 10
+    assert {payload["root_key"] for payload in payloads} == {registry.root_key(isolated_root)}
+    assert all(payload["created"] for payload in payloads)
+    assert len(holds) == 10, holds
+    median_ms = statistics.median(holds) * 1000
+    max_ms = max(holds) * 1000
+    print(f"LOCK_HOLD_MEASUREMENT n={len(holds)} median_ms={median_ms:.3f} max_ms={max_ms:.3f}")
+    assert median_ms >= 0 and max_ms >= median_ms
+
+
+async def _cross_process_entry(root: str) -> None:
+    async with running_app(Path(root)) as (_app, client):
+        response = await client.post(
+            ROUTE, json={"binding": "default", "create": True, "cwd": root}
+        )
+        print(
+            json.dumps({"status": response.status_code, "result": response.json().get("result")}),
+            flush=True,
+        )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process-group teardown is exercised here")
+def test_cross_process_ensure_converges_through_real_store_and_lock(
+    isolated_root: Path, registry
+) -> None:
+    repo = Path(__file__).resolve().parents[2]
+    program = (
+        "import asyncio,sys; "
+        "from tests.computer_use.test_dedicated_session_route import _cross_process_entry; "
+        "asyncio.run(_cross_process_entry(sys.argv[1]))"
+    )
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(isolated_root.parent / "home"),
+        "LOCAL_OPERATOR_CONFIG_DIR": str(isolated_root),
+        "PYTHONPATH": str(repo),
+        "TERM": "xterm-256color",
+    }
+    if os.name == "nt":  # pragma: no cover - skipped above
+        env["SYSTEMROOT"] = os.environ.get("SYSTEMROOT", "")
+    processes = [
+        subprocess.Popen(
+            [sys.executable, "-c", program, str(isolated_root)],
+            cwd=repo,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        for _ in range(4)
+    ]
+    outcomes: list[tuple[str, str]] = []
+    try:
+        for process in processes:
+            outcomes.append(process.communicate(timeout=120))
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGTERM)
+                process.communicate(timeout=10)
+
+    payloads = []
+    for process, (stdout, stderr) in zip(processes, outcomes, strict=True):
+        assert process.returncode == 0, stderr
+        payloads.append(json.loads(stdout.strip().splitlines()[-1]))
+    assert all(payload["status"] == 200 for payload in payloads)
+    results = [payload["result"] for payload in payloads]
+    assert len({payload["session_id"] for payload in results}) == 1
+    assert len({payload["revision"] for payload in results}) == 1
+    assert {payload["root_key"] for payload in results} == {registry.root_key(isolated_root)}
+    assert sum(payload["created"] for payload in results) == 1
+    assert len(session_dirs(isolated_root)) == 1

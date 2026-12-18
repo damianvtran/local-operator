@@ -4,6 +4,13 @@ Endpoints (all gated by ``Depends(require_desktop)``):
 * ``GET  /v1/desktop/computer/status`` — strictly read-only companion liveness,
   staged bundle verification, and live ``/status`` snapshot (never launches or
   prompts).
+* ``POST /v1/desktop/computer/session`` — probe or get-or-create the one durable
+  local shortcut session for a conservative UI binding.  ``root_key`` names a
+  resolved-config-root SHA-256 cache namespace (not a secret/auth boundary);
+  ``revision`` identifies one persisted create generation.  Record reuse answers
+  ``created=false, replayed=false``; only an actual create-receipt replay answers
+  ``replayed=true``.  A fresh probe returns ``session_id=null, revision=''`` and
+  performs zero writes.
 * ``GET  /v1/desktop/computer/blocklist`` — list user-blocked app IDs alongside
   the built-in non-overridable security deny-list.
 * ``POST /v1/desktop/computer/blocklist`` — add an app ID to the user block
@@ -34,12 +41,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sqlite3
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
+from local_operator.computer_use import session_registry
 from local_operator.computer_use import state as state_store
 from local_operator.computer_use.backend import (
     ComputerHostClient,
@@ -67,6 +77,18 @@ from local_operator.computer_use.worker import (
 from local_operator.paths import config_dir
 from local_operator.server.desktop import require_desktop
 from local_operator.server.models.schemas import CRUDResponse
+from local_operator.server.routes.desktop_sessions import (
+    RUNTIME_BUSY_RETRY_AFTER_MS,
+    CreateSession,
+    DraftModel,
+)
+from local_operator.server.routes.desktop_sessions import (
+    create_session as create_desktop_session,
+)
+from local_operator.server.routes.desktop_sessions import host as desktop_host
+from local_operator.server.routes.desktop_sessions import receipts as desktop_receipts
+from local_operator.server.routes.desktop_sessions import reply as desktop_reply
+from local_operator.wakes.lock import WakeLockBusy, WakeLockUnavailable
 
 logger = logging.getLogger("local_operator.server.routes.desktop_computer")
 
@@ -115,6 +137,276 @@ class ApproveAndGuideBody(BaseModel):
     # Ignored legacy field retained for wire compatibility with older clients.
     scope: str | None = None
     required_permissions: list[PermissionName] = Field(default_factory=lambda: ["accessibility"])
+
+
+class ComputerSessionBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    binding: str = Field(
+        min_length=1,
+        max_length=64,
+        pattern=session_registry.BINDING_PATTERN,
+    )
+    create: StrictBool
+    cwd: str = Field(default="~", min_length=1, max_length=4096)
+    model: DraftModel | None = None
+
+
+class ComputerSessionResult(BaseModel):
+    """The UI's revocable ``(root_key, binding, revision)`` cache identity."""
+
+    session_id: str | None
+    binding: str
+    root_key: str = Field(pattern=r"^[a-f0-9]{64}$")
+    revision: str = Field(pattern=r"^$|^[a-f0-9]{32}$")
+    created: bool
+    replayed: bool
+
+
+def _session_answer(
+    root: Path,
+    binding: str,
+    record: session_registry.SessionRecord | None,
+    session_id: str | None,
+    *,
+    created: bool = False,
+    replayed: bool = False,
+) -> CRUDResponse[ComputerSessionResult]:
+    return desktop_reply(
+        ComputerSessionResult(
+            session_id=session_id,
+            binding=binding,
+            root_key=session_registry.root_key(root),
+            revision=record.revision if record is not None else "",
+            created=created,
+            replayed=replayed,
+        )
+    )
+
+
+def _session_http_error(error: session_registry.SessionRegistryError) -> HTTPException:
+    """Map typed refusals to code-only detail; no new user-facing copy."""
+
+    detail: dict[str, Any] = {"code": error.code, "retryable": error.retryable}
+    retry_after = error.retry_after_ms
+    if retry_after is None and error.retryable:
+        # Reuse the existing measured desktop-busy delay rather than inventing
+        # a second retry cadence that could turn contention into a retry storm.
+        retry_after = RUNTIME_BUSY_RETRY_AFTER_MS
+    headers = None
+    if retry_after is not None:
+        detail["retry_after_ms"] = retry_after
+        headers = {"Retry-After": str(max(1, (retry_after + 999) // 1000))}
+    return HTTPException(error.status, detail, headers=headers)
+
+
+def _pool_for(root: Path, request: Request):
+    pool = desktop_host(request)
+    if session_registry.canonical_root(pool.root) != session_registry.canonical_root(root):
+        raise session_registry.SessionRegistryError("computer_session_owner_unknown")
+    return pool
+
+
+def _receipts_for(root: Path, request: Request):
+    store = desktop_receipts(request)
+    if session_registry.canonical_root(store.path.parent) != session_registry.canonical_root(root):
+        raise session_registry.SessionRegistryError("computer_session_owner_unknown")
+    return store
+
+
+async def _claim_state(store: Any, key: str) -> str:
+    try:
+        return await asyncio.to_thread(store.claim_state, key)
+    except (sqlite3.Error, OSError, ValueError):
+        raise session_registry.SessionRegistryError(
+            "computer_session_receipt_unavailable", status=503, retryable=True
+        ) from None
+
+
+def _new_record(body: ComputerSessionBody) -> session_registry.SessionRecord:
+    return session_registry.new_record(
+        body.binding,
+        body.cwd,
+        body.model.model_dump() if body.model is not None else None,
+    )
+
+
+def _create_body(record: session_registry.SessionRecord) -> CreateSession:
+    """Rebuild byte-stable local input from the persisted first-use hints."""
+
+    try:
+        model = DraftModel.model_validate(record.model) if record.model is not None else None
+        return CreateSession(request_id=record.request_id, cwd=record.cwd, model=model)
+    except ValueError:
+        raise session_registry.SessionRegistryError("computer_session_registry_corrupt") from None
+
+
+async def _after_create_failure(
+    root: Path,
+    store: Any,
+    record: session_registry.SessionRecord,
+    error: BaseException,
+) -> None:
+    """Clear only a proven-unclaimed empty record; preserve every claimed one."""
+
+    state = await _claim_state(store, "create:" + record.request_id)
+    if state == "missing":
+        await asyncio.to_thread(session_registry.clear_record, root, record)
+        return
+    if isinstance(error, HTTPException):
+        if state == "pending":
+            raise session_registry.SessionRegistryError("computer_session_indeterminate") from None
+        # A finished local create replay has no admissions left to fail.  An
+        # HTTP refusal here therefore means the persisted body/receipt disagree.
+        raise session_registry.SessionRegistryError("computer_session_receipt_conflict") from None
+
+
+async def _ensure_locked(
+    body: ComputerSessionBody,
+    request: Request,
+    root: Path,
+    pool: Any,
+    store: Any,
+) -> CRUDResponse[ComputerSessionResult]:
+    record = await asyncio.to_thread(session_registry.read_record, root, body.binding)
+    replacement_used = False
+
+    while True:
+        if record is None:
+            # Both opaque values are durable BEFORE the ordinary create route
+            # can claim its receipt.  A retry rebuilds this exact generation.
+            record = _new_record(body)
+            await asyncio.to_thread(session_registry.write_record, root, record)
+
+        if record.session_id is not None:
+            state = await asyncio.to_thread(
+                session_registry.classify_session,
+                root,
+                record.session_id,
+                pool.session_id_servable,
+            )
+            if state == "valid":
+                # Valid record reuse ignores all new cwd/model hints and is not
+                # a receipt replay: no create route was called on this request.
+                return _session_answer(root, body.binding, record, record.session_id)
+            if replacement_used:
+                raise session_registry.SessionRegistryError(
+                    "computer_session_replacement_exhausted"
+                )
+            replacement_used = True
+            previous = record
+            # Confirmed deletion starts a NEW generation.  Neither its revision
+            # nor request id may ever be reused by the replacement or a replay.
+            record = _new_record(body)
+            await asyncio.to_thread(session_registry.write_record, root, record, replace=previous)
+
+        key = "create:" + record.request_id
+        if await _claim_state(store, key) == "pending":
+            raise session_registry.SessionRegistryError("computer_session_indeterminate")
+
+        try:
+            response = await create_desktop_session(_create_body(record), request)
+        except BaseException as error:
+            await _after_create_failure(root, store, record, error)
+            raise
+
+        payload = response.result
+        if not isinstance(payload, dict):
+            raise session_registry.SessionRegistryError("computer_session_owner_unknown")
+        session_id = payload.get("session_id")
+        replayed = payload.get("replayed", False)
+        if not isinstance(session_id, str) or type(replayed) is not bool:
+            raise session_registry.SessionRegistryError("computer_session_owner_unknown")
+
+        # Persist only the id returned by the real create (including its finished
+        # receipt replay), then independently prove marker + pool servability.
+        updated = replace(record, session_id=session_id)
+        await asyncio.to_thread(session_registry.write_record, root, updated, replace=record)
+        record = updated
+        if record.session_id is None:
+            raise session_registry.SessionRegistryError("computer_session_owner_unknown")
+        state = await asyncio.to_thread(
+            session_registry.classify_session,
+            root,
+            record.session_id,
+            pool.session_id_servable,
+        )
+        if state == "valid":
+            return _session_answer(
+                root,
+                body.binding,
+                record,
+                record.session_id,
+                created=not replayed,
+                replayed=replayed,
+            )
+        # A definitively deleted id may be replaced once; the next loop iteration
+        # mints a fresh generation.  Corruption never reaches this branch.
+
+
+@router.post(
+    "/v1/desktop/computer/session",
+    response_model=CRUDResponse[ComputerSessionResult],
+)
+async def ensure_computer_session(
+    body: ComputerSessionBody, request: Request
+) -> CRUDResponse[ComputerSessionResult]:
+    """Probe or get-or-create one local session without duplicate conversations.
+
+    ``created`` is true only when THIS call executed a non-replayed create.
+    ``replayed`` is true only for an ordinary create-receipt replay; valid record
+    reuse and null probes leave both flags false.  ``root_key`` is only a cache
+    namespace, never an authorization credential.  A deleted-record probe keeps
+    its old revision so the UI can revoke that cache entry, but writes nothing;
+    the later create generates a fresh revision and request id.
+    """
+
+    try:
+        root = _config_root(request)
+        if not body.create:
+            # No pool, lock, receipt store, directory, or record is created on
+            # this path.  Atomic record publication makes the unlocked read safe.
+            record = await asyncio.to_thread(session_registry.read_record, root, body.binding)
+            if record is None:
+                return _session_answer(root, body.binding, None, None)
+            if record.session_id is None:
+                raise session_registry.SessionRegistryError("computer_session_indeterminate")
+            pool = _pool_for(root, request)
+            state = await asyncio.to_thread(
+                session_registry.classify_session,
+                root,
+                record.session_id,
+                pool.session_id_servable,
+            )
+            return _session_answer(
+                root,
+                body.binding,
+                record,
+                record.session_id if state == "valid" else None,
+            )
+
+        pool = _pool_for(root, request)
+        store = _receipts_for(root, request)
+        lock = session_registry.make_lock(root, body.binding)
+        try:
+            await asyncio.to_thread(lock.acquire)
+        except WakeLockBusy:
+            raise session_registry.SessionRegistryError(
+                "computer_session_lock_busy", status=503, retryable=True
+            ) from None
+        except (WakeLockUnavailable, OSError):
+            raise session_registry.SessionRegistryError(
+                "computer_session_lock_unavailable", status=503, retryable=True
+            ) from None
+        try:
+            await asyncio.to_thread(session_registry.assert_lock_held, lock)
+            return await _ensure_locked(body, request, root, pool, store)
+        finally:
+            # The lock file is durable and intentionally never unlinked, including
+            # after contention or a failed create; unlinking would split waiters.
+            await asyncio.to_thread(lock.release)
+    except session_registry.SessionRegistryError as error:
+        raise _session_http_error(error) from None
 
 
 def _resolve_companion_control_key(request: Request, root: Path) -> str | None:

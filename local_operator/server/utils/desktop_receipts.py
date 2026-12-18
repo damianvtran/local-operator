@@ -22,7 +22,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from local_operator.server.utils.executors import run_interactive
 from local_operator.session.channel_spend import ChannelSpendRecord
@@ -452,6 +452,52 @@ class DesktopReceipts:
         and a write before a refusal is exactly what must not happen.
         """
         return self._read("SELECT 1 FROM receipts WHERE id = ?", (key,)) is not None
+
+    def claim_state(self, key: str) -> Literal["missing", "pending", "finished"]:
+        """Read one claim strictly, without creating or changing the store.
+
+        Unlike ``recorded``/``_read``, an unreadable database or malformed
+        result raises instead of looking like an absent claim.  The dedicated
+        Computer ensure path needs that distinction before it may clear an
+        empty record or retry a create; an indeterminate read must fail closed.
+        """
+
+        def state(row: tuple[Any, ...] | None) -> Literal["missing", "pending", "finished"]:
+            if row is None:
+                return "missing"
+            if row[0] is None:
+                return "pending"
+            try:
+                payload = json.loads(row[0])
+            except (TypeError, ValueError):
+                raise sqlite3.DatabaseError("malformed receipt result") from None
+            if not isinstance(payload, dict):
+                raise sqlite3.DatabaseError("malformed receipt result")
+            return "finished"
+
+        with self._lock:
+            if self._conn is not None:
+                current_key = self._stat_key()
+                if current_key is None or current_key != self._conn_key:
+                    self._close_locked()
+                else:
+                    with closing(
+                        self._conn.execute("SELECT result FROM receipts WHERE id = ?", (key,))
+                    ) as cur:
+                        return state(cur.fetchone())
+
+        if not self.path.exists():
+            return "missing"
+        with closing(
+            sqlite3.connect(self.path.absolute().as_uri() + "?mode=ro", uri=True, timeout=10)
+        ) as db:
+            with closing(
+                db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='receipts'")
+            ) as cur:
+                if cur.fetchone() is None:
+                    return "missing"
+            with closing(db.execute("SELECT result FROM receipts WHERE id = ?", (key,))) as cur:
+                return state(cur.fetchone())
 
     def _release(self, key: str) -> None:
         """Delete an UNFINISHED claim on ``key``, so the same id may run again.
