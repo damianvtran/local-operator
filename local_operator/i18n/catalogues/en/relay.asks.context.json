@@ -637,5 +637,121 @@
     "role": "help",
     "maxCells": 64,
     "note": "Accessible name of the inbox bell on the conversation screen when questions are waiting. {count} is the number of waiting questions across every conversation (the badge's number). Plural arms per language; the bare bell says only the word for the inbox."
+  },
+  "relay.asks.state.open": {
+    "role": "status",
+    "note": "One word-group of the ask STATE vocabulary: the same words, icon and colour appear on the ask bar, the sheet's rows and the card. An ask that is waiting for the reader and has no deadline. One word, no final full stop."
+  },
+  "relay.asks.state.open_in": {
+    "role": "status",
+    "note": "One word-group of the ask STATE vocabulary: the same words, icon and colour appear on the ask bar, the sheet's rows and the card. A waiting ask WITH a deadline. {duration} is a short span such as '41 m', '3 h' or '<1 m' (units supplied by the app, not translated here). Keep the middle dot as a separator. No final full stop."
+  },
+  "relay.asks.state.open_overdue": {
+    "role": "status",
+    "note": "One word-group of the ask STATE vocabulary: the same words, icon and colour appear on the ask bar, the sheet's rows and the card. A waiting ask whose deadline has passed on the device's clock but the computer has not yet recorded the timeout. Amber warning. Keep the middle dot. No final full stop."
+  },
+  "relay.asks.state.answered": {
+    "role": "status",
+    "note": "One word-group of the ask STATE vocabulary: the same words, icon and colour appear on the ask bar, the sheet's rows and the card. The ask was answered and the agent was told. One word. No final full stop."
+  },
+  "relay.asks.state.answered_desktop": {
+    "role": "status",
+    "note": "One word-group of the ask STATE vocabulary: the same words, icon and colour appear on the ask bar, the sheet's rows and the card. The ask was answered by the reader on the Local Operator desktop app. No final full stop."
+  },
+  "relay.asks.state.answered_terminal": {
+    "role": "status",
+    "note": "One word-group of the ask STATE vocabulary: the same words, icon and colour appear on the ask bar, the sheet's rows and the card. The ask was answered by the reader in the Local Operator terminal (TUI). No final full stop."
+  },
+  "relay.asks.state.answered_remote": {
+    "role": "status",
+    "note": "One word-group of the ask STATE vocabulary: the same words, icon and colour appear on the ask bar, the sheet's rows and the card. The ask was answered from a phone or the relay web page that is not this one. The computer cannot tell phone and web apart, so both are named. No final full stop."
+  },
+  "relay.asks.state.declined": {
+    "role": "status",
+    "note": "One word-group of the ask STATE vocabulary: the same words, icon and colour appear on the ask bar, the sheet's rows and the card. The reader declined to answer. The agent was told to decide for itself. Grey. Keep the dash. No final full stop."
+  },
+  "relay.asks.state.dismissed": {
+    "role": "status",
+    "note": "One word-group of the ask STATE vocabulary: the same words, icon and colour appear on the ask bar, the sheet's rows and the card. The reader put the ask away without sending the agent anything. Grey. One word. No final full stop."
+  },
+  "relay.asks.state.expired": {
+    "role": "status",
+    "note": "One word-group of the ask STATE vocabulary: the same words, icon and colour appear on the ask bar, the sheet's rows and the card. The ask is more than 7 days past its deadline and can no longer be answered. Grey. No final full stop."
+  },
+  "relay.asks.state.not_sent": {
+    "role": "status",
+    "note": "One word-group of the ask STATE vocabulary: the same words, icon and colour appear on the ask bar, the sheet's rows and the card. The reader's answer did not leave the phone because the computer could not be reached. Red. 'Retry' is an instruction to try again. Keep the dash."
+  },
+  "relay.asks.state.unknown": {
+    "role": "status",
+    "note": "One word-group of the ask STATE vocabulary: the same words, icon and colour appear on the ask bar, the sheet's rows and the card. A status a newer computer sent that this app version does not know. {status} is the raw word, shown as received (English, underscores replaced by spaces). Grey."
+  },
+  "relay.asks.card.send_late": {
+    "role": "button",
+    "note": "Primary button of an ask card whose deadline has passed. Sends the reader's answer anyway; the agent is told it came late. Verb phrase, sentence case, no final full stop."
+  },
+  "relay.asks.card.send_more": {
+    "role": "button",
+    "note": "The disabled primary button of a MULTI-question ask, naming what is missing before Send works. {count} is how many questions still lack an answer or a skip. Sentence case, no final full stop."
+  },
+  "relay.asks.card.copy_answer": {
+    "role": "button",
+    "note": "Button on an ask that can no longer be answered, offered when the reader had typed an answer: copies it to the clipboard so it can be pasted in the conversation. Sentence case, no final full stop."
+  },
+  "relay.asks.card.answer_copied": {
+    "role": "status",
+    "note": "Brief confirmation after Copy my answer. No final full stop."
+  },
+  "relay.asks.card.kept_note": {
+    "role": "status",
+    "note": "Shown on an ask that closed (timed out, withdrawn, answered elsewhere) while the reader had typed an answer. The typed answer is shown under this line, read-only. Two short sentences; keep both."
+  },
+  "relay.asks.card.late_note": {
+    "role": "help",
+    "note": "Shown on a card whose deadline has passed: the phone still accepts an answer and the agent is told it is late. Two short sentences; keep both."
+  },
+  "relay.asks.card.more_actions": {
+    "role": "button",
+    "note": "Accessible label of the three-dot button beside Send. It opens a menu with Decline, Dismiss and Skip. Screen-reader text only; no visible text."
+  },
+  "relay.asks.card.summary_chip": {
+    "role": "meta",
+    "note": "One-line chip standing for an answered question while the keyboard is up on a multi-question ask. {number} is the question's position (1, 2, ...); {answer} is the option label or the typed text, cut short. Keep 'Q' as the abbreviation for 'question' in the target language and keep the middle dot."
+  },
+  "relay.asks.card.summary_chip_label": {
+    "role": "button",
+    "note": "Accessible label of the chip above: it reopens that question for editing. {number}, {answer} as above. Screen-reader text only."
+  },
+  "relay.asks.card.summary_skipped": {
+    "role": "meta",
+    "note": "Stands where the answer would be in the chip above, for a question the reader chose to skip. Lowercase, one word."
+  },
+  "relay.asks.card.secret_show": {
+    "role": "button",
+    "note": "Accessible label of the eye button beside a secret answer field while the text is hidden. Pressing it shows the typed secret. Screen-reader text; sentence case."
+  },
+  "relay.asks.card.secret_hide": {
+    "role": "button",
+    "note": "Accessible label of the eye button beside a secret answer field while the text is shown. Pressing it hides the typed secret again. Screen-reader text; sentence case."
+  },
+  "relay.asks.card.secret_note": {
+    "role": "help",
+    "note": "Note with a lock icon under a secret answer field (a password, a token). It promises two things: the value goes directly to the agent, and it is not written into the visible conversation. Two short sentences; keep both."
+  },
+  "relay.asks.card.secret_note_saved": {
+    "role": "help",
+    "note": "Same note as the secret note, for a secret the agent asked to be saved on the computer so it need not be asked again. Three short sentences; keep all three."
+  },
+  "relay.asks.queue.declined_next": {
+    "role": "status",
+    "note": "Neutral line at the top of the sheet after the reader declined an ask and the sheet moved on. {id} is the next ask's id (for example a-3f07), shown as given. Keep the middle dot. No final full stop."
+  },
+  "relay.asks.queue.dismissed_next": {
+    "role": "status",
+    "note": "Neutral line at the top of the sheet after the reader dismissed an ask and the sheet moved on. {id} is the next ask's id. Keep the middle dot. No final full stop."
+  },
+  "relay.asks.card.refused_open": {
+    "role": "status",
+    "note": "Plain-words line when the computer refused an answer for a reason the app cannot name while the ask is still open. Three short sentences; keep all three."
   }
 }

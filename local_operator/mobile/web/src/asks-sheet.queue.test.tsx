@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AsksSheet } from "./components/asks-sheet";
 import { noteAskArrivals, resetAskSheetPresence } from "./lib/ask-sheet-presence";
 import type { PendingAsk } from "./types";
+import { chooseMenu } from "./ask-test-utils";
 
 vi.mock("./api", () => ({
 	getAsks: vi.fn(async () => ({ asks: [] })),
@@ -302,10 +303,11 @@ describe("after a send", () => {
 	it("moves on at once after a decline, and calls the count `Done`, never `Sent`", async () => {
 		render(sheet());
 		await screen.findByTestId("ask-card");
-		fireEvent.click(screen.getByRole("button", { name: /^Decline$/ }));
+		chooseMenu(/^Decline$/);
 		await waitFor(() => expect(cardId()).toBe("a-2"));
-		/* A decline is not a send: no green line, no hold. */
-		expect(screen.queryByTestId("ask-sheet-after")).toBeNull();
+		/* A decline is not a send: no hold, and the line says what was done and where the
+		   reader went (the app's 2b follow-up), not "Sent". */
+		expect(screen.getByTestId("ask-sheet-after").textContent).toBe("✓Declined · Next: a-2");
 		type("yes");
 		send();
 		const line = await screen.findByTestId("ask-sheet-after");

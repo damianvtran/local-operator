@@ -8,6 +8,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AskCard } from "./components/ask-card";
+import { MORE_ACTIONS, chooseMenu, menuItem } from "./ask-test-utils";
 import type { AskQuestion, PendingAsk } from "./types";
 
 vi.mock("./api", async (importOriginal) => {
@@ -23,6 +24,7 @@ vi.mock("./api", async (importOriginal) => {
 });
 
 const { sendCommand, HttpError } = await import("./api");
+const NOT_SENT = "Not sent — you're offline. Retry";
 
 function question(patch: Partial<AskQuestion> = {}): AskQuestion {
 	return {
@@ -71,6 +73,7 @@ function renderCard(
 
 afterEach(() => {
 	cleanup();
+	localStorage.clear();
 	vi.clearAllMocks();
 });
 
@@ -99,16 +102,20 @@ describe("AskCard", () => {
 				],
 			}),
 		);
-		const send = screen.getByRole("button", { name: /Send answers/ });
+		const send = screen.getByTestId("ask-send");
 		expect((send as HTMLButtonElement).disabled).toBe(true);
+		/* Send says WHY it is grey (design spec §4). */
+		expect(send.textContent).toBe("Answer 2 more to send");
 
 		fireEvent.click(screen.getAllByRole("radio", { name: /^yes$/ })[0]);
 		expect((send as HTMLButtonElement).disabled).toBe(true);
+		expect(send.textContent).toBe("Answer 1 more to send");
 
 		/* Skipping is not "leaving it blank": it is the explicit empty list the
 		   queue's contract defines, so it is what unblocks the submit. */
 		fireEvent.click(screen.getAllByRole("button", { name: /Skip \(send no answer\)/ })[1]);
 		expect((send as HTMLButtonElement).disabled).toBe(false);
+		expect(send.textContent).toBe("Send answers");
 		fireEvent.click(send);
 		return waitFor(() =>
 			expect(sendCommand).toHaveBeenCalledWith("s1", {
@@ -137,28 +144,81 @@ describe("AskCard", () => {
 	it("never renders a secret question's answer back, and says it is not stored in the transcript", () => {
 		renderCard(ask({ questions: [question({ options: [], secret: true, persist: true })] }));
 		expect(screen.getByPlaceholderText("Secret value").getAttribute("type")).toBe("password");
-		expect(screen.getByText(/not shown in the transcript/)).toBeTruthy();
+		expect(
+			screen.getByText("Sent straight to the agent. Not shown in the conversation. Saved on the computer for reuse."),
+		).toBeTruthy();
+		/* No Other row beside a secret: it is one value. */
+		expect(screen.queryByText("Other")).toBeNull();
 	});
 
-	it("draws a timed-out ask read-only: the question, no answer controls, Dismiss kept", () => {
-		/* Ben's report (2026-10-15): the phone offered the options of an ask whose
-		   deadline had passed, as if the agent were still waiting on them. The
-		   agent has gone ahead without the answer, so the card reads that and offers
-		   only the one op the queue accepts on a timeout — dismiss.
+	it("masks a secret and reveals it only on the eye, which names its state", () => {
+		renderCard(ask({ questions: [question({ options: [], secret: true })] }));
+		const field = screen.getByPlaceholderText("Secret value") as HTMLInputElement;
+		fireEvent.change(field, { target: { value: "hunter2" } });
+		expect(screen.getByText("Sent straight to the agent. Not shown in the conversation.")).toBeTruthy();
+		fireEvent.click(screen.getByRole("button", { name: "Show answer" }));
+		expect(field.type).toBe("text");
+		fireEvent.click(screen.getByRole("button", { name: "Hide answer" }));
+		expect(field.type).toBe("password");
+	});
 
-		   The collapse behind a `Timed out` row is the SHEET's now (ask-panel
-		   parity: every waiting or lapsed ask but the open one is one line), so this
-		   card is always the opened, read-only one and states its whole line. */
+	it("offers a late answer on a timed-out ask: amber strip, the options, Send late, a quiet Dismiss and no ⋯", async () => {
+		/* The operator's ruling of 2026-12-17 reverses Ben's 2026-10-15 report: a timed-out
+		   ask can be answered and is then marked late. */
 		renderCard(ask({ status: "timed_out" }));
-		expect(
-			screen.getByText("Timed out — the agent goes ahead without your answer"),
-		).toBeTruthy();
-		expect(screen.queryByRole("radio")).toBeNull();
-		expect(screen.queryByRole("button", { name: /Send answer/ })).toBeNull();
-		expect(screen.queryByRole("button", { name: /^Decline$/ })).toBeNull();
+		expect(screen.getByText("Timed out — the agent goes ahead without your answer")).toBeTruthy();
+		expect(screen.getByTestId("ask-state").className).toContain("bg-warning-wash");
+		expect(screen.getByText("You can still send your answer. It will be marked late.")).toBeTruthy();
+		fireEvent.click(screen.getByRole("radio", { name: /^yes$/ }));
+		expect(screen.getByTestId("ask-send").textContent).toBe("Send late");
+		expect(menuItem(/^Decline$/)).toBeNull();
+		expect(screen.queryByRole("button", { name: MORE_ACTIONS })).toBeNull();
 		expect(screen.getByRole("button", { name: /^Dismiss$/ })).toBeTruthy();
-		/* The question is stated once. */
-		expect(screen.getAllByText("ship the fix?").length).toBe(1);
+		fireEvent.click(screen.getByTestId("ask-send"));
+		await waitFor(() =>
+			expect(sendCommand).toHaveBeenCalledWith("s1", { op: "ask_respond", ask_id: "ask-1", answers: { q1: ["yes"] } }),
+		);
+	});
+
+	it("keeps what was typed when a timed-out ask is read, and says it can still be sent late", () => {
+		localStorage.setItem("lo-mobile-draft:ask:ask-1", JSON.stringify({ answers: { q1: ["no"] }, skipped: [] }));
+		renderCard(ask({ status: "timed_out" }));
+		expect(screen.getByText("Your answer was not sent. It is kept below.")).toBeTruthy();
+		expect(screen.getByText("You can still send your answer. It will be marked late.")).toBeTruthy();
+		expect(screen.getByRole("radio", { name: /^no$/ }).getAttribute("aria-checked")).toBe("true");
+		expect(screen.getByRole("button", { name: "Copy my answer" })).toBeTruthy();
+	});
+
+	it("keeps a draft read-only when the ask was withdrawn: kept note, Copy my answer, no Send", async () => {
+		localStorage.setItem("lo-mobile-draft:ask:ask-1", JSON.stringify({ answers: { q1: ["yes"] }, skipped: [] }));
+		const write = vi.fn(async () => {});
+		Object.defineProperty(navigator, "clipboard", { value: { writeText: write }, configurable: true });
+		renderCard(ask({ status: "withdrawn" }));
+		expect(screen.getByText("↩", { exact: false })).toBeTruthy();
+		expect(screen.getByText("Withdrawn — the agent no longer needs an answer")).toBeTruthy();
+		expect(screen.getByText("Your answer was not sent. It is kept below.")).toBeTruthy();
+		const yes = screen.getByRole("radio", { name: /^yes$/ }) as HTMLButtonElement;
+		expect(yes.getAttribute("aria-checked")).toBe("true");
+		expect(yes.disabled).toBe(true);
+		expect(screen.queryByTestId("ask-send")).toBeNull();
+		expect(screen.queryByRole("button", { name: MORE_ACTIONS })).toBeNull();
+		fireEvent.click(screen.getByRole("button", { name: "Copy my answer" }));
+		await waitFor(() => expect(write).toHaveBeenCalledWith("yes"));
+		expect(await screen.findByRole("button", { name: "Answer copied" })).toBeTruthy();
+	});
+
+	it("says where an ask was answered (the desktop) over a kept draft, and never keeps a secret", () => {
+		localStorage.setItem("lo-mobile-draft:ask:ask-1", JSON.stringify({ answers: { q1: ["yes"] }, skipped: [] }));
+		renderCard(ask({ status: "answered", delivered: true, answered_by: { surface: "desktop" }, answers: { q1: ["no"] } }));
+		expect(screen.getByText("Answered on your desktop")).toBeTruthy();
+		expect(screen.getByText("Your answer was not sent. It is kept below.")).toBeTruthy();
+		cleanup();
+		/* A secret alone is not an answer worth keeping, and is not drawn. */
+		localStorage.clear();
+		renderCard(ask({ status: "withdrawn", questions: [question({ options: [], secret: true })] }));
+		expect(screen.queryByText("Your answer was not sent. It is kept below.")).toBeNull();
+		expect(screen.queryByPlaceholderText("Secret value")).toBeNull();
+		expect(screen.queryByRole("button", { name: "Copy my answer" })).toBeNull();
 	});
 
 	it("dismisses a timed-out ask with no reason", async () => {
@@ -180,13 +240,13 @@ describe("AskCard", () => {
 		renderCard(ask({ status: "open", expires_at: Date.now() - 60_000 }));
 		expect(screen.getByRole("radio", { name: /^yes$/ })).toBeTruthy();
 		expect(screen.getByRole("button", { name: /Send answer/ })).toBeTruthy();
-		expect(screen.getByText("Queued — the agent is continuing; deadline passed")).toBeTruthy();
+		expect(screen.getByText("Waiting · deadline passed")).toBeTruthy();
 		expect(screen.queryByText(/^Timed out —/)).toBeNull();
 		/* R5: an OPEN ask has a door of its own — the quiet `close…`, which asks
 		   WHY before anything is sent. What it must NOT offer is the lapsed row's
 		   one-tap dismissal, which says "send no reply" over an ask the agent is
 		   still owed an answer to. */
-		expect(screen.getByRole("button", { name: /^Dismiss…$/ })).toBeTruthy();
+		expect(menuItem(/^Dismiss…$/)).toBeTruthy();
 		expect(screen.queryByRole("button", { name: /^Dismiss$/ })).toBeNull();
 	});
 
@@ -205,7 +265,7 @@ describe("AskCard", () => {
 
 	it("declines and dismisses through their own ops", async () => {
 		const { unmount } = renderCard(ask());
-		fireEvent.click(screen.getByRole("button", { name: /^Decline$/ }));
+		chooseMenu(/^Decline$/);
 		await waitFor(() =>
 			expect(sendCommand).toHaveBeenCalledWith("s1", { op: "ask_decline", ask_id: "ask-1" }),
 		);
@@ -225,11 +285,11 @@ describe("AskCard", () => {
 	it("offers the one-tap dismissal on a timed-out ask and the reason row on an open one", () => {
 		const { unmount } = renderCard(ask());
 		expect(screen.queryByRole("button", { name: /^Dismiss$/ })).toBeNull();
-		expect(screen.getByRole("button", { name: /^Dismiss…$/ })).toBeTruthy();
+		expect(menuItem(/^Dismiss…$/)).toBeTruthy();
 		unmount();
 		renderCard(ask({ status: "timed_out" }));
 		expect(screen.getByRole("button", { name: /^Dismiss$/ })).toBeTruthy();
-		expect(screen.queryByRole("button", { name: /^Dismiss…$/ })).toBeNull();
+		expect(menuItem(/^Dismiss…$/)).toBeNull();
 	});
 
 	it("closes an open ask with a reason, and sends nothing until one is chosen", async () => {
@@ -239,7 +299,7 @@ describe("AskCard", () => {
 		   what the agent acts on (`moot` closes the question, `answered_in_chat`
 		   tells it the answer is already in the conversation). */
 		renderCard(ask());
-		fireEvent.click(screen.getByRole("button", { name: /^Dismiss…$/ }));
+		chooseMenu(/^Dismiss…$/);
 		expect(sendCommand).not.toHaveBeenCalled();
 		fireEvent.click(screen.getByRole("button", { name: /^No longer needed/ }));
 		await waitFor(() =>
@@ -253,7 +313,7 @@ describe("AskCard", () => {
 
 	it("sends answered_in_chat when the operator says they replied in chat", async () => {
 		renderCard(ask());
-		fireEvent.click(screen.getByRole("button", { name: /^Dismiss…$/ }));
+		chooseMenu(/^Dismiss…$/);
 		fireEvent.click(screen.getByRole("button", { name: /^Answered in the conversation/ }));
 		await waitFor(() =>
 			expect(sendCommand).toHaveBeenCalledWith("s1", {
@@ -266,10 +326,10 @@ describe("AskCard", () => {
 
 	it("puts the reasons away again on cancel, sending nothing", () => {
 		renderCard(ask());
-		fireEvent.click(screen.getByRole("button", { name: /^Dismiss…$/ }));
+		chooseMenu(/^Dismiss…$/);
 		fireEvent.click(screen.getByRole("button", { name: /^Cancel$/ }));
 		expect(screen.queryByRole("button", { name: /^No longer needed/ })).toBeNull();
-		expect(screen.getByRole("button", { name: /^Dismiss…$/ })).toBeTruthy();
+		expect(menuItem(/^Dismiss…$/)).toBeTruthy();
 		expect(sendCommand).not.toHaveBeenCalled();
 	});
 
@@ -282,9 +342,10 @@ describe("AskCard", () => {
 			new Error("this ask was asked by a relayed conversation — dismiss it there."),
 		);
 		renderCard(ask());
-		fireEvent.click(screen.getByRole("button", { name: /^Dismiss…$/ }));
+		chooseMenu(/^Dismiss…$/);
 		fireEvent.click(screen.getByRole("button", { name: /^No longer needed/ }));
-		const sentence = await screen.findByText(/dismiss it there/);
+		/* Said by what is true now, never the computer's sentence: nothing reached it. */
+		const sentence = await screen.findByText(NOT_SENT);
 		const reason = screen.getByRole("button", { name: /^No longer needed/ });
 		expect(
 			reason.compareDocumentPosition(sentence) & Node.DOCUMENT_POSITION_FOLLOWING,
@@ -305,7 +366,7 @@ describe("AskCard", () => {
 			() => new Promise((resolve) => { release = resolve; }),
 		);
 		renderCard(ask({ runtime_live: false }));
-		fireEvent.click(screen.getByRole("button", { name: /^Dismiss…$/ }));
+		chooseMenu(/^Dismiss…$/);
 		fireEvent.click(screen.getByRole("button", { name: /^No longer needed/ }));
 		await waitFor(() => expect(sendCommand).toHaveBeenCalled());
 		expect(screen.queryByText(/Bringing the conversation up/)).toBeNull();
@@ -320,12 +381,12 @@ describe("AskCard", () => {
 			new Error("you already dismissed this."),
 		);
 		renderCard(ask());
-		fireEvent.click(screen.getByRole("button", { name: /^Dismiss…$/ }));
+		chooseMenu(/^Dismiss…$/);
 		fireEvent.click(screen.getByRole("button", { name: /^No longer needed/ }));
-		await screen.findByText("you already dismissed this.");
+		await screen.findByText(NOT_SENT);
 		fireEvent.click(screen.getByRole("button", { name: /^Cancel$/ }));
-		expect(screen.queryByText("you already dismissed this.")).toBeNull();
-		expect(screen.getByRole("button", { name: /^Dismiss…$/ })).toBeTruthy();
+		expect(screen.queryByText(NOT_SENT)).toBeNull();
+		expect(menuItem(/^Dismiss…$/)).toBeTruthy();
 	});
 
 	it("names the act, and states what each reason tells the agent", () => {
@@ -334,7 +395,7 @@ describe("AskCard", () => {
 		   could be read as "send my answer" while sitting 8.5 px under `decline`.
 		   The heading says "Dismiss", and each row carries its note. */
 		renderCard(ask());
-		fireEvent.click(screen.getByRole("button", { name: /^Dismiss…$/ }));
+		chooseMenu(/^Dismiss…$/);
 		expect(screen.getByText("Dismiss this question")).toBeTruthy();
 		expect(screen.getByRole("button", { name: /^No longer needed/ }).textContent).toContain(
 			"The agent stops waiting for an answer",
@@ -352,7 +413,7 @@ describe("AskCard", () => {
 			() => new Promise((resolve) => { release = resolve; }),
 		);
 		renderCard(ask());
-		fireEvent.click(screen.getByRole("button", { name: /^Dismiss…$/ }));
+		chooseMenu(/^Dismiss…$/);
 		fireEvent.click(screen.getByRole("button", { name: /^Answered in the conversation/ }));
 		await waitFor(() =>
 			expect(screen.getByRole("button", { name: /^Answered in the conversation/ }).textContent).toContain(
@@ -370,7 +431,7 @@ describe("AskCard", () => {
 		   operator's own word to show a receipt instead of its empty state. */
 		const dismissed = vi.fn();
 		renderCard(ask(), undefined, dismissed);
-		fireEvent.click(screen.getByRole("button", { name: /^Dismiss…$/ }));
+		chooseMenu(/^Dismiss…$/);
 		fireEvent.click(screen.getByRole("button", { name: /^No longer needed/ }));
 		/* THE ASK ID RIDES WITH THE REASON (agent review round 2, M1): the sheet
 		   keys its receipt to the ask it was about, so a later dismissal cannot be
@@ -774,18 +835,38 @@ describe("AskCard", () => {
 		expect(document.querySelector("dt")).toBeNull();
 	});
 
-	it("shows the queue's own refusal sentence verbatim, and restores the controls", async () => {
-		(sendCommand as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
-			new Error("already answered by desktop."),
-		);
+	it("says a lost send is NOT SENT in the shared words, never the computer's sentence, and restores the controls", async () => {
+		(sendCommand as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error("already answered by desktop."));
 		renderCard(ask());
 		fireEvent.click(screen.getByRole("radio", { name: /yes/ }));
-		fireEvent.click(screen.getByRole("button", { name: /Send answer/ }));
-		await waitFor(() => expect(screen.getByText("already answered by desktop.")).toBeTruthy());
-		/* The refusal is a state the user can act on, not a dead card. */
-		expect(
-			(screen.getByRole("button", { name: /Send answer/ }) as HTMLButtonElement).disabled,
-		).toBe(false);
+		fireEvent.click(screen.getByTestId("ask-send"));
+		await waitFor(() => expect(screen.getByText(NOT_SENT)).toBeTruthy());
+		expect(screen.queryByText("already answered by desktop.")).toBeNull();
+		expect((screen.getByTestId("ask-send") as HTMLButtonElement).disabled).toBe(false);
+	});
+
+	it("reads a definitive refusal by what is true now: the ask was answered on the desktop, said once in the strip, draft kept", async () => {
+		(sendCommand as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new HttpError(409, "already answered by desktop."));
+		const answered = ask({ status: "answered", delivered: true, answered_by: { surface: "desktop" }, answers: { q1: ["no"] } });
+		const reread = vi.fn(async () => answered);
+		const { rerender } = render(<AskCard row={ask()} sessionId="s1" nowMs={Date.now()} rereadAsk={reread} />);
+		fireEvent.click(screen.getByRole("radio", { name: /yes/ }));
+		fireEvent.click(screen.getByTestId("ask-send"));
+		await waitFor(() => expect(reread).toHaveBeenCalled());
+		rerender(<AskCard row={answered} sessionId="s1" nowMs={Date.now()} rereadAsk={reread} />);
+		expect(screen.getByText("Answered on your desktop")).toBeTruthy();
+		expect(screen.getByText("Your answer was not sent. It is kept below.")).toBeTruthy();
+		expect(screen.queryByText("already answered by desktop.")).toBeNull();
+		expect(screen.queryByTestId("ask-refused")).toBeNull();
+	});
+
+	it("says 'did not take this answer' for a refusal that leaves the ask waiting", async () => {
+		(sendCommand as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new HttpError(422, "nope"));
+		render(<AskCard row={ask()} sessionId="s1" nowMs={Date.now()} rereadAsk={async () => ask()} />);
+		fireEvent.click(screen.getByRole("radio", { name: /yes/ }));
+		fireEvent.click(screen.getByTestId("ask-send"));
+		expect(await screen.findByText("Not sent. Your computer did not take this answer. Try again.")).toBeTruthy();
+		expect(screen.queryByText("nope")).toBeNull();
 	});
 
 	it("states the wait on a COLD conversation instead of a bare '…'", async () => {
@@ -848,25 +929,12 @@ describe("AskCard", () => {
 		fireEvent.click(screen.getByRole("button", { name: /^Dismiss$/ }));
 		await waitFor(() => expect(screen.getByText(/nothing was sent/)).toBeTruthy());
 		expect(screen.queryByRole("button", { name: /Send answer/ })).toBeNull();
-		expect(screen.queryByRole("button", { name: /^Decline$/ })).toBeNull();
+		expect(menuItem(/^Decline$/)).toBeNull();
 		expect(screen.queryByRole("button", { name: /dismiss/ })).toBeNull();
 		/* AND THE STATE LINE STANDS DOWN: "Queued — the agent is continuing; expires
 		   in 11 m" beside "this conversation no longer exists" is the contradiction
 		   the refusal is supposed to end (seen in the capture frame). */
 		expect(screen.queryByRole("status")).toBeNull();
-	});
-
-	it("keeps the controls for a refusal the user can act on", async () => {
-		/* The D3 rule is scoped to the TERMINAL code: a lost race is still a state
-		   with a move (read who beat you to it), which is round 1's own design. */
-		(sendCommand as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
-			new HttpError(422, "already answered by desktop."),
-		);
-		renderCard(ask());
-		fireEvent.click(screen.getByRole("radio", { name: /yes/ }));
-		fireEvent.click(screen.getByRole("button", { name: /Send answer/ }));
-		await waitFor(() => expect(screen.getByText("already answered by desktop.")).toBeTruthy());
-		expect(screen.getByRole("button", { name: /Send answer/ })).toBeTruthy();
 	});
 
 	it("places a dismiss refusal beside the dismiss control", async () => {
@@ -877,7 +945,7 @@ describe("AskCard", () => {
 		);
 		renderCard(ask({ status: "timed_out" }));
 		fireEvent.click(screen.getByRole("button", { name: /^Dismiss$/ }));
-		const sentence = await screen.findByText(/only a timed-out ask/);
+		const sentence = await screen.findByText(NOT_SENT);
 		const dismiss = screen.getByRole("button", { name: /^Dismiss$/ });
 		expect(
 			dismiss.compareDocumentPosition(sentence) & Node.DOCUMENT_POSITION_FOLLOWING,
@@ -948,7 +1016,7 @@ describe("AskCard", () => {
 			screen.getByText(/This conversation no longer exists, so this question can't be read\. Start a new conversation and ask again\./),
 		).toBeTruthy();
 		expect(screen.queryByRole("button", { name: /Send answer/ })).toBeNull();
-		expect(screen.queryByRole("button", { name: /^Decline$/ })).toBeNull();
+		expect(menuItem(/^Decline$/)).toBeNull();
 		expect(screen.queryByRole("status")).toBeNull();
 	});
 
@@ -962,7 +1030,7 @@ describe("AskCard", () => {
 		renderCard(ask({ runtime_live: true, durable: false }));
 		expect(screen.queryByText(/This conversation no longer exists/)).toBeNull();
 		expect(screen.getByRole("button", { name: /Send answer/ })).toBeTruthy();
-		expect(screen.getByRole("button", { name: /^Decline$/ })).toBeTruthy();
+		expect(menuItem(/^Decline$/)).toBeTruthy();
 		/* And no wait is promised either: the relay can deliver right now. */
 		expect(screen.queryByText(/30 s/)).toBeNull();
 	});
@@ -1014,10 +1082,15 @@ describe("a multi-question card keeps its controls out of the scrolling body", (
 				<AskCard row={three()} sessionId="s1" nowMs={Date.now()} footerSlot={bar} />,
 			);
 			const card = screen.getByTestId("ask-card");
-			for (const name of [/Send answers/, /^Decline$/, /^Dismiss…$/]) {
-				const control = screen.getByRole("button", { name });
+			for (const control of [screen.getByTestId("ask-send"), screen.getByRole("button", { name: MORE_ACTIONS })]) {
 				expect(bar.contains(control)).toBe(true);
 				expect(card.contains(control)).toBe(false);
+			}
+			/* Decline and Dismiss… are in the ⋯ menu, in the bar too. */
+			for (const name of [/^Decline$/, /^Dismiss…$/]) {
+				const item = menuItem(name) as HTMLElement;
+				expect(bar.contains(item)).toBe(true);
+				expect(card.contains(item)).toBe(false);
 			}
 			// Every question is in the card, each capped by its own scroller, with no
 			// second scroller around the stack.
@@ -1040,7 +1113,7 @@ describe("a multi-question card keeps its controls out of the scrolling body", (
 	it("draws them at the card's own foot when it has no slot", () => {
 		renderCard(three());
 		const card = screen.getByTestId("ask-card");
-		expect(card.contains(screen.getByRole("button", { name: /Send answers/ }))).toBe(true);
+		expect(card.contains(screen.getByTestId("ask-send"))).toBe(true);
 	});
 
 	it("leaves a single question unwrapped so its options sit under the excerpt", () => {
@@ -1161,26 +1234,27 @@ describe("the answering bar", () => {
 		expect(screen.queryByText(/answered$/)).toBeNull();
 	});
 
-	it("puts Send and Decline side by side at half width each, with a quiet Dismiss… under them", () => {
+	it("puts Send and a 44 px ⋯ in ONE row, with Decline, Dismiss… and Skip in the menu", () => {
 		renderCard(ask());
-		const send = screen.getByRole("button", { name: /Send answer/ });
-		const decline = screen.getByRole("button", { name: /^Decline$/ });
+		const send = screen.getByTestId("ask-send");
+		const more = screen.getByRole("button", { name: MORE_ACTIONS });
+		expect(send.parentElement).toBe(more.parentElement);
 		expect(send.className).toContain("flex-1");
-		expect(decline.className).toContain("flex-1");
-		expect(send.parentElement).toBe(decline.parentElement);
-		const dismiss = screen.getByRole("button", { name: /^Dismiss…$/ });
-		expect(dismiss.parentElement).not.toBe(send.parentElement);
-		expect(send.parentElement?.compareDocumentPosition(dismiss)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+		expect(more.className).toContain("size-[44px]");
+		expect(more.getAttribute("aria-expanded")).toBe("false");
+		fireEvent.click(more);
+		expect(more.getAttribute("aria-expanded")).toBe("true");
+		expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Decline", "Dismiss…"]);
 	});
 
 	it("swaps the pair and the progress line for the two reasons, and back on Cancel", () => {
 		renderCard(ask());
-		fireEvent.click(screen.getByRole("button", { name: /^Dismiss…$/ }));
+		chooseMenu(/^Dismiss…$/);
 		expect(screen.getByRole("button", { name: /^No longer needed/ })).toBeTruthy();
 		expect(screen.getByRole("button", { name: /^Answered in the conversation/ })).toBeTruthy();
 		// Nothing a hurried thumb could mistake for "send my answer" stays up.
 		expect(screen.queryByRole("button", { name: /Send answer/ })).toBeNull();
-		expect(screen.queryByRole("button", { name: /^Decline$/ })).toBeNull();
+		expect(menuItem(/^Decline$/)).toBeNull();
 		expect(screen.queryByText(/Pick an option/)).toBeNull();
 		fireEvent.click(screen.getByRole("button", { name: /^Cancel$/ }));
 		expect(screen.getByRole("button", { name: /Send answer/ })).toBeTruthy();
@@ -1188,17 +1262,17 @@ describe("the answering bar", () => {
 	});
 
 	it("keeps the refusal line in the bar, above the pair", async () => {
-		(sendCommand as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error("already answered by desktop."));
+		(sendCommand as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error("offline"));
 		const bar = document.createElement("div");
 		document.body.appendChild(bar);
 		try {
 			render(<AskCard row={ask()} sessionId="s1" nowMs={Date.now()} footerSlot={bar} />);
 			fireEvent.click(screen.getByRole("radio", { name: /^yes$/ }));
-			fireEvent.click(screen.getByRole("button", { name: /Send answer/ }));
-			const line = await screen.findByText("already answered by desktop.");
+			fireEvent.click(screen.getByTestId("ask-send"));
+			const line = await screen.findByText(NOT_SENT);
 			expect(bar.contains(line)).toBe(true);
 			expect(
-				line.compareDocumentPosition(screen.getByRole("button", { name: /Send answer/ })) &
+				line.compareDocumentPosition(screen.getByTestId("ask-send")) &
 					Node.DOCUMENT_POSITION_FOLLOWING,
 			).toBeTruthy();
 		} finally {
@@ -1229,7 +1303,7 @@ describe("the card's own lines", () => {
 
 	it("states its state line first, and leaves it out under a row that already says it", () => {
 		const { unmount } = renderCard(ask());
-		expect(screen.getByRole("status").textContent).toMatch(/^Queued — the agent is continuing; expires in /);
+		expect(screen.getByRole("status").textContent).toMatch(/^● Waiting · expires in /);
 		unmount();
 		render(
 			<AskCard
@@ -1374,57 +1448,29 @@ describe("the panel's final look (native parity)", () => {
 
 	it("names the dismissal for one question or several", () => {
 		const { unmount } = renderCard(ask());
-		fireEvent.click(screen.getByRole("button", { name: /^Dismiss…$/ }));
+		chooseMenu(/^Dismiss…$/);
 		expect(screen.getByText("Dismiss this question")).toBeTruthy();
 		unmount();
 		renderCard(ask({ questions: [question(), question({ id: "q2", question: "and the date?" })] }));
-		fireEvent.click(screen.getByRole("button", { name: /^Dismiss…$/ }));
+		chooseMenu(/^Dismiss…$/);
 		expect(screen.getByText("Dismiss these questions")).toBeTruthy();
 	});
 
-	it("gives Send and Decline one height side by side, wrapping to a row each only when their labels cannot fit", () => {
-		renderCard(ask());
-		const send = screen.getByRole("button", { name: /Send answer/ });
-		const decline = screen.getByRole("button", { name: /^Decline$/ });
-		for (const button of [send, decline]) {
-			for (const cls of ["flex-1", "basis-0", "min-w-fit", "whitespace-nowrap"]) {
-				expect(button.className).toContain(cls);
-			}
-		}
-		expect(send.parentElement?.className).toContain("flex-wrap");
-	});
-
-	it("shares one row between the progress line and a quiet, regular-weight Dismiss…", () => {
-		renderCard(ask());
-		const dismiss = screen.getByRole("button", { name: /^Dismiss…$/ });
-		const progress = screen.getByText("Pick an option or type your own answer to send.");
-		expect(progress.parentElement).toBe(dismiss.parentElement);
-		// Wrapping lets Dismiss… drop to its own row when the sentence fills this one.
-		expect(progress.parentElement?.className).toContain("flex-wrap");
-		expect(progress.className).toContain("flex-auto");
-		expect(dismiss.className).toContain("text-ink-muted");
-		expect(dismiss.className).not.toContain("font-medium");
-		expect(dismiss.className.split(" ")).not.toContain("bg-accent");
-		expect(dismiss.className).not.toContain("border");
-	});
-
-	it("keeps Dismiss… out of the way while the on-screen keyboard is up, and the progress line in", () => {
-		const real = Object.getOwnPropertyDescriptor(window, "visualViewport");
+	it("keeps Decline and Dismiss… reachable while the on-screen keyboard is up (they used to vanish behind it)", () => {
 		const listeners: Array<() => void> = [];
 		const vv = {
-			height: window.innerHeight - 300,
+			height: 400,
+			scale: 1,
 			addEventListener: (_: string, fn: () => void) => listeners.push(fn),
 			removeEventListener: () => {},
 		};
+		const real = Object.getOwnPropertyDescriptor(window, "visualViewport");
 		Object.defineProperty(window, "visualViewport", { value: vv, configurable: true });
 		try {
 			renderCard(ask());
-			expect(screen.queryByRole("button", { name: /^Dismiss…$/ })).toBeNull();
+			expect(menuItem(/^Dismiss…$/)).toBeTruthy();
+			expect(screen.getByRole("menuitem", { name: /^Decline$/ })).toBeTruthy();
 			expect(screen.getByText("Pick an option or type your own answer to send.")).toBeTruthy();
-			// The keyboard goes away: the link comes back.
-			vv.height = window.innerHeight;
-			act(() => listeners.forEach((fn) => fn()));
-			expect(screen.getByRole("button", { name: /^Dismiss…$/ })).toBeTruthy();
 		} finally {
 			if (real) Object.defineProperty(window, "visualViewport", real);
 			else delete (window as { visualViewport?: unknown }).visualViewport;
@@ -1435,7 +1481,7 @@ describe("the panel's final look (native parity)", () => {
 		renderCard(ask({ status: "timed_out" }));
 		const dismiss = screen.getByRole("button", { name: /^Dismiss$/ });
 		expect(dismiss.className).toContain("min-h-11");
-		expect(screen.queryByRole("button", { name: /^Dismiss…$/ })).toBeNull();
+		expect(menuItem(/^Dismiss…$/)).toBeNull();
 	});
 
 	it("draws the card with a hairline border and an urgent mark in warning ink", () => {
@@ -1453,33 +1499,29 @@ describe("the bar after the remediation batch", () => {
 
 	it("greys a disabled Send with a sunken fill and muted ink, not a faded accent", () => {
 		renderCard(ask());
-		const send = screen.getByRole("button", { name: /Send answer/ });
+		const send = screen.getByTestId("ask-send");
 		expect((send as HTMLButtonElement).disabled).toBe(true);
 		expect(send.className).toContain("disabled:bg-sunken");
 		expect(send.className).toContain("disabled:text-ink-muted");
 		expect(send.className).not.toContain("disabled:opacity-50");
 	});
 
-	it("gives Decline a danger-tinted edge", () => {
+	it("inks Decline in danger inside the menu", () => {
 		renderCard(ask());
-		const decline = screen.getByRole("button", { name: /^Decline$/ });
-		expect(decline.className).toContain("border");
-		expect(decline.className).toContain("border-danger-border");
+		expect((menuItem(/^Decline$/) as HTMLElement).className).toContain("text-danger");
 	});
 
 	it("moves focus to the first reason on Dismiss…, and back to Dismiss… on Cancel", () => {
 		renderCard(ask());
-		fireEvent.click(screen.getByRole("button", { name: /^Dismiss…$/ }));
+		chooseMenu(/^Dismiss…$/);
 		expect(document.activeElement).toBe(screen.getAllByRole("button").find((b) => /^(Answered in the conversation|No longer needed)/.test(b.textContent ?? "")));
 		fireEvent.click(screen.getByRole("button", { name: /^Cancel$/ }));
-		expect(document.activeElement).toBe(screen.getByRole("button", { name: /^Dismiss…$/ }));
+		expect(document.activeElement).toBe(screen.getByRole("button", { name: MORE_ACTIONS }));
 	});
 
-	it("centres Cancel in the reasons panel and drops Dismiss…'s start inset", () => {
+	it("centres Cancel in the reasons panel", () => {
 		renderCard(ask());
-		const dismiss = screen.getByRole("button", { name: /^Dismiss…$/ });
-		expect(dismiss.className).toContain("ps-0");
-		fireEvent.click(dismiss);
+		chooseMenu(/^Dismiss…$/);
 		const cancel = screen.getByRole("button", { name: /^Cancel$/ });
 		expect(cancel.className).toContain("self-center");
 		expect(cancel.className).not.toContain("self-start");
@@ -1513,3 +1555,91 @@ describe("the bar after the remediation batch", () => {
 	});
 });
 
+
+describe("the answer card with the keyboard up (PR 3c)", () => {
+	const three = () =>
+		ask({
+			questions: [
+				question({ id: "q1", question: "first?" }),
+				question({ id: "q2", question: "second?" }),
+				question({ id: "q3", question: "third?", options: [] }),
+			],
+		});
+	const withKeyboard = (run: () => void) => {
+		const vv = { height: 400, scale: 1, addEventListener: () => {}, removeEventListener: () => {} };
+		const real = Object.getOwnPropertyDescriptor(window, "visualViewport");
+		Object.defineProperty(window, "visualViewport", { value: vv, configurable: true });
+		try {
+			run();
+		} finally {
+			if (real) Object.defineProperty(window, "visualViewport", real);
+			else delete (window as { visualViewport?: unknown }).visualViewport;
+		}
+	};
+
+	it("folds a finished question to a one-line chip, keeps the one being edited open, and a chip reopens its question", () => {
+		localStorage.setItem("lo-mobile-draft:ask:ask-1", JSON.stringify({ answers: { q1: ["yes"], q2: ["no"] }, skipped: [] }));
+		withKeyboard(() => {
+			renderCard(three());
+			/* Nothing is being edited yet: focus into the third question. */
+			fireEvent.focus(screen.getByRole("textbox"));
+			const chips = screen.getAllByTestId("ask-chip");
+			expect(chips.map((chip) => chip.textContent)).toEqual(["Q1 · yes✓", "Q2 · no✓"]);
+			expect(chips[0].getAttribute("aria-label")).toBe("Question 1, answered: yes. Edit.");
+			expect(screen.queryByText("first?")).toBeNull();
+			expect(screen.getByText("third?")).toBeTruthy();
+			/* The Send bar is the same row with the keyboard up. */
+			expect(screen.getByTestId("ask-send").textContent).toBe("Answer 1 more to send");
+			expect(screen.getByRole("button", { name: MORE_ACTIONS })).toBeTruthy();
+			fireEvent.click(chips[0]);
+			expect(screen.getByText("first?")).toBeTruthy();
+			expect(screen.getAllByTestId("ask-chip")).toHaveLength(1);
+		});
+	});
+
+	it("does not fold with the keyboard down, and never folds an unfinished question", () => {
+		localStorage.setItem("lo-mobile-draft:ask:ask-1", JSON.stringify({ answers: { q1: ["yes"] }, skipped: [] }));
+		renderCard(three());
+		expect(screen.queryAllByTestId("ask-chip")).toHaveLength(0);
+		withKeyboard(() => {
+			cleanup();
+			renderCard(three());
+			fireEvent.focus(screen.getByRole("textbox"));
+			expect(screen.getAllByTestId("ask-chip")).toHaveLength(1);
+			expect(screen.getByText("second?")).toBeTruthy();
+		});
+	});
+
+	it("shows a skipped question as 'skipped' in its chip", () => {
+		localStorage.setItem("lo-mobile-draft:ask:ask-1", JSON.stringify({ answers: {}, skipped: ["q1"] }));
+		withKeyboard(() => {
+			renderCard(three());
+			fireEvent.focus(screen.getByRole("textbox"));
+			expect(screen.getByTestId("ask-chip").textContent).toBe("Q1 · skipped✓");
+		});
+	});
+
+	it("skips the question being edited from the ⋯ menu, naming it", () => {
+		renderCard(three());
+		fireEvent.click(screen.getByRole("button", { name: MORE_ACTIONS }));
+		const skip = screen.getByRole("menuitem", { name: /Skip \(send no answer\)/ });
+		expect(skip.textContent).toContain("Question 1 of 3");
+		fireEvent.click(skip);
+		expect(screen.queryByRole("menu")).toBeNull();
+		expect(JSON.parse(localStorage.getItem("lo-mobile-draft:ask:ask-1") as string).skipped).toEqual(["q1"]);
+	});
+
+	it("closes the ⋯ menu on Escape (focus back on ⋯) and on a press elsewhere, sending nothing", () => {
+		renderCard(ask());
+		const more = screen.getByRole("button", { name: MORE_ACTIONS });
+		fireEvent.click(more);
+		expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: /^Decline$/ }));
+		fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+		expect(screen.queryByRole("menu")).toBeNull();
+		expect(document.activeElement).toBe(more);
+		fireEvent.click(more);
+		fireEvent.pointerDown(document.body);
+		expect(screen.queryByRole("menu")).toBeNull();
+		expect(sendCommand).not.toHaveBeenCalled();
+	});
+});

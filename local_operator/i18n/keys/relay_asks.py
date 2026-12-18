@@ -45,6 +45,10 @@ def bell_waiting(*, count: int | float) -> Msg:
     return Msg("relay.asks.bell.waiting", {"count": count})
 
 
+def card_answer_copied() -> Msg:
+    return Msg("relay.asks.card.answer_copied", {})
+
+
 def card_choose_any() -> Msg:
     return Msg("relay.asks.card.choose_any", {})
 
@@ -69,6 +73,10 @@ def card_command_label() -> Msg:
     return Msg("relay.asks.card.command.label", {})
 
 
+def card_copy_answer() -> Msg:
+    return Msg("relay.asks.card.copy_answer", {})
+
+
 def card_decline() -> Msg:
     return Msg("relay.asks.card.decline", {})
 
@@ -79,6 +87,18 @@ def card_dismiss() -> Msg:
 
 def card_gone() -> Msg:
     return Msg("relay.asks.card.gone", {})
+
+
+def card_kept_note() -> Msg:
+    return Msg("relay.asks.card.kept_note", {})
+
+
+def card_late_note() -> Msg:
+    return Msg("relay.asks.card.late_note", {})
+
+
+def card_more_actions() -> Msg:
+    return Msg("relay.asks.card.more_actions", {})
 
 
 def card_nothing_left() -> Msg:
@@ -117,12 +137,32 @@ def card_recommended() -> Msg:
     return Msg("relay.asks.card.recommended", {})
 
 
+def card_refused_open() -> Msg:
+    return Msg("relay.asks.card.refused_open", {})
+
+
+def card_secret_hide() -> Msg:
+    return Msg("relay.asks.card.secret_hide", {})
+
+
+def card_secret_note() -> Msg:
+    return Msg("relay.asks.card.secret_note", {})
+
+
+def card_secret_note_saved() -> Msg:
+    return Msg("relay.asks.card.secret_note_saved", {})
+
+
 def card_secret_notice() -> Msg:
     return Msg("relay.asks.card.secret_notice", {})
 
 
 def card_secret_notice_persisted() -> Msg:
     return Msg("relay.asks.card.secret_notice_persisted", {})
+
+
+def card_secret_show() -> Msg:
+    return Msg("relay.asks.card.secret_show", {})
 
 
 def card_send_answer() -> Msg:
@@ -133,8 +173,28 @@ def card_send_answers() -> Msg:
     return Msg("relay.asks.card.send_answers", {})
 
 
+def card_send_late() -> Msg:
+    return Msg("relay.asks.card.send_late", {})
+
+
+def card_send_more(*, count: int | float) -> Msg:
+    return Msg("relay.asks.card.send_more", {"count": count})
+
+
 def card_skip() -> Msg:
     return Msg("relay.asks.card.skip", {})
+
+
+def card_summary_chip(*, number: str, answer: str) -> Msg:
+    return Msg("relay.asks.card.summary_chip", {"number": number, "answer": answer})
+
+
+def card_summary_chip_label(*, number: str, answer: str) -> Msg:
+    return Msg("relay.asks.card.summary_chip_label", {"number": number, "answer": answer})
+
+
+def card_summary_skipped() -> Msg:
+    return Msg("relay.asks.card.summary_skipped", {})
 
 
 def card_timed_out_badge() -> Msg:
@@ -377,6 +437,14 @@ def queue_caught_up() -> Msg:
     return Msg("relay.asks.queue.caught_up", {})
 
 
+def queue_declined_next(*, id: str) -> Msg:
+    return Msg("relay.asks.queue.declined_next", {"id": id})
+
+
+def queue_dismissed_next(*, id: str) -> Msg:
+    return Msg("relay.asks.queue.dismissed_next", {"id": id})
+
+
 def queue_done() -> Msg:
     return Msg("relay.asks.queue.done", {})
 
@@ -467,6 +535,54 @@ def sheet_title_plain() -> Msg:
 
 def sheet_title_waiting(*, count: int | float) -> Msg:
     return Msg("relay.asks.sheet.title_waiting", {"count": count})
+
+
+def state_answered() -> Msg:
+    return Msg("relay.asks.state.answered", {})
+
+
+def state_answered_desktop() -> Msg:
+    return Msg("relay.asks.state.answered_desktop", {})
+
+
+def state_answered_remote() -> Msg:
+    return Msg("relay.asks.state.answered_remote", {})
+
+
+def state_answered_terminal() -> Msg:
+    return Msg("relay.asks.state.answered_terminal", {})
+
+
+def state_declined() -> Msg:
+    return Msg("relay.asks.state.declined", {})
+
+
+def state_dismissed() -> Msg:
+    return Msg("relay.asks.state.dismissed", {})
+
+
+def state_expired() -> Msg:
+    return Msg("relay.asks.state.expired", {})
+
+
+def state_not_sent() -> Msg:
+    return Msg("relay.asks.state.not_sent", {})
+
+
+def state_open() -> Msg:
+    return Msg("relay.asks.state.open", {})
+
+
+def state_open_in(*, duration: str) -> Msg:
+    return Msg("relay.asks.state.open_in", {"duration": duration})
+
+
+def state_open_overdue() -> Msg:
+    return Msg("relay.asks.state.open_overdue", {})
+
+
+def state_unknown(*, status: str) -> Msg:
+    return Msg("relay.asks.state.unknown", {"status": status})
 
 
 def status_answered() -> Msg:

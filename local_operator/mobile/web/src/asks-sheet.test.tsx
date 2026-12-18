@@ -9,6 +9,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AsksSheet } from "./components/asks-sheet";
 import type { PendingAsk, SessionProjection, SessionSummary } from "./types";
+import { MORE_ACTIONS, chooseMenu, menuItem } from "./ask-test-utils";
 
 vi.mock("./api", () => ({
 	getAsks: vi.fn(async () => ({ asks: [] })),
@@ -211,7 +212,7 @@ describe("AsksSheet", () => {
 		/* ONE open card and the other ask as a one-line row. */
 		await waitFor(() => expect(screen.getByTestId("ask-card")).toBeTruthy());
 		expect(screen.getAllByTestId("ask-card").length).toBe(1);
-		fireEvent.click(screen.getByRole("button", { name: /^Dismiss…$/ }));
+		chooseMenu(/^Dismiss…$/);
 		fireEvent.click(screen.getByRole("button", { name: /^No longer needed/ }));
 		await waitFor(() =>
 			expect(screen.getByTestId("ask-receipt").textContent).toBe(
@@ -250,7 +251,7 @@ describe("AsksSheet", () => {
 		});
 		render(<AsksSheet open onClose={() => {}} currentSessionId="mine" />);
 		await waitFor(() => expect(screen.getByTestId("ask-card")).toBeTruthy());
-		fireEvent.click(screen.getByRole("button", { name: /^Dismiss…$/ }));
+		chooseMenu(/^Dismiss…$/);
 		fireEvent.click(screen.getByRole("button", { name: /^No longer needed/ }));
 		/* The walk moves on to a2 at once (a dismissal is not a send)… */
 		await waitFor(() => expect(screen.getByTestId("ask-card").getAttribute("data-ask-id")).toBe("a2"));
@@ -290,7 +291,7 @@ describe("AsksSheet", () => {
 		});
 		render(<AsksSheet open onClose={() => {}} currentSessionId="mine" />);
 		await waitFor(() => expect(screen.getByTestId("ask-card")).toBeTruthy());
-		fireEvent.click(screen.getByRole("button", { name: /^Dismiss…$/ }));
+		chooseMenu(/^Dismiss…$/);
 		fireEvent.click(screen.getByRole("button", { name: /^No longer needed/ }));
 
 		/* THE GAP: both asks still `open` in the stale list, and the receipt IS shown. */
@@ -351,7 +352,7 @@ describe("AsksSheet", () => {
 		(getAsks as ReturnType<typeof vi.fn>).mockImplementation(async () => ({ asks: current }));
 		render(<AsksSheet open onClose={() => {}} currentSessionId="mine" />);
 		await waitFor(() => expect(screen.getByTestId("ask-card")).toBeTruthy());
-		fireEvent.click(screen.getByRole("button", { name: /^Dismiss…$/ }));
+		chooseMenu(/^Dismiss…$/);
 		fireEvent.click(screen.getByRole("button", { name: /^No longer needed/ }));
 		await waitFor(() => expect(screen.getByTestId("ask-receipt")).toBeTruthy());
 
@@ -373,7 +374,7 @@ describe("AsksSheet", () => {
 		render(<AsksSheet open onClose={() => {}} currentSessionId="mine" />);
 		await waitFor(() => expect(screen.getByTestId("ask-card")).toBeTruthy());
 		(getAsks as ReturnType<typeof vi.fn>).mockResolvedValue({ asks: [] });
-		fireEvent.click(screen.getByRole("button", { name: /^Dismiss…$/ }));
+		chooseMenu(/^Dismiss…$/);
 		fireEvent.click(screen.getByRole("button", { name: /^Answered in the conversation/ }));
 		await waitFor(() =>
 			expect(sendCommand).toHaveBeenCalledWith("mine", {
@@ -597,10 +598,9 @@ describe("AsksSheet", () => {
 		await waitFor(() => expect(screen.getByText("1 question waiting")).toBeTruthy());
 	});
 
-	it("promises no bring-up above a lapsed ask, which offers nothing to answer", async () => {
-		/* A lapsed (`timed_out`) card shows its question read-only, so
-		   "answering will bring it up" would promise a tap the card one element
-		   below does not have. */
+	it("states the bring-up wait above a lapsed ask too: it offers a late answer now", async () => {
+		/* A late answer is allowed (2026-12-17), so "answering will start it" is a promise
+		   about a tap the card does have. */
 		rows = [summary({ ended: false })];
 		(getAsks as ReturnType<typeof vi.fn>).mockResolvedValue({
 			asks: [ask({ ask_id: "t", status: "timed_out", runtime_live: false })],
@@ -609,7 +609,8 @@ describe("AsksSheet", () => {
 		fireEvent.click(await screen.findByTestId("ask-row"));
 		expect(screen.getAllByTestId("ask-card").length).toBe(1);
 		expect(screen.getByText("Timed out — the agent goes ahead without your answer")).toBeTruthy();
-		expect(screen.queryByText(/This conversation is not running/)).toBeNull();
+		expect(screen.getByText(/This conversation is not running/)).toBeTruthy();
+		expect(screen.getByTestId("ask-send").textContent).toBe("Send late");
 	});
 
 	it("keeps a timed-out ask out of the walk, as a row under Timed out, beside an open one that stays fully offered", async () => {
@@ -667,10 +668,14 @@ describe("the ask panel", () => {
 		const bar = screen.getByTestId("asks-bar");
 		const scroller = card.closest(".overflow-y-auto") as HTMLElement;
 		expect(scroller).toBeTruthy();
-		for (const name of [/Send answer/, /^Decline$/, /^Dismiss…$/]) {
-			const control = screen.getByRole("button", { name });
+		for (const control of [screen.getByRole("button", { name: /Send answer/ }), screen.getByRole("button", { name: MORE_ACTIONS })]) {
 			expect(bar.contains(control)).toBe(true);
 			expect(scroller.contains(control)).toBe(false);
+		}
+		for (const name of [/^Decline$/, /^Dismiss…$/]) {
+			const item = menuItem(name) as HTMLElement;
+			expect(bar.contains(item)).toBe(true);
+			expect(scroller.contains(item)).toBe(false);
 		}
 		// The bar is a sibling AFTER the scroller inside the dialog's panel.
 		expect(scroller.parentElement).toBe(bar.parentElement?.parentElement);
@@ -770,13 +775,14 @@ describe("the ask panel", () => {
 		const heading = await screen.findByRole("heading", { name: "Settled" });
 		const rows = screen.getAllByTestId("ask-row");
 		expect(rows.map((r) => r.getAttribute("data-ask-id"))).toEqual(["live", "done"]);
-		expect(rows[1].textContent).toContain("Answered — the agent was told");
+		expect(rows[1].textContent).toContain("✓ Answered");
 		// Below everything still waiting.
 		expect(rows[0].compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 		// Expanding it is the receipt, in place under its own line …
 		fireEvent.click(rows[1]);
 		expect(screen.getByText("blue")).toBeTruthy();
-		expect(screen.getAllByText("Answered — the agent was told")).toHaveLength(1);
+		/* The state is said once (the row's own line), in the shared words. */
+		expect(screen.getAllByText("Answered")).toHaveLength(1);
 		// … and it never sits between the open card's options and the pinned buttons.
 		// Opening the settled row closes the live card, taking the bar with it.
 		expect(screen.queryByTestId("asks-bar")?.querySelector("dl") ?? null).toBeNull();
@@ -880,7 +886,7 @@ describe("the ask panel", () => {
 		expect(question.className).toContain("text-ink");
 		// The state sentence is never cut, and its urgent mark is warning ink.
 		expect(state.className).not.toContain("truncate");
-		expect(state.textContent).toMatch(/^Queued — the agent is continuing; expires in .* · Urgent$/);
+		expect(state.textContent).toMatch(/^● Waiting · expires in .* · Urgent$/);
 		expect(state.querySelector(".text-warning")?.textContent).toContain("· Urgent");
 		// The caret mirrors in a right-to-left layout.
 		expect(row.querySelector(".lo-directional")).toBeTruthy();
@@ -1011,7 +1017,7 @@ describe("the ask panel", () => {
 		expect(scrollerOf().style.minHeight).toContain("0.28");
 		const bar = screen.getByTestId("asks-bar");
 		await waitFor(() => expect(within(bar).getByRole("button", { name: /Send answer/ })).toBeTruthy());
-		expect(within(bar).getByRole("button", { name: /^Decline$/ })).toBeTruthy();
+		expect(within(bar).getByRole("button", { name: MORE_ACTIONS })).toBeTruthy();
 	});
 
 	it("drops the footer again when the last card is answered away", async () => {

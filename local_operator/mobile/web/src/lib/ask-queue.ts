@@ -68,7 +68,8 @@ export function stepperState(rows: readonly AskOrderFacts[], currentId: string |
  *  settled; `total` is that plus what still waits. */
 export type AfterState =
 	| { phase: "sent"; askId: string; done: number; total: number }
-	| { phase: "next"; askId: string; done: number; total: number; next: string }
+	/** `by`: the ask was declined or dismissed (not sent), so the line says so. */
+	| { phase: "next"; askId: string; done: number; total: number; next: string; by?: "declined" | "dismissed" }
 	| { phase: "done"; askId: string; done: number };
 
 /** Right after a send: how far along the sitting is. `rows` is the list as it

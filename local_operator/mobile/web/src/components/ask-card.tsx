@@ -45,13 +45,24 @@ import { cn } from "../lib/cn";
 import { ASK_QUESTION_FRACTION, columnCap } from "../lib/column";
 import { AskIdFoot } from "./ask-id";
 import {
-	type AskTone,
+	type CardMode,
+	cardMode,
+	chipAnswer,
+	copyableAnswer,
+	draftHasContent,
+	foldedQuestions,
+	refusalFor,
+	sendLabel,
+	skippableQuestion,
+	type Refusal,
+} from "../lib/ask-answer";
+import { askStateReading, type AskStateReading } from "../lib/ask-state";
+import { ASK_STATE_GLYPH, askStateInk, askStateStrip, askStateWords } from "../lib/ask-state-text";
+import {
 	answeredPairs,
-	askStateLine,
 	dismissedReasonKey,
 	isAnswerable,
 	isDeadConversation,
-	isLapsed,
 	recommendedRows,
 	unansweredQuestions,
 } from "../lib/asks";
@@ -78,35 +89,44 @@ const DISMISS_COPY = {
 
 const DISMISS_REASONS = ["moot", "answered_in_chat"] as const;
 
-/** The one line a queued ask's own state is stated in, for the open card and
-    for the sheet's collapsed row of the same ask.
+/** The one line a queued ask's own state is stated in, for the open card and for
+    the sheet's collapsed row of the same ask: ONE reading (`askStateReading`, the
+    port of the app's `ask-state.ts`), so the icon, the ink and the words are the
+    same everywhere (design spec §5).
 
     A DISMISSED ROW STATES ITS REASON (SA-D8, design §17). The reason is a
     catalogue sentence rather than a literal here, so the card says it in the
-    operator's language: `askStateLine`'s `dismissed` arm is the fallback for a
-    row that recorded none (and for an older daemon that never sent the key). */
-export function askStateOf(row: PendingAsk, nowMs: number): { text: string; tone: AskTone } {
-	const state = askStateLine(row, nowMs, messageRuntime.t);
+    operator's language: the shared "Dismissed" is the fallback for a row that
+    recorded none (and for an older daemon that never sent the key).
+
+    `answeredHere`: this page sent the answer, so it reads "Answered", not "Answered
+    on another phone or the web" (the wire cannot tell the page from a phone). */
+export function askStateOf(
+	row: PendingAsk,
+	nowMs: number,
+	answeredHere = false,
+): { text: string; reading: AskStateReading } {
+	const reading = askStateReading(row, { now: nowMs, answeredHere });
 	const reason = dismissedReasonKey(row);
-	return reason ? { ...state, text: messageRuntime.t(reason) } : state;
+	const words = reason ? messageRuntime.t(reason) : askStateWords(reading, String(row.status), messageRuntime.t);
+	return { reading, text: words };
 }
 
-/** The ink a state line is painted in, one place for the open card and the
-    sheet's collapsed rows. INK FOLLOWS THE PROMISE, not the mood (design round
-    1, D2): an open ask's line was `text-accent` and a settled one
-    `text-success`, two greens that are ΔE 17 apart here and IDENTICAL in three of
-    the 28 shipped themes — so the one distinction this card exists to draw
-    (still waiting vs already settled) could vanish. `accent` is no longer spent
-    on the state line at all: "the agent is continuing" is information, not an
-    achievement, and success green is reserved for the states that are receipts. */
-export function askToneClass(tone: AskTone): string {
-	return tone === "attention"
-		? "text-warning"
-		: tone === "settled"
-			? "text-success"
-			: tone === "gone"
-				? "text-ink-dim"
-				: "text-ink-muted";
+/** One state, said ONE way: glyph, ink and words from the same reading. Inline, so a
+    collapsed row can sit it beside an id; the glyph is decorative, the words carry it. */
+export function AskStateText({
+	state,
+	className,
+}: {
+	state: { text: string; reading: AskStateReading };
+	className?: string;
+}) {
+	return (
+		<span className={cn("text-start text-meta", askStateInk(state.reading.tone), className)}>
+			<span aria-hidden>{ASK_STATE_GLYPH[state.reading.icon]} </span>
+			{state.text}
+		</span>
+	);
 }
 
 /** The daemon's sentence, or the plainest honest thing when it gave none.
@@ -428,6 +448,112 @@ function Indicator({ className, on }: { className: string; on: boolean }) {
 	);
 }
 
+/** A masked field with an eye (Show answer / Hide answer) and the lock note: "Sent
+ *  straight to the agent. Not shown in the conversation." (design spec §4). The value
+ *  lives in the card's memory only (`useAskDraft` strips secrets); there is no Other
+ *  row beside it, a secret is one value. */
+function SecretField({
+	question,
+	value,
+	onChange,
+	disabled,
+}: {
+	question: AskQuestion;
+	value: string;
+	onChange: (next: string) => void;
+	disabled: boolean;
+}) {
+	const [shown, setShown] = useState(false);
+	return (
+		<div className="flex flex-col gap-1">
+			<div className="flex items-center gap-x-1">
+				<input
+					value={value}
+					onChange={(event) => onChange(event.target.value)}
+					disabled={disabled}
+					type={shown ? "text" : "password"}
+					autoComplete="off"
+					autoCapitalize="none"
+					autoCorrect="off"
+					spellCheck={false}
+					aria-label={question.question || messageRuntime.t("relay.asks.card.placeholder_secret")}
+					placeholder={messageRuntime.t("relay.asks.card.placeholder_secret")}
+					className="min-h-11 min-w-0 flex-1 rounded-sm bg-canvas px-3 text-body text-ink outline-none placeholder:text-ink-dim disabled:opacity-50"
+				/>
+				<button
+					type="button"
+					disabled={disabled}
+					aria-pressed={shown}
+					aria-label={shown ? messageRuntime.t("relay.asks.card.secret_hide") : messageRuntime.t("relay.asks.card.secret_show")}
+					onClick={() => setShown((current) => !current)}
+					data-testid="ask-secret-toggle"
+					className="flex size-[44px] shrink-0 items-center justify-center rounded-sm text-ink-muted active:bg-surface disabled:opacity-50"
+				>
+					<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+						{shown ? (
+							<>
+								<path d="M3 3l18 18" />
+								<path d="M10.6 10.6a2 2 0 0 0 2.8 2.8" />
+								<path d="M9.9 5.1A10.6 10.6 0 0 1 12 5c6 0 10 7 10 7a17 17 0 0 1-3.2 3.9M6.1 6.1A17 17 0 0 0 2 12s4 7 10 7a10 10 0 0 0 4-.9" />
+							</>
+						) : (
+							<>
+								<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z" />
+								<circle cx="12" cy="12" r="3" />
+							</>
+						)}
+					</svg>
+				</button>
+			</div>
+			<p className="flex items-start gap-x-1.5 text-meta text-ink-dim">
+				<svg className="mt-0.5 shrink-0" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+					<rect x="4" y="11" width="16" height="10" rx="2" />
+					<path d="M8 11V7a4 4 0 0 1 8 0v4" />
+				</svg>
+				<span className="min-w-0 flex-1">
+					{question.persist
+						? messageRuntime.t("relay.asks.card.secret_note_saved")
+						: messageRuntime.t("relay.asks.card.secret_note")}
+				</span>
+			</p>
+		</div>
+	);
+}
+
+/** A finished question folded to one line while the keyboard is up on a
+ *  multi-question ask: "Q1 · Option B ✓". Pressing it opens the question again. */
+function AnswerChip({
+	question,
+	number,
+	answer,
+	onPress,
+}: {
+	question: AskQuestion;
+	number: number;
+	/** The words that stand for the answer; `null` is a skipped question. */
+	answer: string | null;
+	onPress: () => void;
+}) {
+	const words = answer ?? messageRuntime.t("relay.asks.card.summary_skipped");
+	return (
+		<button
+			type="button"
+			data-testid="ask-chip"
+			data-question-id={String(question.id)}
+			aria-label={messageRuntime.t("relay.asks.card.summary_chip_label", { number: String(number), answer: words })}
+			onClick={onPress}
+			className="flex min-h-11 w-full items-center gap-x-2 rounded-md border border-hairline bg-elevated px-3 active:bg-surface"
+		>
+			<span className="min-w-0 flex-1 truncate text-start text-body-sm text-ink">
+				{messageRuntime.t("relay.asks.card.summary_chip", { number: String(number), answer: words })}
+			</span>
+			<span aria-hidden className="text-body-sm font-medium text-success">
+				✓
+			</span>
+		</button>
+	);
+}
+
 function QuestionField({
 	question,
 	value,
@@ -472,29 +598,16 @@ function QuestionField({
 	const otherLook = optionRowLook({ selected: other.open, disabled, multi });
 	if (options.length === 0) {
 		/* A free-text or secret question: the answer IS the typed string. */
-		return (
+		return question.secret ? (
+			<SecretField question={question} value={value[0] ?? ""} onChange={(next) => onChange([next])} disabled={disabled} />
+		) : (
 			<div className="flex flex-col gap-1">
-				{question.secret ? (
-					<p className="text-meta text-ink-dim">
-						{question.persist
-							? messageRuntime.t("relay.asks.card.secret_notice_persisted")
-							: messageRuntime.t("relay.asks.card.secret_notice")}
-					</p>
-				) : null}
 				<input
 					value={value[0] ?? ""}
 					onChange={(event) => onChange([event.target.value])}
 					disabled={disabled}
-					type={question.secret ? "password" : "text"}
-					autoComplete={question.secret ? "off" : undefined}
-					autoCapitalize={question.secret ? "none" : undefined}
-					autoCorrect={question.secret ? "off" : undefined}
-					spellCheck={question.secret ? false : undefined}
-					placeholder={
-						question.secret
-							? messageRuntime.t("relay.asks.card.placeholder_secret")
-							: messageRuntime.t("relay.asks.card.placeholder_answer")
-					}
+					type="text"
+					placeholder={messageRuntime.t("relay.asks.card.placeholder_answer")}
 					className="min-h-11 w-full rounded-sm bg-canvas px-3 text-body text-ink outline-none placeholder:text-ink-dim disabled:opacity-50"
 				/>
 			</div>
@@ -683,6 +796,8 @@ export function AskCard({
 	focusQuestion = false,
 	onFocused,
 	onBusyChange,
+	answeredHere = false,
+	rereadAsk,
 }: {
 	row: PendingAsk;
 	sessionId: string;
@@ -730,6 +845,14 @@ export function AskCard({
 	    holds its stepper, its view toggle and its swipe while one is, so the
 	    reader cannot walk away from a request that has not settled. */
 	onBusyChange?: (busy: boolean) => void;
+	/** This page sent the answer: the state reads "Answered", not "on another phone or
+	    the web". */
+	answeredHere?: boolean;
+	/** Re-read this ask AFTER a refusal, so the refusal is said by what is true now
+	    ("Answered on your desktop"), never by the computer's own sentence. The sheet
+	    owns the read (it also updates its rows). `null`: the ask is gone or the read
+	    failed. */
+	rereadAsk?: () => Promise<PendingAsk | null>;
 }) {
 	/* The draft map: question id → the labels (or the typed string) the user has
 	   chosen but not yet sent. IT LIVES IN THE STORE, not in this component
@@ -755,6 +878,14 @@ export function AskCard({
 		return () => reportBusy.current?.(false);
 	}, [busy]);
 	const [error, setError] = useState("");
+	/** What a refused or undelivered Send / Decline / Dismiss is, said by what is true
+	    now (`refusalFor`); `ask_session_gone` keeps its own terminal sentence (`error`). */
+	const [refusal, setRefusal] = useState<Refusal | null>(null);
+	/** The ⋯ menu (Decline, Dismiss…, Skip) beside Send. */
+	const [menuOpen, setMenuOpen] = useState(false);
+	/** The question being edited (focus is in it): the one a folded chip list leaves open. */
+	const [editing, setEditing] = useState<string | null>(null);
+	const [copied, setCopied] = useState(false);
 	/** Which control produced the refusal, so the sentence can sit beside IT
 	    (design round 1, D5): a dismiss refusal rendered above the send/decline row
 	    landed 60 px from the button that produced it, with the other pair between
@@ -771,12 +902,12 @@ export function AskCard({
 	/* FOCUS FOLLOWS THE BAR'S SWAP: opening the reasons removes the control that
 	   was focused (`Dismiss…`), and Cancel removes the reasons, so each lands the
 	   reader's place on the control that replaced it rather than on the page. */
-	const dismissLink = useRef<HTMLButtonElement>(null);
+	const menuButton = useRef<HTMLButtonElement>(null);
 	const firstReason = useRef<HTMLButtonElement>(null);
 	const wasClosing = useRef(false);
 	useEffect(() => {
 		if (closing) firstReason.current?.focus();
-		else if (wasClosing.current) dismissLink.current?.focus();
+		else if (wasClosing.current) menuButton.current?.focus();
 		wasClosing.current = closing;
 	}, [closing]);
 	/** Which reason was SENT, so the button that carries it keeps its label while
@@ -801,18 +932,24 @@ export function AskCard({
 	   aggregate's own fields (`PendingAsk.runtime_live` / `.durable`), and a
 	   second copy of them on the component was exactly the drift D7 was made of. */
 	const cold = row.runtime_live === false;
-	const state = askStateOf(row, nowMs);
-	const stateLine = state.text;
+	const state = askStateOf(row, nowMs, answeredHere);
+	const reading = state.reading;
 	const status = String(row.status || "open");
 	const answerable = isAnswerable(status);
-	/* A LAPSED ASK IS SHOWN, NOT OFFERED (Ben's report, 2026-10-15). Its deadline
-	   has passed and the agent has gone ahead without it, so options and a send under
-	   it read as though the agent were still waiting on them. The store would still
-	   take a late answer on `timed_out` (`isAnswerable` keeps saying so); the phone
-	   deliberately stops inviting one. `lapsed` gates the controls only — the dead
-	   and dismiss rules below are unchanged. */
-	const lapsed = isLapsed(row);
-	const offered = answerable && !lapsed;
+	/* WHAT THE CARD IS (`cardMode`): waiting (Send), timed out (Send late, the
+	   operator's ruling of 2026-12-17: a late answer is allowed and marked late), or
+	   over for answering. An ask that ended while the reader had typed something is
+	   `kept`: read-only, with Copy my answer. This replaces the old "a lapsed ask is
+	   shown, not offered" rule (2026-10-15), which the same ruling reverses. */
+	const keyboardUp = useKeyboardUp();
+	/* A chip reopens its question: focus lands in it once the unfolded block mounts. */
+	const refocus = useRef<string | null>(null);
+	const secretSet = useMemo(() => new Set(secretIds), [secretIds]);
+	const hasDraft = draftHasContent(draft, secretSet);
+	const mode: CardMode = cardMode({ status, hasDraft });
+	const late = mode === "late";
+	const kept = mode === "kept";
+	const offered = answerable;
 
 	/* A ROW THE AGGREGATE ALREADY KNOWS IS DEAD IS TERMINAL BEFORE THE TAP
 	   (design round 2, D6 + UX U7), and DEAD IS A CONJUNCTION (design round 3,
@@ -888,6 +1025,7 @@ export function AskCard({
 		setBusy(kind);
 		setError("");
 		setErrorOp("");
+		setRefusal(null);
 		try {
 			await send();
 			onAccepted?.();
@@ -898,7 +1036,6 @@ export function AskCard({
 			clearAskDraft(row.ask_id);
 			onSettled?.(kind);
 		} catch (failure) {
-			setError(refusalText(failure));
 			setErrorOp(kind);
 			/* A GONE CONVERSATION IS TERMINAL (design round 1, D3). The ask can
 			   never be read, so every further tap is a guaranteed 409 — the
@@ -906,7 +1043,15 @@ export function AskCard({
 			   remedy, and the controls must stop inviting a tap that cannot
 			   work. */
 			if (failure instanceof HttpError && failure.code === "ask_session_gone") {
+				setError(refusalText(failure));
 				setGone(true);
+			} else {
+				/* SAID BY WHAT IS TRUE NOW, never by the computer's own sentence (design
+				   spec §5): re-read the ask, and a state the card can name ("Answered on
+				   your desktop") is said once, in its state strip, with the draft kept
+				   below; only "not sent" or an unnameable refusal gets a red line. */
+				const fresh = (await rereadAsk?.()) ?? null;
+				setRefusal(refusalFor({ failure, row: fresh, now: Date.now() }));
 			}
 			/* A REFUSED DISMISSAL STOPS INVITING ANOTHER (UX round 1, U8). The
 			   daemon's most common sentence here is "you already dismissed this":
@@ -986,22 +1131,43 @@ export function AskCard({
 	   could vanish. `accent` is no longer spent on the state line at all: "the
 	   agent is continuing" is information, not an achievement, and success green
 	   is reserved for the states that are receipts. */
-	const toneClass = askToneClass(state.tone);
+	/* The questions this card draws: the open ones while a send is possible; every
+	   question the reader TYPED for once the ask is over for answering, read-only (a
+	   secret is never kept, so its field is not drawn: a masked box with nothing in it
+	   would read as an answer that is there). */
+	const readOnly = kept;
+	const fieldQuestions = kept ? questions.filter((question) => !question.secret) : open_questions;
+	const folded = foldedQuestions({
+		keyboardUp,
+		editing,
+		questions: open_questions.map((question) => ({ id: String(question.id), filled: filled(String(question.id)) })),
+	});
+	const copyable = copyableAnswer({ questions, draft });
 
 	const body = (
 		<>
-			{/* THE STATE LINE STANDS DOWN WHEN THE CARD IS TERMINAL. "Queued — the
-			    agent is continuing; expires in 11 m" beside "this conversation no
-			    longer exists" is the same contradiction §5's preamble forbids — the
-			    timer and the agent both belong to a conversation that is not there.
-			    The refusal sentence is the whole state. */}
+			{/* THE STATE LINE STANDS DOWN WHEN THE CARD IS TERMINAL. "Waiting · expires in
+			    11 m" beside "this conversation no longer exists" is the same
+			    contradiction §5's preamble forbids: the timer and the agent both belong
+			    to a conversation that is not there. The refusal sentence is the whole
+			    state. A state that is not "waiting" is the card's HEADLINE: a tinted strip
+			    in the state's tone, so it is not one more grey line; `role="status"` makes
+			    a change (timed out, withdrawn, answered elsewhere) announced politely. */}
 			{terminal || hideState ? null : (
-				<span className={cn("flex flex-wrap items-center gap-x-2 text-meta", toneClass)}>
-					<span role="status">{stateLine}</span>
+				<div
+					data-testid="ask-state"
+					className={cn(
+						"flex flex-wrap items-baseline gap-x-2",
+						reading.state === "open" ? undefined : cn("rounded-md border px-3 py-2", askStateStrip(reading.tone)),
+					)}
+				>
+					<span role="status">
+						<AskStateText state={state} />
+					</span>
 					{row.urgent && offered ? (
-						<span className="font-medium text-warning">{messageRuntime.t("relay.asks.card.urgent")}</span>
+						<span className="text-meta font-medium text-warning">{messageRuntime.t("relay.asks.card.urgent")}</span>
 					) : null}
-				</span>
+				</div>
 			)}
 			{terminal ? null : lead}
 
@@ -1019,36 +1185,48 @@ export function AskCard({
 				<p className="text-body-sm text-danger">
 					{gone ? error : messageRuntime.t("relay.asks.card.gone")}
 				</p>
-			) : lapsed ? (
+			) : offered || kept ? (
 				<>
-					{/* READ-ONLY: the question the agent asked, so the reader knows what
-					    lapsed, and nothing to answer it with. Dismiss is the only op, in the
-					    pinned bar. A
-					    lapsed row is always `timed_out` (`isLapsed`; the index readers
-					    re-derive a stale `open` past its deadline), so the Dismiss gate and
-					    the queue's own rule are the same statement. It stays apart from any
-					    Decline: declining ANSWERS the agent, dismissing answers nobody and
-					    buys no turn (the agent is told on its next run — §14). */}
-					{questions.map((question, index) => (
-						<span
-							key={String(question.id ?? index)}
-							className="flex items-baseline gap-2 text-body-sm text-ink-muted"
-						>
-							{questions.length > 1 ? (
-								<span className="shrink-0 font-mono text-mono-sm text-ink-dim">
-									{index + 1}/{questions.length}
-								</span>
+					{/* The ask is over but the reader's own words are not lost: say so, once
+					    (spec §5). A late card that already holds a draft says it too; one
+					    without says what a late send will do. */}
+					{late || kept ? (
+						<div className="flex flex-col gap-1">
+							{hasDraft ? (
+								<p data-testid="ask-kept" className="text-body-sm text-ink">
+									{messageRuntime.t("relay.asks.card.kept_note")}
+								</p>
 							) : null}
-							<QuestionText text={question.question} />
-						</span>
-					))}
-				</>
-			) : offered ? (
-				<>
-					{open_questions.map((question, index) => {
+							{late ? (
+								<p data-testid="ask-late-note" className="text-body-sm text-ink-muted">
+									{messageRuntime.t("relay.asks.card.late_note")}
+								</p>
+							) : null}
+						</div>
+					) : null}
+					{fieldQuestions.map((question, index) => {
 						const id = String(question.id);
+						if (folded.has(id)) {
+							return (
+								<AnswerChip
+									key={id}
+									question={question}
+									number={questions.indexOf(question) + 1}
+									answer={chipAnswer({ question, cell: draft.answers[id] ?? [], skipped: skipped.has(id) })}
+									onPress={() => {
+										setEditing(id);
+										refocus.current = id;
+									}}
+								/>
+							);
+						}
 						return (
-							<div key={id} className="flex flex-col gap-1.5">
+							<div
+								key={id}
+								data-question-id={id}
+								onFocusCapture={() => setEditing(id)}
+								className="flex flex-col gap-1.5"
+							>
 								<span className="flex items-baseline gap-2 text-body font-medium">
 									{questions.length > 1 ? (
 										<span className="shrink-0 font-mono text-mono-sm text-ink-dim">
@@ -1063,7 +1241,7 @@ export function AskCard({
 								<QuestionField
 									question={question}
 									value={draft.answers[id] ?? []}
-									disabled={busy !== "" || skipped.has(id)}
+									disabled={readOnly || busy !== "" || skipped.has(id)}
 									onChange={(next) =>
 										patchDraft((current) => ({
 											answers: { ...current.answers, [id]: next },
@@ -1077,8 +1255,9 @@ export function AskCard({
 								    sits 8 px under the send button). It is the ONLY way to say
 								    "no answer to this question", so it is a control, and it now
 								    wears the card family's quiet control shape. */}
-								{questions.length > 1 ||
-								(Array.isArray(question.options) && question.options.length === 0) ? (
+								{!readOnly &&
+								(questions.length > 1 ||
+									(Array.isArray(question.options) && question.options.length === 0)) ? (
 									<button
 										type="button"
 										disabled={busy !== ""}
@@ -1107,7 +1286,7 @@ export function AskCard({
 					    disabled send, with nothing saying why. The queue is right (a draft
 					    elsewhere is not this card's to submit); the card just has to say
 					    so instead of inviting a tap that cannot land. */}
-					{open_questions.length === 0 ? (
+					{!readOnly && open_questions.length === 0 ? (
 						<p className="text-body-sm text-ink-muted">
 							{messageRuntime.t("relay.asks.card.nothing_left")}
 						</p>
@@ -1204,8 +1383,9 @@ export function AskCard({
 	   of the question, so a long question can scroll without taking the buttons
 	   with it. Absent on a terminal card (its sentence is the whole state), a
 	   settled receipt (nothing to do) and an `expired` one. */
-	const keyboardUp = useKeyboardUp();
-	const hasBar = !terminal && (offered || (lapsed && dismissible));
+	/* Send and the ⋯ menu are the bar for a card that can still send (waiting or late);
+	   a kept card holds only Copy my answer. */
+	const hasBar = !terminal && (offered || (kept && copyable !== ""));
 	const unfilled = open_questions.filter((question) => !filled(String(question.id)));
 	/* WHY SEND IS GREY, said in words (the native panel's rule): a disabled button
 	   alone gives the reader no reason. Only while the form is incomplete and
@@ -1223,31 +1403,65 @@ export function AskCard({
 					? messageRuntime.t("relay.asks.card.progress_pick_or_type")
 					: messageRuntime.t("relay.asks.card.progress_type")
 			: null;
-	const bar = !hasBar ? null : lapsed ? (
-		/* A LAPSED ASK'S ONLY OP, with no reason asked: the agent already walked past
-		   its deadline, so nothing turns on the operator naming one. It stays apart
-		   from any Decline: declining ANSWERS the agent, dismissing answers nobody and
-		   buys no turn (the agent is told on its next run — §14). */
-		<div className="flex flex-col gap-2" data-testid="ask-bar">
-			<button
-				type="button"
-				disabled={busy !== ""}
-				aria-busy={busy === "dismiss" || undefined}
-				onClick={() => dismiss()}
-				className="flex min-h-11 w-full items-center justify-center rounded-sm px-3 text-body-sm text-ink-muted active:bg-surface disabled:opacity-50"
-			>
-				{/* The label IS the width, so it stays put while the dismissal is in
-				    flight: it dims (`disabled`) and says it is busy, and never collapses
-				    to a bare glyph under the thumb (design round 1, D1).
-
-				    NO COLD LINE, AND NO COLD CLOCK (fork A, 2026-10-16): a dismissal takes
-				    the no-boot door on every surface, one append against the log, so
-				    "dismiss — send no reply" is the WHOLE truth, warm or cold. */}
-				{messageRuntime.t("relay.asks.card.dismiss")}
-			</button>
-			{error && errorOp === "dismiss" ? <p className="text-body-sm text-danger">{error}</p> : null}
-		</div>
-	) : (
+	const label = sendLabel({ mode, total: open_questions.length, unfilled: unfilled.length });
+	const sendWords =
+		label.key === "send_more"
+			? messageRuntime.t("relay.asks.card.send_more", { count: label.count })
+			: label.key === "send_late"
+				? messageRuntime.t("relay.asks.card.send_late")
+				: label.key === "send_answers"
+					? messageRuntime.t("relay.asks.card.send_answers")
+					: messageRuntime.t("relay.asks.card.send_answer");
+	const skippable = skippableQuestion({
+		questions,
+		editing,
+		filled: (question) => filled(String(question.id)),
+		skipped: (question) => skipped.has(String(question.id)),
+	});
+	/* ⋯ is for a WAITING ask: a timed-out one keeps only its quiet Dismiss (nobody is
+	   waiting to be told a decline). */
+	const menuItems = late || !offered ? 0 : 2 + (skippable === null ? 0 : 1);
+	const firstItem = useRef<HTMLButtonElement>(null);
+	useEffect(() => {
+		if (menuOpen) firstItem.current?.focus();
+	}, [menuOpen]);
+	/* The menu closes on a press anywhere else and on Escape (focus back on ⋯). */
+	useEffect(() => {
+		if (!menuOpen) return;
+		const away = (event: PointerEvent) => {
+			const target = event.target as Node | null;
+			if (!target) return;
+			if (menuButton.current?.contains(target)) return;
+			if ((target as HTMLElement).closest?.('[data-testid="ask-menu"]')) return;
+			setMenuOpen(false);
+		};
+		document.addEventListener("pointerdown", away);
+		return () => document.removeEventListener("pointerdown", away);
+	}, [menuOpen]);
+	useEffect(() => {
+		const id = refocus.current;
+		if (id === null) return;
+		refocus.current = null;
+		card.current
+			?.querySelector<HTMLElement>(`[data-question-id="${id}"] input, [data-question-id="${id}"] [role="radio"], [data-question-id="${id}"] [role="checkbox"]`)
+			?.focus();
+	});
+	const copyMine = async () => {
+		try {
+			await navigator.clipboard.writeText(copyable);
+			setCopied(true);
+			window.setTimeout(() => setCopied(false), 2000);
+		} catch {
+			/* A refused clipboard leaves the draft on screen, which is still readable. */
+		}
+	};
+	const refusalLine =
+		refusal === null || refusal.kind === "state"
+			? null
+			: refusal.kind === "offline"
+				? askStateWords(refusal.reading, "open", messageRuntime.t)
+				: messageRuntime.t("relay.asks.card.refused_open");
+	const bar = !hasBar ? null : (
 		<div className="flex flex-col gap-2" data-testid="ask-bar">
 			{closing ? (
 				/* THE REASONS REPLACE THE ANSWERING PAIR while they are up (ask-panel
@@ -1302,6 +1516,7 @@ export function AskCard({
 							setDismissRefused(false);
 							setError("");
 							setErrorOp("");
+							setRefusal(null);
 						}}
 						className="flex min-h-11 items-center self-center rounded-sm px-2 text-body-sm text-ink-dim active:bg-surface disabled:opacity-50"
 					>
@@ -1314,96 +1529,162 @@ export function AskCard({
 					    answer is an engage plus a dial plus an ack in ONE call — ~30 s
 					    measured, against the 1–3 s a warm answer pays — and until this line
 					    existed the whole in-flight affordance was a bare `…`. NOT FOR A
-					    DISMISSAL (agent review round 1, M1): the engine takes the no-boot
-					    door on every surface, so the ~30 s bring-up belongs to the ANSWER and
-					    DECLINE below, which really do engage. The gate is the op, not the row:
-					    `cold` says what an answer would cost. */}
+					    DISMISSAL (agent review round 1, M1): the engine takes the no-boot door
+					    on every surface, so the ~30 s bring-up belongs to the ANSWER and
+					    DECLINE, which really do engage. The gate is the op, not the row. */}
 					{busy !== "" && busy !== "dismiss" && cold ? (
-						<p className="text-body-sm text-ink-muted">
-							{messageRuntime.t("relay.asks.card.cold_wait")}
+						<p className="text-body-sm text-ink-muted">{messageRuntime.t("relay.asks.card.cold_wait")}</p>
+					) : null}
+					{/* A REFUSAL SITS WITH THE CONTROLS IT ANSWERS and is said by what is true
+					    NOW (see `run`): a nameable state is the strip's job, so only "not sent"
+					    and an unnameable refusal draw a line here. */}
+					{refusalLine !== null && errorOp !== "dismiss" ? (
+						<p role="status" data-testid="ask-refused" className="text-body-sm text-danger">
+							{refusalLine}
 						</p>
 					) : null}
-					{/* THE REFUSAL SITS WITH THE CONTROLS IT ANSWERS (design round 1, D4/D5): a
-					    dismiss refusal renders beside the reasons instead, above. */}
-					{error && errorOp !== "dismiss" ? (
-						<p className="text-body-sm text-danger">
-							{error}
-						</p>
-					) : null}
-					{/* EQUAL HEIGHT, SIDE BY SIDE; STACKED when the labels would not fit. A
-					    wrapping row of `flex-1 basis-0 min-w-fit` buttons is both at once
-					    with no measuring: while both labels fit on one line they share the
-					    row and stretch to one height, and when their no-wrap widths no longer
-					    fit (a 320 px phone, a long locale, a larger root font size, since the
-					    widths are rem-based) the row wraps and each takes a full row. Side by
-					    side at large text, "Send answer" wrapped to two lines beside a
-					    one-line Decline and the bar took a third of the sheet. The label
-					    STAYS put while in flight: the button dims and says it is busy. */}
-					<div className="flex flex-wrap gap-2">
-						<button
-							type="button"
-							disabled={busy !== "" || !complete}
-							aria-busy={busy === "respond" || undefined}
-							onClick={respond}
-							className={cn(
-								"flex min-h-11 min-w-fit flex-1 basis-0 items-center justify-center rounded-sm px-4 text-body-sm font-medium whitespace-nowrap",
-								/* GREY AT REST, DIMMED IN FLIGHT: a disabled Send is a sunken fill with
-								   muted ink (4.51:1 at worst across the 31 themes), not a half-faded
-								   accent that reads as live-but-pale. In flight it keeps the accent
-								   and dims, so the pressed label still says what was chosen. */
-								busy === "respond"
-									? "bg-accent text-on-accent opacity-50"
-									: "bg-accent text-on-accent active:bg-accent-active disabled:bg-sunken disabled:text-ink-muted",
-							)}
+					{menuOpen && menuItems > 0 ? (
+						<div
+							role="menu"
+							data-testid="ask-menu"
+							aria-label={messageRuntime.t("relay.asks.card.more_actions")}
+							onKeyDown={(event) => {
+								if (event.key !== "Escape") return;
+								event.stopPropagation();
+								setMenuOpen(false);
+								menuButton.current?.focus();
+							}}
+							className="flex flex-col overflow-hidden rounded-md border border-hairline bg-elevated"
 						>
-							{open_questions.length > 1
-								? messageRuntime.t("relay.asks.card.send_answers")
-								: messageRuntime.t("relay.asks.card.send_answer")}
-						</button>
-						<button
-							type="button"
-							disabled={busy !== ""}
-							aria-busy={busy === "decline" || undefined}
-							onClick={decline}
-							className="flex min-h-11 min-w-fit flex-1 basis-0 items-center justify-center rounded-sm border border-danger-border bg-danger-wash px-3 text-body-sm whitespace-nowrap text-danger active:bg-danger-wash disabled:opacity-50"
-						>
-							{messageRuntime.t("relay.asks.card.decline")}
-						</button>
-					</div>
-					{/* WHY SEND IS GREY and the quiet way out share ONE row, so the bar stays
-					    compact. `Dismiss…` is a text link, not a button: dismissing answers
-					    nobody and buys no turn, so it must not compete with Send and Decline
-					    (R5, §15's amended D6; it asks WHY first, hence the ellipsis). It
-					    steps aside while the on-screen keyboard is up, which is when the
-					    question needs the room. */}
-					{progressLine || (reason_needed && !keyboardUp) ? (
-						<div className="flex flex-wrap items-center gap-x-3">
-							{/* `flex-auto` sizes the sentence to its own one-line width, so the
-							    link shares its row when both fit and wraps onto a row of its
-							    own, start-aligned, when the sentence would need two lines (a
-							    narrow phone or large text), never truncating either. */}
-							<p className="min-w-0 flex-auto text-start text-meta text-ink-dim">{progressLine}</p>
-							{reason_needed && !keyboardUp ? (
+							<button
+								ref={firstItem}
+								type="button"
+								role="menuitem"
+								disabled={busy !== ""}
+								onClick={() => {
+									setMenuOpen(false);
+									void decline();
+								}}
+								className="flex min-h-11 items-center px-3 text-start text-body-sm text-danger active:bg-surface disabled:opacity-50"
+							>
+								{messageRuntime.t("relay.asks.card.decline")}
+							</button>
+							{reason_needed ? (
 								<button
-									ref={dismissLink}
 									type="button"
+									role="menuitem"
 									disabled={busy !== "" || dismissRefused}
-									onClick={() => setClosing(true)}
-									className="flex min-h-11 shrink-0 items-center rounded-sm ps-0 pe-1 text-meta text-ink-muted active:bg-surface disabled:opacity-50"
+									onClick={() => {
+										setMenuOpen(false);
+										setClosing(true);
+									}}
+									className="flex min-h-11 items-center px-3 text-start text-body-sm text-ink active:bg-surface disabled:opacity-50"
 								>
 									{messageRuntime.t("relay.ask.dismiss.open")}
 								</button>
 							) : null}
+							{skippable === null ? null : (
+								<button
+									type="button"
+									role="menuitem"
+									disabled={busy !== ""}
+									onClick={() => {
+										setMenuOpen(false);
+										const id = String(skippable.id);
+										patchDraft((current) => ({
+											skipped: current.skipped.includes(id) ? current.skipped : [...current.skipped, id],
+										}));
+									}}
+									className="flex min-h-11 flex-col items-start justify-center px-3 text-start active:bg-surface disabled:opacity-50"
+								>
+									<span className="text-body-sm text-ink">{messageRuntime.t("relay.asks.card.skip")}</span>
+									{questions.length > 1 ? (
+										<span className="text-meta text-ink-dim">
+											{messageRuntime.t("relay.asks.pending.question_of", {
+												index: questions.indexOf(skippable) + 1,
+												total: questions.length,
+											})}
+										</span>
+									) : null}
+								</button>
+							)}
 						</div>
+					) : null}
+					{/* THE SEND BAR (spec §4): Send and ⋯ in ONE row, always: the same row with
+					    the keyboard up or down, so Decline and Dismiss… never vanish behind it.
+					    Send's own words say why it is grey. A timed-out ask reads Send late. */}
+					{offered ? (
+						<div className="flex gap-2">
+							<button
+								type="button"
+								disabled={busy !== "" || !complete}
+								aria-busy={busy === "respond" || undefined}
+								onClick={respond}
+								data-testid="ask-send"
+								className={cn(
+									"flex min-h-11 min-w-0 flex-1 items-center justify-center rounded-sm px-4 text-body-sm font-medium",
+									/* GREY AT REST, DIMMED IN FLIGHT: a disabled Send is a sunken fill with
+									   muted ink (4.51:1 at worst across the 31 themes), not a half-faded
+									   accent. In flight it keeps the accent and dims, so the pressed label
+									   still says what was chosen. */
+									busy === "respond"
+										? "bg-accent text-on-accent opacity-50"
+										: "bg-accent text-on-accent active:bg-accent-active disabled:bg-sunken disabled:text-ink-muted",
+								)}
+							>
+								{sendWords}
+							</button>
+							{menuItems > 0 ? (
+								<button
+									ref={menuButton}
+									type="button"
+									aria-haspopup="menu"
+									aria-expanded={menuOpen}
+									aria-label={messageRuntime.t("relay.asks.card.more_actions")}
+									disabled={busy !== ""}
+									onClick={() => setMenuOpen((open) => !open)}
+									className="flex size-[44px] shrink-0 items-center justify-center rounded-sm border border-control text-ink-muted active:bg-surface disabled:opacity-50"
+								>
+									<span aria-hidden className="text-body font-medium leading-none">
+										⋯
+									</span>
+								</button>
+							) : null}
+						</div>
+					) : null}
+					{progressLine ? <p className="text-start text-meta text-ink-dim">{progressLine}</p> : null}
+					{/* The ask is over but the reader's words are kept (or a late card holds
+					    some): Copy my answer, so nothing typed is lost. */}
+					{copyable !== "" && (kept || late) ? (
+						<button
+							type="button"
+							onClick={() => void copyMine()}
+							className="flex min-h-11 w-full items-center justify-center rounded-sm border border-control px-3 text-body-sm text-ink active:bg-surface"
+						>
+							{copied ? messageRuntime.t("relay.asks.card.answer_copied") : messageRuntime.t("relay.asks.card.copy_answer")}
+						</button>
+					) : null}
+					{/* A LAPSED ask goes at once (no reason asked): the agent already walked past
+					    it, so nothing turns on the operator naming one. A quiet button, never
+					    beside Send's weight; not the answer's gate, only the in-flight guard. */}
+					{late && dismissible ? (
+						<button
+							type="button"
+							disabled={busy !== ""}
+							aria-busy={busy === "dismiss" || undefined}
+							onClick={() => dismiss()}
+							className="flex min-h-11 w-full items-center justify-center rounded-sm px-3 text-body-sm text-ink-muted active:bg-surface disabled:opacity-50"
+						>
+							{messageRuntime.t("relay.asks.card.dismiss")}
+						</button>
 					) : null}
 				</>
 			)}
 			{/* THE REFUSAL SITS WITH THE CONTROL THAT PRODUCED IT (design round 1, D5): a
-			    relay or bridge ask refuses the dismissal in the queue's own words, and
-			    that sentence belongs beside the reason the operator pressed. */}
-			{error && errorOp === "dismiss" ? (
-				<p className="text-body-sm text-danger">
-					{error}
+			    refused dismissal is said beside the reason the operator pressed. */}
+			{refusalLine !== null && errorOp === "dismiss" ? (
+				<p role="status" data-testid="ask-refused" className="text-body-sm text-danger">
+					{refusalLine}
 				</p>
 			) : null}
 		</div>

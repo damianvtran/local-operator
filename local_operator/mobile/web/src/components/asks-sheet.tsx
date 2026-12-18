@@ -52,7 +52,7 @@ import { contentDir } from "../lib/content-direction";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { getAsks } from "../api";
-import { AskCard, askStateOf, askToneClass } from "./ask-card";
+import { AskCard, AskStateText, askStateOf } from "./ask-card";
 import { AskIdFoot } from "./ask-id";
 import { Chevron } from "./ui/disclosure";
 import { Segmented } from "./ui/segmented";
@@ -221,7 +221,7 @@ export function AsksSheet({
 	const arrivedRef = useRef<string[]>([]);
 	const misses = useRef(new Map<string, number>());
 	const retryTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-	const loadRef = useRef<() => Promise<void>>(async () => {});
+	const loadRef = useRef<() => Promise<unknown>>(async () => {});
 
 	const load = useCallback(async () => {
 		/* THE READ IS BOUNDED (U6). `AbortSignal.timeout` is the platform's own
@@ -234,7 +234,8 @@ export function AsksSheet({
 				: undefined;
 		try {
 			const answer = await getAsks(signal);
-			setRows(Array.isArray(answer.asks) ? answer.asks : []);
+			const list = Array.isArray(answer.asks) ? answer.asks : [];
+			setRows(list);
 			/* A CUE'S ASK THAT TWO READS IN A ROW DO NOT LIST IS A GHOST (withdrawn before
 			   it was ever shown): acknowledge it, or the strip and the caught-up close
 			   would wait on a Show that has nothing to show. One retry, because the cue can
@@ -260,16 +261,18 @@ export function AsksSheet({
 			/* The transcript's chips read the same list for the one state no live
 			   frame and no receipt can name (a withdrawn ask). */
 			rememberAskChipSettled(answer.asks);
+			return list;
 		} catch (failure) {
 			if (failure instanceof DOMException && failure.name === "TimeoutError") {
 				setError(messageRuntime.t("relay.asks.error.read_timeout"));
-				return;
+				return null;
 			}
 			/* The daemon's sentence, or the plainest honest line when it gave
 			   none — the projects sheet's rule, which exists because `request`
 			   falls back to the bare status ("503" explains nothing) and a
 			   fetch-level failure arrives as the browser's own TypeError. */
 			setError(failureText(failure));
+			return null;
 		} finally {
 			setLoaded(true);
 			setReadNow(true);
@@ -357,7 +360,14 @@ export function AsksSheet({
 	   outstanding, so the re-read's own answer (`answered`, `late`) takes over. */
 	const [settledIds, setSettledIds] = useState<ReadonlySet<string>>(() => new Set());
 	const shownRows = useMemo(
-		() => rows.filter((row) => !(settledIds.has(row.ask_id) && isOutstanding(String(row.status || "open")))),
+		() =>
+			rows.flatMap((row) => {
+				if (!(settledIds.has(row.ask_id) && isOutstanding(String(row.status || "open")))) return [row];
+				/* A LATE ANSWER STAYS ON SCREEN: a timed-out ask this sheet has just answered
+				   reads `late` at once (the re-read that says so is a beat behind), so the card
+				   the reader is on does not vanish and does not offer Send late twice. */
+				return String(row.status) === "timed_out" ? [{ ...row, status: "late" } as PendingAsk] : [];
+			}),
 		[rows, settledIds],
 	);
 	/* THE HEAD FIRST, then the wire's own order (`orderedForDisplay`) for the bands
@@ -530,11 +540,9 @@ export function AsksSheet({
 	   not `durable` alone, which would silence the strip on a live conversation that
 	   answers fine (design round 3, D7).
 
-	   NOT LAPSED, because a lapsed card offers no answer (`isLapsed`), so "answering
-	   will bring it up" would promise a tap the card does not have. */
+	   A LAPSED card offers a late answer now (2026-12-17), so the wait holds for it too. */
 	const waitsFor = (row: PendingAsk) =>
 		isAnswerable(String(row.status || "open")) &&
-		!isLapsed(row) &&
 		!isDeadConversation(row) &&
 		(ended || row.runtime_live === false);
 	/* WHAT SITS UNDER THE STATE LINE of the open card: the conversation's name
@@ -596,7 +604,10 @@ export function AsksSheet({
 	   only once the queue is KNOWN: while the read is in flight, or when it failed
 	   (`readOk`), the bare noun stays. */
 	const heading = askSheetTitle(shownRows);
-	const title = !readOk
+	/* A TIMED-OUT CARD IN FRONT KEEPS THE NEUTRAL "Questions": a late answer is still
+	   possible there, so "All caught up" above a Send late would contradict it. */
+	const lateCardOpen = view === "step" && openRow !== null && String(openRow.status) === "timed_out";
+	const title = !readOk || lateCardOpen
 		? messageRuntime.t("relay.asks.sheet.title_plain")
 		: heading.key === "waiting"
 			? messageRuntime.t("relay.asks.sheet.title_waiting", { count: heading.count })
@@ -661,7 +672,9 @@ export function AsksSheet({
 	const afterLine =
 		after === null
 			? null
-			: declinedInSitting.current
+			: after.phase === "next" && after.by !== undefined
+				? messageRuntime.t(after.by === "declined" ? "relay.asks.queue.declined_next" : "relay.asks.queue.dismissed_next", { id: after.next })
+				: declinedInSitting.current
 				? messageRuntime.t("relay.asks.queue.done")
 				: after.phase === "done"
 					? messageRuntime.t("relay.asks.queue.sent", { done: String(after.done), total: String(after.done) })
@@ -754,7 +767,21 @@ export function AsksSheet({
 			doneCount.current += 1;
 			const facts = { rows: shownRows, settledId: row.ask_id, done: doneCount.current };
 			if (kind === "respond") setAfter(afterSent(facts));
-			else moveOn(afterAdvance(facts), false);
+			else {
+				/* A decline or a dismissal moves on at once; where there IS a next ask the
+				   line says what was done and where the reader went ("Declined · Next: a-9a2c"). */
+				const verdict = afterAdvance(facts);
+				moveOn(
+					verdict.phase === "next" ? { ...verdict, by: kind === "decline" ? "declined" : "dismissed" } : verdict,
+					verdict.phase === "next",
+				);
+			}
+		} else if (kind === "respond") {
+			/* A LATE ANSWER (a timed-out ask): it was never in the walk, so it does not
+			   count or advance. The card stays, and the re-read turns its line into
+			   "Answered late — the agent was told" (the operator's ruling, 2026-12-17). */
+			setView("step");
+			setChoice(row.ask_id);
 		} else {
 			/* A LAPSED ask's Dismiss (reached from the list): back to the list, where
 			   the rest of the queue is; it never joined the walk. */
@@ -764,6 +791,11 @@ export function AsksSheet({
 		}
 		void load();
 	};
+	/** After a REFUSED Send / Decline / Dismiss: re-read, and hand the card the ask as it
+	    now stands (`null` when the read failed or the ask is gone), so the refusal is said
+	    by what is true now. */
+	const rereadAsk = async (askId: string): Promise<PendingAsk | null> =>
+		(await load())?.find((row) => row.ask_id === askId) ?? null;
 	const dismissed = (askId: string, reason: "moot" | "answered_in_chat" | undefined) =>
 		setReceipt({ askId, reason: reason ?? "lapsed" });
 
@@ -938,7 +970,7 @@ export function AsksSheet({
 	    the end. In the list a waiting or timed-out row takes the reader to its card
 	    (Step); a settled row expands in place into its receipt, under the line. */
 	const collapsedRow = (row: PendingAsk, inPlace: boolean) => {
-		const state = askStateOf(row, nowMs);
+		const state = askStateOf(row, nowMs, settledIds.has(row.ask_id));
 		const asked = questionStart(row);
 		const expanded = inPlace && openId === row.ask_id;
 		return (
@@ -977,7 +1009,7 @@ export function AsksSheet({
 								</span>
 							)}
 							<span className="text-start text-meta">
-								<span className={askToneClass(state.tone)}>{state.text}</span>
+								<AskStateText state={state} />
 								{row.urgent && !expanded ? (
 									<span className="font-medium text-warning"> {messageRuntime.t("relay.asks.card.urgent")}</span>
 								) : null}
@@ -997,6 +1029,8 @@ export function AsksSheet({
 						onSettled={(settledKind) => settled(row, settledKind)}
 						onDismissed={dismissed}
 						onBusyChange={setCardBusy}
+						answeredHere={settledIds.has(row.ask_id)}
+						rereadAsk={() => rereadAsk(row.ask_id)}
 					/>
 				) : null}
 			</div>
@@ -1193,6 +1227,8 @@ export function AsksSheet({
 								onSettled={(kind) => settled(openRow, kind)}
 								onDismissed={dismissed}
 								onBusyChange={setCardBusy}
+								answeredHere={settledIds.has(openRow.ask_id)}
+								rereadAsk={() => rereadAsk(openRow.ask_id)}
 							/>
 						</div>
 					) : null
