@@ -20,6 +20,7 @@ and this is the cheap half of the design's test matrix.
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -707,3 +708,374 @@ def test_member_repair_pull_records_synced_and_readiness_clears_the_refusal(
     assert after["ok"] is True and not after.get("code"), after
     assert "last accepted" in after["detail"]
     assert REF_VALUE not in json.dumps(after)
+
+
+# ---------------------------------------------------------------------------
+# Review round 2, R2-M1 / D6: with several networks the repair pulls a refused
+# PRESENT ref only when the refusal's network, the holder's placement and the
+# network the pull acts in are ONE network; otherwise it does not dial and says
+# so (``other_network``). The relay op is routed to a real ``pull_now``.
+# ---------------------------------------------------------------------------
+
+LOW = NETWORK  # "n_aaa…": the document ``PlacementDocument.resolve`` picks first
+HIGH = "n_" + "b" * 24
+OTHER_PEER = "d_" + "5" * 32
+
+
+class _DialRecordingServer(FakeServer):
+    """Records which owner each pull dials, so a wrong-owner pull cannot hide."""
+
+    def __init__(self, link: FakeLink) -> None:
+        super().__init__(link)
+        self.dialled: list[str] = []
+
+    def _ensure_link(self, device: str) -> FakeLink:
+        self.dialled.append(device)
+        return self.link
+
+    def _ensure_link_with_reason(self, device: str) -> tuple[FakeLink, str]:
+        self.dialled.append(device)
+        return self.link, ""
+
+
+def _network(root: Path, network_id: str, name: str) -> None:
+    record = _record()
+    record.network_id = network_id
+    record.name = name
+    record.members.append(
+        types.MemberRecord(
+            device_id=OTHER_PEER,
+            public_key=wire.b64u(b"c" * 32),
+            role="admin",
+            capabilities=sorted(types.capabilities_for_role("admin")),
+            added_via="invite",
+        )
+    )
+    store.save(record, root)
+
+
+def _share(
+    root: Path, network_id: str, key: str, *, owner: str = PEER, holder: bool = True
+) -> None:
+    with placement_mod.mutate(network_id, root=root, self_device=owner) as document:
+        document.declare(
+            key,
+            owner_device=owner,
+            owner_device_name="macbook" if owner == PEER else "desktop",
+            provider="secret",
+            kind="store-secret",
+            by=owner,
+        )
+        if holder:
+            document.grant(key, SELF, by=owner)
+
+
+def _verdict(
+    root: Path, network_id: str, key: str, state: str, *, at: float, owner: str = PEER
+) -> None:
+    import json
+
+    code = "" if state == "synced" else "revoked"
+    mcp_state.record(
+        network_id,
+        key,
+        state=state,
+        code=code,
+        owner_device=owner,
+        owner_name="macbook" if owner == PEER else "desktop",
+        root=root,
+    )
+    path = mcp_state.mcp_auth_path(network_id, root)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["entries"][key]["at"] = at
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _multi_root(
+    root: Path, monkeypatch: pytest.MonkeyPatch, *, high_name: str
+) -> tuple[str, dict[str, Any]]:
+    """Two networks: LOW is "home-net"; HIGH sorts before ("a-net") or after it."""
+    import json
+
+    from local_operator.network import identity as identity_mod
+    from local_operator.network.credentials.types import credential_key_for_secret
+    from local_operator.secrets import access
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+    monkeypatch.setattr(
+        identity_mod,
+        "load",
+        lambda *args, **kwargs: SimpleNamespace(device_id=SELF, name="laptop"),
+    )
+    _network(root, LOW, "home-net")
+    _network(root, HIGH, high_name)
+    assert [r.name for r in store.list_networks(root)][0] == min("home-net", high_name)
+    (root / "mcp.json").write_text(
+        json.dumps(
+            {"mcpServers": {"notes": {"command": "/bin/echo", "env": {"T": "${" + REF + "}"}}}}
+        ),
+        encoding="utf-8",
+    )
+    secret_store = access.open_store(root, create=True)
+    secret_store.initialize()
+    secret_store.set(REF, b"stale-local-copy")
+    # An unrelated key in BOTH networks: never touched by the repair.
+    _share(root, LOW, OTHER_KEY)
+    _share(root, HIGH, OTHER_KEY)
+    _verdict(root, LOW, OTHER_KEY, "synced", at=time.time() - 50)
+    _verdict(root, HIGH, OTHER_KEY, "revoked", at=time.time() - 50)
+    return credential_key_for_secret(REF), {
+        net: mcp_state.load(net, root)[OTHER_KEY] for net in (LOW, HIGH)
+    }
+
+
+def _readiness_row(root: Path) -> dict[str, Any]:
+    from local_operator.network import readiness
+    from tests.unit.network.test_readiness import _FakeViewer
+
+    (server,) = readiness.mcp_servers_fact(root, read_only=True)["servers"]
+    (row,) = readiness.mcp_credential_rows(
+        SimpleNamespace(device_id=SELF),
+        {"mcp": {"servers": [server]}},
+        viewer=_FakeViewer(),
+        peer_label="laptop",
+    )
+    return row
+
+
+def _run_repair(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[dict[str, Any], list[tuple[str, str]], list[str]]:
+    from local_operator.network import cli as net_cli
+    from local_operator.secrets.store import SecretStore
+
+    def no_value_read(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("the repair decision must not read a secret value")
+
+    link = FakeLink()
+    link.copy_value = {"name": REF, "value": REF_VALUE.encode().hex(), "description": ""}
+    server = _DialRecordingServer(link)
+    engine = sync.SyncEngine(
+        server,
+        root=root,
+        self_device=SELF,
+        self_device_name="laptop",
+        auth_store_factory=lambda: AuthStore(db_path=root / "auth.db", config_dir=root),
+    )
+    calls = _recording_relay(monkeypatch, answer=engine.pull_now)
+    monkeypatch.setattr(SecretStore, "get", no_value_read)
+    receipt = net_cli._member_repair_receipt(root, _servers())
+    return receipt, [call for call in calls if call[0] == "credential_sync_pull"], server.dialled
+
+
+def _assert_untouched(root: Path, before: dict[str, Any]) -> None:
+    for net, row in before.items():
+        assert mcp_state.load(net, root)[OTHER_KEY] == row
+
+
+HIGH_NAMES = pytest.mark.parametrize("high_name", ["a-net", "z-net"])
+
+
+@HIGH_NAMES
+@pytest.mark.parametrize("lister", ["self-owned", "not-held"])
+@pytest.mark.parametrize("holder_net", [LOW, HIGH], ids=["holder-low", "holder-high"])
+def test_shape_a_pulls_only_through_the_refusals_own_network(
+    high_name: str, lister: str, holder_net: str, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shape A: one network lists K (self-owned / not held), the other holds it
+    from PEER with a fresh refusal. RED on 46ccf6e for ``a-net``: zero pulls and a
+    silent ``pulled: []`` (placement checked in the lister network)."""
+    import json
+
+    key, before = _multi_root(root, monkeypatch, high_name=high_name)
+    lister_net = HIGH if holder_net == LOW else LOW
+    if lister == "self-owned":
+        _share(root, lister_net, key, owner=SELF, holder=False)
+    else:
+        _share(root, lister_net, key, holder=False)
+    _share(root, holder_net, key)
+    _verdict(root, holder_net, key, "revoked", at=time.time() - 30)
+    assert _readiness_row(root)["ok"] is False
+
+    receipt, pulls, dialled = _run_repair(root, monkeypatch)
+
+    if holder_net == LOW:
+        # BY CONSTRUCTION the pull resolves LOW (the lowest-id document with
+        # entries), the refusal's own network: one pull, from the refusing owner,
+        # recorded in THAT network, and readiness clears.
+        assert pulls == [("credential_sync_pull", key)]
+        assert dialled and set(dialled) == {PEER}
+        assert receipt["notes"]["pulled"] == [
+            {"key": key, "ok": True, "state": "synced", "code": ""}
+        ]
+        assert mcp_state.load(LOW, root)[key]["state"] == "synced"
+        assert mcp_state.load(LOW, root)[key]["owner_device"] == PEER
+        assert key not in mcp_state.load(HIGH, root)
+        assert _readiness_row(root)["ok"] is True
+    else:
+        # The pull would act in LOW, where K is not this device's share from
+        # PEER: no dial, an honest row, the refusal left as recorded.
+        assert pulls == [] and dialled == []
+        assert receipt["notes"]["pulled"] == [
+            {
+                "key": key,
+                "ok": False,
+                "state": "revoked",
+                "code": "other_network",
+                "network_id": HIGH,
+                "pull_network_id": LOW,
+            }
+        ]
+        assert mcp_state.load(HIGH, root)[key]["state"] == "revoked"
+        assert key not in mcp_state.load(LOW, root)
+        assert _readiness_row(root)["ok"] is False
+    _assert_untouched(root, before)
+    assert REF_VALUE not in json.dumps(receipt)
+
+
+@HIGH_NAMES
+@pytest.mark.parametrize("refused_net", [LOW, HIGH], ids=["refused-low", "refused-high"])
+def test_shape_b_both_networks_hold_the_key(
+    high_name: str, refused_net: str, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shape B: both networks hold K from PEER; the newer verdict is a refusal.
+    RED on 46ccf6e for ``refused-high``: the pull wrote ``synced`` into LOW and the
+    receipt said synced while the row stayed red."""
+    key, before = _multi_root(root, monkeypatch, high_name=high_name)
+    other_net = HIGH if refused_net == LOW else LOW
+    _share(root, LOW, key)
+    _share(root, HIGH, key)
+    _verdict(root, other_net, key, "synced", at=time.time() - 600)
+    _verdict(root, refused_net, key, "revoked", at=time.time() - 30)
+    assert _readiness_row(root)["ok"] is False
+    other_before = mcp_state.load(other_net, root)[key]
+
+    receipt, pulls, dialled = _run_repair(root, monkeypatch)
+
+    if refused_net == LOW:
+        assert pulls == [("credential_sync_pull", key)]
+        assert set(dialled) == {PEER}
+        assert mcp_state.load(LOW, root)[key]["state"] == "synced"
+        assert _readiness_row(root)["ok"] is True
+    else:
+        assert pulls == [] and dialled == []
+        (row,) = receipt["notes"]["pulled"]
+        assert row["code"] == "other_network" and row["ok"] is False
+        assert (row["network_id"], row["pull_network_id"]) == (HIGH, LOW)
+        assert mcp_state.load(HIGH, root)[key]["state"] == "revoked"
+        assert _readiness_row(root)["ok"] is False
+    # The network the refusal is NOT in is never rewritten.
+    assert mcp_state.load(other_net, root)[key] == other_before
+    _assert_untouched(root, before)
+
+
+@HIGH_NAMES
+@pytest.mark.parametrize("refused_net", [LOW, HIGH], ids=["refused-low", "refused-high"])
+def test_a_pull_never_dials_an_owner_other_than_the_one_that_refused(
+    high_name: str, refused_net: str, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Different owners per network: the refusing owner is the only one dialled,
+    and only through its own network. RED on 46ccf6e for ``refused-high``: the
+    pull dialled LOW's owner while HIGH's owner had refused."""
+    key, before = _multi_root(root, monkeypatch, high_name=high_name)
+    refusing = PEER if refused_net == LOW else OTHER_PEER
+    accepting = OTHER_PEER if refused_net == LOW else PEER
+    other_net = HIGH if refused_net == LOW else LOW
+    _share(root, refused_net, key, owner=refusing)
+    _share(root, other_net, key, owner=accepting)
+    _verdict(root, refused_net, key, "revoked", at=time.time() - 600, owner=refusing)
+    # Newer, but another owner's: does not clear the refusal (round-2 rule).
+    _verdict(root, other_net, key, "synced", at=time.time() - 5, owner=accepting)
+    assert _readiness_row(root)["ok"] is False
+
+    receipt, pulls, dialled = _run_repair(root, monkeypatch)
+
+    assert accepting not in dialled
+    if refused_net == LOW:
+        assert pulls == [("credential_sync_pull", key)] and set(dialled) == {refusing}
+        assert mcp_state.load(LOW, root)[key]["state"] == "synced"
+        assert mcp_state.load(LOW, root)[key]["owner_device"] == refusing
+        assert _readiness_row(root)["ok"] is True
+    else:
+        assert pulls == [] and dialled == []
+        assert receipt["notes"]["pulled"][0]["code"] == "other_network"
+        assert _readiness_row(root)["ok"] is False
+    _assert_untouched(root, before)
+
+
+@HIGH_NAMES
+def test_a_key_held_only_in_the_later_network_gets_an_honest_receipt(
+    high_name: str, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RED on 46ccf6e: one pull, the engine read LOW and answered the misleading
+    ``revoked/not_a_holder`` for a share this device does hold (in HIGH)."""
+    key, before = _multi_root(root, monkeypatch, high_name=high_name)
+    _share(root, HIGH, key)
+    _verdict(root, HIGH, key, "revoked", at=time.time() - 30)
+
+    receipt, pulls, dialled = _run_repair(root, monkeypatch)
+
+    assert pulls == [] and dialled == []
+    assert receipt["notes"]["pulled"] == [
+        {
+            "key": key,
+            "ok": False,
+            "state": "revoked",
+            "code": "other_network",
+            "network_id": HIGH,
+            "pull_network_id": LOW,
+        }
+    ]
+    _assert_untouched(root, before)
+
+
+def test_one_evidence_reader_serves_the_whole_repair(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2-n1: the network list is read once per repair, not once per ref; and a
+    second server naming the same refused ref does not pull it twice."""
+    import json
+
+    from local_operator.network import cli as net_cli
+    from local_operator.network import store as net_store
+
+    key = _ref_root(root, monkeypatch, present=True)
+    mcp_state.record(NETWORK, key, state="revoked", code="revoked", owner_device=PEER, root=root)
+    (root / "mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "notes": {"command": "/bin/echo", "env": {"T": "${" + REF + "}"}},
+                    "wiki": {"command": "/bin/echo", "env": {"W": "${" + REF + "}"}},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    calls: list[int] = []
+    real = net_store.list_networks
+
+    def counting(*args: Any, **kwargs: Any) -> Any:
+        import traceback
+
+        if any(frame.name == "networks" for frame in traceback.extract_stack()):
+            calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(net_store, "list_networks", counting)
+
+    def answer(credential_key: str) -> dict[str, Any]:
+        mcp_state.record(NETWORK, credential_key, state="synced", owner_device=PEER, root=root)
+        return {"ok": True, "state": "synced", "code": ""}
+
+    relay_calls = _recording_relay(monkeypatch, answer=answer)
+    servers = [{"name": name, "url": "", "refs": [{"id": REF}]} for name in ("notes", "wiki")]
+
+    receipt = net_cli._member_repair_receipt(root, servers)
+
+    assert [c for c in relay_calls if c[0] == "credential_sync_pull"] == [
+        ("credential_sync_pull", key)
+    ]
+    assert receipt["wiki"]["pulled"] == []
+    # One reader per call: the pull invalidates its evidence, not the list.
+    assert len(calls) == 1

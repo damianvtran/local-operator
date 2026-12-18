@@ -1269,6 +1269,11 @@ def _self_label(server: Any) -> str:
 #: The value-free fields of an ``mcp_state`` row a ref may carry to the viewer.
 #: A closed list rather than ``dict(row)``: the fact travels over the mesh, and a
 #: field added to the evidence document later must be a deliberate decision here.
+#: ENFORCED on the published ``refs[].evidence`` (``_server_refs``). The reading's
+#: ``network_id`` is deliberately NOT in it (review round 2, R2-m1): the fact is
+#: device-wide and answers every viewer in every network, so carrying it would
+#: disclose one network's id to peers of another. It stays local, for the member
+#: ``--repair`` that must pull through the refusal's own network.
 _REF_EVIDENCE_FIELDS = ("state", "code", "owner_device", "owner_name", "at")
 _REF_EVIDENCE_TEXT_FIELDS = ("state", "code", "owner_device", "owner_name")
 
@@ -1352,6 +1357,16 @@ class _RefEvidenceReader:
             self._by_ref[ref_id] = _ref_evidence(self, ref_id)
         return self._by_ref[ref_id]
 
+    def forget(self) -> None:
+        """Drop the cached evidence (not the network list) after a write.
+
+        The member repair pulls, which rewrites ``mcp_state``; a second server
+        referencing the same secret must then read the new row, not the cached
+        refusal, or it would pull the same key twice.
+        """
+        self.by_network.clear()
+        self._by_ref.clear()
+
 
 def _ref_evidence(reader: _RefEvidenceReader, ref_id: str) -> dict[str, Any] | None:
     """The durable sync outcome THIS device recorded for a shared secret ``ref_id``.
@@ -1376,10 +1391,10 @@ def _ref_evidence(reader: _RefEvidenceReader, ref_id: str) -> dict[str, Any] | N
     from one device-wide store whatever the network, so a refusal recorded in ANY
     network where this device holds the share describes the value the server
     uses. First-network-wins let a network where this device is not a holder (or
-    has no evidence) hide a fresh refusal recorded in another. Selection: any
-    refusal wins (the most recent), else the most recent ``synced``, else the
-    most recent other reading (``held``/owner-absent — never a verdict, carried
-    only for ``--json``). ``network_id`` is attached, additively, to say which.
+    has no evidence) hide a fresh refusal recorded in another. Selection is
+    :func:`_select_ref_reading`. ``network_id`` is attached to say which network
+    the reading came from — for LOCAL use only (the repair); ``_server_refs``
+    strips it before the fact is published (R2-m1).
     """
     try:
         from local_operator.network.credentials import mcp_state
@@ -1425,24 +1440,79 @@ def _ref_evidence(reader: _RefEvidenceReader, ref_id: str) -> dict[str, Any] | N
             continue
         evidence["network_id"] = network_id
         readings.append(evidence)
+    return _select_ref_reading(readings)
+
+
+def _select_ref_reading(readings: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The one reading that speaks for a ref across every network (review round 2).
+
+    WHY PER OWNER (manager-approved refinement of R1-M2's "refusal wins"): the
+    store is device-wide, so the SAME owner accepting the same key later really
+    does supersede its own earlier refusal, whichever network either was recorded
+    in — otherwise a 30-day-old refusal frozen in one network outranked a sync
+    5 s ago in another, and nothing could ever clear it. Two DIFFERENT owners are
+    two independent claims on one name, and one of them refusing still means the
+    value may be the wrong one, so across owners a refusal still wins.
+
+    The rule, order-independent by construction (no step depends on which
+    network was read first):
+
+    * group verdicts (a refusal or ``synced``) strictly by ``owner_device`` — the
+      id, never the display name, which is the peer's free text;
+    * within one owner the newest DATED verdict wins (undated sorts oldest; an
+      exact tie goes to the refusal, the closed direction);
+    * across owners any owner whose winner is a refusal makes the ref refused
+      (the newest such), else the newest ``synced``;
+    * with no verdict at all, the newest other reading (``held``/owner-absent),
+      which is carried only for ``--json`` and never displaces a verdict.
+
+    Ties on the stamp break on ``network_id`` so the repair's network choice is
+    deterministic too.
+    """
     if not readings:
         return None
-    refused = [row for row in readings if ref_evidence_refused(row)]
-    if refused:
-        return max(refused, key=_evidence_at)
-    synced = [row for row in readings if row.get("state") == "synced"]
-    return max(synced or readings, key=_evidence_at)
+
+    def order(row: dict[str, Any]) -> tuple[float, int, str]:
+        return (
+            _evidence_at(row),
+            1 if ref_evidence_refused(row) else 0,
+            str(row.get("network_id") or ""),
+        )
+
+    verdicts = [
+        row
+        for row in readings
+        if ref_evidence_refused(row) or _evidence_text(row, "state") == "synced"
+    ]
+    if not verdicts:
+        return max(readings, key=order)
+    by_owner: dict[str, list[dict[str, Any]]] = {}
+    for row in verdicts:
+        by_owner.setdefault(_evidence_text(row, "owner_device"), []).append(row)
+    winners = [max(rows, key=order) for rows in by_owner.values()]
+    refused = [row for row in winners if ref_evidence_refused(row)]
+    return max(refused or winners, key=order)
 
 
-def latest_ref_evidence(root: Path, ref_id: str) -> dict[str, Any] | None:
+def latest_ref_evidence(
+    root: Path, ref_id: str, *, reader: _RefEvidenceReader | None = None
+) -> dict[str, Any] | None:
     """The evidence readiness would attach to ``ref_id`` on this device.
 
     For the member ``--repair``, which must re-pull a present ref readiness
     reports as refused (R1-M1) — the same guards and the same selection, so the
     remedy readiness prints acts on exactly the refs it is red for. A local file
-    read; no dial, no value read.
+    read; no dial, no value read. Unlike the published fact this keeps the
+    reading's ``network_id``: the repair pulls only through that network.
+    ``reader`` (from :func:`ref_evidence_reader`) shares one network list and
+    one ``mcp_state`` read across a whole repair call (R2-n1).
     """
-    return _RefEvidenceReader(root).evidence(ref_id)
+    return (reader if reader is not None else _RefEvidenceReader(root)).evidence(ref_id)
+
+
+def ref_evidence_reader(root: Path) -> _RefEvidenceReader:
+    """One per-call evidence reader, for a caller that asks about several refs."""
+    return _RefEvidenceReader(root)
 
 
 def _server_refs(
@@ -1495,7 +1565,11 @@ def _server_refs(
         }
         evidence = reader.evidence(ref_id)
         if evidence:
-            row["evidence"] = dict(evidence)
+            # The CLOSED list, not ``dict(evidence)``: the internal reading also
+            # carries ``network_id``, which must not travel (R2-m1).
+            row["evidence"] = {
+                field: evidence[field] for field in _REF_EVIDENCE_FIELDS if field in evidence
+            }
         rows.append(row)
     return rows
 
@@ -6068,6 +6142,15 @@ def _mcp_ref_evidence_row(
         dated = [seen for _r, _e, seen in chosen if seen["age_s"] is not None]
         return min(dated, key=lambda seen: seen["age_s"]) if dated else chosen[0][2]
 
+    def oldest(chosen: list[_RefReading]) -> dict[str, Any]:
+        # THE ACCEPTED GROUP IS ONLY AS CURRENT AS ITS OLDEST READING (review
+        # round 2, D5): "last accepted 1 min ago" over a ref last synced 3 h ago
+        # dropped that ref's "may be out of date" hedge. Any undated reading makes
+        # the whole group undated — its age is unknown, so the group's is too.
+        if any(seen["age_s"] is None for _r, _e, seen in chosen):
+            return next(seen for _r, _e, seen in chosen if seen["age_s"] is None)
+        return max((seen for _r, _e, seen in chosen), key=lambda seen: seen["age_s"])
+
     def ref_list(chosen: list[_RefReading]) -> str:
         return ", ".join(_bounded(ref_id, 120) for ref_id, _e, _s in chosen)
 
@@ -6119,7 +6202,7 @@ def _mcp_ref_evidence_row(
             observed=observed,
         )
     owner = owners(accepted)
-    seen = newest(accepted)
+    seen = oldest(accepted)
     shown = ref_list(accepted)
     if not seen["phrase"]:
         accepted_message = network_readiness.mcp_references_accepted_undated(

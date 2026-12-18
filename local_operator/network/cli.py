@@ -15597,6 +15597,10 @@ def _member_repair_receipt(
     # Read the merged documents back LOCALLY: the pull wrote files, and the CLI is
     # a different process from the relay that wrote them.
     entries: dict[str, tuple[str, Any]] = {}
+    # Per network as well as first-wins: a refused PRESENT ref must be checked
+    # against the placement of the network its refusal was recorded in, not
+    # whichever network lists the key first (review round 2, R2-M1).
+    entries_by_network: dict[str, dict[str, Any]] = {}
     try:
         from local_operator.network import identity as identity_mod
         from local_operator.network import store as network_store
@@ -15606,14 +15610,42 @@ def _member_repair_receipt(
             document = PlacementDocument.load(
                 record.network_id, root, self_device=str(record.self_device_id or "")
             )
+            entries_by_network[str(record.network_id)] = dict(document.entries)
             for key, entry in document.entries.items():
                 entries.setdefault(key, (record.network_id, entry))
         self_device = str(getattr(identity, "device_id", "") or "")
     except Exception:  # noqa: BLE001 — no placement means "nothing to pull"
         self_device = ""
 
-    def _held_by_peer(key: str) -> tuple[str, Any] | None:
-        found = entries.get(key)
+    # THE NETWORK A PULL WILL ACT IN. ``credential_sync_pull`` carries only the
+    # key, and the relay's ``SyncEngine.pull_now`` (like the old-relay fallback's
+    # ``placement_for_store``) resolves ONE document with
+    # ``PlacementDocument.resolve`` and no network id — so this same call, on the
+    # same files, names the network (and so the owner) the pull dials and records
+    # into. Reused rather than re-derived so the two cannot drift.
+    pull_network = ""
+    try:
+        resolved = PlacementDocument.resolve(root, self_device=self_device)
+        pull_network = str(getattr(resolved, "network_id", "") or "") if resolved else ""
+    except Exception:  # noqa: BLE001 — unreadable placement: no refused-ref pull
+        pull_network = ""
+
+    # ONE evidence reader for the whole call (R2-n1): one network list, one
+    # ``mcp_state`` read per network, however many refs and servers.
+    evidence_reader: Any = None
+    try:
+        from local_operator.network.readiness import ref_evidence_reader
+
+        evidence_reader = ref_evidence_reader(root)
+    except Exception:  # noqa: BLE001 — no reader is no refusal to retry
+        evidence_reader = None
+
+    def _held_by_peer(key: str, network_id: str | None = None) -> tuple[str, Any] | None:
+        if network_id is None:
+            found = entries.get(key)
+        else:
+            scoped = entries_by_network.get(network_id, {}).get(key)
+            found = (network_id, scoped) if scoped is not None else None
         if found is None:
             return None
         _network_id, entry = found
@@ -15627,19 +15659,23 @@ def _member_repair_receipt(
             return None
         return found
 
-    def _ref_refused_here(ref_id: str) -> bool:
+    def _ref_refused_here(ref_id: str) -> dict[str, Any] | None:
         # The readiness reading, not a second one: same guards (placement entry,
         # this device a holder, a peer owner, evidence naming that owner), same
-        # every-network selection and the same refusal predicate.
+        # every-network selection and the same refusal predicate. Answers the
+        # refusal reading itself (with its LOCAL ``network_id``), or ``None``.
+        if evidence_reader is None:
+            return None
         from local_operator.network.readiness import (
             latest_ref_evidence,
             ref_evidence_refused,
         )
 
         try:
-            return ref_evidence_refused(latest_ref_evidence(root, ref_id))
+            evidence = latest_ref_evidence(root, ref_id, reader=evidence_reader)
         except Exception:  # noqa: BLE001 — unreadable evidence is no refusal to retry
-            return False
+            return None
+        return dict(evidence) if evidence and ref_evidence_refused(evidence) else None
 
     for server in servers:
         name = str(server.get("name") or "")
@@ -15671,10 +15707,42 @@ def _member_repair_receipt(
                 continue
             present = credential_source(ref_id, root) == "encrypted"
             key = credential_key_for_secret(ref_id)
-            if _held_by_peer(key) is None:
+            if present:
+                refusal = _ref_refused_here(ref_id)
+                if refusal is None:
+                    continue
+                # ONE NETWORK OR NO PULL (review round 2, R2-M1 / D6). The refusal
+                # was recorded in ``refused_in``; the pull acts in ``pull_network``
+                # (its owner, its placement, its ``synced`` record). Pulling
+                # anywhere else either no-ops or writes ``synced`` into a network
+                # the refusal is not in — "synced" on the receipt, red on the row
+                # — or dials a different owner than the one that refused. So the
+                # holder check, the evidence and the pull must all be the same
+                # network; otherwise no dial, and an honest row saying why.
+                refused_in = str(refusal.get("network_id") or "")
+                if not refused_in or _held_by_peer(key, refused_in) is None:
+                    continue
+                if refused_in != pull_network:
+                    receipt["pulled"].append(
+                        {
+                            "key": key,
+                            "ok": False,
+                            "state": str(refusal.get("state") or ""),
+                            "code": "other_network",
+                            # Local receipt only (this device's own networks);
+                            # never published to a peer.
+                            "network_id": refused_in,
+                            "pull_network_id": pull_network,
+                        }
+                    )
+                    continue
+            elif _held_by_peer(key) is None:
+                # A MISSING ref is unchanged: first network that lists the key.
                 continue
-            if present and not _ref_refused_here(ref_id):
-                continue
+            if evidence_reader is not None:
+                # The pull rewrites ``mcp_state``: a later server referencing the
+                # same secret must read the new row, not this cached refusal.
+                evidence_reader.forget()
             try:
                 detail = _relay_answer("credential_sync_pull", timeout=30.0, credential_key=key)
             except MeshRefusal as exc:
