@@ -124,10 +124,16 @@ async def test_provider_login_hello_resolution_is_strict(
     await server.start_in_process()
     try:
         capabilities = set(server.record.capabilities)
+        # A daemon advertises both strings by default, so "owner lacks the
+        # provider capability" has to be constructed by removing it, not by
+        # merely declining to add it.
+        assert {INLINE_UI_V1, INLINE_UI_PROVIDER_LOGIN_V1} <= capabilities
         if not owner_base:
             capabilities.discard(INLINE_UI_V1)
         if owner_provider:
             capabilities.add(INLINE_UI_PROVIDER_LOGIN_V1)
+        else:
+            capabilities.discard(INLINE_UI_PROVIDER_LOGIN_V1)
         server.record.capabilities = [*capabilities]
         async with _attach(
             server, events=False, frontend_state=False, **hello

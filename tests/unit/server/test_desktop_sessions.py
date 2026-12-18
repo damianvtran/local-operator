@@ -7336,6 +7336,9 @@ async def test_the_events_route_negotiates_the_replacement_flag(move_api, monkey
     # from both additive flags, and a spy that watched only ``frontend_replace``
     # would let the supplements half be dropped without a failure.
     negotiated: list[tuple[bool, bool, bool, bool, bool]] = []
+    # The inline-UI declarations ride the same seam but are recorded apart, so
+    # the five-flag tuples asserted below keep meaning exactly what they did.
+    inline_ui_flags: list[tuple[bool, bool, bool | None]] = []
     real_subscribe = module.DesktopSessionBridge.subscribe
 
     def spy(
@@ -7346,6 +7349,9 @@ async def test_the_events_route_negotiates_the_replacement_flag(move_api, monkey
         diff_bindings: bool = False,
         journal_order: bool = False,
         peer_journal_source: bool = False,
+        inline_ui: bool = False,
+        inline_ui_provider_login: bool = False,
+        inline_ui_provider_login_requested: bool | None = None,
     ):  # noqa: ANN001
         # THE SPY MIRRORS THE COLLABORATOR'S SIGNATURE, which gained the
         # complete declaration's flag with the peer-source contract: a spy
@@ -7358,6 +7364,9 @@ async def test_the_events_route_negotiates_the_replacement_flag(move_api, monkey
         negotiated.append(
             (frontend_replace, supplements, diff_bindings, journal_order, peer_journal_source)
         )
+        inline_ui_flags.append(
+            (inline_ui, inline_ui_provider_login, inline_ui_provider_login_requested)
+        )
         return real_subscribe(
             self,
             frontend_replace=frontend_replace,
@@ -7365,6 +7374,9 @@ async def test_the_events_route_negotiates_the_replacement_flag(move_api, monkey
             diff_bindings=diff_bindings,
             journal_order=journal_order,
             peer_journal_source=peer_journal_source,
+            inline_ui=inline_ui,
+            inline_ui_provider_login=inline_ui_provider_login,
+            inline_ui_provider_login_requested=inline_ui_provider_login_requested,
         )
 
     async def no_frames(*args, **kwargs):  # noqa: ANN002, ANN003
@@ -7436,6 +7448,23 @@ async def test_the_events_route_negotiates_the_replacement_flag(move_api, monkey
             False,
             True,
         ), "the complete peer-source declaration was dropped"
+
+        # The inline-UI pair is the fifth hand-off on this seam. Every request
+        # above omitted both, so each carried the route's defaults. The base
+        # flag arrives as sent; the provider flag the subscription ACTS on also
+        # needs the authenticated owner's advertisement (this bridge has none),
+        # while the raw request is kept so a cold/attach acquisition can
+        # revalidate it before the first replay or snapshot.
+        assert set(inline_ui_flags) == {(False, False, False)}, "a default carried inline UI"
+        for params, expected in (
+            ({"inline_ui": 1}, (True, False, False)),
+            ({"inline_ui": 1, "inline_ui_provider_login": 1}, (True, False, True)),
+            # A provider opt-in without the base opt-in grants nothing.
+            ({"inline_ui_provider_login": 1}, (False, False, True)),
+        ):
+            inline = await client.get(url, params=params)
+            assert inline.status_code == 200, inline.text
+            assert inline_ui_flags[-1] == expected, params
 
 
 @pytest.mark.asyncio

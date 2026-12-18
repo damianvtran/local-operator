@@ -12,6 +12,7 @@ Covers Workstream 5c:
 
 from __future__ import annotations
 
+import asyncio
 import copy
 from pathlib import Path
 from typing import Any
@@ -19,9 +20,11 @@ from typing import Any
 import pytest
 
 from local_operator.server.routes import desktop_sessions as routes_mod
+from local_operator.server.utils import desktop_sessions as bridge_module
 from local_operator.server.utils.desktop_feed import DesktopFeed
 from local_operator.server.utils.desktop_sessions import (
     DesktopSessionBridge,
+    DesktopSessions,
     PreEncodedFrame,
 )
 from local_operator.session import row_clip
@@ -244,16 +247,21 @@ def test_provider_frame_variant_has_independent_encoding_and_cache() -> None:
     assert raw["payload"]["inline_ui"]["messages"]["mixed"]["widgets"][0]["offset"] == 0
 
 
-@pytest.mark.asyncio
-async def test_subscription_admission_and_replay_use_own_variant(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _forbid_auth_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail loudly if provider framing ever opens the credential store."""
     from local_operator.providers import auth_store
 
     def forbidden_auth(*args: Any, **kwargs: Any) -> None:
         raise AssertionError("replay/admission attempted to open the auth store")
 
     monkeypatch.setattr(auth_store, "shared_auth_store", forbidden_auth)
+
+
+@pytest.mark.asyncio
+async def test_subscription_admission_charges_each_viewer_its_own_variant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _forbid_auth_store(monkeypatch)
     bridge = DesktopSessionBridge(tmp_path, "a" * 12, str(tmp_path))
     old = bridge.subscribe(inline_ui=True, inline_ui_provider_login=False)
     capable = bridge.subscribe(inline_ui=True, inline_ui_provider_login=True)
@@ -264,15 +272,80 @@ async def test_subscription_admission_and_replay_use_own_variant(
         assert old_size == old_live.byte_len
         assert capable_size == capable_live.byte_len
         assert old_size < capable_size
+        # Replay retention is charged to the BASE form, so optional provider
+        # bytes can never evict a sibling frame an old viewer could replay.
         assert bridge.replay_bytes == old_size
         assert "provider-login" not in old_live.encoded_json
         assert "provider-login" in capable_live.encoded_json
-
-        for sub, expected in ((old, False), (capable, True)):
-            stream = bridge.events(sub, epoch=bridge.epoch, after_seq=0, inline_ui=True)
-            replayed = await anext(stream)
-            assert ("provider-login" in replayed.encoded_json) is expected
-            assert replayed.byte_len == len(replayed.encoded_json)
-            await stream.aclose()
     finally:
         await bridge.close()
+
+
+@pytest.fixture
+def _fresh_snapshot_pool() -> Any:
+    """A private snapshot pool joined at teardown (the resync tests' fixture).
+
+    ``events`` always cuts a snapshot on the process-wide pool; without the join
+    its worker thread outlives the test and the thread-leak reporter flags it.
+    """
+    bridge_module.shutdown_snapshot_pool(wait=True)
+    yield
+    bridge_module.shutdown_snapshot_pool(wait=True)
+
+
+@pytest.fixture
+def _quiescent_attention(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Isolate attention producers; only the replayed frame's variant is under test."""
+
+    async def idle_poll(_bridge: bridge_module.DesktopSessionBridge) -> None:
+        return
+
+    def settled_refresh(
+        bridge: bridge_module.DesktopSessionBridge,
+    ) -> asyncio.Future[dict[str, Any]]:
+        settled = asyncio.get_running_loop().create_future()
+        settled.set_result(bridge.attention)
+        return settled
+
+    monkeypatch.setattr(bridge_module.DesktopSessionBridge, "_poll_attention", idle_poll)
+    monkeypatch.setattr(
+        bridge_module.DesktopSessionBridge, "_shared_attention_refresh", settled_refresh
+    )
+
+
+@pytest.mark.asyncio
+async def test_replay_serves_each_viewer_its_own_variant(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fresh_snapshot_pool: None,
+    _quiescent_attention: None,
+) -> None:
+    # ``events`` begins with ``open``, then the replayed frames, then a snapshot
+    # cut from the bridge's remote, so a bare bridge cannot drive it: use a real
+    # pooled bridge exactly as the stream-resync tests do.
+    pool = DesktopSessions(tmp_path)
+    sid = await pool.create(str(tmp_path))
+    async with pool.session(sid) as bridge:
+        # Installed after creation: only provider framing is being asserted
+        # auth-free, not unrelated session construction.
+        _forbid_auth_store(monkeypatch)
+        epoch = bridge.epoch
+        resume_after = bridge.sequence
+        old = bridge.subscribe(inline_ui=True, inline_ui_provider_login=False)
+        capable = bridge.subscribe(inline_ui=True, inline_ui_provider_login=True)
+        bridge.publish("event", {**_provider_event_payload(), "type": "provider_fixture"})
+
+        for sub, expected in ((old, False), (capable, True)):
+            stream = bridge.events(sub, epoch=epoch, after_seq=resume_after, inline_ui=True)
+            opened = await asyncio.wait_for(anext(stream), timeout=5)
+            assert opened["type"] == "open"
+            assert opened["payload"]["gap"] is False
+            replayed = await asyncio.wait_for(anext(stream), timeout=5)
+            assert replayed["type"] == "event"
+            assert replayed["payload"]["type"] == "provider_fixture"
+            assert ("provider-login" in replayed.encoded_json) is expected
+            assert replayed.byte_len == len(replayed.encoded_json)
+            # The sibling the old viewer keeps is replayed for both, at the
+            # offset the shared source carried.
+            assert '"bar"' in replayed.encoded_json
+            await stream.aclose()

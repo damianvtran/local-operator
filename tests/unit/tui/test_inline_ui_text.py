@@ -265,9 +265,7 @@ def test_provider_guidance_is_counted_before_a_following_sibling_offset() -> Non
         )
 
     guidance = "Open Settings → Integrations to log in."
-    expected_sibling_offset = len(
-        (lead + guidance + "\nBetween 📈.\n\n").encode("utf-16-le")
-    ) // 2
+    expected_sibling_offset = len((lead + guidance + "\nBetween 📈.\n\n").encode("utf-16-le")) // 2
     assert offset(old, "bar") == offset(capable, "bar") == expected_sibling_offset
     assert offset(capable, "provider-login") == len(lead.encode("utf-16-le")) // 2
 

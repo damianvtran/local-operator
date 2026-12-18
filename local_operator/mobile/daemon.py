@@ -998,9 +998,7 @@ class SessionEntry:
         from local_operator.mobile.projection import base_inline_ui_envelope
 
         # No provider superset enters the durable cache or any later fan-out.
-        messages = base_inline_ui_envelope({"version": 1, "messages": messages}).get(
-            "messages", {}
-        )
+        messages = base_inline_ui_envelope({"version": 1, "messages": messages}).get("messages", {})
         overlay = self._live_inline_ui
         changed = False
         for row_id, envelope in messages.items():
@@ -5782,9 +5780,7 @@ def _inline_ui_frame(frame: dict[str, Any], entry: SessionEntry) -> dict[str, An
         # join an overlay to a different revision of the same prose row.
         if row["text"].strip() != messages[row_id]["text"].strip():
             continue
-        filtered = base_inline_ui_envelope(
-            {"version": 1, "messages": {row_id: messages[row_id]}}
-        )
+        filtered = base_inline_ui_envelope({"version": 1, "messages": {row_id: messages[row_id]}})
         row_envelope = filtered.get("messages", {}).get(row_id)
         if not isinstance(row_envelope, dict):
             continue

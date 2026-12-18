@@ -6247,9 +6247,7 @@ class DesktopSessionBridge:
             "has_newer": True if capped_newer else page.has_newer,
         }
         if inline_ui:
-            attach_journal_inline_ui(
-                answer, page.entries, provider_login=inline_ui_provider_login
-            )
+            attach_journal_inline_ui(answer, page.entries, provider_login=inline_ui_provider_login)
         answer = await self._with_peer_cycle_records(answer, [page])
         return (
             await self._journal_order_page(answer, [page], order_ids or [])

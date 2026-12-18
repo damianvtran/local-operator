@@ -121,13 +121,10 @@ from local_operator.session.inline_ui_text import INLINE_UI_PROVIDER_LOGIN_V1, I
 from local_operator.session.runtime import stall_watchdog
 from local_operator.session.runtime.inline_ui_egress import (
     LiveEventPayload,
-    filter_live_provider_login,
-    filter_provider_login,
-    filter_sync_provider_login,
     fit_provider_carrier,
+    inline_ui_retractions,
     partition_provider_carrier,
     restore_provider_carrier,
-    inline_ui_retractions,
     without_inline_ui,
     without_live_inline_ui,
 )
@@ -820,9 +817,7 @@ def _provider_login_capable(conn: Any) -> bool:
     )
 
 
-def _fit_daemon_inline_ui_messages(
-    conn: Any, messages: dict[str, Any]
-) -> dict[str, Any]:
+def _fit_daemon_inline_ui_messages(conn: Any, messages: dict[str, Any]) -> dict[str, Any]:
     carrier = {"inline_ui": {"version": 1, "messages": messages}}
     fitted = fit_provider_carrier(
         carrier,

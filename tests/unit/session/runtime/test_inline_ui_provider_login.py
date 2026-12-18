@@ -265,9 +265,7 @@ def test_projection_and_filtering_make_no_auth_calls(monkeypatch: pytest.MonkeyP
 
 
 def test_provider_budget_yields_before_base_sibling_and_retraction() -> None:
-    providers = [
-        {"offset": offset, "payload": _PROVIDER["payload"]} for offset in range(600)
-    ]
+    providers = [{"offset": offset, "payload": _PROVIDER["payload"]} for offset in range(600)]
     sibling = {**_SIBLING, "offset": 601}
     payload = {
         "prose": "base",
@@ -348,3 +346,98 @@ def test_mobile_projection_and_tui_keep_only_actionable_base() -> None:
     )
     assert "Open Settings → Integrations to log in." in visible
     assert "notion" not in visible
+
+
+def test_durable_phone_overlay_keeps_its_carrier_shape_and_base_siblings() -> None:
+    """The phone's durable overlay is a carrier; filtering it must not drop it.
+
+    Regression: ``durable_inline_ui`` handed its ``{"inline_ui": ...}`` frame to
+    the ENVELOPE filter, which nested it a level too deep and returned an empty
+    envelope, so no durable overlay (history GET, replay seed) ever reached the
+    phone. The projection is base-only, so the provider card is absent, the
+    generated guidance is present as prose, and the sibling keeps an offset that
+    counts that guidance.
+    """
+    from types import SimpleNamespace
+
+    from local_operator.mobile.projection import durable_inline_ui
+
+    lead = "Sign in first.\n\n"
+    guidance = "Open Settings → Integrations to log in."
+    source = (
+        f"{lead}```lop-ui\n{json.dumps(_PROVIDER['payload'])}\n```\n"
+        f"Then review.\n\n```lop-ui\n{json.dumps(_SIBLING['payload'])}\n```\n"
+    )
+    rows: list[Any] = [
+        SimpleNamespace(kind="assistant", id="row-1", _inline_ui_source=source),
+        SimpleNamespace(kind="assistant", id="unmarked", _inline_ui_source=None),
+        SimpleNamespace(kind="user", id="user", _inline_ui_source=source),
+    ]
+    frame = durable_inline_ui(rows)
+
+    assert set(frame) == {"inline_ui"}
+    envelope = frame["inline_ui"]
+    assert envelope["version"] == 1
+    assert set(envelope["messages"]) == {"row-1"}
+    overlay = envelope["messages"]["row-1"]
+    assert [item["payload"]["type"] for item in overlay["widgets"]] == ["bar"]
+    assert "provider-login" not in json.dumps(frame)
+    assert overlay["text"].startswith(lead + guidance)
+    before_sibling = lead + guidance + "\nThen review.\n\n"
+    assert overlay["widgets"][0]["offset"] == len(before_sibling.encode("utf-16-le")) // 2
+
+    # No marked source at all is the empty carrier, not an invented envelope.
+    assert durable_inline_ui([]) == {}
+
+
+def test_attach_spends_the_sidecar_bound_on_base_siblings_before_providers() -> None:
+    """At the real 48 KiB bound the optional provider card is first to give way.
+
+    Pads the prose until the sibling-only sidecar sits EXACTLY on the bound, so
+    the assertions pin the boundary itself (``<=`` fits, one byte more does not)
+    rather than a synthetic predicate.
+    """
+    from local_operator.session.runtime.inline_ui_egress import _MAX_SIDECAR_BYTES, _attach
+
+    provider = {"offset": 1, "payload": _PROVIDER["payload"]}
+    sibling = {"offset": 3, "payload": _SIBLING["payload"]}
+    # The provider must be the larger placement, or "it cannot fit where the
+    # sibling just did" would not be the property under test.
+    assert len(json.dumps(provider)) > len(json.dumps(sibling))
+
+    def attach(pad: int, *, provider_login: bool) -> dict[str, Any]:
+        projection: Any = {
+            "text": "a" * (6 + pad),
+            "inline_ui": {"version": 1, "widgets": [provider, sibling]},
+        }
+        data: dict[str, Any] = {}
+        _attach(data, "row", projection, include_text=True, provider_login=provider_login)
+        return data
+
+    def sidecar_bytes(data: dict[str, Any]) -> int:
+        return len(json.dumps(data["inline_ui"], separators=(",", ":")))
+
+    def widgets(data: dict[str, Any]) -> list[Any]:
+        return data["inline_ui"]["messages"]["row"]["widgets"]
+
+    pad = _MAX_SIDECAR_BYTES - sidecar_bytes(attach(0, provider_login=False))
+    assert pad > 0
+    at_bound = attach(pad, provider_login=False)
+    assert sidecar_bytes(at_bound) == _MAX_SIDECAR_BYTES
+    assert widgets(at_bound) == [sibling]
+
+    # A capable viewer gets the byte-identical base result: the card yields,
+    # the sibling and its offset do not move.
+    assert attach(pad, provider_login=True) == at_bound
+
+    # One byte over the bound drops the sibling for EVERY viewer, and the larger
+    # provider card cannot slip into the room that frees up.
+    assert attach(pad + 1, provider_login=False) == {}
+    assert attach(pad + 1, provider_login=True) == {}
+
+    # With room to spare the card returns in offset order beside the sibling;
+    # an old viewer's projection of the same row is still sibling-only.
+    roomy = attach(pad - 400, provider_login=True)
+    assert widgets(roomy) == [provider, sibling]
+    assert widgets(attach(pad - 400, provider_login=False)) == [sibling]
+    assert widgets(filter_provider_carrier(roomy, capable=False)) == [sibling]

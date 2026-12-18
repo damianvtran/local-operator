@@ -680,9 +680,7 @@ def _bound_condensed_page(
         sidecar: dict[str, Any] | None = None
         if inline_ui and kept_e and kept_r:
             tmp_answer: dict[str, Any] = {"entries": kept_e}
-            attach_journal_inline_ui(
-                tmp_answer, kept_r, provider_login=inline_ui_provider_login
-            )
+            attach_journal_inline_ui(tmp_answer, kept_r, provider_login=inline_ui_provider_login)
             # Page trimming below sees only the base sidecar. Optional provider
             # metadata is rebuilt after the final base slice has been selected.
             raw_ui = filter_provider_carrier(tmp_answer, capable=False).get("inline_ui")

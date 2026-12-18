@@ -1356,8 +1356,11 @@ async def test_provider_login_auth_requires_viewer_owner_and_base(
         return frame
 
     try:
-        # The intermediate slice does not advertise the owner capability yet.
-        assert INLINE_UI_PROVIDER_LOGIN_V1 not in original_capabilities
+        # A runtime advertises both strings by default, so "the owner lacks the
+        # provider capability" is built by removing it from the baseline; the
+        # matrix below then re-adds it only for the owner-capable rows.
+        assert {INLINE_UI_V1, INLINE_UI_PROVIDER_LOGIN_V1} <= original_capabilities
+        original_capabilities.discard(INLINE_UI_PROVIDER_LOGIN_V1)
         monkeypatch.setattr(attach_client, "operator_cap_for", lambda _pid: None)
         monkeypatch.setattr(json, "loads", capture_loads)
         cases = (
@@ -1383,11 +1386,7 @@ async def test_provider_login_auth_requires_viewer_owner_and_base(
             )
             await client.connect(server.record, server.record.session_id)
             try:
-                conn = next(
-                    conn
-                    for conn in server._clients.values()
-                    if id(conn) not in before
-                )
+                conn = next(conn for conn in server._clients.values() if id(conn) not in before)
                 base_expected = viewer_base and owner_base
                 assert conn.inline_ui is base_expected
                 assert conn.inline_ui_provider_login is expected

@@ -5768,9 +5768,7 @@ class TestProviderView:
         store.upsert_credential(
             "google-ai-ultra", {"type": "oauth", "account_id": "healthy-sibling"}
         )
-        store.upsert_credential(
-            "google-ai-ultra", {"type": "api_key", "key": "alternative"}
-        )
+        store.upsert_credential("google-ai-ultra", {"type": "api_key", "key": "alternative"})
         # Even every generic alternative cannot hide the selected dead account.
         assert self._row(controller, "google-ai-ultra").sign_in_required is True
         store.disable_credential(selected["id"], "logged-out")

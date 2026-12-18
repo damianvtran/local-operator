@@ -1278,9 +1278,7 @@ async def test_provider_census_state_and_identity_track_the_store(desktop):
     assert cleared["stored_credentials"] == 0
 
 
-async def test_provider_census_sign_in_overlay_is_tri_state_and_redacted(
-    desktop, monkeypatch
-):
+async def test_provider_census_sign_in_overlay_is_tri_state_and_redacted(desktop, monkeypatch):
     import local_operator.providers.controller as controller_module
 
     monkeypatch.setattr(controller_module, "resolve_env_key", lambda _provider: None)
@@ -1337,9 +1335,7 @@ async def test_provider_census_sign_in_overlay_is_tri_state_and_redacted(
     assert "sign_in_required" not in api_only
 
 
-async def test_provider_census_unreadable_store_never_becomes_sign_in_false(
-    desktop, monkeypatch
-):
+async def test_provider_census_unreadable_store_never_becomes_sign_in_false(desktop, monkeypatch):
     client, app = desktop
     await _census_row(client, "openai")  # Build the lazy host before breaking its store.
 

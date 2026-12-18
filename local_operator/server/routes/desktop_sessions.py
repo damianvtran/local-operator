@@ -2099,11 +2099,7 @@ async def _refuse_remote_write(request: Request, session_id: str, *, noun: str) 
 
 def _provider_login_read_capable(inline_ui: int, viewer: int, bridge: Any) -> bool:
     """Base viewer read AND provider opt-in AND authenticated owner advertisement."""
-    return bool(
-        inline_ui
-        and viewer
-        and getattr(bridge, "inline_ui_provider_login_capable", False)
-    )
+    return bool(inline_ui and viewer and getattr(bridge, "inline_ui_provider_login_capable", False))
 
 
 def reply(result: Any) -> CRUDResponse[Any]:
@@ -8419,6 +8415,7 @@ async def events(
     delta_resume_opts: _DeltaResumeOptions = (
         {"delta_resume": True} if (delta_resume and epoch is not None and has_after_seq) else {}
     )
+
     async def stream():
         # One HTTP request owns the correlation; the bridge and its cold/attach
         # tasks may be reused by another stream of this same session.
