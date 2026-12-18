@@ -36,13 +36,26 @@
  * whose runtime is gone, where nothing publishes a frame at all. It is a read
  * from an open sheet rather than a poll feeding a push, which is the bound
  * `asks/store.index_asks` asks a caller to keep in mind.
+ *
+ * A QUEUE, NOT A LIST OF ACCORDIONS (ask revamp PR 3b; the phone app's PR 2b,
+ * `asks-sheet.tsx` there, same words and same numbers). Step shows ONE card with a
+ * `1 of N` stepper; List shows one row per ask, timed-out and settled ones under
+ * their own headings. The order is `compareWaiting` (urgent, then the nearest
+ * deadline, then the oldest), the shown ask is PINNED BY ID so a newcomer that
+ * outranks it never swaps the card under a reader, a send says "Sent" and walks on
+ * to the next waiting ask, and a question raised while the sheet is open is
+ * pointed to by a strip rather than slotted in. The pure rules live in
+ * `lib/ask-queue.ts` and are tested there.
  */
+
 import { contentDir } from "../lib/content-direction";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { getAsks } from "../api";
 import { AskCard, askStateOf, askToneClass } from "./ask-card";
 import { AskIdFoot } from "./ask-id";
 import { Chevron } from "./ui/disclosure";
+import { Segmented } from "./ui/segmented";
 import { Sheet } from "./ui/sheet";
 import {
 	isAnswerable,
@@ -52,9 +65,33 @@ import {
 	isOutstanding,
 	orderedForDisplay,
 	askSheetTitle,
+	waitingAsks,
 } from "../lib/asks";
+import {
+	CAUGHT_UP_CLOSE_MS,
+	NEXT_LINE_MS,
+	SENT_HOLD_MS,
+	type AfterState,
+	type QueueView,
+	afterAdvance,
+	afterSent,
+	autoCloseAllowed,
+	currentAskId,
+	newArrivals,
+	stepperState,
+	swipeStep,
+} from "../lib/ask-queue";
+import {
+	acknowledgeAskArrivals,
+	registerOpenAskSheet,
+	useAskSheetPresence,
+} from "../lib/ask-sheet-presence";
+import { useLargeText } from "../lib/large-text";
+import { useReducedMotion } from "../lib/use-reduced-motion";
 import { messageRuntime, rememberAskChipSettled, useAsksRevision, useProjection, useSessions } from "../store";
 import type { PendingAsk } from "../types";
+
+import { cn } from "../lib/cn";
 
 /** How often the open sheet re-reads the aggregate as a deadline backstop. */
 const BACKSTOP_MS = 20000;
@@ -93,20 +130,6 @@ const RECEIPT_KEY = {
 /** The body's own padding (`p-3`), so "scroll to the card" lands the card where
     it sits at rest instead of flush against the sheet's header. */
 const BODY_PAD_PX = 12;
-
-/** The ask to open: the first that can still take an answer, else the first
- *  lapsed one (whose only op is Dismiss). `orFirst` falls back to the head of the
- *  band, so a queue of nothing but dead conversations still shows its sentence;
- *  after an answer it does not, because an ask that cannot be acted on is not
- *  somewhere to walk to. `exceptId` is the ask just settled. */
-function pickOpen(rows: PendingAsk[], exceptId: string, orFirst: boolean): PendingAsk | undefined {
-	const others = rows.filter((row) => row.ask_id !== exceptId);
-	return (
-		others.find((row) => String(row.status || "open") === "open" && !isDeadConversation(row)) ??
-		others.find(isLapsed) ??
-		(orFirst ? others[0] : undefined)
-	);
-}
 
 /** The start of an ask's first question, one line of it, for a collapsed row. */
 function questionStart(row: PendingAsk): string {
@@ -163,6 +186,11 @@ export function AsksSheet({
 	const [receipt, setReceipt] = useState<
 		{ askId: string; reason: "moot" | "answered_in_chat" | "lapsed" } | null
 	>(null);
+	/** Whether THIS opening's own read has landed. `loaded` and the rows outlive a
+	    close (the sheet stays mounted), so on a reopen the first passes draw the last
+	    opening's rows: nothing that states a count or pins an ask may trust them. */
+	const [readNow, setReadNow] = useState(false);
+
 	const [error, setError] = useState("");
 	const [nowMs, setNowMs] = useState(() => Date.now());
 	const revision = useAsksRevision();
@@ -208,6 +236,7 @@ export function AsksSheet({
 			setError(failureText(failure));
 		} finally {
 			setLoaded(true);
+			setReadNow(true);
 		}
 	}, []);
 
@@ -217,15 +246,26 @@ export function AsksSheet({
 	   transition and fetch the aggregate twice for one tap. */
 	useEffect(() => {
 		if (!open) {
+			wasOpen.current = false;
 			/* A RECEIPT BELONGS TO ONE OPENING: reopening later must not present
 			   a dismissal from the last visit as though it just happened. */
 			setReceipt(null);
-			/* AND SO DOES THE EXPANSION CHOICE, as on the native panel (its
-			   `opening` action restarts from the first answerable ask): a reopen
-			   must not keep the last visit's card, which may be a settled row. */
+			/* AND SO DOES THE REST OF THE SITTING: the pick, the view, the green
+			   line and its timers (a closed sheet says nothing), and "this opening's
+			   read has landed", so the next opening's first frame states no count. */
 			setChoice(undefined);
 			setFocusAsk(null);
+			setView("step");
+			setAfter(null);
+			setReadNow(false);
 			return;
+		}
+		if (!wasOpen.current) {
+			wasOpen.current = true;
+			/* A NEW SITTING: Step, from the head, with nothing said yet. */
+			doneCount.current = 0;
+			declinedInSitting.current = false;
+			settledRows.current.clear();
 		}
 		void load();
 	}, [open, revision, rowsSignature, load]);
@@ -266,61 +306,114 @@ export function AsksSheet({
 		[allRows, currentSessionId, crossConversation],
 	);
 
-	/* THE HEAD FIRST, then the wire's own order (`orderedForDisplay`) — the
-	   order the minimized chip names (UX round 1, U8). */
-	const listed = useMemo(() => orderedForDisplay(rows), [rows]);
-	/* TWO BANDS, in display order (ask-panel parity, the native panel's `askBands`):
-	   the asks that still show a card (waiting, lapsed, and an `expired` one drawn
-	   as a receipt), and the settled ones under "Settled". Splitting AFTER
-	   `orderedForDisplay` keeps the head ask first in its band. Settled asks are a
-	   band of their own because one that has nothing left to do belongs below
-	   everything that still does — it used to sit between the open card's options
-	   and its buttons. */
-	const bands = useMemo(() => {
-		const current: PendingAsk[] = [];
-		const done: PendingAsk[] = [];
-		for (const row of listed) {
-			const status = String(row.status || "open");
-			(isOutstanding(status) || status === "expired" ? current : done).push(row);
-		}
-		return { current, done };
-	}, [listed]);
-	/* ONE ASK IS OPEN AT A TIME, and it is the one the pinned bar answers. The
-	   reader's own pick (`choice`) wins; until they make one, the first ask that
-	   can still be answered is open from the very first render (an effect would
-	   paint one collapsed frame first), and is then LATCHED, so a re-rank from a
-	   later read cannot move the card from under a half-typed answer. `null` is a
-	   deliberate "nothing open" (an answer cleared the last ask that could take
-	   one). */
+	/* WHAT THE QUEUE WALKS: this conversation's rows, less the asks this sheet has
+	   itself just settled. The aggregate re-read after a settle is a round trip, and
+	   until it lands the row still says `open`: counting it would leave "2 questions
+	   waiting" over an ask the reader answered a moment ago, and would put it back
+	   in the walk. A settled id leaves only while its row still claims to be
+	   outstanding, so the re-read's own answer (`answered`, `late`) takes over. */
+	const [settledIds, setSettledIds] = useState<ReadonlySet<string>>(() => new Set());
+	const shownRows = useMemo(
+		() => rows.filter((row) => !(settledIds.has(row.ask_id) && isOutstanding(String(row.status || "open")))),
+		[rows, settledIds],
+	);
+	/* THE HEAD FIRST, then the wire's own order (`orderedForDisplay`) for the bands
+	   below; the WAITING asks are ordered by the shared queue rule instead
+	   (`waitingAsks`: urgent, nearest deadline, oldest). */
+	const listed = useMemo(() => orderedForDisplay(shownRows), [shownRows]);
+	/* The asks that still show a card but are not waiting (timed out, or an
+	   `expired` one drawn as a receipt) go under "Timed out"; the settled ones
+	   under "Settled". Neither is in the count or in the walk. */
+	const waitingRows = useMemo(() => waitingAsks(shownRows), [shownRows]);
+	const lapsedRows = useMemo(
+		() =>
+			listed.filter((row) => {
+				const status = String(row.status || "open");
+				return status !== "open" && (isOutstanding(status) || status === "expired");
+			}),
+		[listed],
+	);
+	const settledRowsBand = useMemo(
+		() =>
+			listed.filter((row) => {
+				const status = String(row.status || "open");
+				return !isOutstanding(status) && status !== "expired";
+			}),
+		[listed],
+	);
+	/** The reader's pick: `undefined` = not chosen yet (a chip's jump, else the head
+	    of the queue applies from the very first render, an effect would paint one
+	    wrong frame first), `null` = deliberately nothing. In List only a settled row
+	    expanded in place is "picked". */
 	const [choice, setChoice] = useState<string | null | undefined>(undefined);
+	/** Step walks the waiting asks one at a time; List draws every ask as a row. */
+	const [view, setView] = useState<QueueView>("step");
+	/** The green line after a settle ("Sent · 1 of 2 done", then "Next: a-xxxx", then
+	    "All caught up"). `null` when there is nothing to say. */
+	const [after, setAfter] = useState<AfterState | null>(null);
+	/** A send, decline or dismissal of the open card is in flight (the card knows). */
+	const [cardBusy, setCardBusy] = useState(false);
 	/** The ask whose first question takes focus on mount: set when an answer moves
 	    the reader on to the next ask. */
 	const [focusAsk, setFocusAsk] = useState<string | null>(null);
 	const [closeFocus, setCloseFocus] = useState(0);
-	const defaultOpen = pickOpen(bands.current, "", true);
-	const choiceLive =
-		choice !== undefined && (choice === null || listed.some((row) => row.ask_id === choice));
-	const openId = choiceLive ? choice : (defaultOpen?.ask_id ?? null);
+	const wasOpen = useRef(false);
+	/** How many asks this opening has settled: the "done" in "1 of 2 done". */
+	const doneCount = useRef(0);
+	/** The row each settled ask had when it was settled, so the advance can place it
+	    in the queue, and its card can stand as the receipt, when the re-read has not
+	    listed it yet. */
+	const settledRows = useRef(new Map<string, PendingAsk>());
+	/** Whether this opening has declined or dismissed an ask: then "Sent" is not the
+	    word for the count (it is the neutral "Done"). */
+	const declinedInSitting = useRef(false);
+	/** The latest close handler, so the caught-up countdown is not restarted by a
+	    parent that re-renders with a new function. */
+	const onCloseRef = useRef(onClose);
+	onCloseRef.current = onClose;
+	const jumpTarget = typeof jumpAsk === "string" && jumpAsk !== "" ? jumpAsk : null;
+	/* THE ASK IN FRONT. During the "Sent" hold it is the ask just answered (its
+	   receipt), whatever the re-read says; otherwise the reader's pick if it is
+	   still drawn, else the head of the queue. A chip's jump is the pick until the
+	   reader makes one. */
+	const picked = choice === undefined ? jumpTarget : choice;
+	const openId =
+		after?.phase === "sent"
+			? after.askId
+			: currentAskId({ view, picked, rows: shownRows, loaded: readNow });
+	/* THE HEAD IS PINNED once this opening's read has answered, and RE-PINNED when
+	   the pin goes: a pick whose ask has left the rows (answered on the desktop,
+	   withdrawn) no longer holds the card, the queue head does, and without a new
+	   pin the next urgent arrival would replace it unannounced. An urgent newcomer
+	   outranking the card under the reader is pointed to by the strip instead. */
 	useEffect(() => {
-		if (!open || !loaded) return;
-		/* A choice whose row left the queue (settled elsewhere) is dropped, which
-		   lets the default re-latch. */
-		if (choice !== undefined && !choiceLive) setChoice(undefined);
-		else if (choice === undefined && defaultOpen) setChoice(defaultOpen.ask_id);
-	}, [open, loaded, choice, choiceLive, defaultOpen]);
+		if (!open || view !== "step" || after?.phase === "sent") return;
+		if (!readNow || openId === null) return;
+		if (choice != null && shownRows.some((row) => row.ask_id === choice)) return;
+		setChoice(openId);
+	}, [open, view, after, readNow, openId, choice, shownRows]);
+	const openRow =
+		openId === null ? null : (shownRows.find((row) => row.ask_id === openId) ?? settledRows.current.get(openId) ?? null);
+	const stepper = stepperState(shownRows, openId);
+	/* Step with nothing in front (every ask timed out or settled) has no card to
+	   draw, so the list is the surface: it is where those asks are. */
+	const shownView: QueueView = view === "step" && openId === null && shownRows.length > 0 && readNow ? "list" : view;
+	const largeText = useLargeText();
+	const reduceMotion = useReducedMotion();
+	const closeAllowed = autoCloseAllowed({ reduceMotion });
+	const settleBusy = cardBusy;
+
 	/* A CHIP'S JUMP IS A ONE-SHOT INTENT, applied the first time its row is
 	   present. The sheet reads the aggregate asynchronously, so the id exists in
-	   `listed` a frame or two after the open; the effect waits for it rather than
-	   dropping the tap. AFTER IT LANDS IT IS SPENT: `listed` gets a new identity on
+	   `shownRows` a frame or two after the open; the effect waits for it rather than
+	   dropping the tap. AFTER IT LANDS IT IS SPENT: `shownRows` gets a new identity on
 	   every read (the 20 s backstop, `revision`, `rowsSignature`), so keying only
 	   on it re-applied the jump and pulled the reader back to the chip's ask —
 	   reproduced by jumping, tapping another row, and waiting one backstop tick.
 	   `jumpRowHere` is a BOOLEAN so the identity of the read cannot retrigger it;
 	   `jumped` holds the last consumed target, and a close resets both so
 	   reopening the same chip jumps again. */
-	const jumpTarget = typeof jumpAsk === "string" && jumpAsk !== "" ? jumpAsk : null;
-	const jumpRowHere =
-		jumpTarget !== null && listed.some((row) => row.ask_id === jumpTarget);
+	const jumpRowHere = jumpTarget !== null && shownRows.some((row) => row.ask_id === jumpTarget);
 	const jumped = useRef<string | null>(null);
 	/** The open card that still owes its jump one focus move; cleared by the
 	 *  scroll effect below, so a later re-render or read cannot move focus again. */
@@ -334,6 +427,7 @@ export function AsksSheet({
 		if (jumpTarget === null || jumped.current === jumpTarget || !jumpRowHere) return;
 		jumped.current = jumpTarget;
 		jumpFocus.current = jumpTarget;
+		setView("step");
 		setChoice(jumpTarget);
 		setFocusAsk(jumpTarget);
 	}, [open, jumpTarget, jumpRowHere]);
@@ -347,8 +441,9 @@ export function AsksSheet({
 	   scrolled past the question they now have to read. Keyed on the open ask's
 	   id, never on a re-read, so the backstop poll does not move a reader who has
 	   scrolled on purpose. */
+	const cardHere = openRow !== null;
 	useEffect(() => {
-		if (!open || openId === null) return;
+		if (!open || openId === null || !cardHere) return;
 		const region = scroller.current;
 		const card = Array.from(
 			region?.querySelectorAll<HTMLElement>('[data-testid="ask-card"]') ?? [],
@@ -366,7 +461,7 @@ export function AsksSheet({
 			const target = card.querySelector<HTMLElement>('[data-testid="ask-question-text"]') ?? card;
 			target.focus({ preventScroll: true });
 		}
-	}, [open, openId]);
+	}, [open, openId, cardHere]);
 	const sessionOf = (row: PendingAsk) =>
 		crossConversation ? String(row.session_id) : currentSessionId;
 	const nameOf = (row: PendingAsk) => {
@@ -446,43 +541,348 @@ export function AsksSheet({
 	/* THE SAME NUMBER AS THE DOCK, THE ROW CHIP AND THE BELL (design spec §2): the
 	   waiting ASKS, from the shared rule. Answered, timed-out and withdrawn rows
 	   read "caught up" instead of counting (mobile #326: a title of "8 timed out"
-	   over answered rows). A dead conversation's row is still left out, as before: its
-	   every op is refused with `ask_session_gone`, so counting it would promise an
-	   answer the backend will not take (agent review round 2, MINOR-3). */
-	const sheetTitle = askSheetTitle(rows.filter((row) => !isDeadConversation(row)));
-	const title =
-		sheetTitle.key === "waiting"
-			? messageRuntime.t("relay.asks.sheet.title_waiting", { count: sheetTitle.count })
-			: messageRuntime.t("relay.asks.sheet.title_plain");
+	   over answered rows).
 
-	/* The open ask's row, if it is in the current band (an expanded "Settled" row
-	   is drawn in place, not up here). */
-	const openRow = bands.current.find((row) => row.ask_id === openId);
+	   NO COUNT OF ANY KIND UNTIL THIS OPENING'S READ HAS LANDED: before it the rows
+	   are the last opening's, and "2 questions waiting" over asks answered since is
+	   the stale-title defect this title exists to avoid. "All caught up" is said
+	   only once the queue is KNOWN: while the read is in flight, or when it failed
+	   with nothing drawn, the bare noun stays. */
+	const heading = askSheetTitle(shownRows);
+	const queueKnown = readNow && (!error || shownRows.length > 0);
+	const title = !readNow
+		? messageRuntime.t("relay.asks.sheet.title_plain")
+		: heading.key === "waiting"
+			? messageRuntime.t("relay.asks.sheet.title_waiting", { count: heading.count })
+			: queueKnown
+				? messageRuntime.t("relay.asks.queue.caught_up")
+				: messageRuntime.t("relay.asks.sheet.title_plain");
+
+	/* ---- the queue's walk after a settle ---- */
+
+	/** The latest rows, for timers that fire after the render that armed them. */
+	const shownRowsRef = useRef(shownRows);
+	shownRowsRef.current = shownRows;
+
+	/** Where the sheet goes after a settle: the next waiting ask (with the green
+	 *  "Next" line when `strip`), or "All caught up". */
+	const moveOn = useCallback((verdict: AfterState, strip: boolean) => {
+		setView("step");
+		if (verdict.phase === "next") {
+			setChoice(verdict.next);
+			/* The reader's place goes with it, so the next question is the next thing
+			   read instead of focus falling to the buttons the last card left. */
+			setFocusAsk(verdict.next);
+			setAfter(strip ? verdict : null);
+			return;
+		}
+		/* Nothing to walk on to: the answered card (and the control that had focus) is
+		   gone, so the reader's place goes to the sheet's ✕. */
+		setChoice(null);
+		setAfter(verdict);
+		setCloseFocus((n) => n + 1);
+	}, []);
+
+	/* The "Sent" hold: `SENT_HOLD_MS` after an answer landed the sheet moves to the
+	   next waiting ask, read from the queue AS IT IS NOW so a question that arrived in
+	   the meantime is not walked past. Any press that takes the reader elsewhere
+	   replaces `after`, which cancels this. */
+	useEffect(() => {
+		if (!open || after?.phase !== "sent") return;
+		const { askId, done } = after;
+		const timer = setTimeout(() => {
+			const now = shownRowsRef.current;
+			const held = settledRows.current.get(askId);
+			/* The settled row stays in the ring by its own facts even when the read
+			   no longer lists it. */
+			const ring = held === undefined || now.some((row) => row.ask_id === askId) ? now : [...now, held];
+			moveOn(afterAdvance({ rows: ring, settledId: askId, done }), true);
+		}, SENT_HOLD_MS);
+		return () => clearTimeout(timer);
+	}, [after, open, moveOn]);
+
+	/* The "Next: a-xxxx" line is a pointer, not a status to keep: it goes after
+	   `NEXT_LINE_MS` (it was announced when it appeared), or at the reader's first
+	   move, which replaces `after`. */
+	useEffect(() => {
+		if (!open || after?.phase !== "next") return;
+		const timer = setTimeout(() => setAfter(null), NEXT_LINE_MS);
+		return () => clearTimeout(timer);
+	}, [after, open]);
+
+	/* "All caught up": the sheet closes itself `CAUGHT_UP_CLOSE_MS` later, unless the
+	   reader asked for less motion (then it stays, announced) or a question arrived
+	   meanwhile (then the line goes and the queue is shown). The close handler is
+	   read through a ref so a parent re-render does not restart the countdown. */
+	const waitingNow = waitingRows.length;
+	useEffect(() => {
+		if (after?.phase !== "done" || !open) return;
+		if (waitingNow > 0) {
+			setAfter(null);
+			return;
+		}
+		if (!closeAllowed) return;
+		const timer = setTimeout(() => onCloseRef.current(), CAUGHT_UP_CLOSE_MS);
+		return () => clearTimeout(timer);
+	}, [after, open, waitingNow, closeAllowed]);
+
+	/* "Sent" is only the word for a count of answers: once the sitting has declined
+	   or dismissed anything the line is the neutral "Done". */
+	const afterLine =
+		after === null
+			? null
+			: declinedInSitting.current
+				? messageRuntime.t("relay.asks.queue.done")
+				: after.phase === "done"
+					? messageRuntime.t("relay.asks.queue.sent", { done: String(after.done), total: String(after.done) })
+					: after.phase === "next"
+						? messageRuntime.t("relay.asks.queue.sent_next", { done: String(after.done), total: String(after.total), id: after.next })
+						: messageRuntime.t("relay.asks.queue.sent", { done: String(after.done), total: String(after.total) });
+
+	/* ---- questions that arrive while the sheet is open ---- */
+
+	const token = useId();
+	useEffect(() => (open ? registerOpenAskSheet(token) : undefined), [open, token]);
+	const presence = useAskSheetPresence();
+	/* A CONVERSATION'S OWN SHEET DRAWS ITS OWN ARRIVALS. Another conversation's ask
+	   cannot be shown here (this sheet holds only the rows of the conversation it was
+	   opened from), so it is not counted: its banner stays held under the sheet and
+	   is there again when it closes. The drawer's sheet holds every conversation. */
+	const newIds = useMemo(
+		() =>
+			open
+				? newArrivals({
+						arrived: presence.arrived.filter(
+							(id) => crossConversation || (presence.sessionOf[id] ?? "") === "" || presence.sessionOf[id] === currentSessionId,
+						),
+						acknowledged: new Set(presence.acknowledged),
+						rows: shownRows,
+					})
+				: [],
+		[open, presence, shownRows, crossConversation, currentSessionId],
+	);
+	/* An ask in front is an ask shown: it no longer counts as new, and a banner for
+	   it is not owed when the sheet closes. */
+	useEffect(() => {
+		if (open && openId !== null) acknowledgeAskArrivals([openId]);
+	}, [open, openId]);
+	/* The cue reaches the sheet before the sheet's own read does: read once for any
+	   new ask the rows do not hold yet. */
+	const unknownNew = newIds.filter((id) => !shownRows.some((row) => row.ask_id === id)).join(",");
+	useEffect(() => {
+		if (unknownNew !== "") void load();
+		// The joined ids ARE the trigger; `load` is stable.
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [unknownNew]);
+
+	/** AFTER THE CARD SETTLED an ask (the card sent it; the sheet decides where the
+	    reader goes next). A WAITING ask is done: count it, then say so. An answer
+	    holds the card under a green "Sent" line and the sheet moves on
+	    `SENT_HOLD_MS` later (the effect above); a decline or a dismissal is not a
+	    "send", so it moves at once with no such line. */
 	const settled = (row: PendingAsk, kind: "respond" | "decline" | "dismiss") => {
 		/* A NON-DISMISSAL SETTLEMENT RETIRES THE RECEIPT (M1): after answering, an
 		   unretired "Dismissed — …" would describe the operator's previous act as
 		   though it were their last. */
 		if (kind !== "dismiss") setReceipt(null);
-		/* ANSWERING WALKS ON (design §5.3): the next ask that can still take an
-		   answer opens and takes the reader's place; none leaves the sheet showing
-		   what is settled. The re-read below is a round trip, so the next ask is
-		   chosen from the rows already here. */
-		const next = pickOpen(bands.current, row.ask_id, false);
-		setChoice(next ? next.ask_id : null);
-		setFocusAsk(next ? next.ask_id : null);
-		// Nothing to walk on to: the answered card (and the control that had
-		// focus) is gone, so the reader's place goes to the sheet's ✕.
-		if (!next) setCloseFocus((n) => n + 1);
+		/* Read BEFORE the re-read replaces the row: whether this ask was waiting is a
+		   fact about the moment it was answered. */
+		const wasWaiting = String(row.status || "open") === "open";
+		setSettledIds((previous) => new Set(previous).add(row.ask_id));
+		settledRows.current.set(row.ask_id, row);
+		if (wasWaiting) {
+			if (kind !== "respond") declinedInSitting.current = true;
+			doneCount.current += 1;
+			const facts = { rows: shownRows, settledId: row.ask_id, done: doneCount.current };
+			if (kind === "respond") setAfter(afterSent(facts));
+			else moveOn(afterAdvance(facts), false);
+		} else {
+			/* A LAPSED ask's Dismiss (reached from the list): back to the list, where
+			   the rest of the queue is; it never joined the walk. */
+			setView("list");
+			setChoice(null);
+			setCloseFocus((n) => n + 1);
+		}
 		void load();
 	};
 	const dismissed = (askId: string, reason: "moot" | "answered_in_chat" | undefined) =>
 		setReceipt({ askId, reason: reason ?? "lapsed" });
-	/** A collapsed ask: ONE line — the state sentence, then the start of the
-	    question, then the caret. A tap opens it (and closes the current one). A
-	    settled ask expands in place into its receipt, under the line. */
-	const collapsedRow = (row: PendingAsk, expanded: boolean) => {
+
+	/* ---- the queue's header and its moves ---- */
+
+	/** Take the reader to an ask in Step: the one move every control makes. Each ask
+	    keeps its own draft (it lives in the store, keyed by ask), so coming back
+	    finds it as typed. */
+	const goTo = (askId: string | null) => {
+		setAfter(null);
+		setView("step");
+		setChoice(askId);
+	};
+	const stepBy = (delta: -1 | 1) => {
+		/* A send in flight owns the card (a swipe comes this way too). */
+		if (settleBusy) return;
+		const target = delta < 0 ? stepper.prev : stepper.next;
+		if (target !== null) goTo(target);
+	};
+	const chooseView = (next: QueueView) => {
+		if (settleBusy) return;
+		setAfter(null);
+		setView(next);
+		/* Step opens on the ask the reader was on if it waits, else the head; List
+		   starts with nothing expanded. */
+		setChoice(next === "step" && stepper.position !== null && openId !== null ? openId : null);
+	};
+	/* "Show" on the new-arrivals strip: the first new ask in queue order, in Step. A
+	   new ask the read never returned (answered in the meantime) is dropped rather
+	   than left as a strip that points nowhere. */
+	const showNew = () => {
+		/* Moving the card mid-send would mark the ask seen without showing it. */
+		if (settleBusy) return;
+		const target = waitingRows.find((row) => newIds.includes(row.ask_id));
+		if (target === undefined) {
+			acknowledgeAskArrivals(newIds);
+			void load();
+			return;
+		}
+		/* Only the ask the reader is taken to is marked seen: the others keep the strip
+		   counting until they are shown too. */
+		acknowledgeAskArrivals([target.ask_id]);
+		goTo(target.ask_id);
+	};
+	/* A HORIZONTAL SWIPE ON THE CARD STEPS THE SAME WAY THE ARROWS DO, by touch only
+	   (a mouse drag selects text). `touch-action: pan-y` on the card hands the page's
+	   vertical scroll to the browser and leaves horizontal travel to us, so scrolling a
+	   tall card is never claimed; a vertical pan cancels the pointer and nothing steps.
+	   A text field is left alone: a drag inside it moves the caret. */
+	const swipeFrom = useRef<{ x: number; y: number; id: number } | null>(null);
+	const swipeable = shownView === "step" && stepper.position !== null && stepper.total > 1;
+	const swipeHandlers = swipeable
+		? {
+				onPointerDown: (event: React.PointerEvent<HTMLDivElement>) => {
+					const target = event.target as HTMLElement;
+					if (event.pointerType !== "touch" || target.closest("input, textarea, select, [contenteditable]")) return;
+					swipeFrom.current = { x: event.clientX, y: event.clientY, id: event.pointerId };
+				},
+				onPointerUp: (event: React.PointerEvent<HTMLDivElement>) => {
+					const start = swipeFrom.current;
+					swipeFrom.current = null;
+					if (!start || start.id !== event.pointerId) return;
+					const direction = swipeStep({
+						dx: event.clientX - start.x,
+						dy: event.clientY - start.y,
+						rtl: document.documentElement.dir === "rtl",
+					});
+					if (direction !== 0) stepBy(direction);
+				},
+				onPointerCancel: () => {
+					swipeFrom.current = null;
+				},
+			}
+		: {};
+
+	const arrow = (delta: -1 | 1) => {
+		const target = delta < 0 ? stepper.prev : stepper.next;
+		const off = target === null || settleBusy;
+		return (
+			<button
+				type="button"
+				aria-label={delta < 0 ? messageRuntime.t("relay.asks.queue.previous") : messageRuntime.t("relay.asks.queue.next")}
+				disabled={off}
+				onClick={() => stepBy(delta)}
+				data-testid={delta < 0 ? "ask-step-prev" : "ask-step-next"}
+				className="flex size-11 shrink-0 items-center justify-center rounded-sm active:bg-surface"
+			>
+				{/* The glyph points at where the ask lies: it mirrors in a right-to-left
+				    layout (`lo-directional`), where "next" is to the left. */}
+				<span aria-hidden className={cn("lo-directional text-heading", off ? "text-ink-dim" : "text-ink")}>
+					{delta < 0 ? "‹" : "›"}
+				</span>
+			</button>
+		);
+	};
+	const positionText =
+		stepper.position === null
+			? null
+			: messageRuntime.t(largeText ? "relay.asks.queue.position_short" : "relay.asks.queue.position", {
+					current: String(stepper.position),
+					total: String(stepper.total),
+				});
+	/* What stands where the arrows would: a timed-out or settled ask reached from the
+	   list has no place in the walk, so it is named instead. */
+	const openStatus = String(openRow?.status || "open");
+	const sideLabel =
+		shownView === "step" && stepper.position === null && openRow !== null && after?.phase !== "sent"
+			? isOutstanding(openStatus) && openStatus === "open"
+				? null
+				: isLapsed(openRow) || openStatus === "expired"
+					? messageRuntime.t("relay.asks.queue.timed_out")
+					: messageRuntime.t("relay.asks.sheet.settled")
+			: null;
+	const navVisible = readNow && (shownRows.length >= 2 || after !== null);
+	/* The toggle has nothing to toggle once no ask waits: the list is then the only
+	   view. It stays where a card is open (a timed-out or settled ask reached from the
+	   list), as the way back to it. */
+	const showToggle = waitingRows.length > 0 || (shownView === "step" && after === null);
+	const showStepper = shownView === "step" && stepper.position !== null && stepper.total > 1;
+	const panelId = `${token}-queue`;
+	const tabId = (value: QueueView) => `${token}-view-${value}`;
+
+	/* WHAT ARRIVED, said as specifically as the rows allow: one new ask from another
+	   conversation names it (the banner's own wording); anything else is a count. */
+	const onlyNew = newIds.length === 1 ? shownRows.find((row) => row.ask_id === newIds[0]) : undefined;
+	const onlyNewName =
+		onlyNew && String(onlyNew.session_id || "") !== currentSessionId ? nameOf(onlyNew) : null;
+	const arrivedText =
+		onlyNewName !== null
+			? messageRuntime.t("relay.asks.arrival.one", { name: onlyNewName })
+			: messageRuntime.t("relay.asks.queue.arrived", { count: newIds.length });
+	const showHint =
+		newIds.length > 1
+			? messageRuntime.t("relay.asks.arrival.many_mixed", { count: newIds.length })
+			: onlyNewName !== null
+				? messageRuntime.t("relay.asks.arrival.one", { name: onlyNewName })
+				: messageRuntime.t("relay.asks.arrival.one_unnamed");
+	const arrivedStrip =
+		newIds.length === 0 ? null : (
+			<div
+				role="status"
+				data-testid="ask-sheet-arrived"
+				className="order-first mb-2 flex items-center gap-x-2 rounded-md border border-info-border bg-info-wash ps-3 pe-1"
+			>
+				<span aria-hidden className="text-meta text-info">
+					●
+				</span>
+				<span className="min-w-0 flex-1 py-2 text-start text-body-sm text-ink">{arrivedText}</span>
+				<button
+					type="button"
+					aria-label={messageRuntime.t("relay.asks.queue.show")}
+					aria-describedby={`${token}-show-hint`}
+					disabled={settleBusy}
+					onClick={showNew}
+					data-testid="ask-sheet-arrived-show"
+					className="flex min-h-11 min-w-11 items-center justify-center rounded-sm border border-control bg-accent-wash px-3 text-body-sm font-medium text-ink disabled:opacity-60"
+				>
+					{messageRuntime.t("relay.asks.queue.show")}
+				</button>
+				<span id={`${token}-show-hint`} className="sr-only">
+					{showHint}
+				</span>
+			</div>
+		);
+	/* WHERE THE ANSWER'S CONTROLS ARE PINNED the strip rides WITH them, in the pinned
+	   bar: the bar is bottom-anchored, so the card the reader is answering keeps its
+	   place (a strip above the card pushed it down by the strip's height, mid-answer).
+	   With no card drawn (a list, caught up) it sits under the header instead. */
+	const cardDrawn = shownView === "step" && openRow !== null && after?.phase !== "sent";
+	const stripInBar = cardDrawn && barEl !== null;
+
+	/** A collapsed ask: ONE line, the question first, then its state, then the id at
+	    the end. In the list a waiting or timed-out row takes the reader to its card
+	    (Step); a settled row expands in place into its receipt, under the line. */
+	const collapsedRow = (row: PendingAsk, inPlace: boolean) => {
 		const state = askStateOf(row, nowMs);
 		const asked = questionStart(row);
+		const expanded = inPlace && openId === row.ask_id;
 		return (
 			<div key={`${sessionOf(row)}:${row.ask_id}`} className="flex flex-col gap-1">
 				{/* THE ID SITS BESIDE THE ROW, not inside it (spec §2, §4): the row is
@@ -490,43 +890,43 @@ export function AsksSheet({
 				    unreachable as its own target. The foot keeps the click-to-copy door
 				    at the 44 px floor while the row keeps its whole-line press. */}
 				<div className="flex flex-wrap items-start gap-1">
-				<button
-					type="button"
-					aria-expanded={expanded}
-					data-testid="ask-row"
-					data-ask-id={row.ask_id}
-					onClick={() => setChoice(expanded ? undefined : row.ask_id)}
-					className="flex min-h-11 min-w-0 flex-1 items-start gap-2 rounded-sm py-1 text-start active:bg-surface"
-				>
-					{/* THE QUESTION LEADS, the state sentence follows on its own line and is
-					    never cut: a waiting row is read for WHAT it asks first, and the state
-					    sentence is the part that must stay whole. The conversation's name
-					    (data) is the row's own first line when the sheet holds several
-					    conversations. The caret stays on the first line, beside the text it
-					    opens, and mirrors in a right-to-left layout (`lo-directional`). */}
-					<span className="flex min-w-0 flex-1 flex-col">
-						{crossConversation ? (
-							<span dir={contentDir(nameOf(row))} className="truncate text-start text-meta text-ink-muted">
-								{nameOf(row)}
-							</span>
-						) : null}
-						{asked === "" ? null : (
-							<span
-								dir={contentDir(asked)}
-								className="line-clamp-2 text-start text-body-sm font-medium break-words text-ink"
-							>
-								{asked}
-							</span>
-						)}
-						<span className="text-start text-meta">
-							<span className={askToneClass(state.tone)}>{state.text}</span>
-							{row.urgent && !expanded ? (
-								<span className="font-medium text-warning"> {messageRuntime.t("relay.asks.card.urgent")}</span>
+					<button
+						type="button"
+						aria-expanded={inPlace ? expanded : undefined}
+						data-testid="ask-row"
+						data-ask-id={row.ask_id}
+						onClick={() => (inPlace ? setChoice(expanded ? null : row.ask_id) : goTo(row.ask_id))}
+						className="flex min-h-11 min-w-0 flex-1 items-start gap-2 rounded-sm py-1 text-start active:bg-surface"
+					>
+						{/* THE QUESTION LEADS, the state sentence follows on its own line and is
+						    never cut: a waiting row is read for WHAT it asks first, and the state
+						    sentence is the part that must stay whole. The conversation's name
+						    (data) is the row's own first line when the sheet holds several
+						    conversations. The caret stays on the first line, beside the text it
+						    opens, and mirrors in a right-to-left layout (`lo-directional`). */}
+						<span className="flex min-w-0 flex-1 flex-col">
+							{crossConversation ? (
+								<span dir={contentDir(nameOf(row))} className="truncate text-start text-meta text-ink-muted">
+									{nameOf(row)}
+								</span>
 							) : null}
+							{asked === "" ? null : (
+								<span
+									dir={contentDir(asked)}
+									className="line-clamp-2 text-start text-body-sm font-medium break-words text-ink"
+								>
+									{asked}
+								</span>
+							)}
+							<span className="text-start text-meta">
+								<span className={askToneClass(state.tone)}>{state.text}</span>
+								{row.urgent && !expanded ? (
+									<span className="font-medium text-warning"> {messageRuntime.t("relay.asks.card.urgent")}</span>
+								) : null}
+							</span>
 						</span>
-					</span>
-					<Chevron open={expanded} />
-				</button>
+						<Chevron open={expanded} />
+					</button>
 					<AskIdFoot askId={row.ask_id} className="shrink-0" align="title" />
 				</div>
 				{expanded ? (
@@ -536,13 +936,80 @@ export function AsksSheet({
 						nowMs={nowMs}
 						hideState
 						hideId
-						onSettled={(kind) => settled(row, kind)}
+						onSettled={(settledKind) => settled(row, settledKind)}
 						onDismissed={dismissed}
+						onBusyChange={setCardBusy}
 					/>
 				) : null}
 			</div>
 		);
 	};
+
+	const headerDetail =
+		afterLine !== null || (newIds.length > 0 && !stripInBar) || navVisible ? (
+			<div className="flex flex-col gap-2 px-3 pb-2">
+				{afterLine === null ? null : (
+					<div
+						role="status"
+						data-testid="ask-sheet-after"
+						className="flex items-center gap-x-2 rounded-md border border-success-border bg-success-wash px-3 py-2"
+					>
+						<span aria-hidden className="text-body-sm font-medium text-success">
+							✓
+						</span>
+						<span className="min-w-0 flex-1 text-start text-body-sm text-ink">{afterLine}</span>
+						{/* The title already says "All caught up" but a title is not a live region:
+						    the reader who asked for less motion keeps the sheet open and is told. */}
+						{after?.phase === "done" ? (
+							<span className="sr-only">{messageRuntime.t("relay.asks.queue.caught_up")}</span>
+						) : null}
+					</div>
+				)}
+				{stripInBar ? null : (
+					<div className="flex flex-col empty:hidden">{arrivedStrip}</div>
+				)}
+				{navVisible ? (
+					/* WRAPS at large text: the stepper and the toggle cannot share a line at 200 %. */
+					<div className="flex flex-wrap items-center gap-x-1">
+						{showStepper ? (
+							<>
+								{arrow(-1)}
+								<span
+									role="status"
+									aria-label={messageRuntime.t("relay.asks.queue.position_label", {
+										current: String(stepper.position ?? 0),
+										total: String(stepper.total),
+									})}
+									data-testid="ask-sheet-position"
+									className="min-w-0 shrink text-center text-body font-medium text-ink"
+								>
+									{positionText}
+								</span>
+								{arrow(1)}
+								<span className="flex-1" />
+							</>
+						) : (
+							<span className="min-w-0 flex-1 text-start text-meta font-medium text-ink-muted">{sideLabel ?? ""}</span>
+						)}
+						{showToggle ? (
+							<div className="ms-auto">
+								<Segmented
+									label={messageRuntime.t("relay.asks.queue.view_label")}
+									panelId={panelId}
+									value={shownView}
+									onChange={chooseView}
+									disabled={settleBusy}
+									options={[
+										{ value: "step", label: messageRuntime.t("relay.asks.queue.view_step"), id: tabId("step") },
+										{ value: "list", label: messageRuntime.t("relay.asks.queue.view_list"), id: tabId("list") },
+									]}
+								/>
+							</div>
+						) : null}
+					</div>
+				) : null}
+			</div>
+		) : undefined;
 
 	return (
 		<Sheet
@@ -551,6 +1018,7 @@ export function AsksSheet({
 			title={title}
 			scrollerRef={scroller}
 			closeFocusSignal={closeFocus}
+			headerDetail={headerDetail}
 			/* THE ANSWERING CONTROLS ARE PINNED, outside the scroller: content may
 			   scroll, the control that answers the card may not. The bar is empty (and
 			   collapsed) unless the open ask has something to answer with.
@@ -560,18 +1028,23 @@ export function AsksSheet({
 			   loading states turned a one-line sheet into a blank slab. The bar mounts
 			   with the card; `setBarEl` hands the card its portal target on the next
 			   render, the same one-frame gap the always-mounted bar had on first open,
-			   and clears it when the card goes. */
+			   and clears it when the card goes. NOT DURING THE "SENT" HOLD: the answered
+			   card stands as its receipt and offers nothing to press.
+
+			   The bar is a flex column so the arrivals strip, portalled into it, can sit
+			   above the card's own controls whatever order they mounted in. */
 			footer={
-				openRow ? (
-					<div
-						ref={setBarEl}
-						data-testid="asks-bar"
-						className="px-3 py-2 empty:hidden"
-					/>
+				cardDrawn ? (
+					<div ref={setBarEl} data-testid="asks-bar" className="flex flex-col px-3 py-2 empty:hidden" />
 				) : undefined
 			}
 		>
-			<div className="flex flex-col gap-3 p-3">
+			<div
+				role="tabpanel"
+				id={panelId}
+				aria-labelledby={navVisible && showToggle ? tabId(shownView) : undefined}
+				className="flex flex-col gap-3 p-3"
+			>
 				{error ? (
 					<div className="flex flex-col items-start gap-2">
 						<p className="text-start text-body-sm text-danger">{error}</p>
@@ -612,38 +1085,57 @@ export function AsksSheet({
 						{messageRuntime.t("relay.asks.sheet.empty")}
 					</p>
 				) : null}
-				{/* THE OPEN ASK, FIRST: one card, whichever position the queue holds it in —
-				    the reader opened it to read it, and it is the one the pinned bar answers. */}
-				{openRow ? (
-					<AskCard
-						key={`${sessionOf(openRow)}:${openRow.ask_id}`}
-						row={openRow}
-						sessionId={sessionOf(openRow)}
-						nowMs={nowMs}
-						footerSlot={barEl}
-						lead={leadOf(openRow)}
-						focusQuestion={focusAsk === openRow.ask_id}
-						onFocused={() => setFocusAsk(null)}
-						onSettled={(kind) => settled(openRow, kind)}
-						onDismissed={dismissed}
-					/>
-				) : null}
-				{/* The other asks still waiting (or lapsed), one line each. Opening one
-				    closes the current one. */}
-				{bands.current
-					.filter((row) => row.ask_id !== openId)
-					.map((row) => collapsedRow(row, false))}
-				{/* SETTLED ASKS go under their own heading, below everything that still
-				    waits, and expand IN PLACE into their receipt. */}
-				{bands.done.length > 0 ? (
+				{/* STEP: the ask in front, ONE card — the reader came to read it, and it is
+				    the one the pinned bar answers. LIST: one row per ask (waiting first, in
+				    queue order), the timed-out ones under their own heading, then the
+				    settled ones, which expand in place into their receipt. */}
+				{shownView === "step" ? (
+					openRow ? (
+						<div
+							{...swipeHandlers}
+							/* The sent card is a receipt in waiting: nothing on it can be pressed or
+							   changed while the hold runs, so a second send is not possible. */
+							inert={after?.phase === "sent" || undefined}
+							style={{ touchAction: swipeable ? "pan-y" : undefined }}
+						>
+							<AskCard
+								key={`${sessionOf(openRow)}:${openRow.ask_id}`}
+								row={openRow}
+								sessionId={sessionOf(openRow)}
+								nowMs={nowMs}
+								footerSlot={after?.phase === "sent" ? null : barEl}
+								lead={leadOf(openRow)}
+								focusQuestion={focusAsk === openRow.ask_id}
+								onFocused={() => setFocusAsk(null)}
+								onSettled={(kind) => settled(openRow, kind)}
+								onDismissed={dismissed}
+								onBusyChange={setCardBusy}
+							/>
+						</div>
+					) : null
+				) : (
 					<>
-						<h3 className="pt-1 text-meta font-medium text-ink-muted">
-							{messageRuntime.t("relay.asks.sheet.settled")}
-						</h3>
-						{bands.done.map((row) => collapsedRow(row, openId === row.ask_id))}
+						{waitingRows.map((row) => collapsedRow(row, false))}
+						{lapsedRows.length > 0 ? (
+							<>
+								<h3 className="pt-1 text-meta font-medium text-ink-muted">
+									{messageRuntime.t("relay.asks.queue.timed_out")}
+								</h3>
+								{lapsedRows.map((row) => collapsedRow(row, false))}
+							</>
+						) : null}
+						{settledRowsBand.length > 0 ? (
+							<>
+								<h3 className="pt-1 text-meta font-medium text-ink-muted">
+									{messageRuntime.t("relay.asks.sheet.settled")}
+								</h3>
+								{settledRowsBand.map((row) => collapsedRow(row, true))}
+							</>
+						) : null}
 					</>
-				) : null}
+				)}
 			</div>
+			{stripInBar && arrivedStrip && barEl ? createPortal(arrivedStrip, barEl) : null}
 		</Sheet>
 	);
 }
