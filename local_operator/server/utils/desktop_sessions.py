@@ -12927,6 +12927,24 @@ class DesktopSessions:
                 # ABSENCE is evidence of nothing.
                 raise KeyError("Unknown session")
             marker_cwd = (stored or {}).get("cwd")
+            from local_operator.session import creation
+
+            durable_cwd = creation.read_session_cwd(path)
+            if durable_cwd and os.path.isabs(durable_cwd) and os.path.isdir(durable_cwd):
+                use_durable = True
+                if isinstance(marker_cwd, str) and marker_cwd:
+                    try:
+                        marker_mtime = (path / DESKTOP_MARKER_NAME).stat().st_mtime_ns
+                        cwd_mtime = (path / creation.CWD_RECORD_NAME).stat().st_mtime_ns
+                        if marker_mtime > cwd_mtime:
+                            use_durable = False
+                    except OSError:
+                        pass
+                if use_durable:
+                    return _LocatedSession(
+                        durable_cwd,
+                        marker_cwd if isinstance(marker_cwd, str) and marker_cwd else None,
+                    )
             if isinstance(marker_cwd, str) and marker_cwd:
                 return _LocatedSession(marker_cwd, marker_cwd)
             # The cold facade restores cwd from the durable canonical

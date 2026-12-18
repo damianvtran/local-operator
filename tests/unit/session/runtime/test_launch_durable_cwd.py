@@ -255,3 +255,79 @@ def test_the_hosted_fork_route_is_handed_the_same_directory(
     monkeypatch.setattr(launch, "_spawn_runtime_hosted", lambda _sid, cwd, **_k: seen.append(cwd))
     _spawn_runtime(OWN, "", defer_materialise=False, config_dir=config)
     assert seen == [str(own)]
+
+
+# --------------------------------------------------------------------------
+# Durable cwd.json precedence over stale desktop.json (issue #5471)
+# --------------------------------------------------------------------------
+
+
+def test_newer_cwd_json_wins_over_stale_desktop_marker(tmp_path: Path) -> None:
+    """An exec-resume in folder B updates cwd.json; restart must stay in B."""
+    import os
+    from local_operator.session import creation
+
+    config, own, other = _tree(tmp_path)
+    session_dir = config / "sessions" / OWN
+    _record_cwd(config, own)
+    os.utime(session_dir / "desktop.json", ns=(1_000_000_000, 1_000_000_000))
+    assert creation.record_session_cwd(session_dir, str(other), source="runtime")
+
+    assert _durable_cwd_for_restart(config, OWN) == str(other)
+    with _captured_spawn() as seen:
+        _spawn_runtime(OWN, "", defer_materialise=False, config_dir=config)
+    assert seen == [str(other)]
+
+
+def test_deleted_cwd_json_target_falls_back_to_desktop_marker(tmp_path: Path) -> None:
+    """If cwd.json names a removed directory, fall back to a live desktop.json."""
+    import os
+    from local_operator.session import creation
+
+    config, own, other = _tree(tmp_path)
+    session_dir = config / "sessions" / OWN
+    _record_cwd(config, own)
+    os.utime(session_dir / "desktop.json", ns=(1_000_000_000, 1_000_000_000))
+    assert creation.record_session_cwd(session_dir, str(other), source="runtime")
+    other.rmdir()
+
+    assert _durable_cwd_for_restart(config, OWN) == str(own)
+
+
+def test_newer_desktop_marker_still_wins_over_older_cwd_json(tmp_path: Path) -> None:
+    """A cold desktop move writes desktop.json after cwd.json and must not be undone."""
+    import os
+    from local_operator.session import creation
+
+    config, own, other = _tree(tmp_path)
+    session_dir = config / "sessions" / OWN
+    assert creation.record_session_cwd(session_dir, str(own), source="runtime")
+    os.utime(session_dir / creation.CWD_RECORD_NAME, ns=(1_000_000_000, 1_000_000_000))
+    _record_cwd(config, other)
+
+    assert _durable_cwd_for_restart(config, OWN) == str(other)
+
+
+def test_desktop_locate_prefers_newer_cwd_json_over_stale_marker(tmp_path: Path) -> None:
+    """Desktop send resolves through _locate and must honor a newer cwd.json."""
+    import os
+    from local_operator.server.utils.desktop_sessions import DesktopSessions
+    from local_operator.session import creation
+
+    config, own, other = _tree(tmp_path)
+    session_dir = config / "sessions" / OWN
+    _record_cwd(config, own)
+    os.utime(session_dir / "desktop.json", ns=(1_000_000_000, 1_000_000_000))
+    assert creation.record_session_cwd(session_dir, str(other), source="runtime")
+
+    pool = DesktopSessions(config)
+    located = pool._locate(OWN)
+    assert located.cwd == str(other)
+    assert located.marker_cwd == str(own)
+
+    # When desktop.json is strictly newer (e.g. cold or half-applied move), marker wins.
+    _record_cwd(config, own)
+    os.utime(session_dir / creation.CWD_RECORD_NAME, ns=(1_000_000_000, 1_000_000_000))
+    located_after_move = pool._locate(OWN)
+    assert located_after_move.cwd == str(own)
+    assert located_after_move.marker_cwd == str(own)

@@ -1455,15 +1455,42 @@ def _durable_cwd_for_restart(config_dir: Path, session_id: str) -> str:
     # ``sessions/`` (the mobile door applies the same check before it reads).
     if not name or Path(name).name != name:
         return ""
+    session_dir = Path(config_dir) / "sessions" / name
+
+    from local_operator.session import creation
+
+    durable = ""
+    try:
+        candidate = creation.read_session_cwd(session_dir)
+        if candidate and os.path.isabs(candidate) and os.path.isdir(candidate):
+            durable = candidate
+    except Exception:  # noqa: BLE001
+        durable = ""
+
+    if durable:
+        # Prefer cwd.json when it is at least as recent as desktop.json (or when
+        # no desktop marker exists). If desktop.json was written strictly later
+        # (e.g. a cold desktop move), let desktop.json win below.
+        cwd_newer_or_only = True
+        try:
+            marker_mtime = (session_dir / "desktop.json").stat().st_mtime_ns
+            cwd_mtime = (session_dir / creation.CWD_RECORD_NAME).stat().st_mtime_ns
+            if marker_mtime > cwd_mtime:
+                cwd_newer_or_only = False
+        except OSError:
+            pass
+        if cwd_newer_or_only:
+            return durable
+
     from local_operator.session_files.service import session_cwd
 
     try:
-        recorded = session_cwd(config_dir, name, Path(config_dir) / "sessions" / name)
+        recorded = session_cwd(config_dir, name, session_dir)
     except Exception:  # noqa: BLE001 — an unknown cwd only costs the HOME fallback
-        return ""
+        return durable
     recorded = str(recorded or "")
     if not recorded or not os.path.isabs(recorded) or not os.path.isdir(recorded):
-        return ""
+        return durable
     return recorded
 
 
