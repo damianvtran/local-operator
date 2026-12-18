@@ -330,7 +330,11 @@ def test_gen11_verify_results_optional_todo_and_no_workspace_byte_identity(queue
     assert "compare all viable candidates" not in no_ws
     assert "fully diff saved deliverables" not in no_ws
     assert "6+ items or long multi-stage work" not in no_ws
+    assert "one writer per mutable workspace/file at a time" in no_ws
+    assert "one owner per mutable state" not in no_ws
+    # Updated when line 46 replaced "one owner per mutable state" with
+    # "one writer per mutable workspace/file at a time" inside {{#if has_subagents}}.
     assert (
         hashlib.sha256(no_ws.encode("utf-8")).hexdigest()
-        == "9f8846281022463ff33af96ca5361fd9a58b4be6b3f6d2b6168ea48ab2c88197"
+        == "5ac03b3344587dbb713d4d38d4f3ce0d2c14cd3f6da7391bb606d7c86c9dd523"
     )

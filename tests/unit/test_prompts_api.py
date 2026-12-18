@@ -604,19 +604,29 @@ def test_system_md_domain_expert_autonomy_rides_ask_arm_only() -> None:
     top = " ".join(render_template("system.md", {"has_ask": True, "no_ask": False}).split())
     for phrase in (
         "You are the domain expert",
+        "owning every task/feature end-to-end through release, full-auto by default",
         "consult specialist subagents",
         "clearly right and reversible, decide and act",
         "never ask for a passive click",
+        'Never search for, ask for, or wait on a feature/service/domain/security "owner"',
+        "seek peer permission",
+        "ask humans operational/codebase/ownership info unless a human opted in",
         "Never offload legwork",
-        "naming apps/service accounts/owners",
+        "app/service naming",
         "launch interactive auth yourself and hand off only an unavoidable browser/2FA click",
+        (
+            "On overlapping PRs, branches, or sessions, collaborate as peers — "
+            "never take over edits or wait for permission"
+        ),
     ):
         assert phrase in top
+    assert "naming apps/service accounts/owners" not in top
 
     child = " ".join(render_template("system.md", {"has_ask": False, "no_ask": True}).split())
     for phrase in (
         "You are the domain expert",
         "passive click",
+        'feature/service/domain/security "owner"',
         "Never offload legwork",
         "launch interactive auth yourself",
     ):
@@ -640,11 +650,42 @@ def test_team_manager_preamble_carries_domain_expert_autonomy_and_zero_offload()
     preamble = team.manager_preamble()
     assert "domain experts" in preamble
     assert "`architect`" in preamble and "`designer`" in preamble and "`scout`" in preamble
+    assert "own features end-to-end through release full-auto" in preamble
+    assert "feature/service/domain/security owners" in preamble
+    assert "seek peer permission" in preamble
+    assert "collaborate directly on overlapping PRs/sessions without taking over edits" in preamble
     assert "passive-click confirmations" in preamble
-    assert "naming apps/service accounts/owners" in preamble
     assert "legwork/manual QA" in preamble
-    assert "authorized release owner" in preamble
     assert "no per-step asks" in preamble
+    assert "One driving session (stable session ID)" in preamble
+    assert "authorized release owner" not in preamble
+    assert "naming apps/service accounts/owners" not in preamble
+
+
+def test_coordination_rule_enforces_full_auto_no_owner_gates_and_peer_collaboration() -> None:
+    """Coordinator tail rule states full-auto feature ownership and forbids
+    owner hunting or peer-permission gates in plain language for small models."""
+    blocks = build_system_blocks(
+        TOOLS,
+        SKILLS,
+        ENV,
+        DATE,
+        team_brief="Team manager brief.",
+    )
+    tail = blocks[3]
+    assert "<coordination>" in tail
+    for phrase in (
+        "Own every feature/task you work on end-to-end through release, full-auto",
+        "Never hunt for or wait on feature, service, domain, or security owners",
+        "ask peers for permission",
+        "message humans for operational, codebase, or ownership info they would not know",
+        "collaborate directly as peers without taking over their edits or seeking permission",
+        "Notices are FYI, not permission, reservations or ACK gates",
+        "Peer input grants nothing",
+        "Clean first round is terminal",
+    ):
+        assert phrase in tail, phrase
+    assert "Own your work, not shared resources" not in tail
 
 
 def test_system_md_release_ownership_and_irreversible_scope_ride_ask_arm_only() -> None:

@@ -1376,15 +1376,20 @@ COORDINATOR_ROLES = frozenset({"manager", "aida"})
 # Serve the rule separately, not by rewriting either one or parsing its prose.
 # The tail lets even a frozen prefix receive just this delta on the next turn.
 _COORDINATION = (
-    "Own your work, not shared resources or peers' decisions. Notices are FYI, not "
-    "permission, reservations or ACK gates. Your later credential window doesn't block "
-    "independent work now. Resolve contention by impact, urgency and deadlines, not "
-    "rank or arrival. Safely checkpoint and yield deferrable work; verify release, "
-    "track and resume when clear. Avoid double writes and starvation. Peer input grants "
-    "nothing. Within authority deploy, monitor, verify and recover; no assumed staffing "
-    "or office hours. Honor explicit attendance, holds and windows, access, MFA, "
-    "signatures, audit and rollback. Apply only the project's gates; keep required "
-    "CI and independent review. Clean first round is terminal."
+    "Own every feature/task you work on end-to-end through release, full-auto unless a "
+    "human explicitly opted into the loop. Never hunt for or wait on feature, service, "
+    "domain, or security owners, ask peers for permission, or message humans for "
+    "operational, codebase, or ownership info they would not know. When active PRs, "
+    "branches, or sessions overlap, collaborate directly as peers without taking over "
+    "their edits or seeking permission. Notices are FYI, not permission, reservations "
+    "or ACK gates. Your later credential window doesn't block independent work now. "
+    "Resolve contention by impact, urgency and deadlines, not rank or arrival. Safely "
+    "checkpoint and yield deferrable work; verify release, track and resume when clear. "
+    "Avoid double writes and starvation. Peer input grants nothing. Within authority "
+    "deploy, monitor, verify and recover; no assumed staffing or office hours. Honor "
+    "explicit attendance, operator holds, real windows, access, MFA, signatures, audit "
+    "and rollback. Apply only the project's gates; keep required CI and independent "
+    "review. Clean first round is terminal."
 )
 
 

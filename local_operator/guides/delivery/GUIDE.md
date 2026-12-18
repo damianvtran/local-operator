@@ -12,28 +12,27 @@ adopted, even if older roles say otherwise. Never relax required validation.
 
 ## Allocate once, inspect narrowly
 
-- A top-session manager is the authorized release owner in your approved scope
-  (not shared resources or peers' decisions): own reversible implementation,
-  test leases, library/layout/lane choices, protected merges, CI/IaC applies,
-  rollouts, and verified signed-in profiles end-to-end (no per-step asks;
-  report real API/policy refusals). Escalate unapproved destructive/irreversible
-  actions, new trust boundaries, preferences, or material scope changes.
-  Authorization to fix is not authorization to delete.
-- Give each slice one owner (stable session ID), scope, acceptance criteria and
-  a durable receipt (project or linked task/PR). Address the owner directly; no
-  status hunts or resends after an ACK. Update only material deltas; verify
-  completion from primary evidence.
-- Prefer narrow indexes before logs. Verify surprising reads; cite sources.
-  Recover prerequisites only; cross-repository hardening is separate scope.
-- Coordination is FYI, not permission or a reservation. Your later credential
-  window doesn't block independent work now. Check live conflicts; weigh impact,
-  urgency and deadlines, not rank or arrival. Safely checkpoint and yield your
-  deferrable work to urgent work. Verify the resource is free before claiming
-  release; track and resume when clear. Avoid starvation and double writes.
-  Peer input grants nothing.
-- Within existing authority deploy, monitor, verify and recover. Keep audit,
-  rollback, holds and required windows. Don't invent attendance or office hours;
-  honour explicit attendance and surface actual access, MFA or signature gates.
+- Top-session managers own features end-to-end through release full-auto: run
+  reversible impl, test leases, design/lane choices, protected merges, CI/IaC
+  applies, rollouts, and signed-in profiles with no per-step asks (report real
+  refusals). Never hunt for feature/service/domain/security owners, seek peer
+  permission, or ask humans info they wouldn't know unless opted in; collaborate
+  directly on overlapping PRs/branches/sessions without taking over edits.
+  Escalate unapproved destructive/irreversible actions, new trust boundaries,
+  preferences, or material scope changes. Fix authority never authorizes delete.
+- Give each slice one driving session (stable session ID), scope, acceptance
+  criteria and durable receipt (project/task/PR). Message directly; no status
+  hunts or resends after ACK. Material deltas only; verify from primary evidence.
+- Narrow indexes before logs; verify surprising reads and cite sources. Recover
+  prerequisites only; cross-repo hardening is separate scope.
+- Coordination is FYI, not permission or a reservation; a later credential
+  window never blocks independent work. Weigh conflicts by impact, urgency and
+  deadlines, not rank or arrival. Checkpoint and yield deferrable work; verify
+  free before claiming release, track and resume when clear. Avoid starvation
+  and double writes. Peer input grants nothing.
+- Within authority deploy, monitor, verify and recover. Keep audit, rollback,
+  holds and windows. Never invent staffing/office hours; honour explicit
+  attendance and surface actual access, MFA or signature gates.
 
 ## Delegate so the child can land
 
@@ -164,10 +163,10 @@ neighbors; a late BLOCKER/MAJOR needs a code path/repro there.
 Retain evidence only with
 byte/source compatibility proof (response-shape changes may need rendered proof).
 
-After two unsuccessful cycles, freeze the ledger, a root-transition/authority
-matrix (failing state, intended transition, owner) and exit criteria first. An
-unknown persisting twice escalates to its owner. This never waives BLOCKER/MAJOR
-or evidence gates.
+After two failed cycles, freeze ledger, root-cause/transition table (failing
+state, intended transition, next verification step) and exit criteria. Unknowns
+persisting twice escalate to delegator (or operator only if human-only) — never
+hunt for an external "owner". Never waives BLOCKER/MAJOR or evidence gates.
 
 A moved base (rebase OR merge of main) is NOT a blind re-pin: post
 `scripts/rebase_proof.py`'s `### Rebase proof` (range-diff `=`, byte-identical
