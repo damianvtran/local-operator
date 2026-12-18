@@ -39,14 +39,23 @@ def quota_model_entry(
     preserve the pricing contract: a stated zero is exactly ``0.0`` and an
     unreported price remains the unknown ``-1``, never an invented free row.
     """
+    strict = bool(getattr(controller, "_strict_reads", False))
+    if strict:
+        from local_operator.providers.usage import PASSIVE_USAGE_PROVIDERS
+
+        if credential_provider_id(provider) in PASSIVE_USAGE_PROVIDERS:
+            # The verdict's only model inputs are registry price/routing facts.
+            # An account-scoped cached listing adds no passive-quota evidence and
+            # is ambiguous when two login rows name different catalogue scopes.
+            return controller.entry_for(provider, model_id)
     try:
         rows = controller.initial_catalogue()
     except Exception:  # noqa: BLE001 — a broken frame falls back to the registry row
-        if getattr(controller, "_strict_reads", False):
+        if strict:
             raise
         rows = []
     matches = [row for row in rows if row.provider == provider and row.model_id == model_id]
-    if getattr(controller, "_strict_reads", False) and len(matches) > 1:
+    if strict and len(matches) > 1:
         raise ValueError("ambiguous cached model-entry evidence")
     if matches:
         return matches[0]
@@ -76,13 +85,15 @@ def quota_api_key_present(controller: "ProviderController", provider: str) -> bo
             raise
         return True
     try:
-        rows = controller.auth_store.list_credentials(credential_provider_id(provider))
+        if strict:
+            rows = controller.credential_rows_for_evidence(credential_provider_id(provider))
+        else:
+            # Desktop/TUI facades predate the incident-only strict helper.
+            rows = controller.auth_store.list_credentials(credential_provider_id(provider))
     except Exception:  # noqa: BLE001 — unreadable store cannot prove the absence
         if strict:
             raise
         return True
-    if strict and not isinstance(rows, list):
-        raise ValueError("ambiguous credential-row evidence")
     return any(getattr(row, "credential_type", None) == "api_key" for row in rows)
 
 

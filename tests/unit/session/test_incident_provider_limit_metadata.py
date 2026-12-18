@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric import ec
 
 from local_operator.harness.message_types import SESSION_INCIDENT_MESSAGE_TYPE
 from local_operator.harness.types import (
@@ -23,7 +24,7 @@ from local_operator.harness.types import (
     StreamModelEvent,
 )
 from local_operator.providers import radient_recovery as rr
-from local_operator.providers.auth_store import AuthStore
+from local_operator.providers.auth_store import AuthStore, OAuthAccess
 from local_operator.providers.controller import ProviderController
 from local_operator.providers.failover import ProviderError, stream_with_failover
 from local_operator.providers.usage import UsageAmount, UsageLimit, UsageReport
@@ -1096,3 +1097,221 @@ async def test_direct_journal_samples_observation_before_any_await(
     assert clock["now_ms"] == NOW_MS + 5_000
     assert details["provider_limit"]["observed_at_ms"] == NOW_MS
     assert details["provider_limit"]["evidence_at_ms"] == NOW_MS
+
+
+def _inventory_spy(
+    monkeypatch: pytest.MonkeyPatch,
+    store: AuthStore,
+    *,
+    only: list[Any] | None = None,
+) -> tuple[list[str | None], list[str]]:
+    """Record account-read scope while preserving real authoritative IDs."""
+    reads: list[str | None] = []
+    guards: list[str] = []
+    real_list = store.list_credentials
+    real_current_ids = store.current_credential_ids
+
+    def list_spy(provider: str | None = None, include_disabled: bool = False) -> list[Any]:
+        reads.append(provider)
+        if only is not None:
+            return list(only)
+        return real_list(provider, include_disabled=include_disabled)
+
+    def current_ids_spy(provider: str) -> frozenset[int] | None:
+        guards.append(provider)
+        return real_current_ids(provider)
+
+    monkeypatch.setattr(store, "list_credentials", list_spy)
+    monkeypatch.setattr(store, "current_credential_ids", current_ids_spy)
+    return reads, guards
+
+
+def _seed_muse_account(store: AuthStore, subject: str, used_percent: int) -> Any:
+    row = store.upsert_credential(
+        "meta-muse",
+        {
+            "type": "oauth",
+            "access": f"LLM|{1234 if subject == 'A' else 5678}|fixture_subscription_key_{subject}",
+            "email": f"{subject}@example.invalid",
+        },
+    )
+    access = OAuthAccess(access_token="synthetic", credential_id=row.id, raw=row.data, kind="oauth")
+    observed = {
+        "observedAtMs": NOW_MS - 1_000,
+        "source": "responses",
+        "window": {
+            "usedPercent": used_percent,
+            "windowDurationMins": 300,
+            "resetsAtMs": NOW_MS + 3_600_000,
+        },
+        "weekly": {
+            "usedPercent": used_percent,
+            "resetsAtMs": NOW_MS + 7_200_000,
+        },
+    }
+    assert store.record_muse_usage(access, observed)
+    return row
+
+
+def _seed_google_account(store: AuthStore, subject: str, *, depleted: bool) -> Any:
+    key = ec.generate_private_key(ec.SECP256R1())
+    row = store.upsert_credential(
+        "google-ai-ultra",
+        {
+            "type": "oauth",
+            "account_id": subject,
+            "email": f"{subject}@example.invalid",
+            "client_id": "isolated-fixture.apps.googleusercontent.com",
+            "access": f"synthetic-access-{subject}",
+            "refresh": f"synthetic-refresh-{subject}",
+            "expires": NOW_MS + 900_000,
+            "dpop_private": format(key.private_numbers().private_value, "064x"),
+        },
+    )
+    access = OAuthAccess(access_token="synthetic", credential_id=row.id, raw=row.data, kind="oauth")
+    if depleted:
+        assert store.record_google_ai_ultra_outcome(
+            access,
+            "exhausted",
+            sent_at_ms=NOW_MS - 1_000,
+            retry_after_ms=3_600_000,
+        )
+    else:
+        # A served sibling has no exhaustion observation. Its passive projection
+        # is deliberately unknown/neutral, which must still poison a partial set.
+        assert store.record_google_ai_ultra_outcome(access, "served", sent_at_ms=NOW_MS - 1_000)
+    return row
+
+
+@pytest.mark.asyncio
+async def test_muse_partial_passive_inventory_cannot_emit_subscription_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = _CachedRig(tmp_path, "meta-muse", [])
+    try:
+        _seed_muse_account(rig.store, "A", 25)
+        depleted = _seed_muse_account(rig.store, "B", 100)
+        visible = [row for row in rig.store.list_credentials("meta-muse") if row.id == depleted.id]
+        reads, guards = _inventory_spy(monkeypatch, rig.store, only=visible)
+
+        details = await _journal(
+            tmp_path,
+            "429 quota exceeded",
+            provider="meta-muse",
+            model="muse-wonder-1.0",
+            auth_store=rig.store,
+        )
+
+        assert "provider_limit" not in details
+        assert (
+            bool(guards) and set(guards) == {"meta-muse"},
+            bool(reads) and all(read == "meta-muse" for read in reads),
+        ) == (True, True)
+    finally:
+        rig.close()
+
+
+@pytest.mark.asyncio
+async def test_muse_complete_depleted_passive_inventory_preserves_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = _CachedRig(tmp_path, "meta-muse", [])
+    try:
+        _seed_muse_account(rig.store, "A", 100)
+        _seed_muse_account(rig.store, "B", 100)
+        reads, guards = _inventory_spy(monkeypatch, rig.store)
+
+        details = await _journal(
+            tmp_path,
+            "429 quota exceeded",
+            provider="meta-muse",
+            model="muse-wonder-1.0",
+            auth_store=rig.store,
+        )
+
+        assert details["provider_limit"] == {
+            "version": 1,
+            "provider": "meta-muse",
+            "model_id": "muse-wonder-1.0",
+            "brand": "Muse Code",
+            "state": "limit_reached",
+            "kind": "subscription",
+            "resets_at_ms": NOW_MS + 3_600_000,
+            "observed_at_ms": NOW_MS,
+            "evidence_at_ms": NOW_MS - 1_000,
+            "source": "cached",
+        }
+        assert (
+            bool(guards) and set(guards) == {"meta-muse"},
+            bool(reads) and all(read == "meta-muse" for read in reads),
+        ) == (True, True)
+    finally:
+        rig.close()
+
+
+@pytest.mark.asyncio
+async def test_google_partial_passive_inventory_cannot_emit_subscription_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = _CachedRig(tmp_path, "google-ai-ultra", [])
+    try:
+        _seed_google_account(rig.store, "A", depleted=False)
+        depleted = _seed_google_account(rig.store, "B", depleted=True)
+        visible = [
+            row for row in rig.store.list_credentials("google-ai-ultra") if row.id == depleted.id
+        ]
+        reads, guards = _inventory_spy(monkeypatch, rig.store, only=visible)
+
+        details = await _journal(
+            tmp_path,
+            "429 quota exceeded",
+            provider="google-ai-ultra",
+            model="gemini-4-hydrogen",
+            auth_store=rig.store,
+        )
+
+        assert "provider_limit" not in details
+        assert (
+            bool(guards) and set(guards) == {"google-ai-ultra"},
+            bool(reads) and all(read == "google-ai-ultra" for read in reads),
+        ) == (True, True)
+    finally:
+        rig.close()
+
+
+@pytest.mark.asyncio
+async def test_google_complete_depleted_passive_inventory_preserves_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = _CachedRig(tmp_path, "google-ai-ultra", [])
+    try:
+        _seed_google_account(rig.store, "A", depleted=True)
+        _seed_google_account(rig.store, "B", depleted=True)
+        reads, guards = _inventory_spy(monkeypatch, rig.store)
+
+        details = await _journal(
+            tmp_path,
+            "429 quota exceeded",
+            provider="google-ai-ultra",
+            model="gemini-4-hydrogen",
+            auth_store=rig.store,
+        )
+
+        assert details["provider_limit"] == {
+            "version": 1,
+            "provider": "google-ai-ultra",
+            "model_id": "gemini-4-hydrogen",
+            "brand": "Google AI Ultra",
+            "state": "limit_reached",
+            "kind": "subscription",
+            "resets_at_ms": NOW_MS + 3_600_000,
+            "observed_at_ms": NOW_MS,
+            "evidence_at_ms": NOW_MS,
+            "source": "cached",
+        }
+        assert (
+            bool(guards) and set(guards) == {"google-ai-ultra"},
+            bool(reads) and all(read == "google-ai-ultra" for read in reads),
+        ) == (True, True)
+    finally:
+        rig.close()
