@@ -17,6 +17,7 @@ from local_operator.harness.types import (
     Message,
     MessageStartEvent,
     MessageUpdateEvent,
+    StreamAttemptReceipt,
     StreamEvent,
 )
 from local_operator.harness.wake import DueWake, WakeSchedule
@@ -531,6 +532,86 @@ async def test_provider_login_cards_are_filtered_per_viewer_over_loopback() -> N
                 assert event["data"] == _provider_view(latest, mode)
     finally:
         server.close()
+
+
+@pytest.mark.asyncio
+async def test_real_marked_turn_serves_the_card_only_to_a_capable_settled_window(
+    tmp_path: Path,
+) -> None:
+    """A real marked turn through the real runtime: the card rides the settled window, per viewer.
+
+    Only the model stream is scripted. The session transcript, serving handle, display window and
+    per-connection negotiation are the production path. Each viewer attaches AFTER the turn, so
+    its first ``frontend_sync`` is the authoritative settled window, not a live frame.
+    """
+    card = '```lop-ui\n{"type":"provider-login","target":{"kind":"mcp_plugin","id":"notion"}}\n```'
+    bar = '```lop-ui\n{"type":"bar","title":"Checks","data":[["A",1]]}\n```'
+    reply = f"Notion is signed out.\n\n{card}\nThen retry.\n\n{bar}\nDone."
+
+    async def stream(
+        request: ChatRequest, signal: AbortSignal | None = None
+    ) -> AsyncIterator[StreamEvent]:
+        # A hint-aware provider marks the attempt, which is what makes the fences widgets.
+        if request.purpose == "turn" and request.inline_ui_hint:
+            yield StreamAttemptReceipt(inline_ui_source_version=1)
+        for event in text_turn(reply if request.purpose == "turn" else "Loopback test"):
+            yield event
+
+    session = build_session(tmp_path / "sessions" / "provider-turn", stream, cwd=tmp_path)
+    handle = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(tmp_path))
+    server = RuntimeServer(handle, kind="daemon")
+    await server.start_in_process()
+    try:
+        async with _attach(server, inline_ui=True) as (reader, writer):
+            await _read(reader, "frontend_sync")
+            await _send(
+                writer,
+                {
+                    "op": "prompt",
+                    "text": "Is Notion connected?",
+                    "req": 1,
+                    "wait_complete": True,
+                    "inline_ui": True,
+                },
+            )
+            assert (await _read(reader, "ack"))["settled"] is True
+
+        windows: dict[str, dict[str, Any]] = {}
+        for mode, hello in (
+            ("legacy", {}),
+            ("base", {"inline_ui": True}),
+            ("provider", {"inline_ui": True, "inline_ui_provider_login": True}),
+        ):
+            async with _attach(server, display_window=True, **hello) as (reader, _writer):
+                windows[mode] = (await _read(reader, "frontend_sync"))["data"]["display_history"]
+
+        assistant_ids = {
+            message["id"]
+            for message in windows["legacy"]["messages"]
+            if message.get("role") == "assistant"
+        }
+        assert len(assistant_ids) == 1
+        (row_id,) = assistant_ids
+
+        def kinds(mode: str) -> list[str]:
+            row = windows[mode]["inline_ui"]["messages"][row_id]
+            return [widget["payload"]["type"] for widget in row["widgets"]]
+
+        # The card is spent ONLY on a viewer holding base + provider opt-ins, in prose order
+        # (it follows the sentence that introduces it); the sibling keeps its own placement.
+        assert kinds("provider") == ["provider-login", "bar"]
+        assert kinds("base") == ["bar"]
+        assert "inline_ui" not in windows["legacy"]
+        # Every viewer is owed the same deterministic Settings guidance as plain prose.
+        texts = {
+            mode: windows[mode]["inline_ui"]["messages"][row_id]["text"]
+            for mode in ("base", "provider")
+        }
+        assert texts["base"] == texts["provider"]
+        assert "Open Settings \u2192 Integrations to log in." in texts["base"]
+    finally:
+        server.close()
+        await handle.dispose()
 
 
 @pytest.mark.asyncio
