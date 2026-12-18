@@ -1040,3 +1040,34 @@ async def test_critical_delete_still_refuses_with_rules_and_override_present(
     assert outcome.rule == "dangerous-delete"
     assert outcome.risk == "critical"
     assert "(review)" in outcome.text
+
+
+def test_m2_eval_mixed_relative_and_absolute_rmtree_surfaces_critical_and_high_paths(
+    guarded_home: Path, tmp_path: Path
+) -> None:
+    """Mixed relative + absolute ``eval`` ``shutil.rmtree`` with unverified cwd
+    must still surface absolute CRITICAL / HIGH paths alongside the
+    unverified-cwd note instead of hiding them."""
+    state = guarded_home / ".local-operator"
+    ssh_dir = guarded_home / ".ssh"
+    ssh_dir.mkdir()
+    ctx = _context(tmp_path, home=guarded_home, state=state)
+    code = f"import shutil\nshutil.rmtree('rel_tmp')\nshutil.rmtree({str(ssh_dir)!r})\n"
+
+    report = preview_tool_call("eval", {"code": code}, ctx, settings=_settings(tmp_path))
+
+    assert report.builtin_risk == "CRITICAL"
+    assert report.builtin_effect == "judge"
+    assert str(ssh_dir) in report.builtin_targets
+    assert "current directory could not be verified" in report.builtin_targets
+    assert "credential directory" in report.builtin_targets
+
+    # Also verify a mixed relative + absolute HIGH path (e.g. top-level home dir).
+    docs_dir = guarded_home / "Documents"
+    docs_dir.mkdir()
+    code_high = f"import shutil\nshutil.rmtree('rel_tmp')\nshutil.rmtree({str(docs_dir)!r})\n"
+    report_high = preview_tool_call("eval", {"code": code_high}, ctx, settings=_settings(tmp_path))
+    assert report_high.builtin_risk == "HIGH"
+    assert report_high.builtin_effect == "judge"
+    assert str(docs_dir) in report_high.builtin_targets
+    assert "current directory could not be verified" in report_high.builtin_targets

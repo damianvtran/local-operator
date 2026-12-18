@@ -242,6 +242,11 @@ DEFAULT_RETRY_BACKOFF_S = 0.15
 #: The kinds worth a second walk: weather, not identity.
 RETRYABLE_KINDS = frozenset({"transport", "server", "overloaded", "rate-limit"})
 
+#: Consecutive guardrail System 1 failures open a time-bounded cooldown
+#: rather than a sticky session-long lockout so a brief outage recovers
+#: automatically without losing fast pre-execution triage for the whole session.
+GUARDRAIL_CIRCUIT_COOLDOWN_S = 60.0
+
 #: Cache entries before the oldest is evicted (§4: 64).
 CACHE_SIZE = 64
 
@@ -386,6 +391,13 @@ class ClassificationService:
         #: session ends (a 422/field-level 400 is our bug, and re-asking it every
         #: message would spend a request per message to re-learn one fact).
         self._disabled_shapes: set[str] = set()
+        # Guardrail System 1 lane keeps its own circuit breaker (with time-
+        # bounded half-open cooldown) and disabled-shape set so transient
+        # advisory failures or advisory schema rejections never disable
+        # System 1 guardrail triage for the session, and vice versa.
+        self._guardrail_consecutive_failures = 0
+        self._guardrail_circuit_until: float = 0.0
+        self._guardrail_disabled_shapes: set[str] = set()
         self._vendor_name: str | None = None
         self._legs: tuple[DecisionVendor, ...] | None = None
         # Typed calls must not resolve or reuse a generated-hint route, even
@@ -641,14 +653,23 @@ class ClassificationService:
         if not is_guardrail and not self.enabled:
             logger.debug("classification: decide_batch skipped (disabled)")
             return None
-        if self._circuit_open:
+        if is_guardrail:
+            if self._guardrail_circuit_until > time.monotonic():
+                logger.debug("classification: decide_batch (guardrail) skipped (circuit cooldown)")
+                return None
+        elif self._circuit_open:
             logger.debug("classification: decide_batch skipped (circuit open)")
             return None
         if not request.questions:
             return None
-        disabled = [q.id for q in request.questions if q.id in self._disabled_shapes]
+        disabled_shapes = self._guardrail_disabled_shapes if is_guardrail else self._disabled_shapes
+        disabled = [q.id for q in request.questions if q.id in disabled_shapes]
         if disabled:
-            logger.debug("classification: decide_batch skipped (shape(s) %r disabled)", disabled)
+            logger.debug(
+                "classification: decide_batch (%s) skipped (shape(s) %r disabled)",
+                lane,
+                disabled,
+            )
             return None
         effective_request = (
             DecisionRequest(
@@ -677,10 +698,10 @@ class ClassificationService:
         except TimeoutError:
             dispatch.interrupted("timed out")
             if dispatch.attempted:
-                self._record_failure("timeout")
+                self._record_failure("timeout", guardrail=is_guardrail)
             return None
         except DecisionSchemaError as exc:
-            self._disable_shape(exc.shape)
+            self._disable_shape(exc.shape, guardrail=is_guardrail)
             return None
         except _NoUsableLeg:
             return None
@@ -693,18 +714,22 @@ class ClassificationService:
                 exc.kind,
                 exc,
             )
-            self._record_failure(exc.kind)
+            self._record_failure(exc.kind, guardrail=is_guardrail)
             return None
         except asyncio.CancelledError:
             dispatch.interrupted("cancelled")
             raise
         except Exception:  # noqa: BLE001 — callers handle None as clean fallback
             logger.warning("classification: decide_batch (%s) call failed", lane, exc_info=True)
-            self._record_failure("error")
+            self._record_failure("error", guardrail=is_guardrail)
             return None
 
         elapsed = time.monotonic() - started
-        self._consecutive_failures = 0
+        if is_guardrail:
+            self._guardrail_consecutive_failures = 0
+            self._guardrail_circuit_until = 0.0
+        else:
+            self._consecutive_failures = 0
         if response.latency_s <= 0.0:
             response = dataclasses.replace(response, latency_s=elapsed)
         cost = response.cost_usd
@@ -1613,13 +1638,27 @@ class ClassificationService:
             self._vendors[name] = vendor
         return vendor
 
-    def _record_failure(self, kind: str, *, structured: bool = False) -> None:
+    def _record_failure(
+        self, kind: str, *, structured: bool = False, guardrail: bool = False
+    ) -> None:
         """Count a consecutive failure and open the breaker at the threshold.
 
         Only transport-class failures ever reach here (the schema path is
         handled separately), which is what keeps a malformed question from
         tripping a breaker that is meant to stop network calls.
         """
+        if guardrail:
+            self._guardrail_consecutive_failures += 1
+            if self._guardrail_consecutive_failures >= CIRCUIT_FAILURE_THRESHOLD:
+                self._guardrail_circuit_until = time.monotonic() + GUARDRAIL_CIRCUIT_COOLDOWN_S
+                logger.warning(
+                    "classification: guardrail circuit breaker opened for %.0fs after %d "
+                    "consecutive failures (last: %s)",
+                    GUARDRAIL_CIRCUIT_COOLDOWN_S,
+                    self._guardrail_consecutive_failures,
+                    kind,
+                )
+            return
         if structured:
             # Structured-provider trouble must not suppress a typed decision,
             # nor a later Radient/native recommendation on a different account.
@@ -1637,7 +1676,7 @@ class ClassificationService:
                 kind,
             )
 
-    def _disable_shape(self, shape: str | None) -> None:
+    def _disable_shape(self, shape: str | None, *, guardrail: bool = False) -> None:
         """Log a schema rejection loudly and stop asking that question this session.
 
         ``logger.error`` and not ``logger.warning``: this is our bug — a request
@@ -1647,15 +1686,19 @@ class ClassificationService:
         the next message will try again (and fail the same way, loudly, which is
         the correct signal for a bug we cannot yet attribute).
         """
+        lane_label = "guardrail" if guardrail else "advisory"
         if shape is None:
             logger.error(
-                "classification: vendor rejected our request shape but named no question; "
-                "the next attempt will repeat it"
+                "classification: vendor rejected our %s request shape but named no question; "
+                "the next attempt will repeat it",
+                lane_label,
             )
             return
-        self._disabled_shapes.add(shape)
+        target = self._guardrail_disabled_shapes if guardrail else self._disabled_shapes
+        target.add(shape)
         logger.error(
-            "classification: vendor rejected question %r; disabled for this session",
+            "classification: vendor rejected %s question %r; disabled for this session",
+            lane_label,
             shape,
         )
 
@@ -1723,5 +1766,6 @@ __all__ = [
     "DEFAULT_AUTO",
     "DEFAULT_MAX_RECOMMENDATIONS",
     "DEFAULT_TIMEOUT_MS",
+    "GUARDRAIL_CIRCUIT_COOLDOWN_S",
     "ClassificationService",
 ]

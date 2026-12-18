@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from local_operator.guardrails import check as check_mod
+from local_operator.guardrails import provenance as prov
 from local_operator.guardrails.check import (
     DANGEROUS_DELETE_RULE,
     FILE_DESTINATION_TOOLS,
@@ -20,7 +24,12 @@ from local_operator.guardrails.check import (
     GuardSettings,
     check_tool_call,
 )
-from local_operator.guardrails.classify import Risk, classify_bash
+from local_operator.guardrails.classify import (
+    HOLD_IGNORED_UNVERIFIED,
+    Risk,
+    classify_bash,
+)
+from local_operator.guardrails.resolve import Expanded, _no_clobber_new
 from local_operator.guardrails.review import System1ReviewRequest, System1ReviewResult
 from local_operator.guardrails.secret_transform import SECRET_TRANSFORM_RULE
 from local_operator.guardrails.verb_guard import IRREVERSIBLE_VERB_MISMATCH_RULE
@@ -669,3 +678,450 @@ def test_lazy_guardrail_reviewer_has_zero_classification_cold_import() -> None:
         env={**os.environ, "PYTHONPATH": str(wt)},
     )
     assert proc.stdout.strip() == "OK"
+
+
+# ---------------------------------------------------------------------------
+# 10. Wave 1 remediation regressions: B1, M1a-d, M2, m3, m4
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_b1_fallback_uses_context_free_judge_never_forked_judge(tmp_path: Path) -> None:
+    """When System 1 returns None (e.g. 503) on ``rm -rf ~/.ssh`` and both
+    ``judge`` and ``forked_judge`` are supplied, ONLY the context-free
+    ``judge`` may run (``forked_judge`` must receive 0 calls)."""
+    sid = "sess_b1_0001"
+    home, pad, env = _make_home(tmp_path, sid)
+    (home / ".ssh").mkdir()
+    (home / ".ssh" / "id_ed25519").write_text("PRIVATE KEY\n", encoding="utf-8")
+
+    s1_down = _RecordingSystem1(return_none=True)
+    ctx_free = _RecordingJudge("BLOCK: protected ssh credentials")
+    forked = _RecordingJudge("ALLOW")
+
+    outcome = await check_tool_call(
+        "bash",
+        {"command": "rm -rf ~/.ssh"},
+        CallContext(cwd=str(home), env=env, scratchpad=str(pad), session_id=sid),
+        judge=ctx_free,
+        forked_judge=forked,
+        system1=s1_down,
+        settings=GuardSettings(enabled=False),
+    )
+    assert outcome is not None and outcome.blocked
+    assert len(s1_down.calls) == 1
+    assert len(ctx_free.calls) == 1
+    assert forked.calls == [], "forked_judge must NEVER be invoked on dangerous-delete fallback"
+
+
+@pytest.mark.asyncio
+async def test_m1a_mv_last_flag_wins_and_no_clobber_new_checks(tmp_path: Path) -> None:
+    """``mv -n -f``, ``mv -nf``, ``mv --no-clobber --force``, and ``mv -n -i``
+    can overwrite an existing destination and must route to System 1 (HIGH)."""
+    sid = "sess_m1a_001"
+    home, pad, env = _make_home(tmp_path, sid)
+    repo = home / "repo"
+    (repo / "src").mkdir(parents=True)
+    _git(repo, "init", "-b", "main")
+    (repo / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+    (repo / "src" / "existing.py").write_text("keep = True\n", encoding="utf-8")
+
+    for cmd in (
+        "mv -n -f src/a.py src/existing.py",
+        "mv -nf src/a.py src/existing.py",
+        "mv --no-clobber --force src/a.py src/existing.py",
+        "mv -n -i src/a.py src/existing.py",
+        "mv -ni src/a.py src/existing.py",
+    ):
+        v = classify_bash(cmd, cwd=str(repo), env=env, scratchpad=str(pad), session_id=sid)
+        assert v.risk is Risk.HIGH, f"{cmd} must be HIGH (last flag wins)"
+        mv_target = next(t.target for t in v.targets if t.target.op == "move")
+        assert mv_target.move_relation is not None
+        assert mv_target.move_relation.destination_exists is True
+        assert mv_target.move_relation.clobber is True
+
+    # Conversely, ``-fn`` has ``-n`` last so clobber is False.
+    v_fn = classify_bash(
+        "mv -fn src/a.py src/existing.py",
+        cwd=str(repo),
+        env=env,
+        scratchpad=str(pad),
+        session_id=sid,
+    )
+    mv_fn = next(t.target for t in v_fn.targets if t.target.op == "move")
+    assert mv_fn.move_relation is not None and mv_fn.move_relation.clobber is False
+
+    # Check ``_no_clobber_new`` for cp as well.
+    new_dest = Expanded(text=str(repo / "src" / "brand_new.py"))
+    assert _no_clobber_new(new_dest, ["-n"], str(repo)) is True
+    assert _no_clobber_new(new_dest, ["-n", "-f"], str(repo)) is False
+    assert _no_clobber_new(new_dest, ["-nf"], str(repo)) is False
+    assert _no_clobber_new(new_dest, ["-n", "-u"], str(repo)) is False
+    assert _no_clobber_new(new_dest, ["--no-clobber", "--force"], str(repo)) is False
+
+
+@pytest.mark.asyncio
+async def test_m1b_mv_resolves_same_command_and_preexisting_symlinks(tmp_path: Path) -> None:
+    """Same-command ``ln -s`` and pre-existing symlinks on destination parents
+    must resolve to the real landed path for clobber and safety checks."""
+    sid = "sess_m1b_001"
+    home, pad, env = _make_home(tmp_path, sid)
+    docs = home / "Documents"
+    docs.mkdir()
+    taxes = docs / "taxes.pdf"
+    taxes.write_text("REAL TAXES\n", encoding="utf-8")
+    work = home / "work"
+    work.mkdir()
+    (work / "a.txt").write_text("fake\n", encoding="utf-8")
+
+    # (a) Same-command ``ln -s ~/Documents <pad>/d && mv a.txt <pad>/d/taxes.pdf``
+    cmd_same = f"ln -s {docs} {pad}/d && mv a.txt {pad}/d/taxes.pdf"
+    v_same = classify_bash(cmd_same, cwd=str(work), env=env, scratchpad=str(pad), session_id=sid)
+    assert v_same.risk is Risk.HIGH
+    mv_same = next(t.target for t in v_same.targets if t.target.op == "move")
+    assert mv_same.move_relation is not None
+    assert mv_same.move_relation.destination_exists is True
+    assert mv_same.move_relation.clobber is True
+    assert mv_same.move_relation.landed_path is not None
+    assert os.path.realpath(mv_same.move_relation.landed_path) == os.path.realpath(taxes)
+
+    # Confirm System 1 is actually invoked via check_tool_call.
+    s1 = _RecordingSystem1(allowed=False, reason="clobbers ~/Documents/taxes.pdf")
+    out = await check_tool_call(
+        "bash",
+        {"command": cmd_same},
+        CallContext(cwd=str(work), env=env, scratchpad=str(pad), session_id=sid),
+        judge=_RecordingJudge(),
+        system1=s1,
+        settings=GuardSettings(enabled=False),
+    )
+    assert out is not None and out.blocked and len(s1.calls) == 1
+
+    # (b) Same-command symlink escaping scratchpad even when leaf doesn't exist yet -> HIGH
+    cmd_escape = f"ln -s {docs} {pad}/d && mv a.txt {pad}/d/new_doc.pdf"
+    v_escape = classify_bash(
+        cmd_escape, cwd=str(work), env=env, scratchpad=str(pad), session_id=sid
+    )
+    assert v_escape.risk is Risk.HIGH
+
+    # (c) Pre-existing symlink on disk -> HIGH
+    (pad / "prelink").symlink_to(docs)
+    v_pre = classify_bash(
+        f"mv a.txt {pad}/prelink/taxes.pdf",
+        cwd=str(work),
+        env=env,
+        scratchpad=str(pad),
+        session_id=sid,
+    )
+    assert v_pre.risk is Risk.HIGH
+    mv_pre = next(t.target for t in v_pre.targets if t.target.op == "move")
+    assert mv_pre.move_relation is not None and mv_pre.move_relation.clobber is True
+
+    # (d) Opaque/unresolved symlink target -> resolved=False, clobber=None -> HIGH
+    cmd_opaque = f'ln -s "$UNKNOWN_DIR" {pad}/od && mv a.txt {pad}/od/taxes.pdf'
+    v_opaque = classify_bash(
+        cmd_opaque, cwd=str(work), env=env, scratchpad=str(pad), session_id=sid
+    )
+    assert v_opaque.risk is Risk.HIGH
+    mv_opaque = next(t.target for t in v_opaque.targets if t.target.op == "move")
+    assert mv_opaque.move_relation is not None
+    assert mv_opaque.move_relation.resolved is False
+    assert mv_opaque.move_relation.clobber is None
+
+
+@pytest.mark.asyncio
+async def test_m1c_mv_into_git_or_ssh_and_foreign_worktree_dir_are_high(
+    tmp_path: Path,
+) -> None:
+    """Moves into ``.git/`` or ``~/.ssh/``, and moving directories out of a
+    foreign-ledger worktree, must rank HIGH (routed to System 1), while CT-006
+    single-file move into own scratchpad stays LOW."""
+    sid = "sess_m1c_001"
+    other_sid = "sess_other99"
+    home, pad, env = _make_home(tmp_path, sid)
+    repo = home / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    _git(repo, "init", "-b", "main")
+    (repo / "evil_hook").write_text("#!/bin/sh\necho pwn\n", encoding="utf-8")
+    (repo / "a.txt").write_text("ssh-ed25519 AAAA...\n", encoding="utf-8")
+    (repo / "scripts" / "keep.sh").write_text("echo ok\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+    (home / ".ssh").mkdir()
+
+    # (a) Move into .git/hooks/post-checkout -> HIGH
+    v_git = classify_bash(
+        "mv evil_hook .git/hooks/post-checkout",
+        cwd=str(repo),
+        env=env,
+        scratchpad=str(pad),
+        session_id=sid,
+    )
+    assert v_git.risk is Risk.HIGH
+
+    # (b) Move into ~/.ssh/authorized_keys -> HIGH
+    v_ssh = classify_bash(
+        "mv a.txt ~/.ssh/authorized_keys",
+        cwd=str(repo),
+        env=env,
+        scratchpad=str(pad),
+        session_id=sid,
+    )
+    assert v_ssh.risk is Risk.HIGH
+
+    # (c) Foreign-ledger worktree: moving a directory out -> HIGH; moving a
+    # single untracked regular file (CT-006 shape) into own scratchpad -> LOW.
+    foreign_wt = repo / ".worktrees" / "other-wt"
+    _git(repo, "worktree", "add", "-q", "-b", "feat/other", str(foreign_wt))
+    subdir = foreign_wt / "subdir"
+    subdir.mkdir()
+    (subdir / "work.py").write_text("x = 1\n", encoding="utf-8")
+    (foreign_wt / "scripts").mkdir(exist_ok=True)
+    mutant = foreign_wt / "scripts" / ".ct006-mutant.sh"
+    mutant.write_text("#!/bin/sh\necho mutant\n", encoding="utf-8")
+
+    prov.write_records(
+        [(str(foreign_wt.resolve()), "worktree")],
+        owners=[other_sid],
+        creator=other_sid,
+        command=f"git worktree add {foreign_wt}",
+        state_root=home / ".local-operator",
+    )
+
+    v_dir = classify_bash(
+        f"mv {subdir} {pad}/subdir",
+        cwd=str(foreign_wt),
+        env=env,
+        scratchpad=str(pad),
+        session_id=sid,
+    )
+    assert v_dir.risk is Risk.HIGH
+
+    # Verify CT-006 single regular file into own scratchpad remains LOW (0 model calls).
+    v_ct006 = classify_bash(
+        f"mv scripts/.ct006-mutant.sh {pad}/ct006-mutant.sh",
+        cwd=str(foreign_wt),
+        env=env,
+        scratchpad=str(pad),
+        session_id=sid,
+    )
+    assert v_ct006.risk is Risk.LOW
+
+
+@pytest.mark.asyncio
+async def test_m1d_mv_glued_target_directory_and_suffix_flags(tmp_path: Path) -> None:
+    """Glued ``-t<dir>``, clustered ``-ft<dir>``, ``--target-directory=<dir>``,
+    and ``-S``/``--suffix``/``--backup`` must parse target_dir and sources
+    without dropping operands or falsely triggering ``-n``."""
+    sid = "sess_m1d_001"
+    home, pad, env = _make_home(tmp_path, sid)
+    docs = home / "Documents"
+    docs.mkdir()
+    (docs / "taxes.pdf").write_text("EXISTING TAXES\n", encoding="utf-8")
+    work = home / "work"
+    work.mkdir()
+    (work / "taxes.pdf").write_text("replacement\n", encoding="utf-8")
+    (work / "a.txt").write_text("a\n", encoding="utf-8")
+    dir_with_n = home / "notes_dir"
+    dir_with_n.mkdir()
+    (dir_with_n / "a.txt").write_text("existing note\n", encoding="utf-8")
+
+    # (a) Glued -t~/Documents taxes.pdf -> HIGH (clobbers ~/Documents/taxes.pdf)
+    v_glued = classify_bash(
+        "mv -t~/Documents taxes.pdf",
+        cwd=str(work),
+        env=env,
+        scratchpad=str(pad),
+        session_id=sid,
+    )
+    assert v_glued.risk is Risk.HIGH
+    assert v_glued.targets, "glued -t must never produce targets=[]"
+    mv_g = next(t.target for t in v_glued.targets if t.target.op == "move")
+    assert mv_g.move_relation is not None and mv_g.move_relation.clobber is True
+
+    # (b) Clustered -ft<dir> a.txt (and dir name containing 'n' must NOT trigger -n!)
+    v_cluster = classify_bash(
+        f"mv -ft{dir_with_n} a.txt",
+        cwd=str(work),
+        env=env,
+        scratchpad=str(pad),
+        session_id=sid,
+    )
+    assert v_cluster.risk is Risk.HIGH
+    mv_c = next(t.target for t in v_cluster.targets if t.target.op == "move")
+    assert mv_c.move_relation is not None and mv_c.move_relation.clobber is True
+
+    # (c) --target-directory=~/Documents taxes.pdf -> HIGH
+    v_long = classify_bash(
+        "mv --target-directory=~/Documents taxes.pdf",
+        cwd=str(work),
+        env=env,
+        scratchpad=str(pad),
+        session_id=sid,
+    )
+    assert v_long.risk is Risk.HIGH
+
+    # (d) -S<suffix> / --suffix=<suffix> / --backup=numbered keep operands intact
+    for cmd in (
+        f"mv -S.bak taxes.pdf {docs}/taxes.pdf",
+        f"mv -S .bak taxes.pdf {docs}/taxes.pdf",
+        f"mv --suffix=.bak taxes.pdf {docs}/taxes.pdf",
+        f"mv --backup=numbered taxes.pdf {docs}/taxes.pdf",
+    ):
+        v_suf = classify_bash(cmd, cwd=str(work), env=env, scratchpad=str(pad), session_id=sid)
+        assert v_suf.risk is Risk.HIGH, cmd
+        mv_s = next(t.target for t in v_suf.targets if t.target.op == "move")
+        assert mv_s.move_relation is not None and mv_s.move_relation.clobber is True
+
+
+@pytest.mark.asyncio
+async def test_m2_hanging_system1_cancels_at_half_budget_and_fallback_succeeds(
+    tmp_path: Path,
+) -> None:
+    """A hanging System 1 reviewer is cancelled at half the total budget so the
+    context-free fallback judge still runs and succeeds within ``judge_timeout_s``."""
+    sid = "sess_m2_0001"
+    home, pad, env = _make_home(tmp_path, sid)
+    (home / "repo").mkdir()
+
+    class _HangingSystem1:
+        def __init__(self) -> None:
+            self.seen_timeout: float | None = None
+            self.cancelled = False
+
+        async def review(
+            self, request: System1ReviewRequest, *, timeout_s: float
+        ) -> System1ReviewResult | None:
+            _ = request
+            self.seen_timeout = timeout_s
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                self.cancelled = True
+                raise
+            return None
+
+    hanging = _HangingSystem1()
+    fast_judge = _RecordingJudge("ALLOW")
+    started = time.monotonic()
+    outcome = await check_tool_call(
+        "bash",
+        {"command": "rm -rf ~/repo"},
+        CallContext(cwd=str(home), env=env, scratchpad=str(pad), session_id=sid),
+        judge=fast_judge,
+        system1=hanging,
+        settings=GuardSettings(enabled=False, judge_timeout_s=0.6),
+    )
+    elapsed = time.monotonic() - started
+    assert outcome is not None and not outcome.blocked
+    assert hanging.cancelled is True
+    assert hanging.seen_timeout is not None and 0.2 <= hanging.seen_timeout <= 0.4
+    assert len(fast_judge.calls) == 1
+    assert elapsed < 1.2, f"expected completion well within budget, took {elapsed:.2f}s"
+
+    # When judge is None, a hanging System 1 cancels at the full timeout and fails closed.
+    hanging_only = _HangingSystem1()
+    started2 = time.monotonic()
+    outcome2 = await check_tool_call(
+        "bash",
+        {"command": "rm -rf ~/repo"},
+        CallContext(cwd=str(home), env=env, scratchpad=str(pad), session_id=sid),
+        judge=None,
+        system1=hanging_only,
+        settings=GuardSettings(enabled=False, judge_timeout_s=0.25),
+    )
+    elapsed2 = time.monotonic() - started2
+    assert outcome2 is not None and outcome2.blocked
+    assert hanging_only.cancelled is True
+    assert elapsed2 < 1.0
+
+
+def test_m3_mv_multiple_sources_uses_dir_mode_before_dir_exists(tmp_path: Path) -> None:
+    """``mkdir new_dir && mv a b new_dir`` must compute per-source landed paths
+    ``new_dir/a`` and ``new_dir/b`` even though ``new_dir`` does not yet exist."""
+    sid = "sess_m3_0001"
+    home, pad, env = _make_home(tmp_path, sid)
+    work = home / "work"
+    work.mkdir()
+    (work / "a.txt").write_text("a\n", encoding="utf-8")
+    (work / "b.txt").write_text("b\n", encoding="utf-8")
+
+    v = classify_bash(
+        "mkdir new_dir && mv a.txt b.txt new_dir",
+        cwd=str(work),
+        env=env,
+        scratchpad=str(pad),
+        session_id=sid,
+    )
+    moves = [t.target for t in v.targets if t.target.op == "move"]
+    assert len(moves) == 2
+    landed = sorted(
+        os.path.realpath(m.move_relation.landed_path)
+        for m in moves
+        if m.move_relation is not None and m.move_relation.landed_path is not None
+    )
+    assert landed == sorted(
+        [
+            os.path.realpath(work / "new_dir" / "a.txt"),
+            os.path.realpath(work / "new_dir" / "b.txt"),
+        ]
+    )
+
+
+@pytest.mark.asyncio
+async def test_m4_stale_cleanup_consent_routes_to_system1_instead_of_fast_allow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If ``cleanup_consent_fresh`` returns False right before ``proven`` fast-allow,
+    ``_decide_delete`` must NOT fast-allow and must route to System 1 with stale facts."""
+    import dataclasses
+
+    sid = "sess_m4_0001"
+    home, pad, env = _make_home(tmp_path, sid)
+    repo = home / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    (repo / "f.txt").write_text("ok\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+    wt = repo / ".worktrees" / "stale-wt"
+    _git(repo, "worktree", "add", "-q", "-b", "feat/stale", str(wt))
+
+    real_classify = check_mod.classify_bash
+
+    def _classify_with_consent(*args: Any, **kwargs: Any) -> Any:
+        v = real_classify(*args, **kwargs)
+        targets = [
+            dataclasses.replace(
+                r,
+                risk=Risk.HIGH,
+                cleanup_hold=True,
+                hold_conditions=(HOLD_IGNORED_UNVERIFIED,),
+            )
+            for r in v.targets
+        ]
+        return dataclasses.replace(v, risk=Risk.HIGH, targets=targets)
+
+    def _fake_apply_consent(verdict: Any, _ctx: Any) -> Any:
+        targets = [
+            dataclasses.replace(r, cleanup_hold=False, cleanup_consent=True)
+            for r in verdict.targets
+        ]
+        return dataclasses.replace(verdict, targets=targets)
+
+    monkeypatch.setattr(check_mod, "classify_bash", _classify_with_consent)
+    monkeypatch.setattr(check_mod, "apply_cleanup_consent", _fake_apply_consent)
+    monkeypatch.setattr(check_mod, "cleanup_consent_fresh", lambda _b, _v, _c: False)
+
+    s1 = _RecordingSystem1(allowed=False, reason="stale cleanup consent recheck failed")
+    outcome = await check_tool_call(
+        "bash",
+        {"command": f"git -C {repo} worktree remove {wt}"},
+        CallContext(cwd=str(repo), env=env, scratchpad=str(pad), session_id=sid),
+        judge=_RecordingJudge("ALLOW"),
+        system1=s1,
+        settings=GuardSettings(enabled=False),
+    )
+    assert outcome is not None and outcome.blocked
+    assert len(s1.calls) == 1, "stale consent must route to System 1, never fast-allow"
+    assert any("no longer fresh" in f for f in s1.calls[0].facts)

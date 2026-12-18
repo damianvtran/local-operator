@@ -231,7 +231,7 @@ async def _check(home: Path, command: str, sid: str, judge: _Judge) -> Any:
         messages=[],
     )
     return await check_tool_call(
-        "bash", {"command": command}, ctx, judge=None, settings=GuardSettings(), forked_judge=judge
+        "bash", {"command": command}, ctx, judge=judge, settings=GuardSettings()
     )
 
 

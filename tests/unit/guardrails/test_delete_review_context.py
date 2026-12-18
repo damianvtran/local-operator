@@ -99,20 +99,30 @@ async def test_full_review_keeps_whitespace_and_additive_rule_budget(ctx: CallCo
     )
     approval = OperatorWords("operator, direct", "Record the sample in your scratchpad")
     ctx = replace(ctx, operator=OperatorBrief(words=[approval]))
-    builtin, extra = _Judge(), _Judge("BLOCK: extra check")
+    unused_fork = _Judge("ALLOW operator")
+    replies = iter(["ALLOW operator", "BLOCK: extra check"])
+    seen_prompts: list[str] = []
+
+    async def context_free_judge(system: str, prompt: str) -> str:
+        _ = system
+        seen_prompts.append(prompt)
+        return next(replies)
+
     result = await check_tool_call(
         "bash",
         {"command": command},
         ctx,
         settings=GuardSettings(rules_dirs=(rules,)),
-        judge=extra,
-        forked_judge=builtin,
+        judge=context_free_judge,
+        forked_judge=unused_fork,
     )
     assert result and result.blocked and result.rule == "extra"
-    assert f"<call>\n{command}\n</call>" in builtin.prompts[0]
-    assert approval.text in builtin.prompts[0]
-    assert command.strip()[:2000] + " …[truncated]" in extra.prompts[0]
-    assert "printf last-line" not in extra.prompts[0]
+    assert unused_fork.prompts == [], "forked_judge must never be called by dangerous-delete"
+    assert len(seen_prompts) == 2
+    assert f"<call>\n{command}\n</call>" in seen_prompts[0]
+    assert approval.text in seen_prompts[0]
+    assert command.strip()[:2000] + " …[truncated]" in seen_prompts[1]
+    assert "printf last-line" not in seen_prompts[1]
 
 
 @pytest.mark.asyncio

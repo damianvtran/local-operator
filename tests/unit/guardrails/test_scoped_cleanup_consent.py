@@ -278,7 +278,7 @@ async def guard(
         {"command": command or f"git worktree remove --force {wt}"},
         ctx,
         settings=GuardSettings(),
-        judge=None if forked else provider,
+        judge=provider,
         forked_judge=provider if forked else None,
     )
     assert outcome is not None

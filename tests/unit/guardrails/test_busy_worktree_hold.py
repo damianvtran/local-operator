@@ -523,7 +523,7 @@ async def test_busy_unknown_unreadable_inventory_stays_final(
     settings = GuardSettings(rules_dirs=())
     judge = _SpyJudge()
     outcome = await check_tool_call(
-        "bash", {"command": command}, ctx, judge=None, settings=settings, forked_judge=judge
+        "bash", {"command": command}, ctx, judge=judge, settings=settings
     )
     report = preview_tool_call("bash", {"command": command}, ctx, settings=settings)
     assert outcome is not None and outcome.blocked
@@ -557,7 +557,7 @@ async def test_hidden_unreadable_cwd_pid_stays_final(
     settings = GuardSettings(rules_dirs=())
     judge = _SpyJudge()
     outcome = await check_tool_call(
-        "bash", {"command": command}, ctx, judge=None, settings=settings, forked_judge=judge
+        "bash", {"command": command}, ctx, judge=judge, settings=settings
     )
     report = preview_tool_call("bash", {"command": command}, ctx, settings=settings)
     assert outcome is not None and outcome.blocked
@@ -616,9 +616,7 @@ async def test_owners_running_stays_final_across_all_sites_and_fixes_site1_wordi
     _stub_foreign_holder(monkeypatch, [wt3], pid=88103)
     cmd3 = f"git -C {repo} worktree remove {wt3} && echo done"
     judge = _SpyJudge()
-    out3 = await check_tool_call(
-        "bash", {"command": cmd3}, ctx, judge=None, settings=settings, forked_judge=judge
-    )
+    out3 = await check_tool_call("bash", {"command": cmd3}, ctx, judge=judge, settings=settings)
     assert out3 is not None and out3.blocked
     assert not _is_busy_hold_text(out3.text)
 
@@ -745,7 +743,7 @@ async def test_rm_rf_busy_worktree_stays_outside_busy_hold(
     judge = _SpyJudge()
 
     outcome = await check_tool_call(
-        "bash", {"command": command}, ctx, judge=None, settings=settings, forked_judge=judge
+        "bash", {"command": command}, ctx, judge=judge, settings=settings
     )
     assert outcome is not None and outcome.blocked
     assert not _is_busy_hold_text(outcome.text)

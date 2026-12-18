@@ -50,6 +50,7 @@ from local_operator.guardrails.check import (
     check_tool_call,
 )
 from local_operator.guardrails.classify import Risk
+from local_operator.guardrails.review import System1ReviewRequest, System1ReviewResult
 from tests.unit.guardrails import test_own_detached_worktree_scratch as field
 from tests.unit.guardrails.test_own_detached_worktree_scratch import (
     S2,
@@ -260,33 +261,54 @@ async def test_b_judge_facts_name_the_foreign_holder(
         prompts.append(prompt)
         return "BLOCK: someone is in it"
 
+    class _BusySystem1:
+        def __init__(self) -> None:
+            self.calls: list[System1ReviewRequest] = []
+
+        async def review(
+            self, request: System1ReviewRequest, *, timeout_s: float
+        ) -> System1ReviewResult:
+            _ = timeout_s
+            self.calls.append(request)
+            return System1ReviewResult(
+                allowed=False,
+                reason="Worktree has a live process holding cwd.",
+                category="busy_worktree",
+                vendor="radient",
+                model="jev-1.16",
+                latency_s=0.05,
+            )
+
     ctx = CallContext(
         cwd=str(home), env=_env(home), scratchpad=None, session_id=S, intent="clean up"
     )
-    # FIELD[0] (`git worktree remove --force`) gets a deterministic `(busy hold)`
-    # with zero judge calls, naming the live foreign cwd holder.
+    # FIELD[0] (`git worktree remove --force`) routes to System 1 with the live
+    # foreign cwd holder in its facts and preserves the retryable `(busy hold)`
+    # marker when System 1 returns `busy_worktree` (without invoking fallback).
+    s1 = _BusySystem1()
     outcome = await check_tool_call(
         "bash",
         {"command": FIELD[0]},
         ctx,
-        judge=None,
+        judge=judge,
         settings=GuardSettings(),
-        forked_judge=judge,
+        system1=s1,
     )
     assert outcome is not None and outcome.blocked
-    assert prompts == [], "git worktree remove busy hold must not call the judge"
+    assert len(s1.calls) == 1
+    assert any(f"pid {pid} sleep (no session record" in fact for fact in s1.calls[0].facts)
+    assert prompts == [], "fallback judge must not run after System 1 verdict"
     assert outcome.text.startswith(f"{BLOCK_MARKER} {DANGEROUS_DELETE_RULE} (busy hold):")
     assert f"busy: cwd held by pid {pid} sleep (no session record" in outcome.text
 
-    # FIELD[1] (`rm -rf`) stays outside `(busy hold)` and still reaches the judge
-    # with the foreign holder named in the judge's facts.
+    # FIELD[1] (`rm -rf`) stays outside `(busy hold)` and reaches the context-free
+    # judge with the foreign holder named in the judge's facts.
     rm_outcome = await check_tool_call(
         "bash",
         {"command": FIELD[1]},
         ctx,
-        judge=None,
+        judge=judge,
         settings=GuardSettings(),
-        forked_judge=judge,
     )
     assert rm_outcome is not None and rm_outcome.blocked
     assert not rm_outcome.text.startswith(f"{BLOCK_MARKER} {DANGEROUS_DELETE_RULE} (busy hold):")
@@ -307,12 +329,12 @@ async def test_b_judge_facts_name_the_foreign_holder(
         "bash",
         {"command": FIELD[0]},
         ctx,
-        judge=None,
+        judge=judge,
         settings=GuardSettings(),
-        forked_judge=judge,
+        system1=s1,
     )
     assert retry is not None and not retry.blocked and retry.risk == "low"
-    assert len(prompts) == 1
+    assert len(s1.calls) == 1 and len(prompts) == 1
 
 
 def test_unreadable_inventory_is_busy_unknown_and_named(

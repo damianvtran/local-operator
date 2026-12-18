@@ -125,7 +125,6 @@ def test_incident_passes_the_real_checkpoint_without_a_judge(home: Path) -> None
             ctx,
             judge=judge,
             settings=GuardSettings(judge_timeout_s=1.0),
-            forked_judge=judge,
         )
     )
     assert outcome is None or not outcome.blocked, outcome

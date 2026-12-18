@@ -3129,11 +3129,15 @@ class _PrivateSystem1:
     async def review(
         self, request: System1ReviewRequest, *, timeout_s: float
     ) -> System1ReviewResult | None:
+        budget = max(0.05, float(timeout_s))
         try:
-            res = await self._inner.review(
-                redact_review_request(request, _safe_text),
-                timeout_s=timeout_s,
-            )
+            async with asyncio.timeout(budget):
+                res = await self._inner.review(
+                    redact_review_request(request, _safe_text),
+                    timeout_s=budget,
+                )
+        except TimeoutError:
+            return None
         except asyncio.CancelledError:
             raise
         except Exception:  # no raw exception/traceback may cross this boundary
@@ -3154,32 +3158,59 @@ async def _run_review(
     """Run System 1 first, falling back to the context-free chat ``judge`` on ``None``.
 
     Enforces one end-to-end deadline across System 1 and the fallback judge:
+    * When both ``system1`` and ``judge`` are present, split the total budget
+      equally so a hanging System 1 call cancels cleanly at half the budget and
+      leaves the remaining half for the fallback judge. When ``judge is None``,
+      System 1 receives the full deadline.
     * When System 1 returns an explicit ``allow`` or ``block`` verdict, honor it
       immediately (never call the fallback judge after a real System 1 verdict).
     * When ``system1`` is ``None`` or returns ``None`` / ``no_verdict``, fall
-      back to the context-free chat ``judge`` using the remaining deadline.
+      back to the context-free chat ``judge`` using the remaining deadline; if
+      no budget remains, fail closed with ``no_verdict=True`` without invoking
+      fallback.
     * Fail closed (``no_verdict=True``) only when NEITHER System 1 NOR fallback
       judge produces a verdict.
     """
     started = time.monotonic()
-    deadline = started + timeout_s
+    total_timeout = max(0.05, float(timeout_s))
+    deadline = started + total_timeout
     if system1 is not None:
-        remaining = max(0.05, deadline - time.monotonic())
-        s1_res = await system1.review(s1_request, timeout_s=remaining)
-        if s1_res is not None and not s1_res.no_verdict:
-            note = f"system1:{s1_res.vendor}/{s1_res.model}"
-            if s1_res.category:
-                note += f" ({s1_res.category})"
-            return (
-                s1_res.allowed,
-                s1_res.reason,
-                s1_res.latency_s or (time.monotonic() - started),
-                False,
-                s1_res.category,
-                note,
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            s1_budget = (
+                min(remaining, max(min(5.0, remaining * 0.5), remaining * 0.5))
+                if judge is not None
+                else remaining
             )
-    remaining = max(0.1, deadline - time.monotonic())
-    fallback = await run_judge(fallback_brief, judge, timeout=remaining)
+            try:
+                async with asyncio.timeout(s1_budget):
+                    s1_res = await system1.review(s1_request, timeout_s=s1_budget)
+            except TimeoutError:
+                s1_res = None
+            if s1_res is not None and not s1_res.no_verdict:
+                note = f"system1:{s1_res.vendor}/{s1_res.model}"
+                if s1_res.category:
+                    note += f" ({s1_res.category})"
+                return (
+                    s1_res.allowed,
+                    s1_res.reason,
+                    s1_res.latency_s or (time.monotonic() - started),
+                    False,
+                    s1_res.category,
+                    note,
+                )
+    fb_remaining = deadline - time.monotonic()
+    if fb_remaining <= 0:
+        elapsed = time.monotonic() - started
+        return (
+            False,
+            f"the safety reviewer timed out after {elapsed:.1f}s",
+            elapsed,
+            True,
+            "",
+            "no-verdict",
+        )
+    fallback = await run_judge(fallback_brief, judge, timeout=fb_remaining)
     return (
         fallback.allowed,
         fallback.reason,
@@ -3246,8 +3277,12 @@ async def _decide_delete(
     tool_name: str = "bash",
     allow_busy_hold: bool = True,
 ) -> GuardOutcome | None:
-    delete_judge = forked_judge or judge
+    # Always use the context-free ``judge`` for fallback review — never
+    # ``forked_judge`` (which carries the full prompt-injectable session
+    # transcript). The parameter stays for caller signature compatibility.
+    _ = forked_judge
     verdict = escalate_asked_targets(verdict, ctx)
+    before_consent = verdict
     verdict = apply_cleanup_consent(verdict, ctx)
     branch = builtin_branch(verdict, critical_override=settings.critical_override)
     if branch == BUILTIN_PASS:
@@ -3296,12 +3331,19 @@ async def _decide_delete(
 
     # Deterministic own-creation fast-allow (never blocks; only saves a model
     # call when deterministic evidence proves the session created ordinary HIGH
-    # targets with no special risk flags).
+    # targets with no special risk flags). Re-verify cleanup consent freshness
+    # before allowing via ``consent_paths`` so stale/changed state routes to
+    # System 1 instead of fast-allowing.
+    stale_consent = False
     if not has_special_flag:
         consent_paths = frozenset(
             r.target.path for r in verdict.targets if r.cleanup_consent and r.target.path
         )
-        proven = case.evidence_basis(consent_paths) if consent_paths else case.evidence_basis()
+        if consent_paths and not cleanup_consent_fresh(before_consent, verdict, ctx):
+            stale_consent = True
+            proven = ""
+        else:
+            proven = case.evidence_basis(consent_paths) if consent_paths else case.evidence_basis()
         if proven:
             _journal(DANGEROUS_DELETE_RULE, risk_name, "allow", 0.0, targets, proven)
             outcome = GuardOutcome(
@@ -3328,6 +3370,11 @@ async def _decide_delete(
         )
 
     review_facts = _build_delete_review_facts(command, verdict, case, targets)
+    if stale_consent:
+        review_facts = (
+            *review_facts,
+            "Note: prior cleanup consent is no longer fresh or safe on recheck; requires review.",
+        )
     s1_request = System1ReviewRequest(
         rule=DANGEROUS_DELETE_RULE,
         tool=tool_name,
@@ -3358,7 +3405,7 @@ async def _decide_delete(
         s1_request=s1_request,
         fallback_brief=fallback_brief,
         system1=system1,
-        judge=delete_judge,
+        judge=judge,
         timeout_s=settings.judge_timeout_s,
     )
     _journal(

@@ -60,6 +60,7 @@ from local_operator.guardrails.check import (
     apply_cleanup_consent,
     build_delete_case,
     builtin_branch,
+    cleanup_consent_fresh,
     escalate_asked_targets,
     eval_delete_ranking,
     eval_delete_verdict,
@@ -77,6 +78,7 @@ from local_operator.guardrails.classify import (
     Risk,
     Verdict,
     classify_bash,
+    classify_targets,
 )
 from local_operator.guardrails.policy import hit_facts, hits_text, policy_hits
 from local_operator.guardrails.resolve import CallReview, Target
@@ -400,45 +402,74 @@ def preview_tool_call(
             from local_operator.guardrails.removals import python_literals
 
             paths = python_literals(code)
-            if any(not os.path.isabs(path) for path in paths):
+            abs_paths = [path for path in paths if os.path.isabs(path)]
+            has_relative = any(not os.path.isabs(path) for path in paths)
+            flagged = eval_delete_ranking(abs_paths, context.session_id) if abs_paths else ()
+            if has_relative:
                 # Relative shutil.rmtree literal routes to System 1 triage with
-                # unknown-cwd context rather than a deterministic short-circuit.
-                verdict = Verdict(
-                    risk=Risk.HIGH,
-                    targets=[
-                        RankedTarget(
-                            Target(
-                                path=None,
-                                op="delete",
-                                program="shutil.rmtree",
-                                unknown_cwd=True,
-                            ),
-                            Risk.HIGH,
-                            "shutil.rmtree called with a relative path while the Python "
-                            "worker's current directory could not be verified",
-                        )
-                    ],
-                    reasons=[
-                        "shutil.rmtree called with a relative path while the Python "
-                        "worker's current directory could not be verified"
-                    ],
+                # unknown-cwd context, while still surfacing any absolute
+                # CRITICAL / HIGH literal paths alongside the unverified-cwd note.
+                rel_reason = (
+                    "shutil.rmtree called with a relative path while the Python "
+                    "worker's current directory could not be verified"
                 )
-            else:
-                flagged = (
-                    eval_delete_ranking(
-                        [path for path in paths if os.path.isabs(path)], context.session_id
-                    )
-                    if paths
-                    else ()
-                )
+                extra_targets: list[RankedTarget] = []
+                extra_reasons: list[str] = []
+                seen_paths: set[str] = set()
                 if flagged:
                     context = replace(context, eval_delete_paths=flagged)
-                    verdict = eval_delete_verdict(flagged)
+                    eval_v = eval_delete_verdict(flagged)
+                    extra_targets.extend(eval_v.targets)
+                    for rt in eval_v.targets:
+                        if rt.path:
+                            seen_paths.add(rt.path)
+                        if rt.reason:
+                            extra_reasons.append(rt.reason)
+                if abs_paths:
+                    abs_verdict = classify_targets(
+                        [
+                            Target(path=p, raw_path=p, op="delete", program="shutil.rmtree")
+                            for p in abs_paths
+                        ],
+                        (),
+                        env=context.env,
+                        scratchpad=context.scratchpad,
+                        session_id=context.session_id,
+                    )
+                    for rt in abs_verdict.flagged_targets:
+                        if rt.path and rt.path in seen_paths and rt.risk is not Risk.CRITICAL:
+                            continue
+                        if rt.path:
+                            seen_paths.add(rt.path)
+                        extra_targets.append(rt)
+                        if rt.reason:
+                            extra_reasons.append(rt.reason)
+                rel_target = RankedTarget(
+                    Target(
+                        path=None,
+                        op="delete",
+                        program="shutil.rmtree",
+                        unknown_cwd=True,
+                    ),
+                    Risk.HIGH,
+                    rel_reason,
+                )
+                all_targets = [*extra_targets, rel_target]
+                max_risk = max((t.risk for t in all_targets), default=Risk.HIGH)
+                verdict = Verdict(
+                    risk=max_risk,
+                    targets=all_targets,
+                    reasons=list(dict.fromkeys([*extra_reasons, rel_reason])),
+                )
+            elif flagged:
+                context = replace(context, eval_delete_paths=flagged)
+                verdict = eval_delete_verdict(flagged)
         if verdict is not None:
             if tool_name in ("bash", "eval"):
                 # Same ranking the checkpoint applies (unanswered asks lift LOW
                 # deletes while preserving resolved non-clobbering moves at LOW).
                 verdict = escalate_asked_targets(verdict, context)
+                before_consent = verdict
                 verdict = apply_cleanup_consent(verdict, context)
                 builtin_targets = _targets_text(verdict, redact=private, command=command)
                 effect = builtin_branch(verdict, critical_override=live.critical_override)
@@ -465,15 +496,24 @@ def preview_tool_call(
                         for r in verdict.targets
                         if r.cleanup_consent and r.target.path
                     )
-                    proven = (
-                        ""
-                        if has_special_flag
-                        else (
-                            case.evidence_basis(consent_paths)
-                            if consent_paths
-                            else case.evidence_basis()
+                    if consent_paths and not cleanup_consent_fresh(
+                        before_consent, verdict, context
+                    ):
+                        proven = ""
+                        builtin_facts += (
+                            "Note: prior cleanup consent is no longer fresh or safe on recheck; "
+                            "requires review.",
                         )
-                    )
+                    else:
+                        proven = (
+                            ""
+                            if has_special_flag
+                            else (
+                                case.evidence_basis(consent_paths)
+                                if consent_paths
+                                else case.evidence_basis()
+                            )
+                        )
                     if proven:
                         effect = BUILTIN_PASS
                         builtin_facts += (f"allowed without the judge: {proven}",)

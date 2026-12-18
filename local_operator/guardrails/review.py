@@ -17,6 +17,7 @@ releasing only what it owns on :meth:`LazyGuardrailReviewer.aclose`.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import re
 from collections.abc import Callable, Mapping
@@ -288,7 +289,9 @@ def render_system1_state(request: System1ReviewRequest) -> str:
     ``policy``, ``question``) escape any tag look-alike that could close a fence
     or forge an ``<operator>`` block.
     """
-    parts: list[str] = [f"Rule: {request.rule}\nTool: {request.tool}"]
+    parts: list[str] = [
+        f"Rule: {_escape_untrusted(request.rule)}\nTool: {_escape_untrusted(request.tool)}"
+    ]
 
     if request.operator_words:
         for index, (label, text) in enumerate(request.operator_words, 1):
@@ -533,7 +536,9 @@ class LazyGuardrailReviewer:
         if owned is not None:
             close = getattr(owned, "aclose", None)
             if callable(close):
-                await close()
+                res = close()
+                if inspect.isawaitable(res):
+                    await res
 
 
 __all__ = [
