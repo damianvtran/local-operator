@@ -4259,6 +4259,21 @@ def _pinned_fallback_notice(
     return f"subagent '{label}'{role_clause} pinned {pair}{effort}{cause}."
 
 
+def _pinned_return_notice(label: str, role: str, requested: str, previous: str) -> str:
+    """The parent-stream line for a pinned child's route RETURNING to its pin.
+
+    The other half of :func:`_pinned_fallback_notice`, in the same vocabulary
+    and pair spelling. Without it the parent heard the descent and never the
+    recovery, so it could only infer from silence which model finished the
+    child's work.
+    """
+    role_clause = f" ({role})" if role else ""
+    pin = _display_model_name(requested).replace(" ", "\u00a0")
+    was = _display_model_name(previous).replace(" ", "\u00a0") if previous else ""
+    left = f" (was {was})" if was else ""
+    return f"subagent '{label}'{role_clause} back on pinned {pin}{left}."
+
+
 def _make_relay(
     job_id: str,
     label: str,
@@ -4497,6 +4512,7 @@ def _make_relay(
             # a reader of those surfaces needs to know.
             if job is not None:
                 effective = f"{event.provider}/{event.model_id}"
+                previous_label = str(getattr(job, "model_label", "") or "")
                 job.model_label = effective
                 if event.context_window > 0:
                     job.context_window = event.context_window
@@ -4565,6 +4581,21 @@ def _make_relay(
                         # Recovery edge: the requested model serves again, so
                         # the marker must not outlive it — a stale badge would
                         # claim a substitution that has ended.
+                        if bool(getattr(job, "model_fallback", False)):
+                            # Said once per episode, like the descent: the
+                            # parent must hear the return too, not infer it.
+                            await emit(
+                                NoticeEvent(
+                                    text=_pinned_return_notice(
+                                        label,
+                                        str(getattr(job, "agent_role", "") or ""),
+                                        requested,
+                                        previous_label,
+                                    ),
+                                    kind="info",
+                                    headline=f"'{label}' back on {requested}",
+                                )
+                            )
                         job.model_fallback = False
                         job.model_fallback_reason = ""
                         # Cleared with the flag, never left to be read as "this

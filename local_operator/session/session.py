@@ -3796,8 +3796,10 @@ def _is_persistable_message(message: AgentMessage) -> bool:
     (review R1).
     """
     if isinstance(message, CustomMessage):
-        if message.custom_type == SESSION_MODEL_SWITCH_MESSAGE_TYPE and bool(
-            message.details.get("transient")
+        if (
+            message.custom_type == SESSION_MODEL_SWITCH_MESSAGE_TYPE
+            and bool(message.details.get("transient"))
+            and not bool(message.details.get("persist"))
         ):
             return False
         return message.custom_type in _PERSISTABLE_CUSTOM_TYPES
@@ -8391,6 +8393,11 @@ class Session:
         # resumed session must come back on the model that was really
         # answering when it closed, not silently re-route the first prompt to
         # the provider that was failing.
+        # A saved fallback the restore below DROPS: the transcript's last
+        # persisted switch record still says that fallback serves, so the
+        # first async opportunity journals the correction
+        # (:meth:`_journal_dropped_route`).
+        self._pending_route_drop: tuple[str, str] | None = None
         self._restore_active_route()
         # Same contract as the route restore, for the other half of what a
         # session was when it closed: the ``/team`` roster, ``/agent`` profile
@@ -10388,6 +10395,7 @@ class Session:
         # A team binding the construction-time restore re-derived: one durable
         # notice, before any turn, that every surface replays.
         await self._journal_team_rederivation()
+        await self._journal_dropped_route()
         # Cold-follow conversion for pending video jobs: a record that
         # outlived its runtime gets its check-wake ensured here, before the
         # first turn — see ``_boot_video_jobs``.
@@ -10518,9 +10526,15 @@ class Session:
         loop before an async block build so that build and the request use the
         same snapshot; other callers omit it and read the session's live model.
         """
-        model_label = (
-            f"{model.provider}/{model.model_id}" if model is not None else self.model_label
-        )
+        # The SERVING model, not the selected one: while a fallback is pinned
+        # the env head kept saying the primary, and a model served by DeepSeek
+        # told its operator "switched back to Opus" (2026-12-18). The label
+        # moves only on route edges, which already start a new provider cache
+        # namespace, and a return to the primary restores the original bytes.
+        if model is None or model == self._model:
+            model_label = self.effective_model_label
+        else:
+            model_label = f"{model.provider}/{model.model_id}"
         if not self._blocks_provider_takes_label:
             return self._system_blocks_provider()
         if self._blocks_provider_arity_certain:
@@ -11699,7 +11713,9 @@ class Session:
         # switch, whichever edge produced it.
         announced = self._active_fallback is not None
         if announced:
-            self._drop_fallback_pin(model, "model switched")
+            # ``journal=False``: the deliberate switch journals its own
+            # "now X (was Y)" record below, without a reason line (R3).
+            self._drop_fallback_pin(model, "model switched", journal=False)
         notify = getattr(self._stream_fn, "on_model_changed", None)
         if callable(notify):
             notify(model)
@@ -11837,7 +11853,7 @@ class Session:
         self._selected_model_dirty = True
         self._spawn_selected_model_write()
 
-    def _drop_fallback_pin(self, primary: ModelSpec, reason: str) -> None:
+    def _drop_fallback_pin(self, primary: ModelSpec, reason: str, *, journal: bool = True) -> None:
         """Withdraw the pinned fallback: clear display state, persist, announce.
 
         Shared by the two withdrawal edges — a switch to a DIFFERENT model and an
@@ -11847,6 +11863,8 @@ class Session:
         withdrew; the ``ModelChangeEvent`` repaints any host display still
         naming the fallback.
         """
+        had_fallback = self._active_fallback is not None
+        previous_label = self.effective_model_label if had_fallback else ""
         self._active_fallback = None
         self._active_route = None
         self._active_route_reason = None
@@ -11857,6 +11875,28 @@ class Session:
         self._todo_render_origins.clear()
         self._spawn_background(self._persist_active_route(primary))
         self._spawn_model_change(primary, reason)
+        if had_fallback:
+            self.refresh_frontend_state()
+        if had_fallback and journal:
+            # The settle branch (``_on_route_settled``) tells the model and the
+            # canonical state it is back; this withdrawal edge told neither, so
+            # a hub/operator-forced return left the model believing the
+            # fallback still served and the sidebar painting it until the next
+            # unrelated refresh.
+            self._spawn_background(
+                self.journal_model_switch(
+                    f"{primary.provider}/{primary.model_id}",
+                    previous_label,
+                    reason=reason or "returned to primary model",
+                    transient=False,
+                )
+            )
+            # The operator's transcript too: its last route line otherwise
+            # stays "falling back to X" while the band already names the
+            # primary. Same words as the stream fn's settle notice (design D1).
+            self._spawn_background(
+                self._stream_notice(f"back to {primary.provider}/{primary.model_id}", "info")
+            )
 
     def _spawn_model_change(self, primary: ModelSpec, reason: str) -> None:
         """Announce ``primary`` as the model now serving, from sync code.
@@ -15151,6 +15191,7 @@ class Session:
             # owner) never call ``async_init``, so the first prompt is their
             # first async opportunity; a no-op once written.
             await self._journal_team_rederivation()
+            await self._journal_dropped_route()
             # Close the narrow completion-after-final-flush race: a shell
             # receipt may have queued while the previous holder still held the
             # lock. It must be visible before this prompt builds its request.
@@ -25355,6 +25396,7 @@ class Session:
         # The same route for a re-derived team binding's one-time notice
         # (memoised by clearing, so every caller after the first is a no-op).
         await self._journal_team_rederivation()
+        await self._journal_dropped_route()
         # The read that carries the reconcile answer, and the one the incident's
         # log shows dying: 36 of its 60 `database is locked` occurrences, and all
         # 36 of those are the daemon's scan records -- a scan record carries the
@@ -28284,6 +28326,7 @@ class Session:
         """
         if target is None:
             had_fallback = self._active_fallback is not None
+            left_label = self.effective_model_label if had_fallback else ""
             self._invalidate_idle_cache_route(self._model)
             self._active_fallback = None
             self._active_route = None
@@ -28314,6 +28357,7 @@ class Session:
             # future, unlike the outbound fallback below.
             await self.journal_model_switch(
                 f"{self._model.provider}/{self._model.model_id}",
+                left_label,
                 reason=reason or "returned to primary model",
                 transient=False,
             )
@@ -28355,15 +28399,17 @@ class Session:
                 context_window=int(spec.context_window),
             )
         )
-        # Tell the model it is now answering on a FALLBACK. Transient: the
-        # session may return to its primary at a later boundary (the target=None
-        # branch above), and the model should know the change may not persist so
-        # it does not, for example, record the fallback as its identity.
+        # Tell the model it is now answering on a FALLBACK. Transient wording:
+        # the session may return to its primary later (the target=None branch
+        # above), so the model must not record the fallback as its identity.
+        # Persisted all the same, so the fact survives compaction and reload
+        # while the restored route keeps serving.
         await self.journal_model_switch(
             f"{spec.provider}/{spec.model_id}",
             f"{self._model.provider}/{self._model.model_id}",
             reason=reason,
             transient=True,
+            persist=True,
         )
         # THE LEVEL IS PART OF WHAT JUST MOVED, so it gets said out loud.
         #
@@ -35423,8 +35469,15 @@ class Session:
         *,
         reason: str = "",
         transient: bool = False,
+        persist: bool = False,
     ) -> None:
         """Make a model change visible to the MODEL, not just the UI.
+
+        ``persist`` keeps a TRANSIENT (fallback) record in the transcript as
+        well: the route itself is persisted and restored on resume
+        (``active_model_route``), so the record is no longer stale there, and a
+        live-only row was lost to compaction/reload while the fallback kept
+        serving -- the 2026-12-18 run then believed it was back on Opus.
 
         A deliberate ``/model`` switch and a failover fallback both already
         emit a ``ModelChangeEvent`` the front end repaints from, and the
@@ -35437,8 +35490,9 @@ class Session:
         ``session_model_switch`` message to the live context so the next turn
         sees the change. A non-transient (deliberate, or return-to-primary)
         record is also persisted so a resumed session replays it; a TRANSIENT
-        fallback record is live-only, because a fallback that outlives the
-        process is stale on resume (see ``_is_persistable_message``, review R1).
+        record is live-only unless ``persist`` (see ``_is_persistable_message``).
+        A resume that does not restore the persisted fallback journals its own
+        correction (:meth:`_journal_dropped_route`).
 
         Deduplicated against the last switch record so the two edges that can
         both fire for one change (``set_model`` and a route-settled event) do
@@ -35469,6 +35523,7 @@ class Session:
                 "new_label": new_label,
                 "previous_label": previous_label,
                 "transient": transient,
+                "persist": persist,
             },
         )
         try:
@@ -51603,6 +51658,12 @@ class Session:
         front end subscribes, so hosts read ``effective_model`` when they build
         their chrome — the same way they read ``model_label`` — and the replayed
         transcript already narrates the original failure.
+
+        A DROPPED route (primary mismatch, unresolvable fallback) is not quiet
+        for the model: the fallback's switch record is persisted, so the last
+        one replayed would still claim the fallback serves. The drop is parked
+        on ``_pending_route_drop`` for :meth:`_journal_dropped_route`, since
+        construction has no loop to write from.
         """
         details = self._transcript.latest_custom(ACTIVE_ROUTE_CUSTOM_TYPE)
         if not details:
@@ -51616,6 +51677,7 @@ class Session:
         current = f"{self._model.provider}/{self._model.model_id}"
         persisted_primary = str(details.get("primary") or "")
         if persisted_primary and persisted_primary != current:
+            self._pending_route_drop = (selector, "the selected model changed")
             return
         raw_effort = active.get("effort")
         effort = str(raw_effort) if isinstance(raw_effort, str) and raw_effort else None
@@ -51633,6 +51695,7 @@ class Session:
         spec = self._spec_for_route(selector, effort)
         if spec is None:
             logger.warning("dropping unresolvable persisted fallback route: %r", selector)
+            self._pending_route_drop = (selector, "the saved fallback no longer resolves")
             return
         self._active_fallback = spec
         self._active_route = (selector, effort)
@@ -51643,6 +51706,29 @@ class Session:
         restore = getattr(self._stream_fn, "restore_fallback", None)
         if callable(restore):
             restore(selector, effort, current)
+
+    async def _journal_dropped_route(self) -> None:
+        """Correct the model's record after the restore dropped a saved fallback.
+
+        Persists ``active: None`` first, so the next open does not drop (and
+        re-announce) the same row, then journals a non-transient "now on
+        <current> (was <fallback>)" switch. Same callers as
+        :meth:`_journal_team_rederivation` (``async_init``, the attention tick,
+        the first prompt) because some hosts never call ``async_init``; a no-op
+        once written.
+        """
+        pending = self._pending_route_drop
+        if pending is None or self._disposed:
+            return
+        self._pending_route_drop = None
+        fallback, why = pending
+        await self._persist_active_route(self._model)
+        await self.journal_model_switch(
+            f"{self._model.provider}/{self._model.model_id}",
+            fallback,
+            reason=f"saved fallback route dropped on resume: {why}",
+            transient=False,
+        )
 
     async def set_wake_schedules(self, schedules: list[WakeSchedule]) -> None:
         """Full-list update from the wake tool: persists then re-arms."""

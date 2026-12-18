@@ -1355,6 +1355,7 @@ export type MessageParams = {
   "wire.providers.connect.key_unreachable": { "label": string };
   "wire.providers.connect.key_unverified": { "label": string; "status": string };
   "wire.providers.connect.suggested_automatic": undefined;
+  "wire.providers.reauth.partial_sign_out": { "total": string; "label": string; "identity": string; "provider": string };
   "wire.providers.reauth.session_policy": { "label": string; "provider": string };
   "wire.providers.reauth.sign_in_expired": { "label": string; "provider": string };
   "wire.providers.reauth.status_session_policy": undefined;
