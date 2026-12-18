@@ -1850,6 +1850,80 @@ def _observe_pad_mtime(path: Path, plan: _PadPlan, *, now: float) -> bool:
     return plan.keep_for_recent_edit(now)
 
 
+def _keep_pad_for_strict_floor(root: Path, plan: _PadPlan, *, now: float) -> bool:
+    """The settled arm's strict, depth-independent whole-pad recency floor.
+
+    Returns ``True`` when the pad must not be planned at all (``plan`` already
+    carries the single keep reason, or is empty for a pad with nothing in it).
+    Raises :class:`_PadAbort` — removes nothing, counts ONE error — when the
+    pad root or any entry cannot be inspected: "could not look" is a keep.
+
+    WHY HERE AND NOT IN THE WALK: the planner's own walk stops at
+    ``CONTENT_MAX_DEPTH`` and only observes a shape directory through its sizing
+    walk, so a file edited an hour ago and nested deeper than the cap would
+    never reach the floor while its old siblings were reclaimed. This is the
+    SAME strict scan the record pass's pad floor uses (:func:`_scan_for_floor`:
+    depth-independent, ``CONTENT_RECENCY_MAX_ENTRIES``-bounded, fail-closed),
+    seeded with the root's own mtime because an in-place rename updates only
+    the root. The grace is ``plan.grace_s`` (6 h for this arm).
+    """
+    try:
+        root_mtime = effective_mtime_ns(root.stat(follow_symlinks=False), now=now)
+    except OSError as exc:
+        raise _PadAbort(f"scratchpad root {root} cannot be inspected") from exc
+    _bytes, entries_seen, walked_mtime, truncated = _scan_for_floor(
+        root, now=now, grace_s=plan.grace_s
+    )
+    if entries_seen == 0 and not truncated:
+        return True  # nothing inside to protect or reclaim
+    plan.newest_mtime_ns = max(plan.newest_mtime_ns, root_mtime, walked_mtime)
+    if plan.keep_for_recent_edit(now):
+        return True
+    if truncated:
+        plan.keep_whole(
+            f"scratchpad too large to prove idle (more than {CONTENT_RECENCY_MAX_ENTRIES} entries)"
+        )
+        return True
+    return False
+
+
+def _dir_contains_git_or_special(directory: Path, *, depth: int = 0) -> bool:
+    """Whether ``directory`` holds a ``.git``, rescue bundle or symlink at ANY depth.
+
+    FAIL-CLOSED, and deliberately the base planner's semantics: ``True`` when the
+    depth cap is reached or a child cannot be read/classified, so a subtree this
+    could not fully inspect is never taken whole. A broken symlink counts (it is
+    classified without being followed). ``depth`` is the depth of the directory
+    that CONTAINS ``directory`` in the planner's walk, exactly as the base
+    settled planner called it, so a shape at or beyond ``CONTENT_MAX_DEPTH`` is
+    ``True`` without any look.
+    """
+    if depth >= CONTENT_MAX_DEPTH:
+        return True
+    try:
+        with os.scandir(directory) as entries:
+            children = list(entries)
+    except OSError:
+        return True
+    for entry in children:
+        name = entry.name
+        if name == ".git":
+            return True
+        if name.startswith(RESCUE_BUNDLE_PREFIX) and name.endswith(RESCUE_BUNDLE_SUFFIX):
+            return True
+        try:
+            if entry.is_symlink():
+                return True
+            if entry.is_dir(follow_symlinks=False):
+                if os.path.lexists(os.path.join(entry.path, ".git")):
+                    return True
+                if _dir_contains_git_or_special(Path(entry.path), depth=depth + 1):
+                    return True
+        except OSError:
+            return True
+    return False
+
+
 def _plan_pad_content(
     pad: Path,
     *,
@@ -1857,6 +1931,8 @@ def _plan_pad_content(
     copy_arm: "_CopyArm | None" = None,
     grace_s: float = CONTENT_PAD_GRACE_S,
     recent_reason: str = CONTENT_PAD_RECENT_REASON,
+    strict_whole_pad_floor: bool = False,
+    preserve_nested_specials: bool = False,
 ) -> _PadPlan | None:
     """Walk one pad (bounded, symlinks never followed) and plan its reclaim.
 
@@ -1884,6 +1960,25 @@ def _plan_pad_content(
     the copy planner says so (a nested repository, a refusal, or a directory
     that is not a candidate), so today's shape/stale rules keep seeing exactly
     what they saw before, except inside a directory this arm reclaimed.
+
+    ``strict_whole_pad_floor`` is the settled-subagent wrapper's 6 h floor: a
+    STRICT, depth-independent scan of the WHOLE pad (plus the pad root's own
+    mtime) that runs BEFORE any removal is planned. The ordinary walk below only
+    observes entries down to ``CONTENT_MAX_DEPTH`` (and a shape directory's
+    sizing walk), so without this a one-hour-old file nested deeper than the
+    cap would be invisible to the floor while its old siblings were reclaimed.
+    Recent => the whole pad is kept; too large to prove idle or unreadable =>
+    kept (the latter as a counted :class:`_PadAbort`).
+
+    ``preserve_nested_specials`` is the settled/inactive wrappers' guard on the
+    shape arm's WHOLE-directory removal. A shape (``node_modules``, ``build``…)
+    is normally taken on name, but a nested git tree, rescue bundle or symlink
+    inside it must never be swallowed by that parent removal (the removal would
+    destroy a worktree ``_plan_tree`` exists to judge, a verified bundle, or a
+    link — all of which the base settled arm preserved). Such a
+    shape is NOT removed whole; the walk descends into it instead, so a nested
+    repository reaches :func:`_plan_tree` and safe siblings are still reclaimed.
+    The ordinary 12 h content policy keeps its established whole-shape behavior.
     """
     from local_operator.scratchpad import (  # LAZY: the write path's vocabulary, one copy
         _is_refused_segment,
@@ -1946,6 +2041,8 @@ def _plan_pad_content(
                 return plan
     except OSError as exc:
         raise _PadAbort(f"scratchpad directory {root} cannot be read") from exc
+    if strict_whole_pad_floor and _keep_pad_for_strict_floor(Path(root), plan, now=now):
+        return plan
     # ONE recency observation per pad: the root's own stat here, then every
     # entry as the main walk reaches it (and a copy proof's files as the arm
     # proves them). There is deliberately NO pre-walk: the copy-arm refusals
@@ -1987,6 +2084,10 @@ def _plan_pad_content(
                 if name == ".git":
                     # Rule (b) never deletes a .git; rule (c) owns every tree,
                     # at the directory that holds this entry.
+                    continue
+                if name.startswith(RESCUE_BUNDLE_PREFIX) and name.endswith(RESCUE_BUNDLE_SUFFIX):
+                    # A rescue bundle is the only copy of a removed tree's
+                    # unique refs: never a reclaim candidate, at any depth.
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     if os.path.lexists(os.path.join(entry.path, ".git")):
@@ -2044,6 +2145,28 @@ def _plan_pad_content(
                                     f"(more than {CONTENT_RECENCY_MAX_ENTRIES} entries)"
                                 )
                                 return plan
+                            if preserve_nested_specials and _dir_contains_git_or_special(
+                                Path(entry.path), depth=depth
+                            ):
+                                # NOT taken whole: removing the parent would
+                                # swallow a nested repository (never judged by
+                                # ``_plan_tree``), a rescue bundle or a link.
+                                # Checked AFTER the recency fold above so the
+                                # unbounded-by-entries special walk only ever
+                                # runs on a subtree already proved <= the
+                                # recency cap. A shape at/over the depth cap, or
+                                # one that cannot be inspected, fails closed to
+                                # this same branch and stays in place.
+                                plan.kept.append(
+                                    f"{relative}: shape directory holds a nested git tree, "
+                                    "rescue bundle or symlink (or is too deep to inspect); "
+                                    "not removed whole"
+                                )
+                                if depth < CONTENT_MAX_DEPTH:
+                                    # Plain descent: the copy arm is disabled
+                                    # below a conservatively-kept subtree.
+                                    stack.append((entry.path, depth + 1, True, False))
+                                continue
                             plan.removals.append(
                                 _PlannedRemoval(
                                     Path(entry.path), CONTENT_CLASS_BUILD, measured, counted
@@ -3322,18 +3445,18 @@ _CONTENT_GUARD_LABELS: dict[str, str] = {
 }
 
 
-def _own_roster_active(session_dir: Path) -> bool:
+def _own_roster_active(session_dir: Path, *, refresh: bool = False) -> bool:
     """Whether ``session_dir``'s own roster still names an in-flight or paused child.
 
     Fail-closed: an unreadable or malformed roster answers ``True`` so a
     scratchpad reclaim never wipes a session whose children cannot be proved
-    settled.
+    settled. ``refresh`` re-reads the roster from disk (a removal-time gate).
     """
     roster = session_dir / ROSTER_NAME
     if not roster.exists():
         return False
     try:
-        return bool(roster_children(roster))
+        return bool(roster_children(roster, refresh=refresh))
     except Exception:  # noqa: BLE001 — unreadable roster fails closed
         return True
 
@@ -3434,6 +3557,8 @@ def _plan_settled_subagent_pad(session_dir: Path, *, now: float) -> _PadPlan | N
         copy_arm=None,
         grace_s=grace_s,
         recent_reason=SETTLED_SUBAGENT_PAD_RECENT_REASON,
+        strict_whole_pad_floor=True,
+        preserve_nested_specials=True,
     )
     if plan is not None and plan.removals:
         # Keep the settled arm's whole-pad veto; the past-record-window caller
@@ -3454,7 +3579,7 @@ def _plan_inactive_parent_pad(
     shapes and stale output are reclaimable; full-session expiry is unchanged.
     """
     del allow_non_git_reclaim
-    return _plan_pad_content(session_dir, now=now, copy_arm=None)
+    return _plan_pad_content(session_dir, now=now, copy_arm=None, preserve_nested_specials=True)
 
 
 def _inactive_parent_content_guard(
@@ -3465,6 +3590,7 @@ def _inactive_parent_content_guard(
     live_resolved: Path | None,
     snapshot: ProtectionSnapshot,
     parents: set[str],
+    refresh_roster: bool = False,
 ) -> _ContentGuard:
     """HARD-VETO guard for inactive parent/workstream safe-arm scratchpad hygiene.
 
@@ -3474,6 +3600,10 @@ def _inactive_parent_content_guard(
     pin, hold, Aida, Librarian, Team Bridge CoS, RECENT_KEEP, unread mail, open
     ask, relayed ask origin, active mesh move, or active children in its own
     roster) vetoes scratchpad hygiene completely.
+
+    ``refresh_roster`` re-reads this session's own roster from disk (the
+    removal-time gates), so a same-size, mtime-preserving rewrite that names a
+    newly in-flight child cannot hide behind the stat-keyed cache.
     """
     fresh = session_activity_path(os.fspath(cand.path))
     if fresh is not None and fresh >= now:
@@ -3493,7 +3623,7 @@ def _inactive_parent_content_guard(
     )
     if guard is not None:
         return _ContentGuard(_CONTENT_GUARD_LABELS.get(guard, guard), fresh)
-    if _own_roster_active(cand.path):
+    if _own_roster_active(cand.path, refresh=refresh_roster):
         return _ContentGuard("has active subagent children", fresh)
     if fresh is None:
         return _ContentGuard("no activity clock", None)
@@ -3533,28 +3663,62 @@ def _write_cleanup_manifest(path: Path, payload: Mapping[str, Any]) -> None:
         raise
 
 
-def _require_planned_manifest(path: Path, removals: list[_PlannedRemoval]) -> None:
-    """Read back the durable plan and prove it names every removal root.
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """``object_pairs_hook`` that refuses a repeated key.
 
-    A successful writer call alone is not a receipt: an empty, stale or partial
-    JSON file must fail closed just like an unwritable manifest directory.
+    ``json.loads`` keeps the LAST of two equal keys, so a receipt could carry a
+    correct-looking value that a stricter reader resolves differently.
+    """
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate key {key!r}")
+        result[key] = value
+    return result
+
+
+def _typed_equal(left: Any, right: Any) -> bool:
+    """Structural JSON equality that also requires EXACT types.
+
+    ``==`` alone would accept ``True`` for ``1`` and ``1.0`` for ``1`` — a
+    receipt whose ``bytes`` is a bool or a float is not the receipt this pass
+    wrote. Objects must carry exactly the same key set (no extras), arrays the
+    same elements in the SAME order.
+    """
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            _typed_equal(left[key], right[key]) for key in left
+        )
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_typed_equal(a, b) for a, b in zip(left, right))
+    return bool(left == right)
+
+
+def _require_planned_manifest(path: Path, expected: Mapping[str, Any]) -> None:
+    """Read back the durable plan and prove it IS the payload this pass wrote.
+
+    A successful writer call alone is not a receipt: an empty, stale, partial or
+    wrong-shaped JSON file must fail closed just like an unwritable manifest
+    directory. ``expected`` is the payload FROZEN at write time (the caller
+    builds it once and hands the same object to the writer and to this check),
+    so the comparison covers every top-level field and every per-entry
+    ``path``/``bytes``/``class``/``method`` in plan order — not merely that the
+    paths appear — and an extra field, reordered entry or type confusion is a
+    mismatch. The caller turns the :class:`OSError` into the planned-manifest
+    refusal (no removal, one counted error).
     """
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(
+            path.read_text(encoding="utf-8"), object_pairs_hook=_reject_duplicate_keys
+        )
     except (OSError, ValueError) as exc:
         raise OSError(f"cannot read planned manifest: {exc}") from exc
-    expected = [os.fspath(removal.path) for removal in removals]
-    entries = payload.get("planned") if isinstance(payload, dict) else None
-    if (
-        not isinstance(payload, dict)
-        or payload.get("schema") != CONTENT_MANIFEST_SCHEMA
-        or payload.get("completed") != []
-        or not isinstance(entries, list)
-        or len(entries) != len(expected)
-        or any(not isinstance(entry, dict) for entry in entries)
-        or [entry.get("path") for entry in entries] != expected
-    ):
-        raise OSError("planned manifest does not contain every planned path")
+    # Normalise the frozen payload to what JSON can carry (tuples -> lists) so a
+    # structurally identical receipt compares equal; types stay exact.
+    if not _typed_equal(payload, json.loads(json.dumps(expected))):
+        raise OSError("planned manifest does not match the planned payload")
 
 
 def _manifest_classes(removals: Iterable[_PlannedRemoval]) -> tuple[str, ...]:
@@ -3664,8 +3828,20 @@ def _execute_pad_plan(
             try:
                 reason = protection_recheck()
             except Exception as exc:  # noqa: BLE001 — guards fail closed
-                reason = f"guard failed: {type(exc).__name__}"
-                logger.warning("session cleanup: protection re-check failed: %r", exc)
+                # A guard that COULD NOT be evaluated is an ERROR (module
+                # contract: it keeps the pad and counts one), not a refusal:
+                # ``refused`` is reserved for a protection signal that was
+                # evaluated and said no. Every caller stops at the first False
+                # gate, so this is counted exactly once per pad.
+                outcome.errors += 1
+                outcome.kept.append(f"guard failed: {type(exc).__name__}")
+                logger.warning(
+                    "session cleanup: protection re-check failed for %s, refusing the "
+                    "remaining scratchpad removals: %r",
+                    cand.path.name,
+                    exc,
+                )
+                return False
             if reason is not None:
                 outcome.refused += 1
                 outcome.kept.append(reason)
@@ -3693,19 +3869,20 @@ def _execute_pad_plan(
     completed_written = False
     if not dry_run:
         try:
-            _write_cleanup_manifest(
-                manifest_path,
-                _manifest_payload(
-                    cand,
-                    now=now,
-                    actor=actor,
-                    trigger=trigger,
-                    planned=plan.removals,
-                    completed=[],
-                    policy=policy,
-                ),
+            # Built ONCE and frozen: the same object is written and then used
+            # as the expected value of the read-back, so the check proves the
+            # receipt is complete and correct rather than merely present.
+            planned_payload = _manifest_payload(
+                cand,
+                now=now,
+                actor=actor,
+                trigger=trigger,
+                planned=plan.removals,
+                completed=[],
+                policy=policy,
             )
-            _require_planned_manifest(manifest_path, plan.removals)
+            _write_cleanup_manifest(manifest_path, planned_payload)
+            _require_planned_manifest(manifest_path, planned_payload)
             manifest_written = True
         except Exception as exc:
             manifest_error = f"planned: {exc.__class__.__name__}"
@@ -3963,9 +4140,13 @@ def _reclaim_pad_content(
         if use_settled_plan:
             if name in fresh.open_projects:
                 return cleanup_module.OPEN_PROJECT_REASON
-            if name in parents:
+            # RECOMPUTED, never the opening ``parents``: a roster edge that
+            # flipped to in-flight after planning (or between two roots) is a
+            # parent that now names this session, and neither the snapshot nor
+            # the stat-keyed roster cache can show it.
+            if name in _current_parent_closure(sessions_dir, cutoff=cutoff, now=now):
                 return "parent session still active"
-            if _own_roster_active(cand.path):
+            if _own_roster_active(cand.path, refresh=True):
                 return "has active subagent children"
         return None
 
@@ -3997,9 +4178,14 @@ def _reclaim_inactive_parent_pad(
     trigger: str,
     snapshot: ProtectionSnapshot,
     parents: set[str],
+    cutoff: float,
     budget_expired: Callable[[], bool] | None = None,
 ) -> _ContentOutcome:
-    """Evaluate and execute safe scratchpad hygiene for ONE inactive parent."""
+    """Evaluate and execute safe scratchpad hygiene for ONE inactive parent.
+
+    ``cutoff`` is the pass's EFFECTIVE delegated window cutoff (it can widen
+    mid-pass); the removal-time gates recompute the parent closure with it.
+    """
     outcome = _ContentOutcome()
     guard = _inactive_parent_content_guard(
         cand,
@@ -4024,13 +4210,17 @@ def _reclaim_inactive_parent_pad(
         fresh = ProtectionSnapshot.build(
             config_dir, now, include_recent_keep=True, live_dir=live_resolved
         )
+        # Inactive-parent hygiene always enforces the full guard set, so the
+        # parent closure is recomputed from the store as it is NOW — never the
+        # opening ``parents`` — and the candidate's own roster is re-read.
         return _inactive_parent_content_guard(
             cand,
             config_dir=config_dir,
             now=now,
             live_resolved=live_resolved,
             snapshot=fresh,
-            parents=parents,
+            parents=_current_parent_closure(sessions_dir, cutoff=cutoff, now=now),
+            refresh_roster=True,
         ).reason
 
     return _execute_pad_plan(
@@ -4125,15 +4315,22 @@ _FILE_CACHE: dict[str, tuple[tuple[int, int], Any]] = {}
 _FILE_CACHE_MAX = 1024
 
 
-def _cached_json(path: Path) -> Any:
-    """Parsed JSON of ``path`` cached on ``(mtime_ns, size)``; raises :class:`_Unknowable`."""
+def _cached_json(path: Path, *, refresh: bool = False) -> Any:
+    """Parsed JSON of ``path`` cached on ``(mtime_ns, size)``; raises :class:`_Unknowable`.
+
+    ``refresh=True`` ignores a matching cache entry and re-reads the file (then
+    re-stores it). The stat key cannot see a same-size rewrite whose mtime was
+    preserved (``cp -p``/``rsync -t``/``os.utime``), so a decision taken at the
+    moment of a removal — which must reflect the file as it is NOW — opts in.
+    Ordinary pass-wide reads keep the cheap stat-keyed hit.
+    """
     key = os.fspath(path)
     try:
         info = path.stat()
     except OSError as exc:
         raise _Unknowable(f"{path.name}: {exc.strerror or exc}") from exc
     stamp = (info.st_mtime_ns, info.st_size)
-    hit = _FILE_CACHE.get(key)
+    hit = None if refresh else _FILE_CACHE.get(key)
     if hit is not None and hit[0] == stamp:
         return hit[1]
     try:
@@ -4181,7 +4378,7 @@ def _record_in_flight(record: dict[str, Any]) -> bool:
         return True
 
 
-def roster_children(roster: Path) -> set[str]:
+def roster_children(roster: Path, *, refresh: bool = False) -> set[str]:
     """Session ids a parent's roster records as children it could still act on.
 
     IN-FLIGHT OR PAUSED records only (:func:`_record_in_flight`); a settled child
@@ -4212,18 +4409,19 @@ def roster_children(roster: Path) -> set[str]:
     Raises :class:`_Unknowable` for a roster that exists but cannot be read or is
     not an object — the caller must not treat that as "no children".
     """
-    return _roster_ledger(roster)[0]
+    return _roster_ledger(roster, refresh=refresh)[0]
 
 
-def _roster_ledger(roster: Path) -> tuple[set[str], set[str]]:
+def _roster_ledger(roster: Path, *, refresh: bool = False) -> tuple[set[str], set[str]]:
     """``(actionable, settled_only)`` child ids a roster names.
 
     ``actionable`` is what :func:`roster_children` returns. ``settled_only`` is
     every other child the ledger names: history, but its DIRECTORY may still
     survive for another reason, and then its own roster still matters
     (:func:`_protected_children`). Same fail-closed reads as the public wrapper.
+    ``refresh`` bypasses the stat-keyed cache (see :func:`_cached_json`).
     """
-    payload = _cached_json(roster)
+    payload = _cached_json(roster, refresh=refresh)
     if not isinstance(payload, dict):
         raise _Unknowable(f"{roster.parent.name}/{ROSTER_NAME}: not an object")
     records = payload.get("records")
@@ -4473,6 +4671,8 @@ def _protected_children(
     scan: _Scan,
     survives: Callable[[str, Path], bool] | None = None,
     on_progress: ProgressCallback | None = None,
+    *,
+    refresh: bool = False,
 ) -> set[str]:
     """Rule 3: every IN-FLIGHT or PAUSED child named by a live/recent session, transitively.
 
@@ -4498,6 +4698,11 @@ def _protected_children(
     ``on_progress("rosters", read, None, elapsed)`` fires after each roster is
     read: on the operator's store this phase is ~4-9 s (hidden parents alone hold
     ~220 MB of rosters), the one stretch of a dry run with no other heartbeat.
+
+    ``refresh=True`` reads every roster from disk instead of the stat-keyed cache
+    (:func:`_cached_json`): a removal-time recomputation of the parent closure
+    (:func:`_current_parent_closure`) must see a roster rewritten since the
+    opening pass even when the rewrite kept its size and mtime.
     """
     roster_beat = _Beat("rosters", 1, on_progress, time.monotonic())
     read = 0
@@ -4519,7 +4724,7 @@ def _protected_children(
             roster = path / ROSTER_NAME
             if not os.path.exists(roster):
                 continue
-            actionable, settled = _roster_ledger(roster)
+            actionable, settled = _roster_ledger(roster, refresh=refresh)
             read += 1
             roster_beat.tick(read, None)
             for child in actionable:
@@ -4585,6 +4790,40 @@ def active_parent_sessions(
             f"{scan.unreadable} session director{'y' if scan.unreadable == 1 else 'ies'}"
         )
     return _protected_children(scan)
+
+
+def _current_parent_closure(sessions_dir: Path, *, cutoff: float, now: float) -> set[str]:
+    """The in-flight/paused children named by live or in-window parents, RIGHT NOW.
+
+    The closure :func:`run_delegated_pass` computes once at the start goes stale
+    over a long pass: a parent's roster can flip a settled child back to
+    in-flight (a ``hub resume``) after planning or between two removal roots,
+    and a snapshot rebuild alone does not recompute roster edges. A removal-time
+    gate therefore asks the question again — same source definition as the
+    opening pass (a fresh :func:`_scan` of the store with the pass's own ``now``
+    and effective ``cutoff``), same transitive rule, but reading every roster
+    from disk (``refresh=True``) so a same-size, mtime-preserving rewrite cannot
+    hide behind the cache.
+
+    CONSERVATIVE SURVIVES PREDICATE: the opening pass traverses a settled
+    intermediary only when it will itself survive (judged by a full
+    ``_evaluate``). Re-running that evaluation inside a removal gate would
+    recurse into the record pass, so every settled intermediary whose directory
+    and roster are still on disk is traversed. That can only protect MORE than
+    the opening evaluation (an intermediary still on disk is exactly one the
+    opening evaluation either kept or has not yet removed), which is the safe
+    direction for a gate whose job is to refuse.
+
+    FAILS CLOSED: an unreadable store directory or roster raises
+    :class:`_Unknowable`, which the caller's gate turns into a counted refusal
+    of every remaining removal.
+    """
+    scan = _scan(sessions_dir, cutoff, now, None)
+    if scan.unreadable:
+        raise _Unknowable(
+            f"{scan.unreadable} session director{'y' if scan.unreadable == 1 else 'ies'}"
+        )
+    return _protected_children(scan, lambda _name, _path: True, refresh=True)
 
 
 # ---------------------------------------------------------------------------
@@ -5159,6 +5398,7 @@ def run_delegated_pass(
                         trigger=trigger,
                         snapshot=snapshot,
                         parents=parents,
+                        cutoff=cutoff,
                         budget_expired=content_budget_expired,
                     )
                 else:

@@ -13,6 +13,7 @@ touches the operator's real one.
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -20,7 +21,7 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import pytest
 
@@ -5063,3 +5064,755 @@ def test_protection_appearing_after_planning_fails_closed(
         assert second.is_dir(), "the new signal must stop the next removal root"
     reasons = [reason for sid, reason in result.content_kept if sid == sub.name]
     assert any(expected in reason for reason in reasons), reasons
+    # An evaluated protection signal is a REFUSAL, never a counted error.
+    assert result.errors == 0
+
+
+# --------------------------------------------------------------------------
+# PR 5446 Wave-1 remediation. Every case below drives the REAL pass and the
+# REAL remover over a synthetic ``tmp_path`` store with a fixed clock.
+# --------------------------------------------------------------------------
+
+SETTLED_AGE_H = 8
+INACTIVE_AGE_H = 20 * 24
+
+
+def _age_pad(pad: Path, stamp: float) -> None:
+    """Backdate everything under ``pad`` (links by their OWN stat) and the pad root."""
+    for path in sorted(pad.rglob("*"), reverse=True):
+        os.utime(path, (stamp, stamp), follow_symlinks=False)
+    os.utime(pad, (stamp, stamp), follow_symlinks=False)
+
+
+def _two_root_pad(pad: Path) -> tuple[Path, Path]:
+    """Two independent recognized removal roots: ``build/`` then ``node_modules/``."""
+    roots: list[Path] = []
+    for name in ("build", "node_modules"):
+        directory = pad / name
+        directory.mkdir(parents=True)
+        (directory / "out.o").write_bytes(b"object")
+        roots.append(directory)
+    return roots[0], roots[1]
+
+
+def _wrapper_session(root: Path, wrapper: str, name: str = "wrapped") -> tuple[Path, Path, float]:
+    """A session whose pad the named planner wrapper owns: ``(session, pad, stamp)``.
+
+    ``settled`` is an 8 h settled subagent (``_plan_settled_subagent_pad``);
+    ``inactive`` is a 20 d idle parent session (``_plan_inactive_parent_pad``).
+    """
+    if wrapper == "settled":
+        session = _mk(root, name, age_h=SETTLED_AGE_H)
+        stamp = NOW - SETTLED_AGE_H * HOUR
+    else:
+        _seed_recent_parents(root, 10)
+        session = _mk(root, name, origin=None, age_h=INACTIVE_AGE_H)
+        stamp = NOW - INACTIVE_AGE_H * HOUR
+    pad = session / "scratchpad"
+    pad.mkdir()
+    return session, pad, stamp
+
+
+def _run_wrapper_pass(root: Path, now: float = NOW) -> dr.DelegatedResult:
+    return _pass(root, idle=False, now=now, policy=lambda: CleanupPolicy())
+
+
+def _seed_safe_controls(pad: Path) -> dict[str, Path]:
+    """Special-free reclaimable shape + arbitrary user content (positive controls)."""
+    build = pad / "build" / "deep"
+    build.mkdir(parents=True)
+    (build / "out.o").write_bytes(b"object")
+    notes = pad / "notes.md"
+    notes.write_text("user notes always stay\n")
+    series = pad / "run.jsonl"
+    series.write_text('{"night":"2026-12-18"}\n')
+    return {"shape": pad / "build", "notes": notes, "series": series}
+
+
+def _special_dirty_repo(pad: Path, root: Path) -> dict[str, Any]:
+    """A dirty nested repository inside ``node_modules`` (the hazard scan skips it)."""
+    repo = pad / "node_modules" / "pkg" / "repo"
+    repo.mkdir(parents=True)
+    _git(repo, "init", "-q", "-b", "main")
+    work = repo / "unique-work.txt"
+    work.write_text("uncommitted work that exists nowhere else\n")
+    return {"survive": [work, repo / ".git", repo, pad / "node_modules"], "kept": "repo"}
+
+
+def _special_rescue_repo(pad: Path, root: Path) -> dict[str, Any]:
+    """A clean merged nested clone with a unique local ref, so a bundle must be written."""
+    holder = pad / "node_modules" / "pkg"
+    holder.mkdir(parents=True)
+    tree = _merged_tree(holder, "clone", root)
+    _git(tree, "checkout", "-qb", "stray")
+    (tree / "b.txt").write_text("b\n")
+    _git(tree, "add", "b.txt")
+    _git(tree, "commit", "-qm", "two")
+    _git(tree, "checkout", "-q", "main")
+    return {"survive": [], "gone": [tree], "bundle": True}
+
+
+def _special_valid_bundle(pad: Path, root: Path) -> dict[str, Any]:
+    """A real, verified rescue bundle under a shape directory."""
+    source = root / "bundle-source"
+    source.mkdir()
+    _git(source, "init", "-q", "-b", "main")
+    (source / "a.txt").write_text("a\n")
+    _git(source, "add", "a.txt")
+    _git(source, "commit", "-qm", "one")
+    bundle = pad / "dist" / "reap-rescue-demo.bundle"
+    bundle.parent.mkdir(parents=True)
+    _git(source, "bundle", "create", os.fspath(bundle), "main")
+    return {"survive": [bundle, bundle.parent], "bundle_bytes": bundle.read_bytes()}
+
+
+def _special_symlink(pad: Path, root: Path) -> dict[str, Any]:
+    """A symlink under a shape directory, pointing at a file OUTSIDE the session."""
+    outside = root / "outside-target"
+    outside.mkdir()
+    target = outside / "precious.txt"
+    target.write_text("only copy\n")
+    link = pad / "dist" / "link"
+    link.parent.mkdir(parents=True)
+    try:
+        os.symlink(os.fspath(target), os.fspath(link))
+    except OSError as exc:  # pragma: no cover — a host without symlink rights
+        pytest.skip(f"symlinks unavailable: {exc}")
+    return {"survive": [target, link.parent], "link": link}
+
+
+_SPECIALS = {
+    "dirty-repo": _special_dirty_repo,
+    "rescue-repo": _special_rescue_repo,
+    "valid-bundle": _special_valid_bundle,
+    "symlink": _special_symlink,
+}
+
+
+@pytest.mark.parametrize("special", sorted(_SPECIALS))
+@pytest.mark.parametrize("wrapper", ["settled", "inactive"])
+def test_a_nested_special_inside_a_shape_is_never_swallowed_by_whole_shape_removal(
+    root: Path, wrapper: str, special: str
+) -> None:
+    """BLOCKER: a repo, rescue bundle or link under ``node_modules``/``dist`` survives.
+
+    The shape arm takes a directory whole on NAME. Without the nested-special
+    walk, ``node_modules/pkg/repo`` (a dirty repository, never judged by
+    ``_plan_tree``), a verified rescue bundle and a symlink were all removed with
+    their parent. Both planner wrappers must keep them, while a special-free
+    sibling shape is still reclaimed and arbitrary notes/JSONL are untouched.
+    """
+    session, pad, stamp = _wrapper_session(root, wrapper)
+    controls = _seed_safe_controls(pad)
+    spec = _SPECIALS[special](pad, root)
+    _age_pad(pad, stamp)
+
+    result = _run_wrapper_pass(root)
+
+    assert result.errors == 0, result.content_kept
+    for path in spec["survive"]:
+        assert os.path.lexists(path), f"{path} must survive whole-shape removal"
+    if special == "dirty-repo":
+        assert (spec["survive"][0]).read_text() == "uncommitted work that exists nowhere else\n"
+        assert any(
+            os.path.join("node_modules", "pkg", "repo") in reason
+            for sid, reason in result.content_kept
+        ), "the dirty repo is judged and refused by _plan_tree, observably"
+    if special == "rescue-repo":
+        (tree,) = spec["gone"]
+        assert not tree.exists(), "the merged-clean nested clone goes through the repo path"
+        (bundle,) = sorted(pad.glob("reap-rescue-*.bundle"))
+        heads = _git_stdout("bundle", "list-heads", os.fspath(bundle))
+        assert "refs/heads/stray" in heads, "the unique ref was rescued first"
+        (row,) = [r for r in result.content if r.session == session.name]
+        assert row.rescue_bundle == os.fspath(bundle)
+    if special == "valid-bundle":
+        bundle = spec["survive"][0]
+        assert bundle.read_bytes() == spec["bundle_bytes"], "the bundle is byte-for-byte intact"
+    if special == "symlink":
+        assert os.path.islink(spec["link"]) and (root / "outside-target" / "precious.txt").is_file()
+    # Positive controls on the SAME pad: safe-arm reclamation is not lost.
+    assert not controls["shape"].exists(), "a special-free shape is still reclaimed"
+    assert controls["notes"].read_text() == "user notes always stay\n"
+    assert controls["series"].read_text() == '{"night":"2026-12-18"}\n'
+    assert (session / dr.TRANSCRIPT_FILENAME).is_file()
+
+
+@pytest.mark.parametrize("wrapper", ["settled", "inactive"])
+def test_nested_worktrees_under_a_shape_are_kept_or_removed_by_git_not_rmtree(
+    root: Path, tmp_path: Path, wrapper: str
+) -> None:
+    """A merged linked worktree under a shape goes via ``git worktree remove``; unmerged stays."""
+    bare = tmp_path / "wt-origin.git"
+    bare.mkdir()
+    _git(bare, "init", "--bare", "-q", "-b", "main")
+    main_repo = tmp_path / "wt-main"
+    main_repo.mkdir()
+    _git(main_repo, "init", "-q", "-b", "main")
+    (main_repo / "README.md").write_text("root\n", encoding="utf-8")
+    _git(main_repo, "add", "README.md")
+    _git(main_repo, "commit", "-qm", "init")
+    _git(main_repo, "remote", "add", "origin", str(bare))
+    _git(main_repo, "push", "-qu", "origin", "main")
+
+    session, pad, stamp = _wrapper_session(root, wrapper)
+    controls = _seed_safe_controls(pad)
+    holder = pad / "node_modules" / "ws"
+    holder.mkdir(parents=True)
+    wt_unmerged = holder / "wt-unmerged"
+    _git(main_repo, "worktree", "add", "-q", "-b", "feat/unmerged", str(wt_unmerged))
+    (wt_unmerged / "feature.txt").write_text("pushed feature\n", encoding="utf-8")
+    _git(wt_unmerged, "add", "feature.txt")
+    _git(wt_unmerged, "commit", "-qm", "feat work")
+    _git(wt_unmerged, "push", "-qu", "origin", "feat/unmerged")
+    wt_merged = holder / "wt-merged"
+    _git(main_repo, "worktree", "add", "-q", "-b", "feat/merged", str(wt_merged))
+    (wt_merged / "merged.txt").write_text("merged feature\n", encoding="utf-8")
+    _git(wt_merged, "add", "merged.txt")
+    _git(wt_merged, "commit", "-qm", "merged work")
+    _git(wt_merged, "push", "-qu", "origin", "feat/merged")
+    _git(main_repo, "merge", "--ff-only", "-q", "feat/merged")
+    _git(main_repo, "push", "-q", "origin", "main")
+    _age_pad(pad, stamp)
+
+    result = _run_wrapper_pass(root)
+
+    assert result.errors == 0, result.content_kept
+    assert wt_unmerged.is_dir() and (wt_unmerged / "feature.txt").is_file()
+    assert not wt_merged.exists(), "the merged linked worktree is removed by git, not rmtree"
+    listed = _git_stdout("-C", os.fspath(main_repo), "worktree", "list", "--porcelain")
+    assert "prunable" not in listed, listed
+    assert "wt-merged" not in listed and "wt-unmerged" in listed
+    assert not controls["shape"].exists()
+    assert controls["notes"].is_file() and controls["series"].is_file()
+    assert any(row.method == "worktree-remove" for row in result.content)
+
+
+def test_a_top_level_dirty_repo_still_vetoes_the_whole_settled_pad(root: Path) -> None:
+    """Control: the whole-pad git-hazard veto is intact beside the nested-special walk."""
+    session, pad, stamp = _wrapper_session(root, "settled")
+    controls = _seed_safe_controls(pad)
+    repo = pad / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    (repo / "wip.txt").write_text("unsaved\n")
+    _age_pad(pad, stamp)
+
+    result = _run_wrapper_pass(root)
+
+    assert (repo / "wip.txt").is_file()
+    assert controls["shape"].is_dir(), "a dirty repo keeps the whole settled pad"
+    assert result.content == []
+
+
+# ---- whole-pad 6 h recency floor (depth-independent, strict) ---------------
+
+
+def _deep_file(pad: Path, *, levels: int = dr.CONTENT_MAX_DEPTH + 2) -> Path:
+    """An arbitrary JSONL nested BELOW the planner's depth cutoff, old directories above it."""
+    deep = pad.joinpath(*[f"d{index}" for index in range(levels)])
+    deep.mkdir(parents=True)
+    note = deep / "night.jsonl"
+    note.write_text('{"night":"2026-12-18"}\n')
+    return note
+
+
+def _settled_floor_pad(root: Path) -> tuple[Path, Path, Path, Path]:
+    """An 8 h settled pad: old ``build/`` + ``node_modules/`` and a deep arbitrary file."""
+    session, pad, stamp = _wrapper_session(root, "settled", "floored")
+    first, second = _two_root_pad(pad)
+    note = _deep_file(pad)
+    _age_pad(pad, stamp)
+    return pad, first, second, note
+
+
+def _stamp_ns(path: Path, ns: int) -> None:
+    os.utime(path, ns=(ns, ns), follow_symlinks=False)
+
+
+def test_a_fresh_file_below_the_depth_cutoff_keeps_the_whole_settled_pad(root: Path) -> None:
+    """MAJOR: a 1 h-old file deeper than CONTENT_MAX_DEPTH must still fire the 6 h floor."""
+    pad, first, second, note = _settled_floor_pad(root)
+    os.utime(note, (NOW - HOUR, NOW - HOUR))  # only the leaf is fresh; every directory is old
+
+    result = _run_wrapper_pass(root)
+
+    assert first.is_dir() and second.is_dir(), "old shapes must not go while the pad is live"
+    assert note.is_file()
+    assert result.content == []
+    assert result.errors == 0
+    assert [r for sid, r in result.content_kept if sid == "floored"] == [
+        dr.SETTLED_SUBAGENT_PAD_RECENT_REASON
+    ]
+
+
+def test_a_fresh_pad_root_mtime_alone_keeps_the_settled_pad(root: Path) -> None:
+    pad, first, second, _note = _settled_floor_pad(root)
+    os.utime(pad, (NOW - HOUR, NOW - HOUR))  # an in-place rename updates only the root
+
+    result = _run_wrapper_pass(root)
+
+    assert first.is_dir() and second.is_dir() and result.content == []
+    assert (
+        "floored",
+        dr.SETTLED_SUBAGENT_PAD_RECENT_REASON,
+    ) in result.content_kept
+
+
+def test_the_six_hour_floor_is_inclusive_and_one_second_outside_reclaims(
+    root: Path,
+) -> None:
+    """Boundary: exactly 6 h counts as recent; one second further out does not.
+
+    The pass clock is a WHOLE second and the stamps are exact integer
+    nanoseconds, so the planner's float comparison (``_pad_recent``) is exact at
+    the boundary instead of depending on sub-microsecond rounding.
+    """
+    now = float(int(NOW))
+    boundary = (int(now) - 6 * 3600) * 1_000_000_000
+    pad, first, second, note = _settled_floor_pad(root)
+    _stamp_ns(note, boundary)
+
+    kept = _run_wrapper_pass(root, now=now)
+
+    assert first.is_dir() and second.is_dir(), "a file edited exactly 6 h ago is recent"
+    assert ("floored", dr.SETTLED_SUBAGENT_PAD_RECENT_REASON) in kept.content_kept
+
+    outside = boundary - 1_000_000_000
+    for directory in (note, *note.parents):
+        _stamp_ns(directory, outside)
+        if directory == pad:
+            break
+
+    reclaimed = _run_wrapper_pass(root, now=now)
+
+    assert (
+        not first.exists() and not second.exists()
+    ), f"just outside the floor, shapes go: {reclaimed.content_kept}"
+    assert note.is_file(), "arbitrary content is never reclaimed"
+    assert reclaimed.errors == 0
+
+
+def test_a_pad_too_large_to_prove_idle_keeps_its_old_shapes(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Entry cap on the strict whole-pad scan: keep, name the reason, no error."""
+    session, pad, stamp = _wrapper_session(root, "settled", "toolarge")
+    first, second = _two_root_pad(pad)  # four entries in all; each shape alone holds one
+    _age_pad(pad, stamp)
+    monkeypatch.setattr(dr, "CONTENT_RECENCY_MAX_ENTRIES", 3)
+
+    result = _run_wrapper_pass(root)
+
+    assert first.is_dir() and second.is_dir()
+    assert result.content == [] and result.errors == 0
+    reasons = [r for sid, r in result.content_kept if sid == "toolarge"]
+    assert len(reasons) == 1 and "too large to prove idle" in reasons[0], reasons
+
+
+def test_a_strict_scan_failure_on_the_settled_pad_keeps_it_and_counts_one_error(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pad, first, second, note = _settled_floor_pad(root)
+    real_scan = dr._bounded_dir_scan
+    seen_roots: list[str] = []
+
+    def failing_scan(directory: Path, *args: Any, **kwargs: Any):
+        if os.fspath(directory) == os.fspath(pad):
+            seen_roots.append(os.fspath(directory))
+            raise dr.cleanup_module.DirScanIncomplete(os.fspath(directory), "cannot be read")
+        return real_scan(directory, *args, **kwargs)
+
+    monkeypatch.setattr(dr, "_bounded_dir_scan", failing_scan)
+
+    result = _run_wrapper_pass(root)
+
+    assert seen_roots, "the strict whole-pad scan must be what fails"
+    assert first.is_dir() and second.is_dir() and note.is_file()
+    assert result.content == []
+    assert result.errors == 1
+
+
+def test_a_pad_root_stat_failure_keeps_the_settled_pad_and_counts_one_error(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pad, first, second, note = _settled_floor_pad(root)
+    real_stat = Path.stat
+
+    def failing_stat(self: Path, *args: Any, **kwargs: Any):
+        if os.fspath(self) == os.fspath(pad) and kwargs.get("follow_symlinks") is False:
+            raise OSError(5, "Input/output error")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", failing_stat)
+
+    result = _run_wrapper_pass(root)
+
+    assert first.is_dir() and second.is_dir() and note.is_file()
+    assert result.content == []
+    assert result.errors == 1
+
+
+# ---- removal-time parent closure (fresh edges, cache bypassed) -------------
+
+_PARENT_STILL_ACTIVE = "parent session still active"
+
+
+def _roster_record(session: Path, *, in_flight: bool) -> dict[str, Any]:
+    return {
+        "session_dir": str(session),
+        "settled_at": None if in_flight else NOW - 8 * HOUR,
+        "paused": False,
+    }
+
+
+def _write_roster(owner: Path, records: list[dict[str, Any]]) -> None:
+    (owner / dr.ROSTER_NAME).write_text(json.dumps({"version": 1, "records": records}))
+
+
+def _flip_roster_edge(owner: Path, child: Path, *, in_flight: bool) -> None:
+    _write_roster(owner, [_roster_record(child, in_flight=in_flight)])
+
+
+def _arm_after(
+    monkeypatch: pytest.MonkeyPatch, wrapper: str, when: str, arm: Callable[[], None]
+) -> None:
+    """Run ``arm`` after the plan is built, or after the first removal root finished."""
+    if when == "after_planning":
+        name = "_plan_settled_subagent_pad" if wrapper == "settled" else "_plan_inactive_parent_pad"
+        real_plan = getattr(dr, name)
+
+        def plan_then_arm(session_dir: Path, **kwargs: Any) -> dr._PadPlan | None:
+            plan = real_plan(session_dir, **kwargs)
+            arm()
+            return plan
+
+        monkeypatch.setattr(dr, name, plan_then_arm)
+        return
+    real_remove = dr.remove_scratchpad_entry
+    calls = 0
+
+    def remove_then_arm(target: Path, *, config_dir: Path | None, sessions_dir: Path) -> bool:
+        nonlocal calls
+        calls += 1
+        removed = real_remove(target, config_dir=config_dir, sessions_dir=sessions_dir)
+        if calls == 1:
+            arm()
+        return removed
+
+    monkeypatch.setattr(dr, "remove_scratchpad_entry", remove_then_arm)
+
+
+def _closure_fixture(root: Path, wrapper: str) -> tuple[Path, Path, Path, Path]:
+    """``(owner_of_roster, candidate, first_root, second_root)`` with a settled edge."""
+    session, pad, stamp = _wrapper_session(root, wrapper, "edge-child")
+    first, second = _two_root_pad(pad)
+    _age_pad(pad, stamp)
+    if wrapper == "settled":
+        owner = _mk(root, "edge-parent", origin=None, age_h=SETTLED_AGE_H)
+    else:
+        owner = root / "sessions" / "recent00"  # a recent, in-window parent from the seeding
+    _flip_roster_edge(owner, session, in_flight=False)
+    return owner, session, first, second
+
+
+@pytest.mark.parametrize("when", ["after_planning", "before_second_removal"])
+@pytest.mark.parametrize("wrapper", ["settled", "inactive"])
+def test_a_roster_edge_that_turns_in_flight_after_opening_refuses_the_next_root(
+    root: Path, monkeypatch: pytest.MonkeyPatch, wrapper: str, when: str
+) -> None:
+    """MAJOR: the removal gate recomputes the parent closure; it never reuses the opening set."""
+    owner, session, first, second = _closure_fixture(root, wrapper)
+    _arm_after(
+        monkeypatch, wrapper, when, lambda: _flip_roster_edge(owner, session, in_flight=True)
+    )
+
+    result = _run_wrapper_pass(root)
+
+    if when == "after_planning":
+        assert first.is_dir() and second.is_dir(), "no root may go once a parent names it"
+        assert result.content == []
+    else:
+        assert not first.exists(), "the first root went before the edge changed"
+        assert second.is_dir(), "the edge that appeared must stop the NEXT root"
+    reasons = [r for sid, r in result.content_kept if sid == session.name]
+    assert any(_PARENT_STILL_ACTIVE in r for r in reasons), reasons
+    assert result.errors == 0, "an evaluated protection signal is a refusal, not an error"
+
+
+def test_a_transitive_edge_through_a_settled_intermediary_is_found_at_removal(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """active source -> settled intermediary still on disk -> target: traversed, not skipped."""
+    session, pad, stamp = _wrapper_session(root, "settled", "chain-target")
+    first, second = _two_root_pad(pad)
+    _age_pad(pad, stamp)
+    # The intermediary is OLD (past the 48 h window) and kept by an open project, so
+    # it survives the record pass; only the live source's roster reaches it.
+    middle = _mk(root, "chain-middle", age_h=100)
+    source = _mk(root, "chain-source", origin=None, age_h=2)
+    _write_roster(source, [_roster_record(middle, in_flight=False)])
+    _write_roster(middle, [_roster_record(session, in_flight=False)])
+    _project(root, "chain-project", "active", ["chain-middle"])
+    _arm_after(
+        monkeypatch,
+        "settled",
+        "after_planning",
+        lambda: _write_roster(middle, [_roster_record(session, in_flight=True)]),
+    )
+
+    result = _run_wrapper_pass(root)
+
+    assert first.is_dir() and second.is_dir()
+    assert any(_PARENT_STILL_ACTIVE in r for sid, r in result.content_kept if sid == session.name)
+    assert result.errors == 0
+
+
+@pytest.mark.parametrize("wrapper", ["settled", "inactive"])
+def test_a_same_size_mtime_preserving_roster_rewrite_bypasses_the_file_cache(
+    root: Path, monkeypatch: pytest.MonkeyPatch, wrapper: str
+) -> None:
+    """The stat-keyed cache cannot see this rewrite; the gate's refresh must."""
+    owner, session, first, second = _closure_fixture(root, wrapper)
+    roster = owner / dr.ROSTER_NAME
+    settled_text = roster.read_text()
+    flipped = json.dumps({"version": 1, "records": [_roster_record(session, in_flight=True)]})
+    assert len(flipped) <= len(settled_text), "fixture must be able to match the size"
+    flipped = flipped + " " * (len(settled_text) - len(flipped))
+    assert len(flipped) == len(settled_text)
+
+    def rewrite_in_place() -> None:
+        before = roster.stat()
+        roster.write_text(flipped)
+        os.utime(roster, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = roster.stat()
+        assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+
+    _arm_after(monkeypatch, wrapper, "after_planning", rewrite_in_place)
+
+    result = _run_wrapper_pass(root)
+
+    assert first.is_dir() and second.is_dir(), "a cache hit would have read the OLD settled edge"
+    assert any(_PARENT_STILL_ACTIVE in r for sid, r in result.content_kept if sid == session.name)
+    assert result.errors == 0
+
+
+def test_refresh_reads_the_roster_from_disk_but_ordinary_reads_stay_cached(
+    root: Path,
+) -> None:
+    """Unit contract of the opt-in flag: default keeps the cache, ``refresh`` bypasses it."""
+    owner = _mk(root, "cache-owner", origin=None, age_h=2)
+    child = _mk(root, "cache-child")
+    roster = owner / dr.ROSTER_NAME
+    _flip_roster_edge(owner, child, in_flight=False)
+    dr._FILE_CACHE.clear()
+    assert dr.roster_children(roster) == set()
+    text = roster.read_text()
+    flipped = json.dumps({"version": 1, "records": [_roster_record(child, in_flight=True)]})
+    flipped = flipped + " " * (len(text) - len(flipped))
+    before = roster.stat()
+    roster.write_text(flipped)
+    os.utime(roster, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+    assert dr.roster_children(roster) == set(), "an ordinary read is cached on (mtime, size)"
+    assert dr.roster_children(roster, refresh=True) == {child.name}
+    assert dr.roster_children(roster) == {child.name}, "a refresh re-stores the fresh payload"
+
+
+# ---- the planned manifest is validated against the COMPLETE payload --------
+
+
+def _drop_key(key: str) -> Callable[[dict[str, Any]], None]:
+    return lambda body: body.pop(key)
+
+
+def _set_key(key: str, value: Any) -> Callable[[dict[str, Any]], None]:
+    return lambda body: body.__setitem__(key, value)
+
+
+def _entry_edit(
+    index: int, edit: Callable[[dict[str, Any]], None]
+) -> Callable[[dict[str, Any]], None]:
+    return lambda body: edit(body["planned"][index])
+
+
+def _path_only(body: dict[str, Any]) -> None:
+    keep = {"schema": body["schema"], "completed": [], "planned": []}
+    keep["planned"] = [{"path": entry["path"]} for entry in body["planned"]]
+    body.clear()
+    body.update(keep)
+
+
+def _reorder(body: dict[str, Any]) -> None:
+    body["planned"].reverse()
+
+
+#: ``(id, mutation of the payload the writer was asked to persist)``. Every one
+#: keeps the schema marker, an empty ``completed`` and the planned PATHS, which
+#: is all the old read-back checked — except the two documented as controls.
+_MANIFEST_MUTATIONS: list[tuple[str, Callable[[dict[str, Any]], None]]] = [
+    ("path-only", _path_only),
+    *[
+        (f"missing-{key}", _drop_key(key))
+        for key in (
+            "at",
+            "session",
+            "origin",
+            "actor",
+            "trigger",
+            "policy",
+            "reason",
+            "classes",
+            "bytes",
+            "entries",
+        )
+    ],
+    ("wrong-session", _set_key("session", "somebody-else")),
+    ("wrong-actor", _set_key("actor", "forged")),
+    ("wrong-policy", _set_key("policy", "other_policy")),
+    ("wrong-reason", _set_key("reason", "merged-clean clone")),
+    ("wrong-classes", _set_key("classes", ["merged-clean clone"])),
+    ("bool-for-bytes", _set_key("bytes", True)),
+    ("float-for-entries", lambda body: body.__setitem__("entries", float(body["entries"]))),
+    ("float-for-bytes", lambda body: body.__setitem__("bytes", float(body["bytes"]))),
+    ("extra-top-level", _set_key("unexpected", 1)),
+    ("missing-entry-bytes", _entry_edit(0, lambda e: e.pop("bytes"))),
+    ("missing-entry-class", _entry_edit(0, lambda e: e.pop("class"))),
+    ("missing-entry-method", _entry_edit(0, lambda e: e.pop("method"))),
+    ("wrong-entry-class", _entry_edit(1, lambda e: e.__setitem__("class", "merged-clean clone"))),
+    ("wrong-entry-method", _entry_edit(1, lambda e: e.__setitem__("method", "worktree-remove"))),
+    ("wrong-entry-bytes", _entry_edit(0, lambda e: e.__setitem__("bytes", e["bytes"] + 1))),
+    ("float-entry-bytes", _entry_edit(0, lambda e: e.__setitem__("bytes", float(e["bytes"])))),
+    ("extra-entry-field", _entry_edit(0, lambda e: e.__setitem__("note", "x"))),
+    ("reordered-paths", _reorder),
+    ("non-empty-completed", lambda body: body.__setitem__("completed", body["planned"][:1])),
+]
+
+
+def _manifest_pad(root: Path, name: str = "manifested") -> tuple[Path, Path, Path]:
+    session, pad, stamp = _wrapper_session(root, "settled", name)
+    first, second = _two_root_pad(pad)
+    _age_pad(pad, stamp)
+    return session, first, second
+
+
+def _assert_planned_manifest_refused(
+    root: Path, result: dr.DelegatedResult, name: str, first: Path, second: Path
+) -> None:
+    assert first.is_dir() and second.is_dir(), "an invalid receipt removes nothing"
+    assert result.content == [], "no content row for a refused pass"
+    assert result.errors == 1
+    assert (name, "cannot write the planned removal manifest") in result.content_kept
+    log = root / "sessions" / CLEANUP_LOG_NAME
+    rows = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+    assert not any(row.get("phase") == "completed" for row in rows)
+    planned = [row for row in rows if row.get("phase") == "planned" and row["session"] == name]
+    assert len(planned) == 1 and planned[0]["manifest_error"].startswith("planned: OSError")
+    assert planned[0]["manifest"] == ""
+
+
+@pytest.mark.parametrize(
+    "mutate", [m for _id, m in _MANIFEST_MUTATIONS], ids=[i for i, _m in _MANIFEST_MUTATIONS]
+)
+def test_a_nominally_successful_writer_with_a_wrong_receipt_removes_nothing(
+    root: Path, monkeypatch: pytest.MonkeyPatch, mutate: Callable[[dict[str, Any]], None]
+) -> None:
+    """MAJOR: only the COMPLETE planned payload is a receipt, not just the path list."""
+    _session, first, second = _manifest_pad(root)
+    real = dr._write_cleanup_manifest
+    calls: list[int] = []
+
+    def lying_writer(path: Path, payload: dict[str, Any]) -> None:
+        calls.append(1)
+        body = copy.deepcopy(payload)
+        if len(calls) == 1:  # the PLANNED write; the completed rewrite is never reached
+            mutate(body)
+        real(path, body)
+
+    monkeypatch.setattr(dr, "_write_cleanup_manifest", lying_writer)
+
+    result = _run_wrapper_pass(root)
+
+    _assert_planned_manifest_refused(root, result, "manifested", first, second)
+    assert calls == [1], "a refused planned manifest is never rewritten as completed"
+
+
+def test_a_planned_manifest_with_duplicate_keys_removes_nothing(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``json.loads`` keeps the last duplicate; a strict reader must not accept either."""
+    _session, first, second = _manifest_pad(root)
+
+    def duplicate_writer(path: Path, payload: dict[str, Any]) -> None:
+        text = json.dumps(payload, sort_keys=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text[:-1] + ', "schema": ' + json.dumps(payload["schema"]) + "}")
+
+    monkeypatch.setattr(dr, "_write_cleanup_manifest", duplicate_writer)
+
+    result = _run_wrapper_pass(root)
+
+    _assert_planned_manifest_refused(root, result, "manifested", first, second)
+
+
+def test_a_complete_planned_manifest_still_removes_and_is_rewritten_as_completed(
+    root: Path,
+) -> None:
+    """Positive control: the REAL writer's payload passes the strict read-back."""
+    _session, first, second = _manifest_pad(root)
+
+    result = _run_wrapper_pass(root)
+
+    assert not first.exists() and not second.exists()
+    assert result.errors == 0
+    (row,) = result.content
+    body = json.loads(Path(row.manifest).read_text())
+    assert body["schema"] == dr.CONTENT_MANIFEST_SCHEMA
+    assert [e["path"] for e in body["planned"]] == [str(first), str(second)]
+    assert body["completed"] == body["planned"], "the completed rewrite still lands"
+
+
+# ---- guard-evaluation failures are ERRORS, evaluated refusals are not ------
+
+
+@pytest.mark.parametrize("when", ["before_receipts", "after_first_root"])
+def test_a_protection_refresh_exception_counts_one_error_and_fails_closed(
+    root: Path, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    """MAJOR: a guard that could not be evaluated is counted (module contract), not 'refused'."""
+    session, pad, stamp = _wrapper_session(root, "settled", "guardfail")
+    first, second = _two_root_pad(pad)
+    _age_pad(pad, stamp)
+    armed = {"on": False}
+    real_build = dr.ProtectionSnapshot.build
+
+    def build(cls: Any, *args: Any, **kwargs: Any) -> Any:
+        if armed["on"]:
+            raise RuntimeError("protection store went away")
+        return real_build(*args, **kwargs)
+
+    monkeypatch.setattr(dr.ProtectionSnapshot, "build", classmethod(build))
+    _arm_after(
+        monkeypatch,
+        "settled",
+        "after_planning" if when == "before_receipts" else "before_second_removal",
+        lambda: armed.__setitem__("on", True),
+    )
+
+    result = _run_wrapper_pass(root)
+
+    assert result.errors == 1, "one counted error — not zero, and not once per gate"
+    reasons = [r for sid, r in result.content_kept if sid == session.name]
+    assert "guard failed: RuntimeError" in reasons, reasons
+    if when == "before_receipts":
+        assert first.is_dir() and second.is_dir()
+        assert result.content == []
+        assert not (root / "sessions" / CLEANUP_LOG_NAME).exists(), "no receipt before the gate"
+    else:
+        assert not first.exists(), "the removal that preceded the failure stands"
+        assert second.is_dir(), "the failed gate keeps the current and later roots"
+        (row,) = result.content
+        assert row.paths_total == 1
+        body = json.loads(Path(row.manifest).read_text())
+        assert [e["path"] for e in body["completed"]] == [str(first)]
+        assert [e["path"] for e in body["planned"]] == [str(first), str(second)]
