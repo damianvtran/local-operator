@@ -7421,6 +7421,12 @@ class Session:
         #: spoken-summary note (``_compose_transform_context``). In memory only:
         #: a resumed session has none, so a resumed turn simply gets no note.
         self._voice_note_for: str | None = None
+        #: WHICH note that armed message carries: ``None`` is the dictated one
+        #: (today's gate, and the default a direct assignment to
+        #: ``_voice_note_for`` keeps), ``"summary_always"`` the lighter note the
+        #: ``voice.summary_always`` setting asks for. Read by ``_with_voice_note``
+        #: beside the id, and cleared with it.
+        self._voice_note_kind: str | None = None
         #: Team Bridge card excerpt decisions, frozen at each card's first render
         #: (``card_projection.attach_history_excerpts``): keeps
         #: already-cached card bytes stable. Cleared whenever standing fails and
@@ -15197,22 +15203,54 @@ class Session:
             # default to None on ``Message``).
             if input_mode is not None:
                 extra["input_mode"] = input_mode
-            # SPOKEN-SUMMARY NOTE (docs/design/voice-spoken-summary.md): only a
-            # voice-DICTATED prompt, and only while this session holds the voice
-            # slot. A typed prompt, a wake, a monitor and a subagent's turn reach
-            # no listener, so none is asked for a spoken paragraph. The text is
-            # NOT touched: the stored row is exactly what the person said, and
-            # the note is appended per provider call to a request-local copy
-            # (``_compose_transform_context``), keyed by this message's id. One
-            # small slot read, so it is off the session loop and costs nothing
-            # for a prompt that was not dictated.
+            # SPOKEN-SUMMARY NOTE (docs/design/voice-spoken-summary.md): two arms
+            # share one mechanism.
+            #
+            # * Today's arm: a voice-DICTATED prompt while this session holds the
+            #   voice slot. A typed prompt, a wake, a monitor and a subagent's turn
+            #   reach no listener, so none is asked for a spoken paragraph.
+            # * The ``voice.summary_always`` arm (feature: spoken summary even with
+            #   voice off): the setting is ON and this is a REAL USER PROMPT —
+            #   typed or dictated, from a person-facing surface, not harness chrome,
+            #   not machine input and not a subagent run — with NO voice-slot
+            #   condition. Who must never be asked: wakes and monitors (they enter
+            #   ``_prompt_messages``, never this method), peer/hub messages (also
+            #   ``_prompt_messages``/steer; a legacy peer send arrives with surface
+            #   ``remote``), the scheduler's unattended run (a host without
+            #   ``owner_prompt_consent``) and any
+            #   child session. When both arms apply the DICTATED note wins: the
+            #   listener is live, so the stronger ask is the one to send.
+            #
+            # The text is NOT touched: the stored row is exactly what the person
+            # said, and the note is appended per provider call to a request-local
+            # copy (``_compose_transform_context``), keyed by this message's id.
+            # Both reads are small and off the session loop, so a prompt that earns
+            # neither costs nothing.
+            from local_operator.voice.summary_note import (
+                always_summary_eligible,
+                summary_always_enabled,
+            )
+
             wants_voice_note = False
+            voice_note_kind: str | None = None
             if input_mode == "dictated" and not harness_injected:
                 from local_operator.voice import slot as voice_slot
 
                 wants_voice_note = await asyncio.to_thread(
                     voice_slot.is_voice_session, self._config_dir, self._session_id
                 )
+                if wants_voice_note:
+                    voice_note_kind = "dictated"
+            if not wants_voice_note and always_summary_eligible(
+                person_host=self._owner_prompt_consent,
+                harness_injected=harness_injected,
+                machine_input=machine_input,
+                input_surface=input_surface,
+                subagent=self._is_subagent_session(),
+            ):
+                if await asyncio.to_thread(summary_always_enabled, self._config_dir):
+                    wants_voice_note = True
+                    voice_note_kind = "summary_always"
             if audio:
                 # The audio door is DAEMON-DERIVED, never client-asserted (the
                 # vocabulary's own rule): the blocks are on the message this
@@ -15233,6 +15271,7 @@ class Session:
                 user._delegated_input = delegated_prompt
             # Every other prompt disarms: only this message id is asked to carry it.
             self._voice_note_for = user.id if wants_voice_note else None
+            self._voice_note_kind = voice_note_kind if wants_voice_note else None
             voice_note_armed = wants_voice_note
             if not harness_injected:
                 self._file_owner().bind(user.id, _file_capture)
@@ -15327,6 +15366,7 @@ class Session:
             # them add a user message that would displace the id.
             if voice_note_armed:
                 self._voice_note_for = None
+                self._voice_note_kind = None
             # A body this person's turn left pending is served by its own turn.
             self._rearm_pending_body_followup()
             # The operator turn is CLOSED: wake-defer now measures the quiet
@@ -24235,6 +24275,26 @@ class Session:
         ref = self._parent_session_ref
         return ref() if ref is not None else None
 
+    def _is_subagent_session(self) -> bool:
+        """Whether THIS session is a delegated child run.
+
+        Live parent link, ``_job_id`` (every subagent child is launched with
+        one and gets the durable marker), OR the durable ``origin.json``
+        marker: a resumed child carries no constructor parent, and the startup
+        backfill marks a pre-marker child as ``ORIGIN_SUBAGENT`` without a
+        parent. A user's own fork also records a parent, but it is the person's
+        conversation (``ORIGIN_FORK`` is in ``USER_ORIGINS``), so it stays
+        eligible.
+        """
+        if self._parent_session_id or self._job_id is not None:
+            return True
+        from local_operator.resume import ORIGIN_FORK, ORIGIN_SUBAGENT, session_origin
+
+        origin = session_origin(self._transcript.directory)
+        if origin == ORIGIN_SUBAGENT:
+            return True
+        return bool(self._origin_parent_session_id) and origin != ORIGIN_FORK
+
     def _ancestor_session_ids(self) -> tuple[str, ...]:
         """Parent, grandparent ... ids, nearest first (guardrail creation ledger).
 
@@ -29973,9 +30033,15 @@ class Session:
         )
         if newest is None or newest.id != armed:
             return messages
-        from local_operator.voice.summary_note import VOICE_SUMMARY_NOTE
+        from local_operator.voice.summary_note import (
+            SUMMARY_ALWAYS_NOTE,
+            VOICE_SUMMARY_NOTE,
+        )
 
-        note = Message.user(VOICE_SUMMARY_NOTE)
+        text = (
+            SUMMARY_ALWAYS_NOTE if self._voice_note_kind == "summary_always" else VOICE_SUMMARY_NOTE
+        )
+        note = Message.user(text)
         note._ephemeral = True
         return [*messages, note]
 

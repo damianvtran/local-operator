@@ -2762,6 +2762,8 @@ export type MessageParams = {
   "wire.voice.spoken.link": undefined;
   "wire.voice.store_busy": undefined;
   "wire.voice.stt_unavailable": { "reason": string };
+  "wire.voice.summary_always.help": undefined;
+  "wire.voice.summary_always.label": undefined;
   "wire.voice.title": undefined;
   "wire.voice.unavailable": { "reason": string };
   "wire.voice.unknown_segment": undefined;

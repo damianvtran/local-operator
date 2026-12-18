@@ -6777,6 +6777,20 @@ SETTINGS: tuple[Setting, ...] = (
         # test_desktop_controls pins that only the hours row declares a unit.
         help=_t(_wv.max_spoken_chars_help()),
     ),
+    # Always add a spoken summary (docs/design/voice-spoken-summary.md): a
+    # second, lighter prompt note so a typed reply too can be played back with
+    # voice off. Default OFF is today's behaviour byte for byte. LIVE: the
+    # gate reads it per prompt from disk (``voice/summary_note.py``), the same
+    # trade ``voice.max_spoken_chars`` makes.
+    Setting(
+        key="voice.summary_always",
+        path=("voice", "summary_always"),
+        section="voice",
+        label=_t(_wv.summary_always_label()),
+        kind=Kind.BOOL,
+        default=False,
+        help=_t(_wv.summary_always_help()),
+    ),
     # -- Radient Voice Lock (Stage A speaker-isolated STT, RFC §10.2) ---------
     # Literals, not imports: ``settings_io`` stays off ``local_operator.stt``'s
     # import path, and ``_consumer_defaults()`` in tests/unit/test_settings_io.py

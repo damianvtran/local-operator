@@ -2071,9 +2071,10 @@ async def test_an_empty_spoken_paragraph_falls_back_to_the_reply(
 
 
 @pytest.mark.asyncio
-async def test_a_summary_cut_by_the_cap_is_truncated_on_the_summary(
+async def test_a_long_summary_is_read_whole_even_over_the_configured_cap(
     rig: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Ben, 2026-12-17: the summary is read whole; the cap guards the reply path only."""
     from local_operator import settings_io
     from local_operator.voice import speakable
 
@@ -2091,8 +2092,11 @@ async def test_a_summary_cut_by_the_cap_is_truncated_on_the_summary(
     result = (await _text(rig, SESSION_A, {"kind": "message", "message_id": ASSISTANT_ID})).json()[
         "result"
     ]
-    assert result["spoken_source"] == "summary" and result["truncated"] is True
-    assert result["spoken_chars"] <= 150 and result["text"].endswith(speakable.TRUNCATION_TAIL)
+    assert result["spoken_source"] == "summary" and result["truncated"] is False
+    assert result["text"] == summary and len(result["text"]) > 150
+    assert not result["text"].endswith(speakable.TRUNCATION_TAIL)
+    assert "".join(result["segments"]) == result["text"]
+    assert all(len(part) <= 200 for part in result["segments"])
 
 
 @pytest.mark.asyncio

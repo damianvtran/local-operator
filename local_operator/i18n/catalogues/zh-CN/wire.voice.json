@@ -3,6 +3,8 @@
   "wire.voice.description": "免提与对话交谈，一次一个对话。该对话自己的智能体负责回答，回复会被朗读出来。在下一条朗读回复时读取。",
   "wire.voice.max_spoken_chars.label": "最长朗读回复",
   "wire.voice.max_spoken_chars.help": "超过此字符数的回复会在句末截断，并以“我就读到这里——其余内容在屏幕上。”结尾。代码块和链接永远不会被朗读。",
+  "wire.voice.summary_always.label": "始终附带语音摘要",
+  "wire.voice.summary_always.help": "较长的回复末尾会附上一段可播放的简短摘要，即使语音已关闭。每条回复会略微变长；播放会消耗语音点数。",
   "wire.voice.not_enabled": "此对话未开启语音模式。请先为此对话开启。",
   "wire.voice.unknown_session": "没有id为{session_id}的对话。",
   "wire.voice.unknown_source": "该引用没有可朗读的内容。",

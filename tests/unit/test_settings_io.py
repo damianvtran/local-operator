@@ -778,6 +778,11 @@ def _consumer_defaults() -> dict[str, object]:
     from local_operator.voice import speakable as voice_speakable
 
     consumers["voice.max_spoken_chars"] = voice_speakable.DEFAULT_MAX_SPOKEN_CHARS
+    # The spoken-summary switch: the registry literal against the reader's own
+    # fallback (``voice.summary_note``), the same pairing as the cap above.
+    from local_operator.voice import summary_note as voice_summary_note
+
+    consumers["voice.summary_always"] = voice_summary_note.DEFAULT_SUMMARY_ALWAYS
     # The chosen speech provider: the reader's own "nothing valid chosen" answer
     # (``voice.provider``), asked of an empty directory.
     from local_operator.voice import provider as voice_provider

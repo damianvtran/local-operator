@@ -87,7 +87,14 @@ DEFERRED_MAX_BYTES = 160 * 1024
 #: NOT raised for wire.credential_delete or wire.errors.approval (PR #5095):
 #: both carry in-process rendered strings rather than startup envelope keys, so
 #: they stay deferred and keep hi at its existing eager total.
-EAGER_TOTAL_MAX_BYTES = 80 * 1024
+#:
+#: Raised 80 -> 82 KiB (83,968 B) for the "Always add a spoken summary" setting:
+#: wire.voice gained its label and help keys (2 keys, +578 B in hi), taking hi,
+#: still the largest locale, from 81,558 B to 82,136 B, 216 B over 80 KiB.
+#: wire.voice is NOT deferred: speakable, slot and desktop_voice carry its
+#: spoken.* keys to clients, so it is an envelope-identity namespace. 82 KiB
+#: leaves 1,832 B of headroom in hi; 81 KiB (82,944 B) would leave only 808 B.
+EAGER_TOTAL_MAX_BYTES = 82 * 1024
 
 
 def _eager_namespaces(locale: str) -> tuple[str, ...]:
@@ -239,7 +246,7 @@ def test_the_total_ceiling_still_catches_an_oversized_payload(
     # trip the per-file ceiling, which would prove the wrong guard).
     # The last file takes the remainder, so the sum sits one byte under ANY
     # ceiling (at 64 KiB, 3 * (ceiling // 3) happened to be ceiling - 1, because
-    # 65,536 is 1 mod 3; 80 KiB is not, so the remainder is computed).
+    # 65,536 is 1 mod 3; 80 and 82 KiB are not, so the remainder is computed).
     third = EAGER_TOTAL_MAX_BYTES // 3
     sizes = [third, third, EAGER_TOTAL_MAX_BYTES - 1 - 2 * third]
     paths = []
