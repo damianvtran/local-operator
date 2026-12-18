@@ -11942,8 +11942,13 @@ async def test_inline_widget_history_and_stream_negotiate_on_desktop_http(move_a
     url = f"/v1/desktop/sessions/{sid}"
     capability = await client.get("/v1/capabilities")
     assert capability.json()["result"]["features"]["inline_ui"] == 1
+    assert capability.json()["result"]["features"]["inline_ui_provider_login"] == 1
     old = await client.get(f"{url}/history")
     modern = await client.get(f"{url}/history", params={"inline_ui": 1})
+    explicit_false = await client.get(f"{url}/history", params={"inline_ui_provider_login": 0})
+    provider_only = await client.get(f"{url}/history", params={"inline_ui_provider_login": 1})
+    assert explicit_false.content == old.content
+    assert provider_only.content == old.content
     assert old.status_code == modern.status_code == 200
     plain = old.json()["result"]
     rich = modern.json()["result"]
@@ -11973,6 +11978,18 @@ async def test_inline_widget_history_and_stream_negotiate_on_desktop_http(move_a
         },
     )
     assert invalid.status_code == invalid_send.status_code == 422
+    for path in (url, f"{url}/history", f"{url}/events"):
+        invalid_provider = await client.get(path, params={"inline_ui_provider_login": 2})
+        assert invalid_provider.status_code == 422
+    invalid_span = await client.get(
+        f"{url}/history/span",
+        params={
+            "from_id": answer.id,
+            "to_id": answer.id,
+            "inline_ui_provider_login": 2,
+        },
+    )
+    assert invalid_span.status_code == 422
 
     # ASGITransport buffers until the generator ends; terminate after real
     # SSE serialization of one already-fanned-out event and replacement seed.

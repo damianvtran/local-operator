@@ -149,6 +149,7 @@ from local_operator.session.history_window import (
     DISPLAY_HISTORY_MESSAGES,
     DisplayHistoryWindow,
 )
+from local_operator.session.inline_ui import inline_ui_provider_login_opt_in
 from local_operator.session.model_selection import (
     SelectionReading,
     StoredModelSelection,
@@ -6607,6 +6608,9 @@ class AttachedSession:
             on_disconnected,
             events=True,
             inline_ui=True,
+            # Only Desktop has per-HTTP-subscriber provider refiltering. TUI,
+            # terminal and mobile manual auth leave this declaration absent.
+            **inline_ui_provider_login_opt_in(self._surface == "desktop"),
             on_event=once_adopted(self._on_wire_event),
             frontend_state=True,
             display_window=self._display_window_requested,

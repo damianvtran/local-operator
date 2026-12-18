@@ -28,7 +28,7 @@ def _features(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("key", ["plugins", "gcloud_chat_setup"])
+@pytest.mark.parametrize("key", ["plugins", "gcloud_chat_setup", "inline_ui_provider_login"])
 async def test_plugin_features_are_single_source_and_desktop_only(test_app_client, key) -> None:
     from local_operator.mobile.daemon import _feature_flags as relay_feature_flags
     from local_operator.server.features import (

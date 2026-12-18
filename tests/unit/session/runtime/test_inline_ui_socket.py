@@ -23,7 +23,7 @@ from local_operator.harness.wake import DueWake, WakeSchedule
 from local_operator.output_contract import OutputContract
 from local_operator.session import session as session_module
 from local_operator.session.inline_ui import INSTRUCTIONS
-from local_operator.session.inline_ui_text import INLINE_UI_V1
+from local_operator.session.inline_ui_text import INLINE_UI_PROVIDER_LOGIN_V1, INLINE_UI_V1
 from local_operator.session.runtime.server import _EVENT_QUEUE_MAX, RuntimeServer
 from local_operator.session.runtime.serving import ServingSessionHandle
 from tests.e2e.harness import build_session, text_turn
@@ -100,6 +100,44 @@ async def _attach(
     finally:
         writer.close()
         await writer.wait_closed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("hello", "owner_base", "owner_provider", "expected_base", "expected_provider"),
+    [
+        ({"inline_ui": True, "inline_ui_provider_login": True}, True, True, True, True),
+        ({"inline_ui": True, "inline_ui_provider_login": True}, True, False, True, False),
+        ({"inline_ui": True, "inline_ui_provider_login": True}, False, True, False, False),
+        ({"inline_ui": True, "inline_ui_provider_login": 1}, True, True, True, False),
+        ({"inline_ui_provider_login": True}, True, True, False, False),
+    ],
+)
+async def test_provider_login_hello_resolution_is_strict(
+    hello: dict[str, Any],
+    owner_base: bool,
+    owner_provider: bool,
+    expected_base: bool,
+    expected_provider: bool,
+) -> None:
+    server = RuntimeServer(_InlineHandle(), kind="daemon")
+    await server.start_in_process()
+    try:
+        capabilities = set(server.record.capabilities)
+        if not owner_base:
+            capabilities.discard(INLINE_UI_V1)
+        if owner_provider:
+            capabilities.add(INLINE_UI_PROVIDER_LOGIN_V1)
+        server.record.capabilities = [*capabilities]
+        async with _attach(
+            server, events=False, frontend_state=False, **hello
+        ) as (reader, _writer):
+            await _read(reader, "projection")
+            conn = next(iter(server._clients.values()))
+            assert conn.inline_ui is expected_base
+            assert conn.inline_ui_provider_login is expected_provider
+    finally:
+        server.close()
 
 
 @pytest.mark.asyncio

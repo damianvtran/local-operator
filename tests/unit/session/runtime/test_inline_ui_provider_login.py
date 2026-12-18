@@ -1,0 +1,258 @@
+"""Synthetic provider-login viewer filtering and side-effect contracts."""
+
+from __future__ import annotations
+
+import copy
+import json
+from typing import Any
+
+import pytest
+
+from local_operator.providers import auth_store
+from local_operator.session.inline_ui import inline_ui_provider_login_opt_in
+from local_operator.session.inline_ui_text import (
+    INLINE_UI_PROVIDER_LOGIN_V1,
+    INLINE_UI_V1,
+    project_inline_ui,
+)
+from local_operator.session.runtime.inline_ui_egress import (
+    filter_desktop_provider_login,
+    filter_live_provider_login,
+    filter_provider_login,
+    filter_sync_provider_login,
+)
+
+_PROVIDER = {
+    "offset": 5,
+    "payload": {
+        "type": "provider-login",
+        "target": {"kind": "mcp_plugin", "id": "notion"},
+    },
+}
+_SIBLING = {
+    "offset": 11,
+    "payload": {"type": "bar", "title": "Counts", "data": [["A", 1]]},
+}
+
+
+def _payload() -> dict[str, Any]:
+    return {
+        "type": "message_update",
+        "delta": "Open Settings → Integrations to log in.",
+        "inline_ui": {
+            "version": 1,
+            "messages": {
+                "provider-only": {
+                    "version": 1,
+                    "text": "guidance",
+                    "widgets": [copy.deepcopy(_PROVIDER)],
+                },
+                "mixed": {
+                    "version": 1,
+                    "text": "guidance",
+                    "widgets": [copy.deepcopy(_PROVIDER), copy.deepcopy(_SIBLING)],
+                },
+                "sibling": {
+                    "version": 1,
+                    "text": "prose",
+                    "widgets": [{**copy.deepcopy(_SIBLING), "offset": 13}],
+                },
+                "already-null": None,
+            },
+        },
+    }
+
+
+def _rows(value: Any, message_id: str) -> list[Any]:
+    found: list[Any] = []
+    if isinstance(value, dict):
+        messages = value.get("messages")
+        if isinstance(messages, dict) and message_id in messages:
+            found.append(messages[message_id])
+        for child in value.values():
+            found.extend(_rows(child, message_id))
+    elif isinstance(value, list):
+        for child in value:
+            found.extend(_rows(child, message_id))
+    return found
+
+
+def _placements(value: Any) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    if isinstance(value, dict):
+        payload = value.get("payload")
+        if isinstance(payload, dict) and "offset" in value:
+            found.append(value)
+        for child in value.values():
+            found.extend(_placements(child))
+    elif isinstance(value, list):
+        for child in value:
+            found.extend(_placements(child))
+    return found
+
+
+def _carrier(kind: str) -> Any:
+    if kind == "event":
+        return _payload()
+    if kind == "live":
+        return {"live_events": [_payload()]}
+    if kind == "sync":
+        return {
+            "snapshot": {"live_events": [_payload()]},
+            "display_history": _payload(),
+            "live_events": [_payload()],
+        }
+    payload = _payload()
+    if kind == "desktop-event":
+        return {"type": "event", "payload": payload}
+    if kind == "desktop-update":
+        return {
+            "type": "frontend.update",
+            "payload": {"changes": {"live_events": [payload]}},
+        }
+    if kind == "desktop-snapshot":
+        return {
+            "type": "frontend.replace",
+            "payload": {"frontend": {"snapshot": {"live_events": [payload]}}},
+        }
+    if kind == "desktop-display-history":
+        return {"type": "snapshot", "payload": {"display_history": payload}}
+    if kind == "desktop-history":
+        return {"type": "snapshot", "payload": {"history": payload}}
+    raise AssertionError(kind)
+
+
+def _filter_carrier(kind: str, carrier: Any, *, capable: bool) -> Any:
+    if kind == "event":
+        return filter_provider_login(carrier, capable=capable)
+    if kind == "live":
+        return filter_live_provider_login(carrier, capable=capable)
+    if kind == "sync":
+        return filter_sync_provider_login(carrier, capable=capable)
+    return filter_desktop_provider_login(carrier, capable=capable)
+
+
+def test_provider_opt_in_omits_false_fields() -> None:
+    assert inline_ui_provider_login_opt_in(False) == {}
+    assert inline_ui_provider_login_opt_in(0) == {}
+    assert inline_ui_provider_login_opt_in(True) == {"inline_ui_provider_login": True}
+
+
+def test_non_provider_payload_is_byte_identical() -> None:
+    payload = {
+        "inline_ui": {
+            "version": 1,
+            "messages": {
+                "row": {
+                    "version": 1,
+                    "widgets": [
+                        _SIBLING,
+                        {"offset": 17, "payload": {"type": "future-widget", "value": 1}},
+                    ],
+                }
+            },
+        },
+        "unrelated": True,
+    }
+    encoded = json.dumps(payload, separators=(",", ":"))
+    for capable in (False, True):
+        assert filter_provider_login(payload, capable=capable) is payload
+        assert json.dumps(payload, separators=(",", ":")) == encoded
+
+
+def test_old_filter_nulls_empty_rows_and_preserves_sibling_offsets() -> None:
+    payload = _payload()
+    original = copy.deepcopy(payload)
+    filtered = filter_provider_login(payload, capable=False)
+    assert payload == original  # The shared source was not mutated.
+    assert _rows(filtered, "provider-only") == [None]
+    assert _rows(filtered, "already-null") == [None]
+    assert _rows(filtered, "mixed")[0]["widgets"] == [_SIBLING]
+    assert _rows(filtered, "sibling")[0]["widgets"][0]["offset"] == 13
+
+    # A capable viewer retains the already validated placements byte-for-byte.
+    assert filter_provider_login(payload, capable=True) is payload
+    assert payload == original
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "event",
+        "live",
+        "sync",
+        "desktop-event",
+        "desktop-update",
+        "desktop-snapshot",
+        "desktop-display-history",
+        "desktop-history",
+    ],
+)
+def test_every_carrier_filters_old_and_retains_capable(kind: str) -> None:
+    carrier = _carrier(kind)
+    original = copy.deepcopy(carrier)
+    old = _filter_carrier(kind, carrier, capable=False)
+    assert carrier == original
+    placements = _placements(old)
+    assert {item["payload"]["type"] for item in placements} == {"bar"}
+    assert {item["offset"] for item in placements} == {11, 13}
+    assert _rows(old, "provider-only")
+    assert all(row is None for row in _rows(old, "provider-only"))
+    assert all(row["widgets"] == [_SIBLING] for row in _rows(old, "mixed"))
+
+    # Valid provider placements need no copy or offset rewrite for capable viewers.
+    assert _filter_carrier(kind, carrier, capable=True) is carrier
+    assert carrier == original
+
+
+@pytest.mark.parametrize("capable", [False, True])
+def test_malformed_provider_data_fails_closed_without_losing_valid_siblings(
+    capable: bool,
+) -> None:
+    payload = _payload()
+    malformed = {
+        "offset": 7,
+        "payload": {
+            "type": "provider-login",
+            "target": {"kind": "mcp_plugin", "id": "notion", "name": "Notion"},
+        },
+    }
+    rows = payload["inline_ui"]["messages"]
+    rows["malformed"] = {
+        "version": 1,
+        "text": "guidance",
+        "widgets": [malformed, copy.deepcopy(_SIBLING)],
+    }
+    rows["malformed-only"] = {"version": 1, "text": "guidance", "widgets": [malformed]}
+    rows["bad-container"] = {"version": 1, "widgets": {"payload": malformed["payload"]}}
+
+    filtered = filter_provider_login(payload, capable=capable)
+    assert _rows(filtered, "malformed")[0]["widgets"] == [_SIBLING]
+    assert _rows(filtered, "malformed-only") == [None]
+    assert _rows(filtered, "bad-container") == [None]
+    assert _rows(filtered, "sibling")[0]["widgets"][0]["offset"] == 13
+
+    broken = {"inline_ui": {"messages": []}, "unrelated": {"valid": True}}
+    assert filter_provider_login(broken, capable=capable) == {"unrelated": {"valid": True}}
+
+
+def test_projection_and_filtering_make_no_auth_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    def forbidden_auth(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("projection/filtering attempted to open the auth store")
+
+    monkeypatch.setattr(auth_store, "shared_auth_store", forbidden_auth)
+    fence = json.dumps(_PROVIDER["payload"])
+    projected = project_inline_ui(
+        f"```lop-ui\n{fence}\n```",
+        streaming=False,
+        source_version=1,
+        capabilities=frozenset({INLINE_UI_V1, INLINE_UI_PROVIDER_LOGIN_V1}),
+    )
+    assert projected["text"] == "Open Settings → Integrations to log in.\n"
+    assert projected["inline_ui"]["widgets"] == [_PROVIDER | {"offset": 0}]
+
+    for capable in (False, True):
+        filter_provider_login(_payload(), capable=capable)
+        filter_live_provider_login(_carrier("live"), capable=capable)
+        filter_sync_provider_login(_carrier("sync"), capable=capable)
+        filter_desktop_provider_login(_carrier("desktop-snapshot"), capable=capable)

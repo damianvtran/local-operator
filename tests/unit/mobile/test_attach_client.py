@@ -31,6 +31,7 @@ from local_operator.mobile.types import (
 )
 from local_operator.providers.clients import STREAM_READ_TIMEOUT_S
 from local_operator.session.errors import RuntimeRetiring
+from local_operator.session.inline_ui_text import INLINE_UI_PROVIDER_LOGIN_V1, INLINE_UI_V1
 from local_operator.session.runtime import registry
 from local_operator.session.runtime.server import RuntimeServer
 
@@ -1335,6 +1336,70 @@ async def test_a_timed_out_aside_deregisters_its_delta_sink() -> None:
 # ---------------------------------------------------------------------------
 # The input-mode annotation carriage (mobile STT, input-mode-v1)
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_provider_login_auth_requires_viewer_owner_and_base(
+    config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    handle = FakeHandle("sess-provider")
+    server = RuntimeServer(handle, kind="tui")
+    await server.start_in_process()
+    original_capabilities = set(server.record.capabilities)
+    auth_frames: list[dict[str, Any]] = []
+    original_loads = json.loads
+
+    def capture_loads(value: Any) -> Any:
+        frame = original_loads(value)
+        if isinstance(frame, dict) and frame.get("key") == server.record.control_key:
+            auth_frames.append(frame)
+        return frame
+
+    try:
+        # The intermediate slice does not advertise the owner capability yet.
+        assert INLINE_UI_PROVIDER_LOGIN_V1 not in original_capabilities
+        monkeypatch.setattr(attach_client, "operator_cap_for", lambda _pid: None)
+        monkeypatch.setattr(json, "loads", capture_loads)
+        cases = (
+            (True, True, True, True, True),
+            (True, False, True, True, False),
+            (False, True, True, True, False),
+            (True, True, True, False, False),
+            (True, True, False, True, False),
+        )
+        for viewer_base, viewer_provider, owner_base, owner_provider, expected in cases:
+            capabilities = set(original_capabilities)
+            if not owner_base:
+                capabilities.discard(INLINE_UI_V1)
+            if owner_provider:
+                capabilities.add(INLINE_UI_PROVIDER_LOGIN_V1)
+            server.record.capabilities = [*capabilities]
+            before = {id(conn) for conn in server._clients.values()}
+            client = AttachClient(
+                lambda _projection: None,
+                lambda _reason: None,
+                inline_ui=viewer_base,
+                inline_ui_provider_login=viewer_provider,
+            )
+            await client.connect(server.record, server.record.session_id)
+            try:
+                conn = next(
+                    conn
+                    for conn in server._clients.values()
+                    if id(conn) not in before
+                )
+                base_expected = viewer_base and owner_base
+                assert conn.inline_ui is base_expected
+                assert conn.inline_ui_provider_login is expected
+                assert client._inline_ui_provider_login_supported is expected
+                auth = auth_frames[-1]
+                # False and unsupported declarations never reach the auth wire.
+                assert ("inline_ui" in auth) is base_expected
+                assert ("inline_ui_provider_login" in auth) is expected
+            finally:
+                await client.detach()
+    finally:
+        server.close()
 
 
 def _annotation_token() -> str:

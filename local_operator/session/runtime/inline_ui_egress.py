@@ -17,6 +17,7 @@ from local_operator.session.inline_ui_text import (
     INLINE_UI_V1,
     InlineUiProjection,
     InlineWidgetPlacement,
+    _validate_widget,
     project_inline_ui,
 )
 
@@ -352,3 +353,152 @@ def without_desktop_inline_ui(frame: dict[str, Any]) -> dict[str, Any]:
     if isinstance(history, dict) and "inline_ui" in history:
         payload = {**payload, "history": without_inline_ui(history)}
     return frame if payload is original else {**frame, "payload": payload}
+
+
+def _valid_provider_placement(item: Any) -> bool:
+    if not isinstance(item, dict) or set(item) != {"offset", "payload"}:
+        return False
+    offset = item["offset"]
+    payload = item["payload"]
+    if type(offset) is not int or offset < 0 or not isinstance(payload, dict):
+        return False
+    # Capable viewers retain only the same closed payload the projection
+    # validated. Other widget types remain opaque to this provider-only filter.
+    validated = _validate_widget(payload)
+    return validated is not None and validated["payload"] == payload
+
+
+def _filter_provider_widgets(widgets: Any, *, capable: bool) -> tuple[Any, bool]:
+    if not isinstance(widgets, list):
+        return widgets, False
+    filtered: list[Any] = []
+    changed = False
+    for item in widgets:
+        payload = item.get("payload") if isinstance(item, dict) else None
+        if not isinstance(payload, dict) or payload.get("type") != "provider-login":
+            filtered.append(item)
+        elif capable and _valid_provider_placement(item):
+            filtered.append(item)
+        else:
+            # Old viewers get no provider placement. A capable viewer also
+            # fails closed on a malformed one without losing valid siblings.
+            changed = True
+    return (filtered if changed else widgets), changed
+
+
+def _filter_provider_envelope(envelope: Any, *, capable: bool) -> tuple[Any, bool]:
+    if not isinstance(envelope, dict) or not isinstance(envelope.get("messages"), dict):
+        # No trustworthy row boundary exists in this optional shape. Drop the
+        # sidecar, not any unrelated payload fields or other valid carriers.
+        return None, True
+    messages = envelope["messages"]
+    filtered_messages: dict[str, Any] = {}
+    changed = False
+    for message_id, row in messages.items():
+        if row is None:
+            filtered_messages[message_id] = row
+            continue
+        if not isinstance(row, dict):
+            filtered_messages[message_id] = None
+            changed = True
+            continue
+        if "widgets" not in row:
+            filtered_messages[message_id] = row
+            continue
+        widgets, widgets_changed = _filter_provider_widgets(row["widgets"], capable=capable)
+        if not widgets_changed:
+            if not isinstance(widgets, list):
+                # A malformed supplied widget collection cannot be allowed to
+                # smuggle a provider card past the viewer negotiation.
+                filtered_messages[message_id] = None
+                changed = True
+            else:
+                filtered_messages[message_id] = row
+            continue
+        changed = True
+        filtered_messages[message_id] = {**row, "widgets": widgets} if widgets else None
+    if not changed:
+        return envelope, False
+    return {**envelope, "messages": filtered_messages}, True
+
+
+def filter_provider_login(payload: dict[str, Any], *, capable: bool = False) -> dict[str, Any]:
+    """Filter only provider placements in one event/history payload, copy-on-write."""
+    if "inline_ui" not in payload:
+        return payload
+    envelope, changed = _filter_provider_envelope(payload["inline_ui"], capable=capable)
+    if not changed:
+        return payload
+    if envelope is None:
+        return {key: value for key, value in payload.items() if key != "inline_ui"}
+    return {**payload, "inline_ui": envelope}
+
+
+def filter_live_provider_login(state: dict[str, Any], *, capable: bool = False) -> dict[str, Any]:
+    """Filter provider placements from each ``live_events`` event payload."""
+    events = state.get("live_events")
+    if not isinstance(events, list):
+        return state
+    filtered = [
+        filter_provider_login(event, capable=capable) if isinstance(event, dict) else event
+        for event in events
+    ]
+    if all(new is old for new, old in zip(filtered, events, strict=True)):
+        return state
+    return {**state, "live_events": filtered}
+
+
+def filter_sync_provider_login(payload: dict[str, Any], *, capable: bool = False) -> dict[str, Any]:
+    """Cover direct-attach snapshot seeds and their display-history page."""
+    clean = payload
+    snapshot = clean.get("snapshot")
+    if isinstance(snapshot, dict):
+        filtered = filter_live_provider_login(snapshot, capable=capable)
+        if filtered is not snapshot:
+            clean = {**clean, "snapshot": filtered}
+    history = clean.get("display_history")
+    if isinstance(history, dict):
+        filtered = filter_provider_login(history, capable=capable)
+        if filtered is not history:
+            clean = {**clean, "display_history": filtered}
+    if isinstance(clean.get("live_events"), list):
+        clean = filter_live_provider_login(clean, capable=capable)
+    return clean
+
+
+def filter_desktop_provider_login(
+    frame: dict[str, Any], *, capable: bool = False
+) -> dict[str, Any]:
+    """Filter Desktop carriers without mutating another subscriber's frame.
+
+    Authenticated owner negotiation gates production upstream; this pure helper
+    only applies the reader's opt-in and validates any retained provider payload.
+    """
+    payload = frame.get("payload")
+    if not isinstance(payload, dict):
+        return frame
+    clean = payload
+    if frame.get("type") == "event":
+        clean = filter_provider_login(clean, capable=capable)
+    elif frame.get("type") == "frontend.update" and isinstance(
+        changes := clean.get("changes"), dict
+    ):
+        filtered = filter_live_provider_login(changes, capable=capable)
+        if filtered is not changes:
+            clean = {**clean, "changes": filtered}
+    frontend = clean.get("frontend")
+    if isinstance(frontend, dict) and isinstance(snapshot := frontend.get("snapshot"), dict):
+        filtered = filter_live_provider_login(snapshot, capable=capable)
+        if filtered is not snapshot:
+            clean = {**clean, "frontend": {**frontend, "snapshot": filtered}}
+    history = clean.get("display_history")
+    if isinstance(history, dict):
+        filtered = filter_provider_login(history, capable=capable)
+        if filtered is not history:
+            clean = {**clean, "display_history": filtered}
+    history = clean.get("history")
+    if isinstance(history, dict):
+        filtered = filter_provider_login(history, capable=capable)
+        if filtered is not history:
+            clean = {**clean, "history": filtered}
+    return frame if clean is payload else {**frame, "payload": clean}

@@ -184,7 +184,11 @@ from local_operator.session.row_clip import (
     RowRangeUnsatisfiable,
     wire_json,
 )
-from local_operator.session.runtime.inline_ui_egress import without_desktop_inline_ui
+from local_operator.session.runtime.inline_ui_egress import (
+    filter_desktop_provider_login,
+    filter_provider_login,
+    without_desktop_inline_ui,
+)
 from local_operator.session.runtime.presence import PRESENCE_TTL_S
 from local_operator.slash_commands import (
     SESSION_COPY_FLAG,
@@ -4006,6 +4010,7 @@ async def snapshot(
     peer_journal_source: Annotated[int, Query(ge=0, le=1)] = 0,
     supplements: int = Query(default=0, ge=0),
     inline_ui: Annotated[int, Query(ge=0, le=1)] = 0,
+    inline_ui_provider_login: Annotated[int, Query(ge=0, le=1)] = 0,
     # Viewer-declared (QA F5 on #3762): a client that can paint nested
     # write/edit binding rows sends 1; default 0 serves today's rows exactly.
     diff_bindings: Annotated[int, Query(ge=0, le=1)] = 0,
@@ -4083,6 +4088,9 @@ async def snapshot(
                 ),
                 asyncio.to_thread(RowProjector(pool.root).info, session_id),
             )
+            provider_login_capable = bool(inline_ui and inline_ui_provider_login)
+            if inline_ui:
+                frame = filter_desktop_provider_login(frame, capable=provider_login_capable)
             # The temporary-chat object rides on the snapshot so an open chat shows
             # its pill and countdown without a list read. ``null`` for every other
             # conversation (a peer's id has no local mark, so it reads ``null`` too).
@@ -4157,6 +4165,7 @@ async def history(
     expected_journal_generation: Annotated[str | None, Query(max_length=128)] = None,
     supplements: int = Query(default=0, ge=0),
     inline_ui: Annotated[int, Query(ge=0, le=1)] = 0,
+    inline_ui_provider_login: Annotated[int, Query(ge=0, le=1)] = 0,
     # Viewer-declared (QA F5 on #3762): a client that can paint nested
     # write/edit binding rows sends 1; default 0 serves today's rows exactly.
     diff_bindings: Annotated[int, Query(ge=0, le=1)] = 0,
@@ -4203,31 +4212,33 @@ async def history(
         errors(request),
         host(request).session(session_id, read=True, allow_draft=True) as bridge,
     ):
-        return reply(
-            await bridge.history(
-                **inline_ui_opt_in(inline_ui),
-                before_id=before_id,
-                around_id=around_id,
-                before=before,
-                after=after,
-                limit=limit,
-                entry_times=bool(entry_ts),
-                open_frame=bool(open_frame),
-                condensed=bool(condensed),
-                display_mode=display_mode,
-                hide_cross_session=bool(hide_cross_session),
-                **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
-                peer_journal_source=bool(peer_journal_source),
-                # Passed explicitly rather than unpacked: ``None`` IS "absent"
-                # for both (the bridge tests ``is not None``), and a str-valued
-                # unpack beside the bool-valued ones makes the whole kwargs
-                # block one inferred union type under pyright.
-                source_read=source_read,
-                expected_journal_generation=expected_journal_generation,
-                **supplement_read_options(bool(supplements)),
-                **cast("DiffBindingReadOptions", {"diff_bindings": True} if diff_bindings else {}),
-            )
+        answer = await bridge.history(
+            **inline_ui_opt_in(inline_ui),
+            before_id=before_id,
+            around_id=around_id,
+            before=before,
+            after=after,
+            limit=limit,
+            entry_times=bool(entry_ts),
+            open_frame=bool(open_frame),
+            condensed=bool(condensed),
+            display_mode=display_mode,
+            hide_cross_session=bool(hide_cross_session),
+            **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
+            peer_journal_source=bool(peer_journal_source),
+            # Passed explicitly rather than unpacked: ``None`` IS "absent"
+            # for both (the bridge tests ``is not None``), and a str-valued
+            # unpack beside the bool-valued ones makes the whole kwargs
+            # block one inferred union type under pyright.
+            source_read=source_read,
+            expected_journal_generation=expected_journal_generation,
+            **supplement_read_options(bool(supplements)),
+            **cast("DiffBindingReadOptions", {"diff_bindings": True} if diff_bindings else {}),
         )
+        provider_login_capable = bool(inline_ui and inline_ui_provider_login)
+        if inline_ui:
+            answer = filter_provider_login(answer, capable=provider_login_capable)
+        return reply(answer)
 
 
 @router.get(
@@ -4248,6 +4259,7 @@ async def history_span(
     journal_order: Annotated[int, Query(ge=0, le=1)] = 0,
     supplements: int = Query(default=0, ge=0),
     inline_ui: Annotated[int, Query(ge=0, le=1)] = 0,
+    inline_ui_provider_login: Annotated[int, Query(ge=0, le=1)] = 0,
     diff_bindings: Annotated[int, Query(ge=0, le=1)] = 0,
 ):
     """Bounded forward slice of raw rows in ``[from_id..to_id]`` for lazy bar expand.
@@ -4262,19 +4274,21 @@ async def history_span(
         errors(request),
         host(request).session(session_id, read=True, allow_draft=True) as bridge,
     ):
-        return reply(
-            await bridge.history_span(
-                from_id=from_id,
-                to_id=to_id,
-                after_id=after_id,
-                limit=limit,
-                max_bytes=max_bytes,
-                journal_order=bool(journal_order),
-                **supplement_read_options(bool(supplements)),
-                **cast("DiffBindingReadOptions", {"diff_bindings": True} if diff_bindings else {}),
-                **inline_ui_opt_in(inline_ui),
-            )
+        answer = await bridge.history_span(
+            from_id=from_id,
+            to_id=to_id,
+            after_id=after_id,
+            limit=limit,
+            max_bytes=max_bytes,
+            journal_order=bool(journal_order),
+            **supplement_read_options(bool(supplements)),
+            **cast("DiffBindingReadOptions", {"diff_bindings": True} if diff_bindings else {}),
+            **inline_ui_opt_in(inline_ui),
         )
+        provider_login_capable = bool(inline_ui and inline_ui_provider_login)
+        if inline_ui:
+            answer = filter_provider_login(answer, capable=provider_login_capable)
+        return reply(answer)
 
 
 @router.get(
@@ -8239,6 +8253,7 @@ async def events(
     peer_journal_source: Annotated[int, Query(ge=0, le=1)] = 0,
     supplements: int = Query(default=0, ge=0),
     inline_ui: Annotated[int, Query(ge=0, le=1)] = 0,
+    inline_ui_provider_login: Annotated[int, Query(ge=0, le=1)] = 0,
     # Viewer-declared (QA F5 on #3762): a client that can paint nested
     # write/edit binding rows sends 1; default 0 serves today's rows exactly.
     diff_bindings: Annotated[int, Query(ge=0, le=1)] = 0,
@@ -8373,6 +8388,7 @@ async def events(
     delta_resume_opts: _DeltaResumeOptions = (
         {"delta_resume": True} if (delta_resume and epoch is not None and has_after_seq) else {}
     )
+    provider_login_capable = bool(inline_ui and inline_ui_provider_login)
 
     async def stream():
         # One HTTP request owns the correlation; the bridge and its cold/attach
@@ -8425,6 +8441,10 @@ async def events(
                                 frame = frame.without_inline_ui()
                             else:
                                 frame = without_desktop_inline_ui(frame)
+                        else:
+                            frame = filter_desktop_provider_login(
+                                frame, capable=provider_login_capable
+                            )
                         ser_at = time.monotonic() if open_trace.enabled() else 0.0
                         kind = frame.get("type") if isinstance(frame, dict) else ""
                         is_snapshot = kind == "snapshot"

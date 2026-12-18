@@ -116,10 +116,13 @@ from local_operator.session.attachments import AttachmentStore
 # subscriber fold; it lives in a zero-import leaf so neither side re-spells it.
 from local_operator.session.delta_merge import mergeable_frame_key
 from local_operator.session.frontend_state import FRONTEND_CAPABILITY
-from local_operator.session.inline_ui_text import INLINE_UI_V1
+from local_operator.session.inline_ui_text import INLINE_UI_PROVIDER_LOGIN_V1, INLINE_UI_V1
 from local_operator.session.runtime import stall_watchdog
 from local_operator.session.runtime.inline_ui_egress import (
     LiveEventPayload,
+    filter_live_provider_login,
+    filter_provider_login,
+    filter_sync_provider_login,
     inline_ui_retractions,
     without_inline_ui,
     without_live_inline_ui,
@@ -3137,6 +3140,8 @@ class _ClientConn:
     input_metadata: bool = False
     #: This socket opted into live inline widgets; absence keeps the legacy shape.
     inline_ui: bool = False
+    #: Viewer AND owner AND base negotiation for provider-login placements only.
+    inline_ui_provider_login: bool = False
     # Optional daemon sidecars are latest-by-row, not append-only events. Keep
     # tombstones here too: filling the base FIFO cannot strand a stale card.
     pending_inline_ui: dict[str, Any] = field(default_factory=dict)
@@ -5991,6 +5996,13 @@ class RuntimeServer:
                     for pending in conn.frontend_pending
                     if (suffix := pending.after(conn.live_cut)) is not None
                 ]
+            # Provider filtering is after the existing base budget/fitting pass;
+            # per-viewer budget accounting is a separate follow-up. The owner
+            # advertisement remains off, so this intermediate path stays dark.
+            if getattr(conn, "inline_ui", False):
+                sync_frame["data"] = filter_sync_provider_login(
+                    sync_payload, capable=getattr(conn, "inline_ui_provider_login", False)
+                )
             await self._send_to(conn, sync_frame)
             conn.frontend_ready = True
             for pending in conn.frontend_pending:
@@ -6369,6 +6381,16 @@ class RuntimeServer:
             declared_origin = "mobile"
         elif raw_origin == "ssh" and kind == "attach" and frame.get("surface") != "desktop":
             declared_origin = "ssh"
+        inline_ui = (
+            kind in {"attach", "daemon"}
+            and frame.get("inline_ui") is True
+            and INLINE_UI_V1 in self._record.capabilities
+        )
+        inline_ui_provider_login = (
+            inline_ui
+            and frame.get("inline_ui_provider_login") is True
+            and INLINE_UI_PROVIDER_LOGIN_V1 in self._record.capabilities
+        )
         conn = _ClientConn(
             writer=writer,
             kind=kind,
@@ -6385,11 +6407,8 @@ class RuntimeServer:
             wants_events=wants_events,
             wants_frontend=wants_frontend,
             # Do not inherit a request or relay's truthy substitute for the viewer's opt-in.
-            inline_ui=(
-                kind in {"attach", "daemon"}
-                and frame.get("inline_ui") is True
-                and INLINE_UI_V1 in self._record.capabilities
-            ),
+            inline_ui=inline_ui,
+            inline_ui_provider_login=inline_ui_provider_login,
             cwd_adoption=cwd_adoption,
             watch_gated_projections=watch_gated_projections,
             suppress_projections=suppress_projections,
@@ -8820,6 +8839,9 @@ class RuntimeServer:
                     peer_cycle_capable=conn.peer_cycle_records,
                     input_capable=conn.input_metadata,
                     inline_ui_capable=conn.inline_ui,
+                    inline_ui_provider_login_capable=getattr(
+                        conn, "inline_ui_provider_login", False
+                    ),
                     desktop=conn.surface == "desktop",
                     capabilities=conn.capabilities,
                     # Whether THIS connection PROVED it may loosen the gate,
@@ -11181,6 +11203,7 @@ class RuntimeServer:
         entry_times_capable: bool = False,
         input_capable: bool = False,
         inline_ui_capable: bool = False,
+        inline_ui_provider_login_capable: bool = False,
         desktop: bool = False,
         capabilities: frozenset[str] = frozenset(),
         may_loosen: bool | None = None,
@@ -11568,6 +11591,10 @@ class RuntimeServer:
                         raise ValueError("canonical refresh exceeds the transport frame limit")
                 elif inline_ui_capable:
                     _fit_sync_history_inline_ui(response, served_window)
+                if inline_ui_capable:
+                    payload = filter_sync_provider_login(
+                        payload, capable=inline_ui_provider_login_capable
+                    )
                 return payload
             finally:
                 subscription.unsubscribe()
@@ -11607,6 +11634,10 @@ class RuntimeServer:
                 strip_entry_time_fields(payload, entry_times_capable=entry_times_capable)
                 strip_peer_cycle_fields(payload, peer_cycle_capable=peer_cycle_capable)
                 strip_input_metadata(payload, input_capable=input_capable)
+                if inline_ui_capable:
+                    payload = filter_provider_login(
+                        payload, capable=inline_ui_provider_login_capable
+                    )
             return payload
         if op == "job_trajectory":
             # The other half of the frame-size fix: the attach snapshot omits
@@ -11737,6 +11768,25 @@ class RuntimeServer:
         # The fit pass sits in front of the guard so the guard is the last
         # resort rather than the normal path for a payload-bearing frame.
         frame = fit_frame_for_wire(frame, _MAX_LINE_BYTES)
+        # Filter after the existing base wire fit; queue/wire accounting for the
+        # optional placement is deliberately left to the follow-up slice.
+        data = frame.get("data")
+        if getattr(conn, "inline_ui", False) and isinstance(data, dict):
+            op = frame.get("op")
+            if op == "event":
+                clean_data = filter_provider_login(
+                    data, capable=getattr(conn, "inline_ui_provider_login", False)
+                )
+                if clean_data is not data:
+                    frame = {**frame, "data": clean_data}
+            elif op == "frontend_update" and isinstance(
+                changes := data.get("changes"), dict
+            ):
+                clean_changes = filter_live_provider_login(
+                    changes, capable=getattr(conn, "inline_ui_provider_login", False)
+                )
+                if clean_changes is not changes:
+                    frame = {**frame, "data": {**data, "changes": clean_changes}}
         try:
             conn.event_queue.put_nowait(frame)
         except asyncio.QueueFull:
