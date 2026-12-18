@@ -2562,14 +2562,17 @@ class AuthStore:
         receipt rechecks its abort signal and payload before any persistence;
         serialized flags or a copied dictionary carry no admission authority.
         """
-        from local_operator.providers.oauth.radient import consume_verified_login
+        from local_operator.providers.oauth.radient import _consume_for_storage
 
         if self._read_only:
             raise AuthStoreError("A read-only credential store cannot complete a login")
-        payload = consume_verified_login(result)
+        payload, transfer_commit = _consume_for_storage(result)
+        issued: list[str] = []
         # Defer the existing parked-service notification until quarantine and
         # same-account restoration have reached their final durable state.
-        stored = self._upsert_credential_metadata("radient", payload, _notify=False)
+        stored = self._upsert_credential_metadata(
+            "radient", payload, _notify=False, _issued=issued if transfer_commit else None
+        )
         if stored.data != payload:
             raise AuthStoreError("Radient login changed before completion")
         # Fresh authenticated material supersedes automatic identity/token
@@ -2614,6 +2617,18 @@ class AuthStore:
         verified_here = self._db_path.resolve() == default_db_path().resolve()
         written = self._after_credential_write("radient", stored.id, verified_login=verified_here)
         self._org_hub_boundary("sign-in")
+        if (
+            transfer_commit is not None
+            and written.disabled_cause is None
+            and written.data == payload
+        ):
+            # A failed, disabled or superseded write must never publish a
+            # device. Conversely this optional handoff cannot fail login.
+            try:
+                (incarnation,) = issued
+                transfer_commit(written.id, incarnation)
+            except Exception:  # noqa: BLE001 - no host or signer diagnostics
+                logger.debug("Native transfer handoff unavailable")
         return written
 
     def _org_hub_config_dir(self) -> Path | None:
@@ -2915,7 +2930,12 @@ class AuthStore:
         return row
 
     def _upsert_credential_metadata(
-        self, provider: str, credential: dict[str, Any], *, _notify: bool = True
+        self,
+        provider: str,
+        credential: dict[str, Any],
+        *,
+        _notify: bool = True,
+        _issued: list[str] | None = None,
     ) -> StoredCredential:
         """Insert or update the provider's same identity; preserve other accounts.
 
@@ -2971,6 +2991,10 @@ class AuthStore:
         # Unlike updated_at this is a login event, not a refresh timestamp.
         # MCP refresh also uses upsert, so it cannot attest an incarnation yet.
         incarnation = uuid.uuid4().hex if provider != "mcp-oauth" else None
+        # Capture the locally minted incarnation, never a caller-supplied
+        # value or a later SELECT that might already see a same-row re-login.
+        if _issued is not None and incarnation is not None:
+            _issued.append(incarnation)
         now = self._now_ms()
         data_json = json.dumps(payload)
 
@@ -3078,7 +3102,9 @@ class AuthStore:
                 conn.close()
 
     @staticmethod
-    def native_oauth_inventory(db_path: Path) -> list[tuple[Any, ...]] | None:
+    def native_oauth_inventory(
+        db_path: Path, *, api_endpoint: str | None = None
+    ) -> list[tuple[Any, ...]] | None:
         """``(provider, id, login_incarnation, account, email, org, mesh_origin_type,
         credential_type)`` for every ENABLED row, with NO credential material read and
         no ``updated_at``.
@@ -3087,7 +3113,8 @@ class AuthStore:
         approval cover, and did that set change" on a timer. ``list_credentials`` would
         decrypt every row; ``updated_at`` is left out on purpose because it moves on
         every token refresh and the reconciler's memo must not be invalidated by
-        rotation. Same read-only WAL snapshot as :meth:`native_lifecycle_snapshot`;
+        rotation. A pinned caller can also veto a changed or missing API hub
+        in this same read-only WAL snapshot as :meth:`native_lifecycle_snapshot`;
         ``None`` means unknown (missing/legacy/unreadable), never empty.
         """
         if not db_path.is_file():
@@ -3100,7 +3127,9 @@ class AuthStore:
                 " json_extract(data, '$.email'), json_extract(data, '$.org_id'),"
                 " json_type(data, '$.mesh_origin'), credential_type"
                 " FROM auth_credentials WHERE disabled_cause IS NULL"
-                " ORDER BY provider, id"
+                " AND (? IS NULL OR json_extract(data, '$.api_endpoint') = ?)"
+                " ORDER BY provider, id",
+                (api_endpoint, api_endpoint),
             ).fetchall()
         except sqlite3.Error:
             return None

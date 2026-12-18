@@ -16,19 +16,29 @@ from typing import Any
 
 import httpx
 import pytest
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
 
 from local_operator.harness.types import AbortSignal
+from local_operator.providers.auth_store import AuthStore
 from local_operator.providers.oauth import radient
 from local_operator.providers.oauth.callback_server import LoginCallbacks, LoginError
 from local_operator.secrets.runtime import SecretsMapping
-from local_operator.vault_agent import eligibility, keys
+from local_operator.team_bridge.types import OwnerSnapshot
+from local_operator.vault_agent import eligibility, keys, transfer_wire, trust, wire
+from local_operator.vault_agent.transfer_client import Device
 from local_operator.vault_agent.transfer_signin import (
+    LiveRoute,
     ProtectedChild,
     ProtectedPairing,
     TransferContinuation,
     TransferSignIn,
 )
+
+from ._v21_harness import NOW, FixtureAuthority
+from .test_transfer import BASE, _pin, _signed
 
 _REDIRECT = "http://localhost:54549/callback"
 _FIRST = ProtectedChild(
@@ -85,6 +95,7 @@ class SyntheticPort:
         self.root = root
         self.mode = mode
         self.events: list[str] = []
+        self.activation: Activation | None = None
         self.results: list[TransferContinuation] = []
         self.query: dict[str, str] = {}
         self.signal = AbortSignal()
@@ -144,9 +155,10 @@ class SyntheticPort:
             "team": replace(pair, children=(_FIRST, replace(_SECOND, team="tenant"))),
         }.get(self.mode, pair)
 
-    def on_paired(self, continuation: TransferContinuation) -> None:
+    def on_paired(self, continuation: TransferContinuation) -> Activation | None:
         self.events.append("handoff")
         self.results.append(continuation)
+        return self.activation
 
     def _navigate(self, url: str, **_: Any) -> None:
         self.events.append("navigate")
@@ -204,7 +216,7 @@ class SyntheticPort:
             json={"result": {"identity": {"account_id": account}, "account": {"id": account}}},
         )
 
-    async def login(self) -> dict[str, Any]:
+    async def login(self, store: AuthStore | None = None) -> dict[str, Any]:
         async with httpx.AsyncClient(transport=httpx.MockTransport(self._provider)) as client:
             flow = radient.RadientOAuthFlow(
                 LoginCallbacks(on_auth_url=self._navigate, on_manual_code_input=self._callback),
@@ -215,9 +227,349 @@ class SyntheticPort:
             )
             try:
                 result = await flow.run()
+                if store is not None:
+                    assert not self.activation or not self.activation.devices
+                    return store.complete_radient_login(result).data
                 return radient.consume_verified_login(result)
             finally:
                 assert flow._verifier is None and flow._pending is None
+
+
+class Activation:
+    """Synthetic Console at the private port; real released-root verification logic."""
+
+    def __init__(self, port: SyntheticPort, monkeypatch: pytest.MonkeyPatch):
+        self.port = port
+        self.fa = FixtureAuthority()
+        self.endpoint = Ed25519PrivateKey.from_private_bytes(self.fa.endpoint_seed)
+        bridge = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+        _pin(monkeypatch, self.fa, NOW, bridge)
+        self.trust = ("synthetic", 2, 1, 1, NOW, "kid_endpoint_01")
+        self.devices: tuple[Device, ...] = ()
+        self.local = tuple(
+            OwnerSnapshot(1, c.account, c.team, c.bep, BASE, 1) for c in (_FIRST, _SECOND)
+        )
+        self.routes: tuple[LiveRoute, ...] = tuple(LiveRoute(c, 3, 4) for c in (_FIRST, _SECOND))
+        self.prepared: tuple[bytes, ...] = ()
+        self.activated: tuple[bytes, ...] = ()
+        self.replay: tuple[bytes, ...] = ()
+        self.fault = ""
+
+    async def bootstrap(self) -> dict[str, Any]:
+        self.port.events.append("bootstrap")
+        bundle = self.fa.make_bootstrap()
+        if self.fault == "no-cert":
+            bundle["certs"] = [c for c in bundle["certs"] if c["purpose"] != "endpoint-receipt"]
+        return bundle
+
+    def current(self) -> tuple[LiveRoute, ...]:
+        return self.routes
+
+    def owners(self) -> tuple[OwnerSnapshot, ...]:
+        return self.local
+
+    async def prepare(self) -> tuple[bytes, ...]:
+        self.port.events.append("prepare")
+        (result,) = self.port.results
+        self.prepared = tuple(
+            _signed(
+                self.endpoint,
+                "prepared",
+                *self.trust,
+                "vip_" + str(i) * 32,
+                _h(item.signed_login),
+                NOW + 30,
+            )
+            for i, item in enumerate(result.children)
+        )
+        if self.fault == "lost-prepare":
+            raise OSError(self.port.session)
+        if self.fault == "wrong-prepare":
+            return self.prepared[::-1]
+        if self.fault == "expired":
+            return (
+                _signed(
+                    self.endpoint,
+                    "prepared",
+                    *self.trust,
+                    "vip_" + "0" * 32,
+                    _h(result.children[0].signed_login),
+                    NOW,
+                ),
+                self.prepared[1],
+            )
+        if self.fault == "bad-prepare":
+            return (*self.prepared[:1], self.prepared[1] + b"!")
+        if self.fault == "changed-route":
+            self.routes = (replace(self.routes[0], route_epoch=5), self.routes[1])
+        if self.fault == "stop-resume":
+            eligibility.set_local_stop(self.port.root, True)
+            eligibility.set_local_stop(self.port.root, False)
+        return self.prepared
+
+    async def activate(self, signatures: tuple[bytes, ...], verifier: bytes) -> tuple[bytes, ...]:
+        self.port.events.append("activate")
+        (result,) = self.port.results
+        install = _signed_fields(result.signed_install, "install", "SSSBBBBN", 6)
+        assert _h(verifier) == install[4]
+        responses = []
+        for i, (item, prepared, sig) in enumerate(
+            zip(result.children, self.prepared, signatures, strict=True)
+        ):
+            pk = _signed_fields(item.signed_child, "child", "BSSSBN", install[6])[4]
+            body = wire.s("radient-vault-inbox-v1/activate") + b"".join(
+                wire.y(field) for field in (_h(prepared), _h(verifier), self.port.exchange)
+            )
+            _signed_fields(body + wire.y(sig), "activate", "BBB", pk)
+            c = item.binding
+            if self.fault == "principal" and i:
+                c = replace(c, principal="c" * 64)
+            if self.fault == "device-key" and i:
+                pk = install[6]
+            responses.append(
+                _signed(
+                    self.endpoint,
+                    "activated",
+                    *self.trust,
+                    _h(item.signed_login),
+                    "vip_" + str(i) * 32,
+                    c.team,
+                    c.principal,
+                    3,
+                    "vid_" + str(i) * 32,
+                    _h(pk),
+                    1,
+                    5 if self.fault == "route" else 4,
+                    0,
+                    0,
+                    c.account,
+                    c.bep,
+                )
+            )
+        self.activated = tuple(responses)
+        if self.fault == "lost-activation":
+            raise OSError(self.port.session)
+        if self.fault == "partial":
+            return self.activated[:1]
+        if self.fault == "bad-activation":
+            return (responses[0], responses[1][:-1] + bytes([responses[1][-1] ^ 1]))
+        if self.fault == "switched":
+            self.local = (self.local[0], replace(self.local[1], account_id="other"))
+        if self.fault == "opt-out":
+            eligibility.set_local_stop(self.port.root, True)
+        if self.fault == "lost-session":
+            self.routes = ()
+        if self.fault == "rollback":
+            trust.check_and_advance_hwm(self.port.root, floor_serial=2)
+        return self.replay or self.activated
+
+    def publish(self, devices: tuple[Device, ...]) -> bool:
+        self.port.events.append("publish")
+        self.devices = devices
+        if self.fault == "lost-publish":
+            raise OSError(self.port.session)
+        if self.fault == "cancel-publish":
+            self.port.signal.abort()
+        return self.fault != "unconfirmed"
+
+
+@pytest.fixture
+def store(config_dir: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(AuthStore, "_rearm_parked_tunnel_login", lambda *args, **kwargs: None)
+    monkeypatch.setattr(AuthStore, "_org_hub_boundary", lambda *args, **kwargs: None)
+    auth = AuthStore(db_path=config_dir / "auth.db", config_dir=config_dir)
+    yield auth
+    auth.close()
+
+
+@pytest.mark.asyncio
+async def test_activated_devices_are_host_only(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch, store: AuthStore
+) -> None:
+    port = SyntheticPort(config_dir, "google")
+    port.activation = activation = Activation(port, monkeypatch)
+    credentials = await port.login(store)
+    assert port.events[-4:] == ["bootstrap", "prepare", "activate", "publish"]
+    assert tuple(d.owner for d in activation.devices) == activation.owners()
+    for device in activation.devices:
+        device.check_current()
+        message = transfer_wire.signing_message("ask", secrets.token_bytes(32))
+        Ed25519PublicKey.from_public_bytes(device.public_key).verify(device.sign(message), message)
+    assert not any("transfer" in k or "inbox" in k for k in credentials)
+    assert not list(SecretsMapping(config_dir))
+    assert not (eligibility.vault_dir(config_dir) / eligibility.GRANT_NAME).exists()
+    assert not (eligibility.vault_dir(config_dir) / eligibility.ENROLLMENT_NAME).exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fault, last",
+    [
+        ("no-pin", "handoff"),
+        ("no-root", "handoff"),
+        ("other-api", "handoff"),
+        ("no-cert", "bootstrap"),
+        ("lost-prepare", "prepare"),
+        ("wrong-prepare", "prepare"),
+        ("bad-prepare", "prepare"),
+        ("expired", "prepare"),
+        ("changed-route", "prepare"),
+        ("stop-resume", "prepare"),
+        ("lost-activation", "activate"),
+        ("bad-activation", "activate"),
+        ("partial", "activate"),
+        ("principal", "activate"),
+        ("device-key", "activate"),
+        ("route", "activate"),
+        ("switched", "activate"),
+        ("opt-out", "activate"),
+        ("lost-session", "activate"),
+        ("rollback", "activate"),
+        ("lost-publish", "publish"),
+        ("unconfirmed", "publish"),
+        ("cancel-publish", "publish"),
+    ],
+)
+async def test_no_partial_or_retried_activation(
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    store: AuthStore,
+    fault: str,
+    last: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    port = SyntheticPort(config_dir, "google")
+    port.activation = activation = Activation(port, monkeypatch)
+    activation.fault = fault
+    if fault == "no-pin":
+        monkeypatch.setattr(transfer_wire, "BRIDGE_PIN", None)
+    if fault == "no-root":
+        monkeypatch.setattr(trust, "RELEASE_ROOT_PK", None)
+    if fault == "other-api":
+        pin = transfer_wire.BRIDGE_PIN
+        assert pin is not None
+        monkeypatch.setattr(
+            transfer_wire, "BRIDGE_PIN", replace(pin, api_base="https://other.invalid")
+        )
+    caplog.set_level("DEBUG", logger=radient.__name__)
+    assert (await port.login(store))["account_id"] == "native-account"
+    order = [
+        "register",
+        "navigate",
+        "token",
+        "me",
+        "paired",
+        "handoff",
+        "bootstrap",
+        "prepare",
+        "activate",
+        "publish",
+    ]
+    assert port.events == order[: order.index(last) + 1]
+    assert port.session not in caplog.text and port.code not in caplog.text
+    assert bool(activation.devices) == (last == "publish")
+    for device in activation.devices:
+        with pytest.raises(transfer_wire.TransferError):
+            device.check_current()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change", ["sign-out", "relogin", "switch", "hub", "route", "owner", "stop", "key"]
+)
+async def test_stale_device_cannot_sign(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch, store: AuthStore, change: str
+) -> None:
+    port = SyntheticPort(config_dir, "microsoft")
+    port.activation = activation = Activation(port, monkeypatch)
+    credentials = await port.login(store)
+    device = activation.devices[0]
+    device.check_current()
+    with pytest.raises(transfer_wire.TransferError):
+        device.sign(transfer_wire.signing_message("activate", b"replay"))
+    if change == "sign-out":
+        store.delete_credential(device.owner.credential_id)
+    elif change == "relogin":
+        store.upsert_credential("radient", credentials)
+    elif change in ("switch", "hub"):
+
+        def mutate(data: dict[str, Any]) -> bool:
+            if change == "switch":
+                data["account_id"] = "other"
+            else:
+                data["api_endpoint"] = "https://other.invalid"
+            return True
+
+        assert store.update_credential_payload(device.owner.credential_id, mutate)
+    elif change == "route":
+        activation.routes = (replace(activation.routes[0], member_inc=4), activation.routes[1])
+    elif change == "owner":
+        activation.local = tuple(replace(o, enrollment_generation=2) for o in activation.local)
+    elif change == "stop":
+        eligibility.set_local_stop(config_dir, True)
+        eligibility.set_local_stop(config_dir, False)
+    else:
+        assert keys.delete_seed(port.signin._install_slot, config_dir)
+    with pytest.raises(transfer_wire.TransferError):
+        device.check_current()
+    with pytest.raises(transfer_wire.TransferError):
+        device.sign(transfer_wire.signing_message("proof", b"test"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["unpersisted", "cancelled", "disabled", "expired", "raced"])
+async def test_no_device_without_this_exact_credential_commit(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch, store: AuthStore, reason: str
+) -> None:
+    port = SyntheticPort(config_dir, "google")
+    port.activation = activation = Activation(port, monkeypatch)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(port._provider)) as client:
+        flow = radient.RadientOAuthFlow(
+            http_client=client, transfer_signin=port.signin, signal=port.signal
+        )
+        port._navigate(await flow.generate_auth_url("once", _REDIRECT))
+        result = await flow.exchange_token(port.code, "once", _REDIRECT)
+    assert port.events[-1] == "activate" and not activation.devices
+    if reason == "unpersisted":
+        radient.consume_verified_login(result)
+    elif reason == "cancelled":
+        port.signal.abort()
+        with pytest.raises(LoginError):
+            store.complete_radient_login(result)
+    else:
+        if reason == "disabled":
+            row = store.upsert_credential("radient", dict(result))
+            store.disable_credential(row.id, "operator")
+        elif reason == "expired":
+            # Authority may shorten the prepare deadline within the login window.
+            monkeypatch.setattr(time, "time", lambda: NOW + 30)
+        elif reason == "raced":
+            # Same row and payload, different incarnation before host publication.
+            monkeypatch.setattr(
+                store,
+                "_org_hub_boundary",
+                lambda _: store.upsert_credential("radient", dict(result)),
+            )
+        store.complete_radient_login(result)
+    with pytest.raises(LoginError, match="already consumed"):
+        store.complete_radient_login(result)
+    assert not activation.devices and port.events.count("activate") == 1
+
+
+@pytest.mark.asyncio
+async def test_activation_replay_from_previous_login(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch, store: AuthStore
+) -> None:
+    previous = SyntheticPort(config_dir, "microsoft")
+    previous.activation = first = Activation(previous, monkeypatch)
+    await previous.login(store)
+    assert len(first.devices) == 2
+    port = SyntheticPort(config_dir, "microsoft")
+    port.activation = second = Activation(port, monkeypatch)
+    second.replay = first.activated
+    await port.login(store)
+    assert port.events[-1] == "activate" and not second.devices
+    assert first.activated != second.activated and len(second.activated) == 2
 
 
 @pytest.mark.asyncio

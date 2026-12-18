@@ -392,6 +392,12 @@ class Verifier:
         )
         require(row["issued_at"] >= ts)
 
+    def check_login_trust(self) -> None:
+        # Consuming the native exchange is irreversible. Don't ask for prepare
+        # if we couldn't verify a receipt even with a correct response.
+        endpoint = self._bootstrap.cert_for("endpoint-receipt")
+        self._cert(endpoint.purpose, endpoint.kid, int(time.time()))
+
     def verify_prepared(self, raw: bytes, *, login_digest: bytes, expires_at: int) -> str:
         row = self._verify("prepared", raw)
         _matches(row, login_digest=login_digest)

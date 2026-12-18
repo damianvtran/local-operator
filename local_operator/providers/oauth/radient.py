@@ -88,6 +88,9 @@ class _VerifiedRadientLogin(dict[str, Any]):
         self._issued = deepcopy(payload)
         self._signal = signal
         self._consumed = False
+        # Not a payload field. Only the actual credential commit can publish
+        # a verified transfer set; copying or discarding a login loses it.
+        self._transfer_commit: Callable[[int, str], None] | None = None
         # A host must finish the login promptly, not retain authority for a
         # later unrelated UI action after the account/session context changes.
         self._deadline = time.monotonic() + 60.0
@@ -103,22 +106,32 @@ class _VerifiedRadientLogin(dict[str, Any]):
         raise TypeError("A verified Radient completion cannot be serialized")
 
     def consume(self) -> dict[str, Any]:
+        return self._consume_for_storage()[0]
+
+    def _consume_for_storage(self) -> tuple[dict[str, Any], Callable[[int, str], None] | None]:
         if self._consumed:
             raise LoginError("Radient login completion was already consumed")
         self._consumed = True
+        commit, self._transfer_commit = self._transfer_commit, None
         if self._signal is not None and self._signal.aborted:
             raise LoginCancelledError(self._signal.reason or "Login cancelled")
         if time.monotonic() > self._deadline:
             raise LoginError("Radient login completion expired; sign in again")
         if self != self._issued:
             raise LoginError("Radient login completion changed after verification")
-        return deepcopy(self._issued)
+        return deepcopy(self._issued), commit
+
+
+def _consume_for_storage(
+    result: dict[str, Any],
+) -> tuple[dict[str, Any], Callable[[int, str], None] | None]:
+    if not isinstance(result, _VerifiedRadientLogin) or type(result) is not _VerifiedRadientLogin:
+        raise LoginError("Radient login requires a verified interactive completion")
+    return result._consume_for_storage()
 
 
 def consume_verified_login(result: dict[str, Any]) -> dict[str, Any]:
-    if not isinstance(result, _VerifiedRadientLogin) or type(result) is not _VerifiedRadientLogin:
-        raise LoginError("Radient login requires a verified interactive completion")
-    return result.consume()
+    return _consume_for_storage(result)[0]
 
 
 class RadientOAuthFlow(OAuthCallbackFlow):
@@ -322,16 +335,18 @@ class RadientOAuthFlow(OAuthCallbackFlow):
             and pending[1].s256 == hashlib.sha256(verifier.encode("ascii")).digest()
         ):
             try:
-                # A lookup only. Neither the code, verifier, token, ID labels
-                # nor any extra token-response fields enter the private port.
+                # Lookup uses digests only. The redeemed verifier is needed
+                # solely for Console activation after pinned prepare verification;
+                # never forward the code, token, labels or token-response fields.
+                deadline = result._deadline
                 remaining = min(_IDENTITY_TIMEOUT, pending[1].expires_at - time.time())
                 async with asyncio.timeout(remaining):
-                    await self._transfer._finish(
+                    result._transfer_commit = await self._transfer._finish(
                         pending[1],
                         hashlib.sha256(code.encode("utf-8")).digest(),
+                        verifier.encode("ascii"),
                         account_id,
-                        lambda: self._native(attempt, redirect_uri)
-                        and time.monotonic() < result._deadline,
+                        lambda: self._native(attempt, redirect_uri) and time.monotonic() < deadline,
                     )
             except Exception:  # noqa: BLE001 - never retry or expose private failure details
                 logger.debug("Native transfer pairing unavailable")
