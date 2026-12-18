@@ -159,6 +159,7 @@ WINDOWS_TEST_PATHS = frozenset(
         "tests/unit/network/test_mobility_windows.py",
         "tests/unit/test_windows_guard_startup.py",
         "tests/unit/test_windows_shell_and_scratchpad.py",
+        "tests/unit/test_windows_functional_smoke.py",
         "tests/unit/network/test_windows_file_pull.py",
         "tests/unit/network/test_windows_control_approvals.py",
         # The receiver's native Windows step (`Verify the Team Bridge receiver's
@@ -288,6 +289,8 @@ WINDOWS_PYTHON_PREFIXES: tuple[str, ...] = (
     "local_operator/server/",
     "local_operator/agents/",
     "local_operator/tools/",
+    "local_operator/guardrails/",
+    "local_operator/harness_import/",
 )
 WINDOWS_PYTHON_FILES: frozenset[str] = frozenset(
     {
@@ -295,9 +298,6 @@ WINDOWS_PYTHON_FILES: frozenset[str] = frozenset(
         "local_operator/cli.py",
         "local_operator/paths.py",
         "local_operator/config.py",
-        "local_operator/guardrails/provenance.py",
-        "local_operator/guardrails/evidence.py",
-        "local_operator/guardrails/classify.py",
         "local_operator/scratchpad.py",
         "local_operator/disk_pressure.py",
         "local_operator/session/scratchpad_audit.py",

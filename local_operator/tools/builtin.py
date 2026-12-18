@@ -858,13 +858,34 @@ def _launcher_shim_dir(root: Path, launcher: Path, *, posix_wrapper: bool = Fals
                     return None
                 plans.append((target, None))
             escaped_desired = str(desired).replace("'", "'\\''")
-            wrapper_bytes = (
-                "#!/bin/sh\n"
-                "if command -v wslpath >/dev/null 2>&1; then\n"
-                f'  exec "$(wslpath -u \'{escaped_desired}\')" "$@"\n'
-                "fi\n"
-                f'exec "$(dirname "$0")/{launcher_name}" "$@"\n'
-            ).encode("utf-8")
+            desired_ext = ntpath.splitext(str(desired))[1].lower()
+            if desired_ext in {".cmd", ".bat"}:
+                # WSL binfmt_misc can only directly exec PE `.exe` binaries,
+                # never batch shims: delegate `.cmd`/`.bat` through `cmd.exe /c`
+                # using the original Windows path when `wslpath` confirms it,
+                # falling back to the staged sibling via `wslpath -w`.
+                wrapper_bytes = (
+                    "#!/bin/sh\n"
+                    "if command -v wslpath >/dev/null 2>&1; then\n"
+                    f"  target=\"$(wslpath -u '{escaped_desired}' 2>/dev/null || true)\"\n"
+                    '  if [ -n "$target" ]; then\n'
+                    f"    exec cmd.exe /c '{escaped_desired}' \"$@\"\n"
+                    "  fi\n"
+                    "fi\n"
+                    f'exec cmd.exe /c "$(wslpath -w "$(dirname "$0")/{launcher_name}" 2>/dev/null '
+                    f'|| printf \'%s\' "$(dirname "$0")/{launcher_name}")" "$@"\n'
+                ).encode("utf-8")
+            else:
+                wrapper_bytes = (
+                    "#!/bin/sh\n"
+                    "if command -v wslpath >/dev/null 2>&1; then\n"
+                    f"  target=\"$(wslpath -u '{escaped_desired}' 2>/dev/null || true)\"\n"
+                    '  if [ -n "$target" ]; then\n'
+                    '    exec "$target" "$@"\n'
+                    "  fi\n"
+                    "fi\n"
+                    f'exec "$(dirname "$0")/{launcher_name}" "$@"\n'
+                ).encode("utf-8")
             plans.append((posix_target, wrapper_bytes))
 
         for dest, payload in plans:
@@ -2904,7 +2925,14 @@ def _is_legacy_wsl_bash(path: str) -> bool:
 
 def _split_windows_path(raw_path: str) -> list[str]:
     """Split ``PATH`` into cleaned directory entries on Windows and POSIX tests."""
-    sep = os.pathsep if (os.name == "nt" or ";" not in raw_path) else ";"
+    stripped = raw_path.lstrip().lstrip('"')
+    looks_windows = (
+        os.name == "nt"
+        or ";" in raw_path
+        or "\\" in raw_path
+        or (len(stripped) >= 2 and stripped[1] == ":" and stripped[0].isalpha())
+    )
+    sep = ";" if looks_windows else os.pathsep
     entries: list[str] = []
     for raw_entry in raw_path.split(sep):
         cleaned = raw_entry.strip().strip('"')
@@ -6106,7 +6134,11 @@ async def execute_bash(
                 )
             )
         if "WSLENV" not in excluded:
-            extra_keys = tuple(str(name) for name in extra) if isinstance(extra, dict) else ()
+            extra_keys: list[str] = []
+            if isinstance(extra, dict):
+                extra_keys.extend(str(name) for name in extra)
+            if github_env:
+                extra_keys.extend(str(name) for name in github_env)
             env.update(_wsl_env_injection(env, extra_keys=extra_keys))
     cwd = _safe_cwd(context)
     shell_argv = [shell, "-s"] if wsl_stdin_transport else [shell, "-c", params.command]

@@ -86,6 +86,12 @@ class _NoBlocksEntry:
     def is_symlink(self) -> bool:
         return self._inner.is_symlink()
 
+    def is_junction(self) -> bool:
+        return self._inner.is_junction()
+
+    def inode(self) -> int:
+        return self._inner.inode()
+
     def stat(self, *, follow_symlinks: bool = True) -> Any:
         return _stat_without_blocks(self._inner.stat(follow_symlinks=follow_symlinks))
 
@@ -94,20 +100,23 @@ _REAL_SCANDIR = os.scandir
 
 
 class _NoBlocksScandir:
-    """Context manager wrapping ``os.scandir`` to strip ``st_blocks`` from entries."""
+    """Full ``os.ScandirIterator`` proxy stripping ``st_blocks`` from entries."""
 
     def __init__(self, path: os.PathLike[str] | str) -> None:
         self._scan = _REAL_SCANDIR(path)
-        self._entries: list[_NoBlocksEntry] | None = None
 
     def __enter__(self) -> _NoBlocksScandir:
-        self._entries = [_NoBlocksEntry(entry) for entry in self._scan.__enter__()]
+        self._scan.__enter__()
         return self
 
-    def __iter__(self) -> Any:
-        if self._entries is None:
-            self._entries = [_NoBlocksEntry(entry) for entry in self._scan]
-        return iter(self._entries)
+    def __iter__(self) -> _NoBlocksScandir:
+        return self
+
+    def __next__(self) -> _NoBlocksEntry:
+        return _NoBlocksEntry(next(self._scan))
+
+    def close(self) -> None:
+        self._scan.close()
 
     def __exit__(self, *args: object) -> None:
         self._scan.__exit__(*args)
@@ -300,10 +309,10 @@ def test_is_legacy_wsl_bash_matches_windows_launchers_only_on_windows(
     assert builtin._is_legacy_wsl_bash(r"C:\Windows\System32\bash.exe") is False
 
     monkeypatch.setattr(procstate, "_PLATFORM", "win32")
-    monkeypatch.setenv("SystemRoot", r"D:\WinNT")
     monkeypatch.delenv("SYSTEMROOT", raising=False)
-    monkeypatch.setenv("WINDIR", r"E:\WindowsAlt")
+    monkeypatch.setenv("SystemRoot", r"D:\WinNT")
     monkeypatch.delenv("windir", raising=False)
+    monkeypatch.setenv("WINDIR", r"E:\WindowsAlt")
 
     positive = [
         r"C:\Windows\System32\bash.exe",
@@ -410,6 +419,15 @@ def test_resolve_bash_shell_windows_precedence_and_wsl_fallback(
     # 5. No bash anywhere -> POSIX sentinel (refused by execute_bash with WINDOWS_NO_BASH_MESSAGE).
     monkeypatch.setattr(builtin.shutil, "which", lambda name, *a, **kw: None)
     assert builtin.resolve_bash_shell(None) == builtin.BASH_SHELL_FALLBACK
+
+    # Single-entry Windows PATH values (backslash or drive prefix) stay intact
+    # even on POSIX hosts instead of splitting at `:`.
+    assert builtin._split_windows_path(r"C:\Windows\System32") == [r"C:\Windows\System32"]
+    assert builtin._split_windows_path("C:/Windows/System32") == ["C:/Windows/System32"]
+    assert builtin._split_windows_path(r'"C:\Program Files\Git\bin";C:\msys64\usr\bin') == [
+        r"C:\Program Files\Git\bin",
+        r"C:\msys64\usr\bin",
+    ]
 
 
 @pytest.mark.asyncio
@@ -648,11 +666,31 @@ def test_wsl_lop_shim_stages_lf_wrapper_with_escaping_and_guards_dirs(
         )
         assert out_wslpath.stdout.strip() == "ARGS:secret get|MY KEY"
 
-        # (b) Without `wslpath`, falls back to `$(dirname "$0")/lop.exe`.
+        # (b) Empty-output `wslpath` falls back to `$(dirname "$0")/lop.exe`
+        # instead of attempting `exec "" "$@"`.
+        empty_wsl = tmp_path / "empty-wsl"
+        empty_wsl.mkdir()
+        empty_wslpath = empty_wsl / "wslpath"
+        empty_wslpath.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        empty_wslpath.chmod(0o755)
         fallback_bin = shim_dir / "lop.exe"
         fallback_bin.unlink()
         fallback_bin.write_text('#!/bin/sh\nprintf "FALLBACK:%s\\n" "$1"\n', encoding="utf-8")
         fallback_bin.chmod(0o755)
+        env_empty_wslpath = {
+            **os.environ,
+            "PATH": os.pathsep.join([str(empty_wsl), "/bin", "/usr/bin"]),
+        }
+        out_empty = subprocess.run(
+            [str(wrapper), "empty target"],
+            env=env_empty_wslpath,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert out_empty.stdout.strip() == "FALLBACK:empty target"
+
+        # (c) Without `wslpath`, falls back to `$(dirname "$0")/lop.exe`.
         env_no_wslpath = {**os.environ, "PATH": "/bin:/usr/bin"}
         out_fallback = subprocess.run(
             [str(wrapper), "hello world"],
@@ -662,6 +700,59 @@ def test_wsl_lop_shim_stages_lf_wrapper_with_escaping_and_guards_dirs(
             check=True,
         )
         assert out_fallback.stdout.strip() == "FALLBACK:hello world"
+
+    # `.cmd` / `.bat` shims cannot be exec'd directly by WSL binfmt_misc and must
+    # delegate through `cmd.exe /c` with the original Windows path (and fallback).
+    cmd_scratch = tmp_path / "cmd-scratch"
+    cmd_scratch.mkdir()
+    cmd_dir = tmp_path / "O'Brien Cmd"
+    cmd_dir.mkdir()
+    lop_cmd = cmd_dir / "lop.cmd"
+    lop_cmd.write_text("@echo off\r\n", encoding="utf-8")
+    monkeypatch.setattr(builtin.shutil, "which", lambda name, *a, **kw: str(lop_cmd))
+    builtin.own_launcher_path_injection(cmd_scratch, parent_path=str(cmd_dir), wsl_shell=True)
+    cmd_wrapper = cmd_scratch / "bin" / "lop"
+    cmd_raw = cmd_wrapper.read_bytes()
+    assert b"\r\n" not in cmd_raw
+    cmd_text = cmd_raw.decode("utf-8")
+    assert "exec cmd.exe /c '" in cmd_text
+    assert "O'\\''Brien Cmd" in cmd_text
+    assert 'exec "$target" "$@"' not in cmd_text
+    assert "wslpath -w" in cmd_text
+    if sys.platform != "win32":
+        fake_cmd_dir = tmp_path / "fake-cmd"
+        fake_cmd_dir.mkdir()
+        fake_cmd = fake_cmd_dir / "cmd.exe"
+        fake_cmd.write_text(
+            '#!/bin/sh\nprintf "CMD:%s|%s|%s\\n" "$1" "$2" "$3"\n',
+            encoding="utf-8",
+        )
+        fake_cmd.chmod(0o755)
+        # Primary branch when `wslpath -u` succeeds -> original Windows path passed to cmd.exe /c.
+        out_cmd_primary = subprocess.run(
+            [str(cmd_wrapper), "--version"],
+            env={
+                **os.environ,
+                "PATH": os.pathsep.join([str(fake_cmd_dir), str(fake_wsl), "/bin", "/usr/bin"]),
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert out_cmd_primary.stdout.strip() == f"CMD:/c|{lop_cmd}|--version"
+        # Empty-output `wslpath` falls back to staged sibling via cmd.exe /c.
+        out_cmd_fallback = subprocess.run(
+            [str(cmd_wrapper), "--version"],
+            env={
+                **os.environ,
+                "PATH": os.pathsep.join([str(fake_cmd_dir), str(empty_wsl), "/bin", "/usr/bin"]),
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert out_cmd_fallback.stdout.strip().startswith("CMD:/c|")
+        assert out_cmd_fallback.stdout.strip().endswith("|--version")
 
 
 def test_wsl_lop_shim_skips_when_already_reachable_or_blocked_by_dir(
@@ -791,6 +882,11 @@ async def test_execute_bash_wsl_env_and_shim_respect_shell_env_exclusions(
             exclude=frozenset({"DROPPED_CRED"}),
         ),
     )
+
+    async def _fake_github_env(_ctx: object, _notes: list[str]) -> dict[str, str]:
+        return {"GH_TOKEN": "ghs_borrowed_test_token"}
+
+    monkeypatch.setattr(builtin, "_github_git_injections", _fake_github_env)
     bash_tool = builtin.build_bash_tool()
     store = VariableStore(cwd=str(tmp_path))
     store.store_credential("KEPT_CRED", "v1")
@@ -811,6 +907,7 @@ async def test_execute_bash_wsl_env_and_shim_respect_shell_env_exclusions(
     assert SESSION_ID_ENV in wslenv_parts
     assert AGENT_SHELL_ENV in wslenv_parts
     assert "KEPT_CRED" in wslenv_parts
+    assert "GH_TOKEN" in wslenv_parts
     assert "DROPPED_CRED" not in wslenv_parts
     pad_bin = str(cfg_dir / "sessions" / "wsl-env-test" / "scratchpad" / "bin")
     assert env1["PATH"].split(os.pathsep)[0] == pad_bin
