@@ -58,6 +58,7 @@ _RECORD_FIELDS = {
     "session_id",
     "created_at",
 }
+_RECORD_FIELDS_WITH_RECEIPT = _RECORD_FIELDS | {"receipt_store"}
 _MODEL_FIELDS = {"provider", "model_id", "reasoning_effort", "fast_mode"}
 
 
@@ -91,9 +92,18 @@ class SessionRecord:
     model: dict[str, Any] | None
     session_id: str | None
     created_at: int
+    #: ``(st_dev, st_ino)`` captured before this empty record was published.
+    #: Legacy records have no pin and therefore cannot prove a missing claim.
+    receipt_store: tuple[int, int] | None = None
+
+    @property
+    def receipt_identity(self) -> tuple[int, int] | None:
+        """Alias naming the pinned store identity at call sites."""
+
+        return self.receipt_store
 
     def payload(self) -> dict[str, Any]:
-        return {
+        payload = {
             "schema_version": self.schema_version,
             "binding": self.binding,
             "request_id": self.request_id,
@@ -103,6 +113,12 @@ class SessionRecord:
             "session_id": self.session_id,
             "created_at": self.created_at,
         }
+        if self.receipt_store is not None:
+            payload["receipt_store"] = {
+                "dev": self.receipt_store[0],
+                "ino": self.receipt_store[1],
+            }
+        return payload
 
 
 def _current_uid() -> int | None:
@@ -155,7 +171,10 @@ def _normalize_model(model: Any, *, code: str) -> dict[str, Any] | None:
 
 def _parse_record(payload: Any, binding: str) -> SessionRecord:
     code = "computer_session_registry_corrupt"
-    if not isinstance(payload, dict) or set(payload) != _RECORD_FIELDS:
+    if not isinstance(payload, dict) or set(payload) not in (
+        _RECORD_FIELDS,
+        _RECORD_FIELDS_WITH_RECEIPT,
+    ):
         raise SessionRegistryError(code)
     version = payload.get("schema_version")
     if type(version) is not int or version != SCHEMA_VERSION:
@@ -188,6 +207,15 @@ def _parse_record(payload: Any, binding: str) -> SessionRecord:
     created_at = payload.get("created_at")
     if type(created_at) is not int or created_at <= 0:
         raise SessionRegistryError(code)
+    receipt_store: tuple[int, int] | None = None
+    if "receipt_store" in payload:
+        raw_identity = payload["receipt_store"]
+        if not isinstance(raw_identity, dict) or set(raw_identity) != {"dev", "ino"}:
+            raise SessionRegistryError(code)
+        dev, ino = raw_identity["dev"], raw_identity["ino"]
+        if type(dev) is not int or dev < 0 or type(ino) is not int or ino <= 0:
+            raise SessionRegistryError(code)
+        receipt_store = (dev, ino)
     return SessionRecord(
         schema_version=SCHEMA_VERSION,
         binding=binding,
@@ -197,6 +225,7 @@ def _parse_record(payload: Any, binding: str) -> SessionRecord:
         model=model,
         session_id=session_id,
         created_at=created_at,
+        receipt_store=receipt_store,
     )
 
 
@@ -209,22 +238,35 @@ def new_record(
     revision: str | None = None,
     session_id: str | None = None,
     created_at: int | None = None,
+    receipt_store: tuple[int, int] | None = None,
 ) -> SessionRecord:
     """Generate a fresh request id/revision pair before any create attempt."""
 
-    return _parse_record(
-        {
-            "schema_version": SCHEMA_VERSION,
-            "binding": validate_binding(binding),
-            "request_id": request_id if request_id is not None else str(uuid.uuid4()),
-            "revision": revision if revision is not None else uuid.uuid4().hex,
-            "cwd": cwd,
-            "model": _normalize_model(model, code="computer_session_invalid_model"),
-            "session_id": session_id,
-            "created_at": (created_at if created_at is not None else time.time_ns() // 1_000_000),
-        },
-        binding,
-    )
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "binding": validate_binding(binding),
+        "request_id": request_id if request_id is not None else str(uuid.uuid4()),
+        "revision": revision if revision is not None else uuid.uuid4().hex,
+        "cwd": cwd,
+        "model": _normalize_model(model, code="computer_session_invalid_model"),
+        "session_id": session_id,
+        "created_at": (created_at if created_at is not None else time.time_ns() // 1_000_000),
+    }
+    if receipt_store is not None:
+        if (
+            not isinstance(receipt_store, tuple)
+            or len(receipt_store) != 2
+            or type(receipt_store[0]) is not int
+            or receipt_store[0] < 0
+            or type(receipt_store[1]) is not int
+            or receipt_store[1] <= 0
+        ):
+            raise SessionRegistryError("computer_session_registry_corrupt")
+        payload["receipt_store"] = {
+            "dev": receipt_store[0],
+            "ino": receipt_store[1],
+        }
+    return _parse_record(payload, binding)
 
 
 def canonical_root(root: Path | str) -> Path:
@@ -363,10 +405,26 @@ def _ensure_directory(path: Path) -> None:
     published = _directory(path, code)
     assert published is not None
     if created:
-        try:
-            os.chmod(path, 0o700, follow_symlinks=False)
-        except OSError:
-            raise SessionRegistryError(code, status=503, retryable=True) from None
+        if hasattr(os, "fchmod"):
+            flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            fd = -1
+            try:
+                fd = os.open(path, flags)
+                held = os.fstat(fd)
+                _owned(held, code)
+                if not stat.S_ISDIR(held.st_mode) or (held.st_dev, held.st_ino) != (
+                    published.st_dev,
+                    published.st_ino,
+                ):
+                    raise SessionRegistryError(code)
+                os.fchmod(fd, 0o700)
+            except SessionRegistryError:
+                raise
+            except OSError:
+                raise SessionRegistryError(code, status=503, retryable=True) from None
+            finally:
+                if fd >= 0:
+                    os.close(fd)
         published = _directory(path, code)
         assert published is not None
     if stat.S_IMODE(published.st_mode) != 0o700:

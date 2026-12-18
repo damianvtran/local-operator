@@ -1386,6 +1386,9 @@ class ChildSurface:
     #: mutations in real time without parsing transcripts.
     on_tool_result: Callable[[str, dict[str, Any], list[Any], bool], None] | None = None
     tool_gate: ChildToolGate | None = None
+    #: Server-owned addressing restriction for a bounded worker. It is not a
+    #: model argument and is copied into the child's host ToolContext.
+    send_name_only: bool = False
     #: Host tool names explicitly exempted from BOTH :attr:`tool_gate` and the
     #: child loop's scoped ``LoopConfig.tool_gate`` (e.g. Critic v5's terminal
     #: ``submit_verdict`` tool, which must always be callable on the final answer
@@ -6527,6 +6530,8 @@ async def _construct_child_session(
     child._saver_agent_pin_value = agent_pin
     if surface is not None and surface.stop_when is not None:
         child._loop_stop_when = surface.stop_when
+    if surface is not None and surface.send_name_only:
+        child._loop_send_name_only = True
     if surface is not None and surface.tool_gate is not None:
         # Stashed alongside ``_loop_stop_when`` / ``_loop_ungated_tools`` so
         # ``Session`` can compose ``ChildSurface.tool_gate`` into pre-execution

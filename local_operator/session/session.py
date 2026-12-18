@@ -6214,6 +6214,7 @@ class Session:
         # ``ungated_host_tools``).
         self._loop_stop_when: Callable[[], bool] | None = None
         self._loop_surface_tool_gate: ToolGate | None = None
+        self._loop_send_name_only: bool = False
         self._loop_ungated_tools: frozenset[str] = frozenset()
         # Discretionary turn-end EOQ economic compaction assumes an unbounded
         # multi-turn chat horizon; single-run autonomous sessions opt out via
@@ -33064,6 +33065,9 @@ class Session:
             # sessions. Repeated provider/tool batches share this one context;
             # the next attention turn gets an empty receipt scope and new id.
             send_turn_id=uuid.uuid4().hex,
+            # Set only by a server-owned ChildSurface (Computer worker), never
+            # by tool arguments or provider-controlled configuration.
+            send_name_only=getattr(self, "_loop_send_name_only", False),
             # The session's confinement root, when it has one: every local
             # tool's enforcement point reads this single answer (see
             # ``local_operator.tools.confinement``).

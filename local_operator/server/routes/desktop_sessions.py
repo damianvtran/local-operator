@@ -106,6 +106,8 @@ from local_operator.server.utils.desktop_feed import DesktopFeed
 from local_operator.server.utils.desktop_receipts import (
     DesktopReceipts,
     ReceiptConflict,
+    ReceiptStoreIdentityError,
+    ReceiptStoreSafetyError,
 )
 from local_operator.server.utils.desktop_sessions import (
     ADMISSION_FAILED_FRAME,
@@ -182,6 +184,7 @@ from local_operator.session.remote_open import (
     PeerSessionAmbiguous,
     PeerSessionUnresolved,
 )
+from local_operator.session.retention import COMPUTER_SHAPE
 from local_operator.session.row_clip import (
     ROW_RANGE_MAX_BYTES,
     RowRangeUnsatisfiable,
@@ -2862,6 +2865,14 @@ async def errors(request: Request, copy: StoreRefusalCopy | None = None) -> Asyn
                 409, _wd.desktop_refusal(error=str(error)).envelope(code=error.code)
             ) from None
         raise HTTPException(409, str(error)) from None
+    except ReceiptStoreSafetyError:
+        raise HTTPException(
+            409, {"code": "computer_session_receipt_unsafe", "retryable": False}
+        ) from None
+    except ReceiptStoreIdentityError:
+        raise HTTPException(
+            409, {"code": "computer_session_indeterminate", "retryable": False}
+        ) from None
     except sqlite3.Error as error:
         # THREE CONDITIONS, THREE ANSWERS, and the split is the point: this arm
         # used to answer all of them (contention, a full disk, an unopenable
@@ -3438,9 +3449,27 @@ def _note_hub_session_start(request: Request) -> None:
         logger.debug("hub check for a session start could not be scheduled", exc_info=True)
 
 
+def create_receipt_key(request_id: str, *, shape: str | None = None) -> str:
+    """Namespace receipts by the server-owned shape, never by client input."""
+
+    return f"create:{shape + ':' if shape else ''}{request_id}"
+
+
 @router.post("/v1/desktop/sessions", response_model=CRUDResponse[CreatedSession])
 async def create_session(body: CreateSession, request: Request):
-    """Create a new conversation, optionally born on a chosen model and effort.
+    """Public ordinary create; internal shapes never enter ``CreateSession``."""
+
+    return await _create_session_impl(body, request)
+
+
+async def _create_session_impl(
+    body: CreateSession,
+    request: Request,
+    *,
+    shape: str | None = None,
+    receipt_identity: tuple[int, int] | None = None,
+):
+    """Create a conversation, with optional server-owned shape and receipt pin.
 
     The body's admissions run BEFORE the receipt is claimed, in the same order
     ``preview`` applies them (cwd, target, model), for two reasons. A refusal has
@@ -3467,6 +3496,25 @@ async def create_session(body: CreateSession, request: Request):
 
     No ``model`` ⇒ the body, the marker and the launch are byte-for-byte today's.
     """
+    if shape is not None:
+        # This keyword is callable only by server code.  In particular it is
+        # not a CreateSession field and cannot be supplied by an HTTP client.
+        if shape != COMPUTER_SHAPE:
+            raise ValueError("unsupported internal session shape")
+        if (
+            body.purpose is not None
+            or body.peer is not None
+            or body.temporary
+            or body.target is not None
+            or body.draft_id is not None
+        ):
+            # Refuse conflicting authorities before the receipt claim or any
+            # peer/admission side effect.
+            raise HTTPException(
+                422,
+                {"code": "computer_session_shape_conflict", "retryable": False},
+            )
+
     if body.peer and body.temporary:
         # Before any receipt or peer dial: a refusal leaves the store untouched.
         raise HTTPException(422, TemporaryRefusal("temporary_peer_unsupported").envelope())
@@ -3601,6 +3649,15 @@ async def create_session(body: CreateSession, request: Request):
             return created
         pool = host(request)
         target = body.target.model_dump() if body.target else None
+        create_options: dict[str, Any] = {
+            "target": target,
+            "model": _draft_marker_model(spec) if spec is not None else None,
+            "draft_id": body.draft_id,
+            "purpose": body.purpose,
+            "temporary": body.temporary,
+        }
+        if shape is not None:
+            create_options["shape"] = shape
         session_id = await pool.create(
             # THE RUN'S DIRECTORY IS RESOLVED HERE, from the config root the run
             # edits. A config run has no file tools at all (its declaration names
@@ -3611,19 +3668,7 @@ async def create_session(body: CreateSession, request: Request):
             # failure this route's cwd admission exists to prevent, arrived at
             # from the other side.
             _config_run_directory(pool) if body.purpose is not None else body.cwd,
-            target=target,
-            # The NORMALISED triple, not the raw body: the marker is what a later
-            # engage re-resolves, so it stores the pair the validation just
-            # proved servable (provider alias resolved, level lowercased).
-            model=_draft_marker_model(spec) if spec is not None else None,
-            # The pane's minted warm, when it has one (spec §1.4). It supplies
-            # the ID and the already-running engage; the body above remains
-            # authoritative for everything else. Unknown/expired ids fall back
-            # to a fresh id inside the pool; an id that already became a
-            # conversation is refused there with its own typed answer.
-            draft_id=body.draft_id,
-            purpose=body.purpose,
-            temporary=body.temporary,
+            **create_options,
         )
         return {"session_id": session_id, "binding": await pool.binding(session_id)}
 
@@ -3638,11 +3683,13 @@ async def create_session(body: CreateSession, request: Request):
         # (``desktop_receipts``).
         host(request).assert_admitting()
         pool = host(request)
-        key = "create:" + body.request_id
+        key = create_receipt_key(body.request_id, shape=shape)
         spec: ModelSpec | None = None
         # A recorded key short-circuits the admissions below: see the docstring.
         # ``recorded`` is a read — it neither claims the key nor creates the store.
-        if not await asyncio.to_thread(receipts(request).recorded, key):
+        if not await asyncio.to_thread(
+            receipts(request).recorded, key, expected_identity=receipt_identity
+        ):
             # The SAME admissions ``create`` applies, in the SAME order ``preview``
             # applies them: the working directory, then the model (which writes
             # nothing), then the target (whose registry build materialises
@@ -3754,7 +3801,12 @@ async def create_session(body: CreateSession, request: Request):
                     # itself, after its own admissions — so the two call sites cannot
                     # disagree.
                     await asyncio.to_thread(pool.assert_draft_unmaterialised, body.draft_id)
-        result = await receipts(request).run(key, body.model_dump(), create)
+        result = await receipts(request).run(
+            key,
+            body.model_dump(),
+            create,
+            expected_identity=receipt_identity,
+        )
         if result.get("refused"):
             # RAISED AFTER THE JOURNAL SETTLED THE CLAIM, the wakes family's rule: a
             # recorded refusal is what a retry replays, a released one re-runs. The

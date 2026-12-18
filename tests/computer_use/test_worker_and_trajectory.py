@@ -907,9 +907,16 @@ async def _exercise_failover_worker(
         # Keep the synthetic credential readable so a later probe can model
         # quota/provider recovery; the real failover classifier and cascade run.
         def rotate_sibling(
-            self, provider: str, session_id: str | None, error: Any, **kwargs: Any
+            self,
+            provider: str,
+            session_id: str | None,
+            error: Any,
+            api_key: str | None = None,
+            *,
+            model_id: str = "",
         ) -> bool:
-            self.rotations.append((provider, kwargs.get("api_key")))
+            del session_id, error, model_id
+            self.rotations.append((provider, api_key))
             return False
 
     auth = _RecoveryAuth({"a": ["synthetic-a"], "b": ["synthetic-b"]})
@@ -1110,3 +1117,155 @@ async def test_real_worker_request_defect_400_does_not_cascade(
     assert "HTTP 400" in (result["last_error"] or "")
     assert "invalid request" in (result["last_error"] or "").lower()
     assert result["host_requests"] == 0
+
+
+@pytest.mark.asyncio
+async def test_worker_send_name_only_negative_matrix_and_numeric_name_collision(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BLOCKER-1: worker send rejects 12-hex ID, numeric PID, cwd basename; numeric name wins."""
+    from local_operator.session.runtime import registry
+    from local_operator.session.runtime.server import RuntimeServer
+    from tests.unit.tools.test_send_tool import _DetailHandle
+
+    # Peer 1: conversation_name="Build", pid=424242, session_id="a1b2c3d4e5f6",
+    # cwd="/tmp/unique-worker-proj".
+    # Peer 2: conversation_name="424242", pid=424243, session_id="f6e5d4c3b2a1",
+    # cwd="/tmp/other-proj".
+    build_handle = _DetailHandle()
+    numeric_handle = _DetailHandle()
+    build_server = RuntimeServer(build_handle, kind="tui")
+    numeric_server = RuntimeServer(numeric_handle, kind="tui")
+    build_server.start()
+    numeric_server.start()
+    synthetic_pids = {424_242, 424_243}
+    real_pid_alive = registry.pid_alive
+
+    def synthetic_pid_alive(pid: int, *, check_zombie: bool = False) -> bool:
+        if pid in synthetic_pids:
+            return True
+        return real_pid_alive(pid, check_zombie=check_zombie)
+
+    monkeypatch.setattr(registry, "pid_alive", synthetic_pid_alive)
+    try:
+        build_server.set_record_started(True)
+        numeric_server.set_record_started(True)
+        await build_server.wait_until_published()
+        await numeric_server.wait_until_published()
+        registry.publish(
+            registry.SessionRecord(
+                pid=424_242,
+                kind="tui",
+                session_id="a1b2c3d4e5f6",
+                conversation_name="Build",
+                cwd="/tmp/unique-worker-proj",
+                model_label="test/model",
+                control_port=build_server._record.control_port,
+                control_key=build_server._record.control_key,
+                started=True,
+            )
+        )
+        registry.publish(
+            registry.SessionRecord(
+                pid=424_243,
+                kind="tui",
+                session_id="f6e5d4c3b2a1",
+                conversation_name="424242",
+                cwd="/tmp/other-proj",
+                model_label="test/model",
+                control_port=numeric_server._record.control_port,
+                control_key=numeric_server._record.control_key,
+                started=True,
+            )
+        )
+
+        calls: list[tuple[str, dict[str, Any]]] = [
+            # Raw 12-hex session ID must NOT resolve in name_only mode.
+            ("send", {"target": "a1b2c3d4e5f6", "message": "by raw id", "wake": False}),
+            # Numeric PID of another peer (424243) must NOT resolve as PID.
+            ("send", {"target": "424243", "message": "by raw pid", "wake": False}),
+            # Cwd basename must NOT resolve in name_only mode.
+            ("send", {"target": "unique-worker-proj", "message": "by cwd", "wake": False}),
+            # Numeric conversation name "424242" MUST resolve to conversation "424242",
+            # NEVER to conversation "Build" whose PID happens to be 424242!
+            ("send", {"target": "424242", "message": "for numeric name", "wake": False}),
+        ]
+        from local_operator.tools import builtin
+
+        tool_results: list[tuple[str, bool, str]] = []
+        real_send = builtin.execute_send
+
+        async def recording_send(*args: Any, **kwargs: Any) -> Any:
+            res = await real_send(*args, **kwargs)
+            target = (
+                str(args[1].get("target", ""))
+                if len(args) > 1 and isinstance(args[1], dict)
+                else ""
+            )
+            text = res.content[0].text if getattr(res, "content", None) else ""
+            tool_results.append((target, bool(getattr(res, "is_error", False)), str(text)))
+            return res
+
+        monkeypatch.setattr(builtin, "execute_send", recording_send)
+        turn_index = 0
+
+        async def scripted_stream(request: ChatRequest, signal: Any):
+            nonlocal turn_index
+            del request, signal
+            if turn_index < len(calls):
+                name, args = calls[turn_index]
+                turn_index += 1
+                yield StreamToolCallDelta(index=0, id=f"neg-{turn_index}", name=name)
+                yield StreamToolCallDelta(index=0, argument_delta=json.dumps(args))
+                yield StreamEndEvent(stop_reason="toolUse")
+                return
+            yield StreamTextDelta(delta="Done.")
+            yield StreamEndEvent(stop_reason="stop")
+
+        transcript_dir = tmp_path / "sess-name-only-matrix"
+        session = Session(
+            model=ModelSpec(provider="test", model_id="m", context_window=8192),
+            stream_fn=scripted_stream,
+            tools=[],
+            transcript=Transcript(transcript_dir),
+            system_blocks_provider=lambda: [],
+            cwd=str(tmp_path),
+            yolo=True,
+        )
+        controller = ComputerUseWorkerController(
+            session_id=session.session_id,
+            config_dir=mock_computer_host.config_root,
+            session_dir=transcript_dir,
+            parent_session=session,
+        )
+        try:
+            record = await controller.start(
+                goal="Test name-only send matrix",
+                app_ids=["com.example.Notes"],
+                lease_mode="background",
+                max_steps=10,
+            )
+            assert record._watcher_task is not None
+            await asyncio.wait_for(record._watcher_task, timeout=20.0)
+            assert record.state == "completed", record.last_error
+        finally:
+            await controller.dispose()
+            await session.dispose()
+
+        # Peer "Build" (pid=424242, id=a1b2c3d4e5f6, cwd=unique-worker-proj) received ZERO messages.
+        build_deliveries = [c for c in build_handle.calls if c[0] == "receive_peer_message"]
+        assert build_deliveries == [], build_deliveries
+
+        # Peer named "424242" received ONLY the numeric-name message (not the 424243 PID message).
+        numeric_deliveries = [c for c in numeric_handle.calls if c[0] == "receive_peer_message"]
+        assert len(numeric_deliveries) == 1, numeric_deliveries
+        assert numeric_deliveries[0][1] == ("for numeric name",)
+        # First three calls (raw 12-hex ID, numeric PID, cwd basename) all failed cleanly.
+        assert len(tool_results) == 4, tool_results
+        assert all(is_err for _, is_err, _ in tool_results[:3]), tool_results
+        assert tool_results[3][1] is False, tool_results[3]
+    finally:
+        build_server.close()
+        numeric_server.close()

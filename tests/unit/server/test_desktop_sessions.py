@@ -5633,6 +5633,40 @@ async def test_a_move_rewrites_the_desktop_marker(move_api) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_move_preserves_computer_shape_and_ordinary_marker_bytes(move_api) -> None:
+    client, app, root = move_api
+    before, after = root / "before", root / "after"
+    before.mkdir()
+    after.mkdir()
+    pool = app.state.desktop_sessions
+
+    computer_id = await pool.create(str(before))
+    computer_marker = _marker_path(root, computer_id)
+    module.write_desktop_marker(computer_marker.parent, before, shape="computer")
+    response = await client.post(
+        f"/v1/desktop/sessions/{computer_id}/working-directory",
+        json=_move_body(str(after)),
+    )
+    assert response.status_code == 200, response.text
+    assert json.loads(computer_marker.read_text()) == {
+        "version": 1,
+        "cwd": str(after),
+        "shape": "computer",
+    }
+
+    ordinary_id = await pool.create(str(before))
+    ordinary_marker = _marker_path(root, ordinary_id)
+    response = await client.post(
+        f"/v1/desktop/sessions/{ordinary_id}/working-directory",
+        json=_move_body(str(after)),
+    )
+    assert response.status_code == 200, response.text
+    assert ordinary_marker.read_bytes() == json.dumps(
+        {"version": 1, "cwd": str(after)}
+    ).encode()
+
+
+@pytest.mark.asyncio
 async def test_an_evicted_bridge_respawns_in_the_moved_directory(move_api, monkeypatch) -> None:
     """Both stale copies at once, which is why the route writes both.
 
@@ -6681,6 +6715,7 @@ async def test_an_unconfirmed_move_is_repaired_from_the_live_owners_record(
     after.mkdir()
     pool = app.state.desktop_sessions
     sid = await pool.create(str(before))
+    module.write_desktop_marker(_marker_path(root, sid).parent, before, shape="computer")
     async with pool.session(sid) as bridge:
         await _bind_refusing_client(bridge)
         # The owner's OWN account of itself. ``os.getpid()`` is alive and the
@@ -6719,6 +6754,7 @@ async def test_an_unconfirmed_move_is_repaired_from_the_live_owners_record(
         assert json.loads(marker.read_text())["cwd"] == str(
             before
         ), "the durable copy was left stale"
+        assert json.loads(marker.read_text())["shape"] == "computer"
 
 
 @pytest.mark.asyncio

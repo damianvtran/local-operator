@@ -83,13 +83,23 @@ from local_operator.server.routes.desktop_sessions import (
     DraftModel,
 )
 from local_operator.server.routes.desktop_sessions import (
-    create_session as create_desktop_session,
+    _create_session_impl as create_desktop_session,
 )
+from local_operator.server.routes.desktop_sessions import create_receipt_key
 from local_operator.server.routes.desktop_sessions import host as desktop_host
 from local_operator.server.routes.desktop_sessions import receipts as desktop_receipts
 from local_operator.server.routes.desktop_sessions import reply as desktop_reply
+from local_operator.server.utils.desktop_receipts import (
+    ReceiptStoreIdentityError,
+    ReceiptStoreSafetyError,
+)
 from local_operator.server.utils.desktop_sessions import write_desktop_marker
-from local_operator.session.retention import COMPUTER_SHAPE, DESKTOP_SHAPE_KEY
+from local_operator.session.retention import (
+    COMPUTER_SHAPE,
+    DESKTOP_SHAPE_KEY,
+    ComputerOriginError,
+    validate_computer_origin,
+)
 from local_operator.wakes.lock import WakeLockBusy, WakeLockUnavailable
 
 logger = logging.getLogger("local_operator.server.routes.desktop_computer")
@@ -216,20 +226,35 @@ def _receipts_for(root: Path, request: Request):
     return store
 
 
-async def _claim_state(store: Any, key: str) -> str:
+async def _claim_state(
+    store: Any,
+    key: str,
+    *,
+    expected_identity: tuple[int, int] | None = None,
+) -> str:
     try:
-        return await asyncio.to_thread(store.claim_state, key)
+        return await asyncio.to_thread(store.claim_state, key, expected_identity=expected_identity)
+    except ReceiptStoreIdentityError:
+        raise session_registry.SessionRegistryError("computer_session_indeterminate") from None
+    except ReceiptStoreSafetyError:
+        raise session_registry.SessionRegistryError(
+            "computer_session_receipt_unsafe", status=409, retryable=False
+        ) from None
     except (sqlite3.Error, OSError, ValueError):
         raise session_registry.SessionRegistryError(
             "computer_session_receipt_unavailable", status=503, retryable=True
         ) from None
 
 
-def _new_record(body: ComputerSessionBody) -> session_registry.SessionRecord:
+def _new_record(
+    body: ComputerSessionBody,
+    receipt_store: tuple[int, int] | None = None,
+) -> session_registry.SessionRecord:
     return session_registry.new_record(
         body.binding,
         body.cwd,
         body.model.model_dump() if body.model is not None else None,
+        receipt_store=receipt_store,
     )
 
 
@@ -250,6 +275,13 @@ def _ensure_computer_shape(root: Path, session_id: str, *, repair: bool) -> None
     foreign shape, hidden purpose, or unknown future field fails closed rather
     than being rewritten. With ``repair=False`` this entire path is read-only.
     """
+
+    try:
+        # Origin is checked before marker repair, classification, or returning
+        # an id.  Only the explicit Computer allow-list is accepted.
+        validate_computer_origin(root / "sessions" / session_id)
+    except ComputerOriginError:
+        raise session_registry.SessionRegistryError("computer_session_origin") from None
 
     payload = session_registry.read_session_marker(root, session_id)
     if payload is None:
@@ -285,7 +317,14 @@ async def _after_create_failure(
 ) -> None:
     """Clear only a proven-unclaimed empty record; preserve every claimed one."""
 
-    state = await _claim_state(store, "create:" + record.request_id)
+    if record.receipt_store is None:
+        # A legacy empty record has no proof of which store owned its claim.
+        raise session_registry.SessionRegistryError("computer_session_indeterminate")
+    state = await _claim_state(
+        store,
+        create_receipt_key(record.request_id, shape=COMPUTER_SHAPE),
+        expected_identity=record.receipt_store,
+    )
     if state == "missing":
         await asyncio.to_thread(session_registry.clear_record, root, record)
         return
@@ -309,9 +348,10 @@ async def _ensure_locked(
 
     while True:
         if record is None:
-            # Both opaque values are durable BEFORE the ordinary create route
-            # can claim its receipt.  A retry rebuilds this exact generation.
-            record = _new_record(body)
+            # Initialize and pin the store BEFORE publishing the first empty
+            # binding.  Only this brand-new-binding branch may create a DB.
+            identity = await asyncio.to_thread(store.initialize)
+            record = _new_record(body, receipt_store=identity)
             await asyncio.to_thread(session_registry.write_record, root, record)
 
         if record.session_id is not None:
@@ -338,15 +378,23 @@ async def _ensure_locked(
             previous = record
             # Confirmed deletion starts a NEW generation.  Neither its revision
             # nor request id may ever be reused by the replacement or a replay.
-            record = _new_record(body)
+            identity = await asyncio.to_thread(store.initialize)
+            record = _new_record(body, receipt_store=identity)
             await asyncio.to_thread(session_registry.write_record, root, record, replace=previous)
 
-        key = "create:" + record.request_id
-        if await _claim_state(store, key) == "pending":
+        if record.receipt_store is None:
+            raise session_registry.SessionRegistryError("computer_session_indeterminate")
+        key = create_receipt_key(record.request_id, shape=COMPUTER_SHAPE)
+        if await _claim_state(store, key, expected_identity=record.receipt_store) == "pending":
             raise session_registry.SessionRegistryError("computer_session_indeterminate")
 
         try:
-            response = await create_desktop_session(_create_body(record), request)
+            response = await create_desktop_session(
+                _create_body(record),
+                request,
+                shape=COMPUTER_SHAPE,
+                receipt_identity=record.receipt_store,
+            )
         except BaseException as error:
             await _after_create_failure(root, store, record, error)
             raise
@@ -456,6 +504,16 @@ async def ensure_computer_session(
             await asyncio.to_thread(lock.release)
     except session_registry.SessionRegistryError as error:
         raise _session_http_error(error) from None
+    except ReceiptStoreIdentityError:
+        raise _session_http_error(
+            session_registry.SessionRegistryError("computer_session_indeterminate")
+        ) from None
+    except ReceiptStoreSafetyError:
+        raise _session_http_error(
+            session_registry.SessionRegistryError(
+                "computer_session_receipt_unsafe", status=409, retryable=False
+            )
+        ) from None
 
 
 def _resolve_companion_control_key(request: Request, root: Path) -> str | None:

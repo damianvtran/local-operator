@@ -2625,6 +2625,9 @@ class ToolContext(BaseModel):
     #: not opted into confirmed send reuse; never infer a turn from a call id
     #: or the session's lifetime. Hosts create a fresh context/scope per turn.
     send_turn_id: str | None = Field(default=None, frozen=True)
+    #: Server-owned worker boundary: resolve target only as a conversation
+    #: name. This is host context, never a SendParams/tool-wire field.
+    send_name_only: bool = Field(default=False, exclude=True, repr=False)
     #: Only confirmed local deliveries live here, never in process-global or
     #: persistent storage. Off wire and isolated from another attention turn.
     #: Key: turn, sender SID, resolved target SID, exact body, mode, wake, patience.

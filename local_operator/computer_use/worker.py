@@ -752,6 +752,7 @@ class ComputerUseWorkerController:
             on_assistant_message=_on_assistant_message,
             on_tool_result=_on_tool_result,
             tool_gate=self._make_worker_tool_gate(record),
+            send_name_only=True,
             minimal_system_prompt=True,
         )
 

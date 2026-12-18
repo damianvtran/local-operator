@@ -335,6 +335,95 @@ async def test_shape_is_published_before_the_session_id_record_is_written(
 
 
 @pytest.mark.asyncio()
+async def test_computer_shape_is_present_at_first_marker_publication(
+    isolated_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Observe the marker at its first write, not after the registry repair."""
+
+    from local_operator.server.utils import desktop_sessions as pool_module
+
+    real_write = pool_module.write_desktop_marker
+    observed: list[dict[str, Any]] = []
+
+    def observing_write(path, directory, **kwargs):
+        written = real_write(path, directory, **kwargs)
+        observed.append(json.loads((path / "desktop.json").read_text(encoding="utf-8")))
+        return written
+
+    monkeypatch.setattr(pool_module, "write_desktop_marker", observing_write)
+    async with running_app(isolated_root) as (_app, client):
+        created = result(
+            await client.post(
+                ROUTE, json={"binding": "default", "create": True, "cwd": str(isolated_root)}
+            )
+        )
+        assert created["created"] is True
+    assert observed, "the create never reached the marker writer"
+    assert all(payload.get("shape") == "computer" for payload in observed), observed
+
+
+@pytest.mark.asyncio()
+async def test_agent_config_origin_is_refused_before_route_or_runtime_boot(
+    isolated_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A conflicting origin must not acquire Computer or configuration authority."""
+
+    async with running_app(isolated_root) as (_app, client):
+        created = result(
+            await client.post(
+                ROUTE, json={"binding": "default", "create": True, "cwd": str(isolated_root)}
+            )
+        )
+    session_id = created["session_id"]
+    session_dir = isolated_root / "sessions" / session_id
+    (session_dir / "origin.json").write_text('{"origin":"agent-config"}', encoding="utf-8")
+
+    async with running_app(isolated_root) as (_app, client):
+        for create in (False, True):
+            refusal = await client.post(
+                ROUTE, json={"binding": "default", "create": create, "cwd": str(isolated_root)}
+            )
+            assert refusal.status_code == 409, refusal.text
+            assert refusal.json()["detail"]["code"] == "computer_session_origin"
+
+    # Exercise the real owned-spawn path as well as the ASGI door. The factory
+    # must reject the same conflicting durable state before applying either
+    # shape; no provider or desktop capture is involved in this negative.
+    from local_operator import session_factory as factory
+    from local_operator.session.runtime.serving import spawn_owned_session
+
+    shape_calls: list[str] = []
+    real_config_shape = factory.apply_config_run_shape
+    real_computer_shape = factory.apply_computer_copilot_shape
+
+    def record_config(session):
+        shape_calls.append("config")
+        return real_config_shape(session)
+
+    def record_computer(session):
+        shape_calls.append("computer")
+        return real_computer_shape(session)
+
+    monkeypatch.setattr(factory, "apply_config_run_shape", record_config)
+    monkeypatch.setattr(factory, "apply_computer_copilot_shape", record_computer)
+    monkeypatch.setenv("LOP_RUNTIME_ADOPT_SESSION", "1")
+    handle = None
+    try:
+        with pytest.raises(Exception, match="origin"):
+            handle = await spawn_owned_session(
+                asyncio.get_running_loop(),
+                cwd=str(isolated_root),
+                provider="test",
+                model_id="mock",
+                resume=session_id,
+            )
+        assert shape_calls == [], shape_calls
+    finally:
+        if handle is not None:
+            await handle.dispose()
+
+
+@pytest.mark.asyncio()
 async def test_omitted_cwd_defaults_to_isolated_home(isolated_root: Path) -> None:
     async with running_app(isolated_root) as (_app, client):
         created = result(await client.post(ROUTE, json={"binding": "default", "create": True}))
@@ -1027,3 +1116,210 @@ async def test_ensure_marker_runtime_boot_supports_direct_worker_and_multistep_t
             await handle.dispose()
         host.close()
         reset_recorder_for_test()
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("claim_kind", ["pending", "finished"])
+@pytest.mark.parametrize("tamper", ["deleted", "empty_file", "fresh_empty_db"])
+async def test_deleted_or_replaced_receipt_db_fails_closed_for_pending_and_finished_claims(
+    isolated_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    registry,
+    claim_kind: str,
+    tamper: str,
+) -> None:
+    """BLOCKER-2: Deleting or replacing desktop-receipts.db never mints a duplicate."""
+    import sqlite3
+
+    if claim_kind == "pending":
+        real_create = DesktopSessions.create
+
+        async def create_then_crash(self, *args, **kwargs):
+            await real_create(self, *args, **kwargs)
+            raise SimulatedCrash()
+
+        monkeypatch.setattr(DesktopSessions, "create", create_then_crash)
+    else:
+        real_write = registry.write_record
+
+        def crash_before_id_persist(root, record, *, replace=None):
+            if record.session_id is not None:
+                raise SimulatedCrash()
+            return real_write(root, record, replace=replace)
+
+        monkeypatch.setattr(registry, "write_record", crash_before_id_persist)
+
+    async with running_app(isolated_root) as (_app, client):
+        with pytest.raises(SimulatedCrash):
+            await client.post(
+                ROUTE, json={"binding": "default", "create": True, "cwd": str(isolated_root)}
+            )
+
+    if claim_kind == "pending":
+        monkeypatch.setattr(DesktopSessions, "create", real_create)
+    else:
+        monkeypatch.setattr(registry, "write_record", real_write)
+
+    before_dirs = [path.name for path in session_dirs(isolated_root)]
+    assert len(before_dirs) == 1
+    db_path = isolated_root / "desktop-receipts.db"
+    for suffix in ("", "-wal", "-shm"):
+        Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+    if tamper == "empty_file":
+        db_path.write_bytes(b"")
+    elif tamper == "fresh_empty_db":
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute(
+                "CREATE TABLE receipts ("
+                "id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT)"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    async with running_app(isolated_root) as (_app, client):
+        for create in (False, True):
+            refusal = await client.post(
+                ROUTE, json={"binding": "default", "create": create, "cwd": str(isolated_root)}
+            )
+            assert refusal.status_code == 409, refusal.text
+            assert refusal.json()["detail"]["code"] == "computer_session_indeterminate"
+            assert refusal.json()["detail"]["retryable"] is False
+            assert [path.name for path in session_dirs(isolated_root)] == before_dirs
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("target_kind", ["db", "wal"])
+async def test_symlinked_receipt_db_or_wal_fails_closed_409_leaving_outside_target_untouched(
+    isolated_root: Path,
+    tmp_path: Path,
+    target_kind: str,
+) -> None:
+    """BLOCKER-3: Symlinked desktop-receipts.db or -wal fails closed 409 without touching target."""
+    from local_operator.server.routes import desktop_sessions as desktop_sessions_route
+
+    outside = tmp_path / "outside-target.bin"
+    sentinel = b"sentinel-outside-bytes-untouched"
+    outside.write_bytes(sentinel)
+    db_path = isolated_root / "desktop-receipts.db"
+    if target_kind == "db":
+        db_path.symlink_to(outside)
+    else:
+        Path(f"{db_path}-wal").symlink_to(outside)
+
+    async with running_app(isolated_root) as (app, client):
+        app.include_router(desktop_sessions_route.router)
+        refusal = await client.post(
+            ROUTE, json={"binding": "default", "create": True, "cwd": str(isolated_root)}
+        )
+        assert refusal.status_code == 409, refusal.text
+        assert refusal.json()["detail"] == {
+            "code": "computer_session_receipt_unsafe",
+            "retryable": False,
+        }
+        assert session_dirs(isolated_root) == []
+        assert outside.read_bytes() == sentinel
+
+        ordinary = await client.post(
+            "/v1/desktop/sessions",
+            json={"request_id": "11111111-1111-4111-8111-111111111111", "cwd": str(isolated_root)},
+        )
+        assert ordinary.status_code == 409, ordinary.text
+        assert ordinary.json()["detail"] == {
+            "code": "computer_session_receipt_unsafe",
+            "retryable": False,
+        }
+        assert session_dirs(isolated_root) == []
+        assert outside.read_bytes() == sentinel
+
+
+@pytest.mark.asyncio()
+async def test_pinned_computer_receipt_survives_wal_checkpoint_stt_interop_and_restart(
+    isolated_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    registry,
+) -> None:
+    """WAL checkpoints, STT writes, and restarts must never trigger false-positive 409s."""
+    import sqlite3
+
+    from local_operator.session.channel_spend import ChannelSpendRecord
+
+    real_write = registry.write_record
+
+    def crash_before_id_persist(root, record, *, replace=None):
+        if record.session_id is not None:
+            raise SimulatedCrash()
+        return real_write(root, record, replace=replace)
+
+    monkeypatch.setattr(registry, "write_record", crash_before_id_persist)
+    async with running_app(isolated_root) as (app, client):
+        with pytest.raises(SimulatedCrash):
+            await client.post(
+                ROUTE, json={"binding": "default", "create": True, "cwd": str(isolated_root)}
+            )
+        session_id = session_dirs(isolated_root)[0].name
+        store = app.state.desktop_receipts
+
+        # Interleave STT receipt writes on the SAME DesktopReceipts store.
+        spend = ChannelSpendRecord(
+            record_id="stt-interop-1",
+            channel="stt",
+            provider="openai",
+            model="whisper-1",
+            units=3.0,
+            unit="seconds",
+            amount_micro=1000,
+        )
+        stored_record, claim_key = store.issue_stt(spend)
+        assert claim_key is not None and stored_record.record_id == "stt-interop-1"
+        store.claim_stt(session_id, [claim_key])
+
+        # Force WAL checkpoint and close so -wal/-shm are truncated/unlinked cleanly.
+        conn = sqlite3.connect(isolated_root / "desktop-receipts.db")
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        finally:
+            conn.close()
+
+    monkeypatch.setattr(registry, "write_record", real_write)
+    # Clean restart: SQLite recreates -shm/-wal fresh while main DB inode matches pin.
+    async with running_app(isolated_root) as (_app, client):
+        replayed = result(
+            await client.post(
+                ROUTE, json={"binding": "default", "create": True, "cwd": str(isolated_root)}
+            )
+        )
+        assert replayed["session_id"] == session_id
+        assert replayed["replayed"] is True
+        assert replayed["created"] is False
+        assert [path.name for path in session_dirs(isolated_root)] == [session_id]
+
+
+@pytest.mark.asyncio()
+async def test_computer_origin_allows_benign_metadata_and_rejects_foreign_owner(
+    isolated_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Empty origin with benign metadata stays valid; foreign st_uid fails closed."""
+    from local_operator.session import retention
+
+    async with running_app(isolated_root) as (_app, client):
+        created = result(
+            await client.post(
+                ROUTE, json={"binding": "default", "create": True, "cwd": str(isolated_root)}
+            )
+        )
+        session_id = created["session_id"]
+        origin_path = isolated_root / "sessions" / session_id / "origin.json"
+        origin_path.write_text(
+            json.dumps({"origin": "", "version": 1, "note": "benign"}),
+            encoding="utf-8",
+        )
+        probed = result(await client.post(ROUTE, json={"binding": "default", "create": False}))
+        assert probed["session_id"] == session_id
+
+        monkeypatch.setattr(retention, "_current_uid", lambda: 987654321)
+        refusal = await client.post(ROUTE, json={"binding": "default", "create": False})
+        assert refusal.status_code == 409, refusal.text
+        assert refusal.json()["detail"]["code"] == "computer_session_origin"

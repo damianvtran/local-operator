@@ -183,6 +183,7 @@ from local_operator.session.retention import (
     DESKTOP_PURPOSE_KEY,
     DESKTOP_SHAPE_KEY,
     read_desktop_purpose,
+    read_desktop_shape,
     session_activity,
 )
 from local_operator.session.row_clip import (
@@ -1625,6 +1626,7 @@ async def _settle_unconfirmed_move(
                 marker_dir,
                 Path(owner),
                 model=stored_draft_model(read_desktop_marker(marker_dir)),
+                shape=read_desktop_shape(marker_dir) or None,
             )
         except OSError as error:
             logger.error(
@@ -1840,6 +1842,7 @@ async def _move_session(bridge: DesktopSessionBridge, requested: str) -> MoveRec
         lambda: stored_draft_model(read_desktop_marker(marker_dir))
     )
     previous_purpose = await asyncio.to_thread(read_desktop_purpose, marker_dir)
+    previous_shape = await asyncio.to_thread(read_desktop_shape, marker_dir)
     previous_marker = await asyncio.to_thread(read_marker)
     try:
         await asyncio.to_thread(
@@ -1848,6 +1851,7 @@ async def _move_session(bridge: DesktopSessionBridge, requested: str) -> MoveRec
             directory,
             model=previous_model,
             purpose=previous_purpose or None,
+            shape=previous_shape or None,
         )
     except OSError as error:
         # THE FIRST MUTATION REFUSES WITH ITS REAL CAUSE, and there is nothing
@@ -11928,6 +11932,7 @@ class DesktopSessions:
         draft_id: str | None = None,
         purpose: str | None = None,
         temporary: bool = False,
+        shape: str | None = None,
     ) -> str:
         """Create a draft session's record, optionally materialising a warm draft.
 
@@ -12068,7 +12073,11 @@ class DesktopSessions:
                 marked = write_mark(self.root, session_id, True, by="desktop")
                 if not marked.ok:
                     raise TemporaryRefusal(marked.code, session_id)
-            write_desktop_marker(path, directory, model=model, purpose=purpose)
+            if shape is None:
+                # Keep the ordinary call and its bytes exactly as they were.
+                write_desktop_marker(path, directory, model=model, purpose=purpose)
+            else:
+                write_desktop_marker(path, directory, model=model, purpose=purpose, shape=shape)
 
         try:
             await run_interactive(self._executors, persist)

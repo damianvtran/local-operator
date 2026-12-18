@@ -6367,6 +6367,13 @@ async def _prepare(
 
     transcript_dir, agent_id, is_new = _transcript_dir_and_agent_id(agent, args, agent_registry)
 
+    # A Computer marker is a server-owned authority boundary. Reject a foreign
+    # origin or purpose before leasing, constructing tools, or applying either
+    # runtime preamble; the dedicated ASGI route applies the same check.
+    from local_operator.session.retention import validate_computer_session_dir
+
+    validate_computer_session_dir(transcript_dir)
+
     # Whether no conversation existed at this path before this call, read from
     # the frame that resolves the id — `_transcript_dir_and_agent_id`'s own
     # docstring says why recomputing it here answers "no" for every session.
