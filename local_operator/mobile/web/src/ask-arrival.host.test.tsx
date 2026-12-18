@@ -137,12 +137,14 @@ describe("AskArrivalHost under an open asks sheet", () => {
 	};
 
 	it("reports the cue's asks to the sheet and does not run the 8 s timer while it covers the banner", async () => {
+		/* FAKE TIMERS FIRST: the banner's 8 s timer is armed when the cue lands, so a clock
+		   installed after it would leave the real timer running and the pause untested. */
+		vi.useFakeTimers({ shouldAdvanceTime: true });
 		const { rerender } = await baseline();
 		const closeSheet = presence.registerOpenAskSheet("t");
 		await arrive(rerender.bind(null));
 		expect(presence.askSheetPresence.getState().arrived).toEqual(["a-3f07"]);
 		expect(presence.askSheetPresence.getState().sessionOf["a-3f07"]).toBe("s-71c4");
-		vi.useFakeTimers();
 		await act(async () => { vi.advanceTimersByTime(20_000); });
 		expect(screen.getByTestId("ask-arrival")).toBeTruthy();
 		/* Closed without having shown it: the banner is still owed, with a FRESH timer. */

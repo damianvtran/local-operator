@@ -73,7 +73,8 @@ describe("the stepper", () => {
 		const previous = screen.getByRole("button", { name: "Previous question" }) as HTMLButtonElement;
 		const next = screen.getByRole("button", { name: "Next question" }) as HTMLButtonElement;
 		expect(previous.disabled).toBe(true);
-		expect(next.className).toContain("size-11");
+		/* 44 CSS px, not `rem`: a rem-sized target doubles at 200 % text and crowds the header. */
+		expect(next.className).toContain("size-[44px]");
 		fireEvent.click(next);
 		expect(cardId()).toBe("a-2");
 		expect(position()).toBe("2 of 2");
@@ -143,6 +144,14 @@ describe("the stepper", () => {
 });
 
 describe("the Step | List toggle", () => {
+	it("marks the selected segment with more than a fill: an accent underline", async () => {
+		render(sheet());
+		await screen.findByTestId("ask-card");
+		expect(screen.getByRole("tab", { name: "Step" }).className).toContain("border-accent");
+		expect(screen.getByRole("tab", { name: "List" }).className).toContain("border-transparent");
+		expect(screen.getByRole("tab", { name: "Step" }).className).toContain("min-h-[44px]");
+	});
+
 	it("is a tablist: arrow keys move and select, the selected tab holds the tab stop", async () => {
 		render(sheet());
 		await screen.findByTestId("ask-card");
@@ -265,7 +274,10 @@ describe("after a send", () => {
 		/* The title says it, and the green strip's live region says it again. */
 		expect(screen.getAllByText("All caught up")).toHaveLength(2);
 		expect(onClose).not.toHaveBeenCalled();
-		await act(async () => { vi.advanceTimersByTime(2100); });
+		/* FOUR seconds: a page cannot tell a screen reader is running, and 2 s cuts its line off. */
+		await act(async () => { vi.advanceTimersByTime(3500); });
+		expect(onClose).not.toHaveBeenCalled();
+		await act(async () => { vi.advanceTimersByTime(700); });
 		expect(onClose).toHaveBeenCalledTimes(1);
 	});
 
@@ -312,7 +324,115 @@ describe("after a send", () => {
 		expect((screen.getByRole("tab", { name: "List" }) as HTMLButtonElement).disabled).toBe(true);
 		fireEvent.click(screen.getByRole("button", { name: "Next question" }));
 		expect(cardId()).toBe("a-1");
+		/* A touch swipe is held too. */
+		const area = screen.getByTestId("ask-card").parentElement as HTMLElement;
+		fireEvent.pointerDown(area, { pointerType: "touch", pointerId: 1, clientX: 200, clientY: 300 });
+		fireEvent.pointerUp(area, { pointerType: "touch", pointerId: 1, clientX: 80, clientY: 305 });
+		expect(cardId()).toBe("a-1");
 		await act(async () => { finish?.(); });
+	});
+
+	it("does not restart the caught-up countdown when the parent re-renders with a new close handler", async () => {
+		reads.mockResolvedValue({ asks: [ask("a-1")] });
+		const first = vi.fn();
+		const view = render(sheet(first));
+		await screen.findByTestId("ask-card");
+		type("yes");
+		send();
+		await screen.findByTestId("ask-sheet-after");
+		await act(async () => { vi.advanceTimersByTime(1300); });
+		const second = vi.fn();
+		await act(async () => { vi.advanceTimersByTime(3000); });
+		view.rerender(sheet(second));
+		await act(async () => { vi.advanceTimersByTime(1200); });
+		/* One countdown from the first render: it fires once, on the LATEST handler. */
+		expect(first).not.toHaveBeenCalled();
+		expect(second).toHaveBeenCalledTimes(1);
+	});
+
+	it("holds the caught-up close while a new ask's row has not been read yet", async () => {
+		reads.mockResolvedValue({ asks: [ask("a-1")] });
+		const onClose = vi.fn();
+		render(sheet(onClose));
+		await screen.findByTestId("ask-card");
+		type("yes");
+		send();
+		await screen.findByTestId("ask-sheet-after");
+		await act(async () => { vi.advanceTimersByTime(1300); });
+		/* A question arrives but the re-read is slower than the close delay. */
+		reads.mockImplementation(() => new Promise(() => {}));
+		act(() => noteAskArrivals([{ askId: "a-9", sessionId: "mine" }]));
+		await act(async () => { vi.advanceTimersByTime(6000); });
+		expect(onClose).not.toHaveBeenCalled();
+	});
+});
+
+describe("the panel does not resize under the open card", () => {
+	const panel = () => document.querySelector(".lo-sheet-panel") as HTMLElement;
+	/* The column's own pin (`--lo-vvh`), as the session screen publishes it; the panel's
+	   height is a share of it, which happy-dom resolves in the computed style. */
+	const height = () => `${getComputedStyle(panel()).minHeight}|${getComputedStyle(panel()).maxHeight}`;
+	beforeEach(() => document.documentElement.style.setProperty("--lo-vvh", "800px"));
+	afterEach(() => document.documentElement.style.removeProperty("--lo-vvh"));
+
+	it("keeps one fixed height across an arrival and the Sent hold", async () => {
+		render(sheet());
+		await screen.findByTestId("ask-card");
+		const fixed = height();
+		/* Unfixed, the panel is auto-height: a strip in the footer would grow it upward. */
+		const [floor, cap] = fixed.split("|");
+		expect(floor).toContain("800px");
+		expect(floor).toContain("0.74");
+		expect(cap).toBe(floor);
+		reads.mockResolvedValue({ asks: [ask("a-1"), ask("a-2"), ask("a-3")] });
+		act(() => noteAskArrivals([{ askId: "a-3", sessionId: "mine" }]));
+		await screen.findByTestId("ask-sheet-arrived");
+		expect(height()).toBe(fixed);
+		fireEvent.click(screen.getByRole("button", { name: "Show" }));
+		type("yes");
+		vi.useFakeTimers({ shouldAdvanceTime: true });
+		send();
+		await screen.findByTestId("ask-sheet-after");
+		expect(height()).toBe(fixed);
+	});
+
+	it("is not fixed for a lone question (nothing to step to)", async () => {
+		reads.mockResolvedValue({ asks: [ask("a-1")] });
+		render(sheet());
+		await screen.findByTestId("ask-card");
+		expect(height()).not.toContain("0.74");
+		expect(getComputedStyle(panel()).maxHeight).toContain("0.85");
+	});
+});
+
+describe("live regions exist before they have text", () => {
+	it("mounts the green line's and the arrivals strip's regions empty, then fills them", async () => {
+		render(sheet());
+		await screen.findByTestId("ask-card");
+		const after = screen.getByTestId("ask-sheet-after-live");
+		const arrived = screen.getByTestId("ask-sheet-arrived-live");
+		expect(after.getAttribute("role")).toBe("status");
+		expect(after.textContent).toBe("");
+		expect(arrived.textContent).toBe("");
+		act(() => noteAskArrivals([{ askId: "a-3", sessionId: "mine" }]));
+		await waitFor(() => expect(arrived.textContent).toBe("1 new question arrived"));
+		/* The same node, not a new one. */
+		expect(screen.getByTestId("ask-sheet-arrived-live")).toBe(arrived);
+	});
+});
+
+describe("a failed read in a later opening", () => {
+	it("shows the bare title and no card from the last opening", async () => {
+		const view = render(sheet());
+		await screen.findByTestId("ask-card");
+		expect(screen.getByText("2 questions waiting")).toBeTruthy();
+		view.rerender(<AsksSheet open={false} onClose={() => {}} currentSessionId="mine" />);
+		reads.mockRejectedValue(new Error("the ask index could not be read"));
+		view.rerender(sheet());
+		await screen.findByText("the ask index could not be read");
+		expect(screen.getByRole("dialog", { name: "Questions" })).toBeTruthy();
+		expect(screen.queryByTestId("ask-card")).toBeNull();
+		expect(screen.queryByText("2 questions waiting")).toBeNull();
 	});
 });
 

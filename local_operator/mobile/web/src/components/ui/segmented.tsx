@@ -81,8 +81,12 @@ export function Segmented<T extends string>({
 						onClick={() => onChange(option.value)}
 						onKeyDown={(event) => onKeyDown(event, index)}
 						className={cn(
-							"flex min-h-11 min-w-11 items-center justify-center px-3 text-body-sm",
-							selected ? "bg-accent-wash font-medium text-ink" : "text-ink-muted active:bg-surface",
+							"flex min-h-[44px] min-w-[44px] items-center justify-center border-b-2 px-[10px] text-body-sm",
+							/* The selection is a fill, a weight AND an accent underline: a fill alone
+							   was ~1.0:1 against the panel in the dark themes. */
+							selected
+								? "border-accent bg-accent-wash font-semibold text-ink"
+								: "border-transparent text-ink-muted active:bg-surface",
 							disabled && "opacity-60",
 						)}
 					>

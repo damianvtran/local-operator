@@ -49,7 +49,7 @@
  */
 
 import { contentDir } from "../lib/content-direction";
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { getAsks } from "../api";
 import { AskCard, askStateOf, askToneClass } from "./ask-card";
@@ -130,6 +130,8 @@ const RECEIPT_KEY = {
 /** The body's own padding (`p-3`), so "scroll to the card" lands the card where
     it sits at rest instead of flush against the sheet's header. */
 const BODY_PAD_PX = 12;
+/** The queue panel's height, as a share of the column (the sheet's own cap is 0.85). */
+const QUEUE_PANEL_FRACTION = 0.74;
 
 /** The start of an ask's first question, one line of it, for a collapsed row. */
 function questionStart(row: PendingAsk): string {
@@ -190,6 +192,10 @@ export function AsksSheet({
 	    close (the sheet stays mounted), so on a reopen the first passes draw the last
 	    opening's rows: nothing that states a count or pins an ask may trust them. */
 	const [readNow, setReadNow] = useState(false);
+	/** Whether a read has SUCCEEDED in this opening. `readNow` is also true after a
+	    failed read, and then the rows and the count are the last opening's: they are
+	    not shown over the error. */
+	const [readOk, setReadOk] = useState(false);
 
 	const [error, setError] = useState("");
 	const [nowMs, setNowMs] = useState(() => Date.now());
@@ -220,6 +226,7 @@ export function AsksSheet({
 		try {
 			const answer = await getAsks(signal);
 			setRows(Array.isArray(answer.asks) ? answer.asks : []);
+			setReadOk(true);
 			setError("");
 			/* The transcript's chips read the same list for the one state no live
 			   frame and no receipt can name (a withdrawn ask). */
@@ -258,6 +265,8 @@ export function AsksSheet({
 			setView("step");
 			setAfter(null);
 			setReadNow(false);
+			setReadOk(false);
+			setTall(false);
 			return;
 		}
 		if (!wasOpen.current) {
@@ -298,13 +307,12 @@ export function AsksSheet({
 
 	/* THIS CONVERSATION'S ROWS ONLY, before anything orders or counts them, so
 	   the title, the empty state and the list all describe the same set. */
-	const rows = useMemo(
-		() =>
-			crossConversation
-				? allRows
-				: allRows.filter((row) => String(row.session_id) === currentSessionId),
-		[allRows, currentSessionId, crossConversation],
-	);
+	const rows = useMemo(() => {
+		/* A read that FAILED in this opening leaves the last opening's rows behind: an
+		   error over a stale card and count is worse than the error alone. */
+		const held = readNow && !readOk ? [] : allRows;
+		return crossConversation ? held : held.filter((row) => String(row.session_id) === currentSessionId);
+	}, [allRows, currentSessionId, crossConversation, readNow, readOk]);
 
 	/* WHAT THE QUEUE WALKS: this conversation's rows, less the asks this sheet has
 	   itself just settled. The aggregate re-read after a settle is a round trip, and
@@ -358,6 +366,10 @@ export function AsksSheet({
 	const [focusAsk, setFocusAsk] = useState<string | null>(null);
 	const [closeFocus, setCloseFocus] = useState(0);
 	const wasOpen = useRef(false);
+	/** A FIXED-HEIGHT panel once the sheet is a queue (latched for the opening): the
+	    strip and the Sent hold change what the footer holds, and in an auto-height
+	    bottom-anchored panel that moves the open card. */
+	const [tall, setTall] = useState(false);
 	/** How many asks this opening has settled: the "done" in "1 of 2 done". */
 	const doneCount = useRef(0);
 	/** The row each settled ask had when it was settled, so the advance can place it
@@ -547,16 +559,13 @@ export function AsksSheet({
 	   are the last opening's, and "2 questions waiting" over asks answered since is
 	   the stale-title defect this title exists to avoid. "All caught up" is said
 	   only once the queue is KNOWN: while the read is in flight, or when it failed
-	   with nothing drawn, the bare noun stays. */
+	   (`readOk`), the bare noun stays. */
 	const heading = askSheetTitle(shownRows);
-	const queueKnown = readNow && (!error || shownRows.length > 0);
-	const title = !readNow
+	const title = !readOk
 		? messageRuntime.t("relay.asks.sheet.title_plain")
 		: heading.key === "waiting"
 			? messageRuntime.t("relay.asks.sheet.title_waiting", { count: heading.count })
-			: queueKnown
-				? messageRuntime.t("relay.asks.queue.caught_up")
-				: messageRuntime.t("relay.asks.sheet.title_plain");
+			: messageRuntime.t("relay.asks.queue.caught_up");
 
 	/* ---- the queue's walk after a settle ---- */
 
@@ -610,22 +619,6 @@ export function AsksSheet({
 		return () => clearTimeout(timer);
 	}, [after, open]);
 
-	/* "All caught up": the sheet closes itself `CAUGHT_UP_CLOSE_MS` later, unless the
-	   reader asked for less motion (then it stays, announced) or a question arrived
-	   meanwhile (then the line goes and the queue is shown). The close handler is
-	   read through a ref so a parent re-render does not restart the countdown. */
-	const waitingNow = waitingRows.length;
-	useEffect(() => {
-		if (after?.phase !== "done" || !open) return;
-		if (waitingNow > 0) {
-			setAfter(null);
-			return;
-		}
-		if (!closeAllowed) return;
-		const timer = setTimeout(() => onCloseRef.current(), CAUGHT_UP_CLOSE_MS);
-		return () => clearTimeout(timer);
-	}, [after, open, waitingNow, closeAllowed]);
-
 	/* "Sent" is only the word for a count of answers: once the sitting has declined
 	   or dismissed anything the line is the neutral "Done". */
 	const afterLine =
@@ -674,6 +667,30 @@ export function AsksSheet({
 		// The joined ids ARE the trigger; `load` is stable.
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [unknownNew]);
+
+	const holdClose = newIds.length > 0;
+	/* Latched when the sheet becomes a queue (two asks, a send under way, an arrival). */
+	useLayoutEffect(() => {
+		if (open && !tall && shownView === "step" && (shownRows.length >= 2 || after !== null || newIds.length > 0)) setTall(true);
+	}, [open, tall, shownView, shownRows.length, after, newIds.length]);
+	/* "All caught up": the sheet closes itself `CAUGHT_UP_CLOSE_MS` later, unless the
+	   reader asked for less motion (then it stays, announced) or a question arrived
+	   meanwhile (then the line goes and the queue is shown). A new ask whose row the
+	   re-read has not returned yet also holds the close: it would vanish unseen.
+	   FOUR SECONDS, not the app's two: a page cannot tell that a screen reader is
+	   running, and a close at 2 s cuts its announcement off and drops focus. The close handler is
+	   read through a ref so a parent re-render does not restart the countdown. */
+	const waitingNow = waitingRows.length;
+	useEffect(() => {
+		if (after?.phase !== "done" || !open) return;
+		if (waitingNow > 0) {
+			setAfter(null);
+			return;
+		}
+		if (!closeAllowed || holdClose) return;
+		const timer = setTimeout(() => onCloseRef.current(), CAUGHT_UP_CLOSE_MS);
+		return () => clearTimeout(timer);
+	}, [after, open, waitingNow, closeAllowed, holdClose]);
 
 	/** AFTER THE CARD SETTLED an ask (the card sent it; the sheet decides where the
 	    reader goes next). A WAITING ask is done: count it, then say so. An answer
@@ -790,7 +807,7 @@ export function AsksSheet({
 				disabled={off}
 				onClick={() => stepBy(delta)}
 				data-testid={delta < 0 ? "ask-step-prev" : "ask-step-next"}
-				className="flex size-11 shrink-0 items-center justify-center rounded-sm active:bg-surface"
+				className="flex size-[44px] shrink-0 items-center justify-center rounded-sm border border-control active:bg-surface disabled:opacity-50"
 			>
 				{/* The glyph points at where the ask lies: it mirrors in a right-to-left
 				    layout (`lo-directional`), where "next" is to the left. */}
@@ -845,14 +862,13 @@ export function AsksSheet({
 	const arrivedStrip =
 		newIds.length === 0 ? null : (
 			<div
-				role="status"
 				data-testid="ask-sheet-arrived"
-				className="order-first mb-2 flex items-center gap-x-2 rounded-md border border-info-border bg-info-wash ps-3 pe-1"
+				className="order-first mb-3 flex items-center gap-x-2 rounded-md border border-info-border bg-info-wash py-1 ps-3 pe-2"
 			>
 				<span aria-hidden className="text-meta text-info">
 					●
 				</span>
-				<span className="min-w-0 flex-1 py-2 text-start text-body-sm text-ink">{arrivedText}</span>
+				<span className="min-w-0 flex-1 py-1 text-start text-body-sm text-ink">{arrivedText}</span>
 				<button
 					type="button"
 					aria-label={messageRuntime.t("relay.asks.queue.show")}
@@ -860,7 +876,7 @@ export function AsksSheet({
 					disabled={settleBusy}
 					onClick={showNew}
 					data-testid="ask-sheet-arrived-show"
-					className="flex min-h-11 min-w-11 items-center justify-center rounded-sm border border-control bg-accent-wash px-3 text-body-sm font-medium text-ink disabled:opacity-60"
+					className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-sm border border-control bg-accent-wash px-4 text-body-sm font-medium text-ink disabled:opacity-60"
 				>
 					{messageRuntime.t("relay.asks.queue.show")}
 				</button>
@@ -945,14 +961,19 @@ export function AsksSheet({
 		);
 	};
 
-	const headerDetail =
-		afterLine !== null || (newIds.length > 0 && !stripInBar) || navVisible ? (
-			<div className="flex flex-col gap-2 px-3 pb-2">
+	/* THE LIVE REGIONS ARE MOUNTED BEFORE THEY HAVE TEXT, which is what makes a screen
+	   reader speak a change (the host banner does the same): this header wrapper is
+	   always drawn, and carries no padding of its own so an idle one is zero height. */
+	/* ALWAYS DRAWN while the sheet is open, so the live region for the green line exists
+	   before it has text (a region that mounts filled is not announced). Spacing is on
+	   the children, not a `gap`, so an empty region adds no height. */
+	const headerDetail = (
+			<div className="flex flex-col">
+				<div role="status" data-testid="ask-sheet-after-live" className="empty:hidden">
 				{afterLine === null ? null : (
 					<div
-						role="status"
 						data-testid="ask-sheet-after"
-						className="flex items-center gap-x-2 rounded-md border border-success-border bg-success-wash px-3 py-2"
+						className="mx-3 mb-2 flex items-center gap-x-2 rounded-md border border-success-border bg-success-wash px-3 py-2"
 					>
 						<span aria-hidden className="text-body-sm font-medium text-success">
 							✓
@@ -965,12 +986,10 @@ export function AsksSheet({
 						) : null}
 					</div>
 				)}
-				{stripInBar ? null : (
-					<div className="flex flex-col empty:hidden">{arrivedStrip}</div>
-				)}
+				</div>
+				{stripInBar ? null : <div className="px-3 pt-0 empty:hidden">{arrivedStrip}</div>}
 				{navVisible ? (
-					/* WRAPS at large text: the stepper and the toggle cannot share a line at 200 %. */
-					<div className="flex flex-wrap items-center gap-x-1">
+					<div className="flex items-center gap-x-[4px] px-3 pb-2">
 						{showStepper ? (
 							<>
 								{arrow(-1)}
@@ -981,7 +1000,7 @@ export function AsksSheet({
 										total: String(stepper.total),
 									})}
 									data-testid="ask-sheet-position"
-									className="min-w-0 shrink text-center text-body font-medium text-ink"
+									className="shrink-0 px-[4px] text-center text-body font-medium text-ink"
 								>
 									{positionText}
 								</span>
@@ -1009,7 +1028,7 @@ export function AsksSheet({
 					</div>
 				) : null}
 			</div>
-		) : undefined;
+	);
 
 	return (
 		<Sheet
@@ -1019,6 +1038,9 @@ export function AsksSheet({
 			scrollerRef={scroller}
 			closeFocusSignal={closeFocus}
 			headerDetail={headerDetail}
+			/* A QUEUE'S PANEL DOES NOT RESIZE: the card keeps its place when a strip rides in
+			   or the Sent hold swaps the footer. */
+			fixedHeight={tall ? QUEUE_PANEL_FRACTION : undefined}
 			/* THE ANSWERING CONTROLS ARE PINNED, outside the scroller: content may
 			   scroll, the control that answers the card may not. The bar is empty (and
 			   collapsed) unless the open ask has something to answer with.
@@ -1045,6 +1067,11 @@ export function AsksSheet({
 				aria-labelledby={navVisible && showToggle ? tabId(shownView) : undefined}
 				className="flex flex-col gap-3 p-3"
 			>
+				{/* The arrivals strip's announcement: mounted empty, filled when a question
+				    arrives. The strip itself is the visible half. */}
+				<div role="status" className="sr-only" data-testid="ask-sheet-arrived-live">
+					{newIds.length > 0 ? arrivedText : ""}
+				</div>
 				{error ? (
 					<div className="flex flex-col items-start gap-2">
 						<p className="text-start text-body-sm text-danger">{error}</p>

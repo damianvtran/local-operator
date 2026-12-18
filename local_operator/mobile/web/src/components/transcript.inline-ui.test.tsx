@@ -440,7 +440,7 @@ describe("live session inline UI negotiation", () => {
 			await act(async () => { fireEvent.click(button("1 question waiting")); });
 			/* The title is the bare noun until this opening's read lands; this fixture's aggregate
 			   is empty, so it then says the queue is caught up. */
-			expect(screen.getByRole("dialog", { name: /^(Questions|All caught up)$/ })).toBeTruthy();
+			expect(screen.getByRole("dialog", { name: "All caught up" })).toBeTruthy();
 			expect(commands()).toEqual([]);
 		}
 	});

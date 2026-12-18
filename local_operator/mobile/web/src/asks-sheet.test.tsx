@@ -572,7 +572,7 @@ describe("AsksSheet", () => {
 		await waitFor(() => expect(screen.getByText("1 question waiting")).toBeTruthy());
 	});
 
-	it("titles a lapsed-only queue 'Questions' (caught up), never a count (ask revamp: timed-out asks do not count)", async () => {
+	it("titles a lapsed-only queue 'All caught up', never a count (ask revamp: timed-out asks do not count)", async () => {
 		/* Design round 1, D1 and the 2026-12-17 ruling: "1 question waiting" above a
 		   card reading Lapsed stated a live decision one element above the card that
 		   says there is none, and a timed-out ask is not waiting on anyone. */

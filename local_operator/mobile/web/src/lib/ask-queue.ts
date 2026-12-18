@@ -15,8 +15,10 @@ import { type AskOrderFacts, advanceAfterSettle, waitingAsks } from "./asks";
 export const SENT_HOLD_MS = 1200;
 /** How long the "Next: a-xxxx" line stays once the sheet has moved on. */
 export const NEXT_LINE_MS = 4000;
-/** How long "All caught up" stands before the sheet closes itself. */
-export const CAUGHT_UP_CLOSE_MS = 2000;
+/** How long "All caught up" stands before the sheet closes itself. The app's is 2 s
+ *  with a screen-reader exception; a page cannot detect a screen reader, so the
+ *  stand is long enough for one to finish the line. */
+export const CAUGHT_UP_CLOSE_MS = 4000;
 
 /** Step walks the waiting asks one at a time; List draws every ask as a row. */
 export type QueueView = "step" | "list";

@@ -22,6 +22,7 @@ import {
 	SHEET_READING_MIN_FRACTION,
 	columnBox,
 	columnCap,
+	columnHeight,
 	columnFloor,
 } from "../../lib/column";
 
@@ -38,6 +39,7 @@ export function Sheet({
 	footer,
 	scrollerRef,
 	closeFocusSignal,
+	fixedHeight,
 }: {
 	open: boolean;
 	onClose: () => void;
@@ -72,6 +74,9 @@ export function Sheet({
 	    just left (the asks sheet's last answer), so the reader's place is not
 	    dropped on the page behind. 0/undefined does nothing. */
 	closeFocusSignal?: number;
+	/** A fraction of the column: the panel is that tall whatever it holds (still under
+	    the 0.85 cap), so what changes inside it never moves what sits above. */
+	fixedHeight?: number;
 	children: ReactNode;
 	returnFocusRef?: RefObject<HTMLElement | null>;
 	/** Where focus lands when the sheet opens. Defaults to the ✕; the slash
@@ -213,7 +218,7 @@ export function Sheet({
 				   tall — 85dvh of an 844px layout viewport — so 237px of it sat above
 				   the top of the screen with the ✕ in that lost part. 0.85 is the
 				   fraction it always was; only the unit changes. */
-				style={{ ...columnCap(0.85), transform: dragY ? `translateY(${dragY}px)` : undefined, transition: drag.current ? "none" : "transform 180ms var(--ease-out-quart)" }}
+				style={{ ...columnCap(0.85), ...(fixedHeight === undefined ? {} : columnHeight(fixedHeight)), transform: dragY ? `translateY(${dragY}px)` : undefined, transition: drag.current ? "none" : "transform 180ms var(--ease-out-quart)" }}
 			>
 				<div {...dragHandlers} className="shrink-0 touch-none py-2"><div aria-hidden className="lo-grabber mx-auto h-1 w-9 rounded-full" /></div>
 				{title ? (
