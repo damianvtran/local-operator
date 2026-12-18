@@ -8,7 +8,13 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
-from local_operator.session.inline_ui_text import terminal_inline_ui
+from local_operator.session.inline_ui_text import (
+    INLINE_UI_PROVIDER_LOGIN_V1,
+    INLINE_UI_V1,
+    _decode,
+    project_inline_ui,
+    terminal_inline_ui,
+)
 from local_operator.tui.widgets.assistant import AssistantBlock, _markdown, flatten
 from scripts.visual_capture import save_capture, svg_text_runs_by_row
 
@@ -125,6 +131,142 @@ def test_wide_layout_and_percent_keep_exact_data_at_60_columns() -> None:
 def test_invalid_fences_are_hidden_with_prose_retained(fence) -> None:
     visible = terminal_inline_ui(f"Before.\n{fence}\nAfter.", streaming=False)
     assert visible == "Before.\n\nAfter."
+
+
+def _provider_payload(kind: object = "mcp_plugin", provider_id: object = "notion") -> dict:
+    return {"type": "provider-login", "target": {"kind": kind, "id": provider_id}}
+
+
+def _payload_fence(payload: object) -> str:
+    return "```lop-ui\n" + json.dumps(payload) + "\n```"
+
+
+@pytest.mark.parametrize(
+    ("kind", "guidance"),
+    [
+        ("model_provider", "Open Settings → Models to log in."),
+        ("mcp_plugin", "Open Settings → Integrations to log in."),
+    ],
+)
+def test_provider_login_decoder_has_a_closed_titleless_schema(kind, guidance) -> None:
+    payload = _provider_payload(kind)
+    assert _decode(json.dumps(payload)) == {"payload": payload, "terminal": guidance}
+
+
+def test_provider_login_decoder_accepts_a_64_unit_id() -> None:
+    payload = _provider_payload(provider_id="a" * 61 + "0_-")
+    decoded = _decode(json.dumps(payload))
+    assert decoded is not None
+    assert decoded["payload"] == payload
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        [],
+        {"type": "provider-login"},
+        {**_provider_payload(), "title": "Notion"},
+        {**_provider_payload(), "credentials": {"token": "secret"}},
+        {"type": "provider-login", "target": []},
+        {"type": "provider-login", "target": {"kind": "mcp_plugin"}},
+        {
+            "type": "provider-login",
+            "target": {"kind": "mcp_plugin", "id": "notion", "name": "Notion"},
+        },
+        {
+            "type": "provider-login",
+            "target": {"kind": "mcp_plugin", "id": "notion", "scopes": ["read"]},
+        },
+        _provider_payload("unknown"),
+        _provider_payload(kind=["mcp_plugin"]),
+        _provider_payload(provider_id=""),
+        _provider_payload(provider_id=" notion"),
+        _provider_payload(provider_id="notion "),
+        _provider_payload(provider_id="a" * 65),
+        _provider_payload(provider_id="Notion"),
+        _provider_payload(provider_id="_notion"),
+        _provider_payload(provider_id="https://example.test"),
+        _provider_payload(provider_id=["notion"]),
+    ],
+)
+def test_invalid_provider_login_payloads_are_hidden_without_fallback(payload) -> None:
+    encoded = json.dumps(payload)
+    assert _decode(encoded) is None
+    projected = project_inline_ui(
+        f"Before.\n{_payload_fence(payload)}\nAfter.",
+        streaming=False,
+        source_version=1,
+        capabilities=frozenset({INLINE_UI_V1, INLINE_UI_PROVIDER_LOGIN_V1}),
+    )
+    assert projected == {"text": "Before.\n\nAfter."}
+
+
+@pytest.mark.parametrize(
+    ("kind", "guidance"),
+    [
+        ("model_provider", "Open Settings → Models to log in."),
+        ("mcp_plugin", "Open Settings → Integrations to log in."),
+    ],
+)
+def test_provider_login_projection_always_supplies_generated_guidance(kind, guidance) -> None:
+    payload = _provider_payload(kind)
+    source = _payload_fence(payload)
+    capability_sets = (
+        frozenset(),
+        frozenset({INLINE_UI_V1}),
+        frozenset({INLINE_UI_PROVIDER_LOGIN_V1}),
+        frozenset({INLINE_UI_V1, INLINE_UI_PROVIDER_LOGIN_V1}),
+    )
+    projections = [
+        project_inline_ui(source, streaming=False, source_version=1, capabilities=capabilities)
+        for capabilities in capability_sets
+    ]
+    # No model-written Settings prose is needed, and the model-supplied ID never
+    # becomes trusted fallback copy.
+    assert [projection["text"] for projection in projections] == [guidance + "\n"] * 4
+    assert all("notion" not in projection["text"] for projection in projections)
+    assert all("inline_ui" not in projection for projection in projections[:2])
+    for projection in projections[2:]:
+        assert projection["inline_ui"] == {
+            "version": 1,
+            "widgets": [{"offset": 0, "payload": payload}],
+        }
+
+
+def test_provider_guidance_is_counted_before_a_following_sibling_offset() -> None:
+    lead = "Before 📈\n\n"
+    provider = _provider_payload()
+    sibling = {"type": "bar", "title": "Sibling", "data": [["A", 1]]}
+    source = (
+        f"{lead}{_payload_fence(provider)}\n"
+        f"Between 📈.\n\n{_payload_fence(sibling)}\nAfter."
+    )
+
+    def project(capabilities: frozenset[str]):
+        return project_inline_ui(
+            source, streaming=False, source_version=1, capabilities=capabilities
+        )
+
+    base = project(frozenset())
+    old = project(frozenset({INLINE_UI_V1}))
+    capable = project(frozenset({INLINE_UI_V1, INLINE_UI_PROVIDER_LOGIN_V1}))
+    assert base["text"] == old["text"] == capable["text"]
+    assert "inline_ui" not in base
+
+    def offset(projection, kind: str) -> int:
+        return next(
+            placement["offset"]
+            for placement in projection["inline_ui"]["widgets"]
+            if placement["payload"]["type"] == kind
+        )
+
+    guidance = "Open Settings → Integrations to log in."
+    expected_sibling_offset = len(
+        (lead + guidance + "\nBetween 📈.\n\n").encode("utf-16-le")
+    ) // 2
+    assert offset(old, "bar") == offset(capable, "bar") == expected_sibling_offset
+    assert offset(capable, "provider-login") == len(lead.encode("utf-16-le")) // 2
 
 
 @pytest.mark.parametrize(
