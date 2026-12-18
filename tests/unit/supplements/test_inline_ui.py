@@ -179,6 +179,4 @@ def test_computer_guide_documents_quick_lookup_and_inline_setup_card() -> None:
     assert "alt+space" in body
     assert "ctrl+space" in body
     assert '"type":"computer_setup"' in body
-    assert "Settings → Keyboard shortcuts → Local Operator Computer" in " ".join(
-        body.split()
-    )
+    assert "Settings → Keyboard shortcuts → Local Operator Computer" in " ".join(body.split())
