@@ -517,3 +517,27 @@ def test_an_unreadable_ask_index_is_not_read_as_every_ask_withdrawn(
     monkeypatch.setattr(worker_module.ask_store, "index_asks", real)
     _tick(harness)
     assert len(harness.plane.calls) == 1, "and not dropped either"
+
+
+def test_an_unreadable_index_entry_for_one_tick_does_not_withdraw_a_held_ask(
+    tmp_path: Path,
+) -> None:
+    """The real failure ``index_asks`` reports: an entry that cannot be parsed is
+    absent from its rows, and only ``unreadable=`` says so. Reading that as
+    "the ask is gone" resolved the held push as moot (ledger ``s``, never sent)."""
+    harness = Harness(tmp_path, attended=True)
+    asks = Asks(harness)
+    asks.raise_ask("s-torn", "a-3f07")
+    harness.worker.tick()
+    assert harness.worker.pending() == 1, "held while the desktop is attended"
+
+    entry = ask_store.entry_path(harness.root, "s-torn")
+    good = entry.read_bytes()
+    entry.write_bytes(b"{not json")  # a torn write, seen for one pass
+    _tick(harness)
+    entry.write_bytes(good)
+
+    harness.presence.attended = False
+    _tick(harness)
+    assert len(_ask_calls(harness)) == 1, "the ask still pushes once the desk lapses"
+    assert _ledger(harness)["s-torn/a-3f07"][0] == ASK_PUSHED

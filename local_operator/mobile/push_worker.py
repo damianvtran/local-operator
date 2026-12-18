@@ -1110,10 +1110,22 @@ class PushWorker:
         Team Bridge requests and cross-session relay rows are not conversation
         asks of this session (their own owners notify), so they are left out.
         """
+        # ``unreadable=set()`` is what makes a failed read OBSERVABLE: without it
+        # ``index_asks`` swallows a directory or entry that cannot be read and
+        # answers as if it were empty, which this worker would then take for
+        # "every ask was withdrawn" and resolve held pushes as moot.
+        unreadable: set[str] = set()
         try:
-            rows = ask_store.index_asks(self.config_dir)
+            rows = ask_store.index_asks(self.config_dir, unreadable=unreadable)
         except OSError as exc:
             logger.warning("push worker could not read the ask index: %s", exc)
+            return None
+        if unreadable:
+            logger.warning(
+                "push worker could not read %d ask index entr%s; holding ask pushes this pass",
+                len(unreadable),
+                "y" if len(unreadable) == 1 else "ies",
+            )
             return None
         open_asks: dict[str, dict[str, Any]] = {}
         for row in rows:
