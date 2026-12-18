@@ -8307,6 +8307,11 @@ class Session:
         #: remaining same-batch phantom fires — and so the next occurrence,
         #: one interval later, matches neither set and delivers normally.
         self._resume_catchup_phantoms: set[str] = set()
+        #: Occurrence keys whose NEW skip delta already rode a catch-up note or
+        #: one follow-up delivery.  Keyed by occurrence + pre-fire due, not just
+        #: id, so a repeated phantom is deduplicated without swallowing the row's
+        #: next real occurrence.
+        self._resume_catchup_delta_reports: set[tuple[str, int, int]] = set()
         self._load_wake_schedules()
         # Rebuild this session's wake-index entry from the transcript on EVERY
         # open. The index (``local_operator.wakes.store``) is a derived file
@@ -50362,7 +50367,33 @@ class Session:
         3, M1). Once every phantom has fired the hook is a plain passthrough,
         and the row's NEXT occurrence delivers normally (review round 2, R7).
         """
+        report_key = (due.schedule.id, due.occurrence, due.schedule.next_due_at)
+        skipped_occurrences = max(0, getattr(due, "skipped_occurrences", 0) or 0)
+        delta_reports = getattr(self, "_resume_catchup_delta_reports", None)
+        if delta_reports is None:
+            # Partial cell hosts bind this method without running __init__.
+            delta_reports = self._resume_catchup_delta_reports = set()
+        if skipped_occurrences and report_key in delta_reports:
+            return
         if due.schedule.id in self._resume_catchup_phantoms:
+            if skipped_occurrences:
+                delta_reports.add(report_key)
+                if not self._resume_catchup_sent and self._resume_catchup_text is not None:
+                    # The aggregate is still mutable: add ONLY the post-load
+                    # delta once, using the existing note bytes.  This also
+                    # covers a pre-grace fire whose take returns None; the note
+                    # remains in the pending text for the later grace delivery.
+                    note = self._missed_delivery_note(due)
+                    if note:
+                        self._resume_catchup_text = f"{note}\n\n{self._resume_catchup_text}"
+                else:
+                    # The old aggregate already went out and cannot be edited.
+                    # One normal delivery carries just the new delta; the key
+                    # above makes a repeated phantom a no-op, never old-count
+                    # repetition or a second report.
+                    self._resume_catchup_phantoms.discard(due.schedule.id)
+                    await self._deliver_wake(due)
+                    return
             # The fire is folded into the catch-up text, so it never gets its
             # own delivery — pump already advanced the schedule. If no other
             # trigger has delivered the catch-up yet, deliver it HERE, on the
@@ -53311,9 +53342,14 @@ class Session:
         catch-up it would double-report against has by then been delivered."""
         now_ms = int(time.time() * 1000)
         schedule = due.schedule
-        occurrences = self._missed_wake_occurrences.get(schedule.id, 0)
-        if occurrences and now_ms >= self._resume_grace_ends_ms:
-            occurrences = 0  # already aggregated into the catch-up prompt
+        # A live delta is ADDITIONAL to the load snapshot, so it takes
+        # precedence over (rather than being added to) the old aggregate count.
+        # getattr keeps older duck-typed DueWake cells compatible.
+        occurrences = max(0, getattr(due, "skipped_occurrences", 0) or 0)
+        if not occurrences:
+            occurrences = self._missed_wake_occurrences.get(schedule.id, 0)
+            if occurrences and now_ms >= self._resume_grace_ends_ms:
+                occurrences = 0  # already aggregated into the catch-up prompt
         if not occurrences:
             # Live-skip detection needs the PRE-fire due time; post-fire it
             # has advanced, so only the resume-time snapshot can say a

@@ -991,11 +991,18 @@ class WakeScheduler:
         # the session aggregates them into ONE catch-up delivery instead of
         # letting each overdue wake fire its own turn seconds apart.
         self._missed: list[MissedWakeOccurrence] = []
-        #: id -> ORIGINAL due time of each row :meth:`load` pulled forward. The
-        #: row is re-armed to now + grace to fire with the catch-up, but its
-        #: advance must start from its own due time (see :meth:`pump`), or a
-        #: recurring row would re-phase to the early fire and drift.
-        self._pulled_from: dict[str, int] = {}
+        #: id -> ORIGINAL due time of every row :meth:`load` adopted overdue or
+        #: pulled forward.  The grace re-arm is only a delivery signal; recurrence
+        #: must advance from this anchor or every late load re-phases the row.
+        self._cadence_anchors: dict[str, int] = {}
+        #: ONLY future rows pulled into a supervisor's catch-up.  Keeping this
+        #: separate from the universal anchors is what prevents an ordinary
+        #: overdue load from being folded into a catch-up or delivered twice.
+        self._early_pulled: set[str] = set()
+        #: id -> UNCLAMPED due_while_down count already reported by load's
+        #: catch-up snapshot.  Pump emits only the nonnegative delta from this
+        #: baseline, so old skips are never reported a second time.
+        self._load_reported_skips: dict[str, int] = {}
 
     @property
     def schedules(self) -> tuple[WakeSchedule, ...]:
@@ -1136,7 +1143,7 @@ class WakeScheduler:
         catch-up too (``early`` set), so the boot already paid for delivers them
         instead of a second cold boot minutes later. Each keeps its own id and
         original due time in the delivered text, fires exactly once, and — if
-        recurring — advances from its OWN due time (``_pulled_from``), so its
+        recurring — advances from its OWN due time (``_cadence_anchors``), so its
         cadence does not drift. Operator-set (cli/desktop/tui), ``notify`` and
         internal/hidden rows are never pulled: a person's reminder, or one that
         pings the desktop, is promised at its time, and internal timers are
@@ -1146,10 +1153,12 @@ class WakeScheduler:
         missed: list[MissedWakeOccurrence] = []
         overdue_ids: set[str] = set()
         #: id -> (original due, pre-re-arm row) of every overdue row: the
-        #: pull-forward trigger set and, in a pull-forward boot, each row's
-        #: cadence anchor (see below).
+        #: pull-forward trigger set and the rows eligible for its catch-up fold.
+        #: Cadence anchors are tracked separately for every adopted row.
         overdue: dict[str, tuple[int, WakeSchedule]] = {}
-        self._pulled_from = {}
+        self._cadence_anchors = {}
+        self._early_pulled = set()
+        self._load_reported_skips = {}
         for schedule in schedules:
             # Persisted rows are untrusted input: a hand-edited or truncated
             # transcript can carry values the field constraints reject, and
@@ -1161,16 +1170,24 @@ class WakeScheduler:
                 continue
             copy = validated.model_copy(deep=True)
             if copy.next_due_at <= now:
+                original_due = copy.next_due_at
+                reported = due_while_down(copy, now)
+                # Every overdue row keeps its original cadence, not only rows in
+                # a supervisor pull.  The baseline is unclamped like the `due`
+                # count the session aggregates, including for hidden rows (whose
+                # live delta is suppressed later).
+                self._cadence_anchors[copy.id] = original_due
+                self._load_reported_skips[copy.id] = reported
                 skipped = missed_occurrences(copy, now)
                 if skipped:
                     missed.append(
                         {
                             "schedule": copy.model_copy(deep=True),
                             "occurrences": skipped,
-                            "due": due_while_down(copy, now),
+                            "due": reported,
                         }
                     )
-                overdue[copy.id] = (copy.next_due_at, copy.model_copy(deep=True))
+                overdue[copy.id] = (original_due, copy.model_copy(deep=True))
                 copy = copy.model_copy(update={"next_due_at": now + LOAD_GRACE_MS})
                 overdue_ids.add(copy.id)
             adopted.append(copy)
@@ -1200,14 +1217,16 @@ class WakeScheduler:
                             "early": True,
                         }
                     )
-                    self._pulled_from[row.id] = row.next_due_at
+                    self._early_pulled.add(row.id)
+                    self._cadence_anchors[row.id] = row.next_due_at
                     adopted[index] = row.model_copy(update={"next_due_at": now + LOAD_GRACE_MS})
-            pulled_any = bool(self._pulled_from)
+            pulled_any = bool(self._early_pulled)
             folded = {entry["schedule"].id for entry in missed}
-            for wake_id, (due, row) in overdue.items():
+            for wake_id, (_due, row) in overdue.items():
                 if not _visible(row):
                     # Internal/hidden timers are mechanisms other code times
-                    # against: neither folded nor re-phased.
+                    # against: never folded or pulled early.  Their universal
+                    # original-due anchor still prevents cadence drift.
                     continue
                 if pulled_any and wake_id not in folded:
                     # ONE TURN: an overdue visible row that skipped nothing (a
@@ -1217,14 +1236,8 @@ class WakeScheduler:
                     # due strictly before now but this occurrence), which the
                     # catch-up renders as a cold-boot delivery.
                     missed.append({"schedule": row, "occurrences": 0, "due": 0})
-                # CADENCE ANCHOR for the overdue rows too, in every supervisor-
-                # started boot (round 1, Q1). The re-arm to now + grace phased a
-                # recurring row to LOAD time (next due = due + every + the boot
-                # latency, ~12 s more drift per cold boot; pre-existing on main).
-                # The supervisor delivered it punctually, so it advances from its
-                # own due time, like the rows pulled with it. Ordinary resumes
-                # keep the long-standing load-time phase: out of this scope.
-                self._pulled_from[wake_id] = due
+                # The original-due anchor was recorded for this row above,
+                # independently of whether this supervisor boot folds it.
         adopted.sort(key=lambda s: s.created_at)
         self._schedules = adopted
         # A RELOADED SNAPSHOT CARRIES NO HOLD, by construction: pending is a
@@ -1351,22 +1364,31 @@ class WakeScheduler:
                     planned_total: int | None = 1
                 else:
                     planned_total = schedule.limit
-                anchor = self._pulled_from.pop(schedule.id, None)
-                if anchor is not None:
-                    # A row pulled forward fires early, so it advances as the
-                    # on-time fire it stands in for: from its own due time, as
-                    # if fired at that instant (one-shots retire either way).
-                    advanced = advance_wake_schedule(
-                        schedule.model_copy(update={"next_due_at": anchor}), max(now, anchor)
+                anchor = self._cadence_anchors.pop(schedule.id, None)
+                load_reported = self._load_reported_skips.pop(schedule.id, 0)
+                recurrence = (
+                    schedule.model_copy(update={"next_due_at": anchor})
+                    if anchor is not None
+                    else schedule
+                )
+                # An early pull advances as the on-time fire it stands in for;
+                # an overdue load advances from the same original anchor.  Use
+                # these exact values for skip accounting as for recurrence.
+                advance_now = max(now, anchor) if anchor is not None else now
+                advanced = advance_wake_schedule(recurrence, advance_now)
+                skipped = 0
+                if schedule.every_ms is not None and _visible(schedule):
+                    skipped = max(
+                        due_while_down(recurrence, advance_now) - load_reported,
+                        0,
                     )
-                else:
-                    advanced = advance_wake_schedule(schedule, now)
                 final = "retired" in advanced
                 due_wake = DueWake(
                     schedule=schedule,
                     occurrence=occurrence,
                     planned_total=planned_total,
                     final=final,
+                    skipped_occurrences=skipped,
                 )
                 try:
                     await self._maybe_await(self._deliver(due_wake))
