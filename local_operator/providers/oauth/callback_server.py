@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import functools
+import hmac
 import inspect
 import json
 import logging
@@ -847,8 +848,19 @@ class OAuthCallbackFlow(ABC):
         #: a superseded login is not an error the user did anything about.
         self._cancelled: asyncio.Future[str] | None = None
         self._sent_state: str | None = None
+        self._launch_csrf_token: str | None = None
 
     # -- subclass hooks ----------------------------------------------------
+
+    def launch_disclosure_html(self, csrf_token: str) -> bytes | None:
+        """Optional pre-consent disclosure HTML served at ``GET /launch``.
+
+        Returning ``None`` (default) preserves the immediate ``302`` redirect to
+        the provider authorization URL. Returning UTF-8 HTML serves a prominent
+        disclosure page that requires explicit ``POST /launch/confirm`` with the
+        per-flow ``csrf_token`` before redirecting (``303``) to the IdP.
+        """
+        return None
 
     @abstractmethod
     async def generate_auth_url(self, state: str, redirect_uri: str) -> str:
@@ -1078,10 +1090,47 @@ class OAuthCallbackFlow(ABC):
                 pass
             self._server = None
 
+    async def _read_form_body(
+        self,
+        raw_headers: bytes,
+        reader: asyncio.StreamReader,
+        *,
+        max_bytes: int = 16_384,
+    ) -> dict[str, list[str]] | None:
+        """Read a bounded ``application/x-www-form-urlencoded`` POST body."""
+        content_length = 0
+        for line in raw_headers.split(b"\r\n")[1:]:
+            if b":" not in line:
+                continue
+            name, value = line.split(b":", 1)
+            if name.strip().lower() == b"content-length":
+                try:
+                    content_length = int(value.strip())
+                except ValueError:
+                    return None
+                break
+        if content_length < 0 or content_length > max_bytes:
+            return None
+        if content_length == 0:
+            return {}
+        try:
+            body = await asyncio.wait_for(reader.readexactly(content_length), timeout=10.0)
+        except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError):
+            return None
+        return urllib.parse.parse_qs(body.decode("utf-8", "replace"), keep_blank_values=False)
+
+    def _valid_launch_csrf(self, form: dict[str, list[str]] | None) -> bool:
+        if form is None or not self._launch_csrf_token:
+            return False
+        submitted = (form.get("csrf_token") or [""])[0]
+        if not submitted:
+            return False
+        return hmac.compare_digest(submitted, self._launch_csrf_token)
+
     async def _handle_connection(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
-        """Minimal HTTP/1.1 request parsing — just enough for GET redirects."""
+        """Minimal HTTP/1.1 request parsing for loopback OAuth routes."""
         try:
             raw = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10.0)
         except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError):
@@ -1237,14 +1286,52 @@ class OAuthCallbackFlow(ABC):
                 closable=False,
             )
             await self._respond(writer, 200, body)
+        elif path == "/cancel" and method == "POST":
+            form = await self._read_form_body(raw, reader)
+            if not self._valid_launch_csrf(form):
+                body = self._page(
+                    "Invalid request",
+                    "This cancellation request could not be verified. Close this tab or "
+                    "restart sign-in from Local Operator.",
+                    tone="danger",
+                    show_provider=False,
+                )
+                await self._respond(writer, 403, body)
+            else:
+                self._finish_cancelled("Sign-in cancelled from the disclosure page.")
+                body = self._page(
+                    "Sign-in cancelled",
+                    "You cancelled sign-in before connecting your account. Nothing was "
+                    "connected. You may close this window.",
+                    closable=True,
+                )
+                await self._respond(writer, 200, body)
         elif path == "/launch" and method == "GET":
             if self._pending_auth_url:
-                await self._respond(
-                    writer,
-                    302,
-                    b"",
-                    extra_headers=[("Location", self._pending_auth_url)],
-                )
+                if self._launch_csrf_token is None:
+                    self._launch_csrf_token = secrets.token_urlsafe(32)
+                disclosure = self.launch_disclosure_html(self._launch_csrf_token)
+                if disclosure is not None:
+                    await self._respond(
+                        writer,
+                        200,
+                        disclosure,
+                        extra_headers=[
+                            ("X-Frame-Options", "DENY"),
+                            (
+                                "Content-Security-Policy",
+                                "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+                            ),
+                            ("Referrer-Policy", "no-referrer"),
+                        ],
+                    )
+                else:
+                    await self._respond(
+                        writer,
+                        302,
+                        b"",
+                        extra_headers=[("Location", self._pending_auth_url)],
+                    )
             else:
                 body = self._page(
                     "No login in progress",
@@ -1254,6 +1341,35 @@ class OAuthCallbackFlow(ABC):
                     show_provider=False,
                 )
                 await self._respond(writer, 404, body)
+        elif path == "/launch/confirm":
+            if method != "POST":
+                body = self._page(
+                    "Method not allowed",
+                    "Confirm sign-in from the Local Operator disclosure page.",
+                    tone="danger",
+                    closable=False,
+                    show_provider=False,
+                )
+                await self._respond(writer, 405, body, extra_headers=[("Allow", "POST")])
+            else:
+                form = await self._read_form_body(raw, reader)
+                if not self._valid_launch_csrf(form) or not self._pending_auth_url:
+                    body = self._page(
+                        "Invalid confirmation",
+                        "This sign-in confirmation could not be verified or has expired. "
+                        "Start the login again from Local Operator.",
+                        tone="danger",
+                        closable=False,
+                        show_provider=False,
+                    )
+                    await self._respond(writer, 403, body)
+                else:
+                    await self._respond(
+                        writer,
+                        303,
+                        b"",
+                        extra_headers=[("Location", self._pending_auth_url)],
+                    )
         else:
             # Browsers ask for /favicon.ico off their own bat; a neutral 404
             # keeps a speculative fetch from being mistaken for the redirect.
@@ -1311,7 +1427,14 @@ class OAuthCallbackFlow(ABC):
         body: bytes,
         extra_headers: list[tuple[str, str]] | None = None,
     ) -> None:
-        reason = {200: "OK", 302: "Found", 404: "Not Found"}.get(status, "OK")
+        reason = {
+            200: "OK",
+            302: "Found",
+            303: "See Other",
+            403: "Forbidden",
+            404: "Not Found",
+            405: "Method Not Allowed",
+        }.get(status, "OK")
         lines = [
             f"HTTP/1.1 {status} {reason}",
             f"Content-Length: {len(body)}",
@@ -1428,6 +1551,7 @@ class OAuthCallbackFlow(ABC):
         self._cancelled = loop.create_future()
         state = secrets.token_hex(16)
         self._sent_state = state
+        self._launch_csrf_token = secrets.token_urlsafe(32)
         try:
             if not self.options.manual_input_only:
                 await self._start_server()

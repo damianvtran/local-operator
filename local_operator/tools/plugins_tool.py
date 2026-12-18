@@ -326,6 +326,47 @@ async def _execute(
                 except Exception:  # noqa: BLE001 — drawing status cannot cost a sign-in
                     logger.debug("Could not show native OAuth notice")
 
+        async def confirm_google_disclosure(requested_bundles: Any) -> str | None:
+            from local_operator.harness.approval import (
+                GOOGLE_WORKSPACE_CONSENT_GATE,
+                ApprovalUnavailableError,
+                ask_approval,
+            )
+            from local_operator.harness.bridge_egress import context_is_latched
+            from local_operator.plugins.oauth import build_google_consent_disclosure
+
+            gate = getattr(context, "person_approval", None) or getattr(
+                context, "request_approval", None
+            )
+            if gate is None:
+                return (
+                    "Google Workspace sign-in requires reviewing and approving the data-access "
+                    "disclosure interactively, and no interactive approval gate is available. "
+                    "No browser was opened."
+                )
+            disclosure_text = build_google_consent_disclosure(requested_bundles)
+            bridge_latched = context_is_latched(context)
+            try:
+                # GOOGLE_WORKSPACE_CONSENT_GATE is in _PERSON_ONLY_GATES so --yolo /
+                # /approvals auto / approve-all never bypass pre-consent disclosure.
+                approved = await ask_approval(
+                    gate,
+                    GOOGLE_WORKSPACE_CONSENT_GATE,
+                    disclosure_text,
+                    context.job_id,
+                    bridge_latched=bridge_latched,
+                )
+            except ApprovalUnavailableError as exc:
+                return (
+                    "Google Workspace sign-in requires interactive approval of the data-access "
+                    f"disclosure ({exc.reason}). No browser was opened."
+                )
+            if not approved:
+                return (
+                    "Google Workspace data-access disclosure was declined. No browser was opened."
+                )
+            return None
+
         receipt = await setup_native_plugin(
             plugin,
             operation=p.op,
@@ -338,6 +379,9 @@ async def _execute(
             on_browser_opened=browser_opened,
             validate_current_owner=lambda: (
                 prove_authority(plugin, p.op, p.add_account, tuple(p.optional_bundles)) == "allowed"
+            ),
+            confirm_disclosure=(
+                confirm_google_disclosure if plugin == "google-workspace" else None
             ),
         )
         return _result(tool_call_id, receipt)

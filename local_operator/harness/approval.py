@@ -312,6 +312,15 @@ VAULT_SHARE_GATE = "vault share"
 #: confirmation (or fail closed headless) before outbound egress.
 PLUGIN_SEND_CONFIRM_GATE = "plugin outbound send confirmation"
 
+#: Prominent pre-consent disclosure gate before starting Google Workspace / Gmail
+#: OAuth sign-in. Contains spaces so no registered tool can carry it.
+#:
+#: WHY IT IS NEVER AUTO-APPROVED. Google API Services User Data Policy requires
+#: prominent, user-acknowledged pre-consent disclosure of requested Gmail/Workspace
+#: scopes, data handling, and revocation controls; ``--yolo``, ``/approvals auto``,
+#: and approve-all must never bypass it.
+GOOGLE_WORKSPACE_CONSENT_GATE = "google workspace data access"
+
 #: Removing a credential is irreversible even when it is only held in this
 #: session. A standing tool grant is not consent to lose this specific copy.
 CREDENTIAL_DELETE_GATE = "credential delete"
@@ -326,6 +335,7 @@ _PERSON_ONLY_GATES: frozenset[str] = frozenset(
         ACCOUNT_PROFILE_GATE,
         COMMUNITY_POST_GATE,
         CREDENTIAL_DELETE_GATE,
+        GOOGLE_WORKSPACE_CONSENT_GATE,
         GUARD_CONSENT_GATE,
         VAULT_SHARE_GATE,
         PLUGIN_SEND_CONFIRM_GATE,
@@ -1893,6 +1903,7 @@ __all__ = [
     "OPERATOR_AUTHORITY_REQUIRED_NOTICE",
     "OPERATOR_FD_FLAG",
     "CREDENTIAL_DELETE_GATE",
+    "GOOGLE_WORKSPACE_CONSENT_GATE",
     "MUSIC_UPLOAD_GATE",
     "PLUGIN_SEND_CONFIRM_GATE",
     "REARM_KEPT_BY_AUTO_NOTICE",

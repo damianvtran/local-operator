@@ -1099,12 +1099,20 @@ print(json.dumps({{"worker": idx, "token": token}}))
         assert state["reuse_revocations"] == 0
         assert [o["token"] for o in outputs] == ["ms-fresh-access-v2", "ms-fresh-access-v2"]
 
-        # Verify persisted row has rotated refresh token and cleared markers
+        # Verify persisted row is sealed at rest (no plaintext tokens in auth.db)
+        # and unseals to the rotated tokens with cleared markers.
+        from local_operator.plugins.token_seal import REF_FIELD, unseal_plugin_tokens
+
         verify_store = _make_store(tmp_path)
         try:
             row = verify_store.list_credentials(MICROSOFT_365_AUTH_PROVIDER)[0]
-            assert row.data["access"] == "ms-fresh-access-v2"
-            assert row.data["refresh"] == "ms-rotating-rt-v2"
+            assert "access" not in row.data
+            assert "refresh" not in row.data
+            assert isinstance(row.data.get(REF_FIELD), str)
+            assert row.data.get("has_refresh") is True
+            unsealed = unseal_plugin_tokens(row.data, tmp_path)
+            assert unsealed["access"] == "ms-fresh-access-v2"
+            assert unsealed["refresh"] == "ms-rotating-rt-v2"
             assert REFRESH_SEND_UNCONFIRMED_KEY not in row.data
             assert GRANT_DEAD_AT_KEY not in row.data
         finally:

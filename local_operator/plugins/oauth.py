@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import html
 import json
 import logging
 import os
@@ -63,6 +64,7 @@ from local_operator.plugins.accounts import (
     plugin_id_for_auth_provider,
     upsert_plugin_account,
 )
+from local_operator.plugins.token_seal import unseal_plugin_tokens
 from local_operator.providers.auth_store import (
     AuthStore,
     AuthStoreError,
@@ -159,12 +161,466 @@ GOOGLE_SCOPE_BUNDLES: dict[str, tuple[str, ...]] = {
     ),
     "drive_full": ("https://www.googleapis.com/auth/drive",),
 }
-GOOGLE_DEFAULT_BUNDLES: tuple[str, ...] = (
-    "gmail_read_draft",
-    "gmail_send",
-    "calendar",
-    "drive",
+# Narrow default scope set for Gmail verification readiness: only Gmail read
+# and draft creation are requested by default. Sending, Calendar, and Drive
+# remain supported via explicit incremental opt-in bundles.
+GOOGLE_DEFAULT_BUNDLES: tuple[str, ...] = ("gmail_read_draft",)
+
+GOOGLE_WORKSPACE_PRIVACY_POLICY_URL = (
+    "https://radienthq.com/privacy-policy#privacy-google-workspace"
 )
+GOOGLE_API_USER_DATA_POLICY_URL = (
+    "https://developers.google.com/terms/api-services-user-data-policy"
+)
+GOOGLE_API_LIMITED_USE_URL = (
+    "https://developers.google.com/terms/api-services-user-data-policy"
+    "#additional_requirements_for_specific_api_scopes"
+)
+GOOGLE_ACCOUNT_PERMISSIONS_URL = "https://myaccount.google.com/permissions"
+
+_GOOGLE_SCOPE_DETAILS: dict[str, tuple[str, str]] = {
+    "https://www.googleapis.com/auth/gmail.readonly": (
+        "Read Gmail messages and threads",
+        "Search and read Gmail messages, threads, and attachments you explicitly ask about.",
+    ),
+    "https://www.googleapis.com/auth/gmail.compose": (
+        "Create Gmail reply drafts",
+        "Create and save reply drafts in your Gmail Drafts folder (note: Google's compose "
+        "scope technically permits sending, while read-and-draft creates drafts without sending).",
+    ),
+    "https://www.googleapis.com/auth/gmail.send": (
+        "Send emails via Gmail",
+        "Send emails from your Gmail account only when you explicitly ask to send them.",
+    ),
+    "https://www.googleapis.com/auth/gmail.modify": (
+        "Organize Gmail messages",
+        "Update labels, read/unread state, or archive messages you ask to organize.",
+    ),
+    "https://www.googleapis.com/auth/calendar.readonly": (
+        "Read Google Calendar events",
+        "View calendars and events you ask about.",
+    ),
+    "https://www.googleapis.com/auth/calendar.events": (
+        "Manage Google Calendar events",
+        "Create, update, or remove calendar events you explicitly ask to change.",
+    ),
+    "https://www.googleapis.com/auth/drive.readonly": (
+        "Search and read Google Drive files",
+        "Search and read Google Drive files you explicitly ask about.",
+    ),
+    "https://www.googleapis.com/auth/drive.file": (
+        "Create and edit app-created Drive files",
+        "Create and edit Google Drive files that you create or open with Local Operator.",
+    ),
+    "https://www.googleapis.com/auth/drive": (
+        "Full Google Drive access",
+        "View, create, edit, and manage files across your Google Drive.",
+    ),
+}
+
+
+def describe_google_consent_scopes(
+    bundles: Sequence[str] | None = None,
+) -> list[dict[str, str]]:
+    """Return structured plain-language scope disclosures for requested Google bundles."""
+    chosen = (
+        list(bundles)
+        if bundles is not None and len(bundles) > 0
+        else list(GOOGLE_DEFAULT_BUNDLES)
+    )
+    seen_scopes: set[str] = set()
+    entries: list[dict[str, str]] = []
+    for bundle in _dedupe_preserve_order(chosen):
+        for scope in GOOGLE_SCOPE_BUNDLES.get(bundle, ()):
+            if scope in seen_scopes:
+                continue
+            seen_scopes.add(scope)
+            title, description = _GOOGLE_SCOPE_DETAILS.get(
+                scope, (scope, f"Access granted by Google OAuth scope {scope}.")
+            )
+            entries.append(
+                {
+                    "bundle": bundle,
+                    "scope": scope,
+                    "title": title,
+                    "description": description,
+                }
+            )
+    return entries
+
+
+def build_google_consent_disclosure(bundles: Sequence[str] | None = None) -> str:
+    """Build the prominent plain-text Google Workspace pre-consent disclosure."""
+    chosen = (
+        _dedupe_preserve_order(list(bundles))
+        if bundles is not None and len(bundles) > 0
+        else list(GOOGLE_DEFAULT_BUNDLES)
+    )
+    scope_entries = describe_google_consent_scopes(chosen)
+    bundle_label = ", ".join(chosen)
+    lines = [
+        "Google Workspace / Gmail Data Access Disclosure",
+        "",
+        "Application: Local Operator (OAuth app: Radient Cloud)",
+        f"Requested bundles: {bundle_label}",
+        "",
+        "Data & permissions requested:",
+    ]
+    for entry in scope_entries:
+        lines.append(f"- {entry['title']} ({entry['scope']}): {entry['description']}")
+    lines.extend(
+        [
+            "",
+            "How your data is used & shared:",
+            "- Used only to provide the user-facing features you invoke in Local Operator.",
+            "- API requests run directly over HTTPS from your device to Google. Radient's "
+            "OAuth broker is stateless and stores no OAuth tokens or Gmail data.",
+            "- Message or file content you direct an agent to process is sent to your "
+            "configured AI model provider solely to fulfill your request.",
+            "- Adheres to the Google API Services User Data Policy "
+            f"({GOOGLE_API_USER_DATA_POLICY_URL}) and Google Workspace API User Data and "
+            "Developer Policy, including Limited Use "
+            f"({GOOGLE_API_LIMITED_USE_URL}): never sold, never used for advertising, and "
+            "never used to train generalized AI/ML models.",
+            "",
+            "Storage, disconnection & deletion:",
+            "- OAuth tokens are encrypted at rest locally on your device.",
+            "- Disconnect and delete local tokens anytime via: "
+            "lop plugins disconnect google-workspace",
+            f"- Revoke Google access anytime at: {GOOGLE_ACCOUNT_PERMISSIONS_URL}",
+            f"- Privacy Policy: {GOOGLE_WORKSPACE_PRIVACY_POLICY_URL}",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def render_google_launch_disclosure_html(
+    bundles: Sequence[str] | None,
+    *,
+    csrf_token: str,
+) -> bytes:
+    """Render the self-contained, zero-network Google Workspace /launch disclosure page."""
+    from local_operator.callback_page import _LOGO_MARK
+
+    chosen = (
+        _dedupe_preserve_order(list(bundles))
+        if bundles is not None and len(bundles) > 0
+        else list(GOOGLE_DEFAULT_BUNDLES)
+    )
+    scope_entries = describe_google_consent_scopes(chosen)
+    escaped_token = html.escape(csrf_token, quote=True)
+    bundle_text = html.escape(", ".join(chosen))
+
+    scope_items: list[str] = []
+    for entry in scope_entries:
+        scope_items.append(
+            "<li>"
+            f"<div class='scope-title'>{html.escape(entry['title'])}</div>"
+            f"<div class='scope-desc'>{html.escape(entry['description'])}</div>"
+            f"<code class='scope-uri'>{html.escape(entry['scope'])}</code>"
+            "</li>"
+        )
+    scopes_html = "\n".join(scope_items)
+
+    privacy_url = html.escape(GOOGLE_WORKSPACE_PRIVACY_POLICY_URL, quote=True)
+    policy_url = html.escape(GOOGLE_API_USER_DATA_POLICY_URL, quote=True)
+    limited_use_url = html.escape(GOOGLE_API_LIMITED_USE_URL, quote=True)
+    permissions_url = html.escape(GOOGLE_ACCOUNT_PERMISSIONS_URL, quote=True)
+
+    page = f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Google Workspace Data Access &mdash; Local Operator</title>
+<style>
+:root {{
+  color-scheme: light;
+  --paper: #f7f4ee; --surface: #fcfbf7; --sunken: #efece3;
+  --ink: #211e18; --ink-muted: #565147; --ink-dim: #6c675c;
+  --hairline: #e5e0d5; --hairline-strong: #d5cfc2;
+  --accent: #1e5f44; --accent-hover: #174b35; --accent-ink: #fcfbf7;
+  --link: #1b538a;
+}}
+@media (prefers-color-scheme: dark) {{
+  :root {{
+    color-scheme: dark;
+    --paper: #16130e; --surface: #1e1a14; --sunken: #120f0b;
+    --ink: #f1eee6; --ink-muted: #b5afa2; --ink-dim: #918b7d;
+    --hairline: #2b2619; --hairline-strong: #3b3527;
+    --accent: #4db880; --accent-hover: #64ca94; --accent-ink: #111812;
+    --link: #7cb6f2;
+  }}
+}}
+* {{ box-sizing: border-box; }}
+html {{ min-height: 100%; }}
+body {{
+  margin: 0;
+  min-height: 100vh;
+  display: grid;
+  align-content: center;
+  padding: 24px 16px;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}}
+.card {{
+  width: 100%;
+  max-width: 42rem;
+  margin-inline: auto;
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  border-radius: 10px;
+  overflow: hidden;
+}}
+.card::before {{
+  content: "";
+  display: block;
+  height: 2px;
+  background: var(--accent);
+}}
+.head {{
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 24px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--sunken);
+  flex-wrap: wrap;
+}}
+.brand {{
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}}
+.mark {{ width: 22px; height: 22px; color: var(--ink); flex: none; }}
+.wordmark {{
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+}}
+.badge {{
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: var(--ink-dim);
+  padding: 3px 8px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: 999px;
+  background: var(--surface);
+}}
+.body {{ padding: 26px 24px 24px; }}
+h1 {{
+  margin: 0;
+  font-family: ui-serif, "Iowan Old Style", Georgia, "Palatino Linotype", serif;
+  font-size: 1.85rem;
+  line-height: 1.15;
+  font-weight: 400;
+  letter-spacing: -0.02em;
+}}
+.lead {{
+  margin: 10px 0 0;
+  color: var(--ink-muted);
+  font-size: 0.98rem;
+}}
+h2 {{
+  margin: 22px 0 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-dim);
+}}
+.scopes {{
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+}}
+.scopes li {{
+  padding: 12px 14px;
+  background: var(--sunken);
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+}}
+.scope-title {{
+  font-weight: 600;
+  font-size: 0.95rem;
+  color: var(--ink);
+}}
+.scope-desc {{
+  margin-top: 3px;
+  font-size: 0.9rem;
+  color: var(--ink-muted);
+}}
+.scope-uri {{
+  display: inline-block;
+  margin-top: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  color: var(--ink-dim);
+  word-break: break-all;
+}}
+.facts {{
+  margin: 0;
+  padding-left: 18px;
+  color: var(--ink-muted);
+  font-size: 0.92rem;
+}}
+.facts li {{ margin-bottom: 8px; }}
+.facts strong {{ color: var(--ink); font-weight: 600; }}
+code.cmd {{
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.85em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--sunken);
+  border: 1px solid var(--hairline);
+  color: var(--ink);
+}}
+.links {{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-top: 14px;
+  font-size: 0.88rem;
+}}
+a {{
+  color: var(--link);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}}
+.actions {{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 24px;
+  padding-top: 18px;
+  border-top: 1px solid var(--hairline);
+}}
+.actions form {{ margin: 0; }}
+button {{
+  cursor: pointer;
+  font: inherit;
+  font-weight: 600;
+  font-size: 0.95rem;
+  padding: 10px 18px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+}}
+.primary {{
+  background: var(--accent);
+  color: var(--accent-ink);
+}}
+.primary:hover {{ background: var(--accent-hover); }}
+.secondary {{
+  background: transparent;
+  color: var(--ink-muted);
+  border-color: var(--hairline-strong);
+}}
+.secondary:hover {{ color: var(--ink); border-color: var(--ink-dim); }}
+</style>
+</head>
+<body>
+<main class="card" role="main">
+  <header class="head">
+    <div class="brand">
+      {_LOGO_MARK}
+      <span class="wordmark">Local Operator &middot; Radient Cloud</span>
+    </div>
+    <span class="badge">Bundles: {bundle_text}</span>
+  </header>
+  <div class="body">
+    <h1>Review Google Workspace data access</h1>
+    <p class="lead">
+      Before you continue to Google sign-in, review the permissions requested by
+      <strong>Local Operator</strong> (OAuth app: <strong>Radient Cloud</strong>)
+      and how your Google data is handled.
+    </p>
+
+    <h2>Permissions requested</h2>
+    <ul class="scopes">
+      {scopes_html}
+    </ul>
+
+    <h2>How your data is used, shared, and protected</h2>
+    <ul class="facts">
+      <li>
+        <strong>User-invoked features only:</strong> Local Operator accesses Google data only
+        for the actions you invoke directly.
+      </li>
+      <li>
+        <strong>Direct device-to-Google HTTPS:</strong> API requests go directly from your
+        device to Google. Radient's OAuth broker is stateless and stores no OAuth tokens or
+        Gmail content.
+      </li>
+      <li>
+        <strong>Configured AI model provider:</strong> Message or file content you direct an
+        agent to process is sent to your configured AI model provider solely to fulfill your
+        request.
+      </li>
+      <li>
+        <strong>Google Limited Use commitment:</strong> Local Operator adheres to the
+        <a href="{policy_url}" target="_blank" rel="noopener noreferrer">
+          Google API Services User Data Policy
+        </a>
+        and Google Workspace API User Data and Developer Policy, including
+        <a href="{limited_use_url}" target="_blank" rel="noopener noreferrer">
+          Limited Use requirements
+        </a>
+        &mdash; your data is never sold, never used for advertising, and never used to train
+        generalized AI or machine-learning models.
+      </li>
+      <li>
+        <strong>Encrypted local storage &amp; easy deletion:</strong> OAuth tokens are
+        encrypted at rest locally on your device. Disconnect and delete local tokens anytime
+        with <code class="cmd">lop plugins disconnect google-workspace</code> or revoke access
+        in <a href="{permissions_url}" target="_blank" rel="noopener noreferrer">
+          Google Account permissions
+        </a>.
+      </li>
+    </ul>
+
+    <div class="links">
+      <a href="{privacy_url}" target="_blank" rel="noopener noreferrer">
+        Radient Privacy Policy (Google Workspace)
+      </a>
+      <a href="{policy_url}" target="_blank" rel="noopener noreferrer">
+        Google API Services User Data Policy
+      </a>
+      <a href="{limited_use_url}" target="_blank" rel="noopener noreferrer">
+        Limited Use Requirements
+      </a>
+      <a href="{permissions_url}" target="_blank" rel="noopener noreferrer">
+        Google Account Permissions
+      </a>
+    </div>
+
+    <div class="actions">
+      <form method="post" action="/launch/confirm">
+        <input type="hidden" name="csrf_token" value="{escaped_token}">
+        <button type="submit" class="primary">Continue to Google sign-in</button>
+      </form>
+      <form method="post" action="/cancel">
+        <input type="hidden" name="csrf_token" value="{escaped_token}">
+        <button type="submit" class="secondary">Cancel</button>
+      </form>
+    </div>
+  </div>
+</main>
+</body>
+</html>
+"""
+    return page.encode("utf-8")
+
 
 MICROSOFT_BASE_SCOPES: tuple[str, ...] = (
     "openid",
@@ -1222,6 +1678,12 @@ class GoogleWorkspaceOAuthFlow(OAuthCallbackFlow):
         self._verifier, self._challenge = create_pkce_pair()
         self._oidc_nonce = secrets.token_urlsafe(32)
 
+    def launch_disclosure_html(self, csrf_token: str) -> bytes | None:
+        return render_google_launch_disclosure_html(
+            self._requested_bundles,
+            csrf_token=csrf_token,
+        )
+
     async def generate_auth_url(self, state: str, redirect_uri: str) -> str:
         params: dict[str, str] = {
             "response_type": "code",
@@ -1542,7 +2004,17 @@ async def _acquire_plugin_grant(
             hint = existing_row.data.get("email")
             if isinstance(hint, str) and hint.strip():
                 login_hint = hint.strip()
-            prior_refresh = _token_string(existing_row.data.get("refresh"))
+            unseal_root = (
+                config_root
+                if config_root is not None
+                else (
+                    auth_store._config_dir or auth_store._db_path.parent
+                    if auth_store is not None
+                    else None
+                )
+            )
+            existing_unsealed = unseal_plugin_tokens(existing_row.data, unseal_root)
+            prior_refresh = _token_string(existing_unsealed.get("refresh"))
             if prior_refresh:
                 existing_refresh = prior_refresh
             prior_bundles = existing_row.data.get("bundles")
@@ -1641,6 +2113,7 @@ async def refresh_plugin_oauth_credential(
     concurrently updated account metadata (``label``, ``is_default``).
     """
     canonical = normalize_plugin_auth_provider(provider)
+    credential = unseal_plugin_tokens(credential, config_root)
     refresh_token = _token_string(credential.get("refresh") or credential.get("refresh_token"))
     if refresh_token is None:
         raise RefreshNotSentError(
@@ -1916,7 +2389,10 @@ async def get_valid_access_token(
                 f"Account {account_id!r} was disconnected during token refresh.",
                 code="not_found",
             )
-        latest_data = dict(latest.data)
+        unseal_base = (
+            config_root if config_root is not None else (store._config_dir or store._db_path.parent)
+        )
+        latest_data = unseal_plugin_tokens(latest.data, unseal_base)
         if AuthStore._grant_dead_at(latest_data) is not None:
             raise CredentialInvalidError(
                 f"OAuth grant for '{plugin_id_for_auth_provider(canonical)}' ({account_id}) "
@@ -1976,6 +2452,9 @@ __all__ = [
     "DEFAULT_MICROSOFT_365_CLIENT_ID",
     "DEFAULT_MICROSOFT_TENANT_ID",
     "DEFAULT_OAUTH_BROKER_URL",
+    "GOOGLE_ACCOUNT_PERMISSIONS_URL",
+    "GOOGLE_API_LIMITED_USE_URL",
+    "GOOGLE_API_USER_DATA_POLICY_URL",
     "GOOGLE_AUTHORIZE_URL",
     "GOOGLE_BASE_SCOPES",
     "GOOGLE_DEFAULT_BUNDLES",
@@ -1984,6 +2463,8 @@ __all__ = [
     "GOOGLE_OAUTH_CLIENT_SECRET_ENV",
     "GOOGLE_SCOPE_BUNDLES",
     "GOOGLE_TOKEN_URL",
+    "GOOGLE_WORKSPACE_PRIVACY_POLICY_URL",
+    "GoogleBrokerDisabledError",
     "GoogleOAuthClient",
     "GoogleWorkspaceOAuthFlow",
     "MICROSOFT_BASE_SCOPES",
@@ -1997,13 +2478,17 @@ __all__ = [
     "MicrosoftOAuthClient",
     "OAUTH_BROKER_URL_ENV",
     "VerifiedOidcIdentity",
+    "build_google_consent_disclosure",
     "clear_oauth_caches",
+    "connect_new_plugin_account",
     "connect_plugin_account",
+    "describe_google_consent_scopes",
     "expand_scopes",
     "fetch_broker_google_client_id",
     "get_valid_access_token",
     "infer_bundles_from_scopes",
     "refresh_plugin_oauth_credential",
+    "render_google_launch_disclosure_html",
     "resolve_google_oauth_client",
     "resolve_microsoft_oauth_client",
     "verify_google_id_token",

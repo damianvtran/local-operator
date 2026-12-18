@@ -1347,6 +1347,12 @@ def build_cli_parser() -> LocalizedArgumentParser:
 
     add_secret_parser(subparsers, help_locale=help_locale)
 
+    # Built-in native plugin account management (`lop plugins accounts|disconnect`).
+    # Same stdlib-only registration discipline: sqlite and SecretStore stay lazy.
+    from local_operator.plugins.cli import add_parser as add_plugins_parser
+
+    add_plugins_parser(subparsers, parent_parser=parent_parser, help_locale=help_locale)
+
     # Radient Vault agent access (`lop vault`). Same stdlib-only registration;
     # LISTED only when the cached, network-free Vault gate is open (operator
     # constraint: advertised only to a signed-in Team-plan account with access).
@@ -19762,6 +19768,10 @@ def _dispatch_lazy_cli_subcommand(args: argparse.Namespace) -> int | None:
         from local_operator.secrets.cli import main as secret_main
 
         return secret_main(args)
+    if sub == "plugins":
+        from local_operator.plugins.cli import main as plugins_main
+
+        return plugins_main(args)
     if sub == "vault":
         from local_operator.vault_agent.cli import main as vault_main
 
@@ -20394,6 +20404,7 @@ def main() -> int:
             return team_bridge_main(args)
         elif args.subcommand in (
             "secret",
+            "plugins",
             "vault",
             "guard",
             "network",

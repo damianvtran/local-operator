@@ -2700,6 +2700,16 @@ class AuthStore:
         except Exception:  # noqa: BLE001 — a logout must not fail over display retention
             logger.debug("bridge display purge after logout failed", exc_info=True)
 
+    def _plugin_base(self) -> Path:
+        return self._config_dir or self._db_path.parent
+
+    def _unseal_if_plugin(self, provider: str, data: Mapping[str, Any]) -> dict[str, Any]:
+        if provider.startswith("plugin:"):
+            from local_operator.plugins.token_seal import unseal_plugin_tokens
+
+            return unseal_plugin_tokens(data, self._plugin_base())
+        return dict(data)
+
     def upsert_credential(self, provider: str, credential: dict[str, Any]) -> StoredCredential:
         """Seal device-local secrets before metadata serialization."""
         if self._storage_id(provider) == "google-ai-ultra":
@@ -2708,11 +2718,7 @@ class AuthStore:
             return self._upsert_bedrock_credential(credential)
         storage_id = self._storage_id(provider)
         if storage_id.startswith("plugin:"):
-            # Reserve before the identity lookup, including for explicit plugin
-            # reauth. It must not race an add-only onboarding insert.
-            with self._conn.transaction():
-                stored = self._upsert_credential_metadata(provider, credential, _notify=False)
-            return self._after_credential_write(storage_id, stored.id)
+            return self._upsert_plugin_oauth_credential(storage_id, credential)
         if storage_id != "meta-muse":
             return self._upsert_credential_metadata(provider, credential)
         from local_operator.providers.meta_muse_credentials import (
@@ -2739,6 +2745,58 @@ class AuthStore:
                 delete_key(old.data, self._config_dir or self._db_path.parent)
         return row
 
+    def _upsert_plugin_oauth_credential(
+        self, storage_id: str, credential: dict[str, Any]
+    ) -> StoredCredential:
+        declared = credential.get("type")
+        is_oauth = declared == "oauth" or (
+            declared is None and bool(credential.get("refresh") and credential.get("access"))
+        )
+        if not is_oauth:
+            with self._conn.transaction():
+                stored = self._upsert_credential_metadata(storage_id, credential, _notify=False)
+            return self._after_credential_write(storage_id, stored.id)
+
+        from local_operator.plugins.token_seal import (
+            REF_FIELD,
+            delete_plugin_tokens,
+            seal_plugin_tokens,
+        )
+
+        base = self._plugin_base()
+        sealed = seal_plugin_tokens(credential, base)
+        new_ref = sealed.get(REF_FIELD)
+        prior: StoredCredential | None = None
+        try:
+            # Reserve before the identity lookup, including for explicit plugin
+            # reauth. It must not race an add-only onboarding insert.
+            with self._conn.transaction():
+                identity = _identity_key_for(storage_id, sealed)
+                if identity is not None:
+                    prior = next(
+                        (
+                            row
+                            for row in self.list_credentials(storage_id, include_disabled=True)
+                            if row.identity_key == identity
+                            or (
+                                row.credential_type == "oauth"
+                                and str(row.data.get("account_id") or "").strip() == identity
+                            )
+                        ),
+                        None,
+                    )
+                stored = self._upsert_credential_metadata(storage_id, sealed, _notify=False)
+        except BaseException:
+            if new_ref and not any(
+                entry.data.get(REF_FIELD) == new_ref
+                for entry in self.list_credentials(storage_id, include_disabled=True)
+            ):
+                delete_plugin_tokens(sealed, base)
+            raise
+        if prior is not None and prior.data.get(REF_FIELD) != new_ref:
+            delete_plugin_tokens(prior.data, base)
+        return self._after_credential_write(storage_id, stored.id)
+
     def add_plugin_oauth_credential(
         self,
         provider: str,
@@ -2752,29 +2810,48 @@ class AuthStore:
             raise AuthStoreError("Add-only credentials require a verified plugin OAuth identity")
         identity = _identity_key_for(provider, credential)
         assert identity is not None
+        from local_operator.plugins.token_seal import (
+            REF_FIELD,
+            delete_plugin_tokens,
+            seal_plugin_tokens,
+        )
+
+        base = self._plugin_base()
+        sealed: dict[str, Any] | None = None
         # The reservation owns both lookup and insert. A disabled row, a revoked
         # grant or a legacy encoding still binds that identity; never run login
         # replacement, default updates or notification on the existing row.
-        with self._conn.transaction():
-            rows = self.list_credentials(provider, include_disabled=True)
-            for row in rows:
-                if row.identity_key == identity or (
-                    row.credential_type == "oauth"
-                    and str(row.data.get("account_id") or "").strip() == identity
+        try:
+            with self._conn.transaction():
+                rows = self.list_credentials(provider, include_disabled=True)
+                for row in rows:
+                    if row.identity_key == identity or (
+                        row.credential_type == "oauth"
+                        and str(row.data.get("account_id") or "").strip() == identity
+                    ):
+                        self._conn.commit()
+                        return row, False
+                validate_new()
+                payload = {
+                    **credential,
+                    "is_default": not any(
+                        row.credential_type == "oauth"
+                        and row.disabled_cause is None
+                        and row.data.get("is_default") is True
+                        for row in rows
+                    ),
+                }
+                sealed = seal_plugin_tokens(payload, base)
+                stored = self._upsert_credential_metadata(provider, sealed, _notify=False)
+        except BaseException:
+            if sealed is not None:
+                new_ref = sealed.get(REF_FIELD)
+                if new_ref and not any(
+                    entry.data.get(REF_FIELD) == new_ref
+                    for entry in self.list_credentials(provider, include_disabled=True)
                 ):
-                    self._conn.commit()
-                    return row, False
-            validate_new()
-            payload = {
-                **credential,
-                "is_default": not any(
-                    row.credential_type == "oauth"
-                    and row.disabled_cause is None
-                    and row.data.get("is_default") is True
-                    for row in rows
-                ),
-            }
-            stored = self._upsert_credential_metadata(provider, payload, _notify=False)
+                    delete_plugin_tokens(sealed, base)
+            raise
         return self._after_credential_write(provider, stored.id), True
 
     def _upsert_google_ai_ultra(self, credential: dict[str, Any]) -> StoredCredential:
@@ -3482,6 +3559,24 @@ class AuthStore:
     def delete_credential(self, credential_id: int) -> None:
         """Remove a row entirely (logout)."""
         row = self.get_credential(credential_id)
+        if row is not None and row.provider.startswith("plugin:"):
+            from local_operator.plugins.token_seal import delete_plugin_tokens
+
+            with self._conn.transaction():
+                row = self.get_credential(credential_id)
+                if row is None:
+                    self._conn.commit()
+                    return
+                self._conn.execute(
+                    "DELETE FROM auth_credential_blocks WHERE credential_id = ?", (credential_id,)
+                )
+                self._conn.execute("DELETE FROM auth_credentials WHERE id = ?", (credential_id,))
+                self._conn.commit()
+            # Never erase sealed plugin tokens if the SQLite row deletion fails.
+            delete_plugin_tokens(row.data, self._plugin_base())
+            self._publish_account_file()
+            self._notify_credential_deleted(credential_id)
+            return
         if row is not None and row.provider == "google-ai-ultra":
             from local_operator.providers.google_ai_ultra_credentials import delete_key
 
@@ -3607,9 +3702,12 @@ class AuthStore:
         self, provider: str, disabled_cause: str = "logged-out"
     ) -> int:
         """Logout: wipe every credential stored under ``provider``. Returns count."""
+        storage_id = self._storage_id(provider)
         rows = self.list_credentials(
             provider,
-            include_disabled=self._storage_id(provider) in ("meta-muse", "google-ai-ultra"),
+            include_disabled=(
+                storage_id in ("meta-muse", "google-ai-ultra") or storage_id.startswith("plugin:")
+            ),
         )
         for row in rows:
             self.delete_credential(row.id)
@@ -4291,7 +4389,7 @@ class AuthStore:
         row = self.get_credential(credential_id)
         if row is None or not isinstance(row.data, dict):
             return False
-        data = dict(row.data)
+        data = self._unseal_if_plugin(row.provider, row.data)
         marker = data.get(REFRESH_SEND_UNCONFIRMED_KEY)
         if marker is None:
             return False
@@ -4387,7 +4485,12 @@ class AuthStore:
 
         def write(data: dict[str, Any]) -> bool:
             if rejected_refresh_token is not None:
-                stored = self._presented_refresh_token(data)
+                from local_operator.plugins.token_seal import REF_FIELD, unseal_plugin_tokens
+
+                stored_view = (
+                    unseal_plugin_tokens(data, self._plugin_base()) if REF_FIELD in data else data
+                )
+                stored = self._presented_refresh_token(stored_view)
                 if stored != rejected_refresh_token:
                     logger.warning(
                         "dead-grant marker for %s was NOT written: the row now holds a "
@@ -4773,7 +4876,7 @@ class AuthStore:
         """
         if row_guard is not None:
             row_guard(row)
-        creds = dict(row.data)
+        creds = self._unseal_if_plugin(row.provider, row.data)
         if row.provider == "meta-muse" and force:
             # The account bearer was discarded after mint. A failed static key
             # cannot be refreshed by silently onboarding (or charging) again.
@@ -4888,7 +4991,7 @@ class AuthStore:
                 raise AuthStoreError(f"Credential {row.id} disappeared during refresh")
             if row_guard is not None:
                 row_guard(current)
-            fresh = dict(current.data)
+            fresh = self._unseal_if_plugin(row.provider, current.data)
             # The same ask as the pre-lock check, repeated under the lock: a
             # sibling may have tombstoned the grant while we waited for it.
             if self._grant_dead_at(fresh) is not None:
@@ -4932,7 +5035,7 @@ class AuthStore:
                     raise AuthStoreError(f"Credential {row.id} disappeared during refresh")
                 if row_guard is not None:
                     row_guard(now_row)
-                now_data = dict(now_row.data)
+                now_data = self._unseal_if_plugin(row.provider, now_row.data)
                 if not self._needs_refresh(now_data, force=force):
                     return now_data
                 # Peer still in flight or failed without writing. Serve whatever
@@ -4975,7 +5078,7 @@ class AuthStore:
                         raise AuthStoreError(f"Credential {row.id} disappeared during refresh")
                     if row_guard is not None:
                         row_guard(retaken)
-                    retaken_data = dict(retaken.data)
+                    retaken_data = self._unseal_if_plugin(row.provider, retaken.data)
                     if retaken_data.get("access") != fresh.get(
                         "access"
                     ) or self._presented_refresh_token(retaken_data) != (
@@ -5100,7 +5203,12 @@ class AuthStore:
                     if latest is None:
                         raise AuthStoreError(f"Credential {row.id} disappeared during refresh")
                     row_guard(latest)
-                    if self._presented_refresh_token(latest.data) != presented:
+                    if (
+                        self._presented_refresh_token(
+                            self._unseal_if_plugin(row.provider, latest.data)
+                        )
+                        != presented
+                    ):
                         raise AuthStoreError(f"Credential {row.id} changed during refresh")
                 armed: dict[str, Any] | None = None
                 if presented:
@@ -5171,16 +5279,15 @@ class AuthStore:
                     # another process refreshed successfully and our rejection is
                     # about a superseded token, not about the account.
                     now_row = self.get_credential(row.id)
-                    if (
-                        now_row is not None
-                        and self._presented_refresh_token(dict(now_row.data)) != presented
-                    ):
-                        logger.warning(
-                            "refresh race on %s: our token was already rotated by another "
-                            "process; keeping its token rather than declaring the grant dead",
-                            row.id,
-                        )
-                        return dict(now_row.data)
+                    if now_row is not None:
+                        now_unsealed = self._unseal_if_plugin(row.provider, now_row.data)
+                        if self._presented_refresh_token(now_unsealed) != presented:
+                            logger.warning(
+                                "refresh race on %s: our token was already rotated by another "
+                                "process; keeping its token rather than declaring the grant dead",
+                                row.id,
+                            )
+                            return now_unsealed
                     # Past the race guard, the refusal IS about the token this row
                     # holds, so the verdict is recorded as DATA before it is
                     # raised: every surface that reads the row (the usage panel,
@@ -5272,6 +5379,25 @@ class AuthStore:
                 # exists only in memory. Contention and write errors raise, as the
                 # bare UPDATE did, rather than returning a token the row lacks.
                 outcome: dict[str, Any] = {}
+                is_plugin = row.provider.startswith("plugin:")
+                sealed_tokens: dict[str, Any] | None = None
+                plugin_token_source: dict[str, str] = {}
+                if is_plugin:
+                    from local_operator.plugins.token_seal import seal_plugin_tokens
+
+                    for tok_key in ("access", "refresh", "id_token"):
+                        raw_new = refreshed.get(tok_key)
+                        if isinstance(raw_new, str) and raw_new.strip():
+                            plugin_token_source[tok_key] = raw_new.strip()
+                        else:
+                            raw_old = fresh.get(tok_key)
+                            if isinstance(raw_old, str) and raw_old.strip():
+                                plugin_token_source[tok_key] = raw_old.strip()
+                    if "refresh" not in plugin_token_source:
+                        raw_rt = refreshed.get("refresh_token") or fresh.get("refresh_token")
+                        if isinstance(raw_rt, str) and raw_rt.strip():
+                            plugin_token_source["refresh"] = raw_rt.strip()
+                    sealed_tokens = seal_plugin_tokens(plugin_token_source, self._plugin_base())
 
                 def persist(current: dict[str, Any]) -> bool:
                     # Cross-process guard: the server's job processes each build
@@ -5282,8 +5408,9 @@ class AuthStore:
                     # process won, or the user signed in again), skip our write --
                     # overwriting would clobber the winner's live token with our
                     # dead one and soft-delete the row.
-                    if self._presented_refresh_token(current) != presented:
-                        outcome["raced"] = dict(current)
+                    current_view = self._unseal_if_plugin(row.provider, current)
+                    if self._presented_refresh_token(current_view) != presented:
+                        outcome["raced"] = current_view
                         return False
                     if self._grant_dead_at(current) is not None:
                         # A sibling tombstoned the grant while our POST was in
@@ -5302,13 +5429,30 @@ class AuthStore:
                         for f in ("org_id", "org_name", "authorized_at")
                         if f in current
                     }
-                    current.update(
-                        {
-                            key: value
-                            for key, value in refreshed.items()
-                            if key not in sent or sent[key] != value
-                        }
-                    )
+                    if is_plugin and sealed_tokens is not None:
+                        outcome["old_ref"] = current.get("tokens_secret_ref")
+                        secret_fields = {"access", "refresh", "refresh_token", "id_token"}
+                        current.update(
+                            {
+                                key: value
+                                for key, value in refreshed.items()
+                                if key not in secret_fields
+                                and (key not in sent or sent[key] != value)
+                            }
+                        )
+                        for secret_key in secret_fields:
+                            current.pop(secret_key, None)
+                        if sealed_tokens.get("tokens_secret_ref"):
+                            current["tokens_secret_ref"] = sealed_tokens["tokens_secret_ref"]
+                        current["has_refresh"] = bool(sealed_tokens.get("has_refresh") is True)
+                    else:
+                        current.update(
+                            {
+                                key: value
+                                for key, value in refreshed.items()
+                                if key not in sent or sent[key] != value
+                            }
+                        )
                     for field in ("org_id", "org_name", "authorized_at"):
                         if field in identity:
                             current[field] = identity[field]
@@ -5320,10 +5464,49 @@ class AuthStore:
                     # so what it drops is dead for every process rather than live
                     # for a peer.
                     current.pop(REFRESH_SEND_UNCONFIRMED_KEY, None)
-                    outcome["merged"] = dict(current)
+                    outcome["committed"] = True
+                    outcome["merged"] = (
+                        {**current, **plugin_token_source} if is_plugin else dict(current)
+                    )
                     return True
 
-                self._update_payload(row.id, persist, moves_write_stamp=True, best_effort=False)
+                try:
+                    self._update_payload(
+                        row.id, persist, moves_write_stamp=True, best_effort=False
+                    )
+                except BaseException:
+                    if is_plugin and sealed_tokens is not None:
+                        from local_operator.plugins.token_seal import (
+                            REF_FIELD as _PLUGIN_REF_FIELD,
+                        )
+                        from local_operator.plugins.token_seal import (
+                            delete_plugin_tokens as _delete_plugin_tokens,
+                        )
+
+                        new_ref = sealed_tokens.get(_PLUGIN_REF_FIELD)
+                        if new_ref and not any(
+                            entry.data.get(_PLUGIN_REF_FIELD) == new_ref
+                            for entry in self.list_credentials(row.provider, include_disabled=True)
+                        ):
+                            _delete_plugin_tokens(sealed_tokens, self._plugin_base())
+                    raise
+                if is_plugin and sealed_tokens is not None:
+                    from local_operator.plugins.token_seal import (
+                        REF_FIELD as _PLUGIN_REF_FIELD,
+                    )
+                    from local_operator.plugins.token_seal import (
+                        delete_plugin_tokens as _delete_plugin_tokens,
+                    )
+
+                    new_ref = sealed_tokens.get(_PLUGIN_REF_FIELD)
+                    if outcome.get("committed"):
+                        old_ref = outcome.get("old_ref")
+                        if old_ref and old_ref != new_ref:
+                            _delete_plugin_tokens(
+                                {_PLUGIN_REF_FIELD: old_ref}, self._plugin_base()
+                            )
+                    else:
+                        _delete_plugin_tokens(sealed_tokens, self._plugin_base())
                 if "raced" in outcome:
                     logger.warning(
                         "refresh race on %s: another process refreshed first; " "keeping its token",
