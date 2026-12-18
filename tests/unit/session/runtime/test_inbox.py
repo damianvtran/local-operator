@@ -44,6 +44,7 @@ def _line(
     harness_injected: bool = False,
     wake_id: str = "",
     wake_fires: int = 1,
+    skipped_occurrences: int = 0,
 ) -> InboxLine:
     return InboxLine(
         text=text,
@@ -54,6 +55,7 @@ def _line(
         harness_injected=harness_injected,
         wake_id=wake_id,
         wake_fires=wake_fires,
+        skipped_occurrences=skipped_occurrences,
     )
 
 
@@ -1113,3 +1115,121 @@ def test_the_boot_drain_delivers_three_spooled_fires_as_one_turn(tmp_path: Path)
     assert text.startswith("(alarm) Scheduled wake w1 ("), "the identity leads the delivery"
     assert "This wake fired 3 times while the runtime was being replaced" in text
     assert peek_inbox(session_dir) == [], "and the spool is consumed"
+
+
+# ---------------------------------------------------------------------------
+# Skipped occurrences ride the row structurally (review round 1, MAJOR 4 / D3)
+# ---------------------------------------------------------------------------
+
+
+def _skip_paragraph(count: int) -> str:
+    from local_operator.harness.wake import wake_skip_paragraph
+
+    return wake_skip_paragraph(count)
+
+
+def _skipped_row(message: str = "standup", occurrence: int = 1, skipped: int = 0) -> InboxLine:
+    """A spooled fire exactly as ``Session._spool_wake_fire`` writes one with skips."""
+    from local_operator.harness.wake import render_wake_skip_text
+
+    text = render_wake_skip_text(
+        _wake_text(message, occurrence), previous_count=0, total_count=skipped
+    )
+    return _line(text, wake=True, wake_id="w1", wake_fires=1, skipped_occurrences=skipped)
+
+
+def test_skipped_occurrences_round_trip_and_a_zero_adds_no_key(tmp_path: Path) -> None:
+    assert "skipped_occurrences" not in _fire("quiet", wake_id="w1").to_json()
+    assert append_inbox(tmp_path, _skipped_row(skipped=3))
+    (restored,) = drain_inbox(tmp_path)
+    assert restored.skipped_occurrences == 3
+    assert restored.to_json()["skipped_occurrences"] == 3
+    path = inbox_path(tmp_path)
+    path.write_text(
+        json.dumps({"text": "older build", "sender": {}, "wake": True, "wake_id": "w1"}) + "\n",
+        encoding="utf-8",
+    )
+    (legacy,) = drain_inbox(tmp_path)
+    assert legacy.skipped_occurrences == 0, "an absent count reports nothing"
+
+
+def test_a_junk_skip_count_reads_as_zero_and_does_not_take_the_batch_with_it(
+    tmp_path: Path,
+) -> None:
+    rows = [
+        {"text": str(i), "sender": {}, "wake": True, "wake_id": "w1", "skipped_occurrences": raw}
+        for i, raw in enumerate(["soon", -4, None, True, 2.0])
+    ]
+    inbox_path(tmp_path).write_text(
+        "\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8"
+    )
+    assert [line.skipped_occurrences for line in drain_inbox(tmp_path)] == [0, 0, 0, 0, 2]
+
+
+@pytest.mark.parametrize(
+    ("deltas", "total"), [((2, 1), 3), ((2, 0), 2), ((0, 3), 3)], ids=["2+1", "2+0", "0+3"]
+)
+def test_coalescing_sums_skips_independently_of_fires_and_keeps_the_envelope_first(
+    deltas: tuple[int, int], total: int
+) -> None:
+    rows = [_skipped_row(occurrence=n + 1, skipped=d) for n, d in enumerate(deltas)]
+    (merged,) = coalesce_wake_rows(rows)
+    assert merged.skipped_occurrences == total
+    assert merged.wake_fires == 2, "two fires, whatever the skips"
+    envelope, paragraph, note, message = merged.text.split("\n\n")
+    assert envelope.startswith("(alarm) Scheduled wake w1 (2,"), "latest envelope leads"
+    assert paragraph == _skip_paragraph(total), "ONE combined paragraph"
+    assert note.startswith("(This wake fired 2 times")
+    assert message == "standup", "the verbatim latest message"
+    assert merged.text.count("were missed") + merged.text.count("was missed") == 1
+
+
+def test_re_coalescing_sums_aggregated_rows_and_a_single_row_is_untouched() -> None:
+    once = coalesce_wake_rows([_skipped_row(occurrence=n, skipped=d) for n, d in ((1, 2), (2, 1))])
+    assert once[0].skipped_occurrences == 3 and once[0].wake_fires == 2
+    # A defer re-spools the merged row alone: nothing to merge, nothing rewritten.
+    (alone,) = coalesce_wake_rows([once[0]])
+    assert alone is once[0]
+    # A third fire lands: the aggregated row's count is SUMMED, never re-derived.
+    again = coalesce_wake_rows([once[0], _skipped_row(occurrence=3, skipped=1)])
+    assert len(again) == 1
+    assert again[0].skipped_occurrences == 4 and again[0].wake_fires == 3
+    assert again[0].text.count("occurrences were missed") == 1
+    assert again[0].text.split("\n\n")[1] == _skip_paragraph(4)
+    # ...and a zero-skip third fire keeps what the first two reported.
+    quiet = coalesce_wake_rows([once[0], _skipped_row(occurrence=3, skipped=0)])
+    assert quiet[0].skipped_occurrences == 3
+    assert quiet[0].text.split("\n\n")[1] == _skip_paragraph(3)
+
+
+def test_a_zero_skip_group_composes_exactly_the_text_it_always_did() -> None:
+    from local_operator.session.runtime import inbox as inbox_module
+
+    rows = [_fire_row("standup", occurrence=n) for n in (20, 21, 22)]
+    (merged,) = coalesce_wake_rows(rows)
+    envelope = _wake_text("standup", 22).split("\n\n")[0]
+    assert merged.text == (
+        f"{envelope}\n\n{inbox_module._COALESCED_NOTE.format(count=3)}\n\nstandup"
+    )
+    assert merged.skipped_occurrences == 0
+    assert "skipped_occurrences" not in merged.to_json()
+
+
+def test_only_the_generated_paragraph_is_stripped_never_the_users_words() -> None:
+    quoted = f"{_skip_paragraph(2)}\n\nthen the real instructions"
+    first = coalesce_wake_rows([_fire_row("earlier"), _fire_row(quoted, occurrence=2)])[0]
+    assert first.skipped_occurrences == 0
+    assert quoted in first.text, "a message that quotes the paragraph keeps it"
+
+
+def test_delivery_rows_preserve_the_summed_skips_and_the_raw_ordinals(tmp_path: Path) -> None:
+    from local_operator.session.runtime.inbox import InboxReadBatch
+
+    batch = InboxReadBatch(tmp_path)
+    batch.rows = [
+        (0, _skipped_row(occurrence=1, skipped=2)),
+        (1, _skipped_row(occurrence=2, skipped=1)),
+    ]
+    ((ordinals, merged),) = batch.delivery_rows()
+    assert ordinals == (0, 1)
+    assert merged.skipped_occurrences == 3
