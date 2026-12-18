@@ -99,5 +99,15 @@
   "relay.asks.chip.withdrawn": "retirée",
   "relay.asks.chip.expired": "expirée",
   "relay.asks.chip.label": "Question {id}, {state} : {question}. Activez pour l’afficher.",
-  "relay.asks.chip.label_bare": "Question {id}, {state}. Activez pour l’afficher."
+  "relay.asks.chip.label_bare": "Question {id}, {state}. Activez pour l’afficher.",
+  "relay.asks.arrival.one": "Nouvelle question de {name}",
+  "relay.asks.arrival.one_unnamed": "Nouvelle question",
+  "relay.asks.arrival.many_same": "{count, plural, one {# nouvelle question de {name}} many {# nouvelles questions de {name}} other {# nouvelles questions de {name}}}",
+  "relay.asks.arrival.many_mixed": "{count, plural, one {# nouvelle question} many {# nouvelles questions} other {# nouvelles questions}}",
+  "relay.asks.arrival.urgent": "Urgent",
+  "relay.asks.arrival.answer": "Répondre",
+  "relay.asks.arrival.close": "Fermer",
+  "relay.asks.arrival.announce": "{title}. {question}",
+  "relay.asks.dock.out_of_date": "peut ne pas être à jour",
+  "relay.asks.bell.waiting": "Boîte de réception, {count, plural, one {# question en attente} many {# de questions en attente} other {# questions en attente}}"
 }

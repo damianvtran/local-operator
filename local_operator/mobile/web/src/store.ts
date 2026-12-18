@@ -92,6 +92,10 @@ let sessions: SessionSummary[] = [];
    inline session-mention pills. */
 let sessionsById = new Map<string, SessionSummary>();
 let sessionsConnected = false;
+/* Client-clock ms of the last accepted list frame, for the ask watcher's stall
+   check (`streamLiveness`): a stream that reads connected while nothing arrives
+   is the failure with no signal. Not a render input, so it never emits. */
+let listFrameAt: number | null = null;
 /* Monotonic count of ACCEPTED list frames. Consumers that need "has a newer
    authoritative frame arrived?" read this, never the `sessions` array's
    identity: identity is only a change signal for `useSyncExternalStore`
@@ -188,6 +192,7 @@ let pinMarks: ReadonlyMap<string, boolean> = new Map();
    would be a poll disguised as an event. */
 let asksRevision = 0;
 let asksSignature = "";
+let waitingTotal = 0;
 const projections = new Map<string, ProjectionSlot>();// useSyncExternalStore requires referentially stable snapshots, including the
 // first render before the route's effect has subscribed its SSE stream.
 const EMPTY_PROJECTION_SLOT: ProjectionSlot = { projection: null, connected: false };
@@ -455,6 +460,24 @@ export function useProjection(sessionId: string): ProjectionSlot {
 	);
 }
 
+/** The list stream as the ask watcher reads it: when it last spoke and whether
+    it is connected. Plain reads, no subscription. */
+export function listStreamHealth(): { lastFrameAt: number | null; connected: boolean } {
+	return { lastFrameAt: listFrameAt, connected: sessionsConnected };
+}
+
+/** A conversation's display name off the list, for the arrival banner. */
+export function sessionNameOf(sessionId: string): string | undefined {
+	const name = sessionsById.get(sessionId)?.conversation_name;
+	return name ? name : undefined;
+}
+
+/** Waiting asks across every conversation, as the list stream reports them
+    (`asks_open` per row): the bell's number, live without a read. */
+export function useWaitingTotal(): number {
+	return useSyncExternalStore(subscribe, () => waitingTotal);
+}
+
 /** A counter that moves whenever the outstanding-ask population changes.
 
     The aggregate asks sheet subscribes to it so a new ask (or one settled on
@@ -535,6 +558,7 @@ export function asksPopulationSignature(rows: SessionSummary[]): string {
 }
 
 function publishAsksRevision(rows: SessionSummary[]): void {
+	waitingTotal = rows.reduce((sum, row) => sum + (Number(row?.asks_open) > 0 ? Number(row.asks_open) : 0), 0);
 	const next = asksPopulationSignature(rows);
 	if (next === asksSignature) return;
 	asksSignature = next;
@@ -825,6 +849,7 @@ function openSessionListStream(): () => void {
 					notificationsBlock = readNotificationsBlock(payload.notifications);
 					wireCatalogueLoader.invalidateCapabilities();
 					sessionsConnected = connected;
+					listFrameAt = Date.now();
 					publishAsksRevision(payload.sessions);
 					/* A frame is the daemon's answer for every row it carries, so a mark
 					   it AGREES with has been confirmed and is dropped: from here the

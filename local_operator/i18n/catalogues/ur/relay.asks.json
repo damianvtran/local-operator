@@ -99,5 +99,15 @@
   "relay.asks.chip.withdrawn": "واپس لیا گیا",
   "relay.asks.chip.expired": "میعاد ختم",
   "relay.asks.chip.label": "سوال {id}، {state}: {question}۔ دکھانے کے لیے فعال کریں۔",
-  "relay.asks.chip.label_bare": "سوال {id}، {state}۔ دکھانے کے لیے فعال کریں۔"
+  "relay.asks.chip.label_bare": "سوال {id}، {state}۔ دکھانے کے لیے فعال کریں۔",
+  "relay.asks.arrival.one": "{name} کی طرف سے نیا سوال",
+  "relay.asks.arrival.one_unnamed": "نیا سوال",
+  "relay.asks.arrival.many_same": "{count, plural, one {{name} کی طرف سے # نیا سوال} other {{name} کی طرف سے # نئے سوالات}}",
+  "relay.asks.arrival.many_mixed": "{count, plural, one {# نیا سوال} other {# نئے سوالات}}",
+  "relay.asks.arrival.urgent": "فوری",
+  "relay.asks.arrival.answer": "جواب دیں",
+  "relay.asks.arrival.close": "بند کریں",
+  "relay.asks.arrival.announce": "{title}۔ {question}",
+  "relay.asks.dock.out_of_date": "پرانا ہو سکتا ہے",
+  "relay.asks.bell.waiting": "ان باکس، {count, plural, one {# سوال انتظار میں} other {# سوالات انتظار میں}}"
 }

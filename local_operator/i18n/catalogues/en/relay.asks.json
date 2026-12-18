@@ -99,5 +99,15 @@
   "relay.asks.chip.withdrawn": "withdrawn",
   "relay.asks.chip.expired": "expired",
   "relay.asks.chip.label": "Ask {id}, {state}: {question}. Activate to show.",
-  "relay.asks.chip.label_bare": "Ask {id}, {state}. Activate to show."
+  "relay.asks.chip.label_bare": "Ask {id}, {state}. Activate to show.",
+  "relay.asks.arrival.one": "New question from {name}",
+  "relay.asks.arrival.one_unnamed": "New question",
+  "relay.asks.arrival.many_same": "{count, plural, one {# new question from {name}} other {# new questions from {name}}}",
+  "relay.asks.arrival.many_mixed": "{count, plural, one {# new question} other {# new questions}}",
+  "relay.asks.arrival.urgent": "Urgent",
+  "relay.asks.arrival.answer": "Answer",
+  "relay.asks.arrival.close": "Close",
+  "relay.asks.arrival.announce": "{title}. {question}",
+  "relay.asks.dock.out_of_date": "may be out of date",
+  "relay.asks.bell.waiting": "Inbox, {count, plural, one {# question waiting} other {# questions waiting}}"
 }

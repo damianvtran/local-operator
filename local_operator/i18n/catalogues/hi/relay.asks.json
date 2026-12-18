@@ -99,5 +99,15 @@
   "relay.asks.chip.withdrawn": "वापस लिया गया",
   "relay.asks.chip.expired": "समय सीमा समाप्त",
   "relay.asks.chip.label": "सवाल {id}, {state}: {question}। दिखाने के लिए सक्रिय करें।",
-  "relay.asks.chip.label_bare": "सवाल {id}, {state}। दिखाने के लिए सक्रिय करें।"
+  "relay.asks.chip.label_bare": "सवाल {id}, {state}। दिखाने के लिए सक्रिय करें।",
+  "relay.asks.arrival.one": "{name} से नया सवाल",
+  "relay.asks.arrival.one_unnamed": "नया सवाल",
+  "relay.asks.arrival.many_same": "{count, plural, one {{name} से # नया सवाल} other {{name} से # नए सवाल}}",
+  "relay.asks.arrival.many_mixed": "{count, plural, one {# नया सवाल} other {# नए सवाल}}",
+  "relay.asks.arrival.urgent": "अत्यावश्यक",
+  "relay.asks.arrival.answer": "उत्तर दें",
+  "relay.asks.arrival.close": "बंद करें",
+  "relay.asks.arrival.announce": "{title}। {question}",
+  "relay.asks.dock.out_of_date": "पुराना हो सकता है",
+  "relay.asks.bell.waiting": "इनबॉक्स, {count, plural, one {# सवाल प्रतीक्षा में} other {# सवाल प्रतीक्षा में}}"
 }

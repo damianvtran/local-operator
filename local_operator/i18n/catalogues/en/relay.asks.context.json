@@ -512,5 +512,55 @@
     "role": "help",
     "maxCells": 64,
     "note": "Same accessible name as the chip label, for an ask this session knows but whose question text it does not hold. {id} is the ask id, {state} the one-word state. Ends with an instruction to activate the chip."
+  },
+  "relay.asks.arrival.one": {
+    "role": "heading",
+    "maxCells": 80,
+    "note": "First line of the banner that drops in at the top of the page when ONE new question arrives from a named conversation. {name} is the conversation's name (user text; do not translate). Same wording as the phone app. Sentence case, no final full stop."
+  },
+  "relay.asks.arrival.one_unnamed": {
+    "role": "heading",
+    "maxCells": 48,
+    "note": "First line of the arrival banner when one new question arrives in the conversation already on screen, or its conversation has no name yet. Sentence case, no final full stop."
+  },
+  "relay.asks.arrival.many_same": {
+    "role": "heading",
+    "maxCells": 80,
+    "note": "First line of the arrival banner when several questions arrive within a few seconds from the SAME conversation. {count} is 2 or more; {name} is the conversation's name (user text). Plural arms per language."
+  },
+  "relay.asks.arrival.many_mixed": {
+    "role": "heading",
+    "maxCells": 64,
+    "note": "First line of the arrival banner when several questions arrive within a few seconds from DIFFERENT conversations. {count} is 2 or more. Plural arms per language."
+  },
+  "relay.asks.arrival.urgent": {
+    "role": "meta",
+    "maxCells": 16,
+    "note": "Small tag beside the arrival banner's first line when the new question is marked urgent. One word, sentence case."
+  },
+  "relay.asks.arrival.answer": {
+    "role": "button",
+    "maxCells": 20,
+    "note": "The banner's one button: opens the conversation with the questions sheet on the new question. Imperative verb, sentence case, no final full stop."
+  },
+  "relay.asks.arrival.close": {
+    "role": "button",
+    "maxCells": 20,
+    "note": "Accessible name of the banner's close button (sighted readers can also swipe it up). The question stays waiting. One word."
+  },
+  "relay.asks.arrival.announce": {
+    "role": "status",
+    "maxCells": 120,
+    "note": "What a screen reader says when the arrival banner appears: the banner's first line, then the question's text. {title} already ends without a full stop; {question} is the agent's text (do not translate). Keep the two as separate sentences."
+  },
+  "relay.asks.dock.out_of_date": {
+    "role": "status",
+    "maxCells": 32,
+    "note": "Small grey mark on the questions chip when the page cannot confirm the list is current (the connection dropped for a few seconds). Lowercase, no final full stop; it follows the count, as in '1 question waiting, may be out of date'. Pressing the chip refreshes the list."
+  },
+  "relay.asks.bell.waiting": {
+    "role": "help",
+    "maxCells": 64,
+    "note": "Accessible name of the inbox bell on the conversation screen when questions are waiting. {count} is the number of waiting questions across every conversation (the badge's number). Plural arms per language; the bare bell says only the word for the inbox."
   }
 }

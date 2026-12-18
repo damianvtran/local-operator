@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "relay.asks",
-  "history_sha256": "f8148b188ab89322c7d66d36baf1f630b614fdc96ed2e7d4f872bbe3f5104eda",
+  "history_sha256": "cb718b9a4cd8ff1481de99620c98ae78be2ca06d8649dea3372e7d57fd0ef948",
   "entries": [
     {
       "locale": "vi",
@@ -78,6 +78,31 @@
       },
       "status": "passed",
       "note": "Relay ask-id foot and chip delta, independent audit 2026-11-23 by i18n-auditor 35f05771f20c (anthropic/claude-sonnet-5-5, no fallback): 14 new relay.asks.id.* / relay.asks.chip.* keys audited, 2 edited by the audit (2 findings: 2 minor, 0 nit, 0 unresolved blocker/major); 87 unchanged keys carried by byte proof from the passed e19bac73 row. Source d417c862f4b4af8f52dec92942b50c2d6e9f872d332d8d0b6b0ea89402b8ba5b and target 6b0a4233bd997740c467f98d4c961b7837ff11f8f29f1f5b80c31bd99f447678 recomputed from the files. Evidence: i18n/audits/evidence/vi/relay.asks/relayid-r1-35f05771f20c/record.json"
+    },
+    {
+      "locale": "vi",
+      "namespace": "relay.asks",
+      "source_sha256": "6b7ec92cd029f31f6e3281452f6147911e4a39d1a0c73b5e589f147f0e0ffca4",
+      "translator": {
+        "agent": "i18n-translator (lopdev team role, same team as this auditor; commit 986e0e886c feat(i18n): translate relay ask arrival keys, PR #5448)",
+        "model": "anthropic/claude-sonnet-5-5",
+        "fallback": "not recorded in the commit",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": "independent i18n auditor (lopdev i18n-auditor task, session 66c81f20be9f; not the translator and did not write or edit the translation or the English source; SAME MODEL as the translator, a separate agent session with no shared context)",
+        "session": "66c81f20be9f",
+        "model": "anthropic/claude-sonnet-5-5",
+        "fallback": "none observed in this session",
+        "date": "2026-12-18",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0
+      },
+      "status": "passed",
+      "note": "PR #5448 relay ask arrival-banner and inbox-bell delta, independent audit 2026-12-18 by i18n-auditor 66c81f20be9f (anthropic/claude-sonnet-5-5, no fallback): 10 new relay.asks.arrival.*, dock.out_of_date and bell.waiting keys passed with 0 findings; 101 unchanged keys carried by byte proof from the passed d417c862 row. Same-model disclosure: translator and auditor are both anthropic/claude-sonnet-5-5; they are different agents/sessions, which is what AGENTS.md and docs/I18N.md require ('never the same agent'); neither forbids a shared model. Source 6b7ec92cd029f31f6e3281452f6147911e4a39d1a0c73b5e589f147f0e0ffca4 and target 13a60ae0f61d89bd98c91072ccd0c292852a8dda9c91dbfb73b55aa3fc2ef7a2 recomputed from the files. Evidence: i18n/audits/evidence/vi/relay.asks/relayarrival-r1-66c81f20be9f/record.json"
     }
   ]
 }

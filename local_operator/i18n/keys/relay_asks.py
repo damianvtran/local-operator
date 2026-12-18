@@ -9,6 +9,42 @@ from __future__ import annotations
 from ..messages import Msg
 
 
+def arrival_announce(*, title: str, question: str) -> Msg:
+    return Msg("relay.asks.arrival.announce", {"title": title, "question": question})
+
+
+def arrival_answer() -> Msg:
+    return Msg("relay.asks.arrival.answer", {})
+
+
+def arrival_close() -> Msg:
+    return Msg("relay.asks.arrival.close", {})
+
+
+def arrival_many_mixed(*, count: int | float) -> Msg:
+    return Msg("relay.asks.arrival.many_mixed", {"count": count})
+
+
+def arrival_many_same(*, count: int | float, name: str) -> Msg:
+    return Msg("relay.asks.arrival.many_same", {"count": count, "name": name})
+
+
+def arrival_one(*, name: str) -> Msg:
+    return Msg("relay.asks.arrival.one", {"name": name})
+
+
+def arrival_one_unnamed() -> Msg:
+    return Msg("relay.asks.arrival.one_unnamed", {})
+
+
+def arrival_urgent() -> Msg:
+    return Msg("relay.asks.arrival.urgent", {})
+
+
+def bell_waiting(*, count: int | float) -> Msg:
+    return Msg("relay.asks.bell.waiting", {"count": count})
+
+
 def card_choose_any() -> Msg:
     return Msg("relay.asks.card.choose_any", {})
 
@@ -159,6 +195,10 @@ def disclosure_answer_first() -> Msg:
 
 def disclosure_held_shut() -> Msg:
     return Msg("relay.asks.disclosure.held_shut", {})
+
+
+def dock_out_of_date() -> Msg:
+    return Msg("relay.asks.dock.out_of_date", {})
 
 
 def dock_timed_out(*, count: int | float) -> Msg:

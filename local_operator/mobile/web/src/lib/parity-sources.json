@@ -14,5 +14,12 @@
 		"path": "scripts/fixtures/quiet-groups.parity.json",
 		"sha256": "ba02cd3d62ef763f97023d055d1951f88539de351a01cae5765ba899d4738138",
 		"note": "The relay authored these bytes (9a0bb4ec933, 2026-10-16) and the desktop adopted them verbatim in its round-1 C0 head; this pin is the content hash only, because a commit id cannot be verified from the bytes and names a tree that may legitimately be ahead of them."
+	},
+	"ask-rules.vectors.json": {
+		"repo": "damianvtran/local-operator-mobile",
+		"path": "fixtures/relay/synthetic/ask-rules.vectors.json",
+		"revision": "f28b19bbc87e62d51f4b999250d10def77964ac4",
+		"sha256": "accede4cdf978c1254b7aa5865cbc286bfe87f6c1ed7c88cffccc590d05e242c",
+		"note": "The ask rules' behaviour vectors, copied byte-for-byte from the app (canonical; PR #528, last touched at this revision, still current at cbe0bdde). A rule change is made THERE first (vectors and functions in one PR), then re-vendored here and re-pinned; never edit this copy. Run against lib/asks.ts, lib/ask-foreground.ts and lib/ask-state.ts by ask-rules.vectors.test.ts."
 	}
 }

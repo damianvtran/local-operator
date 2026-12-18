@@ -99,5 +99,15 @@
   "relay.asks.chip.withdrawn": "retirada",
   "relay.asks.chip.expired": "caducada",
   "relay.asks.chip.label": "Pregunta {id}, {state}: {question}. Activa para mostrarla.",
-  "relay.asks.chip.label_bare": "Pregunta {id}, {state}. Activa para mostrarla."
+  "relay.asks.chip.label_bare": "Pregunta {id}, {state}. Activa para mostrarla.",
+  "relay.asks.arrival.one": "Nueva pregunta de {name}",
+  "relay.asks.arrival.one_unnamed": "Nueva pregunta",
+  "relay.asks.arrival.many_same": "{count, plural, one {# nueva pregunta de {name}} many {# nuevas preguntas de {name}} other {# nuevas preguntas de {name}}}",
+  "relay.asks.arrival.many_mixed": "{count, plural, one {# nueva pregunta} many {# nuevas preguntas} other {# nuevas preguntas}}",
+  "relay.asks.arrival.urgent": "Urgente",
+  "relay.asks.arrival.answer": "Responder",
+  "relay.asks.arrival.close": "Cerrar",
+  "relay.asks.arrival.announce": "{title}. {question}",
+  "relay.asks.dock.out_of_date": "puede no estar al día",
+  "relay.asks.bell.waiting": "Bandeja de entrada, {count, plural, one {# pregunta en espera} many {# de preguntas en espera} other {# preguntas en espera}}"
 }

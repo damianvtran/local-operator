@@ -350,31 +350,108 @@ export function dockAsk(rows: PendingAsk[] | undefined | null): PendingAsk | nul
 	return outstanding.length > 0 ? outstanding[0] : null;
 }
 
-/** The HEAD ask: the OLDEST still-open ask.
+/** The HEAD ask: the first WAITING ask in queue order (`compareWaiting`).
  *
  *  Deliberately NOT `rows[0]`. The published list leads with the NEWEST open
  *  ask, while a bar that jumped to each new arrival would move under the user's
- *  finger mid-tap; the design names this divergence (§4's A2 addendum, and
- *  `asks/render.mirror_card`, which picks the same head for the legacy mirror).
+ *  finger mid-tap; the design names this divergence (§4's A2 addendum). It was
+ *  the OLDEST open ask until the operator's 2026-12-17 order ruling ("urgent
+ *  first, then nearest deadline, then oldest"), which the phone app already
+ *  follows, so the bar here and there lead with the same ask.
  *  A `timed_out` ask is not a head: it is still answerable but it is no longer
  *  the thing the agent is waiting on, so the bar's count and its headline must
  *  not be built from it.
  */
 export function headAsk(rows: PendingAsk[] | undefined | null): PendingAsk | null {
+	return waitingAsks(rows)[0] ?? null;
+}
+
+/* ------------------------------------------------------------------ */
+/* THE SHARED ASK RULES (ask revamp, PR 3a)                            */
+/*                                                                     */
+/* Ports of `src/features/session/asks.ts` in local-operator-mobile —  */
+/* the app's copy is canonical, and `ask-rules.vectors.json` (vendored */
+/* beside this file, pinned in `parity-sources.json`) is the one case  */
+/* list both run. Change a rule there first, then re-vendor.           */
+/* ------------------------------------------------------------------ */
+
+/** Whether an ask is WAITING on someone. Narrower than `isOutstanding` above,
+ *  which keeps a timed-out row on screen so its Dismiss stays reachable: a
+ *  timed-out ask is settled by its deadline and counts for nothing (operator
+ *  ruling 2026-12-17). */
+const isWaiting = (row: { status?: unknown } | null | undefined): boolean =>
+	String(row?.status || "open") === "open";
+
+/** What the queue order reads: narrower than `PendingAsk` so the shared vectors
+ *  run the same function over bare rows. */
+export type AskOrderFacts = Pick<
+	PendingAsk,
+	"ask_id" | "created_at" | "expires_at" | "urgent" | "status"
+>;
+
+/** The queue order: urgent first, then the nearest deadline, then the oldest.
+ *  An ask with no deadline (`expires_at` 0 or absent) sorts AFTER every dated
+ *  one; remaining ties break by `ask_id`. A deadline already past still sorts by
+ *  its date: the runtime, not this clock, decides when it stops waiting. */
+export function compareWaiting(a: AskOrderFacts, b: AskOrderFacts): number {
+	if (Boolean(a.urgent) !== Boolean(b.urgent)) return a.urgent ? -1 : 1;
+	const aDeadline = Number(a.expires_at) > 0 ? Number(a.expires_at) : Infinity;
+	const bDeadline = Number(b.expires_at) > 0 ? Number(b.expires_at) : Infinity;
+	if (aDeadline !== bDeadline) return aDeadline < bDeadline ? -1 : 1;
+	const aCreated = Number(a.created_at) || 0;
+	const bCreated = Number(b.created_at) || 0;
+	if (aCreated !== bCreated) return aCreated < bCreated ? -1 : 1;
+	const aId = String(a.ask_id);
+	const bId = String(b.ask_id);
+	return aId < bId ? -1 : aId > bId ? 1 : 0;
+}
+
+/** The asks still WAITING, in queue order. Nothing else is in it. */
+export function waitingAsks<T extends AskOrderFacts>(
+	rows: readonly T[] | undefined | null,
+): T[] {
+	if (!Array.isArray(rows)) return [];
+	return rows.filter(isWaiting).sort(compareWaiting);
+}
+
+/** THE count: how many asks are waiting. One number for the dock, the session
+ *  row chip, the bell badge and the sheet title (design spec §2). It counts
+ *  ASKS — the unit `asks_open` carries — never the questions inside them. */
+export function waitingCount(rows: readonly AskOrderFacts[] | undefined | null): number {
+	return waitingAsks(rows).length;
+}
+
+/** The sheet title as a key plus its number (no English here); derived from the
+ *  waiting asks only, so answered or timed-out rows read `caught_up`. */
+export type AskSheetTitle = { key: "waiting"; count: number } | { key: "caught_up" };
+
+export function askSheetTitle(rows: readonly AskOrderFacts[] | undefined | null): AskSheetTitle {
+	const count = waitingCount(rows);
+	return count > 0 ? { key: "waiting", count } : { key: "caught_up" };
+}
+
+/** What the sheet does after an ask settles: step to `askId`, or — nothing left
+ *  waiting — caught up. `remaining` counts the asks still waiting. */
+export type AdvanceAfterSettle =
+	| { kind: "next"; askId: string; remaining: number }
+	| { kind: "caught_up" };
+
+/** The WAITING ask after `settledId` in queue order, wrapping to the first. The
+ *  settled ask keeps its place by its own facts, so the list may be passed from
+ *  before or after the settle; an id not in the list steps to the head. */
+export function advanceAfterSettle(
+	rows: readonly AskOrderFacts[] | undefined | null,
+	settledId: string,
+): AdvanceAfterSettle {
 	const list = Array.isArray(rows) ? rows : [];
-	let head: PendingAsk | null = null;
-	for (const row of list) {
-		if (String(row?.status || "") !== "open") continue;
-		if (
-			head === null ||
-			Number(row.created_at) < Number(head.created_at) ||
-			(Number(row.created_at) === Number(head.created_at) &&
-				String(row.ask_id) < String(head.ask_id))
-		) {
-			head = row;
-		}
-	}
-	return head;
+	const ring = list
+		.filter((row) => row.ask_id === settledId || isWaiting(row))
+		.sort(compareWaiting);
+	const at = ring.findIndex((row) => row.ask_id === settledId);
+	const waiting = ring.filter((row) => row.ask_id !== settledId);
+	if (waiting.length === 0) return { kind: "caught_up" };
+	const next = ring.slice(at + 1).find((row) => row.ask_id !== settledId) ?? waiting[0];
+	return { kind: "next", askId: next.ask_id, remaining: waiting.length };
 }
 
 /** Every recommended row of a question, as indexes into its `options`.
