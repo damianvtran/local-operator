@@ -42,6 +42,7 @@ def _parser() -> argparse.ArgumentParser:
 
 
 PEER = "cloud-node-1"
+PEER_DEVICE = "d_428cb39f92ebbd094acf5d30a2db7bfb"
 SESSION = "9e7d35e4e41f"
 
 
@@ -238,7 +239,7 @@ def _remote_row(
     live_state: str = "busy",
     reachable: bool = True,
     reason: str = "",
-    device_id: str = "d_428cb39f92ebbd094acf5d30a2db7bfb",
+    device_id: str = PEER_DEVICE,
     device_name: str = PEER,
 ) -> SessionRow:
     return SessionRow(
@@ -255,11 +256,14 @@ def _remote_row(
 
 
 def _patch_peer_rows(monkeypatch: pytest.MonkeyPatch, rows: list[SessionRow]) -> None:
-    """Stand in for the name tier's catalogue read, as ``_patch_unresolved`` does
-    for the failure path's: the rows the named peer reported, no relay dialled."""
+    """Stand in for the named peer's membership and catalogue rows, with no dial."""
+    from local_operator.network import peers
+    from local_operator.session import peer_rows as peer_rows_mod
 
-    import local_operator.session.peer_rows as peer_rows_mod
-
+    members = {PEER_DEVICE: PEER}
+    members.update((row.owner_device, row.owner_device_name) for row in rows)
+    known = [peers.KnownPeer(device, name) for device, name in members.items()]
+    monkeypatch.setattr(peers, "known_peers", lambda _root: known)
     monkeypatch.setattr(peer_rows_mod, "peer_session_rows", lambda _root=None: tuple(rows))
 
 
@@ -1443,11 +1447,9 @@ def test_a_receipt_this_build_cannot_read_is_unreported(
 # ---------------------------------------------------------------------------
 # id-or-name targets (sessions-remote-tools.md §3B)
 #
-# A pilot target may be an id OR a conversation name: the exact id resolves
-# anywhere on the mesh (unchanged), and a name resolves through the pure
-# selector over the rows THIS --peer reported. What these cells pin is the
-# wiring: which read runs, what the receipt names, and that an ambiguous word
-# refuses BEFORE a viewer exists or a frame is written.
+# A pilot target may be an id OR a conversation name. An exact owner/id pair
+# takes precedence over a globally unique id; a name resolves only over the
+# selected device's rows. An ambiguous word refuses BEFORE a viewer exists.
 
 
 def test_a_send_target_resolves_a_name_through_the_peers_rows(
@@ -1543,51 +1545,134 @@ def test_a_name_on_another_device_is_not_this_peers(
 # ---------------------------------------------------------------------------
 
 
+def _save_pilot_members(root: Path, *devices: tuple[str, str]) -> None:
+    from local_operator.network import store
+    from local_operator.network.types import MemberRecord, NetworkRecord
+
+    store.save(
+        NetworkRecord(
+            "n_pilot_fixture",
+            "pilot fixture",
+            members=[MemberRecord(device, name=name) for device, name in devices],
+        ),
+        root,
+    )
+
+
 def test_a_created_on_peer_id_resolves_immediately_through_this_verbs_resolver(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """§9.2, at the level the remote surfaces read rows (#2008's merged fix).
-
-    A conversation created on a peer must be resolvable by every local route the
-    moment the create answers: the create's arm seeds the row
-    (``peer_rows.seed_peer_row`` — cache-only, stamped already-stale so it
-    answers id resolution but never a listing read), and ``remote_row_for``'s
-    miss path pays the live read it documents. THE RESOLVER BELOW IS THE ONE THE
-    SURFACES RIDE: the pilot verbs run it at ``_resolve_act_target``, and the
-    sessions tool's remote resume/stop/peek shell into those verbs.
-
-    The cell asserts IMMEDIACY without encoding the window: the cache-first read
-    must answer from the seed with NO listing read at all — proved by poisoning
-    the read this route would otherwise pay.
-    """
-    from local_operator.session import peer_rows as peer_rows_mod
-    from local_operator.session.peer_rows import (
-        clear_cache,
-        peer_session_row,
-        seed_peer_row,
+    """The create handout answers its exact address, not bare-id uniqueness."""
+    from local_operator.network import store
+    from local_operator.server.routes.desktop_sessions import _seed_created_peer_row
+    from local_operator.session import peer_rows
+    from local_operator.session.remote_open import (
+        remote_row_and_silence,
+        remote_row_for,
     )
-    from local_operator.session.remote_open import remote_row_for
 
     root = tmp_path / "store"
     (root / "sessions").mkdir(parents=True)
-    clear_cache()
-    seed_peer_row(root, _remote_row(session_id="ffff12345678", name="fresh on the peer"))
+    _save_pilot_members(root, (PEER_DEVICE, PEER))
+    session_id = "ffff12345678"
+    _seed_created_peer_row(root, PEER, {"session_id": session_id})
 
-    def _forbidden(*_args: Any, **_kwargs: Any) -> Any:
-        raise AssertionError(
-            "resolution paid a listing read; the create's seed must answer immediately"
-        )
+    def forbid_listing(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("resolution paid a listing read; the create's seed must answer immediately")
 
-    monkeypatch.setattr(peer_rows_mod, "peer_session_rows", _forbidden)
+    with monkeypatch.context() as exact:
+        exact.setattr(peer_rows, "read_listing_snapshot", forbid_listing)
+        for selector in (PEER, PEER_DEVICE):
+            resolved, candidates = net_cli._resolve_act_target(session_id, selector, root)
+            assert candidates == ()
+            assert resolved is not None and (resolved.owner_device, resolved.id) == (
+                PEER_DEVICE,
+                session_id,
+            )
+            scoped = remote_row_and_silence(session_id, root, owner_device=PEER_DEVICE)
+            assert scoped == (resolved, ())
+        # The cache-only guard still sees the handout; existence is not routing authority.
+        assert peer_rows.peer_session_row(session_id, root) is not None
 
-    resolved, candidates = net_cli._resolve_act_target("ffff12345678", PEER, root)
-    assert candidates == ()
-    assert resolved is not None and resolved.id == "ffff12345678"
-    # The cache-only guard every /resume-shaped route asks first agrees, so the
-    # next resolution is a hit rather than a second read.
-    assert peer_session_row("ffff12345678", root) is not None
-    # And the raw seam the other routes share answers the same way.
-    assert remote_row_for("ffff12345678", root) is not None
+    reads: list[Path] = []
+
+    def no_relay(config_root: Path) -> None:
+        reads.append(config_root)
+        return None
+
+    monkeypatch.setattr(store, "find_own_relay", no_relay)
+    # The bare id must ask for fresh evidence; with none, the handout cannot route it.
+    assert remote_row_for(session_id, root) is None
+    assert reads == [root]
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["cold-listing", "cached-listing"])
+def test_a_pilot_address_pins_the_viewer_to_the_named_holder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    cached: bool,
+) -> None:
+    """A collision never chooses the first row or re-resolves the viewer by bare id."""
+    from local_operator.network import projection, store
+    from local_operator.session import peer_rows, remote_open
+
+    other = "d_other"
+    _save_pilot_members(tmp_path, (PEER_DEVICE, PEER), (other, "other"), ("d_absent", "non-holder"))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(store, "find_own_relay", lambda root=None: object())
+    reads: list[str] = []
+
+    def catalogue(_self: Any, op: str) -> dict[str, Any]:
+        reads.append(op)
+        return {
+            "ok": True,
+            "peers": {
+                device: {"name": name, "reachable": True}
+                for device, name in ((other, "other"), (PEER_DEVICE, PEER))
+            },
+            "sessions": [
+                {"session_id": SESSION, "peer": {"device_id": device}, "state": "busy"}
+                for device in (other, PEER_DEVICE)
+            ],
+        }
+
+    monkeypatch.setattr(projection.RelayPeerCatalog, "_call", catalogue)
+    if cached:
+        assert len(peer_rows.peer_session_rows(tmp_path)) == 2
+    viewer = _FakeViewer()
+    opened = _Opened()
+    monkeypatch.setattr(remote_open, "open_remote_viewer", opened(viewer))
+
+    def send_to(selector: str) -> int:
+        return _run_real(["sessions", "--json", "--peer", selector, "--send", SESSION, "hi"])
+
+    assert send_to(PEER_DEVICE if cached else PEER) == 0
+    payload = ok(capsys.readouterr().out)
+    assert payload["peer"] == PEER and "peer_named" not in payload
+    assert [call["row"].owner_device for call in opened.viewer_kwargs] == [PEER_DEVICE]
+    assert viewer.waited == ["hi"]
+
+    with pytest.raises(remote_open.PeerSessionAmbiguous):
+        remote_open.remote_row_for(SESSION, tmp_path)
+    for selector in ("non-holder", "unknown-label"):
+        assert send_to(selector) == 1
+        assert ok(capsys.readouterr().out)["code"] == "session_ambiguous"
+    assert opened.calls == 1 and viewer.waited == ["hi"]
+    assert reads == ["peer_session_rows"]
+
+
+def test_a_duplicate_peer_label_cannot_select_even_the_only_listed_holder(tmp_path: Path) -> None:
+    from local_operator.session.peer_rows import seed_peer_row
+
+    _save_pilot_members(tmp_path, (PEER_DEVICE, PEER), ("d_other", PEER))
+    row = _remote_row()
+    seed_peer_row(tmp_path, row)
+
+    with pytest.raises(MeshRefusal) as refusal:
+        net_cli._resolve_act_target(row.id, PEER, tmp_path)
+    assert refusal.value.code == "ambiguous_peer"
+    assert net_cli._resolve_act_target(row.id, PEER_DEVICE, tmp_path) == (row, ())
 
 
 def test_a_stop_target_may_be_the_conversations_name(
