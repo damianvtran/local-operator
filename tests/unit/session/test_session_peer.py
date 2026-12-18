@@ -418,6 +418,16 @@ async def test_a_scheduled_wake_cuts_an_hour_long_wait_inside_a_turn(tmp_path):
     job_id = session.jobs.register("task", "reviewer", never_settles)
     turns.append(
         [
+            # A person opened this turn, so a reply is owed before a blocking
+            # wait (session/owed_reply.py); the status below is that reply.
+            StreamTextDelta(
+                delta=(
+                    "The review is running in a child job and has not reported yet. "
+                    "I am parking on it now and will relay its verdict the moment it "
+                    "lands; nothing else is in flight, nothing has changed on disk, "
+                    "and there is nothing you need to do in the meantime."
+                )
+            ),
             StreamToolCallDelta(
                 index=0,
                 id="c1",

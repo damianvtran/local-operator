@@ -38,8 +38,20 @@ def _grace(monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
     monkeypatch.setattr(comms_module, "HUB_NOTE_WAKE_GRACE_S", seconds)
 
 
+#: The status the parent writes before it parks. These turns open on a person's
+#: prompt, and a reply is owed before a blocking ``wait`` (session/owed_reply.py:
+#: without it the wait is refused). Long enough to count as the reply.
+STATUS_BEFORE_WAIT = (
+    "Status: the child is running and has not reported yet. I am parking on its job "
+    "now and will relay its result to you as soon as it lands; nothing else is in "
+    "flight, no files have changed, and there is nothing you need to do in the "
+    "meantime while the review is in progress."
+)
+
+
 def _wait_call(job_id: str, call_id: str = "w1", wait_ms: int = 600_000) -> list[StreamEvent]:
     return [
+        StreamTextDelta(delta=STATUS_BEFORE_WAIT),
         StreamToolCallDelta(
             index=0,
             id=call_id,
@@ -311,7 +323,7 @@ async def test_three_child_fan_out_costs_fewer_parent_calls(tmp_path, monkeypatc
                 if running or undelivered:
                     target = running or undelivered
                     events = _wait_call(target[0], f"w{len(self.requests)}")
-                    events[0] = StreamToolCallDelta(
+                    events[1] = StreamToolCallDelta(
                         index=0,
                         id=f"w{len(self.requests)}",
                         name="wait",

@@ -1963,6 +1963,9 @@ def sdk4_boundary(tmp_path, monkeypatch):
         def set_first_turn_mcp_wait(self, timeout_s):
             state.mcp_ready_timeout_s = timeout_s
 
+        def exempt_owed_reply(self):
+            state.owed_reply_exempt = True
+
     state.session = Session()
     state.cause = session_factory.HostingNotConfiguredError(_SDK4_OPAQUE)
 

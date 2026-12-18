@@ -6066,6 +6066,9 @@ class Session:
         self._journalled_turn_failures: set[int] = set()
         #: Whether a store refusal at turn setup was already narrated as skew.
         self._store_skew_reported = False
+        #: A programmatic host (the SDK) whose prompts no person reads replies
+        #: to: no owed-reply debt is ever recorded (:meth:`exempt_owed_reply`).
+        self._owed_reply_exempt = False
         self._run_control_input = False
         self._run_loop_iteration = False
         #: The owner's own typed words in THIS run (see ``_note_run_input``):
@@ -26218,7 +26221,7 @@ class Session:
         ``hub_receipt{actor: "operator"}`` marker), never for a row that merely
         lost its delegation mark.
         """
-        if self._headless_host or self._side_conversation:
+        if self._headless_host or self._side_conversation or self._owed_reply_exempt:
             return
         if self._parent_session_id:
             from local_operator.harness.comms import OPERATOR_ACTOR
@@ -26234,6 +26237,11 @@ class Session:
         self._owed_reply.append(
             _owed.owed_message(message_id, str(getattr(message, "text", "") or ""))
         )
+
+    def exempt_owed_reply(self) -> None:
+        """Declare a programmatic host: its prompts never owe the operator a reply."""
+        self._owed_reply_exempt = True
+        self._owed_reply.clear()
 
     def _owed_reply_answered(self) -> bool:
         """Whether an assistant message since the newest pending message pays the debt.

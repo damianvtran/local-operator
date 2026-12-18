@@ -1250,7 +1250,12 @@ async def test_a_fresh_user_turn_re_arms_the_guardrail(tmp_path) -> None:
 
 @pytest.mark.asyncio
 async def test_unseen_blocker_rewrite_and_quiet_are_not_disposition(tmp_path) -> None:
-    answer = {"events": [StreamTextDelta(delta="Waiting for the database.")]}
+    # The second sentence answers the person: "Waiting for the database." alone
+    # is a status line, which the owed-reply force (test_owed_reply.py) would
+    # re-ask before this test's todo disposition is reached.
+    answer = {
+        "events": [StreamTextDelta(delta="Waiting for the database. The deploy is blocked on it.")]
+    }
     rewrite = {
         "events": todo_call(
             "rewrite",
