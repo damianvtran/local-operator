@@ -38,7 +38,9 @@ from local_operator.vault_agent.transfer_signin import (
 )
 
 from ._v21_harness import NOW, FixtureAuthority
+from .test_native_grants import _commit, _grant
 from .test_transfer import BASE, _pin, _signed
+from .test_v21_blind_share_resolve_and_op_status import _setup_gen2_device
 
 _REDIRECT = "http://localhost:54549/callback"
 _FIRST = ProtectedChild(
@@ -370,6 +372,9 @@ class Activation:
             raise OSError(self.port.session)
         if self.fault == "cancel-publish":
             self.port.signal.abort()
+        if self.fault == "stop-publish":
+            eligibility.set_local_stop(self.port.root, True)
+            eligibility.set_local_stop(self.port.root, False)
         return self.fault != "unconfirmed"
 
 
@@ -428,6 +433,7 @@ async def test_activated_devices_are_host_only(
         ("lost-publish", "publish"),
         ("unconfirmed", "publish"),
         ("cancel-publish", "publish"),
+        ("stop-publish", "publish"),
     ],
 )
 async def test_no_partial_or_retried_activation(
@@ -474,8 +480,132 @@ async def test_no_partial_or_retried_activation(
 
 
 @pytest.mark.asyncio
+async def test_prior_stop_and_disconnect_survive_grant_changes(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch, store: AuthStore
+) -> None:
+    # A pre-upgrade device has a grant CAS and a stop but no lifecycle counter.
+    root = eligibility.vault_dir(config_dir)
+    eligibility._write_json(root / eligibility._GRANT_REVISION_NAME, {"revision": 7})
+    eligibility._write_json(root / eligibility.LOCAL_STOP_NAME, {"stopped": True})
+    stopped = SyntheticPort(config_dir, "google")
+    await stopped.login()
+    assert not stopped.install and not (config_dir / "secrets").exists()
+    eligibility.set_local_stop(config_dir, False)
+    port = SyntheticPort(config_dir, "google")
+    port.activation = activation = Activation(port, monkeypatch)
+    await port.login(store)
+    device = activation.devices[0]
+    revision = port.signin._revision()
+    assert revision is not None and revision > 0
+    eligibility.set_local_stop(config_dir, False)  # already resumed
+    assert eligibility.clear_grant(config_dir)
+    assert port.signin._revision() == revision
+    device.check_current()
+    assert eligibility.clear_device_access(config_dir) == 3
+    assert port.signin._revision() == revision + 1
+    with pytest.raises(transfer_wire.TransferError):
+        device.check_current()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "change", ["sign-out", "relogin", "switch", "hub", "route", "owner", "stop", "key"]
+    "name", [eligibility._GRANT_REVISION_NAME, eligibility._DEVICE_REVISION_NAME]
+)
+async def test_unknown_revision_cannot_skip_a_requested_stop(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch, store: AuthStore, name: str
+) -> None:
+    port = SyntheticPort(config_dir, "google")
+    port.activation = activation = Activation(port, monkeypatch)
+    await port.login(store)
+    damaged = eligibility.vault_dir(config_dir) / name
+    damaged.write_bytes(b'{"schema":1,"revision":')
+    with pytest.raises(OSError):
+        eligibility.set_local_stop(config_dir, True)
+    assert eligibility.is_locally_stopped(config_dir)
+    with pytest.raises(OSError):
+        eligibility.set_local_stop(config_dir, False)
+    assert eligibility.is_locally_stopped(config_dir)
+    with pytest.raises(transfer_wire.TransferError):
+        activation.devices[0].sign(transfer_wire.signing_message("proof", b"test"))
+
+
+@pytest.mark.asyncio
+async def test_stop_resume_on_final_live_read_withholds_signature(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch, store: AuthStore
+) -> None:
+    port = SyntheticPort(config_dir, "google")
+    port.activation = activation = Activation(port, monkeypatch)
+    await port.login(store)
+    reads = 0
+
+    def current() -> tuple[LiveRoute, ...]:
+        nonlocal reads
+        reads += 1
+        if reads == 2:  # host revalidation after the broker signed
+            eligibility.set_local_stop(config_dir, True)
+            eligibility.set_local_stop(config_dir, False)
+        return activation.routes
+
+    monkeypatch.setattr(activation, "current", current)
+    with pytest.raises(transfer_wire.TransferError):
+        activation.devices[0].sign(transfer_wire.signing_message("proof", b"test"))
+    assert reads == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutation", ["write", "enroll", "sync", "clear", "during-login"])
+async def test_ordinary_vault_updates_leave_transfer_devices_live(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch, store: AuthStore, mutation: str
+) -> None:
+    port = SyntheticPort(config_dir, "google")
+    port.activation = activation = Activation(port, monkeypatch)
+    # Existing ordinary state predates the transfer attempt. No grant cache
+    # counter, including a nonzero legacy one, is authority to revoke it.
+    gate = _setup_gen2_device(config_dir, monkeypatch, activation.fa)
+    grant = _grant(gate, 7, NOW + 3600)
+    before = eligibility.grant_cache_revision(config_dir)
+    assert before > 0
+    if mutation == "during-login":
+        monkeypatch.setattr(
+            store, "_org_hub_boundary", lambda _: eligibility.write_grant(config_dir, grant)
+        )
+    await port.login(store)
+    if mutation == "write":
+        eligibility.write_grant(config_dir, grant)
+    elif mutation == "enroll":
+        enrollment = eligibility.read_enrollment(config_dir)
+        assert enrollment is not None
+        eligibility.write_enrollment(config_dir, enrollment)
+    elif mutation == "sync":
+        assert _commit(config_dir, gate, activation.fa, [grant], now=NOW) == [grant]
+    elif mutation == "clear":
+        assert eligibility.clear_grant(config_dir)
+        eligibility.clear_enrollment(config_dir)
+    assert eligibility.grant_cache_revision(config_dir) > before
+    assert len(activation.devices) == 2
+    for device in activation.devices:
+        device.check_current()
+        message = transfer_wire.signing_message("proof", b"current")
+        Ed25519PublicKey.from_public_bytes(device.public_key).verify(device.sign(message), message)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        "sign-out",
+        "relogin",
+        "switch",
+        "hub",
+        "route",
+        "owner",
+        "stop",
+        "key",
+        "disconnect",
+        "dead",
+        "moved",
+        "wiped",
+    ],
 )
 async def test_stale_device_cannot_sign(
     config_dir: Path, monkeypatch: pytest.MonkeyPatch, store: AuthStore, change: str
@@ -491,6 +621,20 @@ async def test_stale_device_cannot_sign(
         store.delete_credential(device.owner.credential_id)
     elif change == "relogin":
         store.upsert_credential("radient", credentials)
+    elif change == "disconnect":
+        assert eligibility.clear_device_access(config_dir) == 3
+    elif change in ("dead", "moved", "wiped"):
+        db = config_dir / "auth.db"
+        before = AuthStore.native_oauth_inventory(db)
+        row = device.owner.credential_id
+        if change == "dead":
+            assert store._mark_grant_dead(row, rejected_refresh_token=None)
+        elif change == "moved":
+            assert store.mark_family_moved(row)
+        else:
+            assert store.wipe_delegated_material(row)
+        # Other reconcilers still need to see the retired row.
+        assert before and AuthStore.native_oauth_inventory(db) == before
     elif change in ("switch", "hub"):
 
         def mutate(data: dict[str, Any]) -> bool:

@@ -424,10 +424,11 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "session-directory entry.",
     ),
     "local_operator/vault_agent/eligibility.py": (
-        7,
+        8,
         "``ELIGIBILITY_NAME`` ('eligibility.json'), ``GRANT_NAME`` ('agent_access.json'), "
         "``ENROLLMENT_NAME`` ('enrollment.json'), ``LOCAL_STOP_NAME`` ('local_stop.json'), "
-        "``_GRANT_LOCK_NAME`` ('agent_access.lock'), and ``_GRANT_REVISION_NAME`` "
+        "``_DEVICE_REVISION_NAME`` ('device_lifecycle_revision.json', the stop/disconnect "
+        "fence), ``_GRANT_LOCK_NAME`` ('agent_access.lock'), and ``_GRANT_REVISION_NAME`` "
         "('agent_access_revision.json') live in the per-MACHINE <config>/vault/ directory, "
         "never inside a session directory. The gate, enrollment, grant and stop records "
         "are specific to this device's Authority identity and state. The lock and revision "

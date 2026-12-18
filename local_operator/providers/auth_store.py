@@ -3103,7 +3103,7 @@ class AuthStore:
 
     @staticmethod
     def native_oauth_inventory(
-        db_path: Path, *, api_endpoint: str | None = None
+        db_path: Path, *, api_endpoint: str | None = None, exclude_retired: bool = False
     ) -> list[tuple[Any, ...]] | None:
         """``(provider, id, login_incarnation, account, email, org, mesh_origin_type,
         credential_type)`` for every ENABLED row, with NO credential material read and
@@ -3114,7 +3114,9 @@ class AuthStore:
         decrypt every row; ``updated_at`` is left out on purpose because it moves on
         every token refresh and the reconciler's memo must not be invalidated by
         rotation. A pinned caller can also veto a changed or missing API hub
-        in this same read-only WAL snapshot as :meth:`native_lifecycle_snapshot`;
+        and, for live signers, a dead grant or moved refresh family. These
+        markers don't disable the row; reconcilers still need it by default.
+        Same read-only WAL snapshot as :meth:`native_lifecycle_snapshot`;
         ``None`` means unknown (missing/legacy/unreadable), never empty.
         """
         if not db_path.is_file():
@@ -3128,8 +3130,15 @@ class AuthStore:
                 " json_type(data, '$.mesh_origin'), credential_type"
                 " FROM auth_credentials WHERE disabled_cause IS NULL"
                 " AND (? IS NULL OR json_extract(data, '$.api_endpoint') = ?)"
+                " AND (NOT ? OR (json_extract(data, ?) IS NULL AND json_extract(data, ?) IS NULL))"
                 " ORDER BY provider, id",
-                (api_endpoint, api_endpoint),
+                (
+                    api_endpoint,
+                    api_endpoint,
+                    exclude_retired,
+                    f"$.{GRANT_DEAD_AT_KEY}",
+                    f"$.{REFRESH_FAMILY_MOVED_KEY}",
+                ),
             ).fetchall()
         except sqlite3.Error:
             return None

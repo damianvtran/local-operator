@@ -143,7 +143,12 @@ class ActivationPort(Protocol):
         ...
 
     def publish(self, devices: tuple[Device, ...]) -> bool:
-        """Return True only on atomic installation for this login, host memory only."""
+        """Atomically stage the whole set in host memory; acknowledge with True.
+
+        Devices remain inert until this returns True AND the credential commit
+        completes its final checks. Never call check_current, sign or construct
+        a TransferClient inside publish; failed handoffs never become usable.
+        """
         ...
 
 
@@ -228,11 +233,11 @@ class TransferSignIn:
 
     def _revision(self) -> int | None:
         # A stop followed by resume during the browser hop still invalidates
-        # this login. Use the existing stop/disconnect revision, not a new flag.
+        # this login. Grant refreshes are unrelated to the device lifecycle.
         with eligibility._grant_lock(self.config_dir):
             if eligibility.is_locally_stopped(self.config_dir):
                 return None
-            return eligibility._read_grant_revision(self.config_dir)
+            return eligibility._read_device_revision(self.config_dir)
 
     def _install(self, s256: bytes, expires_at: int) -> _PendingInstall | None:
         # Don't even create a signer lock in a stopped installation. Recheck
@@ -370,18 +375,21 @@ class TransferSignIn:
                 require(type(epoch) is int and 0 < epoch < 2**53)
 
         def check(revision: int | None) -> None:
-            require(revision == pending.revision and port.current() == routes)
-            require(current() and time.time() < expiry)
+            require(revision == pending.revision and current() and time.time() < expiry)
             _check_pin(pin)
+
+        async def check_attempt() -> None:
+            require(port.current() == routes)
+            check(await asyncio.to_thread(self._revision))
 
         # Grant and trust HWM file locks may wait. Keep those waits inside
         # the exchange timeout, never on the event loop or around host I/O.
-        check(await asyncio.to_thread(self._revision))
+        await check_attempt()
         bundle = await port.bootstrap()
         verifier = await asyncio.to_thread(Verifier, bundle, self.config_dir)
         require(verifier.pin == pin)
         await asyncio.to_thread(verifier.check_login_trust)
-        check(await asyncio.to_thread(self._revision))
+        await check_attempt()
         prepared = await port.prepare()
         if prepared is None:
             return None
@@ -409,7 +417,7 @@ class TransferSignIn:
 
         # No partial dispatch. Verify the entire ordered set before signing
         # anything; a shorter Authority deadline still wins after local I/O.
-        check(await asyncio.to_thread(self._revision))
+        await check_attempt()
         ids = await asyncio.to_thread(verify_prepared)
 
         def signatures() -> tuple[bytes, ...]:
@@ -428,13 +436,13 @@ class TransferSignIn:
 
         proofs = await asyncio.to_thread(signatures)
         await asyncio.to_thread(verify_prepared)
-        check(await asyncio.to_thread(self._revision))
+        await check_attempt()
         activated = await port.activate(proofs, pkce)
         if activated is None:
             return None
         require(type(activated) is tuple and len(activated) == len(routes))
         await asyncio.to_thread(verify_prepared)
-        check(await asyncio.to_thread(self._revision))
+        await check_attempt()
         records = tuple(
             _Activated(verifier, signer, route, login, pid, raw)
             for signer, route, login, pid, raw in zip(
@@ -456,6 +464,7 @@ class TransferSignIn:
                 record.device(session, owner) for record, owner in zip(records, owners, strict=True)
             )
             verify_prepared()
+            session.check(self.config_dir, pair.children[0].account)
             check(self._revision())
             # The handoff itself may fail or lose the login. Leaked partial
             # callbacks stay inert unless the complete set was acknowledged.
@@ -482,12 +491,15 @@ class _TeamKey:
     slot: str
     pk: bytes
 
+    def check_lifecycle_locked(self) -> None:
+        require(not eligibility.is_locally_stopped(self.base))
+        require(eligibility._read_device_revision(self.base) == self.revision)
+
     def check_and_sign(self, message: bytes | None = None) -> bytes:
         # The host gets a checked operation, not a retained seed. A disconnect,
         # stop/resume or lost signer cannot be repaired under a live device.
         with eligibility._signer_lifecycle_lock(self.base), eligibility._grant_lock(self.base):
-            require(not eligibility.is_locally_stopped(self.base))
-            require(eligibility._read_grant_revision(self.base) == self.revision)
+            self.check_lifecycle_locked()
             install = keys.load_seed(self.install_slot, self.base)
             require(install is not None and keys.public_key_from_seed(install) == self.install_pk)
             seed = keys.load_seed(self.slot, self.base)
@@ -510,10 +522,11 @@ class _Session:
     def check(self, base: Path, account: str) -> None:
         from local_operator.providers.auth_store import AuthStore
 
+        require(self.port.current() == self.routes and self.port.owners() == self.owners)
         # Read only enabled native rows, including the login incarnation (not
         # updated_at, which also changes on refresh). No token or fallback row.
         rows = AuthStore.native_oauth_inventory(
-            base / "auth.db", api_endpoint=DEFAULT_RADIENT_API_BASE_URL
+            base / "auth.db", api_endpoint=DEFAULT_RADIENT_API_BASE_URL, exclude_retired=True
         )
         require(
             rows is not None
@@ -523,7 +536,6 @@ class _Session:
                 for provider, row, incarnation, subject, _, _, mesh, kind in rows
             )
         )
-        require(self.port.current() == self.routes and self.port.owners() == self.owners)
 
 
 @dataclass(frozen=True, repr=False)
@@ -576,6 +588,10 @@ class _Activated:
                 # Signer custody may have waited on a broker or lock. Don't
                 # release the proof to a changed login even in the same process.
                 session.check(self.key.base, c.account)
+                # The host check itself may overlap a stop/resume. Do not
+                # hold the grant lock across callbacks; sample again after.
+                with eligibility._grant_lock(self.key.base):
+                    self.key.check_lifecycle_locked()
             return signature
 
         def check_current() -> None:
