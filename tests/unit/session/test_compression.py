@@ -3239,7 +3239,7 @@ async def test_upgrade_legacy_archives_stamps_corrupt_and_avoids_drain_livelock(
     def scripted_monotonic() -> float:
         return clock["t"]
 
-    def spy_decode(archive: Path, codec: str, destination: Path | object, *, source=None):
+    def spy_decode(archive: Path, codec: str, destination, *, source=None):
         decode_calls.append(archive.parent.name)
         clock["t"] += 20.0  # exhaust the 5s budget during bigcorr1
         return real_decode(archive, codec, destination, source=source)
