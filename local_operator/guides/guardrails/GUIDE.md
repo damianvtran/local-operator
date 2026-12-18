@@ -15,7 +15,7 @@ is a new action and needs no approval. A review-type child whose brief carries a
 `Worktree:` gets the create-only `evidence` tool because that role carries no
 `write`/`edit`; no other session gets it.
 
-**Exactly two exceptions** allow ONE byte-identical re-issue — same tool,
+**Exactly three exceptions** allow ONE byte-identical re-issue — same tool,
 byte-identical arguments (still guard-checked):
 
 1. **Re-evaluation.** Every refusal ends with `(guard <version>)`. If the
@@ -27,6 +27,16 @@ byte-identical arguments (still guard-checked):
    approving the action, or the operator's answer to an `ask` (in this session
    or a parent or child session in its task tree, on their own surface) naming
    the exact full path.
+3. **Transient busy hold.** Only when the refusal itself is marked
+   `(busy hold)` (a worktree cleanup held solely because a confirmed live
+   process held its cwd inside the checkout). Wait for the named cwd holder(s)
+   to exit — stopping only your own orphaned test or probe processes, never
+   another session's — verify no process still holds a cwd inside the worktree,
+   then re-issue the identical call once. Guard checks it afresh, and any
+   non-busy refusal is final. Never applies to `busy=unknown`, unreadable-cwd
+   hidden pids, a running owning session, dirty or foreign non-busy targets, a
+   matching user `block` rule, or a CRITICAL open-PR refusal; never reword, add
+   `--force`, or reroute.
 
 Permission to retry is not automatic execution: Guard checks the same call
 again. For a concrete path passed to an unverified program, Guard surfaces any
@@ -103,6 +113,12 @@ writing no operand or supplying another operand that remains in the argument lis
   or unsupported backend (including `reftable`) holds. Lineage proves who
   created the checkout, not permission to remove it while that creator or any
   in-tree holder is active.
+- **Create worktrees in your own command text.** A `git worktree add <path>`
+  is recorded as yours when it appears literally in the command you run, also
+  after `cd x &&` or inside `bash -c '…'`. One run as a child process of a
+  script, `make` target or other program is not, so its later cleanup is not
+  counted as your own. A script that needs a worktree takes the path as an
+  argument after you create it in your own command.
 - **When tracked deletions remain:** plain Git refuses a dirty
   checkout even with approval. Status does not prove what caused the deletions.
   Do not ask, reissue the refused call, add force to it, or switch tools. After
@@ -120,8 +136,10 @@ writing no operand or supplying another operand that remains in the argument lis
   (checking local `refs/remotes/origin/<default>` ancestry before reporting a
   stale ref, plus squash/PR merge proofs). Plain removal sheds non-sensitive
   ignored files while still holding nested `.git` repos and sensitive patterns
-  (`.env`, `.env.*`, `*.pem`, `*.key`, `*credentials*.json`, `*secret*`), which
-  route to the judge rather than a hard hold.
+  (`.env`, `.env.*`, `*.pem`, `*.key`, `*credentials*.json`, `*secret*`, local
+  Terraform state and variables outside `.terraform/`, private keys and
+  credential files such as `id_ed25519`, `*.p12` or `.npmrc`), which route to
+  the judge rather than a hard hold.
 - **Scoped consent:** a direct operator instruction approving cleanup of
   completed linked worktrees can authorize exact clean, idle, no-open-PR
   targets via the prefix judge without naming every path individually.

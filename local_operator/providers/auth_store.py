@@ -1795,6 +1795,9 @@ class AuthStore:
         self._store_uid: str | None = None
         self._sticky: dict[tuple[str, str], int] = {}
         self._round_robin: dict[str, int] = {}
+        # A successful desktop account read identifies the person shown in the
+        # UI. Keep row identity only, separate from anonymous request rotation.
+        self._desktop_login: dict[str, tuple[int, int]] = {}
         # Credentials that just failed on a PROVIDER-side fault, which is not
         # their fault and so must not block them (see ``rotate_sibling``). They
         # are merely sorted last, so an attempt moves to a sibling while the
@@ -2559,14 +2562,17 @@ class AuthStore:
         receipt rechecks its abort signal and payload before any persistence;
         serialized flags or a copied dictionary carry no admission authority.
         """
-        from local_operator.providers.oauth.radient import consume_verified_login
+        from local_operator.providers.oauth.radient import _consume_for_storage
 
         if self._read_only:
             raise AuthStoreError("A read-only credential store cannot complete a login")
-        payload = consume_verified_login(result)
+        payload, transfer_commit = _consume_for_storage(result)
+        issued: list[str] = []
         # Defer the existing parked-service notification until quarantine and
         # same-account restoration have reached their final durable state.
-        stored = self._upsert_credential_metadata("radient", payload, _notify=False)
+        stored = self._upsert_credential_metadata(
+            "radient", payload, _notify=False, _issued=issued if transfer_commit else None
+        )
         if stored.data != payload:
             raise AuthStoreError("Radient login changed before completion")
         # Fresh authenticated material supersedes automatic identity/token
@@ -2611,6 +2617,18 @@ class AuthStore:
         verified_here = self._db_path.resolve() == default_db_path().resolve()
         written = self._after_credential_write("radient", stored.id, verified_login=verified_here)
         self._org_hub_boundary("sign-in")
+        if (
+            transfer_commit is not None
+            and written.disabled_cause is None
+            and written.data == payload
+        ):
+            # A failed, disabled or superseded write must never publish a
+            # device. Conversely this optional handoff cannot fail login.
+            try:
+                (incarnation,) = issued
+                transfer_commit(written.id, incarnation)
+            except Exception:  # noqa: BLE001 - no host or signer diagnostics
+                logger.debug("Native transfer handoff unavailable")
         return written
 
     def _org_hub_config_dir(self) -> Path | None:
@@ -2912,7 +2930,12 @@ class AuthStore:
         return row
 
     def _upsert_credential_metadata(
-        self, provider: str, credential: dict[str, Any], *, _notify: bool = True
+        self,
+        provider: str,
+        credential: dict[str, Any],
+        *,
+        _notify: bool = True,
+        _issued: list[str] | None = None,
     ) -> StoredCredential:
         """Insert or update the provider's same identity; preserve other accounts.
 
@@ -2968,6 +2991,10 @@ class AuthStore:
         # Unlike updated_at this is a login event, not a refresh timestamp.
         # MCP refresh also uses upsert, so it cannot attest an incarnation yet.
         incarnation = uuid.uuid4().hex if provider != "mcp-oauth" else None
+        # Capture the locally minted incarnation, never a caller-supplied
+        # value or a later SELECT that might already see a same-row re-login.
+        if _issued is not None and incarnation is not None:
+            _issued.append(incarnation)
         now = self._now_ms()
         data_json = json.dumps(payload)
 
@@ -3075,7 +3102,9 @@ class AuthStore:
                 conn.close()
 
     @staticmethod
-    def native_oauth_inventory(db_path: Path) -> list[tuple[Any, ...]] | None:
+    def native_oauth_inventory(
+        db_path: Path, *, api_endpoint: str | None = None, exclude_retired: bool = False
+    ) -> list[tuple[Any, ...]] | None:
         """``(provider, id, login_incarnation, account, email, org, mesh_origin_type,
         credential_type)`` for every ENABLED row, with NO credential material read and
         no ``updated_at``.
@@ -3084,7 +3113,10 @@ class AuthStore:
         approval cover, and did that set change" on a timer. ``list_credentials`` would
         decrypt every row; ``updated_at`` is left out on purpose because it moves on
         every token refresh and the reconciler's memo must not be invalidated by
-        rotation. Same read-only WAL snapshot as :meth:`native_lifecycle_snapshot`;
+        rotation. A pinned caller can also veto a changed or missing API hub
+        and, for live signers, a dead grant or moved refresh family. These
+        markers don't disable the row; reconcilers still need it by default.
+        Same read-only WAL snapshot as :meth:`native_lifecycle_snapshot`;
         ``None`` means unknown (missing/legacy/unreadable), never empty.
         """
         if not db_path.is_file():
@@ -3097,7 +3129,16 @@ class AuthStore:
                 " json_extract(data, '$.email'), json_extract(data, '$.org_id'),"
                 " json_type(data, '$.mesh_origin'), credential_type"
                 " FROM auth_credentials WHERE disabled_cause IS NULL"
-                " ORDER BY provider, id"
+                " AND (? IS NULL OR json_extract(data, '$.api_endpoint') = ?)"
+                " AND (NOT ? OR (json_extract(data, ?) IS NULL AND json_extract(data, ?) IS NULL))"
+                " ORDER BY provider, id",
+                (
+                    api_endpoint,
+                    api_endpoint,
+                    exclude_retired,
+                    f"$.{GRANT_DEAD_AT_KEY}",
+                    f"$.{REFRESH_FAMILY_MOVED_KEY}",
+                ),
             ).fetchall()
         except sqlite3.Error:
             return None
@@ -5428,10 +5469,9 @@ class AuthStore:
         :class:`AuthStoreError` with the underlying transport or IdP error
         chained on ``__cause__``, so a caller can classify on it.
 
-        ``force`` skips the expiry pre-check and refreshes unconditionally, for
-        the one caller that has an authoritative rejection the clock cannot
-        see: an owner-pinned request whose bearer the server answered 401 to
-        (the bridge client, ``team_bridge``). It does NOT bypass the
+        ``force`` skips the expiry pre-check for an authoritative rejection
+        the clock cannot see: a pinned request whose bearer the server
+        answered 401 to (Team Bridge or ChatGPT usage). It does NOT bypass the
         tombstoned-grant check — a grant the IdP has declared dead is dead
         whatever the caller believes — and it stays refresh-single-flight like
         every other path through ``_ensure_oauth_fresh``.
@@ -5446,6 +5486,65 @@ class AuthStore:
         if row_guard is None:
             return await self._ensure_oauth_fresh(row, force=force)
         return await self._ensure_oauth_fresh(row, force=force, row_guard=row_guard)
+
+    async def renew_rejected_openai_access(self, access: OAuthAccess) -> str | None:
+        """Renew only the local login whose ChatGPT usage GET returned 401.
+
+        A subscription change can invalidate a bearer days before its expiry.
+        Never ask the routing cascade for a replacement: it might choose a
+        sibling, and the new usage would be attributed to the rejected login.
+        """
+        if access.kind != "oauth" or access.credential_id <= 0 or not access.account_id:
+            return None
+
+        class AlreadyRenewed(Exception):
+            """A peer rotated this login while the GET or lock was pending."""
+
+        def same_login(data: dict[str, Any]) -> bool:
+            return (
+                data.get("account_id") == access.account_id
+                and data.get("email") == access.email
+                and data.get("authorized_at") == (access.raw or {}).get("authorized_at")
+            )
+
+        def check_login(row: StoredCredential) -> None:
+            if row.provider != "openai" or not same_login(row.data):
+                raise AuthStoreError("OpenAI login changed during usage probe")
+
+        def check_rejected(row: StoredCredential) -> None:
+            check_login(row)
+            if row.data.get("access") != access.access_token:
+                raise AlreadyRenewed
+            if not row.data.get("refresh"):
+                raise AuthStoreError("OpenAI login has no refresh token")
+
+        try:
+            data = await self.ensure_oauth_fresh_or_raise(
+                access.credential_id, force=True, row_guard=check_rejected
+            )
+        except AlreadyRenewed:
+            # Reuse the winner through the normal grant/delegation checks,
+            # not by serving an unchecked database snapshot.
+            data = await self.ensure_oauth_fresh_or_raise(
+                access.credential_id, row_guard=check_login
+            )
+        if not data or not same_login(data):
+            return None
+        token = data.get("access")
+        if not isinstance(token, str) or not token or token == access.access_token:
+            return None
+        # The store can return the minted token even if logout won during
+        # the POST. A new request needs an active login, not just that result.
+        current = self._refreshable_row(access.credential_id)
+        if current is None or current.data.get("access") != token:
+            return None
+        check_login(current)
+        if (
+            self._grant_dead_at(current.data) is not None
+            or self._family_moved_at(current.data) is not None
+        ):
+            return None
+        return token
 
     def refresh_deferred(self, credential_id: int) -> bool:
         """Whether an unsettled send is holding this row's refresh off right now.
@@ -6994,31 +7093,70 @@ class AuthStore:
             )
         return identities
 
-    def current_local_oauth_account(self, provider: str) -> str | None:
-        """Prove the selected account from freshly read local state, without refresh.
+    def observe_desktop_login(self, provider: str, bearer: str, account_id: str) -> None:
+        """Bind a successful /me to its actual OAuth row, never to request fields."""
+        for row in self.list_credentials(provider):
+            if (
+                row.credential_type == "oauth"
+                and row.data.get("account_id") == account_id
+                and self._row_matches_key(row, bearer)
+            ):
+                self._desktop_login[provider] = row.id, row.created_at
+                return
+        self._desktop_login.pop(provider, None)
 
-        Unlike the advisory resolver, this must not skip a candidate just
-        because it needs refresh: it could win over the next account. Missing
-        proof (including a mesh-only login) cannot authorize a local commit.
-        Call with a fresh read-only store, as the org resolver starts unpinned.
+    def displayed_oauth_account(self, provider: str) -> str | None:
+        """Only a verified /me row still selected by live routing, never its fallback."""
+        shown = self._desktop_login.get(provider)
+        if shown is None:
+            return None
+        row = self.current_local_oauth_credential(provider, allow_refresh=True)
+        if row is None or (row.id, row.created_at) != shown:
+            return None
+        account = row.data.get("account_id")
+        return account if isinstance(account, str) and account else None
+
+    def current_local_oauth_credential(
+        self, provider: str, *, allow_refresh: bool = False
+    ) -> StoredCredential | None:
+        """Recheck the live person without rotating, refreshing or dialing a broker.
+
+        A new store starts in database order. The desktop may already have
+        displayed another eligible row. Neither case can override demotion,
+        deletion, blocks or a terminal grant. A candidate needing refresh must
+        not be skipped in favour of a different person during a locked check.
         """
-        if self.read_only_sidecar_present() or self.override_keys(provider):
+        if (self._read_only and self.read_only_sidecar_present()) or self.override_keys(provider):
             return None
         rows = self._usable_key_rows(provider, "oauth", source=None)
-        for row in self._selection_order(rows, provider, None, read_only=True):
+        # Same eligibility as _base_selection_order, without spending the
+        # anonymous round-robin cursor on a person-scoped operation.
+        allowed = {
+            c.account_id
+            for c in self._reset_candidates(rows, provider, "")
+            if c.state != "depleted"
+        }
+        shown = self._desktop_login.get(provider)
+        for row in sorted(rows, key=lambda r: (r.id, r.created_at) != shown):
+            if row.id not in allowed:
+                continue
             if self.get_credential(row.id) != row:
                 return None  # the candidate changed during selection
             creds = row.data
             if self._grant_dead_at(creds) is not None or self._family_moved_at(creds) is not None:
                 continue  # the normal resolver cannot serve this row, even with network
             if self._needs_refresh(creds):
-                return None
+                return row if allow_refresh else None
             key_fn = self._oauth_key_fn(provider)
             key = key_fn(creds) if key_fn else creds.get("access")
             if key:
-                account = creds.get("account_id")
-                return account if isinstance(account, str) and account else None
+                return row
         return None
+
+    def current_local_oauth_account(self, provider: str) -> str | None:
+        row = self.current_local_oauth_credential(provider)
+        account = row.data.get("account_id") if row is not None else None
+        return account if isinstance(account, str) and account else None
 
     def _fresh_local_oauth(
         self,

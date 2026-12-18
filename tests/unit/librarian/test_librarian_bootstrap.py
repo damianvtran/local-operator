@@ -211,6 +211,34 @@ async def test_an_explicit_unpin_survives_the_next_boot(
     assert librarian_id not in pins.explicitly_unpinned(isolated_root)
 
 
+@pytest.mark.asyncio
+async def test_an_unpin_survives_the_next_boot_when_the_ledger_is_already_full(
+    isolated_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reported bug: a full unpin ledger forgot an id that sorted late.
+
+    60 markers whose ids all sort below any real session id fill the ledger past
+    the pin list's cap; the old writer then kept only the alphabetically-first 50
+    and dropped the Librarian's, so the next boot re-pinned her.
+    """
+    monkeypatch.delenv("LOCAL_OPERATOR_NO_AIDA", raising=False)
+    import local_operator.tui.sidebar_pins as pins
+
+    earlier = [f"{index:012x}" for index in range(60)]
+    for session_id in earlier:
+        (isolated_root / "sessions" / session_id).mkdir(parents=True)
+    (isolated_root / pins.UNPINNED_FILE).write_text(json.dumps(earlier))
+
+    librarian_id = await bootstrap.ensure_session(isolated_root)
+    assert librarian_id is not None and librarian_id > max(earlier)
+    assert pins.set_pin(isolated_root, librarian_id, False) is False
+
+    assert await bootstrap.ensure_session(isolated_root) == librarian_id
+    assert librarian_id not in pins.read_pins(isolated_root)
+    assert librarian_id in pins.explicitly_unpinned(isolated_root)
+    assert set(earlier) <= pins.explicitly_unpinned(isolated_root)
+
+
 def test_a_failed_create_records_a_failed_create_receipt(tmp_path: Path) -> None:
     from local_operator.librarian import bootstrap
 

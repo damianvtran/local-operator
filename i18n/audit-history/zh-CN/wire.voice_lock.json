@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "locale": "zh-CN",
+  "namespace": "wire.voice_lock",
+  "history_sha256": "56ad2f8ed5a71ce37e10901916305265dbede56710c9ca7c2d25f5e15d9d4685",
+  "entries": [
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.voice_lock",
+      "source_sha256": "44459d6854a56f3e5bedfe10c58656e83b9eb76f2f225a978b908d33f7b76f81",
+      "target_sha256": "a06cee83803cc68a73b26b3c1872b368056382eb9240ba25db3efa8bdd1b8168",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "google-vertex/gemini-4-neon",
+        "fallback": "none",
+        "date": "2026-12-16 (git: 36c4d2f95d)"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent read-only audit, session e42741614311)",
+        "session": "e42741614311",
+        "model": "google-vertex/gemini-4-neon",
+        "fallback": "none",
+        "date": "2026-12-16",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0
+      },
+      "status": "passed",
+      "note": "R1 audit passed (PR #5347 #7761568405, 36c4d2f95d): 26/26 keys, 你 register, full-width punctuation, maxCells<=29, NFC, check.py clean. Target zh-CN/wire.voice_lock.json sha256 a06cee83803cc68a73b26b3c1872b368056382eb9240ba25db3efa8bdd1b8168."
+    }
+  ]
+}

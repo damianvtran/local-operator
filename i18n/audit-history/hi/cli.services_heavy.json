@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "cli.services_heavy",
-  "history_sha256": "e74fe4f867192dffd452ccfb88ab0140ef0e3be338446cb64e881f4736857693",
+  "history_sha256": "1db021e266500709f641e5f3f36bc53c04fc9bc6d3913d9b980cc6e3171f4d48",
   "entries": [
     {
       "locale": "hi",
@@ -176,6 +176,104 @@
       },
       "status": "passed",
       "note": "Independent i18n audit (round 2) for feat/heavy-scope-hold-until-absent at head 1eba23ce9, 2026-12-09. Target hi/cli.services_heavy target_sha256 f130fd82519ff1a21247b4528716ddd5c5560c99c8a2bd385bd5b84be854d84d (23 keys). The 4 new keys runtime_max, not_runtime_max, runtime_exceeded, teardown_unproven were read against the current en text and en .context.json notes: meaning preserved; 'रैप किए गए run_bounded.py का --timeout और उसका ग्रेस समय'; 'इसे --runtime-max SECONDS से बढ़ाएँ' (इसे = सीमा); 'स्लॉट फिर भी छोड़ दिया गया है'. Terms: स्लॉट, एग्ज़िट कोड, रन, रनटाइम सीमा as require_scope/uncontained/start_by; आप-imperative as no_command; '{limit} सेकंड' as late_start. ASCII ':' after the literal state words as 'uncontained:'. Placeholders identical and in the same order ({low} {high} {default} {code}; {value} {low} {high}; {limit} {code}; {wait} {code}). Literal tokens kept untranslated: --runtime-max, SECONDS, --timeout, run_bounded.py, SIGKILL, systemd, and the leading state words 'stopped:' and 'teardown unproven:' kept first; the sidecar calls both the 'literal state word/name' (in this sidecar 'literal' means verbatim, as for 'start-by', '--timeout' and the audited 'uncontained'), and the audit log records result=teardown-unproven, so the English handle stays greppable. NFC; no Cc/Cf/Zl/Zp, NBSP or bidi controls. The 19 previously audited keys are byte-identical to the prior passed target. Translator and auditor are the same model family (disclosed). No native-speaker, rendered or pseudo-localized review claimed."
+    },
+    {
+      "locale": "hi",
+      "namespace": "cli.services_heavy",
+      "source_sha256": "34b86e34abbbb479db4e65db900216f004be5dbd28687353413006c4f0a7e51a",
+      "context_sha256": "d28f24988aae825e3eaad8f553054121e90ea58b629adcb1e9b97f48b7e38761",
+      "target_sha256": "4ba57b84994216338f6c9bdfeafdb387ce5368a57d9687216cef890ba96e378e",
+      "translator": {
+        "agent": "local-operator coder agent acting as i18n translator (i18n-translator role not available on this node), session ff652eed8ec4; ALSO authored the English source of the new key (PR #5071 remediation), so an independent auditor is required",
+        "session": "ff652eed8ec4",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-10"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt for fix/heavy-runner-slot-release (PR #5071 remediation): 1 new key uncontained_no_slot appended after uncontained. Its value is, byte for byte, the first clause of this locale's already-audited uncontained value (everything before the clause that promises the slot is held), so no new wording was introduced; every previously audited value is byte-identical to the prior target (sha256 f130fd82519ff1a21247b4528716ddd5c5560c99c8a2bd385bd5b84be854d84d). The new English key changed the namespace source hash, so the last passed row is stale and hi must not ship cli.services_heavy until an independent i18n-auditor appends a passed receipt against this source hash. Placeholder {reason} preserved; 'uncontained' kept literal as the first word per the context sidecar. No rendered, pseudo or native audit claimed."
+    },
+    {
+      "locale": "hi",
+      "namespace": "cli.services_heavy",
+      "source_sha256": "34b86e34abbbb479db4e65db900216f004be5dbd28687353413006c4f0a7e51a",
+      "context_sha256": "d28f24988aae825e3eaad8f553054121e90ea58b629adcb1e9b97f48b7e38761",
+      "target_sha256": "4ba57b84994216338f6c9bdfeafdb387ce5368a57d9687216cef890ba96e378e",
+      "translator": {
+        "agent": "local-operator coder agent acting as i18n translator (i18n-translator role not available on this node), session ff652eed8ec4; ALSO authored the English source of the new key (PR #5071 remediation), so an independent auditor is required",
+        "session": "ff652eed8ec4",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-10"
+      },
+      "auditor": {
+        "agent": "local-operator task subagent acting as independent i18n auditor (pr5071-i18n-audit2), session 545dd954df6d; did not author the en source or the translation (session ff652eed8ec4) and wrote no locale value",
+        "session": "545dd954df6d",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed in this session",
+        "date": "2026-12-10",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0
+      },
+      "status": "passed",
+      "note": "Independent audit, PR #5071 3d699ccdc..6f60203d1: new key uncontained_no_slot is the exact first clause of the audited uncontained line; meaning, {reason}, literal 'uncontained', punctuation and terms match; no slot mention; other 23 keys byte-identical. 0 findings."
+    },
+    {
+      "locale": "hi",
+      "namespace": "cli.services_heavy",
+      "source_sha256": "b04634e292f23a4b415200526b649c68c1807e6bb624f4e26beefd36e64424eb",
+      "context_sha256": "8336f3fc42094e9b5068bc40c0c7767be6c3343ff241169de8eeb836217c40fd",
+      "target_sha256": "8676c748b0c2a78dcd273f94cf4f483717bf3c45a4b10186d7a4de8247395eb7",
+      "translator": {
+        "agent": "local-operator task subagent acting as i18n translator (pr5071-i18n-tr3), session 9ae320fb58f1; did not author the en source of the new key",
+        "session": "9ae320fb58f1",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-10"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt for PR #5071 at e8c0e4b3f: 1 new key start_unconfirmed appended after teardown_unproven, translated by direct LLM reasoning (no MT). It keeps the three facts the sidecar requires (the command may have partly run; it was stopped and not run again; check for side effects before retrying, never an unconditional re-run), the literal leading 'stopped' and 'systemd' as runtime_exceeded does, the namespace's existing 'scope' rendering, and {reason} untranslated. The other 24 values are byte-identical to the last passed target (sha256 4ba57b84994216338f6c9bdfeafdb387ce5368a57d9687216cef890ba96e378e). The en source changed, so hi must not ship cli.services_heavy until an independent i18n auditor appends a passed receipt against this source hash. No rendered, pseudo or native audit claimed."
+    },
+    {
+      "locale": "hi",
+      "namespace": "cli.services_heavy",
+      "source_sha256": "b04634e292f23a4b415200526b649c68c1807e6bb624f4e26beefd36e64424eb",
+      "context_sha256": "8336f3fc42094e9b5068bc40c0c7767be6c3343ff241169de8eeb836217c40fd",
+      "target_sha256": "8676c748b0c2a78dcd273f94cf4f483717bf3c45a4b10186d7a4de8247395eb7",
+      "translator": {
+        "agent": "local-operator task subagent acting as i18n translator (pr5071-i18n-tr3), session 9ae320fb58f1; did not author the en source of the new key",
+        "session": "9ae320fb58f1",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-10"
+      },
+      "auditor": {
+        "agent": "local-operator independent i18n auditor (pr5071-i18n-audit3), session 3a1707214a4e; did not author the en source or the translation (session 9ae320fb58f1) and wrote no locale value",
+        "session": "3a1707214a4e",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed in this session",
+        "date": "2026-12-10",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0
+      },
+      "status": "passed",
+      "note": "Independent audit, PR #5071 @ e8c0e4b3f: new key start_unconfirmed keeps all 3 sidecar facts (may have partly run; stopped, not re-run; check side effects before retry), literal stopped/systemd, {reason}, namespace scope term; other 24 keys byte-identical. 0 findings."
     }
   ]
 }

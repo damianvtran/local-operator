@@ -1,7 +1,6 @@
 import json
 import math
 import os
-import re
 import time
 import unicodedata
 import uuid
@@ -9,12 +8,14 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import IO, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from urllib.parse import quote
 
 import requests
 from pydantic import BaseModel, Field, SecretStr
 
 from local_operator.agent_profiles import MAX_INSTRUCTIONS_CHARS
 from local_operator.agents import MAX_AGENT_NAME_CHARS
+from local_operator.clients import radient_correlation as _correlation
 from local_operator.clients._http import (
     MODEL_LIST_TIMEOUT,
     APIError,
@@ -25,6 +26,13 @@ from local_operator.clients._http import (
     response_body,
     scrubbed_response_body,
 )
+
+# Preserve the synchronous client's imports without making the classifier
+# import requests and the agent registry just to attach telemetry.
+CORRELATION_HEADER_REQUEST_ID = _correlation.CORRELATION_HEADER_REQUEST_ID
+CORRELATION_HEADER_SESSION_ID = _correlation.CORRELATION_HEADER_SESSION_ID
+_correlation_headers = _correlation._correlation_headers
+new_correlation_id = _correlation.new_correlation_id
 
 
 class ImageSize(str, Enum):
@@ -338,6 +346,13 @@ class RadientTranscriptionResponseData(BaseModel):
     language: Optional[str] = None
     language_code: Optional[str] = None
     language_probability: Optional[float] = None
+    #: Stage A Voice Lock verification/filtering metadata (RFC §5.3).
+    #: Intentionally un-coerced (``Optional[Any]``) so Pydantic's non-strict
+    #: bool coercion and default ``degraded=False`` never defeat strict
+    #: fail-closed validation in ``validate_voiceprint_response`` /
+    #: ``SpeakerIsolationResult.from_mapping`` (and ``mode="off"`` callers
+    #: tolerate unexpected shapes safely).
+    speaker_isolation: Optional[Any] = None
     # Typing generics, not builtins: this class defines a `dict` method below,
     # and on Python 3.14+ (PEP 649) the annotation is evaluated after the class
     # body completes, where `dict` resolves to that method. `dict[str, Any]`
@@ -630,60 +645,6 @@ def _is_an_error_envelope(response: requests.Response) -> bool:
     except (UnicodeDecodeError, ValueError):
         return False
     return isinstance(payload, (dict, list))
-
-
-#: The Radient CLIENT CORRELATION headers (docs.radienthq.com, "Client
-#: correlation headers"): optional telemetry that makes our records and the
-#: server's usage row point at each other — ``client_session_id`` lands on the
-#: usage record and is readable back through the tenant-scoped usage surface.
-#: The values are opaque to the server (never money, never routing), and the
-#: grammar is ``[A-Za-z0-9._:-]{1,64}``.
-CORRELATION_HEADER_SESSION_ID = "X-Radient-Client-Session-Id"
-CORRELATION_HEADER_REQUEST_ID = "X-Radient-Client-Request-Id"
-
-#: The server IGNORES an ungrammatical value rather than refusing the request
-#: ("an optional telemetry header must not fail a paid request"), so we drop one
-#: client-side: sending bytes the other end is documented to discard is noise,
-#: and a local session id is arbitrary text (a path-ish string can be longer
-#: than 64 characters or carry a slash).
-_CORRELATION_VALUE_RE = re.compile(r"[A-Za-z0-9._:-]{1,64}\Z")
-
-
-def _correlation_headers(
-    session_id: Optional[str], client_request_id: Optional[str]
-) -> Dict[str, str]:
-    """The correlation headers for one call, omitting ungrammatical values.
-
-    Both are optional and independent: a call that knows its session but has no
-    request id sends only the session header, and a caller that knows neither
-    sends none — the request is then byte-identical to the pre-correlation one,
-    which is what makes this safe against older servers (they ignore the
-    headers, and absence is the legacy shape).
-    """
-    headers: Dict[str, str] = {}
-    for name, value in (
-        (CORRELATION_HEADER_SESSION_ID, session_id),
-        (CORRELATION_HEADER_REQUEST_ID, client_request_id),
-    ):
-        text = str(value or "").strip()
-        if text and _CORRELATION_VALUE_RE.match(text):
-            headers[name] = text
-    return headers
-
-
-def new_correlation_id() -> str:
-    """A fresh value for ``X-Radient-Client-Request-Id`` (PR-3).
-
-    Minted once per logical client call and passed to every attempt of it: the
-    hub writes one usage row per admitted request, so a retry that minted a
-    new id would leave the earlier row unjoinable from our side, which is the
-    only side that knows the two attempts were one call.
-
-    Hex rather than dashed UUID text: the header grammar is
-    ``[A-Za-z0-9._:-]{1,64}``, and the domain-free 32-character form keeps
-    every value inside it by construction.
-    """
-    return uuid.uuid4().hex
 
 
 @dataclass(frozen=True)
@@ -2179,7 +2140,9 @@ class RadientClient:
         url = f"{self.base_url}/tenants/{tenant_id}/skills"
         headers = self._get_headers(content_type="application/json")
         try:
-            response = requests.get(url, headers=headers, allow_redirects=False)
+            # This list now shares the private discovery worker and lock with
+            # teams and agents. Use the same request budget as those lists.
+            response = requests.get(url, headers=headers, allow_redirects=False, timeout=30)
             response.raise_for_status()
             self._refuse_redirect(response)
         except requests.exceptions.RequestException as e:
@@ -2549,6 +2512,7 @@ class RadientClient:
         max_bytes: Optional[int] = None,
         bearer: bool = True,
         dest: Optional[IO[bytes]] = None,
+        timeout: Optional[float] = None,
     ) -> SkillBundleDownload:
         """Download one skill bundle archive (``GET /skills/{id}/bundle``).
 
@@ -2566,6 +2530,7 @@ class RadientClient:
                 Values above that or non-positive are refused locally.
             bearer: Send the bearer token. Public rows are readable without it;
                 an org row needs it, and the server answers 404 otherwise.
+            timeout: Background worker's per-request socket budget, if supplied.
             dest: A binary file object to stream into. When omitted the archive
                 is returned in ``data``. On an over-cap or transport failure a
                 partially written ``dest`` is the CALLER's to discard -- this
@@ -2590,7 +2555,10 @@ class RadientClient:
         if expected_revision:
             headers["If-None-Match"] = expected_revision
         try:
-            response = requests.get(url, headers=headers, stream=True, allow_redirects=False)
+            extra: Dict[str, Any] = {} if timeout is None else {"timeout": timeout}
+            response = requests.get(
+                url, headers=headers, stream=True, allow_redirects=False, **extra
+            )
             if response.status_code == 304:
                 return SkillBundleDownload(
                     None,
@@ -3286,6 +3254,10 @@ class RadientClient:
         remove_disfluencies: Optional[bool] = None,
         include_audio_events: Optional[bool] = None,
         edit_instruction: Optional[str] = None,
+        speaker_isolation: Optional[str] = None,
+        voice_profile_id: Optional[str] = None,
+        isolation_sensitivity: Optional[str] = None,
+        isolation_fail_mode: Optional[str] = None,
         *,
         audio_bytes: Optional[bytes] = None,
         post: Optional[Callable[..., requests.Response]] = None,
@@ -3296,7 +3268,8 @@ class RadientClient:
             file_path (str): Path to the audio file, or just the multipart filename
                 when the caller already has the bytes.
             audio_bytes (bytes): Buffered mobile upload; no filesystem access.
-            post: Optional mobile transport for a buffered upload.
+            post: Optional HTTP POST callable (e.g. ``RadientSttTransport.post``)
+                for keep-alive connection pooling on file-path or buffered uploads.
             model (Optional[str]): Transcription model id. Defaults to None, which
                                    sends no `model` field and leaves the choice to
                                    the Radient agent-server's configured default.
@@ -3381,6 +3354,53 @@ class RadientClient:
                 raise ValueError("edit_instruction cannot exceed 2000 characters.")
             form_data["edit_instruction"] = edit_instruction
 
+        normalized_isolation: Optional[str] = None
+        if speaker_isolation is not None:
+            if not isinstance(speaker_isolation, str) or speaker_isolation not in (
+                "none",
+                "first_speaker",
+                "voiceprint",
+            ):
+                raise ValueError(
+                    "speaker_isolation must be one of: none, first_speaker, voiceprint."
+                )
+            normalized_isolation = speaker_isolation
+            form_data["speaker_isolation"] = normalized_isolation
+        if voice_profile_id is not None:
+            if not isinstance(voice_profile_id, str) or not voice_profile_id.strip():
+                raise ValueError("voice_profile_id must be a non-empty string.")
+            if normalized_isolation in ("none", "first_speaker"):
+                raise ValueError(
+                    "voice_profile_id may only be paired with speaker_isolation='voiceprint'."
+                )
+            form_data["voice_profile_id"] = voice_profile_id.strip()
+        if isolation_sensitivity is not None:
+            if not isinstance(isolation_sensitivity, str) or isolation_sensitivity not in (
+                "relaxed",
+                "standard",
+                "strict",
+            ):
+                raise ValueError("isolation_sensitivity must be one of: relaxed, standard, strict.")
+            form_data["isolation_sensitivity"] = isolation_sensitivity
+        if isolation_fail_mode is not None:
+            if not isinstance(isolation_fail_mode, str) or isolation_fail_mode not in (
+                "closed",
+                "degraded_passthrough",
+            ):
+                raise ValueError(
+                    "isolation_fail_mode must be one of: closed, degraded_passthrough."
+                )
+            form_data["isolation_fail_mode"] = isolation_fail_mode
+        effective_isolation = normalized_isolation or (
+            "voiceprint" if "voice_profile_id" in form_data else "none"
+        )
+        if "isolation_sensitivity" in form_data and effective_isolation != "voiceprint":
+            raise ValueError(
+                "isolation_sensitivity is only valid when speaker_isolation='voiceprint'."
+            )
+        if effective_isolation != "none" and edit_instruction:
+            raise ValueError("edit_instruction cannot be combined with speaker_isolation.")
+
         # Bound before the try so the parse-failure handler inside can still
         # report the upstream status and body when requests.post() itself never
         # returned a response.
@@ -3389,7 +3409,16 @@ class RadientClient:
             if audio_bytes is None:
                 with open(file_path, "rb") as audio_file:
                     files = {"file": (file_path, audio_file)}
-                    response = requests.post(url, headers=headers, data=form_data, files=files)
+                    # Refuse 3xx redirects so neither the personal OAuth bearer
+                    # nor raw audio bytes are ever replayed (S-2 / RFC §5.1).
+                    response = (post or requests.post)(
+                        url,
+                        headers=headers,
+                        data=form_data,
+                        files=files,
+                        allow_redirects=False,
+                    )
+                self._refuse_redirect(response)
             else:
                 # A 307/308 would replay the recording, even with zero retries.
                 response = (post or requests.post)(
@@ -3451,6 +3480,324 @@ class RadientClient:
             raise
         except Exception as e:
             raise RuntimeError(f"Failed to create transcription: {str(e)}") from e
+
+    # ------------------------------------------------------------------
+    # Stage A Voice Lock — personal-JWT voice-profile CRUD / consent / test
+    #
+    # Callers MUST construct this client with a personal OAuth bearer from
+    # ``resolve_radient_oauth_access`` (RFC §5.1 / B1): org API keys are never
+    # authorized for biometric voice profiles, and redirects are refused so
+    # neither the personal bearer nor raw audio bytes are ever replayed.
+    # ------------------------------------------------------------------
+
+    def _voice_profile_request_error(
+        self, exc: requests.exceptions.RequestException, *, prefix: str
+    ) -> APIError:
+        """Convert a requests failure into an ``APIError`` keeping ``error_code`` and body."""
+        err = api_error_from_exception(exc, prefix=prefix, secrets=self._credential_values())
+        # agent-server emits ``{"error": "...", "error_code": "..."}`` in addition
+        # to ``code``; surface ``error_code`` on ``err.code`` when absent so
+        # proxy routes return the server's exact machine code.
+        if not err.code and err.body:
+            try:
+                parsed = json.loads(err.body)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                raw_code = parsed.get("error_code") or parsed.get("code")
+                if not raw_code and isinstance(parsed.get("detail"), dict):
+                    raw_code = parsed["detail"].get("error_code") or parsed["detail"].get("code")
+                if isinstance(raw_code, str) and raw_code.strip():
+                    err.code = raw_code.strip()
+        return err
+
+    def _unwrap_voice_profile_result(
+        self, response: requests.Response, *, action: str
+    ) -> Dict[str, Any]:
+        """Parse a Radient ``APIResponse`` envelope for a voice-profile route."""
+        self._refuse_redirect(response)
+        try:
+            payload = response.json()
+        except ValueError as e:
+            raise APIError(
+                f"Failed to {action}: unexpected response from Radient ({e})",
+                status_code=response.status_code,
+                body=self._surfaceable_body(scrubbed_response_body(response)),
+            ) from e
+        if not isinstance(payload, dict):
+            raise APIError(
+                f"Failed to {action}: Radient returned a non-object JSON payload.",
+                status_code=response.status_code,
+                body=self._surfaceable_body(scrubbed_response_body(response)),
+            )
+        if payload.get("error"):
+            raw_code = payload.get("error_code") or payload.get("code")
+            raise APIError(
+                f"Failed to {action}: {payload.get('error')}",
+                status_code=response.status_code,
+                code=raw_code.strip() if isinstance(raw_code, str) and raw_code.strip() else None,
+                body=self._surfaceable_body(scrubbed_response_body(response)),
+            )
+        result = payload.get("result")
+        if not isinstance(result, dict):
+            raise APIError(
+                f"Failed to {action}: missing result object in Radient response.",
+                status_code=response.status_code,
+                body=self._surfaceable_body(scrubbed_response_body(response)),
+            )
+        return result
+
+    def _require_profile_id(self, profile_id: str) -> str:
+        cleaned = str(profile_id or "").strip()
+        if (
+            not cleaned
+            or cleaned in (".", "..")
+            or "/" in cleaned
+            or "\\" in cleaned
+            or ".." in cleaned
+        ):
+            raise ValueError("profile_id must be a non-empty identifier without path separators.")
+        return quote(cleaned, safe="")
+
+    def get_voice_profile_consent(self, *, timeout_s: float = 30.0) -> Dict[str, Any]:
+        """Fetch Voice Lock consent disclosure (``GET /v1/tools/voice-profiles/consent``)."""
+        if not self.api_key:
+            raise RuntimeError("Radient personal credentials are required for Voice Lock.")
+        url = f"{self.base_url}/tools/voice-profiles/consent"
+        headers = self._get_headers(content_type="application/json", require_api_key=True)
+        try:
+            response = requests.get(url, headers=headers, allow_redirects=False, timeout=timeout_s)
+            self._refuse_redirect(response)
+            response.raise_for_status()
+        except requests.exceptions.RequestException as e:
+            raise self._voice_profile_request_error(
+                e, prefix="Failed to get Voice Lock consent disclosure"
+            ) from e
+        return self._unwrap_voice_profile_result(
+            response, action="get Voice Lock consent disclosure"
+        )
+
+    def list_voice_profiles(self, *, timeout_s: float = 30.0) -> Dict[str, Any]:
+        """List metadata for enrolled voice profiles (``GET /v1/tools/voice-profiles``)."""
+        if not self.api_key:
+            raise RuntimeError("Radient personal credentials are required for Voice Lock.")
+        url = f"{self.base_url}/tools/voice-profiles"
+        headers = self._get_headers(content_type="application/json", require_api_key=True)
+        try:
+            response = requests.get(url, headers=headers, allow_redirects=False, timeout=timeout_s)
+            self._refuse_redirect(response)
+            response.raise_for_status()
+        except requests.exceptions.RequestException as e:
+            raise self._voice_profile_request_error(
+                e, prefix="Failed to list voice profiles"
+            ) from e
+        return self._unwrap_voice_profile_result(response, action="list voice profiles")
+
+    def create_voice_profile(
+        self,
+        files: Sequence[Tuple[str, bytes, Optional[str]]],
+        *,
+        consent_accepted: bool,
+        consent_version: str,
+        label: Optional[str] = None,
+        sensitivity: Optional[str] = None,
+        is_default: Optional[bool] = None,
+        timeout_s: float = 60.0,
+    ) -> Dict[str, Any]:
+        """Enroll a profile from 1–2 memory-only clips (``POST /v1/tools/voice-profiles``)."""
+        if not self.api_key:
+            raise RuntimeError("Radient personal credentials are required for Voice Lock.")
+        if not files or len(files) > 2:
+            raise ValueError("Voice profile enrollment requires 1 to 2 audio samples.")
+        if not consent_accepted:
+            raise ValueError("consent_accepted must be true to enroll a voice profile.")
+        version = str(consent_version or "").strip()
+        if not version:
+            raise ValueError("consent_version is required to enroll a voice profile.")
+
+        url = f"{self.base_url}/tools/voice-profiles"
+        headers = self._get_headers(content_type=None, require_api_key=True)
+        form_data: Dict[str, str] = {
+            "consent_accepted": "true",
+            "consent_version": version,
+        }
+        if label is not None and label.strip():
+            form_data["label"] = label.strip()
+        if sensitivity is not None and sensitivity.strip():
+            if sensitivity.strip() not in ("relaxed", "standard", "strict"):
+                raise ValueError("sensitivity must be one of: relaxed, standard, strict.")
+            form_data["sensitivity"] = sensitivity.strip()
+        if is_default is not None:
+            form_data["is_default"] = "true" if is_default else "false"
+
+        multipart_files = [
+            (
+                "files",
+                (
+                    filename or f"sample-{idx + 1}.wav",
+                    data,
+                    content_type or "application/octet-stream",
+                ),
+            )
+            for idx, (filename, data, content_type) in enumerate(files)
+        ]
+        try:
+            response = requests.post(
+                url,
+                headers=headers,
+                data=form_data,
+                files=multipart_files,
+                allow_redirects=False,
+                timeout=timeout_s,
+            )
+            self._refuse_redirect(response)
+            response.raise_for_status()
+        except requests.exceptions.RequestException as e:
+            raise self._voice_profile_request_error(
+                e, prefix="Failed to create voice profile"
+            ) from e
+        return self._unwrap_voice_profile_result(response, action="create voice profile")
+
+    def update_voice_profile(
+        self,
+        profile_id: str,
+        *,
+        label: Optional[str] = None,
+        sensitivity: Optional[str] = None,
+        is_default: Optional[bool] = None,
+        timeout_s: float = 30.0,
+    ) -> Dict[str, Any]:
+        """Update owned voice profile metadata (``PATCH /v1/tools/voice-profiles/:id``)."""
+        if not self.api_key:
+            raise RuntimeError("Radient personal credentials are required for Voice Lock.")
+        encoded_id = self._require_profile_id(profile_id)
+        body: Dict[str, Any] = {}
+        if label is not None:
+            body["label"] = label
+        if sensitivity is not None:
+            if sensitivity not in ("relaxed", "standard", "strict"):
+                raise ValueError("sensitivity must be one of: relaxed, standard, strict.")
+            body["sensitivity"] = sensitivity
+        if is_default is not None:
+            body["is_default"] = bool(is_default)
+        if not body:
+            raise ValueError("At least one field (label, sensitivity, is_default) is required.")
+
+        url = f"{self.base_url}/tools/voice-profiles/{encoded_id}"
+        headers = self._get_headers(content_type="application/json", require_api_key=True)
+        try:
+            response = requests.patch(
+                url, headers=headers, json=body, allow_redirects=False, timeout=timeout_s
+            )
+            self._refuse_redirect(response)
+            response.raise_for_status()
+        except requests.exceptions.RequestException as e:
+            raise self._voice_profile_request_error(
+                e, prefix="Failed to update voice profile"
+            ) from e
+        return self._unwrap_voice_profile_result(response, action="update voice profile")
+
+    def add_voice_profile_sample(
+        self,
+        profile_id: str,
+        *,
+        filename: str,
+        audio_bytes: bytes,
+        content_type: Optional[str] = None,
+        timeout_s: float = 60.0,
+    ) -> Dict[str, Any]:
+        """Append one calibration sample (``POST /v1/tools/voice-profiles/:id/samples``)."""
+        if not self.api_key:
+            raise RuntimeError("Radient personal credentials are required for Voice Lock.")
+        encoded_id = self._require_profile_id(profile_id)
+        if not audio_bytes:
+            raise ValueError("audio_bytes must be non-empty.")
+
+        url = f"{self.base_url}/tools/voice-profiles/{encoded_id}/samples"
+        headers = self._get_headers(content_type=None, require_api_key=True)
+        files = {
+            "file": (
+                filename or "sample.wav",
+                audio_bytes,
+                content_type or "application/octet-stream",
+            )
+        }
+        try:
+            response = requests.post(
+                url, headers=headers, files=files, allow_redirects=False, timeout=timeout_s
+            )
+            self._refuse_redirect(response)
+            response.raise_for_status()
+        except requests.exceptions.RequestException as e:
+            raise self._voice_profile_request_error(
+                e, prefix="Failed to add voice profile sample"
+            ) from e
+        return self._unwrap_voice_profile_result(response, action="add voice profile sample")
+
+    def delete_voice_profile(self, profile_id: str, *, timeout_s: float = 30.0) -> Dict[str, Any]:
+        """Hard-delete an owned voice profile (``DELETE /v1/tools/voice-profiles/:id``)."""
+        if not self.api_key:
+            raise RuntimeError("Radient personal credentials are required for Voice Lock.")
+        encoded_id = self._require_profile_id(profile_id)
+        url = f"{self.base_url}/tools/voice-profiles/{encoded_id}"
+        headers = self._get_headers(content_type="application/json", require_api_key=True)
+        try:
+            response = requests.delete(
+                url, headers=headers, allow_redirects=False, timeout=timeout_s
+            )
+            self._refuse_redirect(response)
+            response.raise_for_status()
+        except requests.exceptions.RequestException as e:
+            raise self._voice_profile_request_error(
+                e, prefix="Failed to delete voice profile"
+            ) from e
+        return self._unwrap_voice_profile_result(response, action="delete voice profile")
+
+    def test_voice_profile(
+        self,
+        profile_id: str,
+        *,
+        filename: str,
+        audio_bytes: bytes,
+        content_type: Optional[str] = None,
+        sensitivity: Optional[str] = None,
+        timeout_s: float = 60.0,
+    ) -> Dict[str, Any]:
+        """Dry-run score an audio clip (``POST /v1/tools/voice-profiles/:id/test``)."""
+        if not self.api_key:
+            raise RuntimeError("Radient personal credentials are required for Voice Lock.")
+        encoded_id = self._require_profile_id(profile_id)
+        if not audio_bytes:
+            raise ValueError("audio_bytes must be non-empty.")
+
+        url = f"{self.base_url}/tools/voice-profiles/{encoded_id}/test"
+        headers = self._get_headers(content_type=None, require_api_key=True)
+        form_data: Dict[str, str] = {}
+        if sensitivity is not None and sensitivity.strip():
+            if sensitivity.strip() not in ("relaxed", "standard", "strict"):
+                raise ValueError("sensitivity must be one of: relaxed, standard, strict.")
+            form_data["sensitivity"] = sensitivity.strip()
+        files = {
+            "file": (
+                filename or "test.wav",
+                audio_bytes,
+                content_type or "application/octet-stream",
+            )
+        }
+        try:
+            response = requests.post(
+                url,
+                headers=headers,
+                data=form_data or None,
+                files=files,
+                allow_redirects=False,
+                timeout=timeout_s,
+            )
+            self._refuse_redirect(response)
+            response.raise_for_status()
+        except requests.exceptions.RequestException as e:
+            raise self._voice_profile_request_error(e, prefix="Failed to test voice profile") from e
+        return self._unwrap_voice_profile_result(response, action="test voice profile")
 
     # Speech Generation Methods
     def create_speech(

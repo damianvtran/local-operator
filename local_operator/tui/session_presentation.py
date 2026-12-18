@@ -30,6 +30,7 @@ from local_operator.team_bridge.card import bridge_card_sender, bridge_card_text
 from local_operator.tui.bridge_card_body import card_body_loader, card_conversation
 from local_operator.tui.session_interaction import SessionDraft
 from local_operator.tui.widgets.image_block import ImageBlock
+from local_operator.tui.widgets.inline_replies import ReplySheet
 from local_operator.tui.widgets.transcript import (
     AskResponseBlock,
     NoticeBlock,
@@ -2119,10 +2120,12 @@ def project_settled_rows(
             self._replay_bang_pending = False
             # Project the untrimmed source before normalizing row padding:
             # leading columns can distinguish example code from a live task.
-            if getattr(message, "_inline_ui_source_version", None) == 1:
-                text = terminal_inline_ui(text, streaming=False)
+            replies: list[dict[str, Any]] = []
+            version = getattr(message, "_inline_ui_source_version", None)
+            if type(version) is int and version == 1:
+                text = terminal_inline_ui(text, streaming=False, replies=replies)
             elif overlay := getattr(message, "_inline_ui_overlay", None):
-                text = terminal_inline_ui_overlay(text, message.id, overlay)
+                text = terminal_inline_ui_overlay(text, message.id, overlay, replies=replies)
             # HOISTED above the block gate: the same two fields the live path
             # classifies on have to be in hand BEFORE the block is created,
             # because the decision is whether to create it at all.
@@ -2149,6 +2152,8 @@ def project_settled_rows(
             text = assistant_row_text(text)
             if text and not hidden:
                 block = AssistantBlock()
+                if not narration:
+                    block.replies = tuple(ReplySheet(payload) for payload in replies)
                 block.completion_anchor_id = str(getattr(message, "id", ""))
                 # Before `update_text`: this block authors its rows through the
                 # fold ladder on every update, and a hint set afterwards would

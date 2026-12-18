@@ -662,6 +662,14 @@ class Envelope:
     #: Optional conversation/thread metadata for the v10 receipt ledger (non-digest).
     conversation_id: str = ""
     thread_root_id: str = ""
+    #: Team Bridge Crossing provenance (non-digest; keeps existing signed
+    #: owner_releases byte-identical). ``is_external`` is True for external
+    #: shared channels or cross-tenant senders (``sender_tenant_id != owner.tenant_id``);
+    #: it forces ``prompt_trust_tier="untrusted"``, ``is_owner_principal=False``,
+    #: solo screening, and ``"<Sender Org> (external)"`` in ``{{organization}}``
+    #: without bumping ``ScreeningVersion``.
+    sender_tenant_id: str = ""
+    is_external: bool = False
 
     def private_images(self) -> ScreeningAttachments | None:
         """The image set for the single dispatch, or ``None`` (text-only)."""
@@ -836,11 +844,49 @@ def validate_envelope(
     else:
         return None, "envelope_malformed"
 
-    organization = message.get("organization", sender.get("organization"))
-    if not isinstance(organization, str) or not organization:
-        organization = owner.tenant_id
-    if len(organization) > _ENVELOPE_LABEL_MAX:
+    # Cross-tenant / external Crossing provenance (RFC §3.1/§5.3). Derived from
+    # server-stated fields only; NEVER bumps ScreeningVersion.
+    raw_sender_tenant = (
+        participant.get("tenant_id")
+        or sender.get("tenant_id")
+        or item.get("sender_tenant_id")
+        or ""
+    )
+    if not isinstance(raw_sender_tenant, str) or len(raw_sender_tenant) > _ENVELOPE_LABEL_MAX:
         return None, "envelope_malformed"
+    sender_tenant_id = raw_sender_tenant
+    is_cross_tenant = bool(sender_tenant_id) and sender_tenant_id != owner.tenant_id
+    is_external_channel = (
+        item.get("external") is True
+        or item.get("external_channel") is True
+        or message.get("external") is True
+        or (isinstance(thread, Mapping) and thread.get("external") is True)
+    )
+    is_external = is_external_channel or is_cross_tenant
+    # Cross-tenant sender or unknown-tenant external sender is NEVER same-org.
+    is_external_sender = is_cross_tenant or (
+        is_external_channel and sender_tenant_id != owner.tenant_id
+    )
+
+    if is_external:
+        from local_operator.team_bridge.types import format_external_organization
+
+        raw_ext_org = (
+            participant.get("tenant_name")
+            or sender.get("tenant_name")
+            or item.get("sender_tenant_name")
+            or message.get("organization")
+            or sender.get("organization")
+        )
+        organization = format_external_organization(
+            raw_ext_org if isinstance(raw_ext_org, str) else None
+        )
+    else:
+        organization = message.get("organization", sender.get("organization"))
+        if not isinstance(organization, str) or not organization:
+            organization = owner.tenant_id
+        if len(organization) > _ENVELOPE_LABEL_MAX:
+            return None, "envelope_malformed"
 
     # A request block is REQUIRED for request-type messages and included in
     # the admission digest WHENEVER present: the digest must cover every
@@ -908,6 +954,21 @@ def validate_envelope(
             return None, "envelope_malformed"
         files = raw_files
 
+    # The connector commits to the authenticated route and transfer reference,
+    # not just the (always empty) body. The commitment belongs to the receipt
+    # and signed-release input, never to the rendered prompt or model result.
+    transfer_binding = item.get("transfer_binding")
+    if "transfer_binding" in item and (
+        not isinstance(transfer_binding, str)
+        or not _SHA256_HEX.fullmatch(transfer_binding)
+        or body_bytes
+        or files is not None
+        or attachments is not None
+        or is_external
+        or sender_kind != "agent"
+    ):
+        return None, "envelope_unbound"
+
     # Routing (bridge-screen-v5): closed values only; anything else reads as
     # "not stated", so the message falls back to the policy template.
     addressed = (
@@ -920,11 +981,18 @@ def validate_envelope(
         if isinstance(item.get("relation"), str) and item["relation"] in RELATION_VALUES
         else ""
     )
-    if relation == "owner" and not is_owner_principal(owner, sender_account, sender_kind):
+    if relation == "owner" and not is_owner_principal(
+        owner,
+        sender_account,
+        sender_kind,
+        sender_tenant_id=sender_tenant_id or None,
+        external=is_external_sender,
+    ):
         # CLAMPED (code review round 1, R2). v5 tells the screener ``owner`` means
         # "the recipient sent it", which switches off the scope categories. A hub
         # that states ``owner`` per ACCOUNT also says it for the owner's OTHER
-        # agent -- which can relay a stranger's words -- or a classless sender.
+        # agent -- which can relay a stranger's words -- or a classless sender,
+        # or a cross-tenant sender on a Crossing channel.
         # The owner-as-person is admitted before any model call (A1), so every
         # screened ``owner`` claim is one of those: render it as ``member``.
         relation = "member"
@@ -951,7 +1019,10 @@ def validate_envelope(
     # ``owner_releases`` stay byte-identical.
     raw_trust = item.get("trust_tier")
     prompt_trust_tier_stated = isinstance(raw_trust, str) and raw_trust in _TRUST_TIER_SET
-    if prompt_sender_kind in ("integration", "unknown") or not sender_account:
+    if is_external or prompt_sender_kind in ("integration", "unknown") or not sender_account:
+        # External Crossing channels & cross-tenant senders ALWAYS clamp to
+        # ``"untrusted"`` so no partner org participant ever inherits same-org
+        # trust tiers (RFC §5.3).
         prompt_trust_tier = "untrusted"
     else:
         prompt_trust_tier = _effective_trust_tier(
@@ -1023,6 +1094,7 @@ def validate_envelope(
             # itself is not hashed here — ``files_hash`` already covers every byte of
             # every file through the hub's own commitment.
             **({"files_hash": files.files_hash} if files is not None else {}),
+            **({"transfer_binding": transfer_binding} if transfer_binding is not None else {}),
             # HUB-STATED routing only (bridge-screen-v5). The digest keys the
             # content-addressed verdict and answer caches, and v5's verdict
             # depends on who was asked: a byte-identical "can you build X?" may
@@ -1064,6 +1136,8 @@ def validate_envelope(
         prompt_context_digest=prompt_context_digest,
         conversation_id=conversation_id,
         thread_root_id=thread_root_id,
+        sender_tenant_id=sender_tenant_id,
+        is_external=is_external,
     )
     # Private carriers: never dataclass fields, so repr/asdict/JSON stay content-free.
     object.__setattr__(envelope, "_private_body", body_text)
@@ -5509,7 +5583,13 @@ def _admit_owner_principal(
         OWNER_PRINCIPAL_SHA256,
     )
 
-    if not is_owner_principal(owner, envelope.sender_account, envelope.sender_kind):
+    if not is_owner_principal(
+        owner,
+        envelope.sender_account,
+        envelope.sender_kind,
+        sender_tenant_id=envelope.sender_tenant_id or None,
+        external=envelope.is_external,
+    ):
         return None
     receipt = ScreeningReceipt(
         verdict="allow",
@@ -7041,6 +7121,8 @@ def render_batch_prompt(
 
     if not entries or len(entries) > BATCH_MAX_MESSAGES:
         raise ValueError("a batch holds 1..BATCH_MAX_MESSAGES messages")
+    if any(getattr(envelope, "is_external", False) for envelope in entries):
+        raise ValueError("external/cross-tenant messages must screen solo, never in a batch")
     if any(
         getattr(envelope, "attachments_hash", None) is not None
         or getattr(envelope, "files_hash", None) is not None

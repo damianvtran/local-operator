@@ -1266,10 +1266,303 @@ def _self_label(server: Any) -> str:
     return f"this device ({device_id})" if device_id else "this device"
 
 
+#: The value-free fields of an ``mcp_state`` row a ref may carry to the viewer.
+#: A closed list rather than ``dict(row)``: the fact travels over the mesh, and a
+#: field added to the evidence document later must be a deliberate decision here.
+#: ENFORCED on the published ``refs[].evidence`` (``_server_refs``). The reading's
+#: ``network_id`` is deliberately NOT in it (review round 2, R2-m1): the fact is
+#: device-wide and answers every viewer in every network, so carrying it would
+#: disclose one network's id to peers of another. It stays local, for the member
+#: ``--repair`` that must pull through the refusal's own network.
+#:
+#: ``retry_here`` (review round 3, R3-M1/D7) is the value-free answer the viewer
+#: needs INSTEAD of that id: a bool, set only on a refusal reading, saying whether
+#: the refusal was recorded in the network this device's pulls act in. The wire
+#: (``credential_sync_pull``) carries only the key and the relay resolves ONE
+#: placement document, so a refusal recorded anywhere else cannot be retried by
+#: the member ``--repair`` (it fails closed with ``other_network``) nor cleared by
+#: an owner re-share (the member pulls that through the same document). Without
+#: the flag readiness prescribed exactly those dead ends. Absent (an older peer,
+#: or an unresolvable placement) it means "unknown" and the old remedy stands.
+_REF_EVIDENCE_FIELDS = ("state", "code", "owner_device", "owner_name", "at", "retry_here")
+_REF_EVIDENCE_TEXT_FIELDS = ("state", "code", "owner_device", "owner_name")
+
+#: Evidence states that record the OWNER refusing this ref's sync. ``unavailable``
+#: joins them only with a code that is a refusal rather than an absence (below).
+_REF_REFUSAL_STATES = frozenset({"expired", "revoked", "unauthorized"})
+
+#: ``unavailable`` codes that mean the owner was NOT THERE, not that it said no:
+#: an absent owner refused nothing and the copy already on the peer keeps working,
+#: so these never enter the refusal arm (nor does ``held``, the offline lend).
+_REF_ABSENCE_CODES = frozenset({"owner_offline", "owner_unreachable", ""})
+
+
+def _evidence_text(evidence: Mapping[str, Any], key: str) -> str:
+    """A text field of an evidence row, or ``""`` when it is not a string.
+
+    The row is the peer's file (and, at the viewer, the peer's claim over the
+    mesh): a hand-edited ``{"code": ["x"]}`` must not become ``"['x']"`` in a
+    sentence or in ``--json`` (review round 1, R1-n2), so a non-string reads as
+    absent rather than being stringified.
+    """
+    value = evidence.get(key)
+    return value if isinstance(value, str) else ""
+
+
+def ref_evidence_refused(evidence: Mapping[str, Any] | None) -> bool:
+    """Whether a ref's evidence row records the OWNER refusing its last sync.
+
+    THE ONE PREDICATE for readiness (the red row) and the member ``--repair``
+    (which re-pulls exactly those refs, review round 1 R1-M1): if the two
+    disagreed, readiness could name a repair that skips the ref it is red for.
+    """
+    if not isinstance(evidence, Mapping):
+        return False
+    state = _evidence_text(evidence, "state")
+    if state in _REF_REFUSAL_STATES:
+        return True
+    return state == "unavailable" and _evidence_text(evidence, "code") not in _REF_ABSENCE_CODES
+
+
+def _evidence_at(evidence: Mapping[str, Any]) -> float:
+    """The evidence stamp for ordering; an undated row sorts oldest."""
+    from local_operator.network.credentials.types import peer_number
+
+    return peer_number(evidence.get("at"), default=0)
+
+
+class _RefEvidenceReader:
+    """Per-ref sync evidence for ONE ``mcp_servers_fact`` call (or one CLI read).
+
+    Caches the network list (read once, R1-n1), each network's ``mcp_state``
+    document (shared with the URL-login path's ``evidence_by_network``) and each
+    ref's answer (two servers referencing one secret read it once).
+    """
+
+    def __init__(
+        self,
+        root: Path,
+        evidence_by_network: dict[str, dict[str, dict[str, Any]]] | None = None,
+    ) -> None:
+        self.root = root
+        self.by_network = evidence_by_network if evidence_by_network is not None else {}
+        self._networks: list[tuple[str, str]] | None = None
+        self._pull_network: str | None = None
+        self._by_ref: dict[str, dict[str, Any] | None] = {}
+
+    def networks(self) -> list[tuple[str, str]]:
+        if self._networks is None:
+            try:
+                from local_operator.network import store as net_store
+
+                self._networks = [
+                    (str(record.network_id), str(record.self_device_id or ""))
+                    for record in net_store.list_networks(self.root)
+                ]
+            except Exception:  # noqa: BLE001 — unreadable records read as no evidence
+                self._networks = []
+        return self._networks
+
+    def pull_network(self) -> str:
+        """The network a member pull acts in, or ``""`` when it cannot be read.
+
+        The SAME call the relay's ``SyncEngine._placement`` and the member
+        ``--repair`` make (``PlacementDocument.resolve`` with no network id): the
+        lowest-id document with entries. ``self_device`` only stamps
+        ``written_by`` on the loaded document, so it cannot change the answer.
+        """
+        if self._pull_network is None:
+            try:
+                from local_operator.network.credentials.placement import (
+                    PlacementDocument,
+                )
+
+                resolved = PlacementDocument.resolve(self.root)
+                self._pull_network = (
+                    str(getattr(resolved, "network_id", "") or "") if resolved else ""
+                )
+            except Exception:  # noqa: BLE001 — unknown pull network: no flag, old remedy
+                self._pull_network = ""
+        return self._pull_network
+
+    def evidence(self, ref_id: str) -> dict[str, Any] | None:
+        if ref_id not in self._by_ref:
+            self._by_ref[ref_id] = _ref_evidence(self, ref_id)
+        return self._by_ref[ref_id]
+
+    def forget(self) -> None:
+        """Drop the cached evidence (not the network list) after a write.
+
+        The member repair pulls, which rewrites ``mcp_state``; a second server
+        referencing the same secret must then read the new row, not the cached
+        refusal, or it would pull the same key twice.
+        """
+        self.by_network.clear()
+        self._by_ref.clear()
+
+
+def _ref_evidence(reader: _RefEvidenceReader, ref_id: str) -> dict[str, Any] | None:
+    """The durable sync outcome THIS device recorded for a shared secret ``ref_id``.
+
+    WHY (2026-12-18): ``set`` answers "does the name resolve in the store here",
+    which a refused copy does not change — the readiness row read green while the
+    peer's own ``mcp_state`` said the owner had refused the last sync. The same
+    per-network document already carries those outcomes for secret keys
+    (``secret:<NAME>``, written by the sync engine's pull and copy paths), so the
+    ref gets the row the URL login path already gets.
+
+    Value-free by construction: only the placement entry's owner and the evidence
+    row's closed fields are read; no store value is touched. Mirrors
+    ``_mcp_credential_row``'s ``current_owner_evidence`` guard — evidence counts
+    only for a share THIS device holds and does not own, and only when the evidence
+    names that same owner (a row left from an earlier owner says nothing about the
+    current share). Any read failure is no evidence for that network, which (with
+    no other network answering) renders today's presence-only row: never a
+    guessed refusal.
+
+    EVERY NETWORK, NOT THE FIRST (review round 1, R1-M2): ``${NAME}`` resolves
+    from one device-wide store whatever the network, so a refusal recorded in ANY
+    network where this device holds the share describes the value the server
+    uses. First-network-wins let a network where this device is not a holder (or
+    has no evidence) hide a fresh refusal recorded in another. Selection is
+    :func:`_select_ref_reading`. ``network_id`` is attached to say which network
+    the reading came from — for LOCAL use only (the repair); ``_server_refs``
+    strips it before the fact is published (R2-m1).
+    """
+    try:
+        from local_operator.network.credentials import mcp_state
+        from local_operator.network.credentials.placement import placement_entries_for
+        from local_operator.network.credentials.types import credential_key_for_secret
+
+        key = credential_key_for_secret(ref_id)
+    except Exception:  # noqa: BLE001 — an unbuildable key reads as no evidence
+        return None
+    readings: list[dict[str, Any]] = []
+    for network_id, self_device in reader.networks():
+        try:
+            placed = placement_entries_for(secret=ref_id, root=reader.root, network_id=network_id)
+            if placed is None:
+                continue
+            _placed_network, entry = placed
+            owner = str(getattr(entry, "owner_device", "") or "")
+            if not owner or not self_device or owner == self_device:
+                # This device owns the share here (or nobody does, or which device
+                # this is cannot be read): there is no copy to have been refused,
+                # and the store's own presence is the answer.
+                continue
+            if not entry.is_holder(self_device):
+                # NOT A HOLDER here: no copy is due, so an evidence row (left from
+                # a grant since withdrawn, say) does not describe a share this
+                # device can use in this network.
+                continue
+            if network_id not in reader.by_network:
+                reader.by_network[network_id] = mcp_state.load(network_id, reader.root)
+            row = reader.by_network[network_id].get(key)
+        except Exception:  # noqa: BLE001 — one unreadable network never hides another
+            continue
+        if not isinstance(row, Mapping) or _evidence_text(row, "owner_device") != owner:
+            continue
+        evidence: dict[str, Any] = {
+            field: row[field]
+            for field in _REF_EVIDENCE_TEXT_FIELDS
+            if isinstance(row.get(field), str)
+        }
+        if _evidence_at(row) > 0:
+            evidence["at"] = row["at"]
+        if not evidence.get("state"):
+            continue
+        evidence["network_id"] = network_id
+        readings.append(evidence)
+    selected = _select_ref_reading(readings)
+    if selected is not None and ref_evidence_refused(selected):
+        # STRICT, like the repair (R2-M1): retryable only when the refusal sits in
+        # the pull network itself. The reading's guards already proved this device
+        # holds the key in the reading's network, so equality also means "held
+        # where the pull acts". Unknown pull network → no flag (old behaviour).
+        pull_network = reader.pull_network()
+        if pull_network:
+            selected = {**selected, "retry_here": selected["network_id"] == pull_network}
+    return selected
+
+
+def _select_ref_reading(readings: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The one reading that speaks for a ref across every network (review round 2).
+
+    WHY PER OWNER (manager-approved refinement of R1-M2's "refusal wins"): the
+    store is device-wide, so the SAME owner accepting the same key later really
+    does supersede its own earlier refusal, whichever network either was recorded
+    in — otherwise a 30-day-old refusal frozen in one network outranked a sync
+    5 s ago in another, and nothing could ever clear it. Two DIFFERENT owners are
+    two independent claims on one name, and one of them refusing still means the
+    value may be the wrong one, so across owners a refusal still wins.
+
+    The rule, order-independent by construction (no step depends on which
+    network was read first):
+
+    * group verdicts (a refusal or ``synced``) strictly by ``owner_device`` — the
+      id, never the display name, which is the peer's free text;
+    * within one owner the newest DATED verdict wins (undated sorts oldest; an
+      exact tie goes to the refusal, the closed direction);
+    * across owners any owner whose winner is a refusal makes the ref refused
+      (the newest such), else the newest ``synced``;
+    * with no verdict at all, the newest other reading (``held``/owner-absent),
+      which is carried only for ``--json`` and never displaces a verdict.
+
+    Ties on the stamp break on ``network_id`` so the repair's network choice is
+    deterministic too.
+    """
+    if not readings:
+        return None
+
+    def order(row: dict[str, Any]) -> tuple[float, int, str]:
+        return (
+            _evidence_at(row),
+            1 if ref_evidence_refused(row) else 0,
+            str(row.get("network_id") or ""),
+        )
+
+    verdicts = [
+        row
+        for row in readings
+        if ref_evidence_refused(row) or _evidence_text(row, "state") == "synced"
+    ]
+    if not verdicts:
+        return max(readings, key=order)
+    by_owner: dict[str, list[dict[str, Any]]] = {}
+    for row in verdicts:
+        by_owner.setdefault(_evidence_text(row, "owner_device"), []).append(row)
+    winners = [max(rows, key=order) for rows in by_owner.values()]
+    refused = [row for row in winners if ref_evidence_refused(row)]
+    return max(refused or winners, key=order)
+
+
+def latest_ref_evidence(
+    root: Path, ref_id: str, *, reader: _RefEvidenceReader | None = None
+) -> dict[str, Any] | None:
+    """The evidence readiness would attach to ``ref_id`` on this device.
+
+    For the member ``--repair``, which must re-pull a present ref readiness
+    reports as refused (R1-M1) — the same guards and the same selection, so the
+    remedy readiness prints acts on exactly the refs it is red for. A local file
+    read; no dial, no value read. Unlike the published fact this keeps the
+    reading's ``network_id``: the repair pulls only through that network.
+    ``reader`` (from :func:`ref_evidence_reader`) shares one network list and
+    one ``mcp_state`` read across a whole repair call (R2-n1).
+    """
+    return (reader if reader is not None else _RefEvidenceReader(root)).evidence(ref_id)
+
+
+def ref_evidence_reader(root: Path) -> _RefEvidenceReader:
+    """One per-call evidence reader, for a caller that asks about several refs."""
+    return _RefEvidenceReader(root)
+
+
 def _server_refs(
     root: Path,
     raw: Mapping[str, Any],
     presence: dict[str, bool | None] | None = None,
+    *,
+    ref_evidence: _RefEvidenceReader | None = None,
 ) -> list[dict[str, Any]]:
     """Every ``${NAME}`` reference a user-scope server declares, with its state.
 
@@ -1278,6 +1571,10 @@ def _server_refs(
     instead of skipping the row. The parser is ``mcp.secret_refs``' one parser;
     presence comes from ``mcpdefs.reference_present``, the same read the state
     verb publishes. Values never appear — only names, bindings and a boolean.
+
+    A ref shared from another device also carries ``evidence`` — the last sync
+    outcome this device recorded for it (see :func:`_ref_evidence`). Additive and
+    omitted when there is none, so an older viewer renders the row it always did.
     """
     from types import SimpleNamespace
 
@@ -1295,6 +1592,7 @@ def _server_refs(
         SimpleNamespace(env=_text_map(raw.get("env")), headers=_text_map(raw.get("headers")))
     )
     cache = presence if presence is not None else {}
+    reader = ref_evidence if ref_evidence is not None else _RefEvidenceReader(root)
     rows: list[dict[str, Any]] = []
     for ref in parsed:
         ref_id = str(ref.get("id") or "")
@@ -1302,13 +1600,19 @@ def _server_refs(
             continue
         if ref_id not in cache:
             cache[ref_id] = reference_present(root, ref_id)
-        rows.append(
-            {
-                "id": ref_id,
-                "bindings": [dict(binding) for binding in ref.get("bindings") or []],
-                "set": cache[ref_id],
+        row: dict[str, Any] = {
+            "id": ref_id,
+            "bindings": [dict(binding) for binding in ref.get("bindings") or []],
+            "set": cache[ref_id],
+        }
+        evidence = reader.evidence(ref_id)
+        if evidence:
+            # The CLOSED list, not ``dict(evidence)``: the internal reading also
+            # carries ``network_id``, which must not travel (R2-m1).
+            row["evidence"] = {
+                field: evidence[field] for field in _REF_EVIDENCE_FIELDS if field in evidence
             }
-        )
+        rows.append(row)
     return rows
 
 
@@ -1351,6 +1655,10 @@ def mcp_servers_fact(root: Path, *, read_only: bool = False) -> dict[str, Any]:
     # value-free broker outcomes ``server_states`` already renders: readiness must
     # not replace an observed owner refusal with a guess from a local row.
     evidence_by_network: dict[str, dict[str, dict[str, Any]]] = {}
+    # Per-ref evidence, shared across servers like ``presence``: two servers that
+    # reference the same secret read its placement and evidence once, and the
+    # network list is read once per fact, not once per server (R1-n1).
+    ref_evidence = _RefEvidenceReader(root, evidence_by_network)
     store = None
     store_unreadable = False
     try:
@@ -1416,7 +1724,12 @@ def mcp_servers_fact(root: Path, *, read_only: bool = False) -> dict[str, Any]:
                     "auth_declared": bool(raw.get("oauth") or raw.get("auth")),
                     "has_row": has_row,
                     "has_placement": has_placement,
-                    "refs": _server_refs(root, raw, presence),
+                    "refs": _server_refs(
+                        root,
+                        raw,
+                        presence,
+                        ref_evidence=ref_evidence,
+                    ),
                     "literal_keys": [
                         dict(row) for row in literal_keys if str(row.get("server")) == str(name)
                     ],
@@ -5709,18 +6022,12 @@ def _mcp_ref_row(
     missing = [str(ref.get("id")) for ref in refs if ref.get("set") is not True]
     observed = {"server": name, "refs": names}
     if not missing:
-        return _capability_row(
-            device_id=member.device_id,
-            device_name=peer_label,
-            capability=CAPABILITY_MCP_CREDENTIAL,
-            ok=True,
-            # The fact reports presence; it is not proof of usable credentials.
-            detail=_mcp_ref_copy(
-                network_readiness.mcp_references_present(server=name, peer=peer_label)
-            ),
-            source=SOURCE_PEER,
-            observed=observed,
+        evidence_row = _mcp_ref_evidence_row(
+            member, name=name, refs=refs, peer_label=peer_label, observed=observed
         )
+        if evidence_row is not None:
+            return evidence_row
+        return _mcp_ref_present_row(member, name=name, peer_label=peer_label, observed=observed)
     shown = ", ".join(_bounded(item, 120) for item in missing)
     lookup = getattr(viewer, "secret_placement", None)
     shared = False
@@ -5764,6 +6071,256 @@ def _mcp_ref_row(
         code=CODE_NO_CREDENTIAL,
         detail=f"{peer_label} has no credential for {shown} referenced by {name}",
         remedies=[f"set {shown} on {peer_label}, or share it from the owner"],
+        source=SOURCE_PEER,
+        observed=observed,
+    )
+
+
+_RefReading = tuple[str, Mapping[str, Any], dict[str, Any]]
+
+
+def _mcp_ref_present_row(
+    member: Any, *, name: str, peer_label: str, observed: dict[str, Any]
+) -> dict[str, Any]:
+    """The #5020 presence-only row: every ref resolves, usability unverified."""
+    return _capability_row(
+        device_id=member.device_id,
+        device_name=peer_label,
+        capability=CAPABILITY_MCP_CREDENTIAL,
+        ok=True,
+        # The fact reports presence; it is not proof of usable credentials.
+        detail=_mcp_ref_copy(
+            network_readiness.mcp_references_present(server=name, peer=peer_label)
+        ),
+        source=SOURCE_PEER,
+        observed=observed,
+    )
+
+
+def _mcp_ref_evidence_row(
+    member: Any,
+    *,
+    name: str,
+    refs: list[Mapping[str, Any]],
+    peer_label: str,
+    observed: dict[str, Any],
+) -> dict[str, Any] | None:
+    """The all-refs-present row, read against the peer's recorded sync outcomes.
+
+    WHY (2026-12-18): ``set is True`` only says the name resolves in the peer's
+    store. When the peer's own durable evidence (``refs[].evidence``, value-free,
+    attached by ``_server_refs``) says the OWNER refused the last sync of that
+    shared secret, the presence-only green was a false pass: an offload would be
+    handed a server whose credential the owner has withdrawn or rejected.
+
+    CLOSED DIRECTION: any refusal makes the row ``ok=False`` /
+    ``observed_failure``, however old; a recorded refusal never reads as usable.
+    STALE IS NOT A VERDICT: past :data:`AUTH_EVIDENCE_FRESH_S` (or undated, or
+    stamped too far ahead) the sentence says when it was last refused and that it
+    may be out of date, and the remedy is the member-side retry that rewrites the
+    row, the same split ``_mcp_credential_row`` makes for an owner's login. A
+    ``synced`` record only dates the presence row ("last accepted"); it is not
+    proof the MCP server accepts the value, so the copy says that too.
+
+    ``None`` when no ref carries a refusal or a synced record: the caller then
+    renders today's presence-only row byte-identically (owner-offline and held
+    records are absences, not answers).
+
+    ALL OR NOTHING FOR "ACCEPTED" (review round 1, M-1/D1): the accepted sentence
+    dates the server's references as a whole, so it is used only when EVERY ref
+    has a ``synced`` record. One synced ref beside one with no outcome (or an
+    owner-absent/held record) is the #5020 presence-only sentence, unchanged —
+    the partial readings ride only in the additive ``observed.ref_evidence``.
+
+    OUT OF REACH (review round 3, R3-M1/D7): a refusal the peer flags
+    ``retry_here: False`` was recorded in a network its pulls do not act in, so
+    the row stays red in every freshness arm and its remedy says plainly that no
+    retry or re-share in this version can reach it; the stale/undated detail
+    drops "try the sync again". Fresh keeps its definite detail.
+    """
+    readings: list[_RefReading] = []
+    for ref in refs:
+        evidence = ref.get("evidence")
+        if isinstance(evidence, Mapping) and _evidence_text(evidence, "state"):
+            readings.append(
+                (
+                    str(ref.get("id")),
+                    evidence,
+                    auth_evidence_observed(evidence.get("at")),
+                )
+            )
+    refused = [row for row in readings if ref_evidence_refused(row[1])]
+    accepted = [row for row in readings if _evidence_text(row[1], "state") == "synced"]
+    if not refused and not accepted:
+        return None
+    observed = {
+        **observed,
+        # Additive: the per-ref reading behind the sentence, from the same
+        # ``auth_evidence_observed`` call, so --json and ``detail`` cannot disagree.
+        "ref_evidence": [
+            {
+                "id": _bounded(ref_id, 120),
+                "state": _bounded(_evidence_text(evidence, "state"), 20),
+                "code": _bounded(_evidence_text(evidence, "code"), 64),
+                "at_utc": seen["at_utc"],
+                "age_s": seen["age_s"],
+                "fresh": seen["fresh"],
+            }
+            for ref_id, evidence, seen in readings
+        ],
+    }
+    if not refused and len(accepted) < len(refs):
+        # Mixed: some ref has no accepted record, so nothing dates the server's
+        # references as a whole — presence-only sentence, readings kept in --json.
+        return _mcp_ref_present_row(member, name=name, peer_label=peer_label, observed=observed)
+
+    def owners(chosen: list[_RefReading]) -> str:
+        labels: list[str] = []
+        for _ref_id, evidence, _seen in chosen:
+            label = _bounded(_evidence_text(evidence, "owner_name"), 120) or _bounded(
+                _evidence_text(evidence, "owner_device"), 80
+            )
+            if label and label not in labels:
+                labels.append(label)
+        return ", ".join(labels) or "the owner"
+
+    def newest(chosen: list[_RefReading]) -> dict[str, Any]:
+        # The most recent dated observation speaks for the group; an undated one
+        # only when none is dated.
+        dated = [seen for _r, _e, seen in chosen if seen["age_s"] is not None]
+        return min(dated, key=lambda seen: seen["age_s"]) if dated else chosen[0][2]
+
+    def oldest(chosen: list[_RefReading]) -> dict[str, Any]:
+        # THE ACCEPTED GROUP IS ONLY AS CURRENT AS ITS OLDEST READING (review
+        # round 2, D5): "last accepted 1 min ago" over a ref last synced 3 h ago
+        # dropped that ref's "may be out of date" hedge. Any undated reading makes
+        # the whole group undated — its age is unknown, so the group's is too.
+        if any(seen["age_s"] is None for _r, _e, seen in chosen):
+            return next(seen for _r, _e, seen in chosen if seen["age_s"] is None)
+        return max((seen for _r, _e, seen in chosen), key=lambda seen: seen["age_s"])
+
+    def ref_list(chosen: list[_RefReading]) -> str:
+        return ", ".join(_bounded(ref_id, 120) for ref_id, _e, _s in chosen)
+
+    def stuck(chosen: list[_RefReading]) -> list[_RefReading]:
+        # A refusal recorded OUTSIDE the network this peer pulls through (review
+        # round 3, R3-M1/D7). ``is False`` only: an absent flag (an older peer)
+        # or a non-bool from a peer's hand-edited file is "unknown", and keeps
+        # the remedy that peer always got.
+        return [row for row in chosen if row[1].get("retry_here") is False]
+
+    def other_network_remedy(chosen: list[_RefReading]) -> str:
+        # HONESTY OVER A FALSE REMEDY: neither the member ``--repair`` nor an
+        # owner re-share can reach a refusal recorded in a network the peer does
+        # not pull through (the wire cannot name a network), so say that rather
+        # than prescribing a step that provably leaves the row red.
+        return _mcp_ref_copy(
+            network_readiness.mcp_ref_other_network_remedy(
+                peer=peer_label, refs=ref_list(chosen), owner=owners(chosen)
+            )
+        )
+
+    if refused:
+        fresh = [row for row in refused if row[2]["fresh"]]
+        remedies: list[str] = []
+        if fresh:
+            owner = owners(fresh)
+            detail = _mcp_ref_copy(
+                network_readiness.mcp_ref_refused(
+                    peer=peer_label,
+                    refs=ref_list(fresh),
+                    server=name,
+                    owner=owner,
+                    when=newest(fresh)["phrase"],
+                )
+            )
+            # The definite detail stands whichever network the refusal is in; only
+            # the remedy depends on whether a retry can reach it.
+            blocked = stuck(fresh)
+            reachable = [row for row in fresh if row[1].get("retry_here") is not False]
+            if reachable:
+                remedies.append(
+                    _mcp_ref_copy(
+                        network_readiness.mcp_ref_refused_remedy(
+                            owner=owners(reachable), refs=ref_list(reachable), peer=peer_label
+                        )
+                    )
+                )
+            if blocked:
+                remedies.append(other_network_remedy(blocked))
+        else:
+            owner = owners(refused)
+            seen = newest(refused)
+            blocked = stuck(refused)
+            if len(blocked) == len(refused):
+                # Every refusal is out of reach: the hedged detail must not end in
+                # "try the sync again", which nothing on either device can do.
+                message = (
+                    network_readiness.mcp_ref_refused_other_network(
+                        peer=peer_label,
+                        refs=ref_list(refused),
+                        server=name,
+                        owner=owner,
+                        when=seen["phrase"],
+                    )
+                    if seen["phrase"]
+                    else network_readiness.mcp_ref_refused_other_network_undated(
+                        peer=peer_label, refs=ref_list(refused), server=name, owner=owner
+                    )
+                )
+            else:
+                message = (
+                    network_readiness.mcp_ref_refused_stale(
+                        peer=peer_label,
+                        refs=ref_list(refused),
+                        server=name,
+                        owner=owner,
+                        when=seen["phrase"],
+                    )
+                    if seen["phrase"]
+                    else network_readiness.mcp_ref_refused_undated(
+                        peer=peer_label, refs=ref_list(refused), server=name, owner=owner
+                    )
+                )
+                # Some refusal IS in the pull network, so the retry can act on it.
+                remedies.append(
+                    _mcp_ref_copy(network_readiness.mcp_ref_retry_remedy(peer=peer_label))
+                )
+            detail = _mcp_ref_copy(message)
+            if blocked:
+                remedies.append(other_network_remedy(blocked))
+        return _capability_row(
+            device_id=member.device_id,
+            device_name=peer_label,
+            capability=CAPABILITY_MCP_CREDENTIAL,
+            ok=False,
+            code=CODE_OBSERVED_FAILURE,
+            detail=detail,
+            remedies=remedies,
+            source=SOURCE_PEER,
+            observed=observed,
+        )
+    owner = owners(accepted)
+    seen = oldest(accepted)
+    shown = ref_list(accepted)
+    if not seen["phrase"]:
+        accepted_message = network_readiness.mcp_references_accepted_undated(
+            server=name, peer=peer_label, refs=shown, owner=owner
+        )
+    elif seen["fresh"]:
+        accepted_message = network_readiness.mcp_references_accepted(
+            server=name, peer=peer_label, refs=shown, owner=owner, when=seen["phrase"]
+        )
+    else:
+        accepted_message = network_readiness.mcp_references_accepted_stale(
+            server=name, peer=peer_label, refs=shown, owner=owner, when=seen["phrase"]
+        )
+    return _capability_row(
+        device_id=member.device_id,
+        device_name=peer_label,
+        capability=CAPABILITY_MCP_CREDENTIAL,
+        ok=True,
+        detail=_mcp_ref_copy(accepted_message),
         source=SOURCE_PEER,
         observed=observed,
     )

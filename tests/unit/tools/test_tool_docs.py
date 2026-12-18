@@ -523,7 +523,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # by tightening channel_history's null-body prose, channel_thread's field list
     # and shared_history's `not_shared` sentence (same facts, fewer words).
     # Measured by this test's own print; no other ledger entry changes.
-    "bridge": 2002,
+    # 2002 -> 1951: tighten directory/DM/post so the optional Vault reference
+    # hint also fits the cap. Re-measured with this test's renderer, gate closed.
+    "bridge": 1951,
     # Re-measured with this test's canonical isolated renderer: the read-only
     # inspect_ownership operation adds 19 opt-in tokens, not wire prompt cost.
     # 1327 -> 1424 (2026-10-16): the browser `type` secret_ref convention adds
@@ -635,7 +637,17 @@ MEASURED_TOKENS: dict[str, int] = {
     # new methods and the capacity/cleanup detail are the whole delta.
     # Native Computer Use companion tool (deferred; createIf-gated on host.json),
     # measured via render_tool_doc/count_text_tokens on the full default surface.
-    "computer": 1263,
+    # RE-MEASURED 2026-12-15 (Phase 2 System 1 visual grounding): 1263 -> 1434
+    # (+171 tokens for op='ground' and its 5 parameters in tool://computer;
+    # deferred so start-of-session wire context budget is unchanged).
+    # RE-MEASURED 2026-12-16 (blanket access + user block list): 1434 -> 1474
+    # (+40 tokens documenting blanket access, Settings -> Computer / lop computer
+    # blocklist, and password managers in deferred tool://computer notes).
+    # RE-MEASURED 2026-12-17 (Mac cursor): 1474 -> 1484 (+10 tokens for the
+    # public `i` label and privacy guidance in the tool://computer description).
+    # RE-MEASURED 2026-12-17 via this ledger: 1484 -> 1580 (+96 deferred tokens
+    # for background leases, cursor scope and worker/browser guidance).
+    "computer": 1580,
     "console": 1228,
     # The ordered-hunks and anchor-line descriptions were shortened without
     # changing their contract; this is the measured tool://edit cost (347 -> 326).
@@ -908,7 +920,7 @@ MEASURED_TOKENS: dict[str, int] = {
     # No other entry moved.
     "read_public_copy": 133,
     "read_variable": 67,
-    "secret": 186,
+    "secret": 147,
     # NEW in this ledger (profile proposals, PR #3704): ``skill`` became a
     # deferred DEFAULT tool, so the default surface this test walks now renders
     # it; 427 tokens through this test's printed table, schema unchanged.
@@ -972,7 +984,7 @@ MEASURED_TOKENS: dict[str, int] = {
     # through this test's own printed table; the ONLY entry that moved.
     # Owner-only goal/loop: 905 -> 876 measured with the capable host fixture.
     # The op enum and field descriptions no longer repeat the accepted sets.
-    "sessions": 876,
+    "sessions": 898,
     # NEW (wave 4 slice A, 2026-10-10): the ``setting`` doc — the key
     # vocabulary, the op split and the validation-by-registry contract. 191
     # tokens is the deliberate cost of the reference detail staying off the
@@ -1460,11 +1472,14 @@ def test_the_roster_note_renders_only_when_the_live_enum_supports_it(
     assert "`channel_id`" in allowed and "look up names in `directory`" in allowed
 
 
-def test_the_designated_bridge_reference_fits_the_cap(tmp_path) -> None:
+@pytest.mark.parametrize("vault_open", [False, True])
+def test_the_designated_bridge_reference_fits_the_cap(tmp_path, monkeypatch, vault_open) -> None:
     from types import SimpleNamespace
 
     from local_operator.aida.state import write_state
+    from local_operator.vault_agent import eligibility
 
+    monkeypatch.setattr(eligibility, "is_open", lambda _root: vault_open)
     session_id = "sess_docs_cos"
     write_state(tmp_path, {"session_id": session_id})
     runtime = SimpleNamespace(config_dir=tmp_path, session_id=session_id)
@@ -1475,6 +1490,7 @@ def test_the_designated_bridge_reference_fits_the_cap(tmp_path) -> None:
     doc = make_tool_doc_resolver(lambda: tools)("tool://bridge")
     assert doc is not None
     assert len(doc) <= DOC_SOFT_CAP_CHARS, f"designated tool://bridge: {len(doc)} chars"
+    assert ("vault_items" in doc) is vault_open
     for fact in (
         "Designated chief of staff only",
         "active members and pending invitations",

@@ -242,6 +242,57 @@ def test_teams_link_refuses_a_differing_copy_until_accepted_and_then_never_delet
     assert teams.get_team(team.id).instructions == "mine"
 
 
+def test_agent_shell_can_sync_a_muted_public_team_without_resubscribing(
+    rig, parser, capsys, monkeypatch
+) -> None:
+    root, hub, _ = rig
+    teams = TeamRegistry(root)
+    doc = {
+        "id": "ht",
+        "tenant_id": "publisher",
+        "name": "release",
+        "description": "d",
+        "manager": "manager",
+        "members": [{"kind": "agent", "role": "coder", "count": 1}],
+        "instructions": "Check it. Ship it.",
+        "project": "",
+    }
+    pulled = teams.import_hub_team(doc)
+    assert (
+        cli._finish_team_pull(
+            teams, pulled, doc, source="public", origin=cli._link_origin(hub.base_url, "public")
+        )
+        == 0
+    )
+    team_id = pulled.team.id
+    record = prov.read_baseline(root, "team", team_id)
+    assert record and record.identity
+    link_id = record.identity.link_id
+    assert _set(root, link_id, subscribe=False) == 0
+    capsys.readouterr()
+    mine = "Check it. Ship it.\n\n## Local\nKeep this."
+    teams.update_team(team_id, TeamEditFields(project="My project", instructions=mine))
+    hub.teams["ht"] = {**doc, "instructions": "Check it. Ship it. Verify delivery."}
+    monkeypatch.setenv(AGENT_SHELL_ENV, "1")
+
+    for flags, expected in [
+        (["--check"], "available"),
+        (["--dry-run"], "would-merge"),
+        ([], "merged"),
+    ]:
+        args = parser.parse_args(["teams", "sync", "--name", "release", "--json", *flags])
+        assert cli.teams_sync_command(args, teams, root) == 0
+        (report,) = json.loads(capsys.readouterr().out)["reports"]
+        assert (report["local_id"], report["hub_id"]) == (team_id, "ht")
+        assert report["outcome"] == expected and report["applied"] == (not flags)
+        saved = teams.get_team(team_id)
+        assert saved.project == "My project"
+        assert saved.instructions == (
+            mine if flags else mine.replace("Ship it.", "Ship it. Verify delivery.")
+        )
+        assert _policy_values(root, link_id) == {"subscribe": False, "auto_push": False}
+
+
 def test_agent_shell_cannot_repair_a_legacy_team_link(rig, parser, capsys, monkeypatch) -> None:
     root, hub, _ = rig
     teams = TeamRegistry(root)

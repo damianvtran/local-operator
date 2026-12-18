@@ -467,6 +467,133 @@ def test_real_source_code_false_positive_regressions_pass_cleanly() -> None:
     assert scan_line_for_secret_shapes('SECRET_KEY = "k9XmP2vL8nQ4wR7zT5yB3cF6hJ1dG0sA"')
 
 
+_AUTH_CALL = "vault_auth=" + 'cfg.get_object("vaultAuth")'
+_AUTH_LOOKUP = _AUTH_CALL + " or {},"
+_FAKE_AUTH_VALUE = "a1b2c3d4e5f6" * 2
+
+
+def test_npmrc_auth_distinguishes_program_lookups_from_credentials() -> None:
+    shape = "npmrc-auth-token"
+    for code in (
+        _AUTH_LOOKUP,
+        "connect(proxy_auth=" + "opts.read('proxy.login'))",
+        "request_authToken=" + 'settings["request_token"],',
+    ):
+        assert scan_line_for_secret_shapes(code) == []
+
+    # A suffix on a longer identifier isn't enough to release a literal. Conversely,
+    # even a call-like value cannot exempt a standalone or scoped npm key.
+    bare = "_auth=" + _FAKE_AUTH_VALUE
+    scoped = "//registry.example.org/:_authToken=" + _FAKE_AUTH_VALUE
+    for entry in (
+        bare,
+        "    " + bare,
+        scoped,
+        f'content = "{scoped}"',
+        "_auth=" + 'cfg.read("name")',
+        "//registry.example.org/:_authToken=" + 'cfg.read("name")',
+        "vault_auth=" + f'"{_FAKE_AUTH_VALUE}"',
+        "client_auth=" + f'load("{_FAKE_AUTH_VALUE}")',
+        "client_auth=" + 'load("' + "sk-" + 'Ab12cD34eF")',
+        f'{_AUTH_CALL} or "{_FAKE_AUTH_VALUE}",',
+        f'{_AUTH_CALL} or {{}} or "{_FAKE_AUTH_VALUE}",',
+        f'{_AUTH_CALL} if enabled else "{_FAKE_AUTH_VALUE}",',
+        f'{_AUTH_LOOKUP} "{_FAKE_AUTH_VALUE}"',
+        f"{_AUTH_LOOKUP} {bare}",
+        f"{scoped} {_AUTH_LOOKUP}",
+        "client_auth=" + f'cfg.read("user"),"{scoped}"',
+    ):
+        assert shape in scan_line_for_secret_shapes(entry)
+    mixed = f'{_AUTH_LOOKUP} api_key="{_FAKE_AUTH_VALUE}"'
+    assert scan_line_for_secret_shapes(mixed) == ["api-key-assignment"]
+
+
+@pytest.mark.parametrize("literal_default", [False, True])
+def test_auth_lookup_default_in_explicit_and_staged_commits(
+    tmp_path: Path, literal_default: bool
+) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    # Use the tracked file before staging so the first check only sees the
+    # added snippet through the explicit path, the second only via the diff.
+    path = repo / "README.md"
+    fallback = f'"{_FAKE_AUTH_VALUE}"' if literal_default else "{}"
+    path.write_text(f"# Demo\nconfigure(\n    {_AUTH_CALL} or {fallback},\n)\n", encoding="utf-8")
+    cmd = 'git commit -m "add config"'
+    explicit = check_git_secret_leak(f"{cmd} -- {path.name}", cwd=str(repo))
+    _git(repo, "add", path.name)
+    staged = check_git_secret_leak(cmd, cwd=str(repo))
+    for hit in (explicit, staged):
+        if literal_default:
+            assert hit is not None
+            assert "README.md:3 (npmrc-auth-token)" in hit[0]
+            assert _FAKE_AUTH_VALUE not in hit[0]
+        else:
+            assert hit is None
+
+
+@pytest.mark.parametrize("with_literal", [False, True])
+def test_explicit_commit_scans_unchanged_auth_line(tmp_path: Path, with_literal: bool) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    path = repo / "app.py"
+    entry = "//registry.example.org/:_authToken=" + _FAKE_AUTH_VALUE
+    line = f'content = "{entry}"' if with_literal else f"configure(\n    {_AUTH_LOOKUP}\n)"
+    tail = "# unchanged\n" * 20 + line + "\n"
+    path.write_text("mode = 1\n" + tail, encoding="utf-8")
+    _git(repo, "add", path.name)
+    _git(repo, "commit", "-m", "test: seed configuration")
+    path.write_text("mode = 2\n" + tail, encoding="utf-8")
+    _git(repo, "add", path.name)
+
+    # Ordinary commits scan the staged delta. An explicit operand also scans the
+    # whole file, including real credentials outside that delta.
+    cmd = 'git commit -m "change mode"'
+    assert check_git_secret_leak(cmd, cwd=str(repo)) is None
+    hit = check_git_secret_leak(f"{cmd} -- {path.name}", cwd=str(repo))
+    if with_literal:
+        assert hit is not None
+        assert "app.py:22 (npmrc-auth-token)" in hit[0]
+        assert _FAKE_AUTH_VALUE not in hit[0]
+    else:
+        assert hit is None
+
+
+@pytest.mark.parametrize(
+    ("comment_token", "should_block"),
+    [
+        ("fixtures/" + "npm-" + "ab/cdab/", False),
+        ("services/" + "fal-" + "my-route/", False),
+        ("fal-" + "Ab/cdab/", True),
+        ("fal-" + "ab1/cdab/", True),
+        ("fal-" + "ab/cdab/=AbCdEf123456", True),
+    ],
+)
+def test_explicit_commit_trailing_slash_vendor_paths_and_controls(
+    tmp_path: Path, comment_token: str, should_block: bool
+) -> None:
+    """Explicit-file commits allow unchanged lowercase trailing-slash paths
+    while preserving whole-file blocking on mixed-case/digit/slash-eq tokens."""
+    repo = _init_repo(tmp_path / "repo")
+    path = repo / "routes.go"
+    unchanged_tail = "// unchanged\n" * 20 + f"// route: {comment_token}\n"
+    path.write_text("package routes\nconst mode = 1\n" + unchanged_tail, encoding="utf-8")
+    _git(repo, "add", path.name)
+    _git(repo, "commit", "-m", "test: seed routes")
+    path.write_text("package routes\nconst mode = 2\n" + unchanged_tail, encoding="utf-8")
+    _git(repo, "add", path.name)
+
+    cmd = 'git commit -m "bump mode"'
+    # Staged delta alone only touches line 2 (mode = 2).
+    assert check_git_secret_leak(cmd, cwd=str(repo)) is None
+    # Explicit file operand scans the whole file including unchanged line 23.
+    hit = check_git_secret_leak(f"{cmd} -- {path.name}", cwd=str(repo))
+    if should_block:
+        assert hit is not None
+        assert "routes.go:23 (vendor-prefixed-token)" in hit[0]
+        assert comment_token not in hit[0]
+    else:
+        assert hit is None
+
+
 def test_chained_git_add_dir_glob_subdir_and_work_tree_bypasses_blocked(tmp_path: Path) -> None:
     """Regression for Wave 1 MAJOR-3: directory/glob operands, repo-wide
     ``git add -A`` from a subdirectory, ``--git-dir``/``--work-tree``, and
@@ -1006,3 +1133,159 @@ def test_symlinked_repo_root_and_ignored_start_dir_and_bundled_init_flags(
     assert hit_att is not None
     assert "leak.py:1" in hit_att[0]
     assert secret not in hit_att[0]
+
+
+# Field case 2026-12-17 (session 3d8c6adca31b, guard 0.126.5): a Markdown runbook
+# line whose identifier ends in `_AUTH` and whose value is a quoted, multi-word
+# Cloud Logging filter was refused as `npmrc-auth-token`. Built by concatenation
+# so this source file never carries the shape itself.
+_DQ = '"'
+_SQ = "'"
+_FIELD_AUTH_FILTER = (
+    "resource.type="
+    + _DQ
+    + "service_account"
+    + _DQ
+    + " AND protoPayload.methodName="
+    + _DQ
+    + "GenerateAccessToken"
+    + _DQ
+    + " AND protoPayload.authenticationInfo.principalEmail="
+    + _DQ
+    + "sa@proj.iam.gserviceaccount.com"
+    + _DQ
+)
+_FIELD_AUTH_LINE = "GAT" + "_AUTH=" + _SQ + _FIELD_AUTH_FILTER + _SQ
+_B64_AUTH = "dG9rZW4xMjM0" + "NTY3ODkw"
+_NPM_TOKEN = "npm" + "_" + "A1b2C3d4E5f6G7h8I9j0" + "K1l2M3n4O5p6Q7r8"
+
+
+def test_quoted_multiword_auth_value_is_not_an_npm_token() -> None:
+    for line in (
+        _FIELD_AUTH_LINE,
+        "- `" + _FIELD_AUTH_LINE + "`",
+        "export " + _FIELD_AUTH_LINE,
+        "gat" + "_auth=" + _DQ + "severity>=ERROR AND resource.type=gce_instance" + _DQ,
+    ):
+        assert scan_line_for_secret_shapes(line) == [], line
+
+    for line in (
+        # Quoted but a single word: exactly what an npm `_auth` value looks like.
+        "FOO" + "_AUTH=" + _SQ + _B64_AUTH + _SQ,
+        # Unterminated, or closing only on a later line.
+        "FOO" + "_AUTH=" + _DQ + "dG9rZW4xMjM0 NTY3ODkw",
+        # The npm spellings themselves are never released.
+        "_auth" + "=" + _SQ + "dG9rZW4xMjM0 NTY3ODkw" + _SQ,
+        "//registry.npmjs.org/:" + "_authToken=" + _SQ + "dG9rZW4xMjM0 NTY3ODkw" + _SQ,
+        # A vendor / strong-prefix token, even with trailing words.
+        "FOO" + "_AUTH=" + _SQ + _NPM_TOKEN + " x" + _SQ,
+        "FOO" + "_AUTH=" + _SQ + "filter " + _NPM_TOKEN + _SQ,
+        # An HTTP auth scheme carries its credential in the second word.
+        "PROXY" + "_AUTH=" + _DQ + "Bearer " + "abcDEF123456ghiJKL789" + _DQ,
+    ):
+        assert "npmrc-auth-token" in scan_line_for_secret_shapes(line), line
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("released", [True, False])
+async def test_quoted_multiword_auth_value_commits_through_check_tool_call(
+    tmp_path: Path, released: bool
+) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    line = _FIELD_AUTH_LINE if released else "FOO" + "_AUTH=" + _SQ + _B64_AUTH + _SQ
+    (repo / "runbook.md").write_text(f"# Runbook\n\n```\n{line}\n```\n", encoding="utf-8")
+    _git(repo, "add", "runbook.md")
+    ctx = CallContext(cwd=str(repo), env={**os.environ, **_GIT_ENV}, scratchpad=None)
+    outcome = await check_tool_call(
+        "bash",
+        {"command": 'git commit -m "docs: add runbook"'},
+        ctx,
+        judge=None,
+        settings=GuardSettings(enabled=True, rules_dirs=()),
+    )
+    if released:
+        assert outcome is None or not outcome.blocked, outcome
+        _git(repo, "commit", "-m", "docs: add runbook")
+        assert "runbook.md" in _git(repo, "show", "--name-only", "HEAD").stdout
+    else:
+        assert outcome is not None and outcome.blocked is True
+        assert outcome.rule == PRE_PUSH_SECRET_LEAK_RULE
+        assert "runbook.md:4 (npmrc-auth-token)" in outcome.text
+        assert _B64_AUTH not in outcome.text
+
+
+# Round-1 review on PR #5399 (R1-1): credential-shaped `*_AUTH` values whose
+# secret sits in the 2nd/3rd word or an inner pair must stay blocked. Every
+# token is built by concatenation so this file never carries a credential shape.
+_R11_TOK = "Zq7" + "Lm2Xp9Rt4Vb8Nc1Kd6Hs3Jw5Fy0Ga" + "Ue4TiOo9Pq"
+_R11_UUID = "3f2b9c1e" + "-4d5a-4b6c-9e8f-" + "1a2b3c4d5e6f"
+_R11_B64 = "dG9rZW4xMjM0" + "NTY3ODkw"
+_R11_SHORT_B64 = "dXNlcjpwYXNz" + "=="
+_R11_HEX = "9f86d081884c7d65" + "9a2feaa0c55ad015"
+_R11_SID = "AC" + _R11_HEX[::-1]
+_R11_PW = "hunter2" + "Pass9"
+_R11_CREDENTIAL_LINES = (
+    "API" + "_AUTH" + '="Bearer ' + _R11_TOK + '"',
+    "SPLUNK" + "_AUTH" + '="Splunk ' + _R11_UUID + '"',
+    "SF" + "_AUTH" + '="OAuth ' + _R11_TOK + '"',
+    "export SERVICE" + "_AUTH" + '="Basic ' + _R11_B64 + '"',
+    "NPM" + "_AUTH" + '="' + _R11_SHORT_B64 + ' x"',
+    "NPM_CONFIG_" + "_AUTH" + '="' + _R11_SHORT_B64 + ' x"',
+    "export NPM" + "_AUTH" + "='" + _R11_B64 + " # rotated'",
+    "HDR" + "_AUTH" + '="Authorization: Bearer ' + _R11_TOK + '"',
+    "PROXY" + "_AUTH" + '="Proxy-Authorization: Basic ' + _R11_B64 + '"',
+    "AZ" + "_AUTH" + '="SharedKey acct:' + _R11_TOK + '"',
+    "REDIS" + "_AUTH" + '="default ' + _R11_PW + '"',
+    "TWILIO" + "_AUTH" + '="' + _R11_SID + " " + _R11_HEX + '"',
+    "GIT" + "_AUTH" + '="x-access-token ' + _R11_TOK + '"',
+    "FOO" + "_AUTH" + '="' + _R11_TOK + " " + _R11_TOK + '"',
+    "DB" + "_AUTH" + '="--password ' + _R11_PW + '"',
+    "FOO" + "_AUTH" + '="' + _R11_HEX + ' prod"',
+    "PG" + "_AUTH" + '="host=db user=app password=' + _R11_PW + '"',
+    "KAFKA" + "_AUTH" + '=\'PlainLoginModule required username="app" password="' + _R11_PW + "\";'",
+    "DOCKER"
+    + "_AUTH"
+    + '=\'{"auths": {"registry.example.com": {"auth": "'
+    + _R11_SHORT_B64
+    + "\"}}}'",
+    "FOO" + "_AUTHTOKEN" + '="' + _R11_B64 + ' x"',
+    "BASIC" + "_AUTH" + '="admin ' + _R11_PW + '"',
+)
+
+
+def test_r1_1_credential_shaped_auth_values_stay_blocked() -> None:
+    for line in _R11_CREDENTIAL_LINES:
+        assert "npmrc-auth-token" in scan_line_for_secret_shapes(line), line
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path", ["scripts/smoke.sh", "scripts/hec.sh", "scripts/sf.sh", "deploy/env.sh"]
+)
+async def test_r1_1_credential_auth_files_are_refused_on_commit(tmp_path: Path, path: str) -> None:
+    """The four files the review committed through `check_tool_call` at the
+    word-shape-only head; each is refused again, without echoing the value."""
+    line = {
+        "scripts/smoke.sh": _R11_CREDENTIAL_LINES[0],
+        "scripts/hec.sh": _R11_CREDENTIAL_LINES[1],
+        "scripts/sf.sh": _R11_CREDENTIAL_LINES[2],
+        "deploy/env.sh": _R11_CREDENTIAL_LINES[3],
+    }[path]
+    repo = _init_repo(tmp_path / "repo")
+    target = repo / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(f"#!/bin/sh\n{line}\n", encoding="utf-8")
+    _git(repo, "add", path)
+    ctx = CallContext(cwd=str(repo), env={**os.environ, **_GIT_ENV}, scratchpad=None)
+    outcome = await check_tool_call(
+        "bash",
+        {"command": 'git commit -m "add script"'},
+        ctx,
+        judge=None,
+        settings=GuardSettings(enabled=True, rules_dirs=()),
+    )
+    assert outcome is not None and outcome.blocked is True, path
+    assert outcome.rule == PRE_PUSH_SECRET_LEAK_RULE
+    assert f"{path}:2 (npmrc-auth-token)" in outcome.text
+    for secret in (_R11_TOK, _R11_UUID, _R11_B64):
+        assert secret not in outcome.text

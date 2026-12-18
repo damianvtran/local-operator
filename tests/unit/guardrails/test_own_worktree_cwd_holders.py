@@ -42,7 +42,13 @@ from typing import Any
 import pytest
 
 from local_operator.guardrails import provenance as prov
-from local_operator.guardrails.check import CallContext, GuardSettings, check_tool_call
+from local_operator.guardrails.check import (
+    BLOCK_MARKER,
+    DANGEROUS_DELETE_RULE,
+    CallContext,
+    GuardSettings,
+    check_tool_call,
+)
 from local_operator.guardrails.classify import Risk
 from tests.unit.guardrails import test_own_detached_worktree_scratch as field
 from tests.unit.guardrails.test_own_detached_worktree_scratch import (
@@ -247,7 +253,7 @@ async def test_b_judge_facts_name_the_foreign_holder(
 ) -> None:
     wt = _attr3880(home, repo)
     pid = _orphan_in(wt, live)
-    _wait_seen(wt, pid)
+    _wait_seen(wt, pid, command="sleep")
     prompts: list[str] = []
 
     async def judge(system: str, prompt: str) -> str:
@@ -257,6 +263,8 @@ async def test_b_judge_facts_name_the_foreign_holder(
     ctx = CallContext(
         cwd=str(home), env=_env(home), scratchpad=None, session_id=S, intent="clean up"
     )
+    # FIELD[0] (`git worktree remove --force`) gets a deterministic `(busy hold)`
+    # with zero judge calls, naming the live foreign cwd holder.
     outcome = await check_tool_call(
         "bash",
         {"command": FIELD[0]},
@@ -266,8 +274,45 @@ async def test_b_judge_facts_name_the_foreign_holder(
         forked_judge=judge,
     )
     assert outcome is not None and outcome.blocked
-    assert prompts, "a foreign holder must reach the judge"
+    assert prompts == [], "git worktree remove busy hold must not call the judge"
+    assert outcome.text.startswith(f"{BLOCK_MARKER} {DANGEROUS_DELETE_RULE} (busy hold):")
+    assert f"busy: cwd held by pid {pid} sleep (no session record" in outcome.text
+
+    # FIELD[1] (`rm -rf`) stays outside `(busy hold)` and still reaches the judge
+    # with the foreign holder named in the judge's facts.
+    rm_outcome = await check_tool_call(
+        "bash",
+        {"command": FIELD[1]},
+        ctx,
+        judge=None,
+        settings=GuardSettings(),
+        forked_judge=judge,
+    )
+    assert rm_outcome is not None and rm_outcome.blocked
+    assert not rm_outcome.text.startswith(f"{BLOCK_MARKER} {DANGEROUS_DELETE_RULE} (busy hold):")
+    assert "Transient busy hold:" not in rm_outcome.text
+    assert len(prompts) == 1, "rm -rf with a foreign holder must still reach the judge"
     assert f"git: busy: cwd held by pid {pid} sleep (no session record" in prompts[0]
+
+    # After the foreign orphan exits, byte-identical re-issue of FIELD[0] passes at LOW.
+    os.kill(pid, signal.SIGKILL)
+    real_wt = os.path.realpath(wt)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and (
+        prov._still_exists(pid) or _REAL_LIVE_CWD_INSIDE(real_wt, fresh=True) is not False
+    ):
+        time.sleep(0.05)
+    prov._cwd_inventory_cache = None
+    retry = await check_tool_call(
+        "bash",
+        {"command": FIELD[0]},
+        ctx,
+        judge=None,
+        settings=GuardSettings(),
+        forked_judge=judge,
+    )
+    assert retry is not None and not retry.blocked and retry.risk == "low"
+    assert len(prompts) == 1
 
 
 def test_unreadable_inventory_is_busy_unknown_and_named(

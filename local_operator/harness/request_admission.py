@@ -50,6 +50,7 @@ class ScopedRequestBudget:
         self.used = 0
         self.in_flight = 0
         self.exhausted = False
+        self.tool_calls_refused = 0
 
     @property
     def remaining(self) -> int:
@@ -72,6 +73,7 @@ class ScopedRequestBudget:
         """Cue returned by ``LoopConfig.tool_gate`` when tool calls must stop."""
         if not self.reserve_final_handoff_reached():
             return None
+        self.tool_calls_refused += 1
         if self.scope.startswith("verifier-repair"):
             return (
                 f"Repair request budget reached ({self.used} of {self.max_requests} "
@@ -93,6 +95,24 @@ class ScopedRequestBudget:
         if self.scope.startswith("warm-adversarial-verify"):
             return (
                 f"Warm adversarial verification request budget reached ({self.used} of "
+                f"{self.max_requests} requests used): stop calling tools and present your "
+                "concise final summary now."
+            )
+        if self.scope.startswith("artifact-integrity-gate"):
+            return (
+                f"Artifact integrity repair request budget reached ({self.used} of "
+                f"{self.max_requests} requests used): stop calling tools and present your "
+                "concise final summary now."
+            )
+        if self.scope.startswith("visual-inspection-gate"):
+            return (
+                f"Visual inspection request budget reached ({self.used} of "
+                f"{self.max_requests} requests used): stop calling tools and present your "
+                "concise final summary now."
+            )
+        if self.scope.startswith("skipped-verification-gate"):
+            return (
+                f"Skipped-verification check request budget reached ({self.used} of "
                 f"{self.max_requests} requests used): stop calling tools and present your "
                 "concise final summary now."
             )

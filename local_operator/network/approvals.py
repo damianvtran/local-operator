@@ -27,7 +27,7 @@ cannot re-invent it:
   rather than of five call sites remembering.
 * **F3, cross-process write discipline.** Three-plus processes read-modify-
   write these records (CLI, the desktop daemon's routes, the runner), so every
-  mutation holds a per-record ``flock(LOCK_EX)`` across the read AND the write
+  mutation holds a per-record kernel lock across the read AND the write
   (:func:`_record_lock`) — ``store.py``'s own lock is in-process only. The
   decision is WRITE-ONCE (a second decision refuses ``approval_decision_conflict``),
   receipt appends never touch ``state``/``signature``, and the store is
@@ -344,38 +344,51 @@ def new_run_id() -> str:
 
 
 @contextmanager
+def _exclusive_lock(target: Path) -> Iterator[int]:
+    """Wait for one sidecar across processes, even when the data file is replaced."""
+    from local_operator.procstate import O_BINARY
+    from local_operator.wakes import lock as wake_lock
+
+    fd = os.open(target, os.O_RDWR | os.O_CREAT | O_BINARY, 0o600)
+    try:
+        if os.name == "nt":
+            # Share the audit writer's byte-zero protocol. The CRT's LK_LOCK
+            # gives up after ten attempts; preserve flock's blocking contract
+            # by waiting only on contention, propagating all other failures.
+            while not wake_lock._try_lock(fd):
+                time.sleep(wake_lock._LOCK_RETRY_SLEEP_S)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield fd
+        finally:
+            wake_lock._unlock(fd)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
 def _record_lock(
     approval_id: str, root: Path | None = None, *, enrollment_only: bool | None = None
 ) -> Iterator[None]:
-    """Hold ``flock(LOCK_EX)`` on this record's lock file across a read-modify-write.
+    """Hold this record's lock file across a read-modify-write.
 
     WHY A CROSS-PROCESS LOCK AT ALL (F3): ``store.py``'s lock serialises threads
     of ONE process, and this store has three-plus writers (CLI approve/deny,
     the desktop daemon's routes, the runner's step transitions) whose whole job
     is to edit one record under a decision that must win exactly once. The
-    kernel's flock is that lock; it is taken BEFORE the read, so the record a
-    body edits cannot predate a write it never saw — the ``store.mutate``
-    argument, one level down.
-
-    ``fcntl`` is imported INSIDE, the same way ``asks/store.py`` does: the
-    import is POSIX-only and this module must import on every platform.
+    kernel lock is taken BEFORE the read, so the record a body edits cannot
+    predate a write it never saw — the ``store.mutate`` argument, one level down.
     """
-    import fcntl
-
     selected = (
         _namespace(approval_id, request_lock=True) if enrollment_only is None else enrollment_only
     )
     ensure_approvals_dir(root, enrollment_only=selected)
     target = lock_path(approval_id, root, enrollment_only=selected)
-    fd = os.open(target, os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
+    with _exclusive_lock(target):
+        yield
 
 
 def _write_record(record: Mapping[str, Any], root: Path | None = None) -> Path:
@@ -791,16 +804,10 @@ def _index_flock(root: Path | None = None, *, enrollment_only: bool = False) -> 
     as well as at create. Callers re-read INSIDE the lock; that is the point
     of holding it across the read, not just the write.
     """
-    import fcntl
-
     ensure_approvals_dir(root, enrollment_only=enrollment_only)
     lock = index_path(root, enrollment_only=enrollment_only).with_name(f".{INDEX_FILENAME}.lock")
-    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    with _exclusive_lock(lock) as fd:
         yield fd
-    finally:
-        os.close(fd)
 
 
 def _append_index_row(
@@ -2418,12 +2425,15 @@ def _sweep_namespace(
                             enrollment_only=enrollment_only,
                         )
                         os.unlink(record_path(approval_id, root))
-                        lock = lock_path(approval_id, root)
-                        try:
-                            os.unlink(lock)
-                        except OSError:
-                            pass
                         pruned += 1
+                    else:
+                        continue
+                # Windows cannot unlink an open sidecar. Only after the record
+                # has been pruned and its lock released is cleanup possible.
+                try:
+                    os.unlink(lock_path(approval_id, root))
+                except OSError:
+                    pass
             except MeshRefusal:
                 continue
         # Tombstones age out at 180 days: rewrite the index without them. The

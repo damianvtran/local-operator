@@ -2444,6 +2444,45 @@ def _reasoning_effort(request: ChatRequest) -> str | None:
     return level
 
 
+def _together_map_effort(effort: str) -> str:
+    """Map a caller effort spelling to one Together AI accepts.
+
+    Ported from Radient agent-server ``togetherMapEffort`` (measured
+    2026-10-16, poc A3): Together direct answers HTTP 400 to ``minimal`` and
+    ``medium`` while accepting ``low`` | ``high`` | ``xhigh`` | ``max``
+    (``none`` is translated separately into ``reasoning: {"enabled": False}``).
+    Unknown spellings pass through unchanged (fail-open).
+    """
+    if effort == "minimal":
+        return "low"
+    if effort == "medium":
+        return "high"
+    if effort == "auto":
+        return "max"
+    return effort
+
+
+def _together_effort(request: ChatRequest) -> str | None:
+    """The effort level to translate onto the Together AI wire, or ``None``.
+
+    Accepts rungs directly on ``request.model.reasoning_efforts`` as well as
+    caller spellings (``minimal`` / ``medium`` / ``auto``) whose Together-mapped
+    rung lies on that ladder, so a caller or failover carrying ``minimal`` or
+    ``medium`` onto Together translates monotonically (``low`` / ``high``)
+    instead of silently dropping reasoning effort or 400ing. Non-reasoning
+    models (empty ``reasoning_efforts``) still return ``None``.
+    """
+    level = request.model.reasoning_effort
+    ladder = request.model.reasoning_efforts
+    if not level or not ladder:
+        return None
+    if level in ladder:
+        return level
+    if _together_map_effort(level) in ladder:
+        return level
+    return None
+
+
 def _fast_mode_support(request: ChatRequest) -> "FastModeSupport | None":
     """How to ask for fast service on this request, or ``None`` to send nothing.
 
@@ -4810,6 +4849,9 @@ class OpenAICompatClient:
         endpoint = f"{self._base_url}/chat/completions"
         actual_endpoint = wire_endpoint or endpoint
         direct_deepseek = request.model.provider == "deepseek"
+        is_together = request.model.provider == "together"
+        effort = _together_effort(request) if is_together else _reasoning_effort(request)
+        together_reasoning_disabled = is_together and effort == "none"
         # ONE budget for the whole request: the provider ceilings are per
         # request/combined, so documents must be summed across messages AND
         # the body's other bytes reserved first (agent review round 1 M1 /
@@ -4857,7 +4899,10 @@ class OpenAICompatClient:
         # `_openrouter_provider_preferences` (review round 1, m1); the copy
         # also keeps the `order` list we may append below from being a live
         # alias of the caller's configuration.
-        user_prefs = self._openrouter_provider_preferences or {}
+        # Together AI does not honour OpenRouter's `provider` routing preferences
+        # (Radient together.go: forwarding them names OpenRouter hosts to a
+        # single-host vendor).
+        user_prefs = {} if is_together else (self._openrouter_provider_preferences or {})
         provider_obj: dict[str, Any] = copy.deepcopy(dict(user_prefs)) if user_prefs else {}
         user_has_routing = bool(user_prefs.keys() & {"order", "only", "ignore", "sort"})
         user_has_fallbacks = "allow_fallbacks" in user_prefs
@@ -4988,7 +5033,14 @@ class OpenAICompatClient:
             )
             if _is_empty_assistant(message) and not native_reasoning:
                 continue
-            if request.model.requires_reasoning_echo and _echo_reasoning_content(entry):
+            if together_reasoning_disabled:
+                # Ported from Radient togetherStripReasoningContent (security
+                # S-5): when thinking is explicitly disabled ("none"), drop
+                # replayed reasoning_content and skip the thinking-mode echo
+                # placeholder so disabled reasoning is not shipped back.
+                entry.pop("reasoning_content", None)
+                entry.pop("reasoning", None)
+            elif request.model.requires_reasoning_echo and _echo_reasoning_content(entry):
                 echo_turns += 1
             messages.append(entry)
             if getattr(message, "_ephemeral", False):
@@ -5089,7 +5141,6 @@ class OpenAICompatClient:
         if max_tokens and max_tokens > 0:
             body["max_tokens"] = max_tokens
         body.update(_sampling_params(request))
-        effort = _reasoning_effort(request)
         if effort is not None:
             # Chat-completions spells it flat and top-level; the Responses body
             # below nests the same value under `reasoning`. Aggregators fronting
@@ -5099,7 +5150,17 @@ class OpenAICompatClient:
             # the extent of what was measured — an Anthropic model reached
             # through an aggregator, and the top rungs (`xhigh`/`max`), were not
             # exercised, so treat those as expected-to-work rather than proven.
-            if direct_deepseek:
+            if is_together:
+                # Ported from Radient togetherTranslateReasoning (poc A3/A4):
+                # Together disables thinking with `reasoning: {"enabled": false}`
+                # (omitting `reasoning_effort`), and accepts flat
+                # `reasoning_effort` in low|high|xhigh|max while 400ing on
+                # minimal/medium (mapped monotonically via _together_map_effort).
+                if effort == "none":
+                    body["reasoning"] = {"enabled": False}
+                else:
+                    body["reasoning_effort"] = _together_map_effort(effort)
+            elif direct_deepseek:
                 # Native Chat uses a separate toggle; 'none' is NOT a valid
                 # reasoning_effort. Never leak this dialect onto OpenRouter.
                 body["thinking"] = {"type": "disabled" if effort == "none" else "enabled"}
@@ -5123,6 +5184,7 @@ class OpenAICompatClient:
             )
             and request.prompt_cache_key
             and not direct_deepseek
+            and not is_together
         ):
             # Radient is exempt from the listing-price gate. ``supports_prompt_cache``
             # is derived from a listed cache-READ price, and Radient lists none for
@@ -5160,7 +5222,7 @@ class OpenAICompatClient:
                 # DeepSeek, Ollama, or custom OpenAI-compatible gateways
                 # (including ``provider="openrouter"`` with a custom ``base_url``).
                 body["session_id"] = _openrouter_session_id(request.prompt_cache_key)
-        if provider_obj:
+        if provider_obj and not is_together:
             body["provider"] = provider_obj
         if self._base_url == "https://api.openai.com/v1" and body.get("prompt_cache_key"):
             # Legacy public chat caching has no universal guaranteed retention;
@@ -5177,6 +5239,9 @@ class OpenAICompatClient:
         - Models with ``supports_prompt_cache=False``.
         - Direct DeepSeek: caches persisted prefixes automatically; moving
           ephemeral markers rewrites old prefixes.
+        - Together AI: caches persisted prefixes automatically; Together does not
+          honour Anthropic/OpenRouter ``cache_control`` markers (Radient
+          ``together.go`` strips ``cache_control``).
         - Direct public OpenAI Chat Completions: caches implicitly;
           ``cache_control`` is not a Chat API field.
         - Known Gemini models across ALL OpenAI-compatible wires (OpenRouter,
@@ -5196,7 +5261,7 @@ class OpenAICompatClient:
         """
         if not request.model.supports_prompt_cache:
             return False
-        if request.model.provider == "deepseek":
+        if request.model.provider in ("deepseek", "together"):
             return False
         if is_gemini_model(request.model.model_id):
             return False
@@ -8125,10 +8190,35 @@ class AnthropicClient:
         Uses the message's content blocks (never ``message.text``) so
         image-only results survive; an empty result is backfilled because
         Anthropic 400s on empty ``tool_result`` content.
+
+        When ``message.is_error`` is true, Anthropic's ``/v1/messages`` schema
+        strictly requires EVERY block in ``tool_result.content`` to have
+        ``type == "text"`` (HTTP 400: ``all content must be type 'text' if
+        'is_error' is true``). Defense-in-depth guard: disable native PDF
+        promotion (preserving extracted text without consuming document budget)
+        and coerce any remaining non-text blocks (e.g. ``image`` or ``document``)
+        into a concise text note so no tool can ever trigger this 400, while
+        leaving ``is_error=False`` multimodal results untouched.
         """
+        effective_doc_form = None if message.is_error else document_form_
+        effective_doc_budget = None if message.is_error else document_budget_
         blocks = AnthropicClient._message_blocks(
-            message, document_form_, document_budget_, document_text_cap_
+            message, effective_doc_form, effective_doc_budget, document_text_cap_
         )
+        if message.is_error:
+            sanitized: list[dict[str, Any]] = []
+            omitted_non_text = 0
+            for block in blocks:
+                if block.get("type") == "text":
+                    if str(block.get("text") or "").strip():
+                        sanitized.append(block)
+                else:
+                    omitted_non_text += 1
+            if omitted_non_text:
+                noun = "block" if omitted_non_text == 1 else "blocks"
+                note = f"[omitted {omitted_non_text} non-text {noun} on error tool_result]"
+                sanitized.append({"type": "text", "text": note})
+            blocks = sanitized
         if not blocks:
             return [{"type": "text", "text": EMPTY_TOOL_RESULT_TEXT}]
         return blocks
@@ -8319,11 +8409,34 @@ class AnthropicClient:
         doc_text_cap = document_text_cap(request.model.context_window)
         messages: list[dict[str, Any]] = []
         wire_messages = _without_unrenderable_tool_calls(request.wire_messages())
+        # The inline-UI replay floor: native signed thinking may replay only at
+        # or after the floor message (the turn the latched head row first rode).
+        # Earlier blocks were signed WITHOUT that row; replaying them under it
+        # rewrites their prefix (HTTP 400). The floor only matters when the
+        # request actually carries the head hint; without it there is no head
+        # row to protect. A floor message that is GONE (compaction summarized
+        # it away once its cut passed it, keeping its signed tail verbatim)
+        # means every remaining message is at or after the floor: index 0.
+        # Defaulting to ``len(wire_messages)`` would drop native replay for
+        # the whole request, stripping the in-flight tool turn's thinking and
+        # 400ing a thinking-on request.
+        floor_index: int | None = None
+        if request.native_replay_floor is not None and request.inline_ui_hint is not None:
+            floor_index = next(
+                (
+                    index
+                    for index, message in enumerate(wire_messages)
+                    if getattr(message, "id", None) == request.native_replay_floor
+                ),
+                0,
+            )
         recovery_claims: dict[str, int] = {}
         if can_continue and recover_anchors:
             for position, message in enumerate(wire_messages):
                 if unsafe_from is not None and position >= unsafe_from:
                     break
+                if floor_index is not None and position < floor_index:
+                    continue
                 replay = (message.provider_payload or {}).get("native_replay")
                 if (
                     not isinstance(replay, dict)
@@ -8369,7 +8482,11 @@ class AnthropicClient:
             )
             if is_first_persistent_user:
                 seen_first_persistent_user = True
-            native = _anthropic_native_blocks(message, request.model, self._base_url, scope)
+            native = (
+                _anthropic_native_blocks(message, request.model, self._base_url, scope)
+                if floor_index is None or position >= floor_index
+                else None
+            )
             if (
                 native is None
                 and message.role == "assistant"
@@ -8644,6 +8761,7 @@ class AnthropicClient:
             _ANTHROPIC_NATIVE_PROTOCOL,
             scope,
             _estimate_slope(request.model),
+            replay_floor=request.native_replay_floor,
             extra_native_tokens=_inline_ui_hint_tokens(request)
             + (
                 len(rendered.continuation_ids) * _continuation_tokens()

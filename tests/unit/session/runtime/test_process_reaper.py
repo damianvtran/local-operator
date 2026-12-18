@@ -584,7 +584,11 @@ def test_the_runtime_child_logs_to_its_own_bounded_file_apart_from_the_daemon(
     import os
     from pathlib import Path
 
-    from local_operator.logger import LOG_BACKUP_COUNT, LOG_MAX_BYTES
+    from local_operator.logger import (
+        _CHATTY_WIRE_CLIENTS,
+        LOG_BACKUP_COUNT,
+        LOG_MAX_BYTES,
+    )
     from local_operator.paths import CONFIG_DIR_ENV
     from local_operator.session.runtime import process
 
@@ -600,7 +604,14 @@ def test_the_runtime_child_logs_to_its_own_bounded_file_apart_from_the_daemon(
     root = logging.getLogger()
     saved_handlers, saved_level = list(root.handlers), root.level
     client = logging.getLogger("httpx2")
-    saved_client_level = client.level
+    # EVERY client the pin touches, not only the one asserted on. ``main`` pins
+    # all of ``_CHATTY_WIRE_CLIENTS`` to WARNING in THIS process (the pytest
+    # worker), and a named logger's level is not something ``restore_root_logger``
+    # puts back. Restoring ``httpx2`` alone left ``httpx``/``httpcore`` pinned for
+    # the rest of the worker, so a later test that turned DEBUG on at the root
+    # captured nothing from them: Main Full Suite run 49936786414, shard
+    # ``test (3.13, 1)``, both attempts, in ``stt/test_radient_live.py``.
+    saved_client_levels = {name: logging.getLogger(name).level for name in _CHATTY_WIRE_CLIENTS}
     try:
         assert process.main() == 0
         assert len(root.handlers) == 1
@@ -623,4 +634,5 @@ def test_the_runtime_child_logs_to_its_own_bounded_file_apart_from_the_daemon(
         for handler in saved_handlers:
             root.addHandler(handler)
         root.setLevel(saved_level)
-        client.setLevel(saved_client_level)
+        for name, level in saved_client_levels.items():
+            logging.getLogger(name).setLevel(level)

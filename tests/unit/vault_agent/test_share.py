@@ -261,6 +261,9 @@ async def test_vault_share_blind_wrap_from_session_store_verifies_crypto_and_hid
         "expires_at": "2026-12-01T12:00:00Z",
     }
     assert VLT in result.text and VIT in result.text
+    assert "No Bridge message sent or access granted" in result.text
+    assert "internal dm or channel_post" in result.text
+    assert f'vault_items=[{{"vault_id": "{VLT}", "item_id": "{VIT}"}}]' in result.text
     assert SECRET_CANARY not in result.text
     assert SECRET_CANARY not in repr(result.details)
     assert SECRET_CANARY not in caplog.text

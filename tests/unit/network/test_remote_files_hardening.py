@@ -343,7 +343,9 @@ async def test_r1_2_a_path_row_lookup_waits_for_the_precache_slot(
 def _resolve_twice(monkeypatch: pytest.MonkeyPatch, first: Any, second: Any) -> list[int]:
     calls: list[int] = []
 
-    async def resolve(_config: Path, _sid: str, _fid: str) -> tuple[Any, Any, Any]:
+    async def resolve(
+        _config: Path, _sid: str, _fid: str, *, owner_device: str = ""
+    ) -> tuple[Any, Any, Any]:
         calls.append(1)
         blob = first if len(calls) == 1 else second
         return blob, {"id": "f1", "name": "pic.png"}, _row()
@@ -405,7 +407,7 @@ async def test_r1_3_library_content_re_resolves_once_after_an_eviction(
     monkeypatch.setattr(
         library_service,
         "remote_occurrence",
-        lambda _config, _asset: {"session_id": SID, "remote_file_id": "f1"},
+        lambda _config, _asset: {"session_id": SID, "remote_file_id": "f1", "origin_device": OWNER},
     )
     monkeypatch.setattr(
         library_service,
@@ -559,11 +561,18 @@ async def cached_library(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     )
     monkeypatch.setattr(library_service, "_catalog_asset", lambda _config, _id: asset)
     monkeypatch.setattr(
-        library_service, "_remote_occurrence", lambda _config, _id: {"session_id": SID}
+        library_service,
+        "_remote_occurrence",
+        lambda _config, _id: {"session_id": SID, "origin_device": OWNER},
     )
-    monkeypatch.setattr(rsf, "_row_for", lambda _config, _sid: _row())
-    # The digest open reads the row only on a local miss (#3872 R3-2).
-    monkeypatch.setattr(desktop_utils, "peer_row", lambda _root, _sid, owner="": _row())
+
+    def indexed_row(_root: Path, _sid: str, *, owner: str, silence_owner: str) -> Any:
+        # Only a cache miss may see the catalogue, and the refetch after
+        # eviction must retain the indexed owner under both lookup outcomes.
+        assert owner == silence_owner == OWNER
+        return _row()
+
+    monkeypatch.setattr(desktop_utils, "peer_row", indexed_row)
     monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", "t")
     app = FastAPI()
     app.state.config_manager = ConfigManager(tmp_path)

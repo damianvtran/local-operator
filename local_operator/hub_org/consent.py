@@ -75,7 +75,7 @@ class PullPlan:
     #: its roster names, all covered by that tenant's team auto-import policy.
     exact_team: bool = False
     binding: str = ""
-    team_opt_in: bool | None = None
+    auto_sync: dict[str, bool] = field(default_factory=dict)
 
     def is_empty(self) -> bool:
         return not (self.new or self.updates or self.resubscribe)
@@ -90,7 +90,7 @@ class PullPlan:
             "resubscribe": [dict(i) for i in self.resubscribe],
             "exact_team": self.exact_team,
             "binding": self.binding,
-            "team_opt_in": self.team_opt_in,
+            "auto_sync": dict(self.auto_sync),
         }
 
 
@@ -235,17 +235,31 @@ def standing_policy_covers(root: Path, plan: Mapping[str, Any]) -> bool:
         return False
     try:
         from local_operator.config import read_config_values
-        from local_operator.hub_org.settings import auto_enrol_enabled
+        from local_operator.hub_org.settings import AUTO_SYNC_KINDS
         from local_operator.hub_sync.settings import HubSyncSettings
 
         new_kinds = {str(row.get("kind")) for row in plan.get("new") or ()}
-        if "team" in new_kinds:
-            if not (plan.get("binding") and plan.get("team_opt_in") is True):
+        if new_kinds:
+            # No fallback to the global setting: that would silently authorize
+            # a pull an individual organization has explicitly opted out of.
+            choices = plan.get("auto_sync") or {}
+            # org_pull subscribes each new link. A standing download-only
+            # preference covers only the first half of that operation.
+            if not plan.get("binding") or choices.get("subscribe") is not True:
                 return False
-            if plan.get("exact_team"):
-                new_kinds = {"team"}  # only the roster closure, not unrelated roles
-        if new_kinds - {"team"} and not auto_enrol_enabled(root):
-            return False
+            from local_operator.hub_org.eligibility import read_record
+
+            # An absent item we already enrolled may have been deliberately
+            # removed. A manual pull can restore it only with a fresh answer.
+            seen = ((read_record(root) or {}).get("seen") or {}).get(plan.get("tenant")) or {}
+            if any(row.get("hub_id") in (seen.get(row.get("kind")) or ()) for row in plan["new"]):
+                return False
+            if plan.get("exact_team") and "team" in new_kinds:
+                new_kinds.discard("agent")  # only this team's exact roster closure
+            if any(
+                kind not in AUTO_SYNC_KINDS or choices.get(kind) is not True for kind in new_kinds
+            ):
+                return False
         updates = plan.get("updates") or ()
         if updates:
             values = read_config_values(root) or {}

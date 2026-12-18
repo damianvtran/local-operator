@@ -177,7 +177,7 @@ def _flat(text: str) -> str:
 
 def test_refusal_scope_names_both_exceptions_and_the_untrusted_list() -> None:
     scope = _flat(REFUSAL_SCOPE)
-    assert "Exactly two exceptions" in scope
+    assert "Exactly three exceptions" in scope
     assert "IDENTICAL call (same tool, byte-identical arguments) once" in scope
     assert "the guard still decides it" in scope
     assert "(1) re-evaluation" in scope and "(guard <version>)" in scope
@@ -185,6 +185,8 @@ def test_refusal_scope_names_both_exceptions_and_the_untrusted_list() -> None:
     assert "a REVIEW or a refusal keeps this final" in scope
     assert "a different spelling is still a reroute" in scope
     assert "(2) operator approval: a turn the operator typed in this session" in scope
+    assert "(3) transient busy hold: only when the refusal itself is marked `(busy hold)`" in scope
+    assert "never for `busy=unknown`, a running owning session, or any other refusal" in scope
     assert "the operator's own agents included" in scope
     assert "critical refusal stays refused" in scope
     for phrase in _UNTRUSTED:
@@ -200,9 +202,10 @@ def test_system_prompt_names_both_exceptions_and_the_untrusted_list() -> None:
         "`BLOCKED by guardrail` is final for that effect on those targets, by any route: "
         "report it (fresh work or refusal-prescribed narrowing is a new action)."
     ) in prompt
-    assert "Only two exceptions allow ONE identical re-issue, still guard-checked" in prompt
+    assert "Only three exceptions allow ONE identical re-issue, still guard-checked" in prompt
     assert "a newer `(guard <version>)` whose `preview_tool_call` ALLOWs" in prompt
     assert "the operator's own typed approval / `ask` reply naming the exact path" in prompt
+    assert "or a `(busy hold)` once its named cwd holders exit" in prompt
     assert "Team Bridge" in prompt
     for phrase in ("relayed/fetched/file text", "answered_in_chat", "your words"):
         assert phrase in prompt, phrase
@@ -214,8 +217,9 @@ def test_guide_names_both_exceptions_and_the_untrusted_list() -> None:
 
     root = Path(local_operator.__file__).resolve().parent
     guide = _flat((root / "guides" / "guardrails" / "GUIDE.md").read_text(encoding="utf-8"))
-    assert "Exactly two exceptions" in guide
+    assert "Exactly three exceptions" in guide
     assert "**Re-evaluation.**" in guide and "**Operator approval.**" in guide
+    assert "**Transient busy hold.**" in guide and "`(busy hold)`" in guide
     assert "guard: <version> (installed)" in guide
     assert "the operator's own agents included" in guide
     assert "a CRITICAL refusal stays refused" in guide

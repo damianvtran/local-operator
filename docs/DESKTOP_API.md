@@ -1708,6 +1708,16 @@ envelope: it is the pause before the next attempt, and the retry spends its own
 3 s waiting for the owner, so refuse + pause cycles keep three attempts inside
 a 20 s client deadline.
 
+### Fork boundary on history pages
+
+Local `/history` pages (raw, open frame and condensed) and the history page in
+`snapshot` may include `forked_at`: the positive, finite Unix time in seconds,
+including fractional seconds, when **this conversation** was forked. A nested
+fork carries only its own boundary. The field is page metadata, not a journal
+row: it remains the same across pages and renames, even before the first new
+user message. It is absent for the original, peers, older servers and missing
+or invalid origin stamps. Do not infer it from the title or session start time.
+
 ### The history entry envelope: where a row's `ts` came from
 
 A `snapshot` or `/history` page is a list of entries, and every entry is
@@ -4048,9 +4058,10 @@ client supplied: it re-resolves every source itself.
 
 | Route | Body | 200 | Refusals (`detail.code`) |
 |---|---|---|---|
-| `GET /v1/desktop/voice` | | `{active: {session_id, enabled_at} \| null, settings: {max_spoken_chars}, provider, providers: {radient, elevenlabs: {ready, reason}}, byok}` | |
+| `GET /v1/desktop/voice` | | `{active: {session_id, enabled_at} \| null, settings: {max_spoken_chars}, provider, providers: {radient, elevenlabs: {ready, reason}}, byok, voice_lock_live_supported}` | |
 | `POST /v1/desktop/voice` | `{op: "enable" \| "disable", session_id}` | `{active, replaced}`; a `disable` for a session that does not hold the slot changes nothing | 404 `unknown_session`; 409 `voice_store_busy` |
 | `POST /v1/desktop/voice/utterance` | form: `session_id`, `request_id` (dashed UUID), EXACTLY ONE of `file` (a recording) or `text`; `text_origin?` (`qwen_s2s`, text door only) | `{text, path, admission}`; the words are admitted as a `dictated` prompt, or a steer while the turn is streaming | 402 `stt_unavailable` (an out-of-credit provider); 409 `voice_not_enabled`, `voice_provider_unset`, `approval_pending`, `session_syncing`, `stt_unavailable`; 413 `voice_upload_too_large`; 422 `invalid_voice_request`, `empty_transcript`; 429 `voice_rate_limited`; 502 `stt_unavailable` (every rung failed) |
+| `WS /v1/desktop/voice/live?session_id=` | handshake `Authorization: Bearer <desktop token>`; then Hop 1 client frames: binary `[uint64 LE offset][PCM16]`, `audio.silence_gap`, `session.flush`, `ping` | `session.ready`, `status` (no words), `transcript.admitted` \| `transcript.refused`, `session.reconnecting`, `pong`, then `session.closed {reason, close_code, fallback}` | handshake refused (HTTP 403); close 4400, 4401, 4402, 4403, 4404, 4408, 4409, 4429, 4503 fail closed; 4501 is the ONLY Stage A fallback. Voice Lock Stage B; offered when `GET /v1/desktop/voice` answers `voice_lock_live_supported: true`. Full contract: `server/routes/desktop_voice.py` module docstring |
 | `POST /v1/desktop/voice/text` | `{session_id, source}` where `source` is `{kind: "message", message_id}` or `{kind: "gate", request_id}` | `{text, spoken_chars, truncated, segments, full_text, spoken_source}` | 404 `unknown_source`; 409 `voice_not_enabled` |
 | `POST /v1/desktop/voice/speech` | `{session_id, source, segment}`; `source` adds `{kind: "phrase", key}` (one fixed phrase, `segment` 0) | `audio/mpeg` or `audio/wav`; headers `X-Voice-Path`, `X-Voice-Spoken-Chars`, and `X-Voice-Cache: hit` for a cached phrase | 404 `unknown_source`, `unknown_segment`; 409 `voice_not_enabled`, `voice_provider_unset`, `voice_unavailable`; 402 `voice_credit_low`; 429 `voice_rate_limited`; 502 `voice_provider_rejected`, `voice_upstream_failed`; 503 `voice_temporarily_unavailable` |
 
@@ -4076,8 +4087,10 @@ client supplied: it re-resolves every source itself.
   (`admission.replayed: true`) whatever the turn is doing now. The same id with
   different words is 409 "Request ID was already used with different input".
 - **`segments`** are what `/voice/speech` addresses: each is one paid synthesis,
-  capped at `settings.max_spoken_chars` (the cap includes the closing sentence
-  when a reply is cut, `truncated: true`). Code blocks and links are never spoken.
+  capped at `settings.max_spoken_chars` for the whole-reply fallback (the cap
+  includes the closing sentence when a reply is cut, `truncated: true`). A
+  `Spoken:` summary is read whole: it is capped only at `MAX_MAX_SPOKEN_CHARS`
+  (4000), the setting's upper bound. Code blocks and links are never spoken.
 - **`full_text`** is the reply cleaned for DISPLAY, never capped, for a screen that
   shows the whole reply (the desktop History panel) while the audio stays capped.
   It is NOT the flat spoken string: the line structure is kept (single newlines
@@ -4103,10 +4116,12 @@ client supplied: it re-resolves every source itself.
   a model-facing note (sent to the model, never stored in the row) asking the agent
   to end with a short paragraph opening with the label `Spoken:`; the server selects the LAST such paragraph of a MESSAGE source (case
   and `**bold**` tolerant, paragraph start only, never inside a code fence), with
-  the label removed, then cleans and caps it like any reply. No paragraph, an
+  the label removed, then cleans it and reads it whole (ceiling
+  `MAX_MAX_SPOKEN_CHARS`, 4000; the reply fallback keeps `max_spoken_chars`). No
+  paragraph, an
   empty one or an unfinished streaming message falls back to the whole reply; a
   gate source is never narrowed. `truncated` then reports a cut of whichever was
-  spoken, and `max_spoken_chars` guards both. `full_text` is still the whole
+  spoken. `full_text` is still the whole
   reply, label included. Additive: read a missing field as `"reply"`. Selection is
   a pure function of the message text, so every `/voice/speech` segment agrees
   with `/voice/text`. The per-message Speak button path is untouched. See

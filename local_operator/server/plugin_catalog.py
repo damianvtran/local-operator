@@ -30,6 +30,7 @@ _SETUP: dict[str, PluginSetupAction] = {
     "posthog": "oauth",
     "hubspot": "provider_setup",
     "minerva": "oauth",
+    "pergamon": "oauth",
     "notion": "oauth",
     "atlassian": "oauth",
     "sentry": "oauth",

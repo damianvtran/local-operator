@@ -443,6 +443,7 @@ async def _recheck_refresh(
     if not _idle_for_refresh(handle):
         return None
     newer = await read(_build_changed, boot)
+    _buildwatch.note_session_build(boot, newer, settled=True)
     if newer is _buildwatch.READ_UNKNOWN:
         return None
     return newer
@@ -827,6 +828,7 @@ async def _drain_detail_at_exit(drain: "_Drain", read: _buildwatch.OffLoopBuildR
     if drain.boot is None:
         return _drain_detail(drain.reasons, None, None)
     standing = await read(_handover_build, drain.boot)
+    _buildwatch.note_session_build(drain.boot, standing, settled=False)
     if standing is _buildwatch.READ_UNKNOWN:
         standing = None
     return _drain_detail(drain.reasons, drain.boot, standing)
@@ -1996,6 +1998,13 @@ async def _reaper(handle: object, runtime: object, stop: asyncio.Event) -> bool:
     that cannot tell the two apart skips an exit it owes — see
     :func:`_clean_ordering_already_ran` and issue #1250.
     """
+    try:
+        return await _reap_until_stopped(handle, runtime, stop)
+    finally:
+        _buildwatch.session_upgrade = None
+
+
+async def _reap_until_stopped(handle: object, runtime: object, stop: asyncio.Event) -> bool:
     grace_s = _grace_seconds()
     boot: BuildStamp | None = getattr(runtime, "_boot_build", None)
     watch = _BuildWatch(boot)
@@ -2018,6 +2027,7 @@ async def _reaper(handle: object, runtime: object, stop: asyncio.Event) -> bool:
             return False
         next_build_check = time.monotonic() + BUILD_CHECK_S
         newer = await read_build(_build_changed, watch.boot)
+        _buildwatch.note_session_build(watch.boot, newer, settled=True)
         if newer is _buildwatch.READ_UNKNOWN:
             # The disk did not answer this tick: judge nothing (no decline
             # counted, no refresh, no new drain). A drain ALREADY latched keeps
@@ -6012,6 +6022,15 @@ async def _watch_live_inbox(handle: object, stop: asyncio.Event) -> None:
             pass
         if getattr(handle, "_updating", "") or getattr(handle, "_retiring_cause", ""):
             continue
+        # The same owner-only cadence drains a second daemon handoff. An
+        # idle, already-attached composer may have no messages or frontend
+        # ticks at all after dictation. Never wake/engage it just to journal.
+        ingest: Callable[[], Awaitable[None]] | None = getattr(session, "ingest_stt_handoffs", None)
+        if ingest is not None:
+            try:
+                await ingest()
+            except Exception:  # noqa: BLE001 — never delay a real inbox on a bad sidecar
+                logger.warning("STT handoff failed; retrying next tick", exc_info=True)
         try:
             info = path.stat()
         except OSError:
@@ -6757,7 +6776,7 @@ async def amain(operator_cap: bytes | None = None) -> int:
     # before this call would leave CPython's action in place and the sensor
     # discarded. Armed here, the sensor sits on top of whichever one the present
     # platform installed, reads the sender out of the kernel's ``siginfo_t`` on
-    # the first delivery, restores that same action and re-raises — so the
+    # the first delivery and chains to the same C action without taking the GIL — so the
     # `_on_signal` path above runs unchanged, and the ``signal_receipt`` it writes
     # can finally name who sent the signal instead of saying ``unavailable``.
     # That gap is what made the 2026-10-30 21:57 fleet stop unfalsifiable: twelve

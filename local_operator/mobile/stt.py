@@ -59,7 +59,12 @@ from local_operator.clients.stt import (
     resolve_backend_key,
     transcribe_with_backend,
 )
+from local_operator.stt import VoiceLockConfig
 from local_operator.stt.cleanup import resolve_cleanup
+from local_operator.stt.voice_lock import (
+    classify_voiceprint_api_error,
+    configured_voice_lock,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -360,6 +365,8 @@ async def transcribe_audio(
     config_root: Any = None,
     store: Any = None,
     radient_transport: RadientSttTransport | None = None,
+    voice_lock: VoiceLockConfig | None = None,
+    attended_composer: bool = False,
 ) -> SttOutcome:
     """The daemon route's ONE entry point: availability, then dispatch.
 
@@ -368,36 +375,54 @@ async def transcribe_audio(
     caller that already has one. Raises :class:`SttBackendUnavailable` when no
     executable path exists (the route answers 503), and passes upstream typing
     through unchanged for :func:`describe_stt_failure`.
+
+    When ``voice_lock.mode == "voiceprint"``, strictly pins dispatch to
+    ``provider_stt_radient`` (personal JWT only, zero BYOK fallback; RFC §10.1).
     """
     # Validate before the availability read: an unknown mode is the caller's
     # 422 on every rung, including the Radient path. Without this, the phone
     # would accept a value the desktop route refuses and silently ignore it.
     resolve_cleanup(cleanup)
-    answer = (
-        availability
-        if availability is not None
-        else await stt_availability(resolver=resolver, config_root=config_root, store=store)
-    )
-    if not answer.get("available"):
-        raise SttBackendUnavailable(
-            "Voice input isn't available on this machine.",
-            path=str(answer.get("path") or ""),
-            reason=str(answer.get("reason") or ""),
+    effective_voice_lock = voice_lock
+    if effective_voice_lock is None and config_root is not None:
+        effective_voice_lock = configured_voice_lock(config_root)
+
+    if effective_voice_lock is not None and effective_voice_lock.mode == "voiceprint":
+        # Voiceprint mode NEVER falls back to BYOK providers even if cached
+        # availability named ElevenLabs/OpenAI (RFC §10.1 / B3).
+        path = backend if backend is not None else "provider_stt_radient"
+    else:
+        answer = (
+            availability
+            if availability is not None
+            else await stt_availability(resolver=resolver, config_root=config_root, store=store)
         )
-    path = backend if backend is not None else str(answer.get("path") or "")
+        if not answer.get("available"):
+            raise SttBackendUnavailable(
+                "Voice input isn't available on this machine.",
+                path=str(answer.get("path") or ""),
+                reason=str(answer.get("reason") or ""),
+            )
+        path = backend if backend is not None else str(answer.get("path") or "")
     if resolve_backend_key(path) is None:
         raise SttBackendUnavailable("Voice input isn't available on this machine.", path=path)
+    dispatch_kwargs: dict[str, Any] = {
+        "language": language,
+        "prompt": prompt,
+        "model": model,
+        "cleanup": cleanup,
+        "config_root": config_root,
+        "store": store,
+        "radient_transport": radient_transport,
+    }
+    if effective_voice_lock is not None and effective_voice_lock.mode != "off":
+        dispatch_kwargs["voice_lock"] = effective_voice_lock
+        dispatch_kwargs["attended_composer"] = attended_composer
     outcome = await transcribe_with_backend(
         path,
         audio,
         mime,
-        language=language,
-        prompt=prompt,
-        model=model,
-        cleanup=cleanup,
-        config_root=config_root,
-        store=store,
-        radient_transport=radient_transport,
+        **dispatch_kwargs,
     )
     if not outcome.path:
         outcome = SttOutcome(
@@ -410,6 +435,7 @@ async def transcribe_audio(
             language=outcome.language,
             cleanup=outcome.cleanup,
             removed=outcome.removed,
+            speaker_isolation=outcome.speaker_isolation,
         )
     return outcome
 
@@ -517,16 +543,24 @@ def _radient_rejection_detail(exc: APIError) -> str:
     return "Transcription is unavailable: Radient rejected the request." + _upstream_clause(exc)
 
 
-def describe_stt_failure(exc: APIError, provider: str = "") -> tuple[int, dict[str, str]]:
+def describe_stt_failure(
+    exc: APIError, provider: str = "", *, voiceprint: bool = False
+) -> tuple[int, dict[str, str]]:
     """Map an upstream transcription failure onto ``(status, JSON body)``.
 
     The mobile route's own classifier, mirroring the desktop one sentence for
     sentence: 402 for a balance/quota refusal (Radient's own or a provider
     credit marker), 502 for everything upstream that is not ours, with the
-    refusal attributed to the hop the BODY names. Returns a body carrying
-    ``error`` (the copy) and ``code`` (the category, additive — every existing
-    client reads ``error``).
+    refusal attributed to the hop the BODY names. When ``voiceprint=True``,
+    Voice Lock terminal statuses and machine codes (``403 personal_auth_required``,
+    ``404 voice_profile_not_found``, ``409 voice_profile_recalibration_required``,
+    ``503 isolation_unavailable``, etc.) are preserved verbatim. Returns a body
+    carrying ``error`` (the copy) and ``code`` (the category, additive — every
+    existing client reads ``error``).
     """
+    if voiceprint:
+        status, code, detail = classify_voiceprint_api_error(exc)
+        return status, {"error": detail, "code": code}
     if exc.status_code is None:
         # A transport failure never reached the upstream; the client's own text
         # ("Connection refused", "timed out") is the whole diagnostic.

@@ -285,9 +285,18 @@ def test_inline_session_mention_syntax_pinned_in_sessions_arm(queued: str) -> No
     assert "session://<id>" not in without_sessions
 
 
+def test_inline_bridge_citations_follow_bridge_not_sessions() -> None:
+    for sessions in (False, True):
+        flags = {**_FULL, "has_sessions": sessions}
+        bridged = _flat({**flags, "has_bridge": True})
+        assert "[Name](bridge://bcv_…)" in bridged
+        assert "/bcmsg_…" in bridged
+        assert "bridge://" not in _flat({**flags, "has_bridge": False})
+
+
 def test_gen11_verify_results_optional_todo_and_no_workspace_byte_identity(queued: str) -> None:
-    """Gen 12 PR 12-A: optional 6+-item ``todo`` activation and lean workspace-gated
-    ``Inspect rendered visuals.`` stay pinned while
+    """Gen 16: optional 6+-item ``todo`` activation and workspace-gated
+    multi-step self-check stay pinned while
     ``no_workspace=True, has_todo=False`` (``automation_pipeline``) stays
     100% byte-identical."""
     import hashlib
@@ -298,7 +307,10 @@ def test_gen11_verify_results_optional_todo_and_no_workspace_byte_identity(queue
     assert "for requests with 3+ distinct requirements" not in queued
     assert (
         "Claim success only when observable; otherwise state the uncertainty. "
-        "Inspect rendered visuals."
+        "Before finishing multi-step work, diff every requirement (including "
+        "updates in messages/files) against the final saved deliverables, "
+        "reconcile derived report/table values with the final artifact, and "
+        "fix any visual or constraint flaw you spot."
     ) in queued
     assert "On selection/optimization, compare all viable candidates" not in queued
 
@@ -313,10 +325,27 @@ def test_gen11_verify_results_optional_todo_and_no_workspace_byte_identity(queue
         },
     )
     assert "Inspect rendered visuals." not in no_ws
+    assert "End multi-step tasks with one fast check" not in no_ws
+    assert "Before finishing multi-step work" not in no_ws
     assert "compare all viable candidates" not in no_ws
     assert "fully diff saved deliverables" not in no_ws
     assert "6+ items or long multi-stage work" not in no_ws
+    assert "one writer per mutable workspace/file at a time" in no_ws
+    assert "one owner per mutable state" not in no_ws
+    # Updated when line 46 replaced "one owner per mutable state" with
+    # "one writer per mutable workspace/file at a time" inside {{#if has_subagents}}.
     assert (
         hashlib.sha256(no_ws.encode("utf-8")).hexdigest()
-        == "9f8846281022463ff33af96ca5361fd9a58b4be6b3f6d2b6168ea48ab2c88197"
+        == "5ac03b3344587dbb713d4d38d4f3ce0d2c14cd3f6da7391bb606d7c86c9dd523"
     )
+
+
+def test_owner_prohibition_includes_platform_in_ask_arm_only(queued: str) -> None:
+    """The explicit role-owner prohibition names platform alongside feature,
+    service, domain, and security so smaller models do not invent platform-owner
+    gates, and rides only the top-level ask arm."""
+    assert (
+        'Never search for, ask for, or wait on a feature/service/domain/security/platform "owner"'
+    ) in queued
+    child = _flat({"has_ask": False, "no_ask": True})
+    assert 'feature/service/domain/security/platform "owner"' not in child

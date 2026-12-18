@@ -102,6 +102,15 @@ BRIDGE_TOOL_NAME = "bridge"
 #: rows stay byte-identical.
 BRIDGE_TAINT_DETAILS_KEY = "bridge_taint"
 
+#: The ``details`` key that marks a ``bridge`` tool result (or external
+#: ``team_bridge_message`` card) as having read content from an external
+#: (cross-tenant Crossing) channel. Used by both :func:`bridge_result_is_inbound`
+#: (so external reads always latch the egress gate) and
+#: :func:`entry_has_external_read_taint` (so external channel content can never
+#: drive mutating Crossing ops or privileged owner actions without explicit
+#: fresh owner intent).
+EXTERNAL_READ_TAINT_KEY = "external_read_taint"
+
 Tier = Literal["read", "write", "exec"]
 
 #: WHERE the latch's content came from (UX round 1, U1). It picks the WORDING
@@ -255,6 +264,8 @@ def bridge_result_is_inbound(provider_payload: Any) -> bool:
     details = provider_payload.get("details") if isinstance(provider_payload, Mapping) else None
     if not isinstance(details, Mapping) or not details:
         return True
+    if details.get(EXTERNAL_READ_TAINT_KEY) is True:
+        return True
     ok = details.get("ok")
     has_body = any(key in details for key in _BODY_KEYS)
     if ok is False:
@@ -383,6 +394,37 @@ def entry_is_taint_source(entry_type: str, payload: Mapping[str, Any]) -> bool:
     if payload.get("tool_name") == BRIDGE_TOOL_NAME and bridge_result_is_inbound(provider_payload):
         return True
     return _tool_payload_stamped(provider_payload)
+
+
+def entry_has_external_read_taint(entry_type: str, payload: Mapping[str, Any]) -> bool:
+    """Whether one transcript row carries content from an external Crossing channel.
+
+    Matches:
+    * a ``bridge`` tool result whose outcome ``details`` carries
+      ``external_read_taint: True`` (any read from an ``external: true`` channel
+      or a Crossing listing);
+    * a ``team_bridge_message`` card whose ``details`` marks ``external_channel``
+      or ``bridge_receipt.conversation.external`` as ``True``.
+    """
+    if entry_type != "message" or not isinstance(payload, Mapping):
+        return False
+    if payload.get("custom_type") == TEAM_BRIDGE_MESSAGE_TYPE:
+        details = payload.get("details")
+        if not isinstance(details, Mapping):
+            return False
+        if details.get(EXTERNAL_READ_TAINT_KEY) is True or details.get("external_channel") is True:
+            return True
+        receipt = details.get("bridge_receipt")
+        if isinstance(receipt, Mapping):
+            conv = receipt.get("conversation")
+            if isinstance(conv, Mapping) and conv.get("external") is True:
+                return True
+        return False
+    if payload.get("role") == "tool" and payload.get("tool_name") == BRIDGE_TOOL_NAME:
+        provider_payload = payload.get("provider_payload")
+        details = provider_payload.get("details") if isinstance(provider_payload, Mapping) else None
+        return isinstance(details, Mapping) and details.get(EXTERNAL_READ_TAINT_KEY) is True
+    return False
 
 
 class BridgeTaintLatch:

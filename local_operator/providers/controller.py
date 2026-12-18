@@ -3090,6 +3090,8 @@ class ProviderController:
             }
         live: dict[str, UsageReport] = {}
         if expected:
+            from local_operator.providers.auth_store import CredentialInvalidError
+
             # Bearer mint is still list_oauth_accesses (routing contract
             # unchanged). Identities with no bearer this cycle stay in
             # ``expected`` and fall through to last-good / unavailable.
@@ -3239,6 +3241,13 @@ class ProviderController:
                     continue
                 try:
                     report = await self._fetch_one(client, provider, access=access)
+                except CredentialInvalidError:
+                    # Only a terminal grant verdict, not the usage GET's 401,
+                    # means the user needs to sign in again.
+                    live[identity] = self._mark_account_invalid(
+                        prior, provider=provider, identity=identity, now_ms=now_ms
+                    )
+                    continue
                 except Exception:  # noqa: BLE001 — one bad account, not the provider
                     continue
                 if report is None:
@@ -4259,6 +4268,13 @@ class ProviderController:
         # unreachable: an OAuth token for Kimi went to the coding-plan endpoint, but
         # an API key went nowhere at all because this function had already decided
         # the request was an OAuth one.
+        # Only a store that can renew the exact rejected row may opt in. A
+        # generic provider refresh could silently switch to another account.
+        recovery: dict[str, Any] = {}
+        if access_token and access is not None and self._storage_id(provider) == "openai":
+            renew = getattr(self.auth_store, "renew_rejected_openai_access", None)
+            if callable(renew):
+                recovery["renew_openai"] = lambda: renew(access)
         report = await fetch_usage(
             client,
             provider,
@@ -4273,6 +4289,7 @@ class ProviderController:
             # console session cookie. Kept out of `oauth_creds` because that is
             # the raw OAuth row, already read for its `access` field.
             extra_creds=extra_creds,
+            **recovery,
         )
         if report is not None and not report.identity and access is not None:
             # Whose account this is. The field existed and no fetcher ever set it, so

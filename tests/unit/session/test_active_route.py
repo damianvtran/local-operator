@@ -23,7 +23,13 @@ from typing import Any
 
 import pytest
 
-from local_operator.harness.types import ModelChangeEvent, ModelSpec, StreamEndEvent
+from local_operator.harness.types import (
+    CustomMessage,
+    ModelChangeEvent,
+    ModelSpec,
+    NoticeEvent,
+    StreamEndEvent,
+)
 from local_operator.providers.failover import FallbackTarget
 from local_operator.session.session import ACTIVE_ROUTE_CUSTOM_TYPE, Session
 from local_operator.session.transcript import Transcript
@@ -677,3 +683,201 @@ async def test_hub_reprobe_withdraws_the_displayed_fallback_and_relays_the_pin(t
 
     session.request_route_reprobe(withdraw=True, launch_pin="anthropic/fable-5.2")
     assert stream.pins == [None, "anthropic/fable-5.2"]
+
+
+def _switch_rows(session: Session) -> list[dict[str, Any]]:
+    """Persisted ``session_model_switch`` rows, in transcript order."""
+    rows: list[dict[str, Any]] = []
+    for entry in session._transcript.entries():
+        payload = entry.payload if isinstance(entry.payload, dict) else {}
+        message = payload.get("message", payload)
+        if isinstance(message, dict) and message.get("custom_type") == "session_model_switch":
+            rows.append(message.get("details") or {})
+    return rows
+
+
+@pytest.mark.asyncio
+async def test_env_model_line_names_effective_fallback(tmp_path):
+    """The env head's ``Model:`` names the SERVING model on both edges.
+
+    It named the selection, so a run served by DeepSeek read "Model: Opus" on
+    every call and told its operator it had switched back (2026-12-18)."""
+    stream = RoutedStream()
+    session = _session(tmp_path, stream)
+    session._system_blocks_provider = lambda label: [f"Model: {label}"]
+    session._blocks_provider_takes_label = True
+    session._blocks_provider_arity_certain = True
+    assert session._system_blocks() == ["Model: test/m"]
+    await stream.route_handler(FallbackTarget("zai/glm-5.3", None), "provider failure")
+    assert session._system_blocks() == ["Model: zai/glm-5.3"]
+    assert session._system_blocks(session.model) == ["Model: zai/glm-5.3"]
+    await stream.route_handler(None, "primary model recovered")
+    assert session._system_blocks() == ["Model: test/m"]
+
+
+@pytest.mark.asyncio
+async def test_fallback_and_return_switches_are_persisted_for_the_model(tmp_path):
+    stream = RoutedStream()
+    session = _session(tmp_path, stream)
+    await stream.route_handler(FallbackTarget("zai/glm-5.3", None), "provider failure: quota")
+    await stream.route_handler(None, "primary model recovered")
+    rows = _switch_rows(session)
+    assert [(r["new_label"], r["previous_label"], r["transient"]) for r in rows] == [
+        ("zai/glm-5.3", "test/m", True),
+        ("test/m", "zai/glm-5.3", False),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_withdraw_fallback_journals_return_switch(tmp_path):
+    """A hub/operator withdrawal told neither the model nor the canonical state."""
+    stream = ReprobeStream()
+    session = _session(tmp_path, stream)
+    await stream.route_handler(FallbackTarget("zai/glm-5.3", None), "provider failure")
+    assert session.frontend_state.effective_model_label == "zai/glm-5.3"
+
+    session.request_route_reprobe(withdraw=True)
+    # Canonical state moves in the same step, before any background work.
+    assert session.frontend_state.effective_model_label == "test/m"
+    await _drain_background(session)
+    rows = _switch_rows(session)
+    assert rows[-1]["new_label"] == "test/m"
+    assert rows[-1]["previous_label"] == "zai/glm-5.3"
+    assert rows[-1]["transient"] is False
+    assert "re-probe requested" in rows[-1]["text"]
+    assert any(
+        isinstance(m, CustomMessage)
+        and m.custom_type == "session_model_switch"
+        and m.details.get("new_label") == "test/m"
+        for m in session._context.messages
+    )
+
+
+@pytest.mark.asyncio
+async def test_frontend_state_effective_model_after_switch_withdraw_is_journalled_once(tmp_path):
+    """A /model switch away from a pinned fallback journals ONE switch record
+    (the switch's own, no reason line), not a second one from the withdrawal."""
+    stream = RoutedStream()
+    session = _session(tmp_path, stream)
+    await stream.route_handler(FallbackTarget("zai/glm-5.3", None), "provider failure")
+    session.set_model(
+        ModelSpec(provider="deepseek", model_id="deepseek-flash", context_window=128_000),
+        explicit=True,
+    )
+    await _drain_background(session)
+    assert session.frontend_state.effective_model_label == "deepseek/deepseek-flash"
+    after = [r for r in _switch_rows(session) if r["new_label"] == "deepseek/deepseek-flash"]
+    assert len(after) == 1 and "Reason:" not in after[0]["text"]
+
+
+async def _resume_after_fallback(tmp_path, model: ModelSpec, before_resume: Any = None) -> Session:
+    """A run that fell back to zai and persisted it, then a resume on ``model``."""
+    first = RoutedStream()
+    _session(tmp_path, first)
+    await first.route_handler(FallbackTarget("zai/glm-5.3", None), "provider failure")
+    if before_resume is not None:
+        before_resume()
+    return Session(
+        model=model,
+        stream_fn=RoutedStream(),
+        tools=[],
+        transcript=Transcript(tmp_path / "sess"),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+
+
+def _assert_drop_corrected(session: Session, current: str) -> None:
+    rows = _switch_rows(session)
+    # The persisted fallback record is no longer the last word.
+    assert [(r["new_label"], r["transient"]) for r in rows] == [
+        ("zai/glm-5.3", True),
+        (current, False),
+    ]
+    assert rows[-1]["previous_label"] == "zai/glm-5.3"
+    assert "saved fallback route dropped on resume" in rows[-1]["text"]
+    assert _route_entries(session)[-1]["active"] is None
+
+
+@pytest.mark.asyncio
+async def test_resume_dropping_a_mismatched_primary_journals_the_current_model(tmp_path):
+    """R1-01: a profile edit / ``--hosting`` / new default drops the saved pin;
+    the replayed fallback record must not keep claiming zai serves."""
+    opus = ModelSpec(provider="anthropic", model_id="claude-opus-5", context_window=200_000)
+    resumed = await _resume_after_fallback(tmp_path, opus)
+    assert resumed.effective_model_label == "anthropic/claude-opus-5"
+    await resumed._journal_dropped_route()
+    _assert_drop_corrected(resumed, "anthropic/claude-opus-5")
+    # Once: the second caller (attention tick, first prompt) is a no-op, and
+    # the cleared route row means the next open drops nothing.
+    await resumed._journal_dropped_route()
+    assert len(_switch_rows(resumed)) == 2
+    reopened = Session(
+        model=opus,
+        stream_fn=RoutedStream(),
+        tools=[],
+        transcript=Transcript(tmp_path / "sess"),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    assert reopened._pending_route_drop is None
+
+
+@pytest.mark.asyncio
+async def test_resume_dropping_an_unresolvable_fallback_journals_the_current_model(
+    tmp_path, monkeypatch
+):
+    """R1-01: the saved fallback label no longer resolves (chain/registry edit)."""
+    resumed = await _resume_after_fallback(
+        tmp_path,
+        MODEL,
+        lambda: monkeypatch.setattr(
+            Session, "_spec_for_route", lambda self, selector, effort: None
+        ),
+    )
+    assert resumed.active_fallback is None
+    await resumed._journal_dropped_route()
+    _assert_drop_corrected(resumed, "test/m")
+
+
+@pytest.mark.asyncio
+async def test_first_prompt_journals_a_dropped_route_before_the_turn(tmp_path):
+    """Hosts that never call ``async_init`` still get the correction."""
+    opus = ModelSpec(provider="anthropic", model_id="claude-opus-5", context_window=200_000)
+    resumed = await _resume_after_fallback(tmp_path, opus)
+    await resumed.prompt("hi")
+    _assert_drop_corrected(resumed, "anthropic/claude-opus-5")
+
+
+@pytest.mark.asyncio
+async def test_withdraw_fallback_tells_the_operator_it_is_back(tmp_path):
+    """D1: the hub withdraw and a /model re-pick of the same model print the
+    same ``back to <primary>`` line the settle edge prints."""
+    for withdraw in ("hub", "reselect"):
+        stream = ReprobeStream()
+        session = _session(tmp_path / withdraw, stream)
+        events: list[Any] = []
+        session.subscribe(events.append)
+        await stream.route_handler(FallbackTarget("zai/glm-5.3", None), "provider failure")
+        if withdraw == "hub":
+            session.request_route_reprobe(withdraw=True)
+        else:
+            session.set_model(session.model, explicit=True)
+        await _drain_background(session)
+        backs = [e for e in events if isinstance(e, NoticeEvent) and e.text == "back to test/m"]
+        assert len(backs) == 1, withdraw
+        assert backs[0].kind == "info"
+
+
+@pytest.mark.asyncio
+async def test_switch_away_from_fallback_prints_no_back_notice(tmp_path):
+    """Negative control: a switch to ANOTHER model is not a return."""
+    stream = RoutedStream()
+    session = _session(tmp_path, stream)
+    events: list[Any] = []
+    session.subscribe(events.append)
+    await stream.route_handler(FallbackTarget("zai/glm-5.3", None), "provider failure")
+    session.set_model(
+        ModelSpec(provider="deepseek", model_id="deepseek-flash", context_window=128_000),
+        explicit=True,
+    )
+    await _drain_background(session)
+    assert not any(isinstance(e, NoticeEvent) and e.text.startswith("back to") for e in events)

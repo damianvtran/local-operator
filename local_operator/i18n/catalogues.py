@@ -176,6 +176,16 @@ DEFERRED_NAMESPACES: dict[str, str] = {
         "sent as finished text under MACHINE codes (too_large, too_long, ...), "
         "never as message ids"
     ),
+    # Deferred rather than raising the eager total ceiling (PR #5347): the 26
+    # Radient Voice Lock settings keys (5,345 B in hi) pushed hi's eager total
+    # to 86,903 B against EAGER_TOTAL_MAX_BYTES (81,920 B). Every key is
+    # rendered in-process by settings_io._t as a plain string for /settings and
+    # /v1/settings; no envelope identity uses this namespace.
+    "wire.voice_lock": (
+        "Radient Voice Lock settings section, row labels, help text, and choice "
+        "labels/descriptions rendered in-process by settings_io._t as plain strings; "
+        "no envelope identity uses this namespace"
+    ),
     "wire.exec": (
         "exec CLI/TUI copy printed by exec_mode.py and exec_session.py "
         '(_t = tr("wire.exec") at module level); the sentence is printed'
@@ -337,6 +347,18 @@ DEFERRED_NAMESPACES: dict[str, str] = {
         "team_bridge/integrations.py::ask_question; the integrations tool files "
         "the finished question and option labels as plain strings, never a "
         "catalogue key"
+    ),
+    # The localized delete copy took hi's eager total to 78,726 B, above
+    # 77,824 B. No client resolves these keys; only the host renders them.
+    "wire.credential_delete": (
+        "Credential deletion consent rendered in-process by secrets/approval_copy.py; "
+        "the approval detail and terminal prompt carry finished text, never a catalogue key"
+    ),
+    # The refusal is rendered by the Python endpoint or follower, not by a
+    # client catalogue lookup. Keep its bytes out of the eager boot budget.
+    "wire.errors.approval": (
+        "Approval review refusal rendered in-process by session/errors.py; "
+        "the runtime and HTTP responses carry finished text under a machine code"
     ),
     # Deferred rather than raising the eager total ceiling (PR #5093, merge
     # gate run 48614010868): hi reached 78,269 B against 77,824 B, and this

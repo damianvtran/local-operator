@@ -1748,6 +1748,24 @@ class Creation:
     path: str | None = None
     parent: str | None = None
     pattern: str | None = None
+    #: A worktree can be created outside its repo. History needs the Git
+    #: base for this candidate, not a guess from the destination's parent.
+    worktree_cwd: str | None = None
+
+
+@dataclass(frozen=True)
+class _LoopCwd:
+    """A verified logical cd driven by one literal loop binding.
+
+    The cwd fan deduplicates directories and can include a cross product. Keep
+    the original expression instead: only the very same binding (list identity,
+    not a possibly rebound variable name) may supply its iteration value.
+    """
+
+    variable: str
+    binding: list[str]
+    word: Expanded
+    previous: str | None
 
 
 @dataclass
@@ -1763,6 +1781,7 @@ class _State:
     #: ``cd $VAR`` (``cwd`` holds the first). See ``_Walker._cwd_fan_for``.
     #: Read ONLY to record creations, never to rank a delete.
     cwd_fan: tuple[str, ...] = ()
+    cwd_loop: _LoopCwd | None = None
     #: A ``cd`` of the enclosing ``for`` lands somewhere this walk cannot
     #: name in some LATER iteration, while ``cwd`` (iteration 1) is still
     #: known. ``_add`` then ranks a relative word at ``cwd`` AND as an
@@ -1781,6 +1800,13 @@ class _State:
     #: ``credential_path``. Kept so a target that merely CONTAINS such a value
     #: can be told apart from one that stays inside it (``_target``).
     credential_paths: dict[str, str] = field(default_factory=dict)
+    #: ``PWD``/``OLDPWD`` made read-only (``readonly``, ``declare -r`` …).
+    #: Bash still moves the shell on ``cd`` but cannot rewrite a frozen
+    #: variable, so the walk must not either (see ``_Walker._freeze``).
+    frozen: frozenset[str] = frozenset()
+    #: ``set -r``: restricted mode, in which bash refuses every later
+    #: ``cd``/``pushd``/``popd`` (it cannot be turned off again).
+    restricted: bool = False
 
 
 def kernel_path(raw: str | None) -> str | None:
@@ -2701,6 +2727,43 @@ _FIND_SELECTING = frozenset(
 )
 
 
+#: Builtins that change THIS shell's working directory.
+_CWD_BUILTINS = frozenset({"cd", "pushd", "popd"})
+#: Declaration builtins that can make a variable read-only.
+_READONLY_BUILTINS = frozenset({"readonly", "declare", "typeset", "local"})
+#: The working-directory variables ``cd`` rewrites (see ``_Walker._freeze``).
+_CWD_VARS = ("PWD", "OLDPWD")
+
+
+def _cwd_builtin_words(
+    words: list[Expanded], builtins: frozenset[str] = _CWD_BUILTINS
+) -> list[Expanded] | None:
+    """The words from the builtin on, when ``words`` reach one of ``builtins``
+    through ``builtin``/``command`` prefixes; ``None`` otherwise.
+
+    Bash runs ``builtin cd``, ``command cd``, ``command -p cd`` and any chain
+    of them (``builtin command cd``) as the ``cd`` builtin itself, in this
+    shell (likewise ``command readonly …``). Matched on the exact word, not
+    its basename: ``/usr/bin/command`` is a separate program whose ``cd``
+    moves only its own process. ``command -v``/``-V`` describe the name
+    without running it, and any other option makes bash refuse the call, so
+    neither runs the builtin (``None``).
+    """
+    rest = words
+    while rest and not rest[0].opaque and rest[0].text in ("builtin", "command"):
+        prefix, rest = rest[0].text, rest[1:]
+        while rest and not rest[0].opaque and rest[0].text.startswith("-"):
+            option = rest[0].text
+            rest = rest[1:]
+            if option == "--":
+                break
+            if prefix == "builtin" or option == "-" or set(option[1:]) - {"p"}:
+                return None
+    if rest is words or not rest or rest[0].opaque or rest[0].text not in builtins:
+        return None
+    return rest
+
+
 def _peel_wrappers(words: list[Expanded]) -> tuple[list[Expanded], bool]:
     """Drop leading wrappers; ``(remaining words, fed_from_stdin)``.
 
@@ -3160,7 +3223,25 @@ def _tilde_value(value: str, home: str) -> str:
     """Bash expands a leading ``~`` in an assignment value (``W=~/x``) too."""
     if value == "~" or value.startswith("~/"):
         return home + value[1:]
+    head, sep, tail = value.partition("/")
+    if head in ("~+", "~-"):
+        # ``~+``/``~-`` are ``$PWD``/``$OLDPWD`` at assignment time. Kept
+        # literal, a later ``"$W"`` read as a path RELATIVE to wherever the
+        # walk then stood, not the directory bash stored. Unknown, exactly as
+        # ``_tilde`` reads the same prefixes in a word.
+        return OPAQUE_MARK + sep + tail
     return value
+
+
+def _tilde_dest(raw: str, home: str, empty: Sequence[str] = ()) -> Expanded:
+    """A ``dd of=``/``sed w`` destination with ``_tilde_value`` applied.
+
+    Opaque (never contained) only when that expansion made it unknown
+    (``~+``/``~-``); anything else keeps the plain word it always was.
+    """
+    text = _tilde_value(raw, home)
+    unknown = text.startswith(OPAQUE_MARK) and not raw.startswith(OPAQUE_MARK)
+    return Expanded(text=text, empty=list(empty), opaque=unknown, opaque_contained=not unknown)
 
 
 #: The delete family, as words, for the "a shell runs text we cannot see" checks.
@@ -4483,10 +4564,13 @@ class _Snapshot:
     private_cwd: bool = False
     physical: bool = False
     cwd_fan: tuple[str, ...] = ()
+    cwd_loop: _LoopCwd | None = None
     cwd_later_unknown: bool = False
     oldpwd_later_unknown: bool = False
     oldpwd_fan: tuple[str, ...] = ()
     case_argv_selected: bool | None = False
+    frozen: frozenset[str] = frozenset()
+    restricted: bool = False
 
 
 #: Characters that make a credential value more than one plain path: shell
@@ -5430,6 +5514,15 @@ class _Walker:
             )
             for name, value in env.items()
         }
+        # ``$PWD`` is the shell's working directory, never the inherited value:
+        # bash replaces an inherited ``PWD`` that does not name its real cwd at
+        # startup, and every ``cd`` rewrites it. The snapshot's value is the
+        # harness process's own start directory, so expanding it ranked a
+        # ``$PWD``-built delete (and planned a ``$PWD``-built creation) at a
+        # directory the command was not in (found 2026-12-16 triaging session
+        # 376935bf01d2's creation-ledger miss). Pinned here to the call's cwd,
+        # then kept in step by ``_sync_pwd``; unknown when the cwd is.
+        private_env["PWD"] = cwd if cwd is not None else OPAQUE_MARK
         self.state = _State(env=private_env, cwd=cwd, home=home)
         self.state.credential_paths = {
             value: name
@@ -5536,6 +5629,10 @@ class _Walker:
         #: body calling another function behaves differently once it changes.
         self.functions_version = 0
         self.call_stack: list[_FunctionDef] = []
+        #: One frame per active function call: the working-directory
+        #: variables a FUNCTION-LOCAL declaration froze there, with the value
+        #: the global had then. Bash drops the local on return (``_freeze``).
+        self.freeze_frames: list[list[tuple[str, str | None, bool]]] = []
         self.function_calls = 0
         #: Definitions walked at least once: one never walked is walked even
         #: past ``_MAX_FUNCTION_CALLS``, so padding the command with cheap
@@ -5563,10 +5660,13 @@ class _Walker:
             st.private_cwd,
             st.physical,
             st.cwd_fan,
+            st.cwd_loop,
             st.cwd_later_unknown,
             st.oldpwd_later_unknown,
             st.oldpwd_fan,
             self.case_argv_selected,
+            st.frozen,
+            st.restricted,
         )
 
     def _restore(self, snap: _Snapshot) -> None:
@@ -5574,10 +5674,14 @@ class _Walker:
         self.state.private_cwd = snap.private_cwd
         self.state.physical = snap.physical
         self.state.cwd_fan = snap.cwd_fan
+        self.state.cwd_loop = snap.cwd_loop
         self.state.cwd_later_unknown = snap.cwd_later_unknown
         self.state.oldpwd_later_unknown = snap.oldpwd_later_unknown
         self.state.oldpwd_fan = snap.oldpwd_fan
         self.case_argv_selected = snap.case_argv_selected
+        # A child shell's ``readonly PWD`` or ``set -r`` ends with it.
+        self.state.frozen = snap.frozen
+        self.state.restricted = snap.restricted
         if not self.fresh_scope:
             # A child shell cannot change parent variables, but CAN replace
             # their filesystem targets. Do not restore stale freshness after
@@ -6436,6 +6540,7 @@ class _Walker:
             "case_initial_env",  # constant for a walk
             "functions",
             "call_stack",
+            "freeze_frames",  # call structure, like ``call_stack``
             "function_calls",
             "walked_functions",
             "settled_calls",
@@ -6476,15 +6581,29 @@ class _Walker:
         snap = self._save() if definition.subshell else None
         before = {name: self.state.env.get(name) for name in definition.locals}
         self.call_stack.append(definition)
+        self.freeze_frames.append([])
         try:
             self._walk_pieces(list(definition.pieces), [list(b) for b in definition.owned], depth)
         finally:
             self.call_stack.pop()
+            local_freezes = self.freeze_frames.pop()
             if snap is not None:
                 self._restore(snap)
             else:
                 env = self.state.env
                 for name, value in before.items():
+                    if value is None:
+                        env.pop(name, None)
+                    else:
+                        env[name] = value
+                # A read-only LOCAL ends with the call: the global it hid is
+                # writable again and still holds the value it had when the
+                # local was declared, since the ``cd``s after that could not
+                # update it. An unsure one (``declare -gr``) stays frozen at
+                # an unknown value. Applied last, so it wins over ``before``.
+                for name, value, unfreeze in local_freezes:
+                    if unfreeze:
+                        self.state.frozen = self.state.frozen - {name}
                     if value is None:
                         env.pop(name, None)
                     else:
@@ -6757,11 +6876,17 @@ class _Walker:
             )
         ):
             self.case_argv_selected = None
+        declare_words = _cwd_builtin_words(words, _READONLY_BUILTINS) if new_model else None
+        if declare_words is not None:
+            # ``command readonly PWD=…`` is the declaration builtin itself.
+            _engage_new_reading()
+            words, name = declare_words, declare_words[0].text
         if name in _DECLARE_WORDS:
             # Declarations can install namerefs, integer attributes and aliases
             # for future assignments; ordinary assignment tracking cannot prove
             # their effects. Invalidate all copies before accepting any binding.
             self._forget_fresh_directories()
+            cwd_values = {var: st.env.get(var) for var in _CWD_VARS}
             nameref = any(
                 w.text.startswith("-") and "n" in w.text and not w.text.startswith("--")
                 for w in words[1:]
@@ -6779,6 +6904,21 @@ class _Walker:
                     # value, and enabling it here ranked ``rm -rf "$L"``
                     # LOW where main said HIGH — this PR only tightens.
                     self._assign(self._stored_assignment(w, temp=False).text)
+            if new_model and name != "export":
+                self._freeze(name, words[1:], cwd_values)
+            return
+        cwd_words = _cwd_builtin_words(words) if new_model else None
+        if cwd_words is not None:
+            # ``builtin cd`` / ``command [-p] cd`` (and chains of the two) run
+            # the cwd builtin in THIS shell. They used to read as an unknown
+            # program, so a later relative target was ranked against the old
+            # directory (found with the ``$PWD`` drift, 2026-12-16). A new
+            # reading: its ``legacy_reads`` twin keeps the old one, so the
+            # union only adds targets.
+            _engage_new_reading()
+            words, name = cwd_words, cwd_words[0].text
+        if name in _CWD_BUILTINS and st.restricted:
+            # ``set -r``: bash refuses the builtin; nothing moves.
             return
         if name in ("cd", "pushd"):
             if time_hides_cd:
@@ -6787,6 +6927,8 @@ class _Walker:
                 # ``CDPATH=… cd rel`` resolves ``rel`` against CDPATH, which
                 # this resolver does not model (review R6-MINOR-2).
                 st.env["CDPATH"] = OPAQUE_MARK
+            if name == "pushd" and new_model and self._pushd_stack_only(words[1:]):
+                return
             self._cd(words[1:])
             return
         if name == "set":
@@ -6795,8 +6937,7 @@ class _Walker:
             self._set_options(words[1:])
             return
         if name == "popd":
-            st.cwd = None
-            st.env.pop("OLDPWD", None)
+            self._forget_cwd()
             return
         if name == "for" and len(words) >= 2:
             self._for(words[1:])
@@ -6805,6 +6946,8 @@ class _Walker:
             # An unset fresh binding must not survive in the resolver's env.
             # Unsupported forms conservatively drop every symbolic binding.
             for w in words[1:]:
+                if w.text in st.frozen:
+                    continue  # bash refuses to unset a read-only variable
                 if _NAME_RE.fullmatch(w.text) and not w.opaque:
                     st.env.pop(w.text, None)
                 elif w.text not in ("-v", "--"):
@@ -6813,7 +6956,7 @@ class _Walker:
         if name == "read":
             self._forget_fresh_directories()
             for w in words[1:]:
-                if not w.text.startswith("-"):
+                if not w.text.startswith("-") and w.text not in st.frozen:
                     st.env[w.text] = OPAQUE_MARK
             return
         if name in ("unset", "mapfile", "readarray", "getopts"):
@@ -7074,7 +7217,12 @@ class _Walker:
             self._mktemp(args)
             return
         if name == "git":
-            self._git(args)
+            # Wrappers and Git's repository overrides can redirect even an
+            # absolute -C. Preserve the ledger candidates, not history proof.
+            pin_cwd = len(words) == len(unpeeled) and not any(
+                k in st.env or k in assigned for k in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE")
+            )
+            self._git(args, pin_cwd=pin_cwd)
             return
         if name in ("truncate", "gtruncate"):
             operands, _ = _operands(args, _TRUNCATE_VALUE_FLAGS)
@@ -7109,11 +7257,14 @@ class _Walker:
                 if w.text.startswith("of="):
                     # S8: bash expands ``~`` after ``=`` in an argument.
                     value = _tilde_value(w.text[3:], st.home)
+                    # ``of=~+/…``: ``_tilde_value`` made it unknown, so it is
+                    # opaque and never contained, like any unresolved word.
+                    unknown = not w.opaque and OPAQUE_MARK in value
                     w2 = Expanded(
                         text=value,
                         empty=w.empty,
-                        opaque=w.opaque,
-                        opaque_contained=w.opaque_contained,
+                        opaque=w.opaque or unknown,
+                        opaque_contained=w.opaque_contained and not unknown,
                     )
                     self._add(w2, "overwrite", name)
             return
@@ -7316,7 +7467,7 @@ class _Walker:
     def _invalidate(self, name: str) -> None:
         """Forget ``name``'s value: a builtin or construct the walker does not
         model set it. A credential value stays a credential (still unknowable)."""
-        if not _NAME_RE.fullmatch(name) or name in _RAW_PATH_VARS:
+        if not _NAME_RE.fullmatch(name) or name in _RAW_PATH_VARS or name in self.state.frozen:
             return
         old = self.state.env.get(name, "")
         if not old:
@@ -7392,6 +7543,8 @@ class _Walker:
 
     def _assign(self, text: str, *, fresh: bool = False) -> None:
         name, _, value = text.partition("=")
+        if name in self.state.frozen:
+            return  # bash refuses to assign a read-only variable
         value = _tilde_value(value, self.state.home)
         if fresh and FRESH_DIR_MARK in value:
             # The ONLY place fresh provenance is minted (B1): ``fresh`` comes
@@ -7699,6 +7852,15 @@ class _Walker:
             self._walk_stdin_bodies(heredocs, herestrings, depth)
             if not (heredocs or herestrings):
                 self._piped_script(segment, stdin_piped, pipeline or segment, feed, depth)
+        # The sourced text runs in THIS shell and may change directory: a
+        # file this check cannot read, and the bodies above are walked in a
+        # child scope, so their ``cd`` never reaches the walk. The cwd is
+        # unknown afterwards (a later relative target ranks HIGH), rather
+        # than the directory the walk stood in before. A new reading, so the
+        # ``legacy_reads`` twin still ranks the old directory too.
+        if _new_readings():
+            _engage_new_reading()
+            self._forget_cwd()
 
     def _interpreter(self, name: str, args: list[Expanded]) -> None:
         """Q3 (v1 hardening): an interpreter one-liner whose code calls a delete."""
@@ -7721,15 +7883,31 @@ class _Walker:
             if args[i].opaque:
                 # ``set $X``: may switch physical mode on; assume the worse.
                 st.physical = True
+                self._restrict()
             elif text in ("-o", "+o") and i + 1 < len(args):
                 if args[i + 1].opaque or args[i + 1].text == "physical":
                     st.physical = text == "-o"
                 i += 1
             elif text == "--" or not text.startswith(("-", "+")):
                 break
-            elif "P" in text[1:]:
-                st.physical = text[0] == "-"
+            else:
+                if "P" in text[1:]:
+                    st.physical = text[0] == "-"
+                if "r" in text[1:] and text[0] == "-":
+                    self._restrict()
             i += 1
+
+    def _restrict(self) -> None:
+        """``set -r`` (or a ``set $X`` that may be it): restricted mode.
+
+        Bash then refuses every ``cd``/``pushd``/``popd``, so the shell
+        stays where it was; reading them as moves ranked a later relative
+        delete at a directory the shell never reached. A new reading: the
+        ``legacy_reads`` twin still moves, and the union ranks both.
+        """
+        if _new_readings():
+            _engage_new_reading()
+            self.state.restricted = True
 
     def _cd(self, args: list[Expanded]) -> None:
         st = self.state
@@ -7746,6 +7924,7 @@ class _Walker:
                     physical = flag == "P"
         operands = [w for w in args if not (w.text.startswith("-") and len(w.text) > 1)]
         previous = st.cwd
+        st.cwd_loop = None
         # A privacy-hidden cd leaves relative deletion roots uninspectable too.
         # This is cwd provenance, not a whole-command taint: a later successful
         # literal cd clears it, and the existing shell snapshots isolate it.
@@ -7818,13 +7997,27 @@ class _Walker:
             st.oldpwd_later_unknown = False  # OLDPWD is dropped below
             st.oldpwd_fan = ()
             st.private_cwd = private_target
-            st.env.pop("OLDPWD", None)
+            if "OLDPWD" not in st.frozen:
+                st.env.pop("OLDPWD", None)
+            self._sync_pwd()
             return
         st.private_cwd = False
         previous_oldpwd = (
             os.path.normpath(st.env["OLDPWD"]) if st.env.get("OLDPWD", "").startswith("/") else None
         )
-        if previous is None:
+        # Bash copies the PWD VARIABLE into OLDPWD, and neither copy happens
+        # into a read-only one. Only while PWD is tracked (not frozen) is
+        # that copy the previous cwd, with its loop fan and flags.
+        oldpwd_is_previous = not st.frozen
+        if "OLDPWD" in st.frozen:
+            pass  # ``cd -`` keeps returning to the frozen value
+        elif "PWD" in st.frozen:
+            frozen_pwd = st.env.get("PWD", "")
+            if frozen_pwd.startswith("/") and OPAQUE_MARK not in frozen_pwd:
+                st.env["OLDPWD"] = os.path.normpath(frozen_pwd)
+            else:
+                st.env.pop("OLDPWD", None)  # unknown or relative: unresolved
+        elif previous is None:
             st.env.pop("OLDPWD", None)
         else:
             st.env["OLDPWD"] = previous
@@ -7847,8 +8040,8 @@ class _Walker:
             word is not None
             and (word.text == "-" or (previous_oldpwd is not None and path == previous_oldpwd))
         )
-        st.oldpwd_later_unknown = st.cwd_later_unknown
-        st.oldpwd_fan = outer_fan
+        st.oldpwd_later_unknown = st.cwd_later_unknown if oldpwd_is_previous else False
+        st.oldpwd_fan = outer_fan if oldpwd_is_previous else ()
         fan = self._cwd_fan_for(word, physical, path, previous)
         # ``None``: a later iteration lands somewhere this walk cannot name
         # (review of this change: ``for r in /tmp ~; do cd $r; rm -rf
@@ -7886,6 +8079,150 @@ class _Walker:
                 )
             elif to_oldpwd:
                 st.cwd_later_unknown = True
+        if fan and word is not None and not (outer_fan or to_oldpwd or st.cwd_later_unknown):
+            refs = {r[0] for r in word.refs if r[0] in self.for_lists}
+            if len(refs) == 1:
+                var = refs.pop()
+                st.cwd_loop = _LoopCwd(var, self.for_lists[var], word, previous)
+        self._sync_pwd()
+
+    def _forget_cwd(self) -> None:
+        """The shell may now be anywhere (``popd``, a rotated ``pushd``, a
+        ``source``): later relative words rank as unresolved, ``$PWD`` and
+        ``cd -`` with them."""
+        self.state.cwd = None
+        if "OLDPWD" not in self.state.frozen:
+            self.state.env.pop("OLDPWD", None)
+        self._sync_pwd()
+
+    def _freeze(self, builtin: str, args: list[Expanded], before: dict[str, str | None]) -> None:
+        """Record ``PWD``/``OLDPWD`` made read-only by a declaration builtin.
+
+        WHY (review of PR #5398, round 1): once ``PWD`` followed every ``cd``,
+        a read-only one was rewritten too. Bash moves the shell but leaves a
+        read-only ``PWD`` (and ``OLDPWD``) as it is, so a later word built
+        from it names the frozen directory, not the new cwd, and ``cd -``
+        returns to a frozen ``OLDPWD``. ``before`` holds both variables as
+        they were before this declaration's own assignments.
+
+        Rules, measured with bash 5.3 and 3.2:
+
+        * ``readonly NAME[=v]`` freezes globally, inside a function too;
+        * ``declare``/``typeset``/``local`` ``-r`` inside a called function
+          make a LOCAL (unset unless assigned) that ends with the call
+          (``freeze_frames``); with ``-g`` it is global in bash 5 but an
+          error in 3.2, so the value is unknown. Outside a function they
+          freeze globally (``local`` there is an error; freezing only
+          over-approximates);
+        * ``-p`` (display), ``-f``/``-F`` (functions) and ``-n`` (namerefs)
+          freeze nothing; an opaque word may be either variable or ``-r``:
+          both become frozen at an unknown value.
+
+        A new reading (callers gate it on ``_new_readings``): the
+        ``legacy_reads`` twin keeps the tracked value, so the union only adds.
+        """
+        st = self.state
+        options = ""
+        operands: list[Expanded] = []
+        parsing = True
+        for w in args:
+            if parsing and not w.opaque and w.text == "--":
+                parsing = False
+            elif parsing and not w.opaque and len(w.text) > 1 and w.text[0] in "-+":
+                if w.text[0] == "-":
+                    options += w.text[1:]
+            else:
+                parsing = False
+                operands.append(w)
+        if set(options) & set("pfFn"):
+            return
+        readonly = builtin == "readonly" or "r" in options
+        #: name -> (value unknown?, assigned in this declaration?)
+        targets: dict[str, tuple[bool, bool]] = {}
+        for w in operands:
+            if w.opaque:
+                targets.update(dict.fromkeys(_CWD_VARS, (True, False)))
+                continue
+            m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)(\+?=)?", w.text)
+            if readonly and m is not None and m.group(1) in _CWD_VARS:
+                unknown, _assigned = targets.get(m.group(1), (False, False))
+                targets[m.group(1)] = (unknown, m.group(2) is not None)
+        in_call = bool(self.call_stack) and bool(self.freeze_frames)
+        local = in_call and builtin != "readonly"
+        for var, (unknown, assigned) in targets.items():
+            if var in st.frozen:
+                continue  # already read-only: bash refuses, the value stays
+            _engage_new_reading()
+            if unknown or (local and "g" in options):
+                st.env[var] = OPAQUE_MARK
+                if in_call:
+                    # Not the call's own local for certain: whatever the
+                    # function's local bookkeeping restores, stay unknown.
+                    self.freeze_frames[-1].append((var, OPAQUE_MARK, False))
+            elif local:
+                self.freeze_frames[-1].append((var, before.get(var), True))
+                if not assigned:
+                    st.env.pop(var, None)  # a fresh local is unset
+            st.frozen = st.frozen | {var}
+            if var == "OLDPWD":
+                # Every later iteration sees this same value: nothing fans.
+                st.oldpwd_fan = ()
+                st.oldpwd_later_unknown = False
+
+    def _pushd_stack_only(self, args: list[Expanded]) -> bool:
+        """Handle the ``pushd`` forms that are not a ``cd``; True when done.
+
+        ``pushd -n DIR`` only edits the directory stack: the shell stays put,
+        so the cwd is unchanged (it used to move to DIR, ranking a later
+        relative delete at the wrong directory). ``pushd`` alone and
+        ``pushd +N``/``-N`` rotate a stack this walk does not model, so the
+        cwd becomes unknown. Anything else is a ``cd`` to its operand.
+
+        Each True is a new reading (both forms used to read as ``cd``): the
+        ``legacy_reads`` twin keeps the old one, so the union only adds.
+        """
+        operands: list[Expanded] = []
+        options = True
+        for w in args:
+            if options and w.text == "--":
+                options = False
+            elif options and w.text == "-n":
+                _engage_new_reading()
+                return True
+            elif not (w.vanished and not w.opaque):
+                # An unquoted empty expansion is no argument at all. Options
+                # lead, as bash parses them.
+                options = False
+                operands.append(w)
+        if not operands or (
+            not operands[0].opaque and re.fullmatch(r"[+-][0-9]+", operands[0].text)
+        ):
+            _engage_new_reading()
+            self._forget_cwd()
+            return True
+        return False
+
+    def _sync_pwd(self) -> None:
+        """Set ``$PWD`` to the cwd this walk now models, as ``cd`` does in bash.
+
+        Called after every cwd transition (``cd``/``pushd``, ``popd``). The
+        value is unknown (opaque, so a word built from it ranks at least
+        HIGH) whenever the cwd is: unresolved, or iteration-dependent in a
+        ``for`` body (``cwd_fan``/``cwd_later_unknown``), where a single
+        value would name only the first iteration and hide the others. A
+        privacy-hidden cwd keeps the credential mark, never the value.
+        Child shells need nothing extra: ``PWD`` lives in ``st.env``, which
+        ``_save``/``_restore`` already scope with the cwd itself.
+        """
+        st = self.state
+        if "PWD" in st.frozen:
+            return  # read-only: bash moves the shell but cannot rewrite it
+        if st.private_cwd:
+            st.env["PWD"] = CREDENTIAL_MARK
+        elif st.cwd is None or st.cwd_fan or st.cwd_later_unknown:
+            st.env["PWD"] = OPAQUE_MARK
+        else:
+            st.env["PWD"] = st.cwd
 
     def _cwd_fan_for(
         self, w: Expanded | None, physical: bool, path: str | None, previous: str | None
@@ -8282,16 +8619,20 @@ class _Walker:
                 return  # remote destination: not this machine's paths
             self._add(dest, "clean", "rsync")
 
-    def _git(self, args: list[Expanded]) -> None:
+    def _git(self, args: list[Expanded], *, pin_cwd: bool) -> None:
         cwd_override: Expanded | None = None
+        # The parser models a single -C, not chained options or a separate
+        # fan of Git bases that might move with an absolute destination.
         while args and args[0].text.startswith("-"):
             if args[0].text == "-C" and len(args) > 1:
+                pin_cwd = pin_cwd and cwd_override is None
                 cwd_override = args[1]
                 args = args[2:]
                 continue
+            pin_cwd = False
             args = args[1:]
         if args and args[0].text in ("worktree", "clone"):
-            self._git_tree(args, cwd_override)
+            self._git_tree(args, cwd_override, pin_cwd=pin_cwd)
             return
         if not args or args[0].text != "clean":
             return
@@ -8811,6 +9152,8 @@ class _Walker:
         *,
         name_of: Callable[[Expanded], Expanded | None] | None = None,
         cwd_fan: bool = False,
+        pin_worktree_cwd: bool = False,
+        worktree_override: Expanded | None = None,
     ) -> None:
         """Record a creation candidate for ``exp`` and every ``for`` value it takes.
 
@@ -8830,18 +9173,59 @@ class _Walker:
         ``cwd_fan`` (PR #3964): the base is the walk's cwd (not ``git -C``),
         so a RELATIVE word also lands under every later outer-loop iteration's
         cwd in ``state.cwd_fan`` (see ``_cwd_fan_for``); those paths are
-        recorded too. A word that itself moves with a ``for`` loop is left to
-        the value fan above only — the cross product with the cwd fan is not
-        modelled, and recording fewer candidates is the fail-closed side.
+        recorded too. For worktrees with a varying operand, pair only a
+        proven shared loop binding, never the positions of two separate fans.
         """
         iterations = self._iterations(exp)
         if iterations is None:
             return
-        for word in [exp] + [_fan_out(exp, values) for _roots, values in iterations]:
+        moving = kind == "worktree" and bool(self.state.cwd_fan or self.state.cwd_later_unknown)
+        loop = self.state.cwd_loop
+        if worktree_override is not None:
+            # A relative -C inherits a varying shell cwd. As with a varying
+            # -C word itself, we have no verified fan of the Git bases.
+            moving = (moving and not worktree_override.text.startswith("/")) or any(
+                ref[0] in self.for_lists for ref in worktree_override.refs
+            )
+            pin_worktree_cwd = pin_worktree_cwd and not moving
+            loop = None
+        if (
+            moving
+            and iterations
+            and (
+                loop is None
+                or self.for_lists.get(loop.variable) is not loop.binding
+                or iterations[0][1].keys() != {loop.variable}
+            )
+        ):
+            # Different loops (even equally long ones), an unknown later cd
+            # or a rebound variable do not establish a common iteration.
+            loop = None
+            pin_worktree_cwd = False
+        for _roots, values in [((), {}), *iterations]:
+            word = _fan_out(exp, values) if values else exp
             named = name_of(word) if name_of is not None else word
-            path = self._literal_dir(named, base) if named is not None else None
+            if named is None:
+                continue
+            here = base
+            if moving and values:
+                here = _logical(_fan_out(loop.word, values).text, loop.previous) if loop else None
+                # Keep the old conservative first-base *write* for ranking,
+                # not as a creation: even an unpinned relative guess could
+                # claim a concurrent add in the ledger. Absolute operands
+                # name their own path, but need a known cwd for history.
+                if here != base and not named.text.startswith("/"):
+                    prior = self._literal_dir(named, base)
+                    if prior is not None:
+                        self.result.touched.append(Target(path=prior, op="write", program=kind))
+                        self._name(prior)
+                    if here is None:
+                        continue
+            path = self._literal_dir(named, here)
             if path is not None:
-                self.result.created.append(Creation(kind=kind, path=path))
+                self.result.created.append(
+                    Creation(kind=kind, path=path, worktree_cwd=here if pin_worktree_cwd else None)
+                )
                 self._name(path)
         if not cwd_fan or (exp.refs and any(r[0] in self.for_lists for r in exp.refs)):
             return
@@ -8854,7 +9238,9 @@ class _Walker:
         for cwd in self.state.cwd_fan:
             other = self._literal_dir(named, cwd)
             if other is not None and other != first:
-                self.result.created.append(Creation(kind=kind, path=other))
+                self.result.created.append(
+                    Creation(kind=kind, path=other, worktree_cwd=cwd if pin_worktree_cwd else None)
+                )
                 self._name(other)
 
     def _mkdir(self, args: list[Expanded]) -> None:
@@ -8888,7 +9274,9 @@ class _Walker:
             Creation(kind="mktemp", parent=os.path.dirname(path), pattern=pattern)
         )
 
-    def _git_tree(self, args: list[Expanded], cwd_override: Expanded | None) -> None:
+    def _git_tree(
+        self, args: list[Expanded], cwd_override: Expanded | None, *, pin_cwd: bool
+    ) -> None:
         base = self.state.cwd
         if cwd_override is not None:
             base = self._literal_dir(cwd_override)
@@ -8922,7 +9310,14 @@ class _Walker:
             operands, forced = _parse_git_worktree_add_args(args[2:])
             if operands:
                 if base is not None:
-                    self._create("worktree", operands[0], base, cwd_fan=cwd_override is None)
+                    self._create(
+                        "worktree",
+                        operands[0],
+                        base,
+                        cwd_fan=cwd_override is None,
+                        pin_worktree_cwd=pin_cwd,
+                        worktree_override=cwd_override,
+                    )
                 if forced and (base is None or operands[0].opaque):
                     saved = self.state.cwd
                     self.state.cwd = base
@@ -11149,8 +11544,7 @@ def _write_surface(
         # destination (review R5-MINOR-1); a script that is not a provably
         # read-only one is never fully modelled, so the backstop sees it.
         dests = [
-            Expanded(text=_tilde_value(m, home))
-            for m in _SED_W_PATH_RE.findall(" ".join(w.text for w in args))
+            _tilde_dest(m, home) for m in _SED_W_PATH_RE.findall(" ".join(w.text for w in args))
         ]
         if scripts is None:
             # ``-f FILE``: the script is a file this check cannot read.
@@ -11188,11 +11582,7 @@ def _write_surface(
     if name in ("truncate", "gtruncate"):
         return _plain_operands(args, _TRUNCATE_FLAGS), _flags_known(args, _TRUNCATE_FLAGS)
     if name == "dd":
-        dests = [
-            Expanded(text=_tilde_value(w.text[3:], home), empty=w.empty)
-            for w in args
-            if w.text.startswith("of=")
-        ]
+        dests = [_tilde_dest(w.text[3:], home, w.empty) for w in args if w.text.startswith("of=")]
         known = all("=" in w.text and w.text.split("=", 1)[0] in _DD_KEYS for w in args)
         return dests, known
     if name == "unzip":

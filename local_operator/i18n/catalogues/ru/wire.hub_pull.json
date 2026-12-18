@@ -1,7 +1,7 @@
 {
   "wire.hub_pull.ask.local_edits": "* — содержит ваши собственные правки: они сохраняются или проходят через merge, но никогда не перезаписываются.",
   "wire.hub_pull.ask.more": "{names} и ещё {count}",
-  "wire.hub_pull.ask.new": "{count, plural, one {# новый элемент} few {# новых элемента} many {# новых элементов} other {# нового элемента}}: {names}",
+  "wire.hub_pull.ask.new": "{count, plural, one {# новый элемент будет добавлен с подпиской на обновления} few {# новых элемента будут добавлены с подпиской на обновления} many {# новых элементов будут добавлены с подпиской на обновления} other {# нового элемента будет добавлено с подпиской на обновления}}: {names}",
   "wire.hub_pull.ask.option.not_now": "Не сейчас",
   "wire.hub_pull.ask.option.not_now.description": "Пока ничего не менять.",
   "wire.hub_pull.ask.option.update": "Обновить сейчас",

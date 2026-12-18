@@ -4165,6 +4165,30 @@
     },
     {
       "schema_version": 1,
+      "id": "pergamon",
+      "name": "Pergamon",
+      "tagline": "Query Pergamon datasets, releases, webhooks, applications, and API keys via MCP.",
+      "description": "Query Pergamon datasets, releases, webhooks, applications, and API keys via MCP.",
+      "publisher": "Pergamon",
+      "homepage": "https://www.pergamonhq.com",
+      "docs_url": "https://docs.pergamonhq.com/mcp",
+      "verified": "official",
+      "category": "data_analytics",
+      "featured": true,
+      "tags": ["datasets", "data", "releases", "webhooks", "api-keys"],
+      "icon": "pergamon",
+      "kind": "mcp",
+      "auth_mode": "mcp_oauth",
+      "mcp": {
+        "server_name": "pergamon",
+        "transport": "http",
+        "url": "https://mcp.pergamonhq.com/mcp",
+        "oauth": true
+      },
+      "match_hosts": ["mcp.pergamonhq.com"]
+    },
+    {
+      "schema_version": 1,
       "id": "semrush",
       "name": "Semrush",
       "tagline": "Research SEO keywords, domain traffic, backlinks, and competitor metrics.",

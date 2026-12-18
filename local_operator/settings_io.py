@@ -84,6 +84,7 @@ from local_operator.i18n.keys import wire_settings_keymap as _wk
 from local_operator.i18n.keys import wire_settings_network_preauth as _np
 from local_operator.i18n.keys import wire_settings_transcript_display as _td
 from local_operator.i18n.keys import wire_voice as _wv
+from local_operator.i18n.keys import wire_voice_lock as _wvl
 from local_operator.i18n.keys import wire_vpn as _vpn
 from local_operator.i18n.messages import Msg as _Msg
 from local_operator.memory import DEFAULT_EXCLUDED_DEVICES, SCOPES
@@ -169,6 +170,9 @@ _CHILD_SETTINGS_NAMESPACES = (
     # Radient Guard work-safety standing policy defaults (``guard.work_safety.*``):
     # dedicated child namespace so its rows never move ``wire.settings``.
     "wire.guard_work_safety",
+    # Radient Voice Lock Stage A speaker-isolated STT settings (``stt.voice_lock.*``):
+    # dedicated child namespace so its rows never move ``wire.settings``.
+    "wire.voice_lock",
 )
 
 
@@ -1224,6 +1228,16 @@ SECTIONS: tuple[Section, ...] = (
         _t(_wv.title()),
         Scope.LIVE,
         _t(_wv.description()),
+    ),
+    # Radient Voice Lock Stage A speaker-isolated dictation settings
+    # (``stt.voice_lock.*``). LIVE: read per transcription request with no
+    # restart. Separate section from ``speech`` (TTS voicing descriptor) per
+    # RFC §10.2.
+    Section(
+        "voice_lock",
+        _t(_wvl.section_title()),
+        Scope.LIVE,
+        _t(_wvl.section_description()),
     ),
     # Agent messages (Team Bridge, RFC §5): the local half of a feature whose
     # eligibility, consent and endpoint state are SERVER state. LIVE because
@@ -3758,7 +3772,7 @@ SETTINGS: tuple[Setting, ...] = (
         section="session_compression",
         label=_t(_ws.session_compression_after_days_label()),
         kind=Kind.INT,
-        default=14,
+        default=1,
         # Both bounds and the default live in the help because the page paints
         # help but not min/max (the ``delegated.max_age_hours`` precedent).
         help=_t(_ws.session_compression_after_days_help()),
@@ -3793,7 +3807,7 @@ SETTINGS: tuple[Setting, ...] = (
         section="session_delegated",
         label=_t(_ws.session_cleanup_delegated_max_age_hours_label()),
         kind=Kind.INT,
-        default=48,
+        default=24,
         # The help carries both limits because the page paints help but not
         # min/max, and "2 to 720" is what a user needs to type a valid value.
         help=_t(_ws.session_cleanup_delegated_max_age_hours_help()),
@@ -6762,6 +6776,108 @@ SETTINGS: tuple[Setting, ...] = (
         # No ``unit``: the help text already names characters, and
         # test_desktop_controls pins that only the hours row declares a unit.
         help=_t(_wv.max_spoken_chars_help()),
+    ),
+    # Always add a spoken summary (docs/design/voice-spoken-summary.md): a
+    # second, lighter prompt note so a typed reply too can be played back with
+    # voice off. Default OFF is today's behaviour byte for byte. LIVE: the
+    # gate reads it per prompt from disk (``voice/summary_note.py``), the same
+    # trade ``voice.max_spoken_chars`` makes.
+    Setting(
+        key="voice.summary_always",
+        path=("voice", "summary_always"),
+        section="voice",
+        label=_t(_wv.summary_always_label()),
+        kind=Kind.BOOL,
+        default=False,
+        help=_t(_wv.summary_always_help()),
+    ),
+    # -- Radient Voice Lock (Stage A speaker-isolated STT, RFC §10.2) ---------
+    # Literals, not imports: ``settings_io`` stays off ``local_operator.stt``'s
+    # import path, and ``_consumer_defaults()`` in tests/unit/test_settings_io.py
+    # pins every default against ``local_operator.stt.voice_lock``.
+    Setting(
+        key="stt.voice_lock.mode",
+        path=("stt", "voice_lock", "mode"),
+        section="voice_lock",
+        label=_t(_wvl.mode_label()),
+        kind=Kind.ENUM,
+        default="off",
+        help=_t(_wvl.mode_help()),
+        choices=(
+            Choice(
+                "off",
+                _t(_wvl.mode_choice_off_label()),
+                _t(_wvl.mode_choice_off_description()),
+            ),
+            Choice(
+                "first_speaker",
+                _t(_wvl.mode_choice_first_speaker_label()),
+                _t(_wvl.mode_choice_first_speaker_description()),
+            ),
+            Choice(
+                "voiceprint",
+                _t(_wvl.mode_choice_voiceprint_label()),
+                _t(_wvl.mode_choice_voiceprint_description()),
+            ),
+        ),
+        synonyms=("bystander", "diarization", "microphone"),
+    ),
+    Setting(
+        key="stt.voice_lock.profile_id",
+        path=("stt", "voice_lock", "profile_id"),
+        section="voice_lock",
+        label=_t(_wvl.profile_id_label()),
+        kind=Kind.TEXT,
+        default="default",
+        empty_unsets=True,
+        help=_t(_wvl.profile_id_help()),
+    ),
+    Setting(
+        key="stt.voice_lock.sensitivity",
+        path=("stt", "voice_lock", "sensitivity"),
+        section="voice_lock",
+        label=_t(_wvl.sensitivity_label()),
+        kind=Kind.ENUM,
+        default="standard",
+        help=_t(_wvl.sensitivity_help()),
+        choices=(
+            Choice(
+                "relaxed",
+                _t(_wvl.sensitivity_choice_relaxed_label()),
+                _t(_wvl.sensitivity_choice_relaxed_description()),
+            ),
+            Choice(
+                "standard",
+                _t(_wvl.sensitivity_choice_standard_label()),
+                _t(_wvl.sensitivity_choice_standard_description()),
+            ),
+            Choice(
+                "strict",
+                _t(_wvl.sensitivity_choice_strict_label()),
+                _t(_wvl.sensitivity_choice_strict_description()),
+            ),
+        ),
+    ),
+    Setting(
+        key="stt.voice_lock.fail_mode",
+        path=("stt", "voice_lock", "fail_mode"),
+        section="voice_lock",
+        label=_t(_wvl.fail_mode_label()),
+        kind=Kind.ENUM,
+        default="closed",
+        help=_t(_wvl.fail_mode_help()),
+        choices=(
+            Choice(
+                "closed",
+                _t(_wvl.fail_mode_choice_closed_label()),
+                _t(_wvl.fail_mode_choice_closed_description()),
+            ),
+            Choice(
+                "degraded_passthrough",
+                _t(_wvl.fail_mode_choice_degraded_passthrough_label()),
+                _t(_wvl.fail_mode_choice_degraded_passthrough_description()),
+            ),
+        ),
     ),
     # -- team bridge (agent messages, RFC §5) ---------------------------------
     # Defaults are LITERALS here, not imports: this module stays off the import

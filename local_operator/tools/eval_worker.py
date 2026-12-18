@@ -55,8 +55,10 @@ import contextlib
 import io
 import json
 import os
+import re
 import reprlib
 import shlex
+import site
 import stat
 import subprocess
 import sys
@@ -64,7 +66,7 @@ import threading
 import traceback
 import types
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 # The one mask policy, for the streaming frames. ``redaction_shapes`` is
@@ -1934,6 +1936,243 @@ def _variables_delete(request_id: Any, namespace: dict[str, Any], key: str) -> d
     return {"id": request_id, "ok": True}
 
 
+#: Opt-out environment variable disabling tail discovery of workspace/host
+#: ``site-packages`` directories in ``eval`` cells (for strict-isolation tests).
+_DISABLE_EXTRA_SITE_PACKAGES_ENV = "LOCAL_OPERATOR_EVAL_NO_HOST_SITE_PACKAGES"
+
+
+def _safe_realpath(path: str) -> str:
+    """Resolve ``path`` canonically without raising on broken links or OS errors."""
+    try:
+        return os.path.realpath(path)
+    except OSError:
+        return path
+
+
+_MAJOR_MINOR_RE = re.compile(r"^(\d+)\.(\d+)")
+
+
+def _parse_major_minor(raw: str) -> tuple[int, int] | None:
+    """Parse leading ``(major, minor)`` integers from a Python version string."""
+    match = _MAJOR_MINOR_RE.match(raw.strip())
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def _pyvenv_cfg_major_minor(venv_dir: str) -> tuple[int, int] | None:
+    """Return ``(major, minor)`` from ``<venv_dir>/pyvenv.cfg`` when present.
+
+    Checks ``version`` (stdlib ``venv``) and ``version_info`` (``uv`` /
+    ``virtualenv``). Returns ``None`` when ``pyvenv.cfg`` is absent or
+    unparseable so bare directory fixtures still resolve.
+    """
+    cfg_path = os.path.join(venv_dir, "pyvenv.cfg")
+    try:
+        if not os.path.isfile(cfg_path):
+            return None
+        with open(cfg_path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read(8192)
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        if key.strip().lower() in {"version", "version_info"}:
+            parsed = _parse_major_minor(val)
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _venv_site_packages(venv_dir: str, py_xy: str, *, is_windows: bool) -> str:
+    """Return the exact-ABI ``site-packages`` path inside ``venv_dir`` (or ``""`` on mismatch)."""
+    if is_windows:
+        expected_xy = (
+            _parse_major_minor(py_xy[6:])
+            if py_xy.startswith("python")
+            else (sys.version_info[0], sys.version_info[1])
+        )
+        cfg_xy = _pyvenv_cfg_major_minor(venv_dir)
+        if cfg_xy is not None and expected_xy is not None and cfg_xy != expected_xy:
+            return ""
+        return os.path.join(venv_dir, "Lib", "site-packages")
+    return os.path.join(venv_dir, "lib", py_xy, "site-packages")
+
+
+_SYSTEM_PYTHON3_PATH = "/usr/bin/python3"
+_DEBIAN_PYTHON3_DIST_PACKAGES = "/usr/lib/python3/dist-packages"
+
+
+def _debian_python3_abi_matches(
+    py_xy: str,
+    *,
+    system_python3: str = _SYSTEM_PYTHON3_PATH,
+) -> bool:
+    """Return True iff Debian/Ubuntu's ``system_python3`` resolves to ``py_xy``.
+
+    Debian/Ubuntu's unversioned ``/usr/lib/python3/dist-packages`` holds
+    packages built for the distro's default ``python3`` ABI (e.g.
+    ``python3.10`` on Ubuntu 22.04). Appending it to a newer interpreter
+    (e.g. Python 3.12) exposes mismatched C-extension packages
+    (``numpy/__init__.py`` without ``.cpython-312-*.so``), producing
+    ``ModuleNotFoundError: No module named 'numpy.core._multiarray_umath'``.
+    """
+    if not system_python3:
+        return False
+    try:
+        resolved = os.path.realpath(system_python3)
+        if not os.path.isfile(resolved):
+            return False
+    except OSError:
+        return False
+    return os.path.basename(resolved) == py_xy
+
+
+def _discover_extra_site_packages(
+    *,
+    cwd: str | None = None,
+    environ: Mapping[str, str] | None = None,
+    version_info: tuple[int, int] | None = None,
+    prefix: str | None = None,
+    base_prefix: str | None = None,
+    is_windows: bool | None = None,
+    user_site: str | None = None,
+    existing_sys_path: Sequence[str] | None = None,
+    system_python3: str = _SYSTEM_PYTHON3_PATH,
+    debian_dist_packages: str = _DEBIAN_PYTHON3_DIST_PACKAGES,
+) -> list[str]:
+    """Discover existing workspace/host ``site-packages`` matching this Python X.Y ABI.
+
+    Returns deduplicated existing directories not already present in
+    ``existing_sys_path``, strictly ordered for tail-appending to ``sys.path``
+    so ``lop``'s own stdlib, protocol, and venv packages always win precedence:
+
+    1. Active ``VIRTUAL_ENV`` (when different from ``sys.prefix``).
+    2. Workspace venv (``<cwd>/.venv`` and ``<cwd>/venv``, when different from ``sys.prefix``).
+    3. Host user & system ``pythonX.Y`` site/dist-packages (plus Debian/Ubuntu's
+       unversioned ``/usr/lib/python3/dist-packages`` ONLY when
+       ``/usr/bin/python3`` resolves to ``pythonX.Y``) when running inside a
+       virtualenv (``sys.prefix != sys.base_prefix``).
+    """
+    env = os.environ if environ is None else environ
+    if str(env.get(_DISABLE_EXTRA_SITE_PACKAGES_ENV, "")).strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }:
+        return []
+
+    major, minor = (
+        (sys.version_info[0], sys.version_info[1]) if version_info is None else version_info
+    )
+    py_xy = f"python{major}.{minor}"
+    win = (os.name == "nt") if is_windows is None else bool(is_windows)
+    cur_prefix = sys.prefix if prefix is None else prefix
+    cur_base_prefix = sys.base_prefix if base_prefix is None else base_prefix
+    real_prefix = _safe_realpath(cur_prefix) if cur_prefix else ""
+    real_base_prefix = _safe_realpath(cur_base_prefix) if cur_base_prefix else ""
+
+    if cwd is None:
+        try:
+            work_cwd = os.getcwd()
+        except OSError:
+            work_cwd = ""
+    else:
+        work_cwd = cwd
+
+    candidates: list[str] = []
+
+    # 1. Active VIRTUAL_ENV (if set and distinct from this worker's sys.prefix).
+    env_venv = str(env.get("VIRTUAL_ENV") or "").strip()
+    if env_venv and _safe_realpath(env_venv) != real_prefix:
+        candidates.append(_venv_site_packages(env_venv, py_xy, is_windows=win))
+
+    # 2. Workspace venvs (<cwd>/.venv, <cwd>/venv) distinct from sys.prefix.
+    if work_cwd:
+        for venv_name in (".venv", "venv"):
+            venv_dir = os.path.join(work_cwd, venv_name)
+            if _safe_realpath(venv_dir) != real_prefix:
+                candidates.append(_venv_site_packages(venv_dir, py_xy, is_windows=win))
+
+    # 3. Host user & system X.Y site/dist-packages when running in a virtualenv.
+    if real_prefix and real_base_prefix and real_prefix != real_base_prefix:
+        resolved_user_site = user_site
+        if resolved_user_site is None and (major, minor) == (
+            sys.version_info[0],
+            sys.version_info[1],
+        ):
+            try:
+                resolved_user_site = site.getusersitepackages()
+            except Exception:  # noqa: BLE001 — best-effort host discovery
+                resolved_user_site = ""
+        if resolved_user_site:
+            candidates.append(resolved_user_site)
+        if not win:
+            try:
+                home_dir = os.path.expanduser("~")
+            except Exception:  # noqa: BLE001
+                home_dir = ""
+            if home_dir and home_dir != "~":
+                candidates.append(os.path.join(home_dir, ".local", "lib", py_xy, "site-packages"))
+            candidates.extend(
+                [
+                    f"/usr/local/lib/{py_xy}/dist-packages",
+                    f"/usr/local/lib/{py_xy}/site-packages",
+                    f"/usr/lib/{py_xy}/dist-packages",
+                    f"/usr/lib/{py_xy}/site-packages",
+                ]
+            )
+            abi_py_xy = f"{py_xy}{getattr(sys, 'abiflags', '')}" if version_info is None else py_xy
+            if debian_dist_packages and _debian_python3_abi_matches(
+                abi_py_xy, system_python3=system_python3
+            ):
+                candidates.append(debian_dist_packages)
+            candidates.append(os.path.join(cur_base_prefix, "lib", py_xy, "site-packages"))
+        else:
+            candidates.append(os.path.join(cur_base_prefix, "Lib", "site-packages"))
+
+    seen_real: set[str] = set()
+    for existing in sys.path if existing_sys_path is None else existing_sys_path:
+        if existing:
+            seen_real.add(_safe_realpath(existing))
+
+    discovered: list[str] = []
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            if not os.path.isdir(candidate):
+                continue
+        except OSError:
+            continue
+        real_cand = _safe_realpath(candidate)
+        if real_cand in seen_real:
+            continue
+        seen_real.add(real_cand)
+        discovered.append(candidate)
+    return discovered
+
+
+def _enable_extra_site_packages() -> None:
+    """Append discovered workspace/host ``site-packages`` to the tail of ``sys.path``.
+
+    Called ONCE during kernel startup AFTER all ``local_operator`` protocol
+    imports have completed and ``_enable_cwd_imports()`` has run. Tail-appending
+    guarantees ``lop``'s own stdlib, protocol, and venv packages always win
+    precedence and can never be shadowed, while letting user ``eval`` cells
+    import packages installed in a workspace ``.venv`` or the host system Python.
+    """
+    try:
+        extras = _discover_extra_site_packages()
+    except Exception:  # noqa: BLE001 — discovery must never break kernel startup
+        return
+    for entry in extras:
+        if entry not in sys.path:
+            sys.path.append(entry)
+
+
 def _enable_cwd_imports() -> None:
     """Put the worker's cwd back on ``sys.path`` for USER code.
 
@@ -2100,6 +2339,7 @@ def main() -> None:
     the process. Either ending is normal from this side: the tool owns the
     lifecycle (idle reaping, LRU eviction, timeout kill)."""
     _enable_cwd_imports()
+    _enable_extra_site_packages()
     _install_scrub_channel()
     namespace: dict[str, Any] = {
         "__name__": "__eval__",

@@ -56,6 +56,9 @@ EXIT_TIMED_OUT = 75
 #: scheduler reads one code whichever wrapper it used (see bounded_contract).
 EXIT_LATE_START = bounded_contract.EXIT_LATE_START
 
+#: ``exit_unknown`` on the release row of a run whose command never started.
+EXIT_NOT_STARTED = "not-started"
+
 #: The audit ``label`` of a ``lop services heavy wait`` that timed out.
 WAIT_LABEL = "heavy wait"
 
@@ -413,7 +416,15 @@ def run_command(
     finally:
         if lease is not None:
             # The child's code goes into the audit trail's release line; None
-            # when the child never ran (spawn failure, signal before Popen).
+            # when the child never ran (spawn failure, signal before Popen),
+            # written as `exit: null` with `exit_unknown=not-started`.
+            if not exit_code:
+                evidence.setdefault("exit_unknown", EXIT_NOT_STARTED)
+            if received:
+                # A cancelled run must not read as an ordinary exit: the
+                # leader may well exit 0 from its own SIGTERM handler. Which
+                # signal `heavy run` received (and forwarded), by name.
+                evidence["cancelled"] = heavy_lease.signal_name(received[0])
             lease.release(exit_code=exit_code[0] if exit_code else None, extra=evidence)
         for sig, handler in previous.items():
             signal.signal(sig, handler)

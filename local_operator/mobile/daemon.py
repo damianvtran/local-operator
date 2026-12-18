@@ -37,6 +37,7 @@ import hashlib
 import hmac
 import html
 import inspect
+import io
 import json
 import logging
 import math
@@ -72,6 +73,7 @@ if TYPE_CHECKING:
     # and `JSONResponse` for the rest of the module.
     from starlette.responses import JSONResponse, Response
 
+    from local_operator.clients._http import APIError
     from local_operator.mobile.attach_client import AttachClient
     from local_operator.mobile.projection import LiveInlineUiEnvelope
     from local_operator.mobile.push_transport import PushLane
@@ -428,6 +430,297 @@ STT_TOO_LARGE_ERROR = (
     f"Recording is too large — the limit is {STT_MAX_UPLOAD_BYTES // (1024 * 1024)} MB. "
     "Try a shorter clip."
 )
+
+#: Per-file RAM ceiling for mobile Voice Lock calibration samples (RFC §5.2 B4).
+#: Matches ``agent-server`` and ``server/routes/stt.py``'s 10 MiB cap; clips are
+#: parsed strictly in memory so biometric audio never spills to ``/tmp``.
+VOICE_PROFILE_MAX_FILE_BYTES = 10 * 1024 * 1024
+#: Multipart framing/field overhead slack above the per-file audio budget.
+VOICE_PROFILE_MULTIPART_SLACK = 256 * 1024
+#: Default max calibration samples per profile when Radient omits the ceiling.
+VOICE_PROFILE_DEFAULT_MAX_SAMPLES = 8
+#: Strict profile_id pattern preventing path traversal before calling Radient.
+VOICE_PROFILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+#: Upstream Radient statuses preserved verbatim so mobile clients can react to
+#: auth, profile state, quality rejections, rate limits, and outages.
+_VOICE_PROFILE_PASSTHROUGH_STATUSES = frozenset({400, 401, 403, 404, 409, 413, 422, 429, 503})
+_VOICE_PROFILE_DEFAULT_EXT_BY_MIME: dict[str, str] = {
+    "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/aac": ".aac",
+    "audio/webm": ".webm",
+    "audio/ogg": ".ogg",
+    "audio/mpeg": ".mp3",
+    "audio/wav": ".wav",
+}
+
+
+class _VoiceProfileBodyTooLarge(Exception):
+    """Raised when a voice-profile multipart upload exceeds the RAM ceiling."""
+
+
+class _BoundedMemoryFile(io.BytesIO):
+    """Strict in-memory buffer for voice-profile audio clips (RFC §5.2 B4).
+
+    Biometric calibration clips up to 10 MiB must never roll over to ``/tmp``.
+    Setting ``_rolled = False`` and ``_max_size = 0`` keeps Starlette's
+    ``UploadFile._in_memory`` true (zero temp files, zero threadpool rollover)
+    and aborts immediately if the uploaded audio crosses ``max_bytes``.
+    """
+
+    _rolled = False
+    _max_size = 0
+
+    def __init__(self, max_bytes: int) -> None:
+        super().__init__()
+        self._limit = max_bytes
+
+    def write(self, b: Any) -> int:
+        with memoryview(b) as view:
+            nbytes = view.nbytes
+        if self.tell() + nbytes > self._limit:
+            raise _VoiceProfileBodyTooLarge
+        return super().write(b)
+
+
+def _upstream_voice_profile_error_message(exc: APIError) -> str:
+    """Extract a clean human error sentence from a Radient error response."""
+    if exc.body:
+        try:
+            parsed = json.loads(exc.body)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            for key in ("error", "msg", "message"):
+                val = parsed.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+            detail = parsed.get("detail")
+            if isinstance(detail, str) and detail.strip():
+                return detail.strip()
+            if isinstance(detail, dict):
+                for key in ("message", "error", "detail"):
+                    val = detail.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+    return str(exc).strip() or "Voice profile request failed."
+
+
+def _voice_profile_api_error_response(exc: APIError) -> tuple[int, str, dict[str, Any]]:
+    """Map an upstream Radient voice-profile ``APIError`` onto ``(status, code, body)``.
+
+    Mirrors ``server/routes/stt.py::_raise_voice_profile_api_error`` so mobile
+    receives the exact promoted quality codes (``enrollment_too_short``,
+    ``enrollment_low_snr``, ``enrollment_clipped``,
+    ``enrollment_multi_speaker_detected``, ``sample_limit_reached``,
+    ``voice_profile_not_found``, ``personal_auth_required``,
+    ``isolation_unavailable``) and optional ``sample_index``.
+    """
+    from local_operator.stt.voice_lock import (
+        CODE_ISOLATION_UNAVAILABLE,
+        extract_radient_enrollment_error,
+    )
+
+    code, sample_index = extract_radient_enrollment_error(exc)
+    raw_status = exc.status_code
+    if raw_status in _VOICE_PROFILE_PASSTHROUGH_STATUSES:
+        status_code = raw_status
+    elif raw_status is None or code == CODE_ISOLATION_UNAVAILABLE:
+        status_code = 503
+    else:
+        status_code = 502
+    effective_code = code or (
+        CODE_ISOLATION_UNAVAILABLE if status_code == 503 else "voice_profile_upstream"
+    )
+    body: dict[str, Any] = {
+        "error": _upstream_voice_profile_error_message(exc),
+        "code": effective_code,
+    }
+    if sample_index is not None:
+        body["sample_index"] = sample_index
+    return status_code, effective_code, body
+
+
+async def _mobile_voice_lock_radient_client(
+    cfg_dir: Path,
+) -> tuple[Any | None, tuple[int, str, dict[str, Any]] | None]:
+    """Resolve a strictly personal-OAuth ``RadientClient`` for mobile Voice Lock routes.
+
+    Enforces RFC §5.1 / B1: biometric voice-profile calls require a personal
+    Radient OAuth session and never fall back to org/tenant API keys or ambient
+    ``RADIENT_API_KEY``.
+    """
+    from pydantic import SecretStr
+
+    from local_operator.clients.radient import RadientClient
+    from local_operator.env import (
+        DEFAULT_RADIENT_API_BASE_URL,
+        resolve_radient_api_base_url,
+    )
+    from local_operator.providers.radient_credentials import (
+        org_destination_refused_sentence,
+        org_oauth_destination_allowed,
+        resolve_radient_oauth_access,
+    )
+    from local_operator.stt.voice_lock import CODE_PERSONAL_AUTH_REQUIRED
+
+    base_url = resolve_radient_api_base_url()
+    access = await resolve_radient_oauth_access(cfg_dir, base_url)
+    if access is None:
+        if not org_oauth_destination_allowed(base_url):
+            return None, (
+                400,
+                CODE_PERSONAL_AUTH_REQUIRED,
+                {
+                    "error": org_destination_refused_sentence(
+                        base_url, DEFAULT_RADIENT_API_BASE_URL
+                    ),
+                    "code": CODE_PERSONAL_AUTH_REQUIRED,
+                },
+            )
+        return None, (
+            403,
+            CODE_PERSONAL_AUTH_REQUIRED,
+            {
+                "error": (
+                    "Voice Lock requires a signed-in personal Radient account "
+                    "(organization API keys are not permitted). Run `lop login radient`."
+                ),
+                "code": CODE_PERSONAL_AUTH_REQUIRED,
+            },
+        )
+    return RadientClient(api_key=SecretStr(access.access_token), base_url=base_url), None
+
+
+async def _read_voice_profile_sample_upload(
+    request: Request,
+) -> tuple[tuple[str, bytes, str] | None, tuple[int, str, dict[str, Any]] | None]:
+    """Read one voice-profile calibration audio clip strictly in bounded RAM.
+
+    Enforces a two-layer 10 MiB hard ceiling (declared ``Content-Length``
+    pre-check + counted ``request.stream()`` + :class:`_BoundedMemoryFile`
+    replacing Starlette's ``SpooledTemporaryFile``) so biometric audio never
+    rolls over to ``/tmp`` (RFC §5.2 B4). Accepts multipart audio field
+    ``audio`` or ``file`` and validates normalized MIME type against
+    :data:`STT_MIME_ALLOWLIST`.
+    """
+    from starlette.datastructures import UploadFile as StarletteUploadFile
+    from starlette.formparsers import MultiPartException, MultiPartParser
+
+    max_bytes = VOICE_PROFILE_MAX_FILE_BYTES
+    limit = max_bytes + VOICE_PROFILE_MULTIPART_SLACK
+
+    def _too_large() -> tuple[int, str, dict[str, Any]]:
+        msg = (
+            f"Audio file exceeds the {max_bytes // (1024 * 1024)} MiB limit."
+            if max_bytes >= 1024 * 1024
+            else f"Audio file exceeds the {max_bytes} byte limit."
+        )
+        return 413, "payload_too_large", {"error": msg, "code": "payload_too_large"}
+
+    declared = (request.headers.get("content-length") or "").strip()
+    # RFC 9110 Content-Length is ASCII digits only; ``str.isdigit()`` accepts
+    # Unicode superscripts like ``²`` that raise ``ValueError`` in ``int()``.
+    if declared.isascii() and declared.isdigit() and int(declared) > limit:
+        return None, _too_large()
+    if not request.headers.get("content-type", "").lower().startswith("multipart/form-data"):
+        return None, (
+            422,
+            "invalid_multipart",
+            {
+                "error": "Request Content-Type must be multipart/form-data.",
+                "code": "invalid_multipart",
+            },
+        )
+
+    async def counted():  # type: ignore[no-untyped-def]
+        size = 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > limit:
+                raise _VoiceProfileBodyTooLarge
+            yield chunk
+
+    class _InMemoryMultiPartParser(MultiPartParser):
+        spool_max_size = max_bytes + 1
+
+        def on_headers_finished(self) -> None:
+            super().on_headers_finished()
+            upload = self._current_part.file
+            if upload is not None:
+                old_file = upload.file
+                bounded = _BoundedMemoryFile(max_bytes)
+                upload.file = bounded  # type: ignore[assignment]
+                upload._max_mem_size = 0
+                if self._files_to_close_on_error and self._files_to_close_on_error[-1] is old_file:
+                    self._files_to_close_on_error[-1] = bounded  # type: ignore[assignment]
+                else:
+                    self._files_to_close_on_error.append(bounded)  # type: ignore[arg-type]
+                old_file.close()
+
+    parser = _InMemoryMultiPartParser(
+        request.headers,
+        counted(),
+        max_files=1,
+        max_fields=16,
+        max_part_size=65536,
+    )
+    try:
+        form = await parser.parse()
+    except _VoiceProfileBodyTooLarge:
+        for open_file in getattr(parser, "_files_to_close_on_error", ()):
+            with contextlib.suppress(Exception):
+                open_file.close()
+        return None, _too_large()
+    except MultiPartException as exc:
+        return None, (
+            422,
+            "invalid_multipart",
+            {
+                "error": str(exc) or "Malformed multipart upload.",
+                "code": "invalid_multipart",
+            },
+        )
+
+    try:
+        upload: StarletteUploadFile | None = None
+        for field_name in ("audio", "file"):
+            candidate = form.get(field_name)
+            if isinstance(candidate, StarletteUploadFile):
+                upload = candidate
+                break
+        if upload is None:
+            return None, (
+                422,
+                "audio_missing",
+                {"error": "audio file is required", "code": "audio_missing"},
+            )
+        payload = await upload.read(max_bytes + 1)
+        if len(payload) > max_bytes:
+            return None, _too_large()
+        if not payload:
+            return None, (
+                422,
+                "audio_empty",
+                {"error": "audio file is empty", "code": "audio_empty"},
+            )
+        media_type = str(upload.content_type or "").split(";", 1)[0].strip().lower()
+        if media_type not in STT_MIME_ALLOWLIST:
+            return None, (
+                422,
+                "unsupported_media_type",
+                {
+                    "error": f"Unsupported audio format: {media_type or 'unknown'}.",
+                    "code": "unsupported_media_type",
+                },
+            )
+        raw_name = os.path.basename((upload.filename or "").replace("\\", "/"))
+        default_name = f"sample{_VOICE_PROFILE_DEFAULT_EXT_BY_MIME.get(media_type, '.wav')}"
+        filename = raw_name if raw_name and raw_name not in (".", "..") else default_name
+        return (filename, payload, media_type), None
+    finally:
+        await form.close()
+
 
 #: The client classes the transcribe log line may name. The web client and the
 #: phone app declare themselves with a multipart ``client`` field; anything else
@@ -3073,6 +3366,7 @@ def _durable_projection(
             state.capped_has_older = projection.transcript_has_older
             state.capped_head_pinned = projection.transcript_head_pinned
             state.capped_opener_absent = projection.transcript_opener_absent
+    _mark_local_fork_point(directory, projection.transcript)
     #: Turn supplements (memo §3.1 row 18): the durable rows are CUSTOM entries,
     #: which fold_history (messages only) never sees, so the sibling map is
     #: copied from the durable fold's own per-anchor collection. Old app builds
@@ -3957,6 +4251,13 @@ def _projection_from_json(data: dict[str, Any], record: SessionRecord) -> Sessio
                 )
     projection = _rebuild(data, record)
     _pin_opening_user_message(projection, record)
+    # A still-running older owner has no stamp. Repair only the LOCAL dial,
+    # after pinning; mesh frames share the serializer but not our provenance.
+    sid = record.session_id
+    if projection.session_id == sid and sid not in ("", ".", "..") and Path(sid).name == sid:
+        from local_operator.paths import config_dir
+
+        _mark_local_fork_point(config_dir() / "sessions" / sid, projection.transcript)
     return projection
 
 
@@ -4056,6 +4357,25 @@ def _pin_opening_user_message(projection: SessionProjection, record: SessionReco
         ]
     except Exception:  # noqa: BLE001 — a missing/odd transcript must never break a repaint
         return
+
+
+def _mark_local_fork_point(directory: Path, rows: list[Any]) -> None:
+    """Apply owner evidence on a worker, before capping, digesting or diffing.
+
+    The list belongs to this response, but its entries can be shared with the
+    durable fold. Replace only changed rows, retaining verified page cuts.
+    """
+    from dataclasses import replace
+
+    from local_operator.session.fork_point import fork_point_id
+
+    if not rows:
+        return
+    anchor = fork_point_id(directory)
+    for index, row in enumerate(rows):
+        marked = anchor is not None and row.kind == "user" and row.id == anchor
+        if row.fork_point is not marked:
+            rows[index] = replace(row, fork_point=marked)
 
 
 def _transcript_entry_json(entry: Any) -> dict[str, Any]:
@@ -5178,7 +5498,10 @@ def _history_page(
             from local_operator.mobile.durable import journal_rows_page
 
             canonical = journal_rows_page(directory, before_id=before, limit=limit)
-            return canonical if canonical is not None else (_ResetPage("cursor not found"), False)
+            if canonical is None:
+                return _ResetPage("cursor not found"), False
+            _mark_local_fork_point(directory, canonical[0])
+            return canonical
         state = _durable_fold_cache().load(directory)
     except compression.ArchiveError as exc:
         # NOT AN EMPTY CONVERSATION: the transcript exists, it just could not be
@@ -5200,15 +5523,20 @@ def _history_page(
 
     if after:
         forward = _forward_page(state, after, limit)
-        return forward if forward is not None else (_ResetPage("cursor not found"), False)
-    if before:
+        if forward is None:
+            return _ResetPage("cursor not found"), False
+        page, more = forward
+    elif before:
         # Every cursor page comes from the journal: the render's order is not the
         # journal's, and its head re-serves rows whose originals sit below the
         # cut. See this function's docstring for the measurement.
-        return _journal_page(directory, state, before=before, limit=limit)
-    entries = state.render
-    page = entries[-limit:] if len(entries) > limit else list(entries)
-    return page, len(entries) > len(page)
+        page, more = _journal_page(directory, state, before=before, limit=limit)
+    else:
+        entries = state.render
+        page = entries[-limit:] if len(entries) > limit else list(entries)
+        more = len(entries) > len(page)
+    _mark_local_fork_point(directory, page)
+    return page, more
 
 
 def _image_bytes(record: SessionRecord, entry_id: str, index: int) -> tuple[bytes, str] | None:
@@ -5350,11 +5678,15 @@ def _attachment_bytes(
         # moved without it) is an ordinary 404, never an exception.
         if not block.attachment:
             return None
-        resolved = AttachmentStore().get_bytes(block.attachment)
+        store = AttachmentStore()
+        desc = store.describe_blob(block.attachment)
+        resolved = store.get_bytes(block.attachment)
         if resolved is None:
             return None
         raw, sidecar_mime = resolved
         fallback = "image/png" if kind == "image" else "video/mp4"
+        if desc is not None and desc.tier == "lossy":
+            return raw, sidecar_mime or fallback
         return raw, block.content_type or sidecar_mime or fallback
     data = block.data
     if not data:
@@ -8765,6 +9097,11 @@ def build_app(daemon: MobileDaemon):
                 "human_unread": 1,
                 "i18n": {"catalogues": 1},
                 "stt": await stt_availability(),
+                # Relay capability advertising ``GET /api/voice-profiles`` and
+                # ``POST /api/voice-profiles/{profile_id}/samples`` so mobile
+                # clients can inspect Voice Lock profiles and upload phone
+                # microphone calibration samples without probing older relays.
+                "voice_profiles": 1,
                 # A RELAY capability, like ``i18n``: it says this build actually
                 # serves ``GET /api/tags`` and ``PUT /api/sessions/{id}/tags``,
                 # so a client may render assignment controls only when the
@@ -10840,14 +11177,22 @@ def build_app(daemon: MobileDaemon):
         if found is None:
             return JSONResponse({"error": "no such image"}, status_code=404)
         data, mime_type = found
+        etag = f'"{hashlib.sha256(data).hexdigest()}"'
+        # Compressible image attachments may be transcoded (e.g. PNG -> WebP)
+        # under the same logical digest, so revalidate via ETag instead of
+        # caching a stale Content-Type under ``immutable``.
+        headers = {
+            "ETag": etag,
+            "Cache-Control": "private, max-age=86400, must-revalidate",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        }
+        if _weak_etag_matches(request.headers.get("if-none-match", ""), etag):
+            return Response(status_code=304, headers=headers)
         return Response(
             content=data,
             media_type=mime_type,
-            headers={
-                "Cache-Control": "public, max-age=31536000, immutable",
-                "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": "default-src 'none'; sandbox",
-            },
+            headers=headers,
         )
 
     async def api_session_bridge_card_body(request: Request) -> Response:
@@ -10926,13 +11271,31 @@ def build_app(daemon: MobileDaemon):
                 )
                 if source is None:
                     return JSONResponse({"error": "media_missing"}, status_code=404)
+                base_mime = source.mime.split(";", 1)[0].strip().lower()
+                is_compressible_image = base_mime in {
+                    "image/png",
+                    "image/bmp",
+                    "image/jpeg",
+                    "image/webp",
+                }
                 headers = {
-                    "Cache-Control": "private, max-age=31536000, immutable",
+                    "Cache-Control": (
+                        "private, max-age=86400, must-revalidate"
+                        if is_compressible_image
+                        else "private, max-age=31536000, immutable"
+                    ),
                     "X-Content-Type-Options": "nosniff",
                     "Content-Disposition": "attachment",
                 }
                 if source.path is not None:
                     return FileResponse(source.path, media_type=source.mime, headers=headers)
+                if is_compressible_image and source.data is not None:
+                    etag = f'"{hashlib.sha256(source.data).hexdigest()}"'
+                    headers["ETag"] = etag
+                    if not request.headers.get("range") and _weak_etag_matches(
+                        request.headers.get("if-none-match", ""), etag
+                    ):
+                        return Response(status_code=304, headers=headers)
                 return _ranged_media_response(request, source.data or b"", source.mime, headers)
         if entry is None:
             try:
@@ -10958,7 +11321,18 @@ def build_app(daemon: MobileDaemon):
         if found is None:
             return JSONResponse({"error": "no such attachment"}, status_code=404)
         data, mime_type = found
-        headers = {"Cache-Control": "public, max-age=31536000, immutable"}
+        if kind == "image":
+            etag = f'"{hashlib.sha256(data).hexdigest()}"'
+            headers = {
+                "ETag": etag,
+                "Cache-Control": "private, max-age=86400, must-revalidate",
+            }
+            if not request.headers.get("range") and _weak_etag_matches(
+                request.headers.get("if-none-match", ""), etag
+            ):
+                return Response(status_code=304, headers=headers)
+        else:
+            headers = {"Cache-Control": "public, max-age=31536000, immutable"}
         return _ranged_media_response(request, data, mime_type, headers)
 
     async def api_session_sound(request: Request) -> Response:
@@ -11030,7 +11404,10 @@ def build_app(daemon: MobileDaemon):
                 return None
             if not referenced:
                 return None
-            return AttachmentStore().get_bytes(digest)
+            store = AttachmentStore()
+            if store.describe_blob(digest) is None:
+                return None
+            return store.get_bytes(digest)
 
         found = await asyncio.to_thread(load)
         if found is None:
@@ -13787,6 +14164,11 @@ def build_app(daemon: MobileDaemon):
         )
         from local_operator.paths import config_dir
         from local_operator.stt.cleanup import configured_cleanup
+        from local_operator.stt.voice_lock import (
+            VoiceLockRejection,
+            configured_voice_lock,
+            resolve_voice_lock_config,
+        )
 
         # The /settings key supplies the mode when the request names none; the
         # request field wins, so the YAML read is skipped entirely when one is
@@ -13797,22 +14179,56 @@ def build_app(daemon: MobileDaemon):
             if requested_cleanup is not None
             else await asyncio.to_thread(configured_cleanup, config_dir())
         )
+        base_voice_lock = await asyncio.to_thread(configured_voice_lock, config_dir())
+        try:
+            effective_voice_lock = resolve_voice_lock_config(
+                base_voice_lock,
+                mode=_optional_field("speaker_isolation"),
+                profile_id=_optional_field("voice_profile_id"),
+                sensitivity=_optional_field("isolation_sensitivity"),
+                fail_mode=_optional_field("isolation_fail_mode"),
+            )
+        except ValueError as exc:
+            return refusal(
+                422,
+                "stt_invalid_request",
+                {"error": str(exc)},
+                upstream=type(exc).__name__,
+            )
 
         # Read availability HERE and hand it to the dispatch, so the answer the
         # provider label and the dispatch both use is the SAME read (the module
         # caches anyway; passing it makes the route's view internally coherent).
         answer = await stt_availability()
-        provider = path_provider_label(answer.get("path"))
+        provider = path_provider_label(
+            "provider_stt_radient"
+            if effective_voice_lock.mode == "voiceprint"
+            else answer.get("path")
+        )
+        transcribe_kwargs: dict[str, Any] = {
+            "language": _optional_field("language"),
+            "prompt": _optional_field("prompt"),
+            "model": _optional_field("model"),
+            "cleanup": requested_cleanup or default_cleanup,
+            "availability": answer,
+            "radient_transport": getattr(request.state, "radient_stt", None),
+        }
+        if effective_voice_lock.mode != "off":
+            transcribe_kwargs["voice_lock"] = effective_voice_lock
+            # `/api/transcribe` serves the attended mobile composer mic button.
+            transcribe_kwargs["attended_composer"] = True
         try:
             outcome = await transcribe_audio(
                 payload,
                 media_type,
-                language=_optional_field("language"),
-                prompt=_optional_field("prompt"),
-                model=_optional_field("model"),
-                cleanup=requested_cleanup or default_cleanup,
-                availability=answer,
-                radient_transport=getattr(request.state, "radient_stt", None),
+                **transcribe_kwargs,
+            )
+        except VoiceLockRejection as exc:
+            return refusal(
+                exc.status_code,
+                exc.code,
+                {"error": exc.detail, "code": exc.code},
+                upstream=type(exc).__name__,
             )
         except SttBackendUnavailable as exc:
             # Defence in depth: availability said available a moment ago (or the
@@ -13828,7 +14244,11 @@ def build_app(daemon: MobileDaemon):
                 upstream=type(exc).__name__,
             )
         except APIError as exc:
-            status, body = describe_stt_failure(exc, provider=provider)
+            status, body = (
+                describe_stt_failure(exc, provider=provider, voiceprint=True)
+                if effective_voice_lock.mode == "voiceprint"
+                else describe_stt_failure(exc, provider=provider)
+            )
             # A transport failure (no status) never reached the upstream: its own
             # sentence is the diagnostic and carries no body. A statused refusal
             # is named by the NUMBER only — its body can carry an account name.
@@ -13867,27 +14287,222 @@ def build_app(daemon: MobileDaemon):
                 {"error": "Voice input failed unexpectedly."},
                 upstream=type(exc).__name__,
             )
+        response_body: dict[str, Any] = {
+            "text": outcome.text,
+            "provider": outcome.provider,
+            "model": outcome.model,
+            "path": outcome.path,
+            "cleanup": outcome.cleanup,
+            "raw_text": outcome.raw_text,
+            "raw_unavailable": outcome.raw_unavailable,
+            "language": outcome.language,
+            "removed": [
+                {
+                    "start": span.start,
+                    "end": span.end,
+                    "kind": span.kind,
+                    "token": span.token,
+                }
+                for span in outcome.removed
+            ],
+        }
+        speaker_isolation = getattr(outcome, "speaker_isolation", None)
+        if speaker_isolation is not None:
+            response_body["speaker_isolation"] = speaker_isolation.to_dict()
+        return JSONResponse(response_body)
+
+    async def api_voice_profiles_list(request: Request) -> Response:
+        """List enrolled Radient Voice Lock profiles alongside live ``stt.voice_lock.*`` state.
+
+        Strictly person-scoped (RFC §5.1 / B1): resolves a personal OAuth token
+        via :func:`_mobile_voice_lock_radient_client` and never accepts org API
+        keys. Mobile clients use this to check whether a profile exists, read
+        sample count/limits, and offer adding a phone-microphone sample.
+        """
+        denied = gate(request)
+        if denied is not None:
+            return denied
+
+        from local_operator.clients._http import APIError
+        from local_operator.paths import config_dir
+        from local_operator.stt.voice_lock import (
+            CODE_PERSONAL_AUTH_REQUIRED,
+            configured_voice_lock,
+        )
+
+        cfg_dir = config_dir()
+        voice_lock = await asyncio.to_thread(configured_voice_lock, cfg_dir)
+        client, auth_refusal = await _mobile_voice_lock_radient_client(cfg_dir)
+        if auth_refusal is not None or client is None:
+            status, code, body = auth_refusal or (
+                403,
+                CODE_PERSONAL_AUTH_REQUIRED,
+                {
+                    "error": "Personal Radient authentication is required.",
+                    "code": CODE_PERSONAL_AUTH_REQUIRED,
+                },
+            )
+            note_reason(request.scope, code)
+            logger.warning(
+                "mobile voice-profiles list refused: status=%s code=%s",
+                status,
+                code,
+            )
+            return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
+
+        try:
+            result = await asyncio.to_thread(client.list_voice_profiles)
+        except APIError as exc:
+            status, code, body = _voice_profile_api_error_response(exc)
+            safe_code = _stt_log_text(code, limit=80) or "voice_profile_upstream"
+            note_reason(request.scope, safe_code)
+            logger.warning(
+                "mobile voice-profiles list upstream refusal: status=%s code=%s upstream=%s",
+                status,
+                safe_code,
+                exc.status_code if exc.status_code is not None else type(exc).__name__,
+            )
+            return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
+        except Exception:  # noqa: BLE001 — unforeseen faults stay structured 500s
+            logger.exception("mobile voice-profiles list failed unexpectedly")
+            note_reason(request.scope, "voice_profile_internal")
+            return JSONResponse(
+                {
+                    "error": "Failed to load voice profiles.",
+                    "code": "voice_profile_internal",
+                },
+                status_code=500,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        raw_profiles = result.get("profiles") if isinstance(result, dict) else None
+        profiles = list(raw_profiles) if isinstance(raw_profiles, list) else []
+        raw_max = result.get("max_samples_per_profile") if isinstance(result, dict) else None
+        max_samples = (
+            raw_max
+            if isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max > 0
+            else VOICE_PROFILE_DEFAULT_MAX_SAMPLES
+        )
         return JSONResponse(
             {
-                "text": outcome.text,
-                "provider": outcome.provider,
-                "model": outcome.model,
-                "path": outcome.path,
-                "cleanup": outcome.cleanup,
-                "raw_text": outcome.raw_text,
-                "raw_unavailable": outcome.raw_unavailable,
-                "language": outcome.language,
-                "removed": [
-                    {
-                        "start": span.start,
-                        "end": span.end,
-                        "kind": span.kind,
-                        "token": span.token,
-                    }
-                    for span in outcome.removed
-                ],
-            }
+                "profiles": profiles,
+                "voice_lock": {
+                    "mode": voice_lock.mode,
+                    "profile_id": voice_lock.profile_id,
+                    "sensitivity": voice_lock.sensitivity,
+                },
+                "max_samples_per_profile": max_samples,
+            },
+            headers={"Cache-Control": "no-store"},
         )
+
+    async def api_voice_profile_add_sample(request: Request) -> Response:
+        """Append one phone-microphone calibration clip to a Radient Voice Lock profile.
+
+        Validates ``profile_id`` strictly (preventing path traversal), parses a
+        single audio part strictly in bounded RAM (10 MiB hard ceiling, zero
+        ``/tmp`` rollover per RFC §5.2 B4), verifies normalized MIME type against
+        :data:`STT_MIME_ALLOWLIST`, resolves personal OAuth (never org API keys),
+        and forwards to ``RadientClient.add_voice_profile_sample``.
+        """
+        denied = gate(request)
+        if denied is not None:
+            return denied
+
+        profile_id = str(request.path_params.get("profile_id") or "")
+        if not VOICE_PROFILE_ID_RE.fullmatch(profile_id):
+            note_reason(request.scope, "invalid_profile_id")
+            return JSONResponse(
+                {
+                    "error": "Invalid voice profile identifier.",
+                    "code": "invalid_profile_id",
+                },
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        upload_result, upload_refusal = await _read_voice_profile_sample_upload(request)
+        if upload_refusal is not None or upload_result is None:
+            status, code, body = upload_refusal or (
+                422,
+                "audio_missing",
+                {"error": "audio file is required", "code": "audio_missing"},
+            )
+            note_reason(request.scope, code)
+            logger.warning(
+                "mobile voice-profile sample upload refused: status=%s code=%s",
+                status,
+                code,
+            )
+            return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
+
+        filename, payload, media_type = upload_result
+
+        from local_operator.clients._http import APIError
+        from local_operator.paths import config_dir
+        from local_operator.stt.voice_lock import CODE_PERSONAL_AUTH_REQUIRED
+
+        cfg_dir = config_dir()
+        client, auth_refusal = await _mobile_voice_lock_radient_client(cfg_dir)
+        if auth_refusal is not None or client is None:
+            status, code, body = auth_refusal or (
+                403,
+                CODE_PERSONAL_AUTH_REQUIRED,
+                {
+                    "error": "Personal Radient authentication is required.",
+                    "code": CODE_PERSONAL_AUTH_REQUIRED,
+                },
+            )
+            note_reason(request.scope, code)
+            logger.warning(
+                "mobile voice-profile sample auth refused: status=%s code=%s",
+                status,
+                code,
+            )
+            return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
+
+        try:
+            result = await asyncio.to_thread(
+                client.add_voice_profile_sample,
+                profile_id,
+                filename=filename,
+                audio_bytes=payload,
+                content_type=media_type,
+            )
+        except ValueError as exc:
+            note_reason(request.scope, "invalid_profile_id")
+            return JSONResponse(
+                {"error": str(exc), "code": "invalid_profile_id"},
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
+        except APIError as exc:
+            status, code, body = _voice_profile_api_error_response(exc)
+            safe_code = _stt_log_text(code, limit=80) or "voice_profile_upstream"
+            note_reason(request.scope, safe_code)
+            logger.warning(
+                "mobile voice-profile sample upstream refusal: status=%s code=%s "
+                "upstream=%s bytes=%s media=%s",
+                status,
+                safe_code,
+                exc.status_code if exc.status_code is not None else type(exc).__name__,
+                len(payload),
+                media_type,
+            )
+            return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
+        except Exception:  # noqa: BLE001 — unforeseen faults stay structured 500s
+            logger.exception("mobile voice-profile sample upload failed unexpectedly")
+            note_reason(request.scope, "voice_profile_internal")
+            return JSONResponse(
+                {
+                    "error": "Failed to add voice profile sample.",
+                    "code": "voice_profile_internal",
+                },
+                status_code=500,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        return JSONResponse({"profile": result}, headers={"Cache-Control": "no-store"})
 
     # --- projects ---------------------------------------------------------
     #
@@ -14776,10 +15391,26 @@ def build_app(daemon: MobileDaemon):
                 )
             raise
         download = _query_flag(request, "download")
+        headers = _library_response_headers(ref, download=download)
+        if getattr(ref, "etag", None):
+            etag = f'"{ref.etag}"'
+            headers["ETag"] = etag
+            if not request.headers.get("range") and _weak_etag_matches(
+                request.headers.get("if-none-match", ""), etag
+            ):
+                return Response(status_code=304, headers=headers)
+        ref_data: bytes | None = getattr(ref, "data", None)
+        if ref_data is not None:
+            return _ranged_media_response(
+                request,
+                ref_data,
+                ref.content_type or "application/octet-stream",
+                headers,
+            )
         return FileResponse(
             ref.path,
             media_type=ref.content_type or "application/octet-stream",
-            headers=_library_response_headers(ref, download=download),
+            headers=headers,
         )
 
     async def api_library_thumb(request: Request) -> Response:
@@ -14816,6 +15447,9 @@ def build_app(daemon: MobileDaemon):
         # served original by the service, so it needs the same sandbox header.
         headers = _library_response_headers(ref, download=False)
         headers["Cache-Control"] = "private, max-age=3600"
+        thumb_data: bytes | None = getattr(ref, "data", None)
+        if thumb_data is not None:
+            return Response(content=thumb_data, media_type=ref.content_type, headers=headers)
         return FileResponse(ref.path, media_type=ref.content_type, headers=headers)
 
     routes: list[BaseRoute] = [
@@ -14971,6 +15605,12 @@ def build_app(daemon: MobileDaemon):
         Route("/api/settings/account-routing", api_account_routing, methods=["GET", "PATCH"]),
         Route("/api/settings/phone-away-after", api_phone_away_after, methods=["GET", "PATCH"]),
         Route("/api/transcribe", api_transcribe, methods=["POST"]),
+        Route("/api/voice-profiles", api_voice_profiles_list),
+        Route(
+            "/api/voice-profiles/{profile_id}/samples",
+            api_voice_profile_add_sample,
+            methods=["POST"],
+        ),
         Route("/api/projects", api_projects),
         Route("/api/projects", api_project_create, methods=["POST"]),
         Route("/api/projects/{key:str}", api_project),

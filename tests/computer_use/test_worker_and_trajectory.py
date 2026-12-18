@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,6 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from local_operator.computer_use.policy import ComputerPolicyStore
 from local_operator.computer_use.tool import build_computer_tool
 from local_operator.computer_use.trajectory import TrajectoryStore
 from local_operator.computer_use.worker import (
@@ -42,9 +42,6 @@ async def test_observe_window_screenshot_returns_bounded_image_content_no_base64
     mock_computer_host: MockComputerHostServer,
     tmp_path: Path,
 ) -> None:
-    store = ComputerPolicyStore(mock_computer_host.config_root)
-    store.grant("com.example.Notes", scope="persistent", authority="operator_ui")
-
     session_dir = tmp_path / "session-img"
     session_dir.mkdir(parents=True)
     controller = ComputerUseWorkerController(
@@ -137,9 +134,6 @@ async def test_worker_live_peering_mid_flight_steer_pause_resume_cancel_and_turn
     mock_computer_host: MockComputerHostServer,
     tmp_path: Path,
 ) -> None:
-    store = ComputerPolicyStore(mock_computer_host.config_root)
-    store.grant("com.example.Notes", scope="persistent", authority="operator_ui")
-
     class _FakeSession:
         def __init__(self) -> None:
             self.session_id = "sess-worker"
@@ -233,6 +227,7 @@ async def test_worker_live_peering_mid_flight_steer_pause_resume_cancel_and_turn
                 "op": "worker_start",
                 "goal": "Create a note",
                 "app_id": "com.example.Notes",
+                "lease_mode": "input",
                 "max_steps": 15,
             },
             None,
@@ -316,7 +311,7 @@ async def test_worker_live_peering_mid_flight_steer_pause_resume_cancel_and_turn
         assert any(e["event_type"] == "stale_plan_dropped" for e in events)
         assert any(e["event_type"] == "act" for e in events)
 
-        # 6. Desktop API routes expose live status, approvals, and worker peering/steering
+        # 6. Desktop API routes expose live status, apps, blocklist, and worker peering/steering
         api_app = FastAPI()
         api_app.state.config_dir = mock_computer_host.config_root
         api_app.dependency_overrides[require_desktop] = lambda: None
@@ -328,6 +323,13 @@ async def test_worker_live_peering_mid_flight_steer_pause_resume_cancel_and_turn
             assert status_body["liveness"] == "fresh"
             assert "session_key" not in (status_body.get("host") or {})
 
+            r_apps = http.get("/v1/desktop/computer/apps")
+            assert r_apps.status_code == 200
+            apps_body = r_apps.json()["result"]
+            assert apps_body["running"] is True
+            assert apps_body["error"] is None
+            assert any(a["app_id"] == "com.example.Notes" for a in apps_body["apps"])
+
             r_list = http.get("/v1/desktop/computer/workers")
             assert r_list.status_code == 200
             assert any(w["worker_id"] == worker_id for w in r_list.json()["result"]["workers"])
@@ -336,32 +338,39 @@ async def test_worker_live_peering_mid_flight_steer_pause_resume_cancel_and_turn
             assert r_one.status_code == 200
             assert len(r_one.json()["result"]["trajectory"]["events"]) <= 2
 
-            # Approvals API: grant, V7 voice refusal (403), spoofed authority (400 + code), revoke
+            # Blocklist API: V7 voice refusal (403), spoofed authority (400), add, list, remove,
+            # and hard-denied unblock refusal (403)
             r_voice = http.post(
-                "/v1/desktop/computer/approvals",
+                "/v1/desktop/computer/blocklist",
                 json={"app_id": "com.example.Mail", "authority": "voice"},
             )
             assert r_voice.status_code == 403
+            assert r_voice.json()["detail"]["code"] == "voice_policy_forbidden"
             r_spoof = http.post(
-                "/v1/desktop/computer/approvals",
-                json={"app_id": "com.example.Mail", "authority": "operator_signed"},
+                "/v1/desktop/computer/blocklist",
+                json={"app_id": "com.example.Mail", "authority": "operator_cli"},
             )
             assert r_spoof.status_code == 400
             assert r_spoof.json()["detail"]["code"] == "policy_denied"
-            r_denied = http.post(
-                "/v1/desktop/computer/approvals",
-                json={"app_id": "com.apple.SecurityAgent", "scope": "persistent"},
+            r_block = http.post(
+                "/v1/desktop/computer/blocklist",
+                json={"app_id": "com.example.Mail"},
             )
-            assert r_denied.status_code == 400
-            assert r_denied.json()["detail"]["code"] == "hard_denied_surface"
-            r_grant = http.post(
-                "/v1/desktop/computer/approvals",
-                json={"app_id": "com.example.Mail", "scope": "persistent"},
-            )
-            assert r_grant.status_code == 200
-            r_rev = http.delete("/v1/desktop/computer/approvals/com.example.Mail")
-            assert r_rev.status_code == 200
-            assert r_rev.json()["result"]["removed"] == 1
+            assert r_block.status_code == 200
+            assert r_block.json()["result"]["blocked_apps"] == ["com.example.mail"]
+            r_bl_get = http.get("/v1/desktop/computer/blocklist")
+            assert r_bl_get.status_code == 200
+            bl_data = r_bl_get.json()["result"]
+            assert bl_data["blocked_apps"] == ["com.example.mail"]
+            assert bl_data["count"] == 1
+            assert "com.1password.1password" in bl_data["hard_denied_apps"]
+            r_unblock_hard = http.delete("/v1/desktop/computer/blocklist/com.apple.SecurityAgent")
+            assert r_unblock_hard.status_code == 403
+            assert r_unblock_hard.json()["detail"]["code"] == "hard_denied_surface"
+            r_unblock = http.delete("/v1/desktop/computer/blocklist/com.example.Mail")
+            assert r_unblock.status_code == 200
+            assert r_unblock.json()["result"]["removed"] is True
+            assert r_unblock.json()["result"]["blocked_apps"] == []
 
             # Stop via Desktop API
             r_stop = http.post(f"/v1/desktop/computer/workers/{worker_id}/stop")
@@ -394,9 +403,6 @@ async def test_real_run_subagent_worker_lifecycle_steer_and_cancel(
     tmp_path: Path,
 ) -> None:
     """B3: Exercise real run_subagent child surface, trajectory, steering, and cancel."""
-    store = ComputerPolicyStore(mock_computer_host.config_root)
-    store.grant("com.example.Notes", scope="persistent", authority="operator_ui")
-
     seen_tool_names: list[list[str]] = []
     seen_op_enums: list[list[str]] = []
     turn_index = 0
@@ -428,12 +434,18 @@ async def test_real_run_subagent_worker_lifecycle_steer_and_cancel(
             return
 
         if turn_index == 2:
-            # Observe Notes (records step 1 in trajectory)
+            # The worker bypasses the builtin registry. Its own public intent
+            # must still be lifted by the loop, never borrowed from the goal.
             yield StreamToolCallDelta(index=0, id="tc-2", name="computer")
             yield StreamToolCallDelta(
                 index=0,
                 argument_delta=json.dumps(
-                    {"op": "observe", "app_id": "com.example.Notes", "mode": "ax"}
+                    {
+                        "i": "Checking available controls",
+                        "op": "observe",
+                        "app_id": "com.example.Notes",
+                        "mode": "ax",
+                    }
                 ),
             )
             yield StreamEndEvent(stop_reason="toolUse")
@@ -480,6 +492,7 @@ async def test_real_run_subagent_worker_lifecycle_steer_and_cancel(
             goal="Inspect Notes window",
             target=None,
             app_ids=["com.example.Notes"],
+            lease_mode="input",
             max_steps=10,
         )
         assert record.job_id is not None
@@ -503,6 +516,13 @@ async def test_real_run_subagent_worker_lifecycle_steer_and_cancel(
         assert all(names == ["computer"] for names in seen_tool_names)
         assert seen_op_enums
         assert all(set(enum) == set(WORKER_ALLOWED_COMPUTER_OPS) for enum in seen_op_enums)
+
+        labeled = [
+            (req["path"], req["envelope"]["worker_id"], base64.b64decode(label, validate=True))
+            for req in mock_computer_host.requests
+            if (label := req["headers"].get("X-Lop-Cursor-Intent"))
+        ]
+        assert labeled == [("/observe", record.worker_id, b"Checking available controls")]
 
         # Verify settlement, trajectory recording, generation gate, and lease release!
         assert record.state == "completed"
@@ -544,6 +564,7 @@ async def test_real_run_subagent_worker_lifecycle_steer_and_cancel(
         rec2 = await controller.start(
             goal="Long task to cancel",
             app_ids=["com.example.Notes"],
+            lease_mode="input",
             max_steps=10,
         )
         await asyncio.wait_for(cancel_gate.wait(), timeout=5.0)

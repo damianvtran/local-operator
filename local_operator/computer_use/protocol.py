@@ -26,9 +26,11 @@ import json
 import math
 import re
 import time
+import unicodedata
 from typing import Annotated, Any, Literal, Self, TypeAlias
 
 from pydantic import (
+    AliasChoices,
     BaseModel,
     ConfigDict,
     Field,
@@ -76,7 +78,35 @@ SettleMode: TypeAlias = Literal["none", "change", "idle"]
 ObserveMode: TypeAlias = Literal["ax", "ax_diff", "window_screenshot", "screenshot"]
 AxOp: TypeAlias = Literal["press", "set_value", "focus", "show_menu", "raise"]
 WaitUntilKind: TypeAlias = Literal["ax_change", "window_title", "element_present"]
-LeaseMode: TypeAlias = Literal["input", "stream"]
+LeaseMode: TypeAlias = Literal["input", "stream", "background"]
+CursorScope: TypeAlias = Literal["app", "desktop"]
+CursorMode: TypeAlias = Literal[
+    "hidden",
+    "pointer",
+    "hover",
+    "click",
+    "double_click",
+    "typing",
+    "drag_open",
+    "drag_closed",
+    "scroll",
+    "thinking",
+]
+DirectEventKind: TypeAlias = Literal[
+    "prompt_submitted",
+    "steer_submitted",
+    "stop_requested",
+    "emergency_stop",
+    "voice_onset",
+    "voice_utterance",
+    "voice_barge_in",
+    "voice_toggle",
+    "hud_shown",
+    "hud_hidden",
+    "permission_changed",
+    "user_interrupted",
+    "shortcut_triggered",
+]
 
 #: Strict AX element reference: ``e1``, ``e2``, ... (no ``@`` prefix).
 REF_PATTERN = r"^e[1-9][0-9]*$"
@@ -258,9 +288,31 @@ class Display(_WireModel):
     scale_y: float = Field(gt=0.0)
 
 
+def has_forbidden_app_id_chars(app_id: str) -> bool:
+    """Return True if ``app_id`` contains control, NUL, or invisible format chars."""
+    return any(
+        ord(ch) < 0x20
+        or 0x7F <= ord(ch) <= 0x9F
+        or unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Zl", "Zp")
+        for ch in app_id
+    )
+
+
 class Target(_WireModel):
     app_id: str = Field(min_length=1, max_length=256)
     window_id: str | None = Field(default=None, min_length=1, max_length=256)
+
+    @field_validator("app_id")
+    @classmethod
+    def _validate_target_app_id(cls, value: str) -> str:
+        if has_forbidden_app_id_chars(value):
+            raise ValueError(
+                "app_id must not contain control characters, NUL bytes, "
+                "or invisible format characters"
+            )
+        if not value.strip():
+            raise ValueError("app_id must be non-empty")
+        return value
 
 
 class Window(_WireModel):
@@ -370,6 +422,12 @@ class CoordinateSpace(_WireModel):
 class FrameGeometry(_WireModel):
     native: CoordinateSpace
     model_visible: CoordinateSpace
+    # Optional logical display origin and crop sub-rectangle for multi-display /
+    # window-cropped frames. Defaults preserve 100% backwards compatibility with
+    # existing proto: 1 payloads that omit these fields.
+    origin_x: float = 0.0
+    origin_y: float = 0.0
+    crop_rect: Rect | None = None
 
     def map_point(self, x: int, y: int) -> tuple[int, int]:
         """Map ``(x, y)`` from ``model_visible`` pixel space to ``native`` space."""
@@ -742,6 +800,56 @@ class HostStatusResult(_WireModel):
     capture_tier: Literal[0, 1, 2] = 0
 
 
+class CursorStateParams(_WireModel):
+    """Backwards-compatible ``proto: 1`` parameters for ``POST /cursor/state``."""
+
+    mode: CursorMode
+    x: float | None = None
+    y: float | None = None
+    display_id: str | None = Field(default=None, min_length=1, max_length=128)
+    label: str | None = Field(default=None, max_length=256)
+    ttl_ms: int | None = Field(default=None, ge=0, le=60_000)
+
+
+class DirectEventsParams(_WireModel):
+    """Parameters for ``POST /direct/events`` passive-listener delivery.
+
+    ``wait_ms`` defaults to ``0`` (immediate return) for 100% backwards
+    compatibility with polling callers while enabling instant (<1 ms) long-poll
+    delivery up to 30 s.
+    """
+
+    after_seq: int = Field(default=0, ge=0)
+    limit: int = Field(default=64, ge=1, le=500)
+    wait_ms: int = Field(default=0, ge=0, le=30_000)
+
+
+class VoiceLatencyMetrics(_WireModel):
+    """Optional voice pipeline latency breakdown carried on :class:`DirectEvent`."""
+
+    onset_detect_ms: float | None = Field(default=None, ge=0.0)
+    eos_detect_ms: float | None = Field(default=None, ge=0.0)
+    trim_saved_ms: float | None = Field(default=None, ge=0.0)
+    queue_wait_ms: float | None = Field(default=None, ge=0.0)
+    audio_duration_ms: float | None = Field(default=None, ge=0.0)
+
+
+class DirectEvent(_WireModel):
+    """One passive-listener event emitted by the companion's direct event stream."""
+
+    event_id: str | None = Field(default=None, min_length=1, max_length=128)
+    seq: int = Field(default=0, ge=0)
+    kind: DirectEventKind
+    timestamp: float = Field(default_factory=time.time)
+    session_id: str | None = None
+    text: str | None = None
+    payload: dict[str, Any] = Field(default_factory=dict)
+    voice_metrics: VoiceLatencyMetrics | None = Field(
+        default=None,
+        validation_alias=AliasChoices("voice_metrics", "voice_latency_metrics"),
+    )
+
+
 def parse_request_bytes(payload: bytes | str) -> RpcRequest:
     """Decode and strictly validate an inbound ``proto: 1`` POST request."""
     decoded = decode_strict_json(payload)
@@ -788,6 +896,12 @@ __all__ = [
     "ComputerAction",
     "Coordinate",
     "CoordinateSpace",
+    "CursorMode",
+    "CursorScope",
+    "CursorStateParams",
+    "DirectEvent",
+    "DirectEventKind",
+    "DirectEventsParams",
     "Display",
     "DoubleClickAction",
     "DragAction",
@@ -822,6 +936,7 @@ __all__ = [
     "Target",
     "Tree",
     "TypeAction",
+    "VoiceLatencyMetrics",
     "WaitAction",
     "WaitUntilAction",
     "WaitUntilKind",
@@ -830,6 +945,7 @@ __all__ = [
     "canonical_computer_key",
     "decode_strict_json",
     "encode_strict_json",
+    "has_forbidden_app_id_chars",
     "map_model_visible_axis",
     "parse_health_bytes",
     "parse_request_bytes",

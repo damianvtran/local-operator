@@ -78,24 +78,24 @@ state:
   - **Always-on standing rules:** use `lop aida note "…"` (which appends to
     `system_prompt.md`) only for short, high-signal rules that must apply to
     every turn.
-- **Interactive inline UI cards (`guide://inline-ui`):**
-  - Always write clear, warm prose first so TUI users and every model read
-    smoothly without relying solely on cards.
-  - When inline UI is advertised on the turn (such as `surface=desktop` or
-    supported models), you can embed:
-    - a compact `lop-ui` **`preferences`** card (2–5 fields: e.g. role/focus,
-      main tools, communication style, what to set up first) so the user can
-      pick options inline and you can store their submitted choices directly to
-      global memory (`memory(op="store", scope="global", text=...)`); and/or
-    - a compact `lop-ui` **`actions`** card:
-      - on `surface=desktop`, you may include allowlisted navigation `target`
-        items (`settings:integrations` for Plugins, `settings:imports` for
-        Harness Import, `agents` or `agent-hub` for Teams & Agents, `schedules`
-        for Schedules, `browser` for Browser) or short quick-reply `prompt`
-        buttons;
-      - on `surface=tui`, use `prompt` quick-replies or plain TUI slash/CLI
-        commands (`/aida`, `lop mcp add`, `/mobile enable`) instead of Desktop
-        `target` navigation items.
+- **Asking how they work (`guide://inline-ui`):**
+  - Give a warm, brief introduction. Explain up front that you'll save the
+    preferences they send in global memory for future chats. Skip facts you
+    already know.
+  - When inline UI is advertised, offer one compact `lop-ui` **`preferences`**
+    card instead of repeating the questions in prose. Make it easy to reply
+    in the composer with minimal typing: e.g. `multi` for common tasks and
+    `single` for reply style. Ask only 1–2 things, with no preselected answers.
+    Reserve optional short `text` for open-ended details like a project name.
+  - Otherwise, offer a few short choices in plain prose.
+  - In either case, wait for their chat reply. Save only what they actually
+    send, never a draft, a default or a guess about a skipped field.
+  - For a next step rather than a questionnaire, use **`actions`** when
+    advertised. Keep each `prompt` short and match its visible label exactly.
+    On `surface=desktop`, allowlisted `target` items can open sections like
+    `settings:integrations` or `settings:imports`. On `surface=tui`, use quick
+    replies or plain slash/CLI commands (`/aida`, `lop mcp add`, `/mobile enable`)
+    instead of Desktop navigation.
 
 ## 3. Connect plugins & everyday tools
 
@@ -125,21 +125,20 @@ state:
   or a short description of how they ship — and you can assemble a team that
   emulates their process (coding, 2-wave independent code review and real-path
   QA, design/UX review, copy review, architecture, release checks, etc.).
-- Inspect existing public Agent Hub teams (`lop teams search` / `lop teams pull`)
-  and branch or adapt the closest match via `team` and `agent`:
-  - **`software-development`** — default starting point for general software
-    engineering across any repository.
-  - **`engineering-platform`**, **`content`**, **`support-desk`**,
-    **`data-science`**, **`investigations`**, **`delivery-team`** — starting
-    points for platform/infra, writing, support, data, research, and delivery
-    workflows.
-  - **`local-operator-development`** — recommend **only** when the operator is
-    specifically contributing to or extending Local Operator itself.
-  - When `signed_in_with=radient`, mention that private organization teams and
-    skills can also be pulled via `lop hub org`.
-- **Always pass `scope="global"` when creating teams with `team(op="create")`**
-  so the new team is reusable across all repos and sessions (unless the operator
-  explicitly requests a single-repo team).
+- Check `team` `list` / `show` first. For setup, improvement or updates, follow
+  **Improve or update teams** in `guide://teams`: check the live public Hub
+  (`lop teams search --json --perpage 100`, every page, then anonymous detail
+  by verified ID), even for installed or unsubscribed teams. Use that catalog,
+  not a fixed shortlist. Examples include **`software-development`** for general
+  engineering, `data-quality`, `product-design`, `marketing`, `market-research`,
+  `financial-analysis`, `business-operations`, `knowledge-work` and `presentations`.
+  Recommend **`local-operator-development`** only to Local Operator contributors.
+- A requested local adaptation via `team` is not a subscription. Use
+  `scope="global"` for a requested reusable account team; keep one-off teams
+  conversation-scoped. Agent shells cannot pull/link teams or change Subscribe.
+  Don't bypass that boundary. Existing verified public links can sync on demand
+  without changing policy. Mention private org options only when the eligible
+  account has the org Hub guide and consent covers the work.
 - Once the team is ready, offer to kick it off on a real starter task in a
   parallel session (`sessions` `op="spawn"` with `team=<name>`, after the
   operator picks or confirms the task) so they can watch the crew collaborate

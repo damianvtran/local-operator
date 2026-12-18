@@ -26,6 +26,7 @@ from typing import Any
 import httpx
 import pytest
 
+from local_operator.compaction.marker import build_compaction_marker
 from local_operator.harness.types import (
     AgentTool,
     ChatRequest,
@@ -33,12 +34,13 @@ from local_operator.harness.types import (
     Message,
     ModelSpec,
     TextContent,
+    ToolCall,
     ToolResult,
 )
 from local_operator.harness.wake import WAKE_PROMPT_MESSAGE_TYPE
 from local_operator.providers.clients import AnthropicClient
 from local_operator.session.inline_ui import INSTRUCTIONS
-from local_operator.session.session import Session
+from local_operator.session.session import Session, _stamp_input_surface
 from local_operator.session.transcript import (
     INLINE_UI_HEAD_LATCH_CUSTOM_TYPE,
     Transcript,
@@ -151,6 +153,14 @@ def _session(tmp_path, wire: AnthropicWire, tool: AgentTool | None = None) -> Se
         transcript=Transcript(tmp_path / "sess"),
         system_blocks_provider=lambda: ["stable", "env"],
     )
+
+
+def _desktop_prompt(text: str) -> Message:
+    """A human prompt typed in the desktop app with the viewer capable."""
+    message = Message.user(text)
+    _stamp_input_surface(message, "desktop")
+    message._inline_ui_viewer_capable = True
+    return message
 
 
 def _wake(text: str) -> CustomMessage:
@@ -364,3 +374,241 @@ async def test_head_row_follows_the_requests_model_across_a_model_switch(tmp_pat
     assert wire.requests[2].model.reasoning_effort == "medium"
     _assert_each_body_extends_the_last(wire.bodies)
     assert all(body["messages"][0] == HEAD_ROW for body in wire.bodies)
+
+
+# -- Replay floor: latching over signed history at a clean human boundary ----
+
+
+def _thinking_blocks(body: dict[str, Any]) -> list[tuple[int, str]]:
+    """(message index, block type) for every thinking block on the wire."""
+    return [
+        (index, block["type"])
+        for index, message in enumerate(body["messages"])
+        if message["role"] == "assistant"
+        for block in message["content"]
+        if isinstance(block, dict) and block.get("type") in ("thinking", "redacted_thinking")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_human_turn_after_signed_history_latches_with_a_replay_floor(tmp_path):
+    """Unlatched + signed history: a desktop prompt latches and floors replay.
+
+    A conversation whose earlier turns ran without the hint (wakes) holds signed
+    thinking with no head row. A fresh human desktop turn is a clean boundary:
+    the latch starts, and every request carrying the row renders the pre-floor
+    turns WITHOUT native thinking, so no block signed without the row is
+    replayed under it.
+    """
+    wire = AnthropicWire([_signed_answer(0), _signed_tool_step(1), _signed_answer(2)])
+    session = _session(tmp_path, wire)
+    try:
+        # Turn 1: a wake, no live hint. Signed thinking lands, no head row.
+        await session._prompt_messages([_wake("the reminder you asked for")])
+        assert session._inline_ui_head_latch is None
+        assert wire.bodies[0]["messages"][0] != HEAD_ROW
+
+        # Turn 2: a fresh human desktop prompt with the viewer capable. This is
+        # the clean boundary: latch now, with a replay floor at this turn.
+        user = _desktop_prompt("draw me a chart")
+        await session._prompt_messages([user])
+    finally:
+        await session.dispose()
+
+    assert len(wire.bodies) == 3
+    assert session._inline_ui_head_latch == INSTRUCTIONS
+    assert session._inline_ui_replay_floor == user.id
+    # Both calls of the human turn carry the row, and both keep the wake turn's
+    # signed thinking OUT of the wire: nothing signed without the row replays.
+    for body in wire.bodies[1:]:
+        assert body["messages"][0] == HEAD_ROW
+        floor_message = next(
+            index
+            for index, message in enumerate(body["messages"])
+            if message["role"] == "user"
+            and any(
+                isinstance(block, dict) and block.get("text") == "draw me a chart"
+                for block in message["content"]
+            )
+        )
+        assert all(index >= floor_message for index, _ in _thinking_blocks(body))
+        assert "sig-a0" not in json.dumps(body["messages"][:floor_message])
+    # The human turn's own signed step (after the floor) does replay.
+    assert any(index > 1 for index, _ in _thinking_blocks(wire.bodies[-1]))
+
+
+@pytest.mark.asyncio
+async def test_a_wake_after_signed_history_still_adds_no_head_row(tmp_path):
+    """No live hint (a wake/cadence run) never latches over signed history."""
+    wire = AnthropicWire([_signed_answer(0), _signed_answer(1)])
+    session = _session(tmp_path, wire)
+    try:
+        await session._prompt_messages([_wake("first")])
+        await session._prompt_messages([_wake("the reminder you asked for")])
+    finally:
+        await session.dispose()
+
+    assert all(body["messages"][0] != HEAD_ROW for body in wire.bodies)
+    assert _thinking_blocks(wire.bodies[-1])
+    assert session._inline_ui_head_latch is None
+    assert getattr(session, "_inline_ui_replay_floor", None) is None
+
+
+@pytest.mark.asyncio
+async def test_a_mid_tool_loop_steer_does_not_latch_a_floor(tmp_path):
+    """A TUI steer inside a wake run's tool loop is not a clean boundary."""
+    holder: dict[str, Session] = {}
+    steered: list[bool] = []
+
+    def person_steers() -> None:
+        if not steered:
+            steered.append(True)
+            holder["session"].steer("also check the logs", input_surface="tui")
+
+    wire = AnthropicWire([_signed_tool_step(0), _signed_tool_step(1), _signed_answer(2)])
+    session = _session(tmp_path, wire, _bash(person_steers))
+    holder["session"] = session
+    try:
+        await session._prompt_messages([_wake("the reminder you asked for")])
+    finally:
+        await session.dispose()
+
+    assert session._run_input_surface == "tui"
+    assert all(body["messages"][0] != HEAD_ROW for body in wire.bodies)
+    assert session._inline_ui_head_latch is None
+    assert getattr(session, "_inline_ui_replay_floor", None) is None
+
+
+@pytest.mark.asyncio
+async def test_a_human_turn_with_a_tool_loop_in_flight_does_not_latch_a_floor(tmp_path):
+    """The newest assistant turn's unanswered tool_calls block the floor.
+
+    Anthropic requires that in-flight turn's signed thinking on the very next
+    request; a floor at the human boundary would drop it.
+    """
+    wire = AnthropicWire([_signed_answer(0), _signed_answer(1)])
+    session = _session(tmp_path, wire)
+    try:
+        await session._prompt_messages([_wake("the reminder you asked for")])
+        signed = session._context.messages[-1]
+        assert isinstance(signed, Message) and signed.role == "assistant"
+        session._context.messages.append(
+            Message(
+                role="assistant",
+                content=[TextContent(text="running")],
+                tool_calls=[ToolCall(id="call_1", name="bash", arguments={})],
+                provider_payload=signed.provider_payload,
+            )
+        )
+        await session._prompt_messages([_desktop_prompt("draw me a chart")])
+    finally:
+        await session.dispose()
+
+    assert session._inline_ui_head_latch is None
+    assert getattr(session, "_inline_ui_replay_floor", None) is None
+    assert all(body["messages"][0] != HEAD_ROW for body in wire.bodies)
+
+
+@pytest.mark.asyncio
+async def test_the_replay_floor_survives_resume_and_replay(tmp_path):
+    """A restarted runtime restores the floor from the latch row and keeps it."""
+    wire = AnthropicWire([_signed_answer(0), _signed_answer(1), _signed_answer(2)])
+    session = _session(tmp_path, wire)
+    try:
+        await session._prompt_messages([_wake("the reminder you asked for")])
+        user = _desktop_prompt("draw me a chart")
+        await session._prompt_messages([user])
+    finally:
+        await session.dispose()
+
+    resumed = _session(tmp_path, wire)
+    try:
+        assert resumed._inline_ui_replay_floor == user.id
+        await resumed._prompt_messages([_wake("and again")])
+    finally:
+        await resumed.dispose()
+
+    assert len(wire.bodies) == 3
+    # Every floored request carries the head row and keeps pre-floor turns
+    # visible-only, on the resumed runtime too.
+    for body in wire.bodies[2:]:
+        assert body["messages"][0] == HEAD_ROW
+        floor_message = next(
+            index
+            for index, message in enumerate(body["messages"])
+            if message["role"] == "user"
+            and any(
+                isinstance(block, dict) and block.get("text") == "draw me a chart"
+                for block in message["content"]
+            )
+        )
+        assert all(index >= floor_message for index, _ in _thinking_blocks(body))
+    # The post-floor turn's own signed thinking DOES replay from there on.
+    assert any(index > 1 for index, _ in _thinking_blocks(wire.bodies[-1]))
+
+
+@pytest.mark.asyncio
+async def test_compaction_past_the_floor_keeps_the_in_flight_turns_thinking(tmp_path):
+    """A floor message compacted away must not drop thinking for the request.
+
+    Compaction keeps its tail with ids intact (``first_kept_entry_id``), so a
+    cut past the floored user turn leaves the floor id absent from context;
+    signed thinking survives in the kept tail, so the latch re-decide holds
+    latch + floor. Everything kept was signed under the head row: an absent
+    floor means index 0, not "refuse native replay for everything". The second
+    request of a desktop tool loop must still carry the in-flight assistant
+    tool_use turn's thinking block, with the head row first.
+    """
+    wire = AnthropicWire(
+        [
+            _signed_answer(0),
+            _signed_tool_step(1),
+            _signed_answer(2),
+            _signed_tool_step(3),
+            _signed_answer(4),
+        ]
+    )
+    session = _session(tmp_path, wire)
+    try:
+        # Turn 1: a wake, no hint, signed thinking in history.
+        await session._prompt_messages([_wake("the reminder you asked for")])
+        # Turn 2: a human desktop turn latches the head row with a replay floor.
+        user = _desktop_prompt("draw me a chart")
+        await session._prompt_messages([user])
+        assert session._inline_ui_replay_floor == user.id
+        # Compaction whose cut passes the floor: only post-floor rows kept.
+        live = [message for message in session._context.messages if isinstance(message, Message)]
+        floored = next(index for index, message in enumerate(live) if message.id == user.id)
+        kept = live[floored + 1 :]
+        assert kept and kept[0].role == "assistant"
+        await session._transcript.append_compaction(
+            summary="SUMMARY", first_kept_entry_id=kept[0].id, tokens_before=10
+        )
+        session._context.messages = [build_compaction_marker("SUMMARY"), *kept]
+        # Turn 3: a fresh desktop turn runs a tool loop.
+        await session._prompt_messages([_desktop_prompt("now chart it")])
+    finally:
+        await session.dispose()
+
+    assert session._inline_ui_head_latch == INSTRUCTIONS
+    assert session._inline_ui_replay_floor == user.id
+    assert len(wire.bodies) == 5
+    for body in wire.bodies[3:]:
+        assert body["messages"][0] == HEAD_ROW
+    # The second request of turn 3 replays the in-flight assistant turn (the
+    # tool_use the model just streamed) WITH its signed thinking block.
+    last = wire.bodies[-1]
+    in_flight = next(
+        message
+        for message in last["messages"]
+        if message["role"] == "assistant"
+        and any(
+            isinstance(block, dict)
+            and block.get("type") == "tool_use"
+            and block.get("id") == "tu_3"
+            for block in message["content"]
+        )
+    )
+    assert in_flight["content"][0]["type"] == "thinking"
+    assert in_flight["content"][0]["signature"] == "sig-3"
+    assert _thinking_blocks(last)

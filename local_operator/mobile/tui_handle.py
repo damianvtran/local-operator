@@ -53,6 +53,7 @@ from local_operator.asks.surfaces import UNVERIFIED as UNVERIFIED_SURFACE
 from local_operator.mobile.command_reservation import CommandReservations
 from local_operator.mobile.projection import (
     ProjectionFold,
+    bind_owner_fork_point,
     bind_owner_identity,
     effective_owner_identity,
 )
@@ -491,6 +492,7 @@ class TuiSessionHandle(SessionHandle):
         unsubscribe_peer_source = bind_owner_peer_cycles(
             self._fold, session, on_projection, getattr(self._app, "_loop", None)
         )
+        unsubscribe_fork = bind_owner_fork_point(self._fold, session, on_projection)
         unsubscribe_identity = bind_owner_identity(self._fold, session, on_projection)
         unsubscribe_events = session.subscribe(handler)
 
@@ -498,6 +500,7 @@ class TuiSessionHandle(SessionHandle):
 
         def unsubscribe() -> None:
             unsubscribe_peer_source()
+            unsubscribe_fork()
             unsubscribe_identity()
             unsubscribe_events()
             if unsubscribe_details is not None:
@@ -1576,18 +1579,25 @@ class TuiSessionHandle(SessionHandle):
 
             return await self._on_app(activate)
 
-        def settle() -> bool:
+        def settle() -> str:
             prompt = self._app._approval
-            if prompt is None or prompt.answered:
-                return False
-            if getattr(prompt, "_mobile_request_id", "") != request_id:
-                return False
+            if (
+                prompt is None
+                or prompt.answered
+                or getattr(prompt, "_mobile_request_id", "") != request_id
+            ):
+                raise ValueError("that approval is no longer waiting")
             prompt.resolve(approved, answer="y" if approved else "n")
-            return True
+            if not prompt.answered:
+                # A clipped Allow opens a local review, not an answer. A wire
+                # success leaves attached clients waiting for a pending-card
+                # clear that cannot happen yet. Use their existing error path.
+                from local_operator.session.errors import ApprovalDetailReviewRequired
 
-        if not await self._on_app(settle):
-            raise ValueError("that approval is no longer waiting")
-        return "approved" if approved else "denied"
+                raise ApprovalDetailReviewRequired()
+            return "approved" if approved else "denied"
+
+        return await self._on_app(settle)
 
     async def ask_answer(
         self,

@@ -42,11 +42,14 @@ route and the mobile daemon alike — no second derivation per surface.
 from __future__ import annotations
 
 import errno
+import io
 import json
 import logging
 import math
+import mimetypes
 import os
 import re
+import secrets
 import shutil
 import stat as _stat
 import tempfile
@@ -55,6 +58,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Literal, NamedTuple, Sequence
@@ -2395,19 +2399,7 @@ class ProjectRegistry:
         """
         if limit <= 0:
             return []
-        with self._state_lock:
-            if self._is_snapshot_fresh():
-                ordered = sorted(
-                    self._projects.values(),
-                    key=lambda project: (-project.updated_at, project.name.casefold()),
-                )
-                return ordered[:limit]
-            window = max(limit * 4, 48)
-            try:
-                _, parsed = self._parse_newest_rows(window)
-            except OSError:
-                return []
-            return parsed[:limit]
+        return self.project_roster_snapshot(limit)[1]
 
     def projects_fingerprint(self, *, window: int = 48) -> tuple[int, float]:
         """Fast ``(count, max(updated_at))`` change detector for the roster cache.
@@ -2416,20 +2408,34 @@ class ProjectRegistry:
         already fresh or the store has ``<= window`` files, and avoids triggering
         a full ``_MAX_ROWS`` parse on a ``lazy=True`` registry for large stores.
         """
+        return self.project_roster_snapshot(0, window=window)[0]
+
+    def project_roster_snapshot(
+        self, limit: int, *, window: int = 48
+    ) -> tuple[tuple[int, float], list[Project]]:
+        """The roster key and its rows from ONE directory scan.
+
+        Even with a warm row cache a lazy registry must stat every project to
+        find the newest page. Don't do that twice before the first decision,
+        or pair a fingerprint with rows from a different generation. A zero
+        limit is the warm fingerprint-only path and needs no snapshot sort.
+        """
         with self._state_lock:
             if self._is_snapshot_fresh():
-                return (
-                    len(self._projects),
-                    max((project.updated_at for project in self._projects.values()), default=0.0),
-                )
-            bounded_window = max(window, 48)
+                projects = self._projects.values()
+                fingerprint = (len(projects), max((p.updated_at for p in projects), default=0.0))
+                if limit <= 0:
+                    return fingerprint, []
+                ordered = sorted(projects, key=lambda p: (-p.updated_at, p.name.casefold()))
+                return fingerprint, ordered[:limit]
+            bounded_window = max(window, limit * 4, 48)
             try:
                 total_files, parsed = self._parse_newest_rows(bounded_window)
             except OSError:
-                return (0, 0.0)
+                return (0, 0.0), []
             count = len(parsed) if total_files <= bounded_window else min(total_files, _MAX_ROWS)
             max_updated = max((project.updated_at for project in parsed), default=0.0)
-            return (count, max_updated)
+            return (count, max_updated), parsed[: max(0, limit)]
 
     def refresh(self) -> None:
         """Force one bounded re-read, ignoring the snapshot interval.
@@ -4384,3 +4390,689 @@ def migrate_coordination_links(
             backup_dir,
         )
     return plan
+
+
+# ---------------------------------------------------------------------------
+# Project attachment reading & bounded storage optimization
+# ---------------------------------------------------------------------------
+
+#: Orphaned files under ``projects/attachments/<pid>/`` must be older than 24h
+#: before removal so an in-flight ``update_project`` copy is never swept.
+PROJECT_ATTACHMENT_ORPHAN_GRACE_SECONDS = 24 * 60 * 60.0
+#: Referenced PNGs above this threshold are candidates for WebP transcoding.
+PROJECT_PNG_MIN_BYTES = 128 * 1024
+PROJECT_OPEN_PNG_MIN_AGE_SECONDS = 14 * 24 * 60 * 60.0
+PROJECT_CLOSED_PNG_MIN_AGE_SECONDS = 24 * 60 * 60.0
+PROJECT_OPEN_WEBP_QUALITY = 80
+PROJECT_OPEN_WEBP_MAX_DIM = 2048
+PROJECT_CLOSED_WEBP_QUALITY = 75
+PROJECT_CLOSED_WEBP_MAX_DIM = 1600
+#: Closed/archived project text/log/JSON attachments above this size are
+#: losslessly compressed to ``<uuid><ext>.zst``.
+PROJECT_TEXT_ZSTD_MIN_BYTES = 64 * 1024
+PROJECT_TEXT_ZSTD_EXTS: frozenset[str] = frozenset({".json", ".log", ".md", ".txt"})
+PROJECT_COMPRESSION_SAVINGS_RATIO = 0.80
+_PROJECT_ZSTD_LEVEL = 6
+_PROJECT_CLOSED_STATUSES: frozenset[str] = frozenset({"done", "archived"})
+_PROJECT_ATTACHMENT_MIMES: dict[str, str] = {
+    ".json": "application/json",
+    ".log": "text/plain",
+    ".md": "text/markdown",
+    ".markdown": "text/markdown",
+    ".txt": "text/plain",
+    ".csv": "text/csv",
+    ".tsv": "text/tab-separated-values",
+    ".xml": "application/xml",
+    ".yaml": "application/yaml",
+    ".yml": "application/yaml",
+    ".pdf": "application/pdf",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+    ".svg": "image/svg+xml",
+}
+
+
+def project_attachment_content_type(
+    path: str | Path, *, default: str = "application/octet-stream"
+) -> str:
+    """MIME type for one stored project attachment, stripping a trailing ``.zst``."""
+    name = Path(path).name
+    effective = name[:-4] if name.lower().endswith(".zst") else name
+    suffix = Path(effective).suffix.lower()
+    if suffix in _PROJECT_ATTACHMENT_MIMES:
+        return _PROJECT_ATTACHMENT_MIMES[suffix]
+    guessed = mimetypes.guess_type(effective)[0]
+    return guessed or default
+
+
+def read_project_attachment(
+    path: str | Path,
+    *,
+    max_bytes: int = ATTACHMENT_MAX_BYTES,
+    default_mime: str = "application/octet-stream",
+) -> tuple[bytes, str]:
+    """Read one stored project attachment, transparently decompressing ``.zst``.
+
+    Enforces ``max_bytes`` on the decoded payload so a compressed file cannot
+    expand past the project attachment ceiling in memory. Raises ``OSError``
+    or ``ValueError`` when unreadable, oversized, or undecodable.
+    """
+    source = Path(path)
+    st = source.stat()
+    if not _stat.S_ISREG(st.st_mode):
+        raise OSError(f"{source} is not a regular file")
+    mime_type = project_attachment_content_type(source, default=default_mime)
+    if source.name.lower().endswith(".zst"):
+        from local_operator.session.compression import zstd_decoder
+
+        decoder = zstd_decoder()
+        if decoder is None:
+            raise ValueError("zstd decoder unavailable for compressed project attachment")
+        try:
+            with decoder.ZstdFile(source, "rb") as stream:
+                data = stream.read(max_bytes + 1)
+        except Exception as exc:  # noqa: BLE001 - map decoder errors cleanly
+            raise ValueError(f"could not decompress {source.name}: {exc}") from exc
+        if len(data) > max_bytes:
+            raise ValueError(f"{source.name} exceeds {max_bytes} bytes when decompressed")
+        return data, mime_type
+    if st.st_size > max_bytes:
+        raise ValueError(f"{source.name} exceeds {max_bytes} bytes")
+    return source.read_bytes(), mime_type
+
+
+@dataclass
+class ProjectAttachmentSweepResult:
+    """Summary counters returned by :func:`sweep_project_attachments`."""
+
+    projects_scanned: int = 0
+    orphans_deleted: int = 0
+    orphans_bytes_freed: int = 0
+    images_transcoded: int = 0
+    text_compressed: int = 0
+    compression_bytes_freed: int = 0
+    skipped_corrupt: int = 0
+    budget_exhausted: bool = False
+
+
+def _unlink_project_attachment_regular(path: Path, attachments_root: Path) -> bool:
+    """Unlink one regular non-symlink file strictly inside ``projects/attachments/``."""
+    try:
+        lstat = path.lstat()
+        if not _stat.S_ISREG(lstat.st_mode):
+            return False
+        if not path.resolve().is_relative_to(attachments_root):
+            return False
+        path.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def _write_project_attachment_atomic(
+    target: Path,
+    data: bytes,
+    *,
+    attachments_root: Path,
+    mtime_ns_pair: tuple[int, int] | None = None,
+) -> bool:
+    """Atomically write ``data`` to ``target`` strictly inside ``projects/attachments/``."""
+    try:
+        if not target.parent.resolve().is_relative_to(attachments_root):
+            return False
+    except OSError:
+        return False
+    tmp = target.parent / f".{target.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    created = False
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_BINARY, 0o600)
+        created = True
+        try:
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if mtime_ns_pair is not None:
+            os.utime(tmp, ns=mtime_ns_pair)
+        os.replace(tmp, target)
+        created = False
+        _fsync_dir(target.parent)
+        return True
+    except OSError:
+        if created:
+            _unlink_project_attachment_regular(tmp, attachments_root)
+        return False
+
+
+def _transcode_project_png_to_webp(raw: bytes, *, quality: int, max_dim: int) -> bytes | None:
+    """Transcode PNG bytes to WebP preserving alpha, or ``None`` if Pillow unavailable."""
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        return None
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            if getattr(img, "is_animated", False) or getattr(img, "n_frames", 1) > 1:
+                return None
+            img.load()
+            oriented = ImageOps.exif_transpose(img)
+            if oriented is None:
+                oriented = img
+            has_alpha = oriented.mode in ("RGBA", "LA") or (
+                oriented.mode == "P" and "transparency" in oriented.info
+            )
+            converted = oriented.convert("RGBA" if has_alpha else "RGB")
+            if max(converted.width, converted.height) > max_dim:
+                converted.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+            out = io.BytesIO()
+            converted.save(out, format="WEBP", quality=quality, method=4)
+            webp = out.getvalue()
+        if not webp:
+            return None
+        with Image.open(io.BytesIO(webp)) as check:
+            check.load()
+        return webp
+    except Exception:  # noqa: BLE001 - corrupt/unsupported image stays untouched
+        return None
+
+
+def _compress_project_text_zstd(raw: bytes) -> bytes | None:
+    """Losslessly compress bytes with zstd and verify round-trip identity."""
+    from local_operator.session.compression import zstd_decoder
+
+    zstd_mod = zstd_decoder()
+    if zstd_mod is None or not hasattr(zstd_mod, "compress"):
+        return None
+    try:
+        compressed = bytes(zstd_mod.compress(raw, level=_PROJECT_ZSTD_LEVEL))
+        if not compressed:
+            return None
+        if zstd_mod.decompress(compressed) != raw:
+            return None
+        return compressed
+    except Exception:  # noqa: BLE001 - any codec error leaves original intact
+        return None
+
+
+_PROJECT_SKIP_STATE_NAME = ".project-attachment-skip.json"
+
+
+def _load_project_skip_state(attachments_root: Path) -> dict[str, dict[str, Any]]:
+    """Read incompressible project-attachment markers so failed ``<80%`` files aren't retried."""
+    path = attachments_root / _PROJECT_SKIP_STATE_NAME
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): v for k, v in data.items() if isinstance(k, str) and isinstance(v, dict)}
+
+
+def _save_project_skip_state(
+    attachments_root: Path,
+    state: dict[str, dict[str, Any]],
+    *,
+    attachments_root_resolved: Path,
+) -> None:
+    target = attachments_root / _PROJECT_SKIP_STATE_NAME
+    payload = json.dumps(state, sort_keys=True).encode("utf-8")
+    _write_project_attachment_atomic(
+        target,
+        payload,
+        attachments_root=attachments_root_resolved,
+        mtime_ns_pair=None,
+    )
+
+
+def sweep_project_attachments(
+    config_dir: Path,
+    *,
+    now: float | None = None,
+    budget_s: float = 15.0,
+    dry_run: bool = False,
+) -> ProjectAttachmentSweepResult:
+    """Bounded maintenance pass over ``<config_dir>/projects/attachments/``.
+
+    1. **Orphan GC (fail-closed):** unlinks regular files older than 24h under
+       ``projects/attachments/<pid>/`` that are not referenced by ``<pid>.json``
+       (or whose ``<pid>.json`` no longer exists). Skips any ``<pid>`` whose
+       JSON row exists but is corrupt or unreadable.
+    2. **PNG -> WebP compression:** transcodes referenced ``.png`` files > 128 KiB
+       (open projects > 14d: q80/2048px; closed/archived projects > 24h:
+       q75/1600px) when WebP < 80% of raw, updating ``path``/``bytes`` in
+       ``<pid>.json`` atomically under the project store lock before unlinking
+       the old PNG.
+    3. **Closed-project text/log/JSON zstd:** compresses referenced ``.json``/
+       ``.log``/``.md``/``.txt`` files > 64 KiB on closed/archived projects to
+       ``<uuid><ext>.zst`` (when < 80% of raw), updating ``path``/``bytes``
+       under lock before unlinking the uncompressed copy.
+    """
+    result = ProjectAttachmentSweepResult()
+    moment = time.time() if now is None else float(now)
+    deadline = time.monotonic() + max(0.0, float(budget_s))
+    root = Path(config_dir)
+    projects_dir = root / "projects"
+    attachments_root = projects_dir / "attachments"
+    try:
+        if attachments_root.is_symlink() or not attachments_root.is_dir():
+            return result
+        attachments_root_resolved = attachments_root.resolve()
+        pid_entries = sorted(os.scandir(attachments_root), key=lambda e: e.name)
+    except OSError:
+        return result
+
+    registry = ProjectRegistry(root, lazy=True)
+    skip_state = _load_project_skip_state(attachments_root)
+    skip_dirty = False
+    seen_skip_keys: set[str] = set()
+
+    for entry in pid_entries:
+        if time.monotonic() >= deadline:
+            result.budget_exhausted = True
+            break
+        try:
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        pid = entry.name
+        try:
+            validate_project_id(pid)
+        except ValueError:
+            continue
+        pid_dir = Path(entry.path)
+        try:
+            pid_dir_resolved = pid_dir.resolve()
+            if not pid_dir_resolved.is_relative_to(attachments_root_resolved):
+                continue
+        except OSError:
+            continue
+
+        result.projects_scanned += 1
+        row_path = projects_dir / f"{pid}.json"
+        row_exists = False
+        try:
+            row_lstat = row_path.lstat()
+            row_exists = True
+            if not _stat.S_ISREG(row_lstat.st_mode):
+                result.skipped_corrupt += 1
+                continue
+        except FileNotFoundError:
+            row_exists = False
+        except OSError:
+            result.skipped_corrupt += 1
+            continue
+
+        payload: dict[str, Any] | None = None
+        if row_exists:
+            try:
+                loaded = json.loads(row_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                # Fail closed: never delete or rewrite when the row cannot be parsed.
+                result.skipped_corrupt += 1
+                continue
+            if not isinstance(loaded, dict):
+                result.skipped_corrupt += 1
+                continue
+            schema_ver = loaded.get("schema", 1)
+            if (
+                isinstance(schema_ver, int)
+                and not isinstance(schema_ver, bool)
+                and schema_ver > PROJECT_SCHEMA
+            ):
+                # Future-schema row: skip mutations to respect the write guard.
+                continue
+            payload = loaded
+
+        referenced_resolved: set[str] = set()
+        if payload is not None:
+            updates = payload.get("updates")
+            if isinstance(updates, list):
+                for upd in updates:
+                    if not isinstance(upd, dict):
+                        continue
+                    for att in upd.get("attachments") or ():
+                        if isinstance(att, dict) and isinstance(att.get("path"), str):
+                            raw_att_path = att["path"].strip()
+                            if raw_att_path:
+                                try:
+                                    referenced_resolved.add(str(Path(raw_att_path).resolve()))
+                                except OSError:
+                                    referenced_resolved.add(raw_att_path)
+
+        # -- Step 1: Orphan GC (>24h unreferenced files) -----------------------
+        try:
+            files = sorted(os.scandir(pid_dir), key=lambda e: e.name)
+        except OSError:
+            continue
+        orphan_candidates: list[tuple[Path, int]] = []
+        for fentry in files:
+            try:
+                if fentry.is_symlink() or not fentry.is_file(follow_symlinks=False):
+                    continue
+                fst = fentry.stat(follow_symlinks=False)
+                if not _stat.S_ISREG(fst.st_mode):
+                    continue
+                fpath = Path(fentry.path)
+                fresolved = str(fpath.resolve())
+            except OSError:
+                continue
+            if fresolved in referenced_resolved:
+                continue
+            if moment - fst.st_mtime <= PROJECT_ATTACHMENT_ORPHAN_GRACE_SECONDS:
+                continue
+            orphan_candidates.append((fpath, fst.st_size))
+
+        if orphan_candidates:
+            if dry_run:
+                for _fpath, fsize in orphan_candidates:
+                    result.orphans_deleted += 1
+                    result.orphans_bytes_freed += fsize
+            else:
+                try:
+                    with registry._persistence_lock(wait=2.0):
+                        # Re-verify against current on-disk row under lock so a
+                        # concurrent update that just referenced a file wins.
+                        live_refs: set[str] = set()
+                        if row_path.exists():
+                            try:
+                                fresh = json.loads(row_path.read_text(encoding="utf-8"))
+                            except (OSError, ValueError):
+                                result.skipped_corrupt += 1
+                                continue
+                            if not isinstance(fresh, dict):
+                                result.skipped_corrupt += 1
+                                continue
+                            for upd in fresh.get("updates") or ():
+                                if not isinstance(upd, dict):
+                                    continue
+                                for att in upd.get("attachments") or ():
+                                    if isinstance(att, dict) and isinstance(att.get("path"), str):
+                                        try:
+                                            live_refs.add(str(Path(att["path"]).resolve()))
+                                        except OSError:
+                                            live_refs.add(att["path"])
+                        for fpath, fsize in orphan_candidates:
+                            try:
+                                if str(fpath.resolve()) in live_refs:
+                                    continue
+                                fst_now = fpath.lstat()
+                                if (
+                                    not _stat.S_ISREG(fst_now.st_mode)
+                                    or moment - fst_now.st_mtime
+                                    <= PROJECT_ATTACHMENT_ORPHAN_GRACE_SECONDS
+                                ):
+                                    continue
+                            except OSError:
+                                continue
+                            if _unlink_project_attachment_regular(fpath, attachments_root_resolved):
+                                result.orphans_deleted += 1
+                                result.orphans_bytes_freed += fsize
+                except (ProjectRegistryLockTimeout, OSError):
+                    continue
+
+        if payload is None:
+            continue
+
+        # -- Steps 2 & 3: PNG -> WebP and closed-project text/JSON -> .zst -----
+        status = str(payload.get("status") or "").strip().lower()
+        is_closed = status in _PROJECT_CLOSED_STATUSES
+        # Prepare replacements OUTSIDE the lock: (old_resolved, old_path, new_path,
+        # old_sig, old_size, new_size, kind_tag).
+        pending: list[tuple[str, Path, Path, tuple[int, int, int], int, int, str]] = []
+        seen_paths: set[str] = set()
+
+        updates_list = payload.get("updates")
+        if not isinstance(updates_list, list):
+            continue
+        for upd in updates_list:
+            if time.monotonic() >= deadline:
+                result.budget_exhausted = True
+                break
+            if not isinstance(upd, dict):
+                continue
+            for att in upd.get("attachments") or ():
+                if time.monotonic() >= deadline:
+                    result.budget_exhausted = True
+                    break
+                if not isinstance(att, dict) or not isinstance(att.get("path"), str):
+                    continue
+                old_path = Path(att["path"])
+                try:
+                    lst = old_path.lstat()
+                    if not _stat.S_ISREG(lst.st_mode):
+                        continue
+                    old_resolved_path = old_path.resolve()
+                    if not old_resolved_path.is_relative_to(pid_dir_resolved):
+                        continue
+                except OSError:
+                    continue
+                old_resolved = str(old_resolved_path)
+                if old_resolved in seen_paths:
+                    continue
+                seen_paths.add(old_resolved)
+
+                suffix = old_path.suffix.lower()
+                age = moment - lst.st_mtime
+                old_size = lst.st_size
+                old_sig = (lst.st_ino, lst.st_size, lst.st_mtime_ns)
+                mtime_ns_pair = (lst.st_atime_ns, lst.st_mtime_ns)
+
+                # Step 2: PNG -> WebP
+                if suffix == ".png" and old_size > PROJECT_PNG_MIN_BYTES:
+                    min_age = (
+                        PROJECT_CLOSED_PNG_MIN_AGE_SECONDS
+                        if is_closed
+                        else PROJECT_OPEN_PNG_MIN_AGE_SECONDS
+                    )
+                    if age <= min_age:
+                        continue
+                    quality = (
+                        PROJECT_CLOSED_WEBP_QUALITY if is_closed else PROJECT_OPEN_WEBP_QUALITY
+                    )
+                    max_dim = (
+                        PROJECT_CLOSED_WEBP_MAX_DIM if is_closed else PROJECT_OPEN_WEBP_MAX_DIM
+                    )
+                    skip_key = f"{pid}/{old_path.name}"
+                    seen_skip_keys.add(skip_key)
+                    profile_key = f"webp:q{quality}:d{max_dim}"
+                    if skip_state.get(skip_key) == {
+                        "sig": list(old_sig),
+                        "profile": profile_key,
+                    }:
+                        continue
+                    target = old_path.with_suffix(".webp")
+                    if target.exists():
+                        continue
+                    try:
+                        raw = old_path.read_bytes()
+                    except OSError:
+                        continue
+                    webp = _transcode_project_png_to_webp(raw, quality=quality, max_dim=max_dim)
+                    if webp is None:
+                        continue
+                    if len(webp) >= int(len(raw) * PROJECT_COMPRESSION_SAVINGS_RATIO):
+                        if not dry_run:
+                            skip_state[skip_key] = {
+                                "sig": list(old_sig),
+                                "profile": profile_key,
+                            }
+                            skip_dirty = True
+                        continue
+                    if dry_run:
+                        result.images_transcoded += 1
+                        result.compression_bytes_freed += len(raw) - len(webp)
+                        continue
+                    webp_tag = "webp_closed" if is_closed else "webp_open"
+                    if _write_project_attachment_atomic(
+                        target,
+                        webp,
+                        attachments_root=attachments_root_resolved,
+                        mtime_ns_pair=mtime_ns_pair,
+                    ):
+                        pending.append(
+                            (
+                                old_resolved,
+                                old_path,
+                                target,
+                                old_sig,
+                                len(raw),
+                                len(webp),
+                                webp_tag,
+                            )
+                        )
+                    continue
+
+                # Step 3: Closed-project text/log/JSON -> .zst
+                if (
+                    is_closed
+                    and suffix in PROJECT_TEXT_ZSTD_EXTS
+                    and not old_path.name.lower().endswith(".zst")
+                    and old_size > PROJECT_TEXT_ZSTD_MIN_BYTES
+                ):
+                    skip_key = f"{pid}/{old_path.name}"
+                    seen_skip_keys.add(skip_key)
+                    profile_key = f"zstd:{_PROJECT_ZSTD_LEVEL}"
+                    if skip_state.get(skip_key) == {
+                        "sig": list(old_sig),
+                        "profile": profile_key,
+                    }:
+                        continue
+                    target = old_path.parent / (old_path.name + ".zst")
+                    if target.exists():
+                        continue
+                    try:
+                        raw = old_path.read_bytes()
+                    except OSError:
+                        continue
+                    compressed = _compress_project_text_zstd(raw)
+                    if compressed is None:
+                        continue
+                    if len(compressed) >= int(len(raw) * PROJECT_COMPRESSION_SAVINGS_RATIO):
+                        if not dry_run:
+                            skip_state[skip_key] = {
+                                "sig": list(old_sig),
+                                "profile": profile_key,
+                            }
+                            skip_dirty = True
+                        continue
+                    if dry_run:
+                        result.text_compressed += 1
+                        result.compression_bytes_freed += len(raw) - len(compressed)
+                        continue
+                    if _write_project_attachment_atomic(
+                        target,
+                        compressed,
+                        attachments_root=attachments_root_resolved,
+                        mtime_ns_pair=mtime_ns_pair,
+                    ):
+                        pending.append(
+                            (
+                                old_resolved,
+                                old_path,
+                                target,
+                                old_sig,
+                                len(raw),
+                                len(compressed),
+                                "zstd",
+                            )
+                        )
+
+        if not pending or dry_run:
+            continue
+
+        # Commit updated paths/bytes atomically under the project store lock,
+        # rolling back newly written files if the row cannot be saved cleanly.
+        committed: list[tuple[Path, int, int, str]] = []
+        rollback_targets: list[Path] = [item[2] for item in pending]
+        try:
+            with registry._persistence_lock(wait=2.0):
+                current = registry._read_row_from_disk(pid)
+                if (
+                    current is None
+                    or current.schema_version > PROJECT_SCHEMA
+                    or current.read_degradation is not None
+                ):
+                    raise ValueError("project row unavailable for attachment rewrite")
+                current_closed = current.status.strip().lower() in _PROJECT_CLOSED_STATUSES
+                by_old: dict[str, tuple[Path, Path, tuple[int, int, int], int, int, str]] = {}
+                unused_new: list[Path] = []
+                for old_res, old_p, new_p, old_sig, old_sz, new_sz, tag in pending:
+                    # If a project was reopened while we compressed a closed-only
+                    # file (either `.zst` or closed-profile WebP), roll back that
+                    # replacement rather than mutating an open row under closed rules.
+                    if tag in ("zstd", "webp_closed") and not current_closed:
+                        unused_new.append(new_p)
+                        continue
+                    try:
+                        st_now = old_p.lstat()
+                        if (st_now.st_ino, st_now.st_size, st_now.st_mtime_ns) != old_sig:
+                            unused_new.append(new_p)
+                            continue
+                    except OSError:
+                        unused_new.append(new_p)
+                        continue
+                    by_old[old_res] = (old_p, new_p, old_sig, old_sz, new_sz, tag)
+
+                candidate = current.model_copy(deep=True)
+                matched_keys: set[str] = set()
+                for upd_entry in candidate.updates:
+                    for att_obj in upd_entry.attachments:
+                        if not att_obj.path:
+                            continue
+                        try:
+                            key = str(Path(att_obj.path).resolve())
+                        except OSError:
+                            key = att_obj.path
+                        info = by_old.get(key)
+                        if info is None:
+                            continue
+                        _old_p, new_p, _old_sig, _old_sz, new_sz, _tag = info
+                        att_obj.path = str(new_p)
+                        att_obj.bytes = new_sz
+                        matched_keys.add(key)
+
+                for key, info in by_old.items():
+                    if key not in matched_keys:
+                        unused_new.append(info[1])
+
+                if matched_keys:
+                    registry._save_project_locked(candidate, name_checked=True, stored=current)
+                    rollback_targets = unused_new
+                    for key in matched_keys:
+                        old_p, _new_p, _old_sig, old_sz, new_sz, tag = by_old[key]
+                        committed.append((old_p, old_sz, new_sz, tag))
+        except Exception:  # noqa: BLE001 - roll back newly created files on any failure
+            logger.debug("project attachment sweep: row update skipped for %s", pid, exc_info=True)
+        finally:
+            for unused in rollback_targets:
+                _unlink_project_attachment_regular(unused, attachments_root_resolved)
+
+        # Row is durable on disk; now safely remove replaced original files.
+        for old_p, old_sz, new_sz, tag in committed:
+            _unlink_project_attachment_regular(old_p, attachments_root_resolved)
+            if tag.startswith("webp"):
+                result.images_transcoded += 1
+            else:
+                result.text_compressed += 1
+            result.compression_bytes_freed += max(0, old_sz - new_sz)
+
+    if not dry_run:
+        if not result.budget_exhausted and skip_state:
+            pruned = {k: v for k, v in skip_state.items() if k in seen_skip_keys}
+            if len(pruned) != len(skip_state):
+                skip_state = pruned
+                skip_dirty = True
+        if skip_dirty:
+            _save_project_skip_state(
+                attachments_root,
+                skip_state,
+                attachments_root_resolved=attachments_root_resolved,
+            )
+
+    return result

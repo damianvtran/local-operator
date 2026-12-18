@@ -338,6 +338,8 @@ class SessionInteraction:
     controller: Any = None
     retired: bool = False
     presentation_revision: int = 0
+    # The anchor may be outside the mounted window; retain identity, not a widget.
+    fork_point_id: str | None = None
     restored_goal_notice: str = ""
     aside_open: bool = False
     aside_generation: int = 0

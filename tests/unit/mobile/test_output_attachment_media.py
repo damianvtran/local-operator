@@ -434,7 +434,10 @@ def test_history_cursor_images_remain_fetchable_after_compaction(tmp_path, monke
             assert response.status_code == 200, response.text
             assert response.content == expected
             assert response.headers["content-type"] == ref["mime_type"]
-            assert response.headers["cache-control"] == "public, max-age=31536000, immutable"
+            assert response.headers["cache-control"] == "private, max-age=86400, must-revalidate"
+            assert response.headers["etag"].startswith('"') and response.headers["etag"].endswith(
+                '"'
+            )
             assert response.headers["x-content-type-options"] == "nosniff"
             assert response.headers["content-security-policy"] == "default-src 'none'; sandbox"
 

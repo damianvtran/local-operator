@@ -59,6 +59,7 @@ import json
 import logging
 import os
 import re
+import stat
 import threading
 import time
 from collections import OrderedDict
@@ -111,6 +112,11 @@ BACKOFF_MAX_S = 15 * 60.0
 #: the maximum age a ``Reset`` header may claim (a bogus year-3000 reset must
 #: not cool a host forever).
 SWEEP_AGE_S = 30 * 24 * 3600.0
+#: Disk byte cap for ``<config_dir>/cache/code_requests/`` enforced by
+#: :func:`sweep`. Entries older than :data:`LRU_PREFER_AGE_S` (7 days) are
+#: evicted first, then oldest overall until under budget.
+CACHE_MAX_BYTES = 64 * 1024 * 1024
+LRU_PREFER_AGE_S = 7 * 24 * 3600.0
 MAX_COOLING_S = 24 * 3600.0
 
 _DIRTY_DIRNAME = ".dirty"
@@ -691,16 +697,19 @@ _SWEEP_HOST_CURSORS: dict[str, str] = {}
 
 
 def sweep(
-    config_dir: str | Path, *, now: float | None = None, min_interval_s: float = 3600.0
+    config_dir: str | Path,
+    *,
+    now: float | None = None,
+    min_interval_s: float = 3600.0,
+    max_bytes: int = CACHE_MAX_BYTES,
 ) -> int:
-    """Remove entries untouched for :data:`SWEEP_AGE_S`, at most hourly.
+    """Remove stale entries and enforce :data:`CACHE_MAX_BYTES`, at most hourly.
 
-    Bounded on purpose: the walk stops after :data:`_SWEEP_LIMIT` files so a
-    pathological store cannot make a routine fetch pay a full-tree scan. Uses
-    ``os.scandir`` (zero ``stat()`` calls on top-level ``.json`` scan caches or
-    skipped entries) and tracks both a rotating host cursor and a per-host
-    filename resume cursor so single hosts larger than :data:`_SWEEP_LIMIT` are
-    still swept end-to-end across passes.
+    Phase 1 removes entries untouched for :data:`SWEEP_AGE_S` using a bounded
+    rotating walk (:data:`_SWEEP_LIMIT`) across hosts and filenames. Phase 2
+    enforces ``max_bytes`` (default 64 MiB), evicting oldest entries older than
+    7 days first and then oldest overall until within budget. Unlinks regular
+    files only (``S_ISREG`` via ``lstat``).
     """
     global _SWEPT_AT, _SWEEP_CURSOR
     moment = time.time() if now is None else now
@@ -758,6 +767,8 @@ def sweep(
                 st = entry.stat(follow_symlinks=False)
             except OSError:
                 continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
             if moment - st.st_mtime > SWEEP_AGE_S:
                 try:
                     Path(entry.path).unlink()
@@ -781,6 +792,55 @@ def sweep(
                 _SWEEP_HOST_CURSORS.pop(host_key, None)
             else:
                 _SWEEP_HOST_CURSORS[host_key] = marker
+
+    removed += _enforce_byte_cap(root, hosts, moment=moment, max_bytes=max_bytes)
+    return removed
+
+
+def _enforce_byte_cap(
+    root: Path,
+    hosts: list[str],
+    *,
+    moment: float,
+    max_bytes: int,
+) -> int:
+    """Evict regular cache files over ``max_bytes`` (>7d oldest first, then oldest)."""
+    cap = max(0, max_bytes)
+    files: list[tuple[int, int, int, Path]] = []
+    total = 0
+    for host_name in hosts:
+        host_dir = root / host_name
+        try:
+            with os.scandir(host_dir) as it:
+                for entry in it:
+                    path = Path(entry.path)
+                    try:
+                        st = os.lstat(path)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    total += st.st_size
+                    prefer_bucket = 0 if (moment - st.st_mtime) > LRU_PREFER_AGE_S else 1
+                    files.append((prefer_bucket, st.st_mtime_ns, st.st_size, path))
+        except OSError:
+            continue
+    if total <= cap:
+        return 0
+    files.sort(key=lambda item: (item[0], item[1]))
+    removed = 0
+    for _bucket, _mtime_ns, size, path in files:
+        if total <= cap:
+            break
+        try:
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            path.unlink(missing_ok=True)
+        except OSError:
+            continue
+        total -= size
+        removed += 1
     return removed
 
 
@@ -788,9 +848,11 @@ _SWEEP_LIMIT = 500
 
 
 __all__ = [
+    "CACHE_MAX_BYTES",
     "COMMENT_BODY_MAX",
     "COMMENT_KEEP_MAX",
     "ENTRY_SCHEMA",
+    "LRU_PREFER_AGE_S",
     "MEM_ENTRIES_PER_HOST",
     "clear_dirty",
     "clear_key_backoff",

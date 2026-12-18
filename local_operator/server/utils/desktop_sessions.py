@@ -39,6 +39,7 @@ from anyio import CancelScope
 from fastapi import HTTPException
 
 from local_operator.agent_avatar import session_row_fields
+from local_operator.fork import fork_instant
 from local_operator.harness.jobs import TRAJECTORY_SEQ_KEY
 
 # The row-visibility predicate lives in ``harness/rows.py`` beside the three row
@@ -116,7 +117,9 @@ from local_operator.session.cleanup import delete_session
 from local_operator.session.cold_model import resolve_birth_effort
 from local_operator.session.condensed_reader import (
     CONDENSED_DEFAULT_LIMIT,
+    CONDENSED_HISTORY_MAX_WIRE_BYTES,
     CONDENSED_MAX_LIMIT,
+    CONDENSED_SNAPSHOT_MAX_WIRE_BYTES,
     SPAN_DEFAULT_LIMIT,
     SPAN_DEFAULT_MAX_BYTES,
     read_condensed_page,
@@ -5154,7 +5157,8 @@ class DesktopSessionBridge:
         async def _read_history() -> tuple[dict[str, Any], float | None]:
             nonlocal pre_read_cold_stat
             if not want_history:
-                return {"entries": [], "has_more": False, "cursor_missing": False}, None
+                empty = {"entries": [], "has_more": False, "cursor_missing": False}
+                return {**empty, **await self._fork_metadata()}, None
             if (
                 opening_cut is None
                 and self.remote_row is None
@@ -5247,9 +5251,13 @@ class DesktopSessionBridge:
             except BaseException:
                 probe.cancel()  # Nobody will read the verdict; don't leak the task.
                 raise
+            # A failed cut invalidates rows, not the conversation's origin.
+            missing: dict[str, Any] = {"entries": [], "has_more": False, "cursor_missing": True}
+            if "forked_at" in history:
+                missing["forked_at"] = history["forked_at"]
             if await opening_cut.settle(probe):
                 opening_cut.appended_size = None
-                history = {"entries": [], "has_more": False, "cursor_missing": True}
+                history = missing
             elif opening_cut.appended_size is not None and opening_cut.signature is not None:
                 # Same-inode append-only growth during snapshot assembly: splice
                 # only when bounded (<= COLD_GAP_MAX_BYTES), clean line boundary,
@@ -5267,7 +5275,7 @@ class DesktopSessionBridge:
                 )
                 if appended is None:
                     opening_cut.appended_size = None
-                    history = {"entries": [], "has_more": False, "cursor_missing": True}
+                    history = missing
                 else:
                     new_entries, _ino, new_offset = appended
                     spliced = self._splice_appended_snapshot_entries(
@@ -5282,7 +5290,7 @@ class DesktopSessionBridge:
                     )
                     if spliced is None:
                         opening_cut.appended_size = None
-                        history = {"entries": [], "has_more": False, "cursor_missing": True}
+                        history = missing
                     else:
                         opening_cut.appended_size = new_offset
                         history = spliced
@@ -5633,6 +5641,14 @@ class DesktopSessionBridge:
             return True
         return False
 
+    async def _fork_metadata(self) -> dict[str, float]:
+        # Origin belongs to the viewed session, not its cached transcript rows.
+        # A peer's id may also exist on this disk; never consult that copy.
+        if self.remote_row is not None:
+            return {}
+        instant = await asyncio.to_thread(fork_instant, self.root / "sessions" / self.session_id)
+        return {"forked_at": instant} if instant is not None else {}
+
     async def _condensed_history(
         self,
         *,
@@ -5665,6 +5681,17 @@ class DesktopSessionBridge:
             tail_live = await asyncio.to_thread(self._is_tail_live)
         else:
             tail_live = self._is_tail_live()
+        origin = await self._fork_metadata()
+        # Condensed reads bound the *whole* page. Reserve the added field and
+        # its comma, not the two braces of a standalone object.
+        budget = None
+        if origin:
+            cap = (
+                CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
+                if snapshot_budget
+                else CONDENSED_HISTORY_MAX_WIRE_BYTES
+            )
+            budget = cap - (_row_clip.wire_size(origin) - 1)
         result = await asyncio.to_thread(
             read_condensed_page,
             self.root / "sessions" / self.session_id,
@@ -5681,6 +5708,7 @@ class DesktopSessionBridge:
             diff_bindings=diff_bindings,
             inline_ui=inline_ui,
             snapshot_budget=snapshot_budget,
+            max_wire_bytes=budget,
         )
         if opening_cut is not None:
             opening_cut.attempted = True
@@ -5689,6 +5717,7 @@ class DesktopSessionBridge:
             opening_cut.signature = result.source_signature
             opening_cut.archive_generation = result.archive_generation
         answer: dict[str, Any] = {
+            **origin,
             "entries": result.entries,
             "has_more": result.has_more,
             "cursor_missing": result.cursor_missing,
@@ -6029,7 +6058,7 @@ class DesktopSessionBridge:
                     **inline_ui_opt_in(inline_ui),
                 )
                 return {**page, "runs": [], "runs_state": "unsupported", "head_cut": False}
-            return await self._open_frame_history(
+            frame = await self._open_frame_history(
                 before_id=before_id,
                 through_id=through_id,
                 around_id=around_id,
@@ -6062,6 +6091,7 @@ class DesktopSessionBridge:
                     else time.monotonic() + OPEN_FRAME_SNAPSHOT_BUDGET_S
                 ),
             )
+            return {**frame, **await self._fork_metadata()}
         if self.remote_row is not None:
             if around_id is not None:
                 # V1 CANNOT ANCHOR A PEER'S WINDOW (design §D4; the exact remote
@@ -6090,6 +6120,7 @@ class DesktopSessionBridge:
                 **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
                 peer_journal_source=peer_journal_source,
             )
+        origin = await self._fork_metadata()
         try:
             page = await load_transcript_page(
                 self.root / "sessions" / self.session_id,
@@ -6103,6 +6134,7 @@ class DesktopSessionBridge:
             )
         except FileNotFoundError:
             return {
+                **origin,
                 "entries": [],
                 "has_more": False,
                 "cursor_missing": bool(before_id or through_id or around_id),
@@ -6119,6 +6151,7 @@ class DesktopSessionBridge:
             _bounded_page, page.entries, self.session_id, around_id
         )
         answer = {
+            **origin,
             # EVERY ROW HERE IS A JOURNAL ENTRY, so its ``ts`` is the entry time by
             # construction — the ``entry`` value of the closed vocabulary, and the
             # reason a LOCAL page needs no negotiation to be honest. Stamped here
@@ -9450,6 +9483,12 @@ class PeerSessionUnreachable(Exception):
         self.row = row
 
 
+class PeerSessionOwnerChanged(Exception):
+    """A resident remote bridge is not bound to the newly resolved placement."""
+
+    code = "session_owner_changed"
+
+
 class PeerAttachmentUnavailable(Exception):
     """A row references an attachment that lives on the PEER's disk.
 
@@ -9603,7 +9642,9 @@ async def peer_blob(
     )
 
 
-def peer_row(root: Path, session_id: str, *, owner: str = "") -> SessionRow:
+def peer_row(
+    root: Path, session_id: str, *, owner: str = "", silence_owner: str = ""
+) -> SessionRow:
     """The owner's row for a peer session whose bytes are NOT on this device. Blocking.
 
     Called only after :func:`local_peer_blob` missed: the row is what a PULL needs,
@@ -9611,18 +9652,18 @@ def peer_row(root: Path, session_id: str, *, owner: str = "") -> SessionRow:
     holds the id (the ordinary 404). When the read missed and a device stayed
     SILENT, the owner may simply be asleep — its sessions drop out of the listing —
     so the answer is the retryable 504, never a "not found" this device cannot
-    support (#3872 Q3-1/Q3-2). ``owner`` (the Library's indexed origin device)
-    narrows that silence to the device that holds it: an owner that answered
-    without the session no longer has it.
+    support (#3872 Q3-1/Q3-2). An indexed asset occurrence can bind ``owner``:
+    a different holder of the same id is not that asset's origin. An ID-only
+    caller's last-seen index entry can narrow the silence, not pick a holder.
     """
     from local_operator.resume import UNNAMED_DEVICE
     from local_operator.session.remote_open import remote_row_and_silence
 
-    row, silent = remote_row_and_silence(session_id, root)
+    row, silent = remote_row_and_silence(session_id, root, owner_device=owner)
     if row is not None:
         return row
-    if owner:
-        silent = tuple(peer for peer in silent if peer.device_id == owner)
+    if silence_owner:
+        silent = tuple(peer for peer in silent if peer.device_id == silence_owner)
     if not silent:
         raise KeyError("Unknown session")
     names = dict.fromkeys(peer.name or UNNAMED_DEVICE for peer in silent)
@@ -9675,7 +9716,7 @@ async def local_peer_blob(
         blob = await asyncio.to_thread(remote_cache.lookup, root, replicas, digest)
         if blob is not None:
             return blob, None
-    row = await asyncio.to_thread(peer_row, root, session_id, owner=known)
+    row = await asyncio.to_thread(peer_row, root, session_id, owner=owner, silence_owner=known)
     return await peer_blob(root, session_id, row, digest, member_id=member_id), row
 
 
@@ -9714,9 +9755,7 @@ async def _fetch_peer(
 def _open_blob(blob: Any) -> PeerAttachmentFile:
     from local_operator.remote_files import cache as remote_cache
 
-    handle = open(blob.path, "rb")  # noqa: SIM115 — the response body closes it
-    if blob.source == "cache":
-        remote_cache.touch(blob.path)
+    handle = remote_cache.open_blob(blob)
     return PeerAttachmentFile(handle=handle, mime_type=blob.mime)
 
 
@@ -12735,7 +12774,7 @@ class DesktopSessions:
         else:
             self._handouts.pop(session_id, None)
 
-    def _evictable(self, bridge: DesktopSessionBridge) -> bool:
+    def _evictable(self, bridge: DesktopSessionBridge, *, own_handout: int = 0) -> bool:
         """Whether eviction may take ``bridge`` — asked with the pool lock held.
 
         ``users == 0`` alone is not enough once the slow halves run outside the
@@ -12743,7 +12782,8 @@ class DesktopSessions:
         ``users == 0``, and evicting it hands the next request for that session a
         SECOND bridge, since the pool no longer holds the first one. The handout
         count is that window, and asking here keeps the reservation explicit
-        instead of leaving it implied by lock ownership.
+        instead of leaving it implied by lock ownership. An admission replacing
+        its own obsolete binding may discount only its own handout.
 
         A DWELLING BRIDGE IS NOT EVICTABLE, and without that term the dwell leaks
         in the shape ``_handouts`` exists to prevent: such a bridge has
@@ -12754,7 +12794,9 @@ class DesktopSessions:
         deliberately, and taking it ends its dwell rather than leaking it.
         """
         return (
-            bridge.users == 0 and not bridge.dwelling and not self._handouts.get(bridge.session_id)
+            bridge.users == 0
+            and not bridge.dwelling
+            and self._handouts.get(bridge.session_id, 0) == own_handout
         )
 
     def _evict_one(self) -> DesktopSessionBridge | None:
@@ -12845,8 +12887,8 @@ class DesktopSessions:
         session's own durability asks for (a conversation moved home
         has a directory HERE, and the peer cache can still hold a
         listing for it for one TTL). ``remote_row_for`` is
-        cache-first, so the row the sidebar's poll already read is a
-        tuple scan, and a miss pays ONE cached projection read —
+        cache-first, so a fresh row the sidebar's poll already read is a
+        tuple scan. Expiry or a miss pays ONE bounded projection read —
         which is the read the route in front of this method used to
         make on EVERY snapshot call, including the local ones. On a
         machine in no network it answers ``None`` without opening a
@@ -13395,6 +13437,12 @@ class DesktopSessions:
                     # is a cache of the same door, so without this a refusal would be
                     # one a client could walk past by never having gone cold.
                     self.assert_admitting()
+                    if bridge.remote_row is not None:
+                        # This is a new ID-only admission, not a continuation
+                        # of the stream already bound to the resident bridge.
+                        flight = self._locate_flight(
+                            session_id, functools.partial(self._locate, session_id)
+                        )
                 elif draft is not None:
                     # THE DRAFT'S OWN BUILD, under the pool lock and with no I/O
                     # at all: mint writes no directory, and once the engage has
@@ -13458,7 +13506,26 @@ class DesktopSessions:
                 # answer true. A FOLLOWER therefore stops here: no second lookup,
                 # no second confirmation read, no lock at all. Sharing the flight
                 # is what buys that; sharing the lock never could.
+                resident = bridge
                 bridge = self.bridges.get(session_id)
+                if resident is not None:
+                    if bridge is not resident:
+                        raise KeyError("Unknown session")  # Explicitly forgotten while resolving.
+                    assert resident.remote_row is not None
+                    row = located.remote_row
+                    if row is None or row.owner_device != resident.remote_row.owner_device:
+                        # A unique new placement is not evidence of two holders,
+                        # nor permission to return the previous owner's bridge.
+                        # Retire an idle binding for the next retry only; active
+                        # users, other handouts and reconnect grace are untouched.
+                        async with self.lock:
+                            if (
+                                self.bridges.get(session_id) is resident
+                                and self._evictable(resident, own_handout=1)
+                                and not resident._within_stream_grace()
+                            ):
+                                evicted = self.bridges.pop(session_id)
+                        raise PeerSessionOwnerChanged
                 if bridge is None:
                     # Reconstructed from the durable evidence BEFORE the bridge can
                     # be handed out, so the doubt survives the eviction and restart

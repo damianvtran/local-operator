@@ -118,6 +118,9 @@ HOLD_IGNORED_UNREADABLE = "ignored-unreadable"
 HOLD_CHANGES = "changes"
 #: Plain Git refuses a checkout with tracked deletions, regardless of consent.
 HOLD_TRACKED_DELETIONS = "tracked-deletions"
+#: A confirmed live process held its cwd inside an otherwise-eligible worktree
+#: (not ``busy=unknown``, not an open PR, not a running owning session).
+HOLD_BUSY = "busy"
 
 
 @dataclass
@@ -2377,9 +2380,13 @@ def _next_env_untracked_on_disk(real: str, witness: _NextEnvWitness, names: set[
     # The folded key also covers names absent on this filesystem, but cannot
     # model every filesystem's equivalence. Test raw, deduplicated basenames
     # against the witnessed inode without following links or leaving the root.
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    directory = getattr(os, "O_DIRECTORY", 0)
+    if not nofollow or not directory:
+        return False
     root_stamp, candidate = witness
     try:
-        fd = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fd = os.open(real, os.O_RDONLY | directory | nofollow)
         try:
             if _remnant_stamp(os.fstat(fd)) != root_stamp:
                 return False
@@ -3073,6 +3080,7 @@ def _rank_target(
         # unknown ranks HIGH with that state named (the one fact the agent can
         # act on); not-linked takes the ordinary ranking below.
         from local_operator.guardrails.provenance import (
+            busy_detail,
             plain_cleanup_ignored_inventory,
             state_phrase,
             worktree_activity,
@@ -3116,7 +3124,11 @@ def _rank_target(
         )
         # Never a bare "busy" (operator directive 2026-11-14): the reason names
         # each holder (pid, command, session) or why the inventory failed.
-        state_text = state_phrase(path, state, session_id, hidden_blocks=target.forced)
+        if state == "busy":
+            state_text, transient_busy = busy_detail(path, session_id, hidden_blocks=target.forced)
+        else:
+            transient_busy = False
+            state_text = state_phrase(path, state, session_id, hidden_blocks=target.forced)
         if state != "not-linked":
             # Clean is not idle (operator incident 2026-11-09: a clean worktree
             # whose branch had an OPEN PR under QA was removed, deleting 34
@@ -3184,6 +3196,7 @@ def _rank_target(
                             # allowance and found it clean (no change, lock,
                             # live cwd or nested repo), so its state stands.
                             state = finished.state
+                            transient_busy = False
                             state_text = state_phrase(
                                 path, state, session_id, hidden_blocks=target.forced
                             )
@@ -3218,9 +3231,15 @@ def _rank_target(
                                 hidden_blocks=target.forced,
                                 ignored_payload_verified=True,
                             )
-                            state_text = state_phrase(
-                                path, state, session_id, hidden_blocks=target.forced
-                            )
+                            if state == "busy":
+                                state_text, transient_busy = busy_detail(
+                                    path, session_id, hidden_blocks=target.forced
+                                )
+                            else:
+                                transient_busy = False
+                                state_text = state_phrase(
+                                    path, state, session_id, hidden_blocks=target.forced
+                                )
                 if inventory is None:
                     return RankedTarget(
                         target,
@@ -3256,6 +3275,24 @@ def _rank_target(
                 # A sibling's tree never gets #3816's unknown-PR waiver: that
                 # waiver rests on the caller having made the tree itself.
                 own_idle = own_idle and activity.pr_state == "none"
+            if (
+                state == "busy"
+                and transient_busy
+                and not notes
+                and not _finished_route_barred(path, prot)
+                and (idle or (own is not None and relation != "kin" and own_idle))
+            ):
+                # Deterministically hold an otherwise-eligible compound
+                # ``git worktree remove`` while a confirmed live process holds
+                # a cwd inside (no open PR, no running owner, no unreadable
+                # inventory/hidden pid) without spending a judge call.
+                return RankedTarget(
+                    target,
+                    Risk.HIGH,
+                    f"a git repository root; linked worktree state: {state_text}; {facts}",
+                    cleanup_hold=True,
+                    hold_conditions=(HOLD_BUSY,),
+                )
             if own is not None and own_idle and state == "clean":
                 # Nothing uncommitted, nobody else in it, no open PR: the
                 # creator removing it loses nothing, ``--force`` or not.
@@ -4249,15 +4286,59 @@ def _exact_plain_cleanup(
             hold_conditions=(HOLD_IGNORED_UNVERIFIED,),
         )
     review = state.startswith("dirty") or state == "unverified local payload"
+    hold_conditions: tuple[str, ...] = ()
     if state == "busy":
-        state = prov.state_phrase(path, state, session_id)
+        if activity is not None and activity.owners_running:
+            # ``registered_plain_worktree`` returns ``"busy"`` for running
+            # owners even when no cwd sits inside; keep this hold FINAL and
+            # avoid claiming "the holder exited before it could be named".
+            phrase, _ = prov.busy_detail(path, session_id)
+            state = (
+                "another session still holds it"
+                if phrase == "busy: the holder exited before it could be named"
+                else phrase
+            )
+        else:
+            phrase, transient_busy = prov.busy_detail(path, session_id)
+            state = phrase
+            if transient_busy:
+                hold_conditions = (HOLD_BUSY,)
     changes = f"; {_changes_phrase(path)}" if state == "dirty" and ownership is not None else ""
     return RankedTarget(
         target,
         Risk.HIGH,
         f"{owner_note}linked worktree state: {state}{changes}{detail}",
         cleanup_hold=not review,
+        hold_conditions=hold_conditions,
     )
+
+
+#: Appended to the dirty ``--force`` hold when no ledger row records the tree.
+UNRECORDED_ADD_HINT = (
+    " No `git worktree add` by this session is on record for this tree (was it run by "
+    "a script, `make` or another program?). Plain `git -C <repo> worktree remove "
+    "<exact path>` is checked separately; write future `git worktree add <path>` calls "
+    "in your own command text."
+)
+
+
+def _unrecorded_add_hint(path: str) -> str:
+    """The dirty ``--force`` hold's hint when nothing records this tree's creation.
+
+    WHY (2026-12-16, guard 0.126.5): a ``git worktree add`` run by a child
+    process (a script, a ``make`` target) is never recorded (one written in
+    the call text is, even after ``cd x &&`` or in ``bash -c``), and the architect
+    ruled out attributing it later: nothing tells this session's registration
+    from a concurrent peer's. So the agent cannot learn why its "own" tree is
+    held; say so, and point at the literal-call rule (guardrails guide).
+    Display only: it changes no rank or hold. Any row at this exact path, by
+    anyone, suppresses it; an unreadable ledger reads as no row (a hint only).
+    """
+    from local_operator.guardrails import provenance as prov
+
+    if prov.worktree_creators(path, strict=False) or prov.recorded_creators(path):
+        return ""
+    return UNRECORDED_ADD_HINT
 
 
 def _exact_linked_cleanup(
@@ -4322,21 +4403,6 @@ def _exact_linked_cleanup(
             target, Risk.HIGH, f"linked worktree state: {reason}", cleanup_hold=True
         )
 
-    if state == "not-linked":
-        return hold(
-            "not a registered linked checkout; verify the exact path and Git registration. "
-            "This route excludes unregistered residue: it cannot verify durable prior "
-            "registration, a reachable preserved commit, and preservation of current work"
-        )
-    if state == "busy":
-        return hold(prov.state_phrase(path, state, session_id, hidden_blocks=True))
-    if state == "locked":
-        return hold("locked; have the holder finish and unlock it")
-    if state == "Git operation pending":
-        return hold("a Git operation is pending; preserve or finish it before cleanup")
-    if state not in ("clean", "deletions-only", "dirty"):
-        return hold("could not verify the checkout; inspect the exact path and Git registration")
-
     def check_open(activity: WorktreeActivity) -> RankedTarget | None:
         if activity.pr_state == "open":
             return RankedTarget(
@@ -4345,6 +4411,35 @@ def _exact_linked_cleanup(
                 f"branch {activity.branch} has open {activity.pr_ref}; finish it first",
             )
         return None
+
+    if state == "not-linked":
+        return hold(
+            "not a registered linked checkout; verify the exact path and Git registration. "
+            "This route excludes unregistered residue: it cannot verify durable prior "
+            "registration, a reachable preserved commit, and preservation of current work"
+        )
+    if state == "busy":
+        # Check open-PR (CRITICAL) and running owning sessions (FINAL) before
+        # emitting a transient busy hold so neither can ever be downgraded.
+        activity = prov.worktree_activity(path, session_id)
+        if opened := check_open(activity):
+            return opened
+        if activity.owners_running:
+            return hold("another session still holds it; wait for that session to finish")
+        phrase, transient_busy = prov.busy_detail(path, session_id, hidden_blocks=True)
+        return RankedTarget(
+            target,
+            Risk.HIGH,
+            f"linked worktree state: {phrase}",
+            cleanup_hold=True,
+            hold_conditions=(HOLD_BUSY,) if transient_busy else (),
+        )
+    if state == "locked":
+        return hold("locked; have the holder finish and unlock it")
+    if state == "Git operation pending":
+        return hold("a Git operation is pending; preserve or finish it before cleanup")
+    if state not in ("clean", "deletions-only", "dirty"):
+        return hold("could not verify the checkout; inspect the exact path and Git registration")
 
     activity = prov.worktree_activity(path, session_id)
     if opened := check_open(activity):
@@ -4358,7 +4453,7 @@ def _exact_linked_cleanup(
             return merged
         return hold(
             "preservation check failed; stash or commit changes and preserve unverified "
-            "files separately, including ignored output"
+            "files separately, including ignored output" + _unrecorded_add_hint(path)
         )
     if identity is None or (delegated is not None and identity.ref is not None):
         return hold("checkout, Git registration, branch, HEAD or origin could not be verified")

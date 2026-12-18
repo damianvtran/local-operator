@@ -3608,6 +3608,7 @@ def check_point(
     boundary: str,
     transport_factory: Callable[[], GuardTransport | None] | None = None,
     key_store: Any = None,
+    admit: Callable[[], bool] | None = None,
 ) -> list[OfferOutcome]:
     """One admission point (sign-in, daemon start, the 6 h tick). Never raises.
 
@@ -3649,6 +3650,8 @@ def check_point(
             install_id = host.install_id()
         outcomes: list[OfferOutcome] = []
         for tenant_id, _name in tenants:
+            if admit is not None and not admit():
+                return outcomes
             try:
                 answer = _call_guard_status(
                     transport,
@@ -3661,6 +3664,10 @@ def check_point(
                     "guard status read failed (%s, %s)", boundary, getattr(exc, "code", "")
                 )
                 continue
+            # A desktop login can move while GET is in flight. Discard the
+            # whole answer before even an epoch observation can touch disk.
+            if admit is not None and not admit():
+                return outcomes
             if not isinstance(answer, Mapping):
                 continue
             # G6 runtime namespace_epoch observation: read from GET /v1/guard/status
@@ -3684,6 +3691,8 @@ def check_point(
                 continue
             if offer.tenant != tenant_id:
                 continue
+            if admit is not None and not admit():
+                return outcomes
             if has_epoch:
                 outcomes.append(host._offer_for_namespace(admission, offer))
             else:

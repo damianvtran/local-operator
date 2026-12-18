@@ -5883,6 +5883,46 @@ async def test_wake_create_requires_timing(tmp_path) -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_cold_refusals_do_not_import_the_build_watcher(tmp_path) -> None:
+    # Collection already imports the runtime. A host without a reaper must
+    # reject the very first call even if the old install is no longer readable.
+    script = r"""
+import asyncio, sys
+from local_operator.harness.types import FAULT_KEY, ToolContext
+from local_operator.tools.registry import create_tools
+
+ctx = ToolContext(cwd=sys.argv[1], session_id="dead00000002", subagent_launcher=lambda: None)
+tools = {t.name: t for t in create_tools(ctx)}
+assert "local_operator.buildwatch" not in sys.modules
+opened = []
+
+def deny_watcher(event, args):
+    if event == "open" and "buildwatch." in str(args[0]):
+        opened.append(args[0])
+        raise FileNotFoundError(args[0])
+
+async def check():
+    sys.addaudithook(deny_watcher)
+    calls = [("sessions", dict(op="peek", session="example")), ("glob", dict(pattern="x"))]
+    for name, args in calls:
+        result = await tools[name].execute("t", dict(args, badfield=True), None, None, ctx)
+        assert result.is_error and result.details[FAULT_KEY] == "invalid_arguments", result
+        print(result.text)
+    assert not opened and "local_operator.buildwatch" not in sys.modules, opened
+
+asyncio.run(check())
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == (
+        f"`badfield` is not a sessions parameter. {builtin._sessions_accepted_clause('peek')} "
+        "Call op='help' for the full per-op reference.\n"
+        "invalid arguments:\n- badfield: Extra inputs are not permitted\n"
+    )
+
+
 @pytest.mark.asyncio
 async def test_pydantic_validation_errors_are_clean(tools, context) -> None:
     # RT-29: every tool returns 'invalid arguments:' lines, never a traceback.

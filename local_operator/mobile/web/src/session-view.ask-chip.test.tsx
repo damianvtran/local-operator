@@ -7,7 +7,6 @@
 // provider, facts, door and jump — that no unit test holds together.
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { askOpenPolicy } from "./lib/ask-open-policy";
 import { SessionScreen } from "./screens/session-view";
 import type { PendingAsk, SessionProjection, TranscriptEntry } from "./types";
 
@@ -92,10 +91,8 @@ function assistant(text: string): TranscriptEntry {
 }
 
 beforeEach(() => {
-	askOpenPolicy.reset();
 	// The door is this test's subject; the open-by-default policy would open the
 	// sheet before the chip is pressed.
-	askOpenPolicy.setEnabled(false);
 	(getAsks as ReturnType<typeof vi.fn>).mockResolvedValue({
 		asks: [ask({ session_id: "s1" })],
 	});
@@ -106,8 +103,6 @@ afterEach(() => {
 	localStorage.clear();
 	vi.clearAllMocks();
 	slot = { projection: null, connected: true };
-	askOpenPolicy.setEnabled(true);
-	askOpenPolicy.reset();
 });
 
 describe("an ask-id chip on the session screen", () => {

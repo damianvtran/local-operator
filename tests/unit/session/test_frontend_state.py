@@ -1302,7 +1302,12 @@ def test_a_fork_restores_its_own_session_id_not_the_parents(tmp_path) -> None:
     """
     from local_operator.fork import fork_session
 
-    parent = _state(session_id="parent000001", checkpoint_id="cp-parent")
+    parent = _state(
+        session_id="parent000001",
+        checkpoint_id="cp-parent",
+        active_duration_s=57.5,
+        subagent_cost=0.75,
+    )
     parent_dir = tmp_path / "sessions" / "parent000001"
     parent_dir.mkdir(parents=True)
     row = {
@@ -1326,10 +1331,12 @@ def test_a_fork_restores_its_own_session_id_not_the_parents(tmp_path) -> None:
     )
     restored = FrontendStateStore.from_checkpoint(owner).state
     assert restored.session_id == fork_id
-    # Everything that is genuinely the conversation's carries over: spend,
-    # title, occupancy against the window it was measured on.
+    # The conversation and occupancy carry over, not the parent's receipts.
     assert restored.conversation_title == parent.conversation_title
-    assert restored.cumulative_parent_cost == parent.cumulative_parent_cost
+    assert restored.cumulative_parent_cost is None
+    assert restored.last_usage is None
+    assert restored.subagent_cost is None
+    assert restored.active_duration_s == 0
     assert restored.context_tokens == parent.context_tokens
     assert restored.context_window == parent.context_window
 

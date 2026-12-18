@@ -142,7 +142,13 @@ def resolve_base_url(
     if definition is None:
         raise ValueError(f"Unknown provider: {provider}")
     if provider not in LOCAL_PROVIDER_IDS:
-        return override or definition.base_url or ""
+        if override:
+            return override
+        if provider == "openrouter":
+            from local_operator.env import resolve_openrouter_api_base
+
+            return resolve_openrouter_api_base()
+        return definition.base_url or ""
     configured = provider_settings(provider, values).get("base_url")
     value = (
         override

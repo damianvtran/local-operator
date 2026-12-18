@@ -52,6 +52,7 @@ import json
 import logging
 import math
 import mimetypes
+import ntpath
 import os
 import re
 import shutil
@@ -169,7 +170,7 @@ from local_operator.imaging import (
 )
 from local_operator.interpreter import python_argv, session_python_argv
 from local_operator.media import ImageInfo, sniff_image_file
-from local_operator.paths import config_dir
+from local_operator.paths import CONFIG_DIR_ENV, config_dir
 from local_operator.procstate import (
     detached_popen_kwargs,
     is_windows,
@@ -671,8 +672,55 @@ NON_INTERACTIVE_ENV: dict[str, str] = {
 }
 
 
+_WINDOWS_LAUNCHER_SUFFIXES = frozenset({".exe", ".cmd", ".bat"})
+
+
+def _wsl_env_injection(env: Mapping[str, str], *, extra_keys: Iterable[str] = ()) -> dict[str, str]:
+    """``{"WSLENV": ...}`` so session and credential variables cross into WSL bash.
+
+    Windows environment variables do not automatically cross the Win32 -> WSL
+    boundary unless listed in ``WSLENV`` (``:``-delimited; ``/p`` translates a
+    Windows path to its WSL Linux path). Only variables actually present in
+    ``env`` are added so ``shell_env`` exclusions remain honoured, and any
+    existing ``WSLENV`` entries are preserved without duplicating a base name.
+    """
+    from local_operator.secrets.access import SESSION_ID_ENV
+
+    existing_raw = env.get("WSLENV", "")
+    entries = [part for part in existing_raw.split(":") if part]
+    seen = {part.partition("/")[0].upper() for part in entries}
+    changed = False
+
+    def _add(name: str, suffix: str = "") -> None:
+        nonlocal changed
+        if not name or "/" in name or ":" in name:
+            return
+        if name not in env:
+            return
+        key = name.upper()
+        if key in seen:
+            return
+        seen.add(key)
+        entries.append(f"{name}{suffix}")
+        changed = True
+
+    for path_var in (CONFIG_DIR_ENV, SCRATCHPAD_PATH_ENV):
+        _add(path_var, "/p")
+    for plain_var in (SESSION_ID_ENV, AGENT_SHELL_ENV, MAY_DELEGATE_ENV):
+        _add(plain_var)
+    for extra_key in extra_keys:
+        _add(str(extra_key))
+
+    if not changed:
+        return {}
+    return {"WSLENV": ":".join(entries)}
+
+
 def own_launcher_path_injection(
-    shim_root: Path | str | None = None, parent_path: str | None = None
+    shim_root: Path | str | None = None,
+    parent_path: str | None = None,
+    *,
+    wsl_shell: bool = False,
 ) -> dict[str, str]:
     """``{"PATH": ...}`` with a ``lop``-ONLY shim directory prepended when ``lop`` is absent.
 
@@ -698,6 +746,14 @@ def own_launcher_path_injection(
     exists for. The shim directory holds ONE entry (a ``lop`` link to this
     build's own launcher) and nothing else.
 
+    When ``wsl_shell=True`` (Windows running legacy WSL ``bash.exe``), Linux
+    does not resolve extensionless ``lop`` to ``lop.exe`` even when ``lop.exe``
+    is already on Windows ``PATH``. In that mode this preserves any operator
+    ``lop.exe`` found on ``PATH`` (else falls back to ``sys.executable``'s
+    sibling ``lop.exe``) and stages an extensionless LF ``/bin/sh`` wrapper at
+    ``<shim_root>/bin/lop`` unless a non-Windows-extension ``lop`` or sibling
+    regular file ``lop`` is already reachable.
+
     ``shim_root`` is the session's scratchpad root, the session's own removable
     space and a directory that is guaranteed to exist by the time the bash tool
     builds a child env (``ensure_scratchpad_dir`` runs on the same path). With
@@ -706,18 +762,49 @@ def own_launcher_path_injection(
     ``lop`` unresolved — is the pre-fix behaviour rather than a new failure.
     """
     path = os.environ.get("PATH", "") if parent_path is None else parent_path
-    if shutil.which("lop", path=path) is not None:
+    if not wsl_shell:
+        if shutil.which("lop", path=path) is not None:
+            return {}
+        launcher = Path(sys.executable).parent / ("lop.exe" if os.name == "nt" else "lop")
+        if not launcher.exists() or shim_root is None:
+            return {}
+        shim = _launcher_shim_dir(Path(shim_root), launcher)
+        if shim is None:
+            return {}
+        return {"PATH": os.pathsep.join(part for part in (str(shim), path) if part)}
+
+    found = shutil.which("lop", path=path)
+    if found is None and os.name != "nt":
+        found = shutil.which("lop.exe", path=path)
+    shim_bin = (Path(shim_root) / "bin") if shim_root is not None else None
+    if found is not None:
+        ext = ntpath.splitext(found)[1].lower()
+        if ext not in _WINDOWS_LAUNCHER_SUFFIXES:
+            return {}
+        found_path = Path(found)
+        if shim_bin is not None and found_path.parent == shim_bin:
+            venv_launcher = Path(sys.executable).parent / "lop.exe"
+            launcher = venv_launcher if venv_launcher.exists() else found_path
+        else:
+            if found_path.exists() and (found_path.parent / "lop").is_file():
+                return {}
+            launcher = found_path
+    else:
+        launcher = Path(sys.executable).parent / "lop.exe"
+        if not launcher.exists():
+            return {}
+    if shim_root is None:
         return {}
-    launcher = Path(sys.executable).parent / ("lop.exe" if os.name == "nt" else "lop")
-    if not launcher.exists() or shim_root is None:
-        return {}
-    shim = _launcher_shim_dir(Path(shim_root), launcher)
+    shim = _launcher_shim_dir(Path(shim_root), launcher, posix_wrapper=True)
     if shim is None:
         return {}
+    existing_parts = [part for part in path.split(os.pathsep) if part]
+    if existing_parts and existing_parts[0] == str(shim):
+        return {"PATH": path}
     return {"PATH": os.pathsep.join(part for part in (str(shim), path) if part)}
 
 
-def _launcher_shim_dir(root: Path, launcher: Path) -> Path | None:
+def _launcher_shim_dir(root: Path, launcher: Path, *, posix_wrapper: bool = False) -> Path | None:
     """``root/bin`` holding only a ``lop`` entry for ``launcher``, or ``None``.
 
     Converges rather than creates-once: an entry already naming the desired
@@ -732,43 +819,113 @@ def _launcher_shim_dir(root: Path, launcher: Path) -> Path | None:
     way, and an existing copy is left alone (there is no generation layout there
     to drift from).
 
+    When ``posix_wrapper=True`` (Windows running legacy WSL ``bash.exe``), also
+    stages an extensionless LF ``/bin/sh`` wrapper at ``root/bin/lop`` that
+    invokes ``wslpath -u`` on the target launcher (falling back to
+    ``$(dirname "$0")/<launcher.name>``), comparing existing bytes first so
+    unchanged wrappers are not rewritten and changed targets are atomically
+    replaced.
+
     NEVER A DIRECTORY: ``root`` is the session's scratchpad, which lives under
     ``sessions/<id>/`` — the tree the session-deletion guard
     (``tests/unit/session/test_no_session_deletion.py``) protects. The only
-    entry this function replaces is the fixed name ``bin/<launcher-name>``, and it
-    is ``lstat``-ed first: a real directory there (not a symlink to one) makes
-    the shim give up, so a user's or another tool's directory is left
-    byte-for-byte alone and the call falls back to no injection. The staging
-    entry is a per-write name (:func:`local_operator.atomic_files.unique_temp`):
-    two bash calls of one process building the shim at once each stage their
-    own, ``symlink_to``/``copyfile`` cannot land on anything pre-existing at a
-    name nobody else picks, and the only thing ever removed is this call's own
-    staging entry after a failure.
+    entries this function replaces are the fixed names ``bin/<launcher-name>``
+    and (in ``posix_wrapper`` mode) ``bin/lop``, and each is ``lstat``-ed first:
+    a real directory there (not a symlink to one) makes the shim give up, so a
+    user's or another tool's directory is left byte-for-byte alone and the call
+    falls back to no injection. The staging entry is a per-write name
+    (:func:`local_operator.atomic_files.unique_temp`): two bash calls of one
+    process building the shim at once each stage their own,
+    ``symlink_to``/``copyfile``/``write_bytes`` cannot land on anything
+    pre-existing at a name nobody else picks, and the only thing ever removed
+    is this call's own staging entry after a failure.
     """
     bin_dir = root / "bin"
-    target = bin_dir / launcher.name
+    launcher_name = ntpath.basename(str(launcher)) if posix_wrapper else launcher.name
+    target = bin_dir / launcher_name
     desired = _stable_launcher(launcher)
     try:
         bin_dir.mkdir(parents=True, exist_ok=True)
-        if _is_real_directory(target):
-            return None
-        if target.is_symlink():
-            # ``exists()`` follows the link: a pruned generation reads as gone.
-            if os.readlink(target) == str(desired) and target.exists():
-                return bin_dir
-        elif target.is_file():
-            return bin_dir
-        staged = unique_temp(target, hidden=True)
-        try:
+        plans: list[tuple[Path, bytes | None]] = []
+        if not posix_wrapper:
+            plans.append((target, None))
+        else:
+            posix_target = bin_dir / "lop"
+            if _is_real_directory(posix_target):
+                return None
+            if launcher_name != "lop" and launcher.exists() and target != launcher:
+                if _is_real_directory(target):
+                    return None
+                plans.append((target, None))
+            escaped_desired = str(desired).replace("'", "'\\''")
+            desired_ext = ntpath.splitext(str(desired))[1].lower()
+            if desired_ext in {".cmd", ".bat"}:
+                # WSL binfmt_misc can only directly exec PE `.exe` binaries,
+                # never batch shims: delegate `.cmd`/`.bat` through `cmd.exe /c`
+                # using the original Windows path when `wslpath` confirms it,
+                # falling back to the staged sibling via `wslpath -w` (or the
+                # sibling path itself when `wslpath` is absent or returns empty).
+                wrapper_bytes = (
+                    "#!/bin/sh\n"
+                    "if command -v wslpath >/dev/null 2>&1; then\n"
+                    f"  target=\"$(wslpath -u '{escaped_desired}' 2>/dev/null || true)\"\n"
+                    '  if [ -n "$target" ]; then\n'
+                    f"    exec cmd.exe /c '{escaped_desired}' \"$@\"\n"
+                    "  fi\n"
+                    "fi\n"
+                    f'sibling="$(dirname "$0")/{launcher_name}"\n'
+                    'fallback=""\n'
+                    "if command -v wslpath >/dev/null 2>&1; then\n"
+                    '  fallback="$(wslpath -w "$sibling" 2>/dev/null || true)"\n'
+                    "fi\n"
+                    '[ -n "$fallback" ] || fallback="$sibling"\n'
+                    'exec cmd.exe /c "$fallback" "$@"\n'
+                ).encode("utf-8")
+            else:
+                wrapper_bytes = (
+                    "#!/bin/sh\n"
+                    "if command -v wslpath >/dev/null 2>&1; then\n"
+                    f"  target=\"$(wslpath -u '{escaped_desired}' 2>/dev/null || true)\"\n"
+                    '  if [ -n "$target" ]; then\n'
+                    '    exec "$target" "$@"\n'
+                    "  fi\n"
+                    "fi\n"
+                    f'exec "$(dirname "$0")/{launcher_name}" "$@"\n'
+                ).encode("utf-8")
+            plans.append((posix_target, wrapper_bytes))
+
+        for dest, payload in plans:
+            if _is_real_directory(dest):
+                return None
+            if payload is None:
+                if dest.is_symlink():
+                    # ``exists()`` follows the link: a pruned generation reads as gone.
+                    if os.readlink(dest) == str(desired) and dest.exists():
+                        continue
+                elif dest.is_file():
+                    continue
+            else:
+                if not dest.is_symlink() and dest.is_file():
+                    try:
+                        if dest.read_bytes() == payload:
+                            continue
+                    except OSError:
+                        pass
+            staged = unique_temp(dest, hidden=True)
             try:
-                staged.symlink_to(desired)
-            except OSError:
-                shutil.copyfile(launcher, staged)
-                staged.chmod(0o755)
-            os.replace(staged, target)
-        except BaseException:
-            discard_temp(staged)
-            raise
+                if payload is None:
+                    try:
+                        staged.symlink_to(desired)
+                    except OSError:
+                        shutil.copyfile(launcher, staged)
+                        staged.chmod(0o755)
+                else:
+                    staged.write_bytes(payload)
+                    staged.chmod(0o755)
+                os.replace(staged, dest)
+            except BaseException:
+                discard_temp(staged)
+                raise
         return bin_dir
     except OSError:
         logger.debug("could not build the lop shim directory under %s", root, exc_info=True)
@@ -2391,6 +2548,21 @@ def _rejection_is_environmental(exc: ValidationError) -> bool:
     return False
 
 
+def _unknown_parameter_hint() -> str:
+    # A newer install doesn't prove it accepts this particular argument. The
+    # current process still validates against the schema it loaded at boot.
+    # No reaper means no snapshot. A cold import here would do synchronous
+    # I/O and could fail outright if the running tree has been replaced.
+    upgrade = getattr(sys.modules.get("local_operator.buildwatch"), "session_upgrade", None)
+    if upgrade is None:
+        return ""
+    running, installed = upgrade
+    return (
+        f" This session is running {running} (installed {installed}). "
+        "It can refresh after this turn finishes, or you can start a new session."
+    )
+
+
 def _validation_error(tool_call_id: str, tool_name: str, exc: ValidationError) -> ToolResult:
     """One ``invalid arguments:`` line per field — no traceback. The model can
     correct its call from the message; the stack trace could not.
@@ -2409,11 +2581,14 @@ def _validation_error(tool_call_id: str, tool_name: str, exc: ValidationError) -
     Marking them would let a corrupt ``config.yml`` inflate a published
     accuracy figure — see ``_validate_effort_tier``, the case that proved it.
     """
+    errors = exc.errors()
     lines = [
         f"- {'.'.join(str(part) for part in err['loc']) or '<root>'}: {err['msg']}"
-        for err in exc.errors()
+        for err in errors
     ]
     body = "invalid arguments:\n" + "\n".join(lines)
+    if any(err["type"] == "extra_forbidden" and len(err["loc"]) == 1 for err in errors):
+        body += _unknown_parameter_hint()
     if _rejection_is_environmental(exc):
         return _error(tool_call_id, tool_name, body)
     return _invalid_arguments(tool_call_id, tool_name, body)
@@ -2697,14 +2872,112 @@ def _last_resort_shell() -> str:
     return BASH_SHELL_FALLBACK
 
 
+def _is_legacy_wsl_bash(path: str) -> bool:
+    """Whether ``path`` names Windows' legacy WSL ``bash.exe`` launcher.
+
+    Only True when ``is_windows()`` holds. Normalized with ``ntpath`` so
+    cross-platform tests monkeypatching ``procstate._PLATFORM = "win32"`` match
+    identically on macOS and Linux.
+
+    On Windows 11 with WSL installed, ``C:\\Windows\\System32\\bash.exe`` (plus
+    SysWOW64/Sysnative and the Store WindowsApps alias) sits ahead of Git for
+    Windows on ``PATH``. Passing ``-c <command>`` to that launcher
+    double-evaluates shell syntax (stripping ``$VAR``, ``$@``, and backticks).
+    Detecting it lets :func:`resolve_bash_shell` prefer a real Windows bash
+    first, and lets :func:`execute_bash` feed commands over stdin (``-s``) when
+    WSL ``bash.exe`` is still chosen.
+    """
+    if not is_windows():
+        return False
+    candidate = path.strip()
+    if not candidate:
+        return False
+    drive, tail = ntpath.splitdrive(candidate)
+    if not drive and "/" not in tail and "\\" not in tail:
+        resolved = shutil.which(candidate)
+        if not resolved:
+            return False
+        candidate = resolved
+    elif os.name == "nt" and not ntpath.isabs(candidate):
+        candidate = os.path.abspath(candidate)
+    norm = ntpath.normcase(ntpath.normpath(candidate))
+    if norm.startswith("\\\\?\\"):
+        norm = norm[4:]
+    if norm.endswith(r"\microsoft\windowsapps\bash.exe") or norm.endswith(
+        r"\microsoft\windowsapps\bash"
+    ):
+        return True
+    roots = [
+        root.strip()
+        for root in (
+            os.environ.get("SystemRoot"),
+            os.environ.get("SYSTEMROOT"),
+            os.environ.get("WINDIR"),
+            os.environ.get("windir"),
+            r"C:\Windows",
+        )
+        if root and root.strip()
+    ]
+    for root in roots:
+        for subdir in ("System32", "SysWOW64", "Sysnative"):
+            for exe in ("bash.exe", "bash"):
+                expected = ntpath.normcase(ntpath.normpath(ntpath.join(root, subdir, exe)))
+                if expected.startswith("\\\\?\\"):
+                    expected = expected[4:]
+                if norm == expected:
+                    return True
+    return False
+
+
+def _split_windows_path(raw_path: str) -> list[str]:
+    """Split ``PATH`` into cleaned directory entries on Windows and POSIX tests."""
+    stripped = raw_path.lstrip().lstrip('"')
+    looks_windows = (
+        os.name == "nt"
+        or ";" in raw_path
+        or "\\" in raw_path
+        or (len(stripped) >= 2 and stripped[1] == ":" and stripped[0].isalpha())
+    )
+    sep = ";" if looks_windows else os.pathsep
+    entries: list[str] = []
+    for raw_entry in raw_path.split(sep):
+        cleaned = raw_entry.strip().strip('"')
+        if cleaned:
+            entries.append(cleaned)
+    return entries
+
+
+def _non_wsl_bash_on_path() -> str | None:
+    """Scan ``PATH`` entries for a non-legacy-WSL ``bash`` on Windows."""
+    raw_path = os.environ.get("PATH", "")
+    for entry in _split_windows_path(raw_path):
+        for name in ("bash", "bash.exe"):
+            candidate = shutil.which(name, path=entry)
+            if candidate and not _is_legacy_wsl_bash(candidate):
+                return candidate
+        # On native Windows, shutil.which prepends os.curdir (`.`); if cwd is
+        # itself System32, every entry probe returns System32\bash.exe. Check
+        # the directory directly for bash.exe/.cmd/.bat as a safe backstop
+        # (never bare `bash`, so POSIX cross-platform tests with mocked `which`
+        # never pick up `/bin/bash`).
+        if os.path.isdir(entry):
+            for exe in ("bash.exe", "bash.cmd", "bash.bat"):
+                direct = os.path.join(entry, exe)
+                if os.path.isfile(direct) and not _is_legacy_wsl_bash(direct):
+                    return direct
+    return None
+
+
 def resolve_bash_shell(configured: str | None) -> str:
     """Pick the interpreter the ``bash`` tool spawns (#629).
 
-    Order: the ``bash.shell`` config value when set and non-blank; else the
-    first ``bash`` on PATH (Homebrew's bash 5 when installed, else
-    ``/bin/bash`` on macOS or ``/usr/bin/bash`` on Linux); else
-    :func:`_last_resort_shell` — ``/bin/sh`` on POSIX, and on Windows a Git for
-    Windows ``bash.exe`` that ``which`` could not see, falling back to
+    Order: the ``bash.shell`` config value when set and non-blank; else on POSIX
+    the first ``bash`` on PATH (Homebrew's bash 5 when installed, else
+    ``/bin/bash`` on macOS or ``/usr/bin/bash`` on Linux) falling back to
+    ``/bin/sh``. On Windows: the first non-legacy-WSL ``bash`` on PATH (scanning
+    past ``System32\\bash.exe`` if WSL sits first), then Git for Windows'
+    install directories (:func:`_windows_bash_on_disk`), then the legacy WSL
+    ``bash.exe`` on PATH if that is the only bash present, and finally
     ``/bin/sh`` as a SENTINEL the caller refuses on with an install hint.
 
     Deliberately NOT ``$SHELL``: the login shell is zsh on macOS, and zsh's
@@ -2719,9 +2992,20 @@ def resolve_bash_shell(configured: str | None) -> str:
     reach ``execve`` verbatim and fail every call.
     """
     stripped = (configured or "").strip()
-    chosen = (
-        os.path.expanduser(stripped) if stripped else shutil.which("bash") or _last_resort_shell()
-    )
+    if stripped:
+        chosen = os.path.expanduser(stripped)
+        logger.debug("bash tool interpreter: %s", chosen)
+        return chosen
+    if not is_windows():
+        chosen = shutil.which("bash") or _last_resort_shell()
+        logger.debug("bash tool interpreter: %s", chosen)
+        return chosen
+    first_on_path = shutil.which("bash")
+    if first_on_path and not _is_legacy_wsl_bash(first_on_path):
+        chosen = first_on_path
+    else:
+        non_wsl_on_path = _non_wsl_bash_on_path() if first_on_path else None
+        chosen = non_wsl_on_path or _windows_bash_on_disk() or first_on_path or BASH_SHELL_FALLBACK
     logger.debug("bash tool interpreter: %s", chosen)
     return chosen
 
@@ -3094,6 +3378,7 @@ def _release_heavy_lease_on_exit(
     process: Any,
     lease: heavy_lease.Lease | heavy_lease.InheritedLease | None,
     scope: _BashScope | None = None,
+    stops: list[str] | None = None,
 ) -> None:
     """Release ``lease`` when ``process`` exits, however the tool call ends.
 
@@ -3112,17 +3397,54 @@ def _release_heavy_lease_on_exit(
     still holding leftovers (``cmd &``) is not waited for: its watch keeps
     running and unloads the unit later. A long-lived heavy line holds no lease,
     but still gets the watcher so its scope's verdict is recorded.
+
+    ``stops`` is the call's live list of the tool's OWN stops (``timeout``,
+    ``abort``, ``memory-limit`` …, appended by ``execute_bash``'s ``_kill``).
+    When the tool stopped a scoped call, its whole scope was killed too
+    (:meth:`heavy_scope.BashScopeWatch.kill_all`), and the slot is released
+    only once that scope is empty (bounded by ``KILL_WAIT_S``; the row then
+    says ``teardown_proven=false``): before, the slot was freed the moment the
+    shell died while a ``heavy run`` payload in its own session ran on. The
+    first stop is written as ``killed=<reason>`` beside the exit, so a run the
+    tool killed never reads as an ordinary exit.
+
+    A stopped call with NO scope to kill (macOS, ``bash.heavy_jobs.scope=false``,
+    a failed probe or start) has only the shell's group killed, and a nested
+    ``heavy run`` payload in its own session runs on until that run's guardian
+    stops it. Its slot is then kept, lock and all, until no other process
+    holds the lock (:meth:`heavy_lease.Lease.wait_unshared`), bounded by the
+    guardian's own SIGTERM grace plus :data:`heavy_scope.KILL_WAIT_S`; past
+    that it is released with ``teardown_proven=false`` (PR #5071 S-1: the
+    next job got the slot beside the live payload for 10.0 s). A call that
+    ended on its own is released at once, as before: its shell waited for any
+    nested run, and only deliberate leftovers (a daemon) remain.
     """
 
     async def _watch() -> None:
-        extra: dict[str, Any] | None = None
+        extra: dict[str, Any] = {}
         try:
             await process.wait()
+            if stops and scope is not None and scope.watch is not None:
+                with contextlib.suppress(Exception):
+                    gone = await asyncio.to_thread(scope.watch.wait_gone, heavy_scope.KILL_WAIT_S)
+                    if not gone:
+                        extra["teardown_proven"] = False
+            elif stops and isinstance(lease, heavy_lease.Lease):
+                with contextlib.suppress(Exception):
+                    unshared = await asyncio.to_thread(
+                        lease.wait_unshared, heavy_scope.SIGNAL_GRACE_S + heavy_scope.KILL_WAIT_S
+                    )
+                    if not unshared:
+                        extra["teardown_proven"] = False
             if scope is not None:
                 with contextlib.suppress(Exception):
-                    extra = scope.audit(await scope.settled())
+                    extra = {**scope.audit(await scope.settled()), **extra}
         finally:
+            if stops:
+                extra["killed"] = stops[0]
             # returncode is None only if the wait itself was cancelled.
+            if getattr(process, "returncode", None) is None:
+                extra.setdefault("exit_unknown", "wait-cancelled")
             if lease is not None:
                 lease.release(exit_code=getattr(process, "returncode", None), extra=extra)
 
@@ -3230,6 +3552,23 @@ class _BashScope:
             self.notes.append(note)
         return self
 
+    def refused(self, reason: str) -> "_BashScope":
+        """This plan's scope could not be started, so the command was NOT run (R1)."""
+        self.contained, self.uncontained_reason = heavy_scope.CONTAINED_NOT_STARTED, reason
+        return self
+
+    def start_unconfirmed(self, reason: str) -> "_BashScope":
+        """Killed at the start timeout with no proof either way that the command began.
+
+        ``contained=start-unconfirmed``, the value ``heavy run`` records for the
+        same state (PR #5071 S5-4, review round 7 MINOR-2): ``uncontained``
+        would claim it ran outside a scope, ``not-started`` that it never ran,
+        and neither is known.
+        """
+        self.contained = heavy_scope.CONTAINED_START_UNCONFIRMED
+        self.uncontained_reason = reason
+        return self
+
     async def verdict(self) -> heavy_scope.Verdict | None:
         """The oom flag and figures once the shell has exited; None when no scope ran.
 
@@ -3271,6 +3610,11 @@ class _BashScope:
         if found is not None:
             row["scope_result"] = found.scope_result
             row["oom_kills"] = found.oom_kills
+            # An unknown count stays on the row as null with its reason
+            # (heavy_lease keeps the key), never dropped as if no OOM happened.
+            row["oom_kills_unknown"] = (
+                heavy_scope.OOM_UNKNOWN_COLLECTED if found.oom_kills is None else None
+            )
             row["peak_source"] = found.peak_source
             # ``heavy run``'s convention: a sampled figure is a lower bound,
             # recorded as such and never as the peak.
@@ -3281,6 +3625,15 @@ class _BashScope:
             row["ceiling_lifted"] = True if found.ceiling_lifted else None
         else:
             row["scope_result"] = self.start_result
+        # These calls release with no exit code (`exit: null`); say why, with
+        # the values ``heavy run`` writes for the same states (heavy_cli's
+        # EXIT_NOT_STARTED, heavy_scope._run_scoped's start-unconfirmed), not
+        # heavy_lease's generic ``not-reported`` (review round 7 MINOR-1/2).
+        if self.contained in (
+            heavy_scope.CONTAINED_NOT_STARTED,
+            heavy_scope.CONTAINED_START_UNCONFIRMED,
+        ):
+            row["exit_unknown"] = self.contained
         return row
 
     def details(self, found: heavy_scope.Verdict | None = None) -> dict[str, Any]:
@@ -3317,11 +3670,21 @@ class _BashScope:
         }
 
 
-def _scope_start_anomaly_note(reason: str) -> str:
-    """The ONE result line when a scope the probe promised did not start (S-4)."""
+def _scope_start_refusal(reason: str) -> str:
+    """The result when a scope the plan relied on could not be started (PR #5071 R1).
+
+    WHY fail closed: the probe said a scope was available, so running the command
+    uncontained now would be an UNEXPECTED fallback, and nothing reaches the
+    operator before it runs: ``execute_bash``'s ``on_update`` is suppressed
+    under some redaction contexts, and the final result arrives only after the
+    command. So the command is not run; the start is proven not to have run it
+    (no ``S`` line and EOF, or the trampoline's ``M``), so a retry is safe. A
+    host where the probe itself says no scope is possible keeps the normal,
+    disclosed uncontained path (``_plan_bash_scope``).
+    """
     return (
-        f"note: the kernel memory limit was not applied to this call ({reason}); "
-        "it ran under the sampled memory guard only."
+        f"heavy scope could not be started ({reason}), so the command was NOT run; "
+        "nothing ran, and it can be retried."
     )
 
 
@@ -3371,7 +3734,9 @@ async def _plan_bash_scope(
             "%s=require applies to `lop services heavy run`; a bash call degrades instead",
             heavy_scope.SCOPE_ENV,
         )
-    found = await asyncio.to_thread(heavy_scope.probe)
+    # revalidate: a systemd-run changed since the cached probe is probed again
+    # (PR #5071 S5-1), so the plan starts from the current binary's answer.
+    found = await asyncio.to_thread(lambda: heavy_scope.revalidate(heavy_scope.probe()))
     if found.nested:
         return None, _BashScope(contained=heavy_scope.OUTER_SCOPE)
     if not found.available:
@@ -5759,8 +6124,30 @@ async def execute_bash(
         # step and reading `FileNotFoundError: [WinError 2]` naming a Unix
         # path they never asked for. See WINDOWS_NO_BASH_MESSAGE.
         return _error(tool_call_id, "bash", WINDOWS_NO_BASH_MESSAGE)
+    # Legacy WSL `bash.exe` on Windows double-evaluates `-c <command>`,
+    # stripping `$VAR`, `$@`, and backticks, and does not resolve extensionless
+    # `lop` to `lop.exe` or propagate Windows env vars without `WSLENV`.
+    # Applied AFTER `shell_env.child_environment` (preserving the fail-closed
+    # policy read before `ConfigManager`) and honoring `applied.exclude`.
+    wsl_stdin_transport = is_windows() and _is_legacy_wsl_bash(shell)
+    if wsl_stdin_transport:
+        applied = env_policy if env_policy is not None else shell_env.load_policy()
+        excluded = getattr(applied, "exclude", frozenset())
+        if "PATH" not in excluded:
+            env.update(
+                own_launcher_path_injection(
+                    scratch_root, parent_path=env.get("PATH", ""), wsl_shell=True
+                )
+            )
+        if "WSLENV" not in excluded:
+            extra_keys: list[str] = []
+            if isinstance(extra, dict):
+                extra_keys.extend(str(name) for name in extra)
+            if github_env:
+                extra_keys.extend(str(name) for name in github_env)
+            env.update(_wsl_env_injection(env, extra_keys=extra_keys))
     cwd = _safe_cwd(context)
-    shell_argv = [shell, "-c", params.command]
+    shell_argv = [shell, "-s"] if wsl_stdin_transport else [shell, "-c", params.command]
     if confinement is not None:
         cwd_denial = confinement.cwd_denial(cwd)
         if cwd_denial is not None:
@@ -5831,6 +6218,8 @@ async def execute_bash(
         argv: Sequence[str], spawn_env: Mapping[str, str], report_fd: int | None = None
     ) -> asyncio.subprocess.Process:
         options = dict(spawn_options)
+        if wsl_stdin_transport:
+            options["stdin"] = asyncio.subprocess.PIPE
         if report_fd is not None:
             # The trampoline's report pipe: passed to the launcher only; the
             # trampoline marks it close-on-exec, so the shell never holds it.
@@ -5885,13 +6274,14 @@ async def execute_bash(
     ) -> tuple[asyncio.subprocess.Process | None, _BashScope, str | None]:
         """Start the command in its scope: ``(process, scope, None)`` once it runs there.
 
-        ``(None, scope, None)``: the scope never started and the command never
-        ran, so the caller spawns it exactly once, uncontained (the result then
-        carries the anomaly note: the probe had promised a scope, S-4).
         ``(None, scope, message)``: the call must END with ``message`` and run
         nothing more: it was aborted during the start (whether or not the
-        command had begun, M3, matching the unscoped abort), or the start timed
-        out and the drain then found the command HAD started (m3).
+        command had begun, M3, matching the unscoped abort), the start timed
+        out and the drain then found the command HAD started (m3) or could not
+        tell (unconfirmed), or the scope the plan relied on could not be
+        started at all (PR #5071 R1: refused, the command was NOT run, see
+        :func:`_scope_start_refusal`). The plan having committed to a scope, no
+        start failure here ever runs the command uncontained.
 
         ``systemd-run --scope`` execs the trampoline and then the command in the
         SAME process, so pid, pgid and sid are the ones an unscoped spawn has and
@@ -5908,15 +6298,40 @@ async def execute_bash(
         failure can be a name collision, and ``stop`` would end another unit.
         """
         unit = heavy_scope.bash_unit_name(heavy_slot.slot if heavy_slot is not None else None)
-        launcher = heavy_scope.system_binary("systemd-run")
         env_path = heavy_scope.system_binary("env")
-        if launcher is None or env_path is None:
-            # Removed between the plan and now: still never fall back to PATH.
-            missing = "systemd-run" if launcher is None else "env"
-            return None, plan.fell_back(f"{missing}-not-in-system-dirs"), None
+        if env_path is None:
+            # Removed between the plan and now: never fall back to PATH, and,
+            # the plan having committed to a scope, never run it uncontained
+            # either (R1): refuse, nothing ran.
+            reason = "env-not-in-system-dirs"
+            return None, plan.refused(reason), _scope_start_refusal(reason)
+        # The probe answer decides whether this systemd-run needs
+        # --expand-environment=no to keep argv literal. revalidate detects a
+        # launcher changed since the probe and re-probes (S5-1); a re-probe
+        # that fails (or carries no version) refuses, never a guessed flag.
+        found = await asyncio.to_thread(lambda: heavy_scope.revalidate(heavy_scope.probe()))
+        if not found.available or found.systemd_version is None:
+            reason = found.reason or heavy_scope.VERSION_UNKNOWN
+            return None, plan.refused(reason), _scope_start_refusal(reason)
+        # Launch the path the (re)validated probe recorded, not a fresh lookup:
+        # one resolved path from probe to launch; a stat change re-probes
+        # (S5-1, review round 7 S6-6). It does not pin the file executed
+        # (see heavy_scope.revalidate). A probe recording no launcher (a
+        # caller-supplied one) is resolved from the system dirs, never PATH.
+        launcher = heavy_scope.probed_launcher(found)
+        if launcher is None:
+            # Gone from the system dirs since the plan: refuse (R1), nothing ran.
+            reason = heavy_scope.LAUNCHER_NOT_IN_SYSTEM_DIRS
+            return None, plan.refused(reason), _scope_start_refusal(reason)
         payload = heavy_scope.restore_env_prefix(env, env_path)
         read_fd, write_fd = os.pipe()
-        argv = heavy_scope.scope_argv(unit, limits, write_fd, [*payload, *shell_argv])
+        argv = heavy_scope.scope_argv(
+            unit,
+            limits,
+            write_fd,
+            [*payload, *shell_argv],
+            systemd_version=found.systemd_version,
+        )
         argv[0] = launcher
         # A fixed description: systemd-run's default is the full command line,
         # which a failed unit would keep in `systemctl --user status` (and a
@@ -5930,7 +6345,7 @@ async def execute_bash(
                 raise  # the session directory, reported exactly as before
             logger.warning("heavy scope launcher failed to spawn: %s", exc)
             reason = heavy_scope.SCOPE_START_FAILED
-            return None, plan.fell_back(reason, _scope_start_anomaly_note(reason)), None
+            return None, plan.refused(reason), _scope_start_refusal(reason)
         finally:
             os.close(write_fd)
 
@@ -6000,17 +6415,47 @@ async def execute_bash(
             reason = heavy_scope.SCOPE_START_TIMEOUT
             logger.warning("heavy scope %s started only after the start timeout", unit)
             plan.fell_back(reason)
+            # R2 (review round 7 S6-1): the S line proves it STARTED, so side
+            # effects cannot be ruled out; never advise a blind "run it again".
             return (
                 None,
                 plan,
-                f"heavy scope start timed out ({reason}); the command had just started "
-                "and was stopped with it. Nothing else ran; run it again.",
+                f"heavy scope start timed out ({reason}); the command had started, so it "
+                "may have partially run. It was stopped and not run again: check for side "
+                "effects before retrying.",
             )
+        if started.unconfirmed:
+            # Timed out and killed, and the drain saw neither an S line nor
+            # EOF: whether the command began cannot be proven, so it is never
+            # spawned a second time (PR #5071 release condition 1).
+            await _reap_attempt()
+            await asyncio.to_thread(heavy_scope.stop_own_unit, unit)
+            reason = heavy_scope.SCOPE_START_UNCONFIRMED
+            logger.warning("heavy scope %s: start unconfirmed after the start timeout", unit)
+            plan.start_unconfirmed(reason)
+            # R2: no blanket "run it again". It may have partly run.
+            return (
+                None,
+                plan,
+                f"heavy scope start timed out ({reason}); the start could not be confirmed, "
+                "so the command may have partially run. It was stopped and not run again: "
+                "check for side effects before retrying.",
+            )
+        if started.mismatch is not None:
+            # The trampoline found itself outside the unit and did NOT exec
+            # (S5-2): proven not started. The plan committed to a scope, so
+            # refuse rather than run it uncontained (R1).
+            await _reap_attempt()
+            await asyncio.to_thread(heavy_scope.reset_failed, unit)
+            reason = heavy_scope.SCOPE_CGROUP_MISMATCH
+            logger.warning("heavy scope %s: trampoline ran in %r", unit, started.mismatch)
+            return None, plan.refused(reason), _scope_start_refusal(reason)
         if started.cgroup is not None and started.errno is None:
             if not started.cgroup.endswith("/" + unit):
-                # Running, but not in the scope asked for: nothing about that
-                # cgroup is ours. The command already runs, so never respawn.
-                return attempt, plan.fell_back("scope-cgroup-mismatch"), None
+                # An S line naming another cgroup: the trampoline never writes
+                # one (it reports M instead), so a launcher bypassed it and the
+                # command already runs. Never respawn; record the mismatch.
+                return attempt, plan.fell_back(heavy_scope.SCOPE_CGROUP_MISMATCH), None
             watch = heavy_scope.watch_bash_scope(
                 unit,
                 started.cgroup,
@@ -6021,7 +6466,8 @@ async def execute_bash(
             return attempt, plan.scoped(unit, watch), None
         # Not started (or the restore prefix failed to exec): the command never
         # ran. Reap the attempt, unload what systemd may have registered, and
-        # let the caller spawn it exactly once, uncontained.
+        # refuse (R1): the probe promised a scope, so an uncontained run now
+        # would be an unexpected fallback nothing disclosed before it ran.
         await _reap_attempt()
         complaint = b""
         if attempt.stderr is not None:
@@ -6042,7 +6488,7 @@ async def execute_bash(
             reason,
             complaint.decode("utf-8", errors="replace").strip(),
         )
-        return None, plan.fell_back(reason, _scope_start_anomaly_note(reason)), None
+        return None, plan.refused(reason), _scope_start_refusal(reason)
 
     # Filesystem clock, not monotonic or wall: compared with the mtime of a
     # lock git writes during this call (guardrails/interrupted_worktree_add.py).
@@ -6051,12 +6497,16 @@ async def execute_bash(
         scoped: asyncio.subprocess.Process | None = None
         if scope_limits is not None and bash_scope is not None:
             scoped, bash_scope, ended = await _spawn_scoped(scope_limits, bash_scope)
-            if ended is None and scoped is None and signal is not None and signal.aborted:
-                # Aborted just as a failed start fell back: nothing runs now.
-                ended = _scoped_start_abort_line()
+            refused = bash_scope.contained == heavy_scope.CONTAINED_NOT_STARTED
+            if scoped is None and (ended is None or refused) and signal is not None:
+                if signal.aborted:
+                    # Aborted just as a failed start was refused: nothing ran,
+                    # and the call ends as aborted, not with the refusal.
+                    ended = _scoped_start_abort_line()
             if ended is not None:
                 # The call ends here (see ``_spawn_scoped``): aborted during the
-                # start, or a late start that was stopped. Nothing else runs.
+                # start, a late or unconfirmed start that was stopped, or a
+                # scope that could not be started (refused). Nothing else runs.
                 if heavy_slot is not None:
                     heavy_slot.release(extra=bash_scope.audit(None))
                 aborted = signal is not None and signal.aborted
@@ -6163,8 +6613,11 @@ async def execute_bash(
     )
     if heavy_slot is not None:
         heavy_slot.note_pgid(spawned_pgid if spawned_pgid is not None else process.pid)
+    #: The tool's own stops of this call, in order (see _kill and the lease
+    #: watcher, which records the first as the release row's ``killed``).
+    tool_stops: list[str] = []
     if heavy_slot is not None or (bash_scope is not None and bash_scope.contained == "scope"):
-        _release_heavy_lease_on_exit(process, heavy_slot, bash_scope)
+        _release_heavy_lease_on_exit(process, heavy_slot, bash_scope, tool_stops)
     # A service already has owner-death EOF. Never give the numeric reaper a
     # second, potentially stale authority to act on a scope after it ends.
     if spawned_pgid is not None and service is None:
@@ -6224,6 +6677,11 @@ async def execute_bash(
         cancelled task (review round 1, m2). Idempotent: the normal tail runs the
         same steps, so calling this on the way to that tail would be harmless too.
         """
+        if stdin_task is not None and not stdin_task.done():
+            stdin_task.cancel()
+        if wsl_stdin_transport and process.stdin is not None:
+            with contextlib.suppress(Exception):
+                process.stdin.close()
         transport = getattr(process, "_transport", None)
         if transport is not None:
             with contextlib.suppress(Exception):
@@ -6329,10 +6787,35 @@ async def execute_bash(
                 sink.append(safe)
                 _mirror(safe)
 
+    async def _feed_stdin() -> None:
+        # Legacy WSL `bash.exe -s` reads the command literally from stdin,
+        # avoiding `-c`'s double shell evaluation. Runs concurrently alongside
+        # stdout/stderr readers so large commands cannot deadlock pipe buffers.
+        writer = process.stdin
+        if writer is None:
+            return
+        payload = (
+            params.command if params.command.endswith("\n") else f"{params.command}\n"
+        ).encode("utf-8")
+        try:
+            writer.write(payload)
+            await writer.drain()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            with contextlib.suppress(Exception):
+                writer.close()
+
     # Hold the tasks ourselves so the readers are never abandoned mid-run.
     stdout_task = asyncio.create_task(_pump(process.stdout, stdout_chunks))
     stderr_task = asyncio.create_task(_pump(process.stderr, stderr_chunks))
+    stdin_task: asyncio.Task[None] | None = (
+        asyncio.create_task(_feed_stdin()) if wsl_stdin_transport else None
+    )
     readers = (stdout_task, stderr_task)
+    stream_tasks: tuple[asyncio.Task[None], ...] = (
+        (*readers, stdin_task) if stdin_task is not None else readers
+    )
 
     # The one settle thread a stop path started (see _kill); the result tail
     # waits on it so its notice reaches the agent in this result.
@@ -6350,8 +6833,26 @@ async def execute_bash(
         # POSIX the call is exactly `killpg(getpgid(pid), SIGKILL)` as before.
         if service is not None:
             service.stop()
+            # Record the stop here too: the keeper branch returns before the
+            # record below, and a stop the lease watcher never sees frees the
+            # slot the moment the keeper dies, beside a payload that left its
+            # group (a nested `heavy run`'s: 8.9 s of overlap measured, PR
+            # #5071). The watcher only waits on the lock and writes `killed`;
+            # it signals nothing, so the keeper stays the one stop authority.
+            tool_stops.append(_tool_stop_reason())
             return
         terminate_process_tree(process.pid, force=True)
+        # Which stop this was, for the lease's release row: read from the
+        # flag each stop path sets BEFORE calling here. Recorded once per
+        # stop; the first is what ended the call.
+        tool_stops.append(_tool_stop_reason())
+        if bash_scope is not None and bash_scope.watch is not None and len(tool_stops) == 1:
+            # The group kill above misses anything that left the shell's
+            # process group (a `heavy run` payload runs in its own session):
+            # kill the call's whole scope as well, so nothing it started
+            # outlives the stop (the lease watcher waits for it to empty).
+            with contextlib.suppress(Exception):
+                bash_scope.watch.kill_all()
         # SIGKILL skips git's own cleanup of a `git worktree add` in flight,
         # stranding its "initializing" lock and a partial checkout. Do that
         # cleanup for this call's exact add targets once the group is gone, on
@@ -6363,6 +6864,20 @@ async def execute_bash(
                 settle_started[0] = interrupted_worktree_add.settle_in_background(
                     params.command, cwd=cwd, env=env, spawned_at=spawned_at, pgid=spawned_pgid
                 )
+
+    def _tool_stop_reason() -> str:
+        # Closure over the stop flags below (assigned before any _kill call).
+        if memory_exceeded:
+            return "memory-limit"
+        if pad_exceeded:
+            return "scratchpad-limit"
+        if query_exceeded:
+            return "query-budget"
+        if timed_out:
+            return "timeout"
+        if aborted:
+            return "abort"
+        return "stopped"
 
     def _emit_update() -> None:
         if on_update is None:
@@ -6651,14 +7166,14 @@ async def execute_bash(
                         await asyncio.wait_for(process.wait(), timeout=1.0)
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(
-                        asyncio.gather(stdout_task, stderr_task, return_exceptions=True),
+                        asyncio.gather(*stream_tasks, return_exceptions=True),
                         timeout=0.5,
                     )
-                for reader in readers:
-                    if not reader.done():
-                        reader.cancel()
-                if readers:
-                    await asyncio.gather(*readers, return_exceptions=True)
+                for task in stream_tasks:
+                    if not task.done():
+                        task.cancel()
+                if stream_tasks:
+                    await asyncio.gather(*stream_tasks, return_exceptions=True)
                 if not bg_wait.done():
                     bg_wait.cancel()
                     await asyncio.gather(bg_wait, return_exceptions=True)
@@ -6860,9 +7375,12 @@ async def execute_bash(
                 # No runner entry => no launch frame. EOF releases the idle
                 # keeper even if the cancelling task is itself interrupted.
                 service.close()
-            for reader in readers:
-                if not reader.done():
-                    reader.cancel()
+            for task in stream_tasks:
+                if not task.done():
+                    task.cancel()
+            if wsl_stdin_transport and process.stdin is not None:
+                with contextlib.suppress(Exception):
+                    process.stdin.close()
             if removal is not None:
                 removal.finish()
 
@@ -6889,6 +7407,12 @@ async def execute_bash(
                 _kill_unstarted()
             else:
                 _kill()
+                for task in stream_tasks:
+                    if not task.done():
+                        task.cancel()
+                if wsl_stdin_transport and process.stdin is not None:
+                    with contextlib.suppress(Exception):
+                        process.stdin.close()
             raise
         if removal is not None:
             removal.deferred = True
@@ -6934,8 +7458,12 @@ async def execute_bash(
             wait_task.cancel()
             if abort_waiter is not None and not abort_waiter.done():
                 abort_waiter.cancel()
-            for reader in readers:
-                reader.cancel()
+            for task in stream_tasks:
+                if not task.done():
+                    task.cancel()
+            if wsl_stdin_transport and process.stdin is not None:
+                with contextlib.suppress(Exception):
+                    process.stdin.close()
             return _error(
                 tool_call_id,
                 "bash",
@@ -6948,8 +7476,9 @@ async def execute_bash(
                 wait_task.cancel()
                 if abort_waiter is not None:
                     abort_waiter.cancel()
-                for reader in readers:
-                    reader.cancel()
+                for task in stream_tasks:
+                    if not task.done():
+                        task.cancel()
                 return _error(
                     tool_call_id,
                     "bash",
@@ -7072,11 +7601,21 @@ async def execute_bash(
             raise
         if signal is not None and signal.aborted:
             _kill()
+            if stdin_task is not None and not stdin_task.done():
+                stdin_task.cancel()
+            if wsl_stdin_transport and process.stdin is not None:
+                with contextlib.suppress(Exception):
+                    process.stdin.close()
             raise
         jobs = context.jobs if context is not None else None
         if jobs is None or not allow_bg:
             # No job manager or no ``jobs`` tool to observe a detached child: kill rather than leak.
             _kill()
+            if stdin_task is not None and not stdin_task.done():
+                stdin_task.cancel()
+            if wsl_stdin_transport and process.stdin is not None:
+                with contextlib.suppress(Exception):
+                    process.stdin.close()
             raise
         if pad_exceeded:
             # The same §10 rule for the pad watchdog: a pad-killed command must
@@ -7154,8 +7693,8 @@ async def execute_bash(
     # Bounded drain: the kill above EOFs both pipes; give the readers 250 ms
     # to consume what is already buffered so partial output survives.
     with contextlib.suppress(TimeoutError):
-        await asyncio.wait_for(asyncio.gather(*readers, return_exceptions=True), timeout=0.25)
-    for task in readers:
+        await asyncio.wait_for(asyncio.gather(*stream_tasks, return_exceptions=True), timeout=0.25)
+    for task in stream_tasks:
         if not task.done():
             task.cancel()
             with contextlib.suppress(BaseException):
@@ -9193,6 +9732,19 @@ async def execute_read(
     # ``read <file>`` — the regression guard those three keep working is exactly
     # what this ordering protects. Imported lazily to avoid a module cycle
     # (web_fetch.tool imports helpers from this module).
+    #
+    # Guarded against sessions whose active tool inventory omits ``web_fetch``
+    # (e.g. ``--tools read,edit,write,grep,glob``): refusing before importing or
+    # invoking ``run_fetch`` guarantees no network request and no host cache
+    # hit can bypass the declared tool boundary.
+    if target.lower().startswith(("http://", "https://")):
+        if context is not None and not getattr(context, "allow_web_fetch", True):
+            return _error(
+                tool_call_id,
+                "read",
+                "Cannot fetch HTTP(S) URL via read: web_fetch is not enabled in this "
+                "session's active tool inventory.",
+            )
     if target.startswith(("http://", "https://")):
         from local_operator.web_fetch.tool import run_fetch
 
@@ -19788,6 +20340,11 @@ class SessionsParams(BaseModel):
     )
     regex: bool = Field(default=False, description="peek: `query` is a regex.")
     digest: bool = Field(default=False, description="peek: compact fold, not steps.")
+    # A bounded search's continuation (#5064 review F3). One short clause: the
+    # schema is billed per request; the miss sentence names the exact value.
+    scan_before: str | None = Field(
+        default=None, description="peek: query's next_scan_before (search older)."
+    )
     # --- stop escalation (runtime memory-runaway incident, 2026-11-24) -------
     # The idle-only stop refused a runaway that was "working" (its wake turn
     # had been open since boot) while it drove the host into swap, and the
@@ -19818,7 +20375,9 @@ class SessionsParams(BaseModel):
 #: reading order. The per-field LEGIBILITY checks are deliberately typed
 #: (counts vs ids) and name their fields where each type's rule lives.
 _SESSIONS_PEEK_WINDOW_FIELDS = ("steps", "head", "before_id", "around_id")
-_SESSIONS_PEEK_FIELDS = frozenset(_SESSIONS_PEEK_WINDOW_FIELDS) | frozenset({"regex", "digest"})
+_SESSIONS_PEEK_FIELDS = frozenset(_SESSIONS_PEEK_WINDOW_FIELDS) | frozenset(
+    {"regex", "digest", "scan_before"}
+)
 
 #: What each op may carry. Keys outside the op's set are REFUSED rather than
 #: dropped: a ``name`` on ``stop`` or a ``query`` on ``spawn`` is a misspelled
@@ -20129,7 +20688,7 @@ _SESSIONS_OP_DOCS: dict[str, _SessionsOpDoc] = {
         refusals=(
             "one window at a time (`steps`/`head`/`before_id`/`around_id` are"
             " mutually exclusive); `digest` folds the newest rows alone; `regex`"
-            " needs `query`; with `peer`, a `regex` is length-capped and"
+            " needs `query`, and so does `scan_before`; with `peer`, a `regex` is length-capped and"
             " may not nest quantifiers (it runs on the owner).",
             # The step bound is DERIVED from ``comms.PEEK_MAX_STEPS`` by the
             # renderer (agent review round 1, M3) — a surface whose selling
@@ -21055,9 +21614,17 @@ def _sessions_candidates_text(target: _SessionsTarget) -> str:
 
 
 async def _session_row_for_id(
-    session_id: str, *, include_stored: bool, stored_limit: int | None = None
+    session_id: str,
+    *,
+    include_stored: bool,
+    stored_limit: int | None = None,
+    skipped: list[str] | None = None,
 ) -> dict[str, Any] | None:
     """One row out of the published listing, or ``None``.
+
+    ``skipped`` receives the stored ids the listing could not read (see
+    ``collect.session_rows``), so ``info`` can say a missing row was
+    UNREADABLE rather than claim it ranked past the window.
 
     ``info`` reuses ``session_rows`` rather than deriving a second row shape —
     the same reason the extraction exists at all (``info/collect.py``'s own
@@ -21067,7 +21634,11 @@ async def _session_row_for_id(
     from local_operator.info.collect import session_rows
 
     rows = await asyncio.to_thread(
-        session_rows, config_dir(), include_stored=include_stored, stored_limit=stored_limit
+        session_rows,
+        config_dir(),
+        include_stored=include_stored,
+        stored_limit=stored_limit,
+        skipped=skipped,
     )
     for row in rows:
         if row.get("session_id") == session_id:
@@ -21716,6 +22287,8 @@ async def _sessions_list(
     scope = "remote" if peer else params.scope
 
     local_rows: list[dict[str, Any]] = []
+    # Stored rows ``session_rows`` could not read; named in the result below.
+    skipped: list[str] = []
     if scope in ("all", "local"):
         stored_limit = params.limit if params.include_stored else None
         # ``config_dir()`` EXPLICITLY, not ``None``: the stored half of the listing
@@ -21727,6 +22300,7 @@ async def _sessions_list(
             config_dir(),
             include_stored=params.include_stored,
             stored_limit=stored_limit,
+            skipped=skipped,
         )
 
     remote_rows: list[dict[str, Any]] = []
@@ -21792,6 +22366,15 @@ async def _sessions_list(
     if next_pages:
         details["next_cursors"] = next_pages
     notes = page_notes + notes
+    if skipped:
+        # ONE BAD ROW COSTS ONLY ITSELF, and says so: a stored session whose own
+        # reads raised is left out of ``rows`` and NAMED here, in the text and
+        # in ``details`` (ids under ``skipped``), rather than the whole local
+        # half vanishing into "no sessions to list" as it once did.
+        from local_operator.info.collect import skipped_sessions_note
+
+        notes = notes + [skipped_sessions_note(skipped)]
+        details["skipped"] = list(skipped)
     if notes:
         details["notes"] = notes
     # The sidecar reads happen OFF the loop, the same pattern ``list query=``
@@ -21873,8 +22456,15 @@ async def _sessions_list_query(
     from local_operator.session import session_search
     from local_operator.session.runtime import registry
 
+    # Sessions the search could not read (one raising row): named in the
+    # result below instead of failing the whole query, as ``list`` does.
+    skipped: list[str] = []
     matches = await asyncio.to_thread(
-        session_search.search_store, config_dir(), params.query or "", limit=params.limit
+        session_search.search_store,
+        config_dir(),
+        params.query or "",
+        limit=params.limit,
+        skipped=skipped,
     )
     scanned = await asyncio.to_thread(registry.scan)
     live = {rec.session_id: (rec, state) for rec, state in scanned if state in ("live", "wedged")}
@@ -21980,6 +22570,12 @@ async def _sessions_list_query(
     }
     if team_attachment:
         details["team_attachment"] = team_attachment
+    if skipped:
+        # Same English, model-facing note and ``details`` key as ``list``.
+        from local_operator.info.collect import skipped_sessions_note
+
+        notes = notes + [skipped_sessions_note(skipped)]
+        details["skipped"] = list(skipped)
     if notes:
         details["notes"] = notes
     if not lines:
@@ -22069,6 +22665,7 @@ def _sessions_disk_only_body(
     extras: Mapping[str, Any],
     context: ToolContext | None = None,
     is_own: bool = False,
+    unreadable: bool = False,
 ) -> str:
     """The ``info`` text when no listing row describes the session.
 
@@ -22094,7 +22691,11 @@ def _sessions_disk_only_body(
     name = identifier_text(context, facts.name or "(unnamed)")
     directory = str(extras.get("session_dir") or "")
     resumable = True
-    if extras.get("sidebar_visibility") == "hidden":
+    if unreadable:
+        # The listing READ this row and could not build it (``skipped`` from
+        # ``session_rows``); "past the window" would be false for it.
+        why = "skipped by the listing because one of its files could not be read"
+    elif extras.get("sidebar_visibility") == "hidden":
         why = "hidden from every listing scan by its origin marker"
     else:
         from local_operator.session.archived import archived_ids
@@ -22416,10 +23017,12 @@ async def _sessions_info(
     # path returned above, so a peer's row — which can share an id, ids are
     # minted per device — never claims to be us.
     is_own = bool(context and context.session_id and target.session_id == context.session_id)
+    skipped: list[str] = []
     row = await _session_row_for_id(
         target.session_id,
         include_stored=stored,
         stored_limit=_SESSIONS_STORED_LOOKUP_LIMIT,
+        skipped=skipped,
     )
     # Identifier fields: the info body prints the session's title and id as
     # names the caller quotes back; marks are applied inside the body.
@@ -22446,7 +23049,12 @@ async def _sessions_info(
                     **extras,
                 }
                 text = await asyncio.to_thread(
-                    _sessions_disk_only_body, facts, extras, context, is_own
+                    _sessions_disk_only_body,
+                    facts,
+                    extras,
+                    context,
+                    is_own,
+                    target.session_id in skipped,
                 )
                 text, spill = spill_truncate(text, "sessions", context)
                 if spill:
@@ -23090,6 +23698,9 @@ def _sessions_peek_mesh_journal(
             # caller can tell "not found" from "older bytes not searched".
             if window.scan_start is not None and window.scan_end is not None:
                 details.update(scan_start=window.scan_start, scan_end=window.scan_end)
+            # The value to pass back as `scan_before` to search further back.
+            if window.next_scan_before:
+                details["next_scan_before"] = window.next_scan_before
         # A miss is this harness's own sentence about an empty window; any
         # step the owner returned is transcript content.
         peeked = bool(window.steps)
@@ -23213,6 +23824,8 @@ async def _sessions_peek(
                 details["scanned_bytes"] = payload.scanned_bytes
             if payload.match_id:
                 details["match_id"] = payload.match_id
+            if payload.next_scan_before:
+                details["next_scan_before"] = payload.next_scan_before
             if payload.miss:
                 text = payload.miss
             else:
@@ -23629,7 +24242,7 @@ def _mesh_peek_argv(peer: str, address: str, params: SessionsParams) -> list[str
     """
     argv = ["network", "sessions", "--json", "--peer", peer, "--peek", address]
     given = params.model_fields_set
-    for field in ("steps", "head", "before_id", "around_id", "query"):
+    for field in ("steps", "head", "before_id", "around_id", "query", "scan_before"):
         value = getattr(params, field)
         if field in given and value is not None:
             # ``--flag=value``, one token: a query that starts with ``-`` would
@@ -23847,11 +24460,20 @@ def _sessions_disk_facts(session_id: str) -> _SessionsDiskFacts:
     except OSError:
         return facts
     origin = session_origin(directory)
+    # The NAME read is the per-row read a listing guards (``recent_session_rows``
+    # ``skipped=``): a session whose name cannot be read must still be
+    # describable, so ``info`` answers with no name (and, when the listing
+    # skipped it, the "could not be read" wording) instead of raising.
+    try:
+        name = session_name(directory)
+    except Exception:  # noqa: BLE001 — an unreadable name is no name, not a failed info
+        logger.debug("sessions info: unreadable name for %s", session_id, exc_info=True)
+        name = ""
     return _SessionsDiskFacts(
         origin or None,
         "listed" if is_user_session(directory) else "hidden",
         workstream_opened_by(directory),
-        session_name(directory),
+        name,
     )
 
 
@@ -24603,6 +25225,7 @@ def _sessions_params_error(
         head = f"`{extras[0]}` is not a sessions parameter."
     else:
         head = "`" + "`, `".join(extras) + "` are not sessions parameters."
+    head += _unknown_parameter_hint()
     op = str(args.get("op") or "")
     if op in _SESSIONS_OP_FIELDS:
         guidance = f"{head} {_sessions_accepted_clause(op)} {_SESSIONS_HELP_POINTER}"

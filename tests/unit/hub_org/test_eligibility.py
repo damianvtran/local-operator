@@ -203,6 +203,43 @@ def test_same_account_keeps_enrol_bookkeeping(tmp_path: Path, monkeypatch) -> No
     assert _record(tmp_path)["seen"] == {"t-1": {"agent": ["x"]}}
 
 
+@pytest.mark.parametrize("case", ["contended", "timer", "permanent", "denied"])
+def test_windows_activation_lock(tmp_path: Path, monkeypatch, case: str) -> None:
+    import errno
+    import sys
+    from types import SimpleNamespace
+
+    # Simulate a holder outlasting the CRT's ten attempts. A permanent failure
+    # must never loop, and a timer is always a single non-blocking attempt.
+    calls, pauses = [], []
+
+    def locking(fd, mode, count):
+        calls.append((mode, count))
+        if case == "permanent":
+            assert len(calls) == 1
+            raise OSError(errno.EBADF, "bad descriptor")
+        if len(calls) <= 12:
+            raise OSError(errno.EACCES, "locked")
+
+    monkeypatch.setitem(
+        sys.modules, "msvcrt", SimpleNamespace(LK_NBLCK=2, LK_LOCK=1, locking=locking)
+    )
+    platform = SimpleNamespace(**{**vars(os), "name": "nt"})
+    if case == "denied":
+
+        def denied(*args):
+            raise OSError(errno.EACCES, "cannot open")
+
+        platform.open = denied
+    monkeypatch.setattr(el, "os", platform)
+    monkeypatch.setattr(el, "time", SimpleNamespace(sleep=pauses.append))
+    with el.refresh_lock(tmp_path, wait=case != "timer") as held:
+        assert held is (case == "contended")
+    attempts = {"contended": 13, "timer": 1, "permanent": 1, "denied": 0}
+    assert calls == [(2, 1)] * attempts[case]
+    assert pauses == ([1] * 12 if case == "contended" else [])
+
+
 def test_lock_loser_skips_refresh(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(el, "_fetch_memberships", lambda *_: pytest.fail("loser fetched"))
     with el.refresh_lock(tmp_path) as held:

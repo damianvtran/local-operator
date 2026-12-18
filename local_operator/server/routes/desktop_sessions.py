@@ -120,6 +120,7 @@ from local_operator.server.utils.desktop_sessions import (
     PeerAttachmentOutdated,
     PeerAttachmentRetryable,
     PeerAttachmentUnavailable,
+    PeerSessionOwnerChanged,
     PeerSessionUnreachable,
     PreEncodedFrame,
     SessionDeletionRefused,
@@ -161,6 +162,7 @@ from local_operator.session.condensed_reader import (
     SPAN_MIN_MAX_BYTES,
 )
 from local_operator.session.errors import (
+    ApprovalDetailReviewRequired,
     MoveIndeterminate,
     OperatorAuthorityRequired,
     SessionStoreUnavailable,
@@ -173,7 +175,10 @@ from local_operator.session.frontend_state import (
 from local_operator.session.goal import GOAL_CONTROL_RECEIPTS, goal_control_payload
 from local_operator.session.index_prewarm import start_session_warm
 from local_operator.session.inline_ui import inline_ui_opt_in
-from local_operator.session.remote_open import PeerSessionUnresolved
+from local_operator.session.remote_open import (
+    PeerSessionAmbiguous,
+    PeerSessionUnresolved,
+)
 from local_operator.session.row_clip import (
     ROW_RANGE_MAX_BYTES,
     RowRangeUnsatisfiable,
@@ -1458,6 +1463,9 @@ class Prompt(Input):
     # ``input_mode``/``input_path``) and the consequence is the same for all
     # of them.
     audio: list[Audio] = Field(default_factory=list, max_length=1)
+    # Opaque capabilities only. Kept off the model/attach frame, but part
+    # of a dictated send's retry identity just like the recording itself.
+    stt_receipt_ids: list[str] = Field(default_factory=list)
     mode: Literal["prompt", "steer"] = "prompt"
     # SILENT INPUT METADATA (see ``harness.types.Message.input_mode``): how the
     # user produced this send, and the route slot beside it. The enum is
@@ -1501,6 +1509,8 @@ class Prompt(Input):
         #   dump: it is part of the retry identity, like ``input_mode``.
         data = handler(self)
         if isinstance(data, dict):
+            if not data.get("stt_receipt_ids"):
+                data.pop("stt_receipt_ids", None)
             if data.get("delivery") is None:
                 data.pop("delivery", None)
             if data.get("inline_ui") is False:
@@ -2398,6 +2408,14 @@ async def _queue_or_refuse(
     }
 
 
+def peer_session_ambiguity(error: PeerSessionAmbiguous) -> HTTPException:
+    return HTTPException(
+        409,
+        _wd.desktop_refusal(error=str(error)).envelope(code=error.code)
+        | {"candidates": error.candidate_payload()},
+    )
+
+
 @asynccontextmanager
 async def errors(request: Request, copy: StoreRefusalCopy | None = None) -> AsyncIterator[None]:
     """The control plane's shared failure ladder.
@@ -2448,6 +2466,15 @@ async def errors(request: Request, copy: StoreRefusalCopy | None = None) -> Asyn
         # client that cannot see WHY would have to guess whether to re-probe.
         raise HTTPException(
             404, _wd.desktop_refusal(error=str(error)).envelope(code=error.code)
+        ) from None
+    except PeerSessionAmbiguous as error:
+        # The pool refused before attaching to any owner; this is neither a
+        # missing session nor a transport failure to retry on another device.
+        raise peer_session_ambiguity(error) from None
+    except PeerSessionOwnerChanged as error:
+        # The catalogue resolved a new placement, not simultaneous holders.
+        raise HTTPException(
+            409, _wd.desktop_refusal(error=error.code).envelope(code=error.code)
         ) from None
     except PeerSessionUnreachable as error:
         # A PEER HOLDS THIS CONVERSATION AND THIS DEVICE CANNOT REACH THAT DEVICE
@@ -5375,6 +5402,23 @@ async def supplement_document(session_id: str, digest: AttachmentDigest, request
     )
 
 
+async def _claim_stt(
+    request: Request, session_id: str, body: Prompt, *, replay: bool = False
+) -> None:
+    # Run only AFTER the local owner accepted the turn. The receipt store binds
+    # once; failed bookkeeping can never turn an accepted send into a refusal.
+    try:
+        await run_interactive(
+            request.app,
+            receipts(request).claim_stt,
+            session_id,
+            body.stt_receipt_ids,
+            replay=replay,
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning("could not bind desktop transcription receipt", exc_info=True)
+
+
 @router.post(
     "/v1/desktop/sessions/{session_id}/messages", response_model=CRUDResponse[MessageAdmission]
 )
@@ -5527,6 +5571,8 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                             **inline_ui_opt_in(inline_ui),
                         )
                         admitted = True
+                        if body.stt_receipt_ids and getattr(bridge, "remote_row", None) is None:
+                            await _claim_stt(request, session_id, body)
                         # Admission can bind a cold viewer while an event
                         # subscription is already open. Apply its still-live
                         # lease in the background so HTTP 200 never stalls up
@@ -5542,13 +5588,20 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                             "detail": detail,
                         }
 
-                    return reply(
-                        await receipts(request).run_prompt(
-                            session_id + ":" + body.request_id,
-                            body.model_dump(),
-                            admit,
-                        )
+                    result = await receipts(request).run_prompt(
+                        session_id + ":" + body.request_id,
+                        body.model_dump(),
+                        admit,
                     )
+                    # A cached admission (including a prior busy spool) skips
+                    # the callback. Repair only its unfinished local handoff.
+                    if (
+                        result.get("replayed")
+                        and body.stt_receipt_ids
+                        and getattr(bridge, "remote_row", None) is None
+                    ):
+                        await _claim_stt(request, session_id, body, replay=True)
+                    return reply(result)
             except ConnectionError as error:
                 # THE OWNER IS ALIVE AND DID NOT ACKNOWLEDGE IN TIME: QUEUE, NEVER
                 # REFUSE. Both busy arms land here -- ``RuntimeUnresponsiveError``
@@ -5565,12 +5618,16 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                 busy_error = error
 
                 async def spool(inline_ui: bool) -> dict[str, Any]:
-                    return await _queue_or_refuse(
+                    result = await _queue_or_refuse(
                         request,
                         session_id,
                         body.model_copy(update={"inline_ui": inline_ui}),
                         busy_error,
                     )
+                    # Only a live LOCAL inbox can return a queued receipt.
+                    if body.stt_receipt_ids:
+                        await _claim_stt(request, session_id, body)
+                    return result
 
                 queued = await receipts(request).run_prompt(
                     session_id + ":" + body.request_id, body.model_dump(), spool
@@ -5579,6 +5636,12 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                 # admitted one: publishing ``admission.failed`` would tell every
                 # viewer the text was dropped while it is in the owner's inbox.
                 admitted = True
+                if (
+                    queued.get("replayed")
+                    and queued.get("status") == "queued"
+                    and body.stt_receipt_ids
+                ):
+                    await _claim_stt(request, session_id, body, replay=True)
                 _bump_list_epoch(host(request))
                 return reply(queued)
         except BaseException as error:
@@ -6756,15 +6819,10 @@ async def answer(session_id: str, body: Answer, request: Request):
                 question_index=body.question_index,
                 deadline=deadline,
             )
-        except OperatorAuthorityRequired as error:
-            # BEFORE the ``RuntimeError`` arm below, which would otherwise
-            # swallow this as "no longer pending" — the opposite of the truth:
-            # the card is STILL PARKED, waiting for a console that may approve
-            # it, and this caller is not one (agent review round 1 R1-2, QA Q1:
-            # the route answered 409 "no longer pending" while the card was
-            # still on screen, so the operator's next move was to stop looking
-            # for it). ``still_pending`` says so in a field rather than only in
-            # prose, and the copy names the remedies.
+        except (ApprovalDetailReviewRequired, OperatorAuthorityRequired) as error:
+            # These refusals arrive after the owner reads the answer, but it
+            # has not settled the card. Keep it answerable instead of falling
+            # through to the 409 for a gate that actually went away.
             raise HTTPException(
                 422,
                 _wd.desktop_refusal(error=str(error)).envelope(code=error.code)

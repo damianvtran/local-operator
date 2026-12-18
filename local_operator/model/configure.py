@@ -28,7 +28,6 @@ import os
 import re
 import threading
 import time
-import urllib.parse
 import uuid
 from collections.abc import (
     AsyncGenerator,
@@ -47,6 +46,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 from pydantic import BaseModel, SecretStr
 
+from local_operator.env import normalize_http_base_url
 from local_operator.harness.request_admission import RequestAdmission
 from local_operator.harness.types import (
     AbortSignal,
@@ -82,6 +82,7 @@ from local_operator.model.effort import (
     supported_efforts,
 )
 from local_operator.model.ids import (
+    id_spellings,
     is_gemini_3_or_later,
     is_gemini_4_or_later,
     is_gemini_model,
@@ -97,6 +98,8 @@ from local_operator.model.registry import (
     get_model_info,
     meta_model_api_family_model_info,
     meta_muse_family_model_info,
+    openrouter_default_model_info,
+    radient_default_model_info,
     unknown_model_info,
 )
 from local_operator.model.speed import supports_fast_mode
@@ -114,6 +117,27 @@ logger = logging.getLogger("local_operator.model.configure")
 #: (``SessionStreamFn._announce_sign_in_required``); discarded when the route
 #: returns to the primary so a later expiry in the same session re-announces.
 SIGN_IN_REQUIRED_TOKEN = "auth:sign-in-required"
+
+#: Quota-latch token PREFIX of the per-credential "1 of N sign-ins is signed
+#: out" notice (``SessionStreamFn._announce_partial_sign_out``); the row id
+#: follows it, and the token is dropped once that row is no longer dead.
+PARTIAL_SIGN_OUT_TOKEN = "auth-partial:"
+
+
+def _partial_sign_out_token(row: Any) -> str:
+    """``auth-partial:<id>@<dead_at>``: one latch per credential AND verdict.
+
+    The verdict stamp is what makes "re-login, then signed out again" a NEW
+    condition even when no preflight happened to see the row live in between:
+    a sign-in clears the tombstone, and the next refusal writes a fresh one.
+    """
+    from local_operator.providers.auth_store import GRANT_DEAD_AT_KEY
+
+    data = getattr(row, "data", None)
+    stamp = data.get(GRANT_DEAD_AT_KEY) if isinstance(data, dict) else None
+    suffix = f"@{stamp}" if stamp else ""
+    return f"{PARTIAL_SIGN_OUT_TOKEN}{row.id}{suffix}"
+
 
 if TYPE_CHECKING:
     # Import-time cost only for type checkers: the listing clients pull in the
@@ -1609,6 +1633,7 @@ class ValidationDescriptor:
 
 VALIDATION_ENDPOINTS: dict[str, ValidationDescriptor] = {
     "deepseek": ValidationDescriptor("https://api.deepseek.com/v1/models"),
+    "together": ValidationDescriptor("https://api.together.xyz/v1/models"),
     "openai": ValidationDescriptor("https://api.openai.com/v1/models"),
     "openrouter": ValidationDescriptor(
         "https://openrouter.ai/api/v1/models",
@@ -1645,22 +1670,27 @@ VALIDATION_ENDPOINTS: dict[str, ValidationDescriptor] = {
 }
 
 
-def _check_model_exists_payload(hosting: str, model: str, response_data: dict[str, Any]) -> bool:
+def _check_model_exists_payload(
+    hosting: str, model: str, response_data: dict[str, Any] | list[Any]
+) -> bool:
     """Check if a model exists in the provider's response data.
 
     Payload shapes differ per provider (Google nests under ``models`` with
-    ``models/`` prefixes; Ollama uses ``name``; the rest use ``data`` with
-    ``id`` or ``name``). Anthropic ``-latest`` aliases match by prefix.
+    ``models/`` prefixes; Ollama uses ``name``; Together returns a top-level
+    JSON array; the rest use ``data`` with ``id`` or ``name``). Anthropic
+    ``-latest`` aliases match by prefix.
     """
-    if hosting == "google":
+    if isinstance(response_data, list):
+        models = [m for m in response_data if isinstance(m, Mapping)]
+    elif hosting == "google":
         models = response_data.get("models", [])
         return any(m.get("name", "").replace("models/", "") == model for m in models)
-
-    if hosting == "ollama":
+    elif hosting == "ollama":
         models = response_data.get("models", [])
         return any(m.get("name", "") == model for m in models)
+    else:
+        models = response_data.get("data", [])
 
-    models = response_data.get("data", [])
     if not models:
         return False
 
@@ -1721,11 +1751,17 @@ def validate_model(hosting: str, model: str, api_key: SecretStr | str) -> bool:
     elif descriptor.header_style == "x-goog-api-key":
         headers["x-goog-api-key"] = key
 
+    url = descriptor.url
+    if hosting == "openrouter":
+        # Honor OPENROUTER_API_BASE / OPENROUTER_BASE_URL for model validation too
+        # so sandboxed or proxied runs never leak validation probes to openrouter.ai.
+        from local_operator.env import resolve_openrouter_api_base
+
+        url = f"{resolve_openrouter_api_base()}/models"
+
     # Byte-compatible call shape: omit the headers kwarg entirely when empty
     # (legacy tests assert the exact call arguments, e.g. ollama).
-    response = (
-        requests.get(descriptor.url, headers=headers) if headers else requests.get(descriptor.url)
-    )
+    response = requests.get(url, headers=headers) if headers else requests.get(url)
     if response.status_code == 200:
         return _check_model_exists_payload(hosting, model, response.json())
     return False
@@ -2655,17 +2691,128 @@ def _from_aggregator_catalogue(
     return _fill_from_row(info, row)
 
 
+#: Aggregator ``vendor/model`` namespace -> shipped direct registry hosting id.
+#: Mirrors ``prices.OPENROUTER_NAMESPACE`` in reverse so offline/clock-shifted
+#: hosts (where live OpenRouter HTTPS discovery fails TLS verification) can
+#: still resolve shipped pricing, cache discounts, and context windows for
+#: known vendor models instead of degrading to ``cost_unknown=True`` and 128k /
+#: legacy 24-frame cache wipes. Aggregator-owned namespaces (``openrouter/*``,
+#: ``radient/*``) are deliberately absent so router ids keep their own rows.
+_AGGREGATOR_VENDOR_TO_HOSTING: dict[str, str] = {
+    "anthropic": "anthropic",
+    "openai": "openai",
+    "google": "google",
+    "deepseek": "deepseek",
+    "mistralai": "mistral",
+    "mistral": "mistral",
+    "x-ai": "xai",
+    "xai": "xai",
+    "qwen": "alibaba",
+    "alibaba": "alibaba",
+    "moonshotai": "kimi",
+    "kimi": "kimi",
+    "z-ai": "zai",
+    "zai": "zai",
+    "meta": "meta",
+}
+
+#: Dotted version separator (``5.5`` -> ``5-5``) — inverse of
+#: ``ids._DOTTED_VERSION_RE`` so OpenRouter's dotted Anthropic ids
+#: (``anthropic/claude-sonnet-5.5``) match hyphenated registry rows
+#: (``claude-sonnet-5-5``).
+_HYPHENATED_VERSION_RE = re.compile(r"(?<=\d)\.(?=\d)")
+
+
+def _aggregator_vendor_registry_fallback(model_id: str) -> ModelInfo | None:
+    """Resolve an aggregator ``vendor/model`` id against the shipped vendor row.
+
+    Returns a copy preserving ``id=model_id`` with ``limits_from_listing=True``
+    (so online live aggregator discovery STILL runs and overrides pricing,
+    window, capabilities, and effort ladders) and ``supports_responses_api=False``
+    (aggregators own their wire dialect). Returns ``None`` for non-namespaced
+    ids, aggregator-owned routers, ``:free`` variants (never assign paid vendor
+    rates to a zero-dollar free tier), or unshipped vendor ids.
+    """
+    if "/" not in model_id:
+        return None
+    vendor, rest = model_id.split("/", 1)
+    hosting = _AGGREGATOR_VENDOR_TO_HOSTING.get(vendor.strip().casefold())
+    if hosting is None or not rest:
+        return None
+
+    base_model, sep, variant = rest.partition(":")
+    base_model = base_model.strip()
+    if not base_model:
+        return None
+    # Reject empty trailing ":" (malformed id) and never stamp paid
+    # direct-vendor pricing onto a ``:free`` aggregator route.
+    if sep:
+        variant_norm = variant.strip().casefold()
+        if not variant_norm or variant_norm == "free":
+            return None
+
+    candidates: list[str] = []
+    for candidate in (
+        base_model,
+        base_model.casefold(),
+        _HYPHENATED_VERSION_RE.sub("-", base_model),
+        _HYPHENATED_VERSION_RE.sub("-", base_model.casefold()),
+        *id_spellings(base_model),
+        *id_spellings(base_model.casefold()),
+    ):
+        if candidate and candidate not in candidates:
+            candidates.append(candidate)
+
+    matched: ModelInfo | None = None
+    for candidate in candidates:
+        try:
+            row = get_model_info(hosting, candidate)
+        except (ValueError, KeyError):
+            row = None
+        if row is not None and row is not unknown_model_info:
+            matched = row
+            break
+
+    if matched is None:
+        resolver = _FAMILY_MODEL_RESOLVERS.get(hosting)
+        if resolver is not None:
+            for candidate in candidates:
+                family = resolver(candidate)
+                if family is not None:
+                    matched = family
+                    break
+
+    if matched is None:
+        return None
+
+    return matched.model_copy(
+        deep=True,
+        update={
+            "id": model_id,
+            "limits_from_listing": True,
+            "supports_responses_api": False,
+            "recommended": False,
+        },
+    )
+
+
 def _registry_fallback(provider: str, model_id: str) -> ModelInfo:
     """What the registry can say about ``model_id``, or the best stand-in for it.
 
-    Three answers in descending order of confidence:
+    Four answers in descending order of confidence:
 
     1. The shipped row for exactly this id.
-    2. The model's FAMILY, where the provider has one that can be read out of the
+    2. For aggregator providers (``openrouter``, ``radient``, ``radient-key``),
+       the shipped vendor row behind ``vendor/model`` when the aggregator's own
+       dispatch only returned its blank placeholder — marked
+       ``limits_from_listing=True`` so live discovery still wins online, while
+       keeping pricing/context/cache-discount ratios accurate on offline or
+       clock-shifted hosts.
+    3. The model's FAMILY, where the provider has one that can be read out of the
        id — see :func:`anthropic_family_model_info`. This is what keeps a dated
        snapshot of a shipped model (``claude-opus-5-20260112``) on its family's
        real 1M window instead of a family-blind floor.
-    3. A per-provider template.
+    4. A per-provider template.
 
     The global ``unknown_model_info`` is the right answer only for a provider we
     know nothing structural about. For Anthropic it is actively wrong: an unshipped
@@ -2692,8 +2839,18 @@ def _registry_fallback(provider: str, model_id: str) -> ModelInfo:
         info = get_model_info(provider, model_id)
     except (ValueError, KeyError):
         info = None
-    if info is not None and info is not unknown_model_info:
+    is_aggregator_placeholder = (
+        info is openrouter_default_model_info or info is radient_default_model_info
+    )
+    if info is not None and info is not unknown_model_info and not is_aggregator_placeholder:
         return info
+
+    if is_aggregator_placeholder or provider == "radient-key":
+        vendor_fallback = _aggregator_vendor_registry_fallback(model_id)
+        if vendor_fallback is not None:
+            return vendor_fallback
+        if info is not None:
+            return info
 
     resolver = _FAMILY_MODEL_RESOLVERS.get(provider)
     family = resolver(model_id) if resolver is not None else None
@@ -3799,14 +3956,21 @@ def configure_model(
             spec = spec.model_copy(
                 update={"reasoning_effort": clamped, "reasoning_effort_model_only": False}
             )
-    # Radient base URL is env-overridable (legacy EnvConfig behaviour).
-    # Anthropic / OpenAI SDK base-URL env overrides (ANTHROPIC_BASE_URL /
-    # OPENAI_BASE_URL) are already resolved inside build_model_spec() via
+    # Radient and OpenRouter base URLs are env-overridable via EnvConfig.
+    # Anthropic / OpenAI / OpenRouter SDK base-URL env overrides
+    # (ANTHROPIC_BASE_URL / OPENAI_BASE_URL / OPENROUTER_API_BASE /
+    # OPENROUTER_BASE_URL) are already resolved inside build_model_spec() via
     # credential_provider_id(canonical) so direct calls, configure_model(),
     # auth_route_spec(), and login flavours (anthropic-key, openai-api-key,
-    # openai-device) all stay consistent.
+    # openai-device) all stay consistent. Applying env_config.openrouter_api_base
+    # here preserves explicit EnvConfig dependency injection when callers pass a
+    # synthetic EnvConfig without mutating os.environ.
     if canonical == "radient" and env_config is not None:
         base_url = env_config.radient_api_base_url
+        if base_url:
+            spec = spec.model_copy(update={"base_url": base_url})
+    elif canonical == "openrouter" and env_config is not None:
+        base_url = normalize_http_base_url(getattr(env_config, "openrouter_api_base", None))
         if base_url:
             spec = spec.model_copy(update={"base_url": base_url})
 
@@ -3851,7 +4015,8 @@ def configure_model(
 
 
 def _resolve_env_base_url(canonical: str) -> str | None:
-    """Resolve validated ``ANTHROPIC_BASE_URL`` / ``OPENAI_BASE_URL`` / ``OPENROUTER_BASE_URL``.
+    """Resolve validated ``ANTHROPIC_BASE_URL`` / ``OPENAI_BASE_URL`` /
+    ``OPENROUTER_API_BASE`` / ``OPENROUTER_BASE_URL``.
 
     Keyed through :func:`credential_provider_id` so login flavours
     (``anthropic-key``, ``openai-api-key``, ``openai-device``) honour the same
@@ -3863,47 +4028,14 @@ def _resolve_env_base_url(canonical: str) -> str | None:
 
     cred_provider = credential_provider_id(canonical)
     if cred_provider == "anthropic":
-        return _validated_http_base_url(os.environ.get("ANTHROPIC_BASE_URL"))
+        return normalize_http_base_url(os.environ.get("ANTHROPIC_BASE_URL"))
     if cred_provider == "openai":
-        return _validated_http_base_url(os.environ.get("OPENAI_BASE_URL"))
+        return normalize_http_base_url(os.environ.get("OPENAI_BASE_URL"))
     if cred_provider == "openrouter":
-        return _validated_http_base_url(os.environ.get("OPENROUTER_BASE_URL"))
+        return normalize_http_base_url(
+            os.environ.get("OPENROUTER_API_BASE")
+        ) or normalize_http_base_url(os.environ.get("OPENROUTER_BASE_URL"))
     return None
-
-
-def _validated_http_base_url(raw: str | None) -> str | None:
-    """Return a stripped ``http(s)`` base URL without trailing slash, or ``None``.
-
-    Used for ``ANTHROPIC_BASE_URL`` / ``OPENAI_BASE_URL`` SDK overrides so
-    malformed, unroutable, or non-HTTP(S) env values (missing host, invalid
-    port, userinfo, query, or fragment) are ignored rather than corrupting
-    default :class:`ModelSpec` endpoints.
-    """
-    if not raw:
-        return None
-    stripped = raw.strip()
-    if not stripped or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stripped):
-        return None
-    if "?" in stripped or "#" in stripped:
-        return None
-    try:
-        parsed = urllib.parse.urlsplit(stripped)
-        port = parsed.port
-    except ValueError:
-        return None
-    if parsed.scheme.lower() not in {"http", "https"}:
-        return None
-    if not parsed.hostname:
-        return None
-    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
-        return None
-    if parsed.netloc.endswith(":"):
-        return None
-    if port is not None and not (1 <= port <= 65535):
-        return None
-    if parsed.query or parsed.fragment:
-        return None
-    return stripped.rstrip("/")
 
 
 OPENAI_USE_MAX_CONTEXT_WINDOW = True
@@ -4892,6 +5024,10 @@ class SessionStreamFn:
         # message-boundary flag also gates effort CLASSIFICATION, and a hub
         # nudge must not re-grade the turn. See :meth:`request_reprobe`.
         self._reprobe_pending = False
+        # Wall-clock ms of the last primary re-check while pinned (a boundary
+        # preflight or a mid-turn re-probe); the interval in
+        # ``_arm_midturn_reprobe`` counts from the later of this and the pin.
+        self._last_reprobe_ms = 0
         self._primary_selector: str | None = None
         self._usage_checked_selector: str | None = None
         self._usage_checked_at = 0.0
@@ -5869,6 +6005,38 @@ class SessionStreamFn:
             self.withdraw_fallback()
         self._reprobe_pending = True
 
+    def _arm_midturn_reprobe(self, now_ms: int | None = None) -> bool:
+        """Arm a re-probe when a fallback has been pinned for a full interval.
+
+        Why: ``begin_message`` is the only boundary that re-checks the
+        primary, and a run that answers job results, peer messages and wakes
+        inside one turn (or a subagent, whose task is one message) never meets
+        another. The 2026-12-17 incident rode DeepSeek for ~15 h of one turn
+        past the primary's reset. Called between requests only, so a route
+        still never changes mid-stream. The interval is the existing
+        ``FALLBACK_FAILURE_COOLDOWN_MS``: one primary round trip per 5 min on a
+        transport pin, which still also honours ``primary_retry_due()`` inside
+        ``preflight_usage``.
+        """
+        from local_operator.providers.failover import FALLBACK_FAILURE_COOLDOWN_MS
+
+        state = self._route_state
+        if state.active is None:
+            return False
+        now = int(time.time() * 1000) if now_ms is None else now_ms
+        since = max(state.activated_at_ms, self._last_reprobe_ms)
+        if now - since < FALLBACK_FAILURE_COOLDOWN_MS:
+            return False
+        logger.info(
+            "fallback %s pinned %ds: re-probing primary %s mid-turn",
+            state.active.selector,
+            (now - state.activated_at_ms) // 1000,
+            self._primary_selector,
+        )
+        self._last_reprobe_ms = now
+        self._reprobe_pending = True
+        return True
+
     @property
     def route_quota_pinned(self) -> bool:
         """Whether the active fallback was pinned on a QUOTA verdict."""
@@ -6428,8 +6596,17 @@ class SessionStreamFn:
         recovery. Recovery resets all conditions on this selector together —
         dropping the whole entry — because a healthy reading clears the account
         as a whole, so every prior condition on it starts fresh.
+
+        EXCEPT the per-credential partial sign-out tokens: a healthy reading of
+        the LIVE account says nothing about the signed-out one, and clearing
+        them here re-announced it every fallback episode. They clear only
+        when that row's dead-grant verdict does (see
+        :meth:`_announce_partial_sign_out`).
         """
-        self._last_quota_state.pop(selector, None)
+        announced = self._last_quota_state.pop(selector, None)
+        kept = {t for t in announced or () if t.startswith(PARTIAL_SIGN_OUT_TOKEN)}
+        if kept:
+            self._last_quota_state[selector] = kept
 
     async def _on_route_change(self, target: Any, reason: str) -> None:
         effort = f" ({target.effort} effort)" if target.effort else ""
@@ -6441,6 +6618,9 @@ class SessionStreamFn:
         # dead-grant verdict itself and dedupes on its latch token, so a live
         # primary stays silent and a multi-hop walk still speaks once.
         await self._announce_sign_in_required()
+        # A PARTIAL sign-out is the remedy the all-dead notice above skips: a
+        # signed-out sibling may hold exactly the quota this fallback replaces.
+        await self._announce_partial_sign_out()
 
     async def _announce_sign_in_required(self) -> None:
         """Tell the user ONCE, in their language, that the primary needs a sign-in.
@@ -6482,6 +6662,70 @@ class SessionStreamFn:
             await self._announce_quota_change(primary, SIGN_IN_REQUIRED_TOKEN, text)
         except Exception as exc:  # noqa: BLE001 - a notice must never fail the turn
             logger.debug("sign-in notice failed (%s)", type(exc).__name__)
+
+    async def _announce_partial_sign_out(self) -> None:
+        """Tell the operator ONCE per credential that one of several logins is signed out.
+
+        :meth:`_announce_sign_in_required` speaks only when EVERY row is dead,
+        so a dead second account beside a live (or exhausted) one was simply
+        skipped -- the 2026-12-17 incident, where that account held most of
+        the week's quota while sessions sat on a fallback. Latched per
+        credential AND dead-grant verdict on ``auth-partial:<id>@<dead_at>``:
+        a quota recovery does not clear it (:meth:`_clear_quota_latch`), a
+        sign-in again replaces the verdict, so a later sign-out of the same row
+        is a new token and announces again even when no call saw the row live.
+        Tokens of rows no longer dead are dropped here. Top-level sessions
+        only: a forked child shares the account and would repeat the same line
+        once per child. The identity goes through the shared display mask
+        (``d***@example.com``), never raw.
+        """
+        primary = self._primary_selector
+        if not primary or self._parent_session_id is not None:
+            return
+        provider = primary.split("/", 1)[0]
+        try:
+            from local_operator.i18n.resolve import resolve_language
+            from local_operator.network.credentials.offers import mask_label
+            from local_operator.providers.auth_store import credential_identity
+            from local_operator.providers.failover import (
+                dead_grant_rows,
+                partial_sign_out_text,
+            )
+
+            dead, total = await asyncio.to_thread(
+                dead_grant_rows, self._auth_store, self._storage_provider(provider)
+            )
+            dead_tokens = {_partial_sign_out_token(row) for row in dead}
+            announced = self._last_quota_state.get(primary)
+            if announced is not None:
+                for token in [
+                    t
+                    for t in announced
+                    if t.startswith(PARTIAL_SIGN_OUT_TOKEN) and t not in dead_tokens
+                ]:
+                    announced.discard(token)
+            if not dead or len(dead) >= total:
+                # None dead, or ALL dead: the whole-provider sign-in notice
+                # owns that case and names the same remedy.
+                return
+            for row in dead:
+                identity = mask_label(credential_identity(row) or "") or f"#{row.id}"
+                text = partial_sign_out_text(provider, total, identity, locale=resolve_language())
+                await self._announce_quota_change(primary, _partial_sign_out_token(row), text)
+        except Exception as exc:  # noqa: BLE001 - a notice must never fail the turn
+            logger.debug("partial sign-out notice failed (%s)", type(exc).__name__)
+
+    def _log_pin_kept(self, branch: str) -> None:
+        """Name the preflight branch that left a fallback pinned.
+
+        These returns were silent, so "why did it not come back" could not be
+        answered from runtime.log. Only while a fallback is active: on the
+        primary these branches are routine.
+        """
+        active = self._route_state.active
+        if active is None:
+            return
+        logger.info("fallback %s kept for %s: %s", active.selector, self._primary_selector, branch)
 
     async def _on_route_settle(self, target: Any, reason: str) -> None:
         """Forward the effective-route edge (fallback pinned / primary back)."""
@@ -7030,6 +7274,10 @@ class SessionStreamFn:
             self._message_boundary_pending = False
         if recheck_due:
             self._quota_recheck_for = None
+        if self._route_state.active is not None:
+            # A boundary re-check counts as the interval's probe, so a chatty
+            # session is not re-probed twice (boundary + mid-turn) per window.
+            self._last_reprobe_ms = int(time.time() * 1000)
 
         retry = RetrySettings.from_settings(self._settings)
         # Bypassing the TTL memo and ``primary_retry_at_ms`` cooldown on a
@@ -7067,6 +7315,7 @@ class SessionStreamFn:
             # the primary's window reopening. Transport pins — and quota pins
             # when usage-aware fallback is off — keep the cooldown because
             # recovery is not observable without retrying the primary.
+            self._log_pin_kept("primary retry cooldown not yet due")
             return
         if not retry.usage_aware_fallback:
             if self._route_state.active is not None:
@@ -7124,11 +7373,27 @@ class SessionStreamFn:
                 access = await self._auth_store.get_oauth_access(
                     model.provider, self._session_id, model_id=model.model_id
                 )
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 - preflight fails open
+                self._log_pin_kept(f"credential lookup failed ({type(exc).__name__})")
                 return
             if access is None:
                 storage = self._storage_provider(model.provider)
                 rows = self._auth_store.list_credentials(storage)
+                # A signed-out (dead-grant) row can never serve and is not
+                # "blocked", so letting it into the all-blocked test below made
+                # one logged-out sibling veto the recovery of every live row: the
+                # pin then stayed with no probe and no notice. Judge recovery
+                # over the LIVE rows, and tell the operator about the dead one.
+                is_dead = getattr(self._auth_store, "grant_is_dead", None)
+                try:
+                    dead_ids = (
+                        {row.id for row in rows if is_dead(row.id)} if callable(is_dead) else set()
+                    )
+                except Exception:  # noqa: BLE001 - like ``dead_grant_rows``: none dead
+                    dead_ids = set()
+                if dead_ids:
+                    await self._announce_partial_sign_out()
+                rows = [row for row in rows if row.id not in dead_ids]
                 if rows and all(
                     self._auth_store.is_blocked_for_model(row.id, storage, model.model_id)
                     for row in rows
@@ -7189,6 +7454,11 @@ class SessionStreamFn:
                             )
                 else:
                     self._route_state.cancel_primary_probe()
+                    self._log_pin_kept(
+                        "no live credential"
+                        if not rows
+                        else "no credential resolved while some row is unblocked"
+                    )
                 return
             if access.kind != "oauth" or access.credential_id in attempted_ids:
                 return
@@ -7213,6 +7483,7 @@ class SessionStreamFn:
                 credential_id=access.credential_id,
             )
             if report is None:
+                self._log_pin_kept("usage report unavailable")
                 return
             health = usage_health(
                 report,
@@ -7233,6 +7504,7 @@ class SessionStreamFn:
                 # Fail-open, indeterminate: NOT a transition. Leave the latch as
                 # it stands so an unreadable probe between two low readings does
                 # not reset the dedup and let the next low reading re-announce.
+                self._log_pin_kept("usage health unknown")
                 return
 
             shared_remaining, tier_binding = shared_tier_saturation(
@@ -8475,6 +8747,7 @@ class SessionStreamFn:
             )
             self._note_cache_prefix(request)
         if request.purpose == "turn" and not request.same_route_retry:
+            self._arm_midturn_reprobe()
             await self.preflight_usage(request.model)
         current_credential_id = (
             self._auth_store.session_credential_id(request.model.provider, self._session_id)

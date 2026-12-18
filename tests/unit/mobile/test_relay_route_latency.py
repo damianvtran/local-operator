@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import threading
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -377,11 +378,11 @@ def fake_fanout(monkeypatch: pytest.MonkeyPatch):
 
         def __call__(
             self, root: object, catalog: object
-        ) -> tuple[tuple[SessionRow, ...], tuple[UnansweredPeer, ...], frozenset[str]]:
+        ) -> tuple[tuple[SessionRow, ...], tuple[UnansweredPeer, ...], None]:
             self.reads += 1
             assert self.gate.wait(10), "test fan-out was never released"
             # Injected rows don't attest to any snapshot-confirmed replies.
-            return (SessionRow(id="remote-1", mtime=1.0, name=self.name),), (), frozenset()
+            return (SessionRow(id="remote-1", mtime=1.0, name=self.name),), (), None
 
     fanout = Fanout()
     monkeypatch.setattr(peer_rows, "_read", fanout)
@@ -418,12 +419,9 @@ def test_peers_stale_cache_answers_without_waiting_and_rings_when_fresh(
         await refresher.rows(tmp_path, set())  # cold: the one read that waits
         rings.clear()
         # Age the entry past the listing TTL, then hold the next fan-out open.
-        moment, rows, unanswered, at_ms = peer_rows._CACHE[str(tmp_path)]
-        peer_rows._CACHE[str(tmp_path)] = (
-            moment - peer_rows.LISTING_TTL_S - 1,
-            rows,
-            unanswered,
-            at_ms,
+        snapshot = peer_rows._CACHE[str(tmp_path)]
+        peer_rows._CACHE[str(tmp_path)] = replace(
+            snapshot, started=snapshot.started - peer_rows.LISTING_TTL_S - 1
         )
         fake_fanout.gate.clear()
         fake_fanout.name = "second"
@@ -507,19 +505,17 @@ def test_peers_refresh_rings_when_the_listing_changed(fake_fanout, tmp_path: Pat
         await refresher.rows(tmp_path, set())
         assert rings == [1], "the cold read had nothing before it: it rings"
         rings.clear()
-        moment, rows, unanswered, at_ms = peer_rows._CACHE[str(tmp_path)]
-        stale = moment - peer_rows.LISTING_TTL_S - 1
-        peer_rows._CACHE[str(tmp_path)] = (stale, rows, unanswered, at_ms)
+        snapshot = peer_rows._CACHE[str(tmp_path)]
+        peer_rows._CACHE[str(tmp_path)] = replace(
+            snapshot, started=snapshot.started - peer_rows.LISTING_TTL_S - 1
+        )
         await refresher.rows(tmp_path, set())  # same rows come back
         assert await _eventually(lambda: fake_fanout.reads == 2)
         await asyncio.sleep(0.05)
         assert rings == [], "an unchanged listing does not ring"
-        moment, rows, unanswered, at_ms = peer_rows._CACHE[str(tmp_path)]
-        peer_rows._CACHE[str(tmp_path)] = (
-            moment - peer_rows.LISTING_TTL_S - 1,
-            rows,
-            unanswered,
-            at_ms,
+        snapshot = peer_rows._CACHE[str(tmp_path)]
+        peer_rows._CACHE[str(tmp_path)] = replace(
+            snapshot, started=snapshot.started - peer_rows.LISTING_TTL_S - 1
         )
         fake_fanout.name = "renamed"
         await refresher.rows(tmp_path, set())
@@ -561,8 +557,8 @@ def test_remote_session_rows_with_infinite_ttl_never_dials(fake_fanout, tmp_path
     from local_operator.mobile import mesh
 
     peer_rows.read_listing(tmp_path, ttl_s=0)
-    moment, rows, unanswered, at_ms = peer_rows._CACHE[str(tmp_path)]
-    peer_rows._CACHE[str(tmp_path)] = (moment - 10_000, rows, unanswered, at_ms)
+    snapshot = peer_rows._CACHE[str(tmp_path)]
+    peer_rows._CACHE[str(tmp_path)] = replace(snapshot, started=snapshot.started - 10_000)
     assert _names(mesh.remote_session_rows(tmp_path, pinned=set(), ttl_s=float("inf"))) == ["first"]
     assert fake_fanout.reads == 1
     # The default keeps the listing's own TTL: a stale cache still dials.

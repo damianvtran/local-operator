@@ -8962,6 +8962,7 @@ class RuntimeServer:
                 await self._push(force_unwatched=conn.kind == "daemon")
         except Exception as exc:  # noqa: BLE001 — the error IS the reply
             from local_operator.session.errors import (
+                ApprovalDetailReviewRequired,
                 AsideAdoptRefused,
                 AsideUnanswered,
                 AttachmentMissing,
@@ -9021,6 +9022,7 @@ class RuntimeServer:
             if isinstance(
                 exc,
                 (
+                    ApprovalDetailReviewRequired,
                     AsideAdoptRefused,
                     AsideUnanswered,
                     AttachmentMissing,

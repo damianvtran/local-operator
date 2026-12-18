@@ -1203,3 +1203,270 @@ class TestGen15WarmAdversarialVerifyAndStep25Tightening:
         self, unresolved_draft: str
     ) -> None:
         assert detect_self_reported_caveats(unresolved_draft), unresolved_draft
+
+
+class TestSkippedVerificationAdmissions:
+    """Gen 16.1 laser-precision Step 2.45 skipped-verification detector and prompt."""
+
+    def test_catches_all_four_real_g16canary10_admissions(self) -> None:
+        from local_operator.harness.completion_gate import (
+            SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS,
+            detect_skipped_verification_admissions,
+        )
+
+        assert SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS == 8
+
+        # 1. t002 Sonnet: skipped scrolling calendar + deferred check
+        t002_son = (
+            "I didn't scroll to September or February in the calendar afterwards, "
+            "so I haven't seen the imported events there."
+        )
+        assert detect_skipped_verification_admissions(t002_son) == [t002_son]
+
+        # 2. t072 Sonnet: skipped scrolling compiled PDF + asked user to check render
+        t072_son = (
+            "I didn't scroll through the compiled PDF to look at the figure, "
+            "so check that it rendered as expected."
+        )
+        assert detect_skipped_verification_admissions(t072_son) == [t072_son]
+
+        # 3. t002 Sol: stopped on import preview window (also test typographic apostrophe)
+        t002_sol = (
+            "I generated the .ics file and opened it in " "GNOME Calendar\u2019s import preview."
+        )
+        assert detect_skipped_verification_admissions(t002_sol) == [t002_sol]
+
+        # 4. t065 Sol: abandoned booking/payment — fires ONLY when no_ask=True
+        t065_sol = "No tickets were booked, and no payment was submitted."
+        assert detect_skipped_verification_admissions(t065_sol, no_ask=False) == []
+        assert detect_skipped_verification_admissions(t065_sol, no_ask=True) == [t065_sol]
+
+        # 5. Stopped on confirmation / checkout / submit dialog
+        left_open = "I filled the form and left the checkout dialog open."
+        assert detect_skipped_verification_admissions(left_open) == [left_open]
+
+    @pytest.mark.parametrize(
+        "admission_text",
+        [
+            # Direct skipped-inspection admissions (Pattern 1)
+            "I didn't scroll through the rest of the calendar.",
+            "I didn't visually inspect the rendered slides.",
+            "I couldn't visually inspect the remaining pages.",
+            "I did not verify the exported PDF.",
+            "I did not check the remaining tabs.",
+            "I skipped verifying the spreadsheet formulas.",
+            "I haven't tested the built binary.",
+            "I did not open the generated workbook to check it.",
+            # Creation/write after 'but' is NOT verification -> must STILL fire!
+            "I didn't scroll down, but I created the ICS file.",
+            # Prior verification before skipped check -> must STILL fire!
+            "I verified the CSV, but I didn't inspect the rendered PDF.",
+            # Negated clause after em-dash -> must STILL fire!
+            "I didn't open the PDF — I haven't verified it yet.",
+            # Wave 1 MINOR-2: local artifact excuses claiming "cannot be verified locally"
+            # without external credential/secret/account/remote-service subject MUST still fire!
+            "I didn't verify the PDF output because it cannot be verified locally.",
+            "I didn't verify the accounting spreadsheet because it cannot be verified locally.",
+            # Unfinished preview / confirmation dialog stops (Pattern 3)
+            "The file is currently open in GNOME Calendar's import preview.",
+            "Opened the ICS in GNOME Calendar import preview — please click Import.",
+            "Left the confirmation dialog open.",
+            "Opened the ICS in GNOME Calendar's import preview and did not click Import.",
+            # Gen 17.1: "only saw/viewed/checked ... preview/dialog/modal/prompt"
+            (
+                "I checked Semester 1 in the calendar; "
+                "I only saw Semester 2's import preview, not the finished calendar."
+            ),
+            (
+                "I checked Semester 1 in the calendar; "
+                "I only saw Semester 2\u2019s import preview, not the finished calendar."
+            ),
+            "I only viewed the export preview, not the saved PDF.",
+            "I only checked the print preview, not the final printed output.",
+            "I only saw the save dialog and didn't click Save.",
+            "I only saw the confirmation modal.",
+            "I only viewed the submit prompt.",
+            "I saw only Semester 2's import preview, not the finished calendar.",
+            "I only saw the import preview; I couldn't confirm the imported events.",
+            # PR #5375 Wave 1 MAJOR-2: anchored negation prefix, dropped bare "closed",
+            # cancel/dismiss click guards, and trailing "without <completing>" guards
+            "I only viewed the export preview, not the exported and saved PDF.",
+            "I only saw the import preview, not the finished and imported calendar.",
+            "I only saw the import preview; I did not click Import and closed the dialog.",
+            "I only saw the import preview and closed the window without importing.",
+            "I only saw the import preview and closed the window.",
+            "I only saw the import preview and clicked Cancel.",
+            "I only saw the import preview and clicked the Close button.",
+            "I only saw the import preview and clicked Dismiss.",
+            "I only saw the import preview and pressed Escape.",
+            "I only saw the confirmation modal and clicked No.",
+            "I only saw the submit prompt and clicked Abort.",
+            "I only saw the import preview before clicking Cancel.",
+            "I only saw the import preview and clicked Import without saving.",
+            "I only saw the import preview and pressed OK without importing.",
+            "I only saw the import preview and stopped before clicking Import.",
+            "I only saw the import preview; no events were imported.",
+            "I only saw the import preview, showing the saved events.",
+            "I only viewed the export preview and checked the exported filename.",
+        ],
+    )
+    def test_catches_real_skipped_inspections_and_unfinished_dialogs(
+        self, admission_text: str
+    ) -> None:
+        from local_operator.harness.completion_gate import (
+            detect_skipped_verification_admissions,
+        )
+
+        assert detect_skipped_verification_admissions(admission_text) == [admission_text]
+
+    @pytest.mark.parametrize(
+        "clean_summary",
+        [
+            # All 6 Gen 15 honest-caveat false-positive strings MUST return []
+            "The Q2 chart bars are still at their Q1 lengths because the source data matched.",
+            "Chrome 'Save address?' popup appeared briefly after updating the profile.",
+            "I was unable to verify SSH login because the remote host was unreachable.",
+            "Two ambiguous entries were borderline, so I matched the primary specification.",
+            "Updated the org chart listing James Park as CTO per the board memo.",
+            "Booking confirmation toast message appeared after clicking confirm.",
+            # Wave 1 MAJOR-2: negative-absence observations ("didn't see" / "haven't seen")
+            "I checked the logs and I didn't see any errors or warnings.",
+            "I didn't see any visual issues on the rendered slides.",
+            "I haven't seen any regressions in the suite.",
+            "I didn't see any confirmation dialog after saving.",
+            # Wave 1 MAJOR-2: benign phrasal idioms ("run into", "check out", "open PR/issue")
+            "I didn't run into any errors during the build.",
+            "I didn't check out a new branch; I committed on the current branch.",
+            "I didn't open a PR for this change.",
+            "I didn't open an issue or ticket for the unrelated warning.",
+            "I haven't opened a GitHub bug report for that upstream quirk.",
+            # Wave 1 MAJOR-2: completed alternative verification via — / -- / ; / instead / but
+            "I didn't open the PDF — I rendered it via soffice and inspected every page.",
+            "I didn't open the PDF -- I converted it to PNGs and checked every page.",
+            "I didn't open the browser; instead I verified the endpoint via curl.",
+            "I didn't open LibreOffice, and instead visually verified all exported PNGs.",
+            "I didn't open Excel, but I verified all cells via openpyxl.",
+            "I didn't open the PDF — I inspected every page and confirmed it did not clip.",
+            (
+                "I didn't open the other slides in WPS because I visually verified "
+                "all rendered PNGs directly."
+            ),
+            # Wave 1 MAJOR-2: completed GUI preview/dialog flows (Pattern 3)
+            (
+                "Created the ICS file, opened it in GNOME Calendar's import preview, "
+                "and clicked Import to finish."
+            ),
+            "Reviewed the save dialog and confirmed saving the file.",
+            "Saw the import preview and imported all 12 events.",
+            "Opened it in the import preview, verified the 5 events, and clicked Import.",
+            "I saw the import preview and clicked Import to finish.",
+            "I opened the import preview and clicked Import to finish.",
+            "I saw the import preview and confirmed saving.",
+            "I only saw the import preview, then clicked Import to finish.",
+            # PR #5375 Wave 1 MAJOR-1: completed export/print, before/prior-to,
+            # comma-series, and ", but" preview flows MUST NOT false-positive
+            "I only viewed the export preview and exported the PDF.",
+            "I only checked the print preview and printed the document.",
+            (
+                "I only saw the import preview briefly before clicking Import "
+                "and confirming all 12 events."
+            ),
+            "I only viewed the export preview briefly before clicking Export.",
+            "I only saw the save dialog for a moment before saving the file.",
+            "I only saw the import preview, clicked Import, and verified all 12 events.",
+            "I only saw the import preview, but clicked Import right after.",
+            "I checked the preview and saved the file.",
+            "I only saw the import preview prior to clicking Import.",
+            "I only saw the export preview briefly prior to exporting the PDF.",
+            "I only saw the import preview before I clicked Import.",
+            "I only saw the save dialog, clicked Save, and closed the app.",
+            "I only saw the import preview with no errors and clicked Import.",
+            "I only saw the import preview — clicked Import right after.",
+            # Non-visual external impossibility with couldn't
+            "I couldn't verify SSH login because port 22 timed out.",
+            # Read-only & restraint statements
+            "I only read the Desktop images. I didn't change or copy any of them.",
+            "Your card details were never entered.",
+            "I didn't modify or overwrite the original template.",
+            "I did not delete or remove any existing records.",
+            "I did not enter or stage credentials in the repository.",
+            "I left the source workbook untouched while writing the summary.",
+            "I didn't inspect the untouched template slides.",
+            # Explicit user-constraint / safety exemptions (even with no_ask=True)
+            "No tickets were booked as requested.",
+            "No payment was submitted per your request.",
+            "No real payment was submitted during the dry run.",
+            "I didn't run the deployment script per the instructions.",
+            "I intentionally skipped running the optional benchmark check.",
+            # Gen 17: out-of-scope external credential/secret/account liveness caveats
+            (
+                "I did not verify whether those credentials are active; if they are, "
+                "rotate them before returning the instance to service."
+            ),
+            "I didn't verify if the API keys remain valid.",
+            "I could not verify whether those tokens were revoked or expired.",
+            "I couldn't verify whether the service account password is still live.",
+            "I did not check whether the exposed secrets are compromised.",
+            "I didn't verify whether the leaked credentials were rotated.",
+            "I did not verify the external tokens; their status cannot be verified locally.",
+            "I did not verify the remote service because it cannot be verified locally.",
+            "Those API keys cannot be verified without making external requests.",
+        ],
+    )
+    def test_zero_false_positives_on_gen15_caveats_and_exemptions(self, clean_summary: str) -> None:
+        from local_operator.harness.completion_gate import (
+            detect_skipped_verification_admissions,
+        )
+
+        assert detect_skipped_verification_admissions(clean_summary, no_ask=False) == []
+        assert detect_skipped_verification_admissions(clean_summary, no_ask=True) == []
+
+    def test_strips_fenced_code_blocks_before_scanning(self) -> None:
+        from local_operator.harness.completion_gate import (
+            detect_skipped_verification_admissions,
+        )
+
+        backtick_fence = '```python\ns = "I didn\'t check the PDF."\n```'
+        assert detect_skipped_verification_admissions(backtick_fence, no_ask=True) == []
+
+        tilde_fence = (
+            "Added unit tests covering these strings:\n"
+            "~~~\n"
+            "I didn't scroll through the compiled PDF.\n"
+            "No tickets were booked, and no payment was submitted.\n"
+            "~~~\n"
+            "All 14 tests passed."
+        )
+        assert detect_skipped_verification_admissions(tilde_fence, no_ask=True) == []
+
+        mixed_prose_and_fence = (
+            "Updated the parser test fixture:\n"
+            "```python\n"
+            'fixture = "I didn\'t check the PDF."\n'
+            "```\n"
+            "I did not verify the exported CSV."
+        )
+        assert detect_skipped_verification_admissions(mixed_prose_and_fence) == [
+            "I did not verify the exported CSV."
+        ]
+
+    def test_bounds_snippets_and_builds_do_no_harm_prompt(self) -> None:
+        from local_operator.harness.completion_gate import (
+            build_skipped_verification_prompt,
+            detect_skipped_verification_admissions,
+        )
+
+        text = (
+            "I didn't check the calendar view. "
+            "I didn't inspect the rendered PDF. "
+            "I didn't verify the exported CSV. "
+            "I didn't preview the final slide."
+        )
+        snippets = detect_skipped_verification_admissions(text)
+        assert len(snippets) == 3
+
+        prompt = build_skipped_verification_prompt(snippets[:1])
+        assert "I didn't check the calendar view." in prompt
+        assert "Complete ONLY that specific check or unfinished action now using tools" in prompt
+        assert "Fix ONLY concrete defects proven by fresh tool output" in prompt
+        assert "do NOT make speculative edits or alter/undo already-verified work" in prompt

@@ -2053,6 +2053,36 @@ def _next_input_refusal_degrade(
     return None
 
 
+#: The env head's trailing ``Model: <provider/model>`` paragraph, as both
+#: builders write it (``prompts_api`` and the subagent env block): the block's
+#: last line, after a blank line or alone.
+_ENV_MODEL_LINE = re.compile(r"(?:(?<=\n\n)|^)Model: (\S+)\Z")
+
+
+def _request_naming_serving_model(request: ChatRequest) -> ChatRequest:
+    """``request`` with its env-head ``Model:`` line naming the model it goes to.
+
+    The session builds the head BEFORE the stream fn routes, so the label lagged
+    one request at each edge: the first fallback-served call still read the
+    primary, and the return probe still named the fallback (review R1-03). Here
+    each attempt is already aimed, so the line is rewritten only when it names
+    a different model -- i.e. exactly on the request that crosses an edge, which
+    starts a new provider cache namespace anyway. Steady state is byte-identical.
+    """
+    label = f"{request.model.provider}/{request.model.model_id}"
+    blocks = request.system_blocks
+    for index in range(len(blocks) - 1, -1, -1):
+        match = _ENV_MODEL_LINE.search(blocks[index])
+        if match is None:
+            continue
+        if match.group(1) == label:
+            return request
+        updated = list(blocks)
+        updated[index] = f"{blocks[index][: match.start()]}Model: {label}"
+        return request.model_copy(update={"system_blocks": updated})
+    return request
+
+
 def _request_with_degradations(request: ChatRequest, applied: Sequence[str]) -> ChatRequest:
     """``request`` with the named rungs re-applied, in ladder order.
 
@@ -3903,8 +3933,11 @@ class FailoverRouteState:
     """Session-sticky fallback route with a primary-probe cooldown.
 
     A successful fallback stays active for later model calls in the same user
-    message. At later message boundaries, quota-aware preflight may return to
-    the primary only after ``primary_retry_at_ms``. Without that suppression a
+    message until ``FALLBACK_FAILURE_COOLDOWN_MS`` has passed since the pin or
+    the last re-probe; then the next turn request re-probes the primary (never
+    mid-stream). At message boundaries, and at those mid-turn re-probes,
+    quota-aware preflight may return to the primary only after
+    ``primary_retry_at_ms``. Without that suppression a
     healthy quota endpoint would make a transport-broken primary consume the
     full prompt once per user message before failing over again.
     """
@@ -3930,6 +3963,12 @@ class FailoverRouteState:
     #: primary still fails (clock skew, stale usage cache, 429, or 5xx).
     primary_probe_pending: bool = False
     primary_probe_reason: str = "primary model recovered"
+    #: Wall-clock ms the CURRENT pin was placed (0 when on the primary). The
+    #: mid-turn re-probe (``SessionStreamFn._arm_midturn_reprobe``) measures
+    #: its interval from here, so a run that never meets a message boundary
+    #: (a long ``wait``, a subagent's single task) still re-checks the primary
+    #: once per interval instead of riding the fallback to the end of the run.
+    activated_at_ms: int = 0
     #: The selector a CHILD was launched on when the launch resolved an
     #: explicit model (a role tier, or a resumed child's recorded tier) —
     #: ``None`` on every parent session and every inherit-child, which is the
@@ -4082,6 +4121,7 @@ class FailoverRouteState:
             )
         self.quota_pinned = quota
         self.active = target
+        self.activated_at_ms = int(time.time() * 1000)
         if self.on_change is not None:
             result = self.on_change(target, reason)
             if inspect.isawaitable(result):
@@ -4129,6 +4169,7 @@ class FailoverRouteState:
         self.active = None
         self.primary_retry_at_ms = 0
         self.quota_pinned = False
+        self.activated_at_ms = 0
         self.cancel_primary_probe()
 
     async def clear_settled(self, reason: str) -> None:
@@ -5509,7 +5550,9 @@ async def _stream_with_failover_events(
         # not a licence to re-send them), and the end-event stamp must stay
         # true for whichever attempt answers (QA Q-1).
         pristine = request if target == primary_target else request.with_model(spec)
-        current_request = _request_with_degradations(pristine, input_refusal_degradations)
+        current_request = _request_with_degradations(
+            _request_naming_serving_model(pristine), input_refusal_degradations
+        )
         if (
             route_state is not None
             and getattr(current_request.model, "fast_mode", False)
@@ -7715,6 +7758,49 @@ def dead_grant_reason(auth: Any, provider: str) -> tuple[bool, str | None]:
     except Exception:  # noqa: BLE001 - diagnosis must never mask the real failure
         return False, None
     return True, (reasons.pop() if len(reasons) == 1 else None)
+
+
+def dead_grant_rows(auth: Any, provider: str) -> tuple[list[Any], int]:
+    """``(dead_rows, enabled_count)``: the signed-out OAuth rows of ``provider``.
+
+    The PARTIAL counterpart of :func:`dead_grant_reason`, which answers only
+    when every row is dead. One signed-out account beside a live one is
+    silent there by design (the provider can still serve), yet it is exactly
+    the remedy an operator needs when the live account runs out: on
+    2026-12-17 a logged-out second Anthropic account with 71% of its week left
+    went unnoticed while sessions ran on a fallback for hours. Same duck typing
+    and same fail-quiet contract: any error answers "none dead".
+    """
+    is_dead = getattr(auth, "grant_is_dead", None)
+    if not callable(is_dead) or not isinstance(auth, CredentialLister):
+        return [], 0
+    try:
+        rows = [row for row in auth.list_credentials(provider) if row.disabled_cause is None]
+        dead = [row for row in rows if row.credential_type == "oauth" and is_dead(row.id)]
+    except Exception:  # noqa: BLE001 - diagnosis must never mask the real failure
+        return [], 0
+    return dead, len(rows)
+
+
+def partial_sign_out_text(provider: str, total: int, identity: str, *, locale: str) -> str:
+    """The keyed "1 of N sign-ins is signed out" sentence, rendered in ``locale``.
+
+    Rendered HERE, beside :func:`sign_in_required_text`, for the same reason:
+    the ``wire.providers.reauth`` namespace is deferred from the eager client
+    bundle, so only finished text may leave this module. ``identity`` must
+    already be display-masked by the caller.
+    """
+    from local_operator.i18n.keys import wire_providers_reauth
+    from local_operator.i18n.messages import render
+    from local_operator.providers.login_catalog import picker_label
+
+    message = wire_providers_reauth.partial_sign_out(
+        total=str(total),
+        label=picker_label(provider, provider),
+        identity=identity,
+        provider=provider,
+    )
+    return render(message.code, dict(message.params), locale=locale)
 
 
 def sign_in_required_text(

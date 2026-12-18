@@ -12,5 +12,13 @@
   "relay.composer.delivery.steer_hint": "Прервать инструмент сразу",
   "relay.composer.delivery.queue_hint": "Ждать, не прерывая инструменты",
   "relay.composer.delivery.both_hint": "Ждать, затем направить, если ожидание затянется",
-  "relay.composer.delivery.both_chip": "очер.→напр."
+  "relay.composer.delivery.both_chip": "очер.→напр.",
+  "relay.composer.inline_reply.cards": "Карточки для ответа · {count, number}",
+  "relay.composer.inline_reply.replying_to": "Ответ на «{label}»",
+  "relay.composer.inline_reply.close": "Закрыть ответ",
+  "relay.composer.inline_reply.review": "Просмотреть ответ",
+  "relay.composer.inline_reply.optional": "Текст (необязательно)",
+  "relay.composer.inline_reply.choose_one": "Выберите один вариант",
+  "relay.composer.inline_reply.desktop": "Только на компьютере",
+  "relay.composer.inline_reply.sent": "Отправлено"
 }

@@ -11,6 +11,10 @@ document script runs; the sheet reads theme tokens, so a light-palette set is th
 single-axis coverage the default dark frames cannot give. Absent, the default
 palette is what every other frame here shows.
 
+NOTE: the relay page's open-on-entry policy (``lib/ask-open-policy.ts``) was deleted by ask
+revamp PR 3a (the page never auto-opens now), so on a current build every frame's
+``--expect`` is "closed"; the rig is kept for the pre-3a build it photographed.
+
 THE SAME SCRIPT RUNS ON BOTH BUILDS IT PHOTOGRAPHS, which is why it never imports the
 policy module: the BEFORE set comes from a detached worktree of the pre-change build (whose
 ``local_operator/mobile/web/dist`` is built from that tree's sources), the AFTER set from the

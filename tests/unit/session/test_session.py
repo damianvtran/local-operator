@@ -1704,7 +1704,8 @@ async def test_model_switch_record_deduplicates(tmp_path):
 @pytest.mark.asyncio
 async def test_failover_route_settled_journals_a_transient_switch(tmp_path):
     """A failover fallback tells the model it is now on a fallback, marked
-    transient so it does not adopt the fallback as its identity."""
+    transient so it does not adopt the fallback as its identity, and persisted
+    so the fact survives reload while the restored route keeps serving."""
     session = make_session(tmp_path, ScriptedStream([]))
 
     class _Target:
@@ -1720,17 +1721,22 @@ async def test_failover_route_settled_journals_a_transient_switch(tmp_path):
     assert len(switches) == 1
     text = switches[-1].details["text"]
     assert "You are now running as zai/glm-5.3" in text
-    assert "temporary fallback" in text
+    assert "You stay on this fallback until a later [model switch] record" in text
     assert switches[-1].details["transient"] is True
 
-    # R1: a transient fallback record is live-context-only — it must NOT be
-    # persisted, or a resume would replay a stale fallback the session is no
-    # longer on.
-    dumped = "\n".join(
-        __import__("json").dumps(e.payload, default=str) for e in session._transcript.entries()
-    )
-    assert SESSION_MODEL_SWITCH_MESSAGE_TYPE not in dumped
-    assert not _is_persistable_message(switches[-1])
+    # The fallback record IS persisted now: the route itself is restored on
+    # resume (``active_model_route``), so the record stays true there, and a
+    # resume that drops the route journals its own correction
+    # (``Session._journal_dropped_route``). A live-only row was lost to
+    # reload while the fallback kept serving (2026-12-18).
+    persisted = [
+        e.payload
+        for e in session._transcript.entries()
+        if SESSION_MODEL_SWITCH_MESSAGE_TYPE in __import__("json").dumps(e.payload, default=str)
+    ]
+    assert len(persisted) == 1
+    assert switches[-1].details["persist"] is True
+    assert _is_persistable_message(switches[-1])
     await session.dispose()
 
 
@@ -7148,40 +7154,34 @@ async def test_render_history_omits_a_payload_the_store_lost(tmp_path, monkeypat
         for message in rendered
         for block in message.content
     )
-    # The ARCHIVE keeps its digest reference at this point, so /export, a fork,
-    # and a session rehydrated from a RESTORED store still see the image — on a
-    # session that has not folded since. That qualifier is load-bearing, not
-    # hedging: see test_the_digest_reference_is_lost_by_a_prune_fold below, which
-    # pins the fold that does destroy it (round 1 review, MAJOR 3).
+    # The ARCHIVE keeps its digest reference at this point — and across
+    # subsequent prune folds too (see test_the_digest_reference_survives_a_prune_fold
+    # below) — so /export, a fork, and a session rehydrated from a RESTORED
+    # store still see the image.
     assert '"attachment"' in transcript.path.read_text(encoding="utf-8")
 
 
 @pytest.mark.asyncio
-async def test_the_digest_reference_is_lost_by_a_prune_fold(tmp_path, monkeypatch):
-    """What actually survives, proven rather than assumed (round 1 review, MAJOR 3).
+async def test_the_digest_reference_survives_a_prune_fold(tmp_path, monkeypatch):
+    """The attachment digest reference survives ``build_llm_history`` + ``compact_file``.
 
-    ``_resolve_attachments`` replaces the digest with the empty placeholder IN
-    PLACE on the stored entry's payload, and ``compact_file`` re-serializes the
-    entries — so the first prune fold after a replay writes the placeholder over
-    the reference and the image becomes unrecoverable even from a restored
-    store. The render-seam fix is unaffected (the block was empty either way),
-    but the "the transcript is untouched" claim is only true UNTIL the fold, and
-    this test is the boundary rather than a comment asserting it.
-
-    The mutation is pre-existing in ``transcript.py`` and deliberately NOT fixed
-    here: it is a different slice, and this PR's own evidence should not imply a
-    guarantee it does not provide.
+    ``_resolve_attachments`` deep-copies payloads instead of mutating resident
+    entries in place, so replaying a missing attachment and then running a
+    prune fold rewrites the file while keeping the original ``"attachment"``
+    digest intact — neither overwritten by an empty placeholder nor replaced
+    with inline base64.
     """
     store_root = tmp_path / "attachments"
     monkeypatch.setattr("local_operator.session.attachments.attachments_dir", lambda: store_root)
     transcript = Transcript(tmp_path / "session")
     transcript._attachments = AttachmentStore(store_root)
+    raw_b64 = _large_png_b64()
     await transcript.append_message(
         Message(
             role="user",
             content=[
                 TextContent(text="the shot"),
-                ImageContent(data=_large_png_b64(), mime_type="image/png"),
+                ImageContent(data=raw_b64, mime_type="image/png"),
             ],
         )
     )
@@ -7191,16 +7191,16 @@ async def test_the_digest_reference_is_lost_by_a_prune_fold(tmp_path, monkeypatc
 
     assert '"attachment"' in transcript.path.read_text(encoding="utf-8")
 
-    transcript.build_llm_history()  # the replay that mutates the entry in place
+    transcript.build_llm_history()  # must not mutate the resident entry in place
 
     await transcript.append_prune(transcript._entries[1].id, "[pruned]")
     reclaimed = await transcript.compact_file(min_reclaim_bytes=0)
 
     assert reclaimed > 0, "the fold must have actually rewritten the file"
-    assert '"attachment"' not in transcript.path.read_text(encoding="utf-8"), (
-        "the digest survived the fold — if this now passes, the in-place mutation was "
-        "fixed and the scoped claims in _without_unresolvable_frames can be widened"
-    )
+    after_fold = transcript.path.read_text(encoding="utf-8")
+    assert '"attachment"' in after_fold
+    assert raw_b64 not in after_fold
+    assert '"data":""' not in after_fold
 
 
 @pytest.mark.asyncio

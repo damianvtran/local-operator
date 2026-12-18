@@ -372,7 +372,7 @@ class GuestWorkerConfig(BaseModel):
     warm_audit_rounds: int = Field(default=0, ge=0, le=2)
     completion_verification: Literal["off", "auto", "on"] = "auto"
     completion_verification_strategy: Literal["verified", "deterministic", "finisher", "critic"] = (
-        "verified"
+        "deterministic"
     )
     finisher_max_requests: int = Field(default=12, ge=1)
     finisher_wall_s: float = Field(default=180.0, gt=0.0)
@@ -885,46 +885,61 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
             f"- `{ask_tool}`: ask the user a clarifying question when the request is "
             "ambiguous or missing required information."
         )
-    ask_guidance = (
-        f" In this session, `{ask_tool}` is your active user-clarification channel "
-        "(superseding any generic note about no `ask` tool): if a requirement is "
-        "genuinely ambiguous, missing key details, or hits a real constraint trade-off "
-        f"(such as an unavailable option), call `{ask_tool}` to clarify instead of "
-        "guessing or abandoning the task incomplete."
-        if config.ask_dir
-        else ""
-    )
-    checkout_clause = (
-        f"and if a site marks a selected preference as best-effort, clarify via `{ask_tool}` "
-        "when needed or complete checkout and note any unguaranteed detail in your summary"
-        if config.ask_dir
-        else (
-            "and complete checkout even if a site marks a selected preference as best-effort "
-            "(note any unguaranteed detail in your summary)"
-        )
-    )
     lines.extend(
         [
+            "Operating rules:",
             (
-                "Use native tools (`read`, `write`, `edit`, `glob`, `grep`, `bash`, `eval`) "
-                "for files, data, scripts, and headless rendering; keep interactive web-app "
-                "submissions and session cookies in the live browser (respecting any task "
-                "rule against programmatic/DOM bypasses). Batch work coarsely: run one "
-                "complete script per phase in `eval`/`bash` instead of micro-probing, "
-                "combine file changes into one `edit(edits=[...])` call, batch predictable "
-                "GUI actions, and verify Office/PDF/LaTeX deliverables via `read` "
-                "(`visual=true`) or isolated headless LibreOffice + `eval` `show_image` "
-                "(compact labeled grids first, full-res zoom only for dense text/numbers/"
-                "defects). Update existing `.pptx`/`.xlsx`/`.docx`/`.tex` files in place "
-                "preserving layouts, charts/graphics, structured lists/tables, filenames, "
-                "and exact source precision. Treat the task as authorization to complete "
-                "requested bookings/purchases/submissions: visually confirm final purchases "
-                f"or seat selections on the rendered UI (never raw coordinate math alone) "
-                f"{checkout_clause}; send routine chat/email replies directly after "
-                f"programmatic verification without per-message draft screenshots.{ask_guidance}"
+                "- **Native tools & origins:** Prefer direct native file/shell/Python tools "
+                "(`bash`, persistent `eval`, `read`, `edit`) whenever faster or more reliable "
+                "than GUI driving — including reading/parsing data, calling local app HTTP/CDP "
+                "APIs, and running one coarse script per phase (never micro-probing or writing "
+                "`pyautogui` click-loops inside `eval` when DOM/Playwright/APIs work) — while "
+                "keeping interactive web-app submissions and session cookies on the app's "
+                "original browser origin/port (never proxy a local app onto another port)."
+            ),
+            (
+                "- **In-place OOXML & visual checks:** Inspect documents/slides/videos via "
+                "`read` (`visual=true`) or `eval` `show_image`, and update existing "
+                "`.pptx`/`.xlsx`/`.docx`/`.tex` files in place preserving native charts, "
+                "template layouts, filenames, and exact source precision — edit existing XML "
+                "shapes/text/data directly and never clear slide `spTree` or redraw template "
+                "slides/native charts from scratch."
+            ),
+            (
+                "- **Spatial UI & completing flows:** For spatial UI selections (venue seating "
+                "maps, grids, itineraries), visually verify physical adjacency on the rendered "
+                "map (never assume consecutive seat numbers are adjacent) and compare all "
+                "in-budget options against every preference; complete requested bookings, "
+                "purchases, and submissions even when a site marks a selected preference "
+                "(such as seat letters) as best-effort (report any unguaranteed detail in your "
+                "summary rather than abandoning checkout), and finish requested GUI "
+                "import/save/submit dialogs rather than stopping on a preview window."
+            ),
+            (
+                "- **Pre-finish cross-deliverable audit:** On multi-part tasks, run one "
+                "concise verification pass (1 script/turn) before your final reply checking "
+                "every clause of the request and every read message/chat/memo update against "
+                "the final saved deliverables and companion reports/decks/tables/project XML "
+                "(`.docx`, `.pptx`, `.tex`, `.mlt`, `.xlsx`) to confirm zero missing sections, "
+                "exact metric match to the final data artifact, and zero residual observed "
+                "visual defects (fix any real defect instead of caveating) — only take "
+                "follow-up steps if that check uncovers a real defect or mismatch, and never "
+                "re-verify items already confirmed clean."
+            ),
+            (
+                "- **Isolated multi-item checks:** When verifying checklists or multiple "
+                "items, test each item against clean state so one failure does not contaminate "
+                "unrelated items."
             ),
         ]
     )
+    if config.ask_dir:
+        lines.append(
+            f"- **User clarification:** In this session, `{ask_tool}` is your active "
+            "user-clarification channel: clarify genuinely ambiguous, missing, or "
+            f"unavailable requirements via `{ask_tool}` instead of guessing, and do not "
+            "abandon orders over best-effort preference notices."
+        )
     if config.current_date and config.current_date.strip():
         lines.append(f"Current date: {config.current_date.strip()}")
     lines.extend(["", "Task:", config.instruction])
@@ -1249,6 +1264,86 @@ def _extract_error_text(event_or_error: AgentEndEvent | str | None) -> str:
         return event_or_error
     err = getattr(event_or_error, "error", None)
     return err if isinstance(err, str) else ""
+
+
+def _resolve_guest_worker_terminal_outcome(
+    *,
+    status: str,
+    terminal_reason: str,
+    error_diagnostic: str | None,
+    wall_fired: bool,
+    admission_stop_reason: str | None,
+    last_agent_end: AgentEndEvent | None,
+    repair_stopped_at_budget: bool,
+    unverified_check_stopped_at_budget: bool,
+    integrity_gate_stopped_at_budget: bool,
+    visual_gate_stopped_at_budget: bool,
+    skipped_verification_stopped_at_budget: bool,
+    warm_verify_stopped_at_budget: bool,
+    warm_audit_stopped_at_budget: bool,
+) -> tuple[str, str, str | None]:
+    """Resolve terminal ``(status, terminal_reason, error_diagnostic)`` for a run.
+
+    Priority:
+    1. ``wall_fired`` -> ``("wall_timeout", "wall-timeout")``
+    2. ``admission_stop_reason`` -> ``("budget_cap", admission_stop_reason)``
+    3. ``stop_reason == "error"`` -> ``("failed", "error")`` (never masked as
+       ``status="completed"`` by any scoped-gate budget hit; note that
+       ``ScopedRequestBudgetExceeded`` emits ``stop_reason="aborted"``, never
+       ``"error"``)
+    4. Any ``*_stopped_at_budget`` flag -> ``("completed", "<gate>-request-budget")``
+    5. Any remaining unclean turn end -> ``("failed", stop_reason or "turn-error")``
+    """
+    if wall_fired:
+        return "wall_timeout", "wall-timeout", error_diagnostic
+    if admission_stop_reason is not None:
+        return "budget_cap", admission_stop_reason, error_diagnostic
+
+    last_stop_reason = _extract_stop_reason(last_agent_end)
+    # Existing post-kickoff verifier repair contract: when kickoff already
+    # succeeded and a transient upstream error occurs with zero repair requests
+    # remaining, ``_prompt_with_recovery`` intentionally marks ``repair_budget``
+    # exhausted rather than sleeping backoff or failing the episode.
+    if repair_stopped_at_budget and (
+        last_stop_reason != "error" or _is_transient_upstream_error(last_agent_end)
+    ):
+        return "completed", "repair-request-budget", error_diagnostic
+
+    budget_reason: str | None = None
+    if unverified_check_stopped_at_budget:
+        budget_reason = "unverified-check-request-budget"
+    elif integrity_gate_stopped_at_budget:
+        budget_reason = "integrity-gate-request-budget"
+    elif visual_gate_stopped_at_budget:
+        budget_reason = "visual-gate-request-budget"
+    elif skipped_verification_stopped_at_budget:
+        budget_reason = "skipped-verification-request-budget"
+    elif warm_verify_stopped_at_budget:
+        budget_reason = "warm-verify-request-budget"
+    elif warm_audit_stopped_at_budget:
+        budget_reason = "warm-audit-request-budget"
+
+    if last_stop_reason == "error" or (
+        budget_reason is None and not _turn_ended_cleanly(last_agent_end)
+    ):
+        failed_reason = last_stop_reason or "turn-error"
+        resolved_error = error_diagnostic
+        if resolved_error is None:
+            turn_err = _extract_error_text(last_agent_end).strip()
+            if not turn_err:
+                for msg in reversed(getattr(last_agent_end, "messages", None) or ()):
+                    if getattr(msg, "role", None) == "assistant":
+                        msg_err = getattr(msg, "error_message", None) or getattr(msg, "error", None)
+                        if isinstance(msg_err, str) and msg_err.strip():
+                            turn_err = msg_err.strip()
+                        break
+            resolved_error = turn_err or f"turn ended with stop_reason={failed_reason}"
+        return "failed", failed_reason, resolved_error
+
+    if budget_reason is not None:
+        return "completed", budget_reason, error_diagnostic
+
+    return status, terminal_reason, error_diagnostic
 
 
 def _is_permanent_error(event_or_error: AgentEndEvent | str | None) -> bool:
@@ -2241,6 +2336,9 @@ async def run_guest_worker(
             kickoff = build_kickoff_prompt(config)
             repair_stopped_at_budget = False
             unverified_check_stopped_at_budget = False
+            integrity_gate_stopped_at_budget = False
+            visual_gate_stopped_at_budget = False
+            skipped_verification_stopped_at_budget = False
             warm_verify_stopped_at_budget = False
             warm_audit_stopped_at_budget = False
             try:
@@ -2596,6 +2694,12 @@ async def run_guest_worker(
                         repair_stopped_at_budget = True
                     if core_cv_telemetry.get("unverified_check_budget_hit"):
                         unverified_check_stopped_at_budget = True
+                    if core_cv_telemetry.get("integrity_gate_budget_hit"):
+                        integrity_gate_stopped_at_budget = True
+                    if core_cv_telemetry.get("visual_gate_budget_hit"):
+                        visual_gate_stopped_at_budget = True
+                    if core_cv_telemetry.get("skipped_verification_budget_hit"):
+                        skipped_verification_stopped_at_budget = True
                     if core_cv_telemetry.get("warm_verify_budget_hit"):
                         warm_verify_stopped_at_budget = True
                 if convergence_timer is not None:
@@ -2651,27 +2755,25 @@ async def run_guest_worker(
                     admission_uninstall()
                     admission_uninstall = None
 
-        if wall_fired:
-            status = "wall_timeout"
-            terminal_reason = "wall-timeout"
-        elif admission is not None and admission.stop is not None:
-            status = "budget_cap"
-            terminal_reason = admission.stop.reason
-        elif repair_stopped_at_budget:
-            status = "completed"
-            terminal_reason = "repair-request-budget"
-        elif unverified_check_stopped_at_budget:
-            status = "completed"
-            terminal_reason = "unverified-check-request-budget"
-        elif warm_verify_stopped_at_budget:
-            status = "completed"
-            terminal_reason = "warm-verify-request-budget"
-        elif warm_audit_stopped_at_budget:
-            status = "completed"
-            terminal_reason = "warm-audit-request-budget"
-        elif not _turn_ended_cleanly(last_agent_end):
-            status = "failed"
-            terminal_reason = _extract_stop_reason(last_agent_end) or "turn-error"
+        status, terminal_reason, error_diagnostic = _resolve_guest_worker_terminal_outcome(
+            status=status,
+            terminal_reason=terminal_reason,
+            error_diagnostic=error_diagnostic,
+            wall_fired=wall_fired,
+            admission_stop_reason=(
+                admission.stop.reason
+                if admission is not None and admission.stop is not None
+                else None
+            ),
+            last_agent_end=last_agent_end,
+            repair_stopped_at_budget=repair_stopped_at_budget,
+            unverified_check_stopped_at_budget=unverified_check_stopped_at_budget,
+            integrity_gate_stopped_at_budget=integrity_gate_stopped_at_budget,
+            visual_gate_stopped_at_budget=visual_gate_stopped_at_budget,
+            skipped_verification_stopped_at_budget=skipped_verification_stopped_at_budget,
+            warm_verify_stopped_at_budget=warm_verify_stopped_at_budget,
+            warm_audit_stopped_at_budget=warm_audit_stopped_at_budget,
+        )
     except (asyncio.CancelledError, KeyboardInterrupt) as cancel_err:
         status = "cancelled"
         terminal_reason = type(cancel_err).__name__
@@ -2956,6 +3058,9 @@ async def run_guest_worker(
                 if isinstance(raw_integrity_reqs, int) and not isinstance(raw_integrity_reqs, bool)
                 else 0
             )
+            core_integrity_gate_budget_hit = bool(
+                core_cv_telemetry.get("integrity_gate_budget_hit", False)
+            )
             raw_visual_count = core_cv_telemetry.get("visual_gate_triggered_count", 0)
             core_visual_gate_triggered_count = (
                 int(raw_visual_count)
@@ -2974,6 +3079,28 @@ async def run_guest_worker(
                 int(raw_visual_reqs)
                 if isinstance(raw_visual_reqs, int) and not isinstance(raw_visual_reqs, bool)
                 else 0
+            )
+            core_visual_gate_budget_hit = bool(
+                core_cv_telemetry.get("visual_gate_budget_hit", False)
+            )
+            core_skipped_verification_triggered = bool(
+                core_cv_telemetry.get("skipped_verification_triggered", False)
+            )
+            raw_skipped_snippets = core_cv_telemetry.get("skipped_verification_snippets")
+            core_skipped_verification_snippets = (
+                [str(item) for item in raw_skipped_snippets if item]
+                if isinstance(raw_skipped_snippets, Sequence)
+                and not isinstance(raw_skipped_snippets, (str, bytes))
+                else []
+            )
+            raw_skipped_reqs = core_cv_telemetry.get("skipped_verification_requests", 0)
+            core_skipped_verification_requests = (
+                int(raw_skipped_reqs)
+                if isinstance(raw_skipped_reqs, int) and not isinstance(raw_skipped_reqs, bool)
+                else 0
+            )
+            core_skipped_verification_budget_hit = bool(
+                core_cv_telemetry.get("skipped_verification_budget_hit", False)
             )
             core_warm_verify_triggered = bool(core_cv_telemetry.get("warm_verify_triggered", False))
             raw_warm_verify_reqs = core_cv_telemetry.get("warm_verify_requests", 0)
@@ -3071,9 +3198,15 @@ async def run_guest_worker(
                 "integrity_gate_triggered_count": core_integrity_gate_triggered_count,
                 "integrity_gate_defects": core_integrity_gate_defects,
                 "integrity_gate_requests": core_integrity_gate_requests,
+                "integrity_gate_budget_hit": core_integrity_gate_budget_hit,
                 "visual_gate_triggered_count": core_visual_gate_triggered_count,
                 "visual_gate_paths": core_visual_gate_paths,
                 "visual_gate_requests": core_visual_gate_requests,
+                "visual_gate_budget_hit": core_visual_gate_budget_hit,
+                "skipped_verification_triggered": core_skipped_verification_triggered,
+                "skipped_verification_snippets": core_skipped_verification_snippets,
+                "skipped_verification_requests": core_skipped_verification_requests,
+                "skipped_verification_budget_hit": core_skipped_verification_budget_hit,
                 "warm_verify_triggered": core_warm_verify_triggered,
                 "warm_verify_requests": core_warm_verify_requests,
                 "warm_verify_tool_calls": core_warm_verify_tool_calls,
@@ -3179,7 +3312,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Override config.completion_verification_strategy "
             "('verified', 'deterministic', 'finisher', or 'critic'; "
-            "default 'verified' in GuestWorkerConfig)."
+            "default 'deterministic' in GuestWorkerConfig)."
         ),
     )
     parser.add_argument(

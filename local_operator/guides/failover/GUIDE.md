@@ -195,10 +195,14 @@ alternative is refusing to route on a provider that was probably fine.
 
 ## Sticky routing, and the way back up
 
-A successful fallback **stays pinned** for the rest of the user message: later
-tool calls and other model calls in that turn go to the same target. A turn that
-silently changed models halfway through would produce a transcript no one can
-reason about.
+A successful fallback **stays pinned within a request, and between requests
+until 5 minutes have passed** (`FALLBACK_FAILURE_COOLDOWN_MS`) since the pin or
+the last re-probe. Then the next model call of the turn re-probes the primary,
+exactly as a new user message would. A route **never changes mid-stream**; it
+changes only between requests, and every change is announced (below). A turn
+that rides a fallback to its end can last hours when it is answering job
+results, peer messages and wakes, which is how a session stayed on a fallback
+for ~15 hours after its primary's quota came back.
 
 Returning to the primary is three separate mechanisms:
 
@@ -229,10 +233,15 @@ Returning to the primary is three separate mechanisms:
   loop-back sweep re-walks benched targets before declaring a turn exhausted, so
   it can delay a target but never remove the last route to a served turn.
 
-**Running subagents never meet a message boundary.** A subagent's whole task is
-one user message, so a child that fell back stays there until it finishes —
-even after the primary's quota returns. Two hub ops give it a boundary without
-ending its turn:
+**Running subagents never meet a message boundary, so they re-probe on the
+timer.** A subagent's whole task is one user message. The same 5-minute
+mid-turn re-probe that covers a long parent turn covers every child (each child
+owns its own route state), so a child that fell back returns to its pin once
+the primary is usable again. A pinned child starts on its own pin, never on
+its parent's current fallback; if the pin cannot serve, it fails over by the
+same rules as a top-level session, and both the descent and the return are
+announced on the parent's stream. Two hub ops still give it a boundary
+immediately:
 
 - **`hub op='set_model'`** (`model='inherit'`, `provider/id`, or omitted to
   only re-probe; `cascade=true` for the whole running subtree) applies at the
@@ -248,6 +257,16 @@ ending its turn:
 `hub list` and `jobs` show each child's served model when it differs from its
 primary: `pinned X, ran on Y` for a pinned child, `on Y (primary X)` for one
 that inherits.
+
+**Every route change is visible to the model.** The system prompt's `Model:`
+line names the model actually serving, and both edges (falling back, coming
+back, including a hub or `/model` withdrawal) write a persisted
+`session_model_switch` record, so the model still knows after compaction or a
+reload. When one of several sign-ins for the primary's provider is signed out,
+the session says so once per account ("1 of 2 Anthropic sign-ins is signed
+out … /login anthropic") instead of skipping it: that account may hold the
+quota the fallback is replacing. Each preflight branch that keeps a fallback
+pinned logs its reason to runtime.log (`fallback … kept for …`).
 
 ## Retry and backoff
 

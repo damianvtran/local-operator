@@ -326,6 +326,17 @@ _GOOGLE_NATIVE_HOSTINGS = frozenset({"google", "google-vertex"})
 _GEMINI_3_PLUS = EffortSupport(("low", "medium", "high"), hostings=_GOOGLE_NATIVE_HOSTINGS)
 _GEMINI_4_NEON = EffortSupport(("low", "medium", "high", "xhigh"), hostings=_GOOGLE_NATIVE_HOSTINGS)
 
+# Together AI's hosted DeepSeek V4.1 Flash checkpoints accept none/low/high/xhigh/max
+# (default high) and reject minimal/medium with HTTP 400 (measured in Radient's
+# together.go poc A3/A4; OpenAICompatClient also translates minimal->low and
+# medium->high on the wire for defence in depth). Scoped to ``together`` so
+# aggregator routes keep their own effort policy.
+_TOGETHER_DEEPSEEK_FLASH = EffortSupport(
+    ("none", "low", "high", "xhigh", "max"),
+    default="high",
+    hostings=frozenset({"together"}),
+)
+
 #: First match wins, so the narrower Anthropic generations are listed before the
 #: forward-reading ``5 and above`` arm. Patterns are ``search``ed against the
 #: lowercased id so an aggregator prefix (``anthropic/claude-opus-5``,
@@ -418,6 +429,8 @@ _EFFORT_TABLE: tuple[tuple[re.Pattern[str], EffortSupport], ...] = (
     # 2.x (``gemini-2.5-pro``) is excluded on purpose: it takes
     # ``thinkingBudget``, which this client does not send.
     (re.compile(r"(?:^|/)gemini-(?:[3-9]|[1-9]\d{1,2})(?!\d)"), _GEMINI_3_PLUS),
+    # Together AI DeepSeek V4.1 Flash checkpoints (1214, 1214-spot, 1017, undated).
+    (re.compile(r"(?:^|/)deepseek-v4\.1-flash(?:[-:]|$)"), _TOGETHER_DEEPSEEK_FLASH),
 )
 
 

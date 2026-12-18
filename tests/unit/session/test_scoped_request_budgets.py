@@ -204,7 +204,8 @@ def test_delegation_guidance_system_md_and_task_tool_description() -> None:
     assert "keep sequential or single-target work in warm context" in rendered
     assert "2+ independent concurrent workstreams" in rendered
     assert "per team policy" in rendered
-    assert "one owner per mutable state" in rendered
+    assert "one writer per mutable workspace/file at a time" in rendered
+    assert "one owner per mutable state" not in rendered
     assert "batch calls" not in rendered
 
     desc = _task_tool_description(model_choice=True)
@@ -770,4 +771,52 @@ def test_scoped_request_budget_warm_adversarial_verify_refusal_message() -> None
     assert exc_info.value.scope == "warm-adversarial-verify"
     assert exc_info.value.used == 8
     assert exc_info.value.limit == 8
+    assert budget.exhausted is True
+
+
+@pytest.mark.parametrize(
+    ("scope", "limit", "expected_prefix"),
+    [
+        (
+            "artifact-integrity-gate",
+            12,
+            "Artifact integrity repair request budget reached (11 of 12 requests used)",
+        ),
+        (
+            "visual-inspection-gate",
+            6,
+            "Visual inspection request budget reached (5 of 6 requests used)",
+        ),
+        (
+            "skipped-verification-gate",
+            8,
+            "Skipped-verification check request budget reached (7 of 8 requests used)",
+        ),
+    ],
+)
+def test_scoped_request_budget_parent_gate_refusal_messages(
+    scope: str, limit: int, expected_prefix: str
+) -> None:
+    """Gen 16.1: Step 2.25, Step 2.30, and Step 2.45 scopes emit explicit parent-turn
+    refusal messages (never the default ``Subagent request budget reached`` cue)."""
+    budget = ScopedRequestBudget(limit, scope=scope)
+    for idx in range(limit - 1):
+        assert budget.tool_refusal_message() is None
+        finish, _rollback = budget.admit(f"{scope}-{idx + 1}")
+        finish()
+
+    cue = budget.tool_refusal_message()
+    assert cue is not None
+    assert expected_prefix in cue
+    assert "stop calling tools and present your concise final summary now." in cue
+    assert "Subagent request budget" not in cue
+    assert budget.tool_calls_refused == 1
+
+    finish, _rollback = budget.admit(f"{scope}-{limit}")
+    finish()
+    with pytest.raises(ScopedRequestBudgetExceeded) as exc_info:
+        budget.admit(f"{scope}-{limit + 1}")
+    assert exc_info.value.scope == scope
+    assert exc_info.value.used == limit
+    assert exc_info.value.limit == limit
     assert budget.exhausted is True

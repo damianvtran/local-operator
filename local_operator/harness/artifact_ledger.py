@@ -22,11 +22,14 @@ filesystem/git delta scans.
 from __future__ import annotations
 
 import ast
+import hashlib
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
+import tempfile
 import time
 from collections import deque
 from collections.abc import Mapping, Sequence
@@ -93,6 +96,17 @@ _BASELINE_PRIORITY_ROOT_DIRS: tuple[str, ...] = ("Desktop", "Documents")
 _BASELINE_SKIP_ROOT_DIRS: frozenset[str] = frozenset({"Templates", "Library"})
 #: Hard cap on pre-mutation structural fingerprints retained per turn (<6 KiB).
 MAX_PRE_MUTATION_FINGERPRINTS = 32
+#: OOXML deliverable extensions eligible for bounded pre-mutation backup copies
+#: (restricted to the exact formats consumed by ``PPTX_TEMPLATE_WIPED``,
+#: ``PPTX_CHART_DROPPED``, and ``XLSX_CHART_DROPPED`` so unrelated formats never
+#: consume the 4-file per-turn backup cap).
+PRE_MUTATION_BACKUP_EXTENSIONS: frozenset[str] = frozenset({".pptx", ".xlsx", ".xlsm"})
+#: Maximum file size eligible for a pre-mutation OOXML backup copy (25 MiB).
+PRE_MUTATION_BACKUP_MAX_BYTES = 25 * 1024 * 1024
+#: Hard cap on pre-mutation OOXML backup copies per turn.
+PRE_MUTATION_BACKUP_MAX_COUNT = 4
+#: Dedicated hidden subdirectory under session scratchpad holding per-turn backups.
+PRE_MUTATION_BACKUP_DIRNAME = ".pre_mutation_backups"
 #: Upper clock-skew slack (2 s) on passive mtime delta scans so future-dated OS
 #: image files on backdated VMs never enter ``mutated_files``.
 _UPPER_MTIME_SLACK_NS = 2_000_000_000
@@ -385,6 +399,7 @@ SKIP_DIR_NAMES: frozenset[str] = frozenset(
         ".snap",
         ".thumbnails",
         ".nv",
+        PRE_MUTATION_BACKUP_DIRNAME,
     }
 )
 
@@ -1200,12 +1215,97 @@ def _is_xdg_template_path(rel_path: str) -> bool:
 is_xdg_template_path = _is_xdg_template_path
 
 
+def _canonical_backup_key(path: Path | str) -> str:
+    """Return a canonical resolved path string used to key pre-mutation backups."""
+    expanded = Path(path).expanduser()
+    try:
+        return os.path.realpath(str(expanded))
+    except OSError:
+        return str(expanded)
+
+
+def _maybe_copy_pre_mutation_backup(
+    disk_path: Path,
+    backup_dir: Path | None,
+    backups: dict[str, Path],
+    *,
+    max_backups: int = PRE_MUTATION_BACKUP_MAX_COUNT,
+    max_bytes: int = PRE_MUTATION_BACKUP_MAX_BYTES,
+) -> Path | None:
+    """Copy a pristine pre-mutation OOXML file into ``backup_dir`` when eligible.
+
+    Bounded to ``max_backups`` files per turn and ``<= max_bytes`` per file,
+    deduplicated by canonical resolved path, collision-free across identically
+    named files in different subdirectories, and never raises on ``OSError``.
+    """
+    if backup_dir is None or max_backups <= 0:
+        return None
+    if disk_path.suffix.lower() not in PRE_MUTATION_BACKUP_EXTENSIONS:
+        return None
+    canon = _canonical_backup_key(disk_path)
+    existing = backups.get(canon)
+    if existing is not None:
+        return existing
+    if len(backups) >= max_backups:
+        return None
+    try:
+        st = disk_path.stat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > max_bytes:
+            return None
+        real_backup_root = Path(os.path.realpath(str(backup_dir)))
+        try:
+            Path(canon).relative_to(real_backup_root)
+            return None
+        except ValueError:
+            pass
+        if backup_dir.is_symlink():
+            return None
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        sha8 = hashlib.sha256(canon.encode("utf-8", errors="replace")).hexdigest()[:8]
+        safe_base = Path(disk_path.name).name
+        dest = backup_dir / f"{sha8}_{safe_base}"
+        # Guard against both regular collisions and dangling symlinks inside
+        # ``backup_dir`` (``Path.exists()`` is False for dangling symlinks).
+        if os.path.lexists(dest) or dest.is_symlink():
+            fd, unique_name = tempfile.mkstemp(
+                prefix=f"{sha8}_",
+                suffix=f"_{safe_base}",
+                dir=str(backup_dir),
+            )
+            os.close(fd)
+            dest = Path(unique_name)
+        # Copy data only (never ``copy2``) so read-only ``0o444`` source bits
+        # are not preserved onto backups (keeping Windows ``rmtree`` reliable).
+        shutil.copyfile(disk_path, dest)
+    except OSError:
+        return None
+    backups[canon] = dest
+    return dest
+
+
+def cleanup_pre_mutation_backups(backup_dir: Path | str | None) -> None:
+    """Remove the dedicated per-turn ``.pre_mutation_backups`` directory safely."""
+    if backup_dir is None:
+        return
+    try:
+        target = Path(backup_dir)
+        if target.name != PRE_MUTATION_BACKUP_DIRNAME:
+            return
+        shutil.rmtree(target, ignore_errors=True)
+    except OSError:
+        pass
+
+
 def capture_workspace_baseline(
     cwd: Path | str,
     *,
     max_entries: int = DEFAULT_BASELINE_MAX_ENTRIES,
     max_wall_ms: float = DEFAULT_BASELINE_MAX_WALL_MS,
     max_fingerprints: int = DEFAULT_BASELINE_MAX_FINGERPRINTS,
+    backup_dir: Path | str | None = None,
+    backups_out: dict[str, Path] | None = None,
+    max_backups: int = PRE_MUTATION_BACKUP_MAX_COUNT,
+    max_backup_bytes: int = PRE_MUTATION_BACKUP_MAX_BYTES,
 ) -> tuple[dict[str, tuple[int, int]], dict[str, StructuralFingerprint]]:
     """Bounded off-loop turn-start snapshot of workspace file stats & structural fingerprints.
 
@@ -1323,12 +1423,28 @@ def capture_workspace_baseline(
                 other_dirs.append(child_dir)
 
     initial_fingerprints: dict[str, StructuralFingerprint] = {}
+    fingerprinted_ooxml: list[Path] = []
     for rel_path, file_path in fp_candidates:
         if time.monotonic() >= deadline:
             break
         fp = capture_structural_fingerprint(file_path)
         if fp is not None:
             initial_fingerprints[rel_path] = fp
+            if file_path.suffix.lower() in PRE_MUTATION_BACKUP_EXTENSIONS:
+                fingerprinted_ooxml.append(file_path)
+
+    if backup_dir is not None and backups_out is not None and fingerprinted_ooxml:
+        resolved_backup_dir = Path(backup_dir).expanduser()
+        for file_path in fingerprinted_ooxml:
+            if len(backups_out) >= max_backups:
+                break
+            _maybe_copy_pre_mutation_backup(
+                file_path,
+                resolved_backup_dir,
+                backups_out,
+                max_backups=max_backups,
+                max_bytes=max_backup_bytes,
+            )
 
     return baseline_stats, initial_fingerprints
 
@@ -3103,6 +3219,8 @@ class ExecutionArtifactLedger:
         baseline_stats: Mapping[str, tuple[int, int]] | None = None,
         initial_fingerprints: Mapping[str, StructuralFingerprint] | None = None,
         git_start_head: str | None = None,
+        scratchpad_dir: Path | str | None = None,
+        initial_backups: Mapping[str, Path] | None = None,
     ) -> None:
         self._cwd: Path | None = Path(cwd) if cwd is not None else None
         self._secrets: tuple[str, ...] = tuple(secrets)
@@ -3133,17 +3251,31 @@ class ExecutionArtifactLedger:
         self._pre_mutation_fingerprints: dict[str, StructuralFingerprint] = (
             dict(initial_fingerprints) if initial_fingerprints else {}
         )
+        self._backup_dir: Path | None = (
+            Path(scratchpad_dir).expanduser() / PRE_MUTATION_BACKUP_DIRNAME
+            if scratchpad_dir is not None and str(scratchpad_dir).strip()
+            else None
+        )
+        self._pre_mutation_backups: dict[str, Path] = {}
+        if initial_backups:
+            for raw_key, backup_path in initial_backups.items():
+                if len(self._pre_mutation_backups) >= PRE_MUTATION_BACKUP_MAX_COUNT:
+                    break
+                canon = _canonical_backup_key(raw_key)
+                self._pre_mutation_backups[canon] = Path(backup_path)
         self._file_mutation_count: int = 0
         self._gui_tool_calls: int = 0
         self._gui_mutation_count: int = 0
         self._has_gui_app_launch: bool = False
         self._has_localhost_url: bool = False
         self._post_mutation_read_checks: int = 0
-        # Monotonic tool-execution sequence and per-path explicit mutation
-        # sequence for Step 2.30 post-mutation visual inspection gating.
+        # Monotonic tool-execution sequence, last image-inspection timestamp,
+        # and per-path explicit mutation/direct-write sequences for Step 2.30.
         self._step_seq: int = 0
         self._last_image_inspection_seq: int = 0
+        self._last_image_inspection_ns: int = 0
         self._mutated_file_seqs: dict[str, int] = {}
+        self._explicit_write_file_seqs: dict[str, int] = {}
         self._mutated_file_mtimes: dict[str, int] = {}
 
     @staticmethod
@@ -3162,6 +3294,7 @@ class ExecutionArtifactLedger:
         initial_fingerprints: Mapping[str, StructuralFingerprint] | None = None,
         *,
         git_start_head: str | None = None,
+        initial_backups: Mapping[str, Path] | None = None,
     ) -> None:
         """Attach a turn-start workspace baseline without overwriting prior fingerprints."""
         self._baseline_stats = dict(baseline_stats)
@@ -3172,8 +3305,49 @@ class ExecutionArtifactLedger:
                     and len(self._pre_mutation_fingerprints) < MAX_PRE_MUTATION_FINGERPRINTS
                 ):
                     self._pre_mutation_fingerprints[rel_path] = fp
+        if initial_backups:
+            for raw_key, backup_path in initial_backups.items():
+                canon = _canonical_backup_key(raw_key)
+                if (
+                    canon not in self._pre_mutation_backups
+                    and len(self._pre_mutation_backups) < PRE_MUTATION_BACKUP_MAX_COUNT
+                ):
+                    self._pre_mutation_backups[canon] = Path(backup_path)
         if isinstance(git_start_head, str) and git_start_head.strip():
             self._git_start_head = git_start_head.strip()
+
+    def clear_backups(self) -> None:
+        """Remove any per-turn pre-mutation OOXML backups without dropping telemetry."""
+        cleanup_pre_mutation_backups(self._backup_dir)
+        self._pre_mutation_backups.clear()
+
+    def clear(self) -> None:
+        """Reset tracked turn artifacts and remove any per-turn pre-mutation backups."""
+        self.clear_backups()
+        self._pre_mutation_fingerprints.clear()
+        self._baseline_stats.clear()
+        self._primary_source_reads.clear()
+        self._other_source_reads.clear()
+        self._mutated_files.clear()
+        self._explicit_mutated_files.clear()
+        self._mutating_commands.clear()
+        self._referenced_urls.clear()
+        self._guardrail_blocks.clear()
+        self._git_pushed_refs.clear()
+        self._git_activity = None
+        self._has_git_write_activity = False
+        self._file_mutation_count = 0
+        self._gui_tool_calls = 0
+        self._gui_mutation_count = 0
+        self._has_gui_app_launch = False
+        self._has_localhost_url = False
+        self._post_mutation_read_checks = 0
+        self._step_seq = 0
+        self._last_image_inspection_seq = 0
+        self._last_image_inspection_ns = 0
+        self._mutated_file_seqs.clear()
+        self._explicit_write_file_seqs.clear()
+        self._mutated_file_mtimes.clear()
 
     def capture_pre_mutation_fingerprint(
         self, raw_path: str | Path
@@ -3210,11 +3384,29 @@ class ExecutionArtifactLedger:
             )
             if not disk_path.is_file():
                 return None
+            # Never fingerprint or re-back-up files already residing inside a
+            # pre-mutation backup directory (e.g. when a session inspects its
+            # own backup copy during Step 2.25 remediation).
+            real_disk_path = Path(os.path.realpath(str(disk_path)))
+            if PRE_MUTATION_BACKUP_DIRNAME in real_disk_path.parts:
+                return None
+            if self._backup_dir is not None:
+                real_backup_root = Path(os.path.realpath(str(self._backup_dir)))
+                try:
+                    real_disk_path.relative_to(real_backup_root)
+                    return None
+                except ValueError:
+                    pass
         except OSError:
             return None
         fp = capture_structural_fingerprint(disk_path)
         if fp is not None:
             self._pre_mutation_fingerprints[cleaned] = fp
+            _maybe_copy_pre_mutation_backup(
+                disk_path,
+                self._backup_dir,
+                self._pre_mutation_backups,
+            )
         return fp
 
     @property
@@ -3262,9 +3454,26 @@ class ExecutionArtifactLedger:
         return self._last_image_inspection_seq
 
     @property
+    def last_image_inspection_ns(self) -> int:
+        """Wall-clock timestamp (ns) of the most recent non-error image-returning tool call."""
+        return self._last_image_inspection_ns
+
+    @property
     def mutated_file_seqs(self) -> dict[str, int]:
         """Read-only copy of per-path step sequences for explicitly mutated files."""
         return dict(self._mutated_file_seqs)
+
+    @property
+    def explicit_write_file_seqs(self) -> dict[str, int]:
+        """Read-only copy of per-path step sequences for direct write tools/sinks.
+
+        Updated only on non-error explicit file-mutation tools (``write``,
+        ``edit``, ``generate_image``, etc.) and direct ``bash``/``eval`` write
+        targets, never on conservative read-only script invocations referencing
+        an already-tracked file. Used by Step 2.30 to defeat 1s-coarse-mtime /
+        same-tick races without false-positiving on ``python verify.py`` runs.
+        """
+        return dict(self._explicit_write_file_seqs)
 
     @property
     def referenced_urls(self) -> tuple[str, ...]:
@@ -3385,6 +3594,11 @@ class ExecutionArtifactLedger:
         """Read-only copy of captured pre-mutation structural fingerprints."""
         return dict(self._pre_mutation_fingerprints)
 
+    @property
+    def pre_mutation_backups(self) -> dict[str, Path]:
+        """Read-only copy of canonical resolved path -> pristine pre-mutation OOXML backup."""
+        return dict(self._pre_mutation_backups)
+
     def _add_source_read(
         self,
         raw_path: Any,
@@ -3434,6 +3648,7 @@ class ExecutionArtifactLedger:
         secrets: Sequence[str] = (),
         explicit: bool = False,
         step_seq: int | None = None,
+        direct_write_seq: int | None = None,
         mtime_ns: int | None = None,
     ) -> None:
         if not isinstance(raw_path, str) or not raw_path.strip():
@@ -3471,6 +3686,8 @@ class ExecutionArtifactLedger:
                     pass
             if step_seq is not None and step_seq > 0:
                 self._mutated_file_seqs[cleaned] = step_seq
+            if direct_write_seq is not None and direct_write_seq > 0:
+                self._explicit_write_file_seqs[cleaned] = direct_write_seq
             if mtime_ns is not None:
                 prev_mtime = self._mutated_file_mtimes.get(cleaned, -1)
                 if mtime_ns > prev_mtime:
@@ -3542,26 +3759,31 @@ class ExecutionArtifactLedger:
             # Only bump ``mutated_file_seqs`` on non-error steps that actually
             # mutated this file: either this path is an explicit write target of
             # a mutating call, or the file was modified this turn and either has
-            # not yet been recorded or its on-disk mtime strictly advanced since
-            # last observation. This prevents both read-only shell/eval checks
-            # (e.g. ``ls -l chart.png``) and mutating calls that merely read an
-            # already-inspected deliverable (e.g. summarizing ``deck.pptx`` into
-            # ``notes.md``) from falsely invalidating a prior visual inspection.
+            # not yet been recorded or its on-disk mtime strictly advanced during
+            # a mutating/write call. Read-only shell/eval inspections referencing
+            # an already-tracked file keep ``_mutated_file_mtimes`` fresh without
+            # bumping ``mutated_file_seqs`` (avoiding Step 2.30 false positives
+            # after an external GUI Ctrl+S save following visual inspection).
             record_seq: int | None = None
+            direct_write_seq: int | None = None
             if not is_error:
                 prev_mtime = self._mutated_file_mtimes.get(scrubbed_norm)
                 mtime_advanced = mtime_ns is not None and (
                     prev_mtime is None or mtime_ns > prev_mtime
                 )
-                if (is_write_target and is_mutating_call) or (
-                    modified_this_turn
-                    and (scrubbed_norm not in self._mutated_file_seqs or mtime_advanced)
+                if is_write_target and is_mutating_call:
+                    record_seq = self._step_seq
+                    direct_write_seq = self._step_seq
+                elif modified_this_turn and (
+                    scrubbed_norm not in self._mutated_file_seqs
+                    or (mtime_advanced and (is_mutating_call or is_write_target))
                 ):
                     record_seq = self._step_seq
             self._add_mutated_file(
                 cleaned,
                 explicit=True,
                 step_seq=record_seq,
+                direct_write_seq=direct_write_seq,
                 mtime_ns=mtime_ns,
             )
             return
@@ -3606,6 +3828,7 @@ class ExecutionArtifactLedger:
         self._step_seq += 1
         if not is_error and has_image_content:
             self._last_image_inspection_seq = self._step_seq
+            self._last_image_inspection_ns = time.time_ns()
 
         # 1) Read / grep source tracking (successful calls only).
         if name in _READ_SOURCE_TOOLS:
@@ -3632,12 +3855,22 @@ class ExecutionArtifactLedger:
                 self._file_mutation_count += 1
                 canonical = detail_map.get("path")
                 if isinstance(canonical, str) and canonical.strip():
-                    self._add_mutated_file(canonical, explicit=True, step_seq=self._step_seq)
+                    self._add_mutated_file(
+                        canonical,
+                        explicit=True,
+                        step_seq=self._step_seq,
+                        direct_write_seq=self._step_seq,
+                    )
                 else:
                     for key in ("path", "file_path", "output_path", "target_path", "destination"):
                         val = arguments.get(key)
                         if isinstance(val, str) and val.strip():
-                            self._add_mutated_file(val, explicit=True, step_seq=self._step_seq)
+                            self._add_mutated_file(
+                                val,
+                                explicit=True,
+                                step_seq=self._step_seq,
+                                direct_write_seq=self._step_seq,
+                            )
             return
 
         # 3) Shell execution (``bash`` / ``shell``).

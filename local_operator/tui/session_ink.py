@@ -1,4 +1,4 @@
-"""Style inline ``[Name](session://<id>)`` mentions in flattened TUI prose.
+"""Style session mentions and neutralize Bridge links in flattened TUI prose.
 
 WHY THIS EXISTS
 ===============
@@ -21,7 +21,7 @@ flattened :class:`rich.text.Text`:
   underline — contrast-safe across all 54 themes, including under By-response
   ``muted_rows`` narration, and never spending the closed ``accent`` budget),
   and optionally attach a Textual ``@click`` action in style ``meta``.
-* **Malformed ``session:`` links** (e.g. ``session://../bad``) also drop
+* **All ``bridge:`` links** (no terminal route) and malformed ``session:`` links drop
   ``link`` and ``underline`` and reset ink to ``markdown.paragraph`` so they
   degrade cleanly to plain text with zero OSC-8 leak.
 * **Code fences and inline code** carry no Rich ``link`` span at all, so they
@@ -31,6 +31,7 @@ flattened :class:`rich.text.Text`:
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 
 from rich.style import Style
@@ -40,6 +41,15 @@ from local_operator.session.mentions import is_session_scheme, parse_session_hre
 from local_operator.tui import bindings
 
 __all__ = ["style_session_mentions"]
+
+
+# Match the scheme, not just well-formed destinations: even an invalid Bridge
+# link must not reach the terminal's external handler. Only sessions can open.
+_BRIDGE_SCHEME = re.compile(r"^\s*bridge:", re.IGNORECASE | re.ASCII)
+
+
+def _is_internal_link(href: str) -> bool:
+    return is_session_scheme(href) or _BRIDGE_SCHEME.match(href) is not None
 
 
 def _non_link_meta(style: Style) -> dict[str, object]:
@@ -55,7 +65,7 @@ def style_session_mentions(
     action: Callable[[str], str | None] | None = None,
     highlight: bool = True,
 ) -> None:
-    """Rewrite ``session:`` link spans in ``text`` in place, stripping OSC-8 links.
+    """Rewrite ``session:`` and ``bridge:`` spans in place, stripping OSC-8 links.
 
     Replaces matching :class:`~rich.text.Span` entries in ``text._spans`` rather
     than appending via ``text.stylize``: Rich's ``Style.__add__`` treats
@@ -70,14 +80,14 @@ def style_session_mentions(
     if not spans:
         return
 
-    # Fast path: most assistant messages carry no ``session:`` link at all.
-    has_session_link = any(
+    # Fast path: most assistant messages carry no internal link at all.
+    has_internal_link = any(
         isinstance(span.style, Style)
         and span.style.link is not None
-        and is_session_scheme(span.style.link)
+        and _is_internal_link(span.style.link)
         for span in spans
     )
-    if not has_session_link:
+    if not has_internal_link:
         return
 
     mention_style = bindings.style("session.mention") if highlight else None
@@ -89,7 +99,7 @@ def style_session_mentions(
         if not isinstance(style, Style) or not style.link:
             continue
         link = style.link
-        if not is_session_scheme(link):
+        if not _is_internal_link(link):
             continue
 
         session_id = parse_session_href(link) if highlight else None
@@ -109,7 +119,7 @@ def style_session_mentions(
                 meta=meta or None,
             )
         else:
-            # Malformed `session:` href or untrusted surface (`highlight=False`):
+            # Bridge, malformed session or untrusted surface (`highlight=False`):
             # degrade to plain prose ink with zero link and zero underline.
             replacement = Style(
                 color=plain_color,

@@ -215,13 +215,13 @@ def test_receiver_rules_enforce_security_and_discernment_invariants() -> None:
 
 
 def test_aida_seed_teaches_team_bridge_discernment_and_restricts_learning_edits() -> None:
-    """Aida seed v1.11.0 carries discernment, delegation boundary, anomaly refusal, and sync."""
+    """Aida seed v1.12.1 carries discernment, delegation boundary, anomaly refusal, and sync."""
     profile = load_seed("aida")
     assert profile is not None
     body = profile.instructions
     flat = " ".join(body.split())
 
-    assert load_seed_version("aida") == "1.11.0"
+    assert load_seed_version("aida") == "1.12.1"
     assert len(body) <= 8_000, f"Aida seed exceeds 8,000-char desktop save cap: {len(body)}"
     assert "minerva" not in body.lower()
 
@@ -269,7 +269,7 @@ def test_aida_seed_teaches_team_bridge_discernment_and_restricts_learning_edits(
     # Manifest entry matches packaged aida.md cleanly.
     manifest = json.loads((SEEDS_DIR / "manifest.json").read_text(encoding="utf-8"))
     entry = next(item for item in manifest["seeds"] if item["name"] == "aida")
-    assert entry["version"] == "1.11.0"
+    assert entry["version"] == "1.12.1"
     assert entry["instructions_chars"] == len(body)
     assert entry["instructions_sha256"] == hashlib.sha256(body.encode("utf-8")).hexdigest()
     assert "guide://delivery" in flat

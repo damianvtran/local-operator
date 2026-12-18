@@ -1975,8 +1975,9 @@ def format_model_switch_message(
     ``new_label`` / ``previous_label`` are ``provider/model_id`` strings (the
     same vocabulary the status band and the system-prompt ``Model:`` line use,
     so two names for one object never read as two models). ``transient`` marks
-    a per-request failover fallback that may return to the primary at the next
-    boundary, as opposed to a deliberate switch that persists; ``reason``
+    a failover fallback, which stays pinned across requests (and a reload)
+    until a later switch record returns the session to its primary -- possibly
+    mid-turn -- as opposed to a deliberate switch that persists; ``reason``
     carries the failover cause when there is one.
 
     The message is phrased as present-tense state ("You are now running as X")
@@ -1993,9 +1994,11 @@ def format_model_switch_message(
     if transient:
         lines.append(
             # i18n: ignore model-facing incident block
-            "This is a temporary fallback for the current request; the session "
-            "may return to its primary model at a later turn. Capabilities and "
-            "context window may differ from the primary."
+            "This is a fallback from your primary model. You stay on this "
+            "fallback until a later [model switch] record says you are back; "
+            "the Model: line in your environment always names the model "
+            "serving now. Capabilities and context window may differ from the "
+            "primary."
         )
     else:
         lines.append(

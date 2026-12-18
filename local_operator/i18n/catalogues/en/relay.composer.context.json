@@ -79,5 +79,45 @@
     "tone": "Two lowercase words joined by an arrow, no spaces around the arrow; a chip label.",
     "maxCells": 11,
     "note": "The VISIBLE text of the delivery chip when the mode is queue-then-steer: the full label ('queue, then steer') clips at 280 px, so the chip shows the short form. The accessible name and the sheet row keep relay.composer.delivery.both; keep this under 12 cells or it clips the composer row on a 280 px phone."
+  },
+  "relay.composer.inline_reply.cards": {
+    "role": "outstanding cards button",
+    "tone": "concise, neutral, sentence case",
+    "note": "The count is how many suggested replies or preference cards are still available in this session. This opens the picker, not the formal Ask queue."
+  },
+  "relay.composer.inline_reply.replying_to": {
+    "role": "active reply heading",
+    "tone": "concise, neutral, sentence case",
+    "note": "The label is the title or option being answered. The reply is still a draft. Allow a long title to wrap."
+  },
+  "relay.composer.inline_reply.close": {
+    "role": "dismiss button, accessible name",
+    "tone": "concise, neutral, sentence case",
+    "note": "Hide the active reply, keeping the answers for later and restoring the ordinary draft. Nothing is sent."
+  },
+  "relay.composer.inline_reply.review": {
+    "role": "button to stage answers",
+    "tone": "concise, neutral, sentence case",
+    "note": "Let the user check a reply in the composer. This does not send, approve or save anything."
+  },
+  "relay.composer.inline_reply.optional": {
+    "role": "optional text placeholder",
+    "tone": "concise, neutral, sentence case",
+    "note": "The user can type a short detail or leave it blank. Keep brief for a narrow phone."
+  },
+  "relay.composer.inline_reply.choose_one": {
+    "role": "single selection field hint",
+    "tone": "concise, neutral, sentence case",
+    "note": "Select one of the available options, as distinct from choosing several. This does not submit the reply."
+  },
+  "relay.composer.inline_reply.desktop": {
+    "role": "unsupported navigation label",
+    "tone": "concise, neutral, sentence case",
+    "note": "This destination is only available in the desktop app. It cannot be opened here."
+  },
+  "relay.composer.inline_reply.sent": {
+    "role": "reply status",
+    "tone": "concise, neutral, sentence case",
+    "note": "An ordinary chat reply to this card has been sent. Not an approval and not a promise to save preferences."
   }
 }

@@ -14,6 +14,8 @@ import asyncio
 from pathlib import Path
 
 import pytest
+from rich.text import Text
+from textual.widgets import Static
 
 from local_operator.community.agent_ops import post_card
 from local_operator.harness.approval import COMMUNITY_POST_GATE, MUSIC_UPLOAD_GATE
@@ -70,7 +72,10 @@ async def test_paid_upload_all_affirmative_routes_require_the_whole_consent() ->
             await _settle(pilot)
             viewer = app.screen
             assert isinstance(viewer, CommunityPostScreen) and not viewer.read_to_end
-            assert not viewer._header and "\n".join(viewer._body_lines) == card.question.question
+            # Assert on the renderable, not the detail view's storage format.
+            assert not viewer.query("#post-view-head")
+            body = viewer.query_one("#post-view-body", Static).content
+            assert isinstance(body, Text) and body.plain == card.question.question
             await pilot.press("y", "enter")
             assert not pending.done()
             if route == "host":
@@ -145,7 +150,7 @@ async def test_short_post_on_a_roomy_card_allows_in_one_key() -> None:
         pending = asyncio.ensure_future(_gate(session)(COMMUNITY_POST_GATE, _card_text("hi all")))
         await _wait_prompt(pilot, app)
         card = app.query(ApprovalPrompt).first()
-        assert not card._post_unread()
+        assert not card._detail_unread()
         await pilot.press("y")
         assert await asyncio.wait_for(pending, 3) is True
 
@@ -215,7 +220,7 @@ async def test_roomy_card_names_the_hidden_rows_and_the_key() -> None:
         pending = asyncio.ensure_future(_gate(session)(COMMUNITY_POST_GATE, _card_text(LONG)))
         await _wait_prompt(pilot, app)
         card = app.query(ApprovalPrompt).first()
-        assert card._post_unread()
+        assert card._detail_unread()
         assert any("v reads it all" in row for row in card.render_lines_for_test())
         await pilot.press("v")
         await _settle(pilot)

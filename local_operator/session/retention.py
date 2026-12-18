@@ -168,6 +168,11 @@ _SIDECAR_NAMES = frozenset(
         # attach, which is not the user working here, and written with the
         # directory mtime restored. Bookkeeping, never activity or content.
         "team-state.json",
+        # The post-restore compression cooldown stamp
+        # (``compression.COOLDOWN_SIDECAR_NAME``): written when an archived
+        # transcript is restored for write so a zero-turn wake cannot bounce
+        # compress->wake->compress within 24h. Bookkeeping, never activity.
+        ".compression-cooldown",
     }
 )
 

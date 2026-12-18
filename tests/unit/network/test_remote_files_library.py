@@ -16,6 +16,7 @@ never lists a peer session's file.
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -35,7 +36,11 @@ from local_operator.server.utils import desktop_mesh
 from local_operator.session.attachments import AttachmentStore
 from tests.unit.network.test_mesh_file_pull import mesh  # noqa: F401 — fixture
 from tests.unit.network.test_mobility import SESSION, devices, pair  # noqa: F401
-from tests.unit.network.test_remote_files_index import TOKEN, viewer  # noqa: F401
+from tests.unit.network.test_remote_files_index import (  # noqa: F401
+    TOKEN,
+    Owner,
+    viewer,
+)
 from tests.unit.session_files._fixtures import generate_image_rows, write_journal
 
 LIB = "/v1/desktop/library/assets"
@@ -147,6 +152,104 @@ async def test_i5_1_a_remote_path_asset_never_resolves_on_this_disk(library, mon
 
     digest = hashlib.sha256(content.content).hexdigest()[:32]
     assert (remote_cache.cache_root(Path(server_b.root)) / f"{digest}.bin").is_file()
+
+
+@pytest.mark.asyncio
+async def test_library_path_reads_only_its_indexed_owner(
+    library, monkeypatch, tmp_path, capsys
+) -> None:
+    from local_operator.network import audit
+    from local_operator.network import identity as mesh_identity
+    from local_operator.network import relay
+    from local_operator.session import peer_rows
+    from tests.unit.network.test_relay_e2e import _pair_settled, serve_shaped_relay
+
+    client, _worker, (owner_a, observer), owner = library
+    _quiet_worker(monkeypatch)
+    asset_id = (await _rows(client))["report.md"]["id"]
+    root = observer.root
+    indexed = library_service.remote_occurrence(root, asset_id)
+    assert indexed is not None and indexed["origin_device"] == owner_a.identity.device_id
+    path = f"{LIB}/{asset_id}/content"
+    expected = (owner.pad / "report.md").read_bytes()
+    initial = await client.get(path)
+    assert (initial.status_code, initial.content) == (200, expected)
+
+    other_root = tmp_path / "other-holder"
+    other = serve_shaped_relay(
+        other_root,
+        monkeypatch,
+        audit=audit.AuditLog(other_root),
+        identity=mesh_identity.mint(other_root, name="other-holder"),
+    )
+    try:
+        host, port = other.bind()
+        other.bind_control()
+        other.start()
+        monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+        await asyncio.to_thread(
+            _pair_settled,
+            (other, observer, host, port),
+            monkeypatch,
+            role="read",
+            settings=relay.NetworkSettings(port=observer.settings.port, listen_address="127.0.0.1"),
+        )
+        capsys.readouterr()
+        twin = Owner(other, tmp_path / "other-home")
+        (twin.pad / "report.md").write_text("Different origin's file")
+
+        routed: list[tuple[str, str]] = []
+        request = relay.PeerLink.request
+
+        def observe(link: relay.PeerLink, frame: dict[str, Any], **kwargs: Any) -> Any:
+            if link.server is observer and frame.get("session_id") == SESSION:
+                routed.append((link.device_id, frame["op"]))
+            return request(link, frame, **kwargs)
+
+        monkeypatch.setattr(relay.PeerLink, "request", observe)
+        a, b = owner_a.identity.device_id, other.identity.device_id
+        rows, silent = await asyncio.to_thread(peer_rows.read_listing, root, ttl_s=0)
+        holders = {row.owner_device for row in rows if row.id == SESSION}
+        assert (holders, silent) == ({a, b}, ()), (owner_a.identity.name, a, other.identity.name, b)
+        both = await client.get(path)
+        both_calls = routed.copy()
+        routed.clear()
+
+        # The indexed occurrence stays on the observer; only A's disposable
+        # journal moves out of its own catalogue. B still has the bare ID.
+        owner.directory.rename(owner_a.root / "parked-session")
+        rows, silent = await asyncio.to_thread(peer_rows.read_listing, root, ttl_s=0)
+        assert {row.owner_device for row in rows if row.id == SESSION} == {b} and not silent
+        absent = await client.get(path)
+        absent_calls = routed.copy()
+        routed.clear()
+
+        await asyncio.to_thread(owner_a.stop)
+        rows, silent = await asyncio.to_thread(peer_rows.read_listing, root, ttl_s=0)
+        assert {row.owner_device for row in rows if row.id == SESSION} == {b}
+        assert {peer.device_id for peer in silent} == {a}
+        asleep = await client.get(path)
+        print(
+            "BOUND_PATH",
+            "both",
+            both.status_code,
+            both_calls,
+            "absent",
+            absent.status_code,
+            absent_calls,
+            "silent",
+            asleep.status_code,
+            routed,
+        )
+        assert (both.status_code, both.content) == (200, expected)
+        assert both_calls and {device for device, _ in both_calls} == {a}
+        assert {op for _, op in both_calls} == {"net_session_files", "net_file_get"}
+        assert absent.status_code == 404 and not absent_calls
+        assert asleep.status_code == 504 and not routed
+        assert asleep.json()["detail"]["code"] == "attachment_owner_unreachable"
+        assert asleep.json()["detail"]["params"] == {"device": owner_a.identity.name}
+    finally:
+        await asyncio.to_thread(other.stop)
 
 
 @pytest.mark.asyncio

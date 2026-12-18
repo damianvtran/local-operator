@@ -244,9 +244,9 @@ def add_startup_arguments(parser: argparse.ArgumentParser, *, help_locale: str =
 def add_verification_arguments(parser: argparse.ArgumentParser) -> None:
     """Register ``--verify`` / ``--no-verify`` completion-verification overrides.
 
-    Defaults to ``None`` (unset) so :func:`apply_startup` resolves ``"auto"`` on
-    workspace runs and ``"off"`` on no-workspace runs unless the operator passes
-    an explicit ``--verify`` (``"on"``) or ``--no-verify`` (``"off"``) flag.
+    Defaults to ``None`` (unset) so :func:`apply_startup` respects an explicit
+    config mode. Without either override, workspace runs default to ``"auto"``
+    and no-workspace runs to ``"off"``.
     """
     verify_group = parser.add_mutually_exclusive_group()
     verify_group.add_argument(
@@ -637,15 +637,16 @@ def apply_startup(session: Any, args: Any, team: Any) -> None:
     if getattr(args, "name", None) is not None:
         session.set_conversation_name(args.name)
     # Configure core completion verification AFTER set_tool_inventory so
-    # ``has_workspace_tools()`` reflects the run's final tool reach: ``lop exec``
-    # defaults to ``"auto"`` on workspace runs and ``"off"`` on no-workspace runs,
-    # with ``--verify`` -> ``"on"`` and ``--no-verify`` -> ``"off"`` overrides.
+    # ``has_workspace_tools()`` reflects the run's final tool reach. That default
+    # is only for runs without either a CLI override or an explicit config mode.
     # Omit ``effort`` and ``strategy`` so any ``completion_verification_effort``
-    # or ``completion_verification_strategy`` (default ``"verified"``)
+    # or ``completion_verification_strategy`` (default ``"deterministic"``)
     # loaded from ``config.yml`` by ``session_factory.create_session`` is preserved.
     set_cv = getattr(session, "set_completion_verification", None)
     if callable(set_cv):
         explicit_cv = getattr(args, "completion_verification", None)
+        if explicit_cv not in ("off", "auto", "on"):
+            explicit_cv = getattr(session, "_configured_completion_verification", None)
         if explicit_cv in ("off", "auto", "on"):
             set_cv(explicit_cv)
         else:

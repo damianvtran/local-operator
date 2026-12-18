@@ -76,7 +76,6 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING, AbstractSet, Any, Literal, NamedTuple, TypedDict, cast
 
-from local_operator.asks.surfaces import PROFILE_CONSENT_SURFACES
 from local_operator.compaction.carry import (
     is_carried_tier,
     read_recent_decisions,
@@ -320,6 +319,7 @@ from local_operator.session.attachment_hints import with_attachment_hints
 from local_operator.session.channel_spend import (
     CHANNEL_SPEND_CUSTOM_TYPE,
     CHANNEL_SPEND_VERSION,
+    PENDING_SIDECAR_NAME,
     ChannelSpend,
     ChannelSpendRecord,
     fold_records,
@@ -327,6 +327,7 @@ from local_operator.session.channel_spend import (
 from local_operator.session.channel_spend import now_ms as channel_now_ms
 from local_operator.session.channel_spend import (
     read_pending_records,
+    read_stt_handoffs,
     records_from_details,
 )
 from local_operator.session.credential_binding import (
@@ -335,6 +336,15 @@ from local_operator.session.credential_binding import (
 )
 from local_operator.session.goal import GoalHistoryEntry, GoalJudgeState, GoalState
 from local_operator.session.inline_ui import instructions_for as inline_ui_instructions
+from local_operator.session.input_classifiers import (  # noqa: F401 — re-exported
+    _PROFILE_BENIGN_INPUTS,
+    INPUT_SURFACE_KEY,
+    INPUT_SURFACES,
+    REMOTE_PROMPT_KEY,
+    _input_surface_of,
+    _is_remote_prompt,
+    _profile_input_class,
+)
 from local_operator.session.mcp_status import MCP_DISCOVERY_KEY, McpStartupOutcome
 
 # ONE implementation of "what dial does this row state", shared with the
@@ -379,6 +389,7 @@ from local_operator.session.spend import (
     SESSION_SPEND_CUSTOM_TYPE,
     SessionSpend,
     has_reported_tokens,
+    owns_total,
     price_call,
     price_rows,
 )
@@ -394,9 +405,10 @@ from local_operator.session.transcript import (
     INLINE_UI_HEAD_LATCH_CUSTOM_TYPE,
     PROFILE_TRUST_CUSTOM_TYPE,
     Transcript,
+    all_usage_rows,
     context_cut_index,
 )
-from local_operator.session.usage_seed import seed_reported_usage
+from local_operator.session.usage_seed import journal_seed, seed_reported_usage
 from local_operator.stt import AudioPath
 from local_operator.supplements.trigger import (
     TRIGGER_INJECTED,
@@ -432,7 +444,7 @@ if TYPE_CHECKING:
     # Type-only: the consent intent is a harness value, held without being
     # constructed here.
     from local_operator.harness.finisher import FinisherLimits, FinisherResult
-    from local_operator.harness.types import DurableWriteIntent
+    from local_operator.harness.types import DurableWriteIntent, ProposedProfileWrite
     from local_operator.harness.verifier import VerifierLimits, VerifierVerdict
     from local_operator.harness.verifier_evidence import VerifierEvidence
     from local_operator.mcp.manager import McpManager
@@ -479,13 +491,8 @@ logger = logging.getLogger(__name__)
 BRIDGE_CARD_FALLBACK_ATTEMPTS = 3
 
 
-#: ``provider_payload`` key on a user row whose prompt arrived over a REMOTE
-#: connection (mesh member, peer pilot, relayed phone). Invisible to the model and
-#: to providers, like the harness-injection stamp beside it, and read only by
-#: ``Session._note_run_input``: such a row is the user's turn, but it is not the
-#: owner typing at this machine, so it never authorizes a card-free account
-#: profile save (operator: "a peer ... request never authorizes an edit").
-REMOTE_PROMPT_KEY = "lop_remote_prompt"
+# ``REMOTE_PROMPT_KEY`` is defined in ``session.input_classifiers`` and
+# re-exported here so session and transcript share one canonical classifier.
 # An agent-shell exec is not a human reply target. Keep its narrower witness
 # distinct from remote_origin: a remote operator is still a person.
 MACHINE_INPUT_KEY = "lop_machine_input"
@@ -718,7 +725,9 @@ def _needs_visual_audit(
 
 
 #: Step 2.25 deterministic artifact integrity gate bounds & request cap.
-ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS = 6
+# 12 requests gives complex multi-slide/workbook template restorations enough
+# headroom to complete cleanly while costing 0 requests on clean runs.
+ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS = 12
 ARTIFACT_INTEGRITY_GATE_MAX_FILES = 16
 ARTIFACT_INTEGRITY_GATE_MAX_FILE_BYTES = 50 * 1024 * 1024
 ARTIFACT_INTEGRITY_GATE_MAX_WALL_MS = 250.0
@@ -1079,6 +1088,40 @@ def _git_repo_head_and_turn_committed_paths(
     return True, paths
 
 
+def _scoped_budget_hit(budget: Any) -> bool:
+    """Return True when a ScopedRequestBudget reached its cap or handoff refusal limit."""
+    if budget is None:
+        return False
+    if bool(getattr(budget, "exhausted", False)):
+        return True
+    if int(getattr(budget, "tool_calls_refused", 0) or 0) > 0:
+        return True
+    max_reqs = int(getattr(budget, "max_requests", 0) or 0)
+    used_reqs = int(getattr(budget, "used", 0) or 0)
+    return max_reqs > 0 and used_reqs >= max_reqs
+
+
+def _lookup_pre_mutation_backup(
+    pre_mutation_backups: Mapping[str, Any] | None,
+    resolved: Path,
+) -> Path | None:
+    """Resolve a stored pre-mutation OOXML backup path for ``resolved`` if present."""
+    if not pre_mutation_backups:
+        return None
+    candidates: list[str] = []
+    try:
+        candidates.append(os.path.realpath(str(resolved)))
+    except OSError:
+        pass
+    candidates.append(str(resolved))
+    candidates.append(resolved.as_posix())
+    for key in candidates:
+        raw_backup = pre_mutation_backups.get(key)
+        if raw_backup is not None:
+            return Path(raw_backup)
+    return None
+
+
 def _run_step225_checks_sync(
     *,
     candidate_entries: Sequence[tuple[str, Path]],
@@ -1090,13 +1133,22 @@ def _run_step225_checks_sync(
     subdir_git_start_heads: Mapping[Path, str | None] | None = None,
     turn_start_ns: int = 0,
     extra_git_mutated_paths: Sequence[Path] = (),
+    source_files_read: Sequence[str] = (),
+    baseline_stats: Mapping[str, Any] | None = None,
+    request_text: str = "",
+    final_text: str = "",
+    pre_mutation_backups: Mapping[str, Any] | None = None,
 ) -> tuple[list[Any], list[Any], list[Any]]:
     """Run Step 2.25 integrity, structural-diff, and git-credential checks off-loop."""
     from local_operator.harness.artifact_integrity import (
         _locate_git_root,
+        _xlsx_path_mentioned_in_texts,
         check_artifacts_batch,
         check_git_tracked_credentials,
+        check_orphan_deliverable_renames,
         check_structural_preservation,
+        check_xlsx_formula_cache,
+        is_scratch_xlsx_for_cache_check,
     )
 
     candidate_paths = [resolved for _raw, resolved in candidate_entries]
@@ -1108,22 +1160,88 @@ def _run_step225_checks_sync(
             max_file_bytes=ARTIFACT_INTEGRITY_GATE_MAX_FILE_BYTES,
             max_wall_ms=ARTIFACT_INTEGRITY_GATE_MAX_WALL_MS,
         )
-        integrity_blocking = [f for f in batch_findings if getattr(f, "blocking", False)]
+        # Filter raw XLSX_UNCACHED_FORMULAS from check_artifacts_batch in Step 2.25
+        # (keeping inspect_xlsx intact for the read tool) so check_xlsx_formula_cache
+        # is the sole Step 2.25 uncached-formula authority (differential on edits and
+        # blocking iff soffice/libreoffice is available on PATH).
+        integrity_blocking = [
+            f
+            for f in batch_findings
+            if getattr(f, "blocking", False) and getattr(f, "code", "") != "XLSX_UNCACHED_FORMULAS"
+        ]
 
     struct_blocking: list[Any] = []
-    if pre_fingerprints and candidate_entries:
-        for raw_path, resolved in candidate_entries[:ARTIFACT_INTEGRITY_GATE_MAX_FILES]:
-            pre_fp = _lookup_pre_mutation_fingerprint(pre_fingerprints, raw_path, resolved, cwd=cwd)
-            if pre_fp is None:
-                continue
-            struct_findings = check_structural_preservation(
-                resolved,
-                pre_fp,
-                max_file_bytes=ARTIFACT_INTEGRITY_GATE_MAX_FILE_BYTES,
+    if candidate_entries:
+        bounded_entries = candidate_entries[:ARTIFACT_INTEGRITY_GATE_MAX_FILES]
+        resolved_with_fp: list[tuple[str, Path, Any, str]] = []
+        primary_xlsx_keys: set[str] = set()
+        for raw_path, resolved in bounded_entries:
+            pre_fp = (
+                _lookup_pre_mutation_fingerprint(pre_fingerprints, raw_path, resolved, cwd=cwd)
+                if pre_fingerprints
+                else None
             )
-            for finding in struct_findings:
-                if getattr(finding, "blocking", False):
-                    struct_blocking.append(finding)
+            try:
+                real_key = os.path.realpath(str(resolved))
+            except OSError:
+                real_key = str(resolved)
+            resolved_with_fp.append((raw_path, resolved, pre_fp, real_key))
+            if resolved.suffix.lower() in (".xlsx", ".xlsm") and (
+                pre_fp is not None
+                or _xlsx_path_mentioned_in_texts(
+                    resolved,
+                    cwd=cwd,
+                    request_text=request_text,
+                    final_text=final_text,
+                )
+            ):
+                primary_xlsx_keys.add(real_key)
+
+        for _raw_path, resolved, pre_fp, real_key in resolved_with_fp:
+            if pre_fp is not None:
+                backup_path = _lookup_pre_mutation_backup(pre_mutation_backups, resolved)
+                struct_findings = check_structural_preservation(
+                    resolved,
+                    pre_fp,
+                    max_file_bytes=ARTIFACT_INTEGRITY_GATE_MAX_FILE_BYTES,
+                    backup_path=backup_path,
+                )
+                for finding in struct_findings:
+                    if getattr(finding, "blocking", False):
+                        struct_blocking.append(finding)
+            elif resolved.suffix.lower() in (".xlsx", ".xlsm"):
+                has_other_primary = any(key != real_key for key in primary_xlsx_keys)
+                if is_scratch_xlsx_for_cache_check(
+                    resolved,
+                    cwd=cwd,
+                    request_text=request_text,
+                    final_text=final_text,
+                    has_other_primary_xlsx=has_other_primary,
+                ):
+                    continue
+                # Brand-new workbook (pre is None): route blocking XLSX_FORMULA_CACHE_STALE
+                # into integrity_blocking rather than struct_blocking so structural_diff_defects
+                # only counts true pre-vs-post structural regressions.
+                cache_findings = check_xlsx_formula_cache(
+                    resolved,
+                    pre=None,
+                    max_file_bytes=ARTIFACT_INTEGRITY_GATE_MAX_FILE_BYTES,
+                )
+                for finding in cache_findings:
+                    if getattr(finding, "blocking", False):
+                        integrity_blocking.append(finding)
+
+    if source_files_read and candidate_paths:
+        orphan_findings = check_orphan_deliverable_renames(
+            source_files_read,
+            candidate_paths,
+            cwd=cwd,
+            request_text=request_text,
+            baseline_stats=baseline_stats,
+        )
+        for finding in orphan_findings:
+            if getattr(finding, "blocking", False):
+                struct_blocking.append(finding)
 
     git_blocking: list[Any] = []
     cwd_git_root = _locate_git_root(cwd) if cwd is not None else None
@@ -1488,26 +1606,11 @@ def _stamp_mesh_origin(message: Any, mesh_origin: Mapping[str, Any] | None) -> N
     message.provider_payload = payload
 
 
-def _is_remote_prompt(message: Any) -> bool:
-    payload = getattr(message, "provider_payload", None)
-    return isinstance(payload, Mapping) and bool(payload.get(REMOTE_PROMPT_KEY))
-
-
-#: ``provider_payload`` key on a user row naming the SURFACE its human input came
-#: from (ADR 0009 Decision 1, mobile repo ``docs/adr/0009-*``). Why it exists: the
-#: phone should hear about work it started, and the desktop about everything
-#: else, and no other record says which surface a turn came from (``origin.json``
-#: is the code path that created a directory, ``mesh.json`` the device). The
-#: value is decided by the runtime from the AUTHENTICATED connection
-#: (``server._input_surface_for``), never read off a frame, and defaults to
-#: ``tui`` for the in-process owner. Invisible to the model and to providers,
-#: like the remote-prompt stamp beside it.
-INPUT_SURFACE_KEY = "lop_input_surface"
-
-#: The routing vocabulary. ``unknown`` is the reading for a conversation with no
-#: stamped human input (a legacy row, a channel-only conversation) and routes as
-#: non-mobile, which errs quiet on the phone.
-INPUT_SURFACES = frozenset({"mobile", "remote", "desktop", "tui", "unknown"})
+# ``_is_remote_prompt``, ``INPUT_SURFACE_KEY``, ``INPUT_SURFACES``,
+# ``_input_surface_of``, ``_PROFILE_BENIGN_INPUTS``, and
+# ``_profile_input_class`` live in ``session.input_classifiers`` (imported and
+# re-exported above) so live runs, prefix folds, and episode reconstructions
+# share ONE canonical implementation.
 
 #: ``INLINE_UI_HEAD_LATCH_CUSTOM_TYPE`` (imported from the transcript module, so
 #: ``fork_snapshot`` can see it) is the custom entry holding the conversation's
@@ -1559,15 +1662,6 @@ def _noop_answer_surface_undo() -> None:
     return None
 
 
-def _input_surface_of(message: Any) -> str | None:
-    """The stamped surface of one row, or ``None`` when it carries no stamp."""
-    payload = getattr(message, "provider_payload", None)
-    if not isinstance(payload, Mapping):
-        return None
-    value = payload.get(INPUT_SURFACE_KEY)
-    return value if isinstance(value, str) and value in INPUT_SURFACES else None
-
-
 #: Transcript custom entry carrying the PROFILE-TRUST EPISODE bit (host-only,
 #: never model context; ``details = {"untrusted": bool}``). Why it is durable:
 #: run-scoped taint reset at every run start, so a Bridge-tainted child's job
@@ -1577,52 +1671,6 @@ def _input_surface_of(message: Any) -> str | None:
 #: the newest one wins (``latest_custom``). A fork CUT drops the rows after its
 #: cut (``Transcript.fork_snapshot``): they describe history the child lacks.
 #: The name lives in ``session.transcript`` (imported above) for that reason.
-
-#: Internal inputs that carry no outside party's words (``_note_run_input``).
-_PROFILE_BENIGN_INPUTS = frozenset(
-    {
-        "wake_prompt",
-        "monitor_prompt",
-        "job_result",
-        "session_incident",
-        "session_model_switch",
-        "session_credential_redaction",
-        "todo_reminder",
-        "project_reminder",
-        "profile_proposal_result",
-    }
-)
-
-
-def _profile_input_class(message: Any) -> str:
-    """``owner`` | ``consent`` | ``untrusted`` | ``benign`` for one run input.
-
-    The ONE classifier both the live run (``Session._note_run_input``) and the
-    episode reconstruction of an old transcript (``_reconstruct_profile_trust``)
-    use, so a resume can never classify history differently from the run that
-    lived it. Fails CLOSED: remote prompts, harness injections, unknown internal
-    types and ask answers not provably a person on a local surface are
-    ``untrusted``. ``owner`` is a typed, non-injected, non-remote user row.
-    """
-    custom_type = getattr(message, "custom_type", None)
-    if _is_remote_prompt(message) or is_harness_injection(message):
-        return "untrusted"
-    if custom_type == "ask_response":
-        details = getattr(message, "details", None) or {}
-        by = details.get("answered_by") or {}
-        # ``desktop``/``tui`` are consent only because the runtime now stamps
-        # every WIRE answer's surface from a per-connection capability proof
-        # (``asks/surfaces.stamp_answer_surface``): a frame's own ``by`` can no
-        # longer write them, so an unproven answer reads ``unverified``/``remote``
-        # and lands here as untrusted.
-        if ask_answer_is_person(message) and by.get("surface") in PROFILE_CONSENT_SURFACES:
-            return "consent"
-        return "untrusted"
-    if custom_type is not None:
-        return "benign" if custom_type in _PROFILE_BENIGN_INPUTS else "untrusted"
-    if getattr(message, "role", None) != "user":
-        return "untrusted"
-    return "owner"
 
 
 def _saver_redaction(variables: Any) -> Any:
@@ -1755,7 +1803,7 @@ ACTIVE_ROUTE_CUSTOM_TYPE = "active_model_route"
 SUBAGENT_ROSTER_CUSTOM_TYPE = _roster_sidecar.SUBAGENT_ROSTER_CUSTOM_TYPE
 SUBAGENT_ROSTER_SIDECAR = _roster_sidecar.SUBAGENT_ROSTER_SIDECAR
 _SUBAGENT_ROSTER_VERSION = _roster_sidecar.SUBAGENT_ROSTER_VERSION
-_SUBAGENT_SUMMARY_CHARS = 500
+_SUBAGENT_SUMMARY_CHARS = _roster_sidecar.SUBAGENT_SUMMARY_CHARS
 #: The Librarian's duty-session tools when her packaged seed cannot be read
 #: (#3028, review round 2 m2): the seed 1.1.0 list, every entry read-tier.
 #: Kept equal to the seed by ``test_librarian_tool_surface``.
@@ -1791,7 +1839,13 @@ def scan_and_price_spend(
     deliberately not it (review R1-4) — every writer that rewrites a row keeps
     its ``usage``, and the compaction boundary hides rows without removing them.
     """
-    rows = transcript.all_usage_rows()
+    # The history-wide reader also feeds cache TTL and context heuristics.
+    # Only the accounting reader is allowed to cut off the cloned prefix.
+    rows = (
+        all_usage_rows(transcript.spend_projection())
+        if getattr(transcript, "spend_boundary", None) is not None
+        else transcript.all_usage_rows()
+    )
     if not rows:
         return [], False, []
     return rows, transcript.lost_money_rows(), price_rows(rows)
@@ -3743,8 +3797,10 @@ def _is_persistable_message(message: AgentMessage) -> bool:
     (review R1).
     """
     if isinstance(message, CustomMessage):
-        if message.custom_type == SESSION_MODEL_SWITCH_MESSAGE_TYPE and bool(
-            message.details.get("transient")
+        if (
+            message.custom_type == SESSION_MODEL_SWITCH_MESSAGE_TYPE
+            and bool(message.details.get("transient"))
+            and not bool(message.details.get("persist"))
         ):
             return False
         return message.custom_type in _PERSISTABLE_CUSTOM_TYPES
@@ -5092,12 +5148,7 @@ def _subagent_job_row(job: AsyncJob) -> dict[str, Any]:
 
 def _compact_subagent_record(record: dict[str, Any]) -> dict[str, Any]:
     """Bound list-surface text while preserving the exact resume directory."""
-    compact = dict(record)
-    for key in ("prompt", "error_text", "result_text"):
-        value = compact.get(key)
-        if value is not None:
-            compact[key] = str(value)[:_SUBAGENT_SUMMARY_CHARS]
-    return compact
+    return _roster_sidecar.compact_subagent_record(record)
 
 
 # Bounded retry for the roster sidecar's ``os.replace`` on non-POSIX hosts.
@@ -5558,7 +5609,7 @@ class Session:
         #: Install the session-owned account-profile consent
         #: (:meth:`_authorize_account_profile_write`) when no explicit seam was
         #: passed. Off by default so an SDK/embedding host keeps today's
-        #: ``no_seam`` refusal byte for byte; the CLI headless path and the
+        #: ``no_seam`` refusal byte for byte; the CLI headless REPL and the
         #: runtime that serves the TUI/desktop/phone turn it on.
         owner_prompt_consent: bool = False,
         # The attached runtime opts in separately from headless profile consent.
@@ -6017,6 +6068,12 @@ class Session:
         self._run_owner_turn_admission: int | None = None
         self._run_owner_consent = False
         self._run_untrusted_input = False
+        #: This run read content from an external (Crossing) channel (either a
+        #: ``bridge`` tool result carrying ``external_read_taint: True`` or an
+        #: external ``team_bridge_message`` card). Blocks mutating Crossing ops
+        #: and privileged owner actions in this run until explicit fresh owner
+        #: intent arrives in a new turn.
+        self._run_external_read_taint = False
         #: This run DISPLAYED an untrusted-origin proposal (``profile_proposal
         #: op=show``): its payload is now in the model's context, so the run's
         #: own autonomous writes (and children it spawns) must not launder it
@@ -6149,16 +6206,15 @@ class Session:
         # auxiliary calls); workspace interactive sessions (via
         # ``session_factory``), ``lop exec``, and ``guest_worker`` enable
         # ``"auto"`` or ``"on"`` via :meth:`set_completion_verification`.
-        # Default strategy is ``"verified"`` (Gen 15 zero-FP Step 2.25
-        # integrity + structural diff + git credential gate, Step 2.30 visual
-        # inspection gate, Step 2.5 self-confession fix, and Step 2.75 adaptive
-        # warm adversarial verification on substantive mutating turns, skipping
-        # Step 3 cold LLM subagent); ``"deterministic"`` skips Step 2.75 & 3,
-        # while ``"finisher"`` and ``"critic"`` remain opt-in rollbacks.
+        # Default strategy is ``"deterministic"`` (Gen 16 zero-cost Step 2.25
+        # integrity + structural preservation + orphan-rename + git credential
+        # gate and Step 2.30 visual inspection gate ONLY — skipping prose-regex
+        # Step 2.5, Step 2.75 warm verify, and Step 3 cold LLM subagent);
+        # ``"verified"``, ``"finisher"``, and ``"critic"`` remain opt-in.
         self._completion_verification_mode: Literal["off", "auto", "on"] = "off"
         self._completion_verification_strategy: Literal[
             "verified", "deterministic", "finisher", "critic"
-        ] = "verified"
+        ] = "deterministic"
         self._completion_verification_effort: str | None = "adaptive"
         self._completion_finisher_max_requests: int = 12
         self._completion_finisher_wall_s: float = 180.0
@@ -6181,9 +6237,15 @@ class Session:
         self._integrity_gate_triggered_count: int = 0
         self._integrity_gate_defects: list[str] = []
         self._integrity_gate_completed_requests: int = 0
+        self._integrity_gate_budget_hit: bool = False
         self._visual_gate_triggered_count: int = 0
         self._visual_gate_paths: list[str] = []
         self._visual_gate_completed_requests: int = 0
+        self._visual_gate_budget_hit: bool = False
+        self._skipped_verification_triggered: bool = False
+        self._skipped_verification_snippets: list[str] = []
+        self._skipped_verification_completed_requests: int = 0
+        self._skipped_verification_budget_hit: bool = False
         self._warm_verify_triggered: bool = False
         self._warm_verify_completed_requests: int = 0
         self._warm_verify_completed_tool_calls: int = 0
@@ -6733,6 +6795,16 @@ class Session:
         #: this task instead — see :meth:`_spawn_selected_model_write`.
         self._selected_model_task: "asyncio.Future[None] | None" = None
         self._system_blocks_provider = system_blocks_provider
+        # Advisory only, never an operator input or a replacement for the
+        # transcript's user index. Child providers can share their parent's
+        # knowledge hooks; the admitted task belongs to this Session alone.
+        self._peer_advice: tuple[str, str] | None = None
+        # No peer override can mean either cold replay or a live user task.
+        # Only routing admission distinguishes them: retrying an unanswered row
+        # or quoting harness text can own advice without deferring any wakes.
+        self._has_live_user_advice = False
+        if getattr(system_blocks_provider, "session_peer_advice", False):
+            setattr(system_blocks_provider, "peer_advice", lambda: self._peer_advice)
         if getattr(system_blocks_provider, "session_notify_membership", False):
             # Factory-created providers render before their warm tool snapshot
             # gains session-owned doors. Membership is authoritative here; a
@@ -6804,6 +6876,18 @@ class Session:
         self._inline_ui_head_latch_compaction_id: str | None = (
             latched_compaction if isinstance(latched_compaction, str) else None
         )
+        # Native signed thinking at or after this message id may replay; before
+        # it the blocks were signed without the latched head row (HTTP 400), so
+        # the Anthropic renderer drops them to the visible-only render. Absent
+        # on rows written before the floor existed: no floor, today's behaviour.
+        latched_floor = saved_latch.get("replay_floor")
+        self._inline_ui_replay_floor: str | None = (
+            latched_floor if isinstance(latched_floor, str) else None
+        )
+        # Message id of the human input that opened the CURRENT run, set in
+        # ``_run_turn`` and consumed by the first latch settle of that run: only
+        # a run that begins on a human turn is a clean boundary for the floor.
+        self._inline_ui_boundary_id: str | None = None
         # Whether the block provider accepts the live ``model_label`` argument.
         # Computed once here rather than per call: the factory and subagent
         # providers do, a bare zero-arg callable (some hosts, most tests) does
@@ -6968,6 +7052,7 @@ class Session:
         #: observed nothing, and a session a user only looked at must not gain a
         #: row for it.
         self._turn_ended_since_engage = False
+        self._stt_journaled_since_engage = False
         self._cwd = cwd or "."
         # ``tool://`` is chained AHEAD of the factory's knowledge resolver in
         # the ONE place every session must pass through — root or subagent,
@@ -6996,6 +7081,9 @@ class Session:
         self._request_approval = request_approval
         self._authorize_durable_write = authorize_durable_write
         self._owner_prompt_consent = bool(owner_prompt_consent)
+        self._exec_profile_proposals = False
+        self._owner_turn_from_local_ui = False
+        self._workstream_profile_run: str | None = None
         self._local_plugin_setup_host = local_plugin_setup_host
         self._spawn_untrusted = bool(spawn_untrusted)
         if authorize_durable_write is None and owner_prompt_consent:
@@ -7172,7 +7260,25 @@ class Session:
         # pass invalidated, and the replayed list deliberately loses that (see
         # ``Transcript.usages_since_compaction`` and
         # ``usage_seed.last_reported_usage``).
-        self._last_usage: Usage | None = seed_reported_usage(transcript.usages_since_compaction())
+        self._inherited_usage: Usage | None = None
+        self._inherited_usage_ids: set[str] = set()
+        cut = getattr(transcript, "spend_boundary", None)
+        if cut is None:
+            self._last_usage: Usage | None = seed_reported_usage(
+                transcript.usages_since_compaction()
+            )
+        else:
+            entries = transcript.live_entries()
+            self._inherited_usage_ids = {
+                entry.id
+                for entry in entries
+                if entry.payload.get("usage") is not None and not cut.owns_entry(entry)
+            }
+            self._last_usage, seed_ts, seed_writer = journal_seed(entries)
+            if not cut.owns(seed_ts, seed_writer):
+                # Keep the real reading for compaction/cache routing, but never
+                # give a status or legacy pricing fallback the parent's receipt.
+                self._inherited_usage = self._last_usage
         #: Exact ``Usage`` instance seeded from the persisted transcript on init,
         #: if any. Used to distinguish cold-resumed unstamped legacy receipts
         #: from live in-process responses before ``_idle_cache_route`` is set.
@@ -7216,7 +7322,7 @@ class Session:
         self._spend_tasks: set[asyncio.Task[None]] = set()
         self._spend_persist_task: asyncio.Task[None] | None = None
         self._spend_persist_dirty = False
-        self._spend_rebuild_started = False
+        self._spend_rebuild_task: asyncio.Task[None] | None = None
         #: True when the accumulator was started from a RESTORED receipt rather
         #: than from a durable record. In-memory only: see
         #: :meth:`seed_spend_floor` for why the seed must not reach the disk.
@@ -7318,6 +7424,12 @@ class Session:
         #: spoken-summary note (``_compose_transform_context``). In memory only:
         #: a resumed session has none, so a resumed turn simply gets no note.
         self._voice_note_for: str | None = None
+        #: WHICH note that armed message carries: ``None`` is the dictated one
+        #: (today's gate, and the default a direct assignment to
+        #: ``_voice_note_for`` keeps), ``"summary_always"`` the lighter note the
+        #: ``voice.summary_always`` setting asks for. Read by ``_with_voice_note``
+        #: beside the id, and cleared with it.
+        self._voice_note_kind: str | None = None
         #: Team Bridge card excerpt decisions, frozen at each card's first render
         #: (``card_projection.attach_history_excerpts``): keeps
         #: already-cached card bytes stable. Cleared whenever standing fails and
@@ -7710,6 +7822,8 @@ class Session:
         self._turn_git_write_probe_dirs: list[Path] = []
         self._turn_baseline_stats: dict[str, tuple[int, int]] = {}
         self._turn_initial_fingerprints: dict[str, Any] = {}
+        self._turn_initial_backups: dict[str, Path] = {}
+        self._turn_backup_dir: Path | None = None
         self._turn_artifact_ledger: Any = None
         self._turn_ledger_folded: bool = False
         self._turn_executed_tool_calls: int = 0
@@ -7745,6 +7859,11 @@ class Session:
         self._turn_visual_gate_budget: Any = None
         self._turn_visual_gate_uninstall: Callable[[], None] | None = None
         self._turn_visual_gate_requests: int = 0
+        self._turn_skipped_verification_attempted: bool = False
+        self._turn_in_skipped_verification: bool = False
+        self._turn_skipped_verification_budget: Any = None
+        self._turn_skipped_verification_uninstall: Callable[[], None] | None = None
+        self._turn_skipped_verification_requests: int = 0
         self._turn_integrity_gate_checked_watermark: tuple[int, int, bool] | None = None
         self._turn_warm_verify_ran: bool = False
         self._turn_in_warm_verify: bool = False
@@ -8275,6 +8394,11 @@ class Session:
         # resumed session must come back on the model that was really
         # answering when it closed, not silently re-route the first prompt to
         # the provider that was failing.
+        # A saved fallback the restore below DROPS: the transcript's last
+        # persisted switch record still says that fallback serves, so the
+        # first async opportunity journals the correction
+        # (:meth:`_journal_dropped_route`).
+        self._pending_route_drop: tuple[str, str] | None = None
         self._restore_active_route()
         # Same contract as the route restore, for the other half of what a
         # session was when it closed: the ``/team`` roster, ``/agent`` profile
@@ -8344,9 +8468,24 @@ class Session:
         self._computer_worker: Any = None
         self._computer_host_advertisable = self._computer_tool_advertisable()
         self._merge_capability_tools()
+        self._reconcile_bridge_tool()
         # Ensure ``bash`` background schema parity even when ``construction_tools``
         # excluded all capability tools so ``_merge_capability_tools`` exited early.
         synced = self._filter_declared(self._tools)
+        # The factory's warm context has no owner-turn witness. Unlike an
+        # inventory merge, this can only extend an existing local secret tool;
+        # it must never mount one in a restricted session that omitted it.
+        if (
+            self._owner_prompt_consent
+            and self._has_ui
+            and not self._origin_parent_session_id
+            and getattr(self.bridge_runtime, "transfer_device", None) is not None
+        ):
+            from local_operator.tools.secret_tool import with_transfer_schema
+
+            for index, tool in enumerate(synced):
+                if tool.name == "secret":
+                    synced[index] = with_transfer_schema(tool, self._build_tool_context())
         if synced != self._tools:
             self._tools = synced
             self._context.tools = self._tools
@@ -10257,6 +10396,7 @@ class Session:
         # A team binding the construction-time restore re-derived: one durable
         # notice, before any turn, that every surface replays.
         await self._journal_team_rederivation()
+        await self._journal_dropped_route()
         # Cold-follow conversion for pending video jobs: a record that
         # outlived its runtime gets its check-wake ensured here, before the
         # first turn — see ``_boot_video_jobs``.
@@ -10387,9 +10527,15 @@ class Session:
         loop before an async block build so that build and the request use the
         same snapshot; other callers omit it and read the session's live model.
         """
-        model_label = (
-            f"{model.provider}/{model.model_id}" if model is not None else self.model_label
-        )
+        # The SERVING model, not the selected one: while a fallback is pinned
+        # the env head kept saying the primary, and a model served by DeepSeek
+        # told its operator "switched back to Opus" (2026-12-18). The label
+        # moves only on route edges, which already start a new provider cache
+        # namespace, and a return to the primary restores the original bytes.
+        if model is None or model == self._model:
+            model_label = self.effective_model_label
+        else:
+            model_label = f"{model.provider}/{model.model_id}"
         if not self._blocks_provider_takes_label:
             return self._system_blocks_provider()
         if self._blocks_provider_arity_certain:
@@ -10657,10 +10803,21 @@ class Session:
         preceded this block when it was created is missing") plus a miss of the
         whole message-level cache. So the head row belongs to the conversation:
 
-        - Unlatched, the first call whose live hint is present latches it, but
-          only while the history holds no signed thinking (those blocks were
-          signed WITHOUT the row; adding it would shift their prefix). No live
-          hint means no head row and no latch.
+        - Unlatched, the first call whose live hint is present latches it.
+          While history holds NO signed thinking (those blocks were signed
+          WITHOUT the row), that is any call. Once history DOES hold signed
+          thinking (a long conversation whose earlier turns ran without the
+          hint, e.g. wakes), the latch may only start at a CLEAN BOUNDARY: the
+          run began at a human user message (``_inline_ui_boundary_id``, set by
+          ``_run_turn`` and consumed here by this run's first model call), so
+          no tool loop is in flight and no steer or wake inside one can move
+          the head. The row then records a ``replay_floor``: that boundary
+          message's id. The Anthropic renderer refuses NATIVE replay (signed
+          thinking) for every message BEFORE the floor, rendering them visible-
+          only, so no block signed without the row is ever replayed under it;
+          every block signed from here on was signed WITH the row, and the
+          "head row never changes" invariant holds. Cost: one cache miss.
+          No live hint means no head row and no latch.
         - Latched, every later Anthropic thinking request for this
           conversation sends the same bytes: later runs, wakes, steers, other
           surfaces, resumes and asides. A surface that cannot render widgets
@@ -10668,7 +10825,9 @@ class Session:
           without the capability (``inline_ui_text.project_inline_ui``).
         - Re-decided only at a compaction boundary, where history is rewritten
           anyway, and only once no signed thinking survives it (turns kept
-          verbatim may still carry blocks signed under the old row).
+          verbatim may still carry blocks signed under the old row). A re-decide
+          with no signed thinking surviving clears the floor: nothing signed
+          precedes the new head.
 
         Other wires and non-thinking requests keep following the live hint
         (tail placement, nothing signed), so this is a no-op for them.
@@ -10680,14 +10839,37 @@ class Session:
             inline_ui_hint_binds_head,
         )
 
+        # One shot per run: only this run's FIRST model call may start a latch
+        # from a human boundary; a later call (after a tool loop, or after a
+        # model switch mid-run) must not. Consumed before any early return.
+        boundary_id = self._inline_ui_boundary_id
+        self._inline_ui_boundary_id = None
         if not inline_ui_hint_binds_head(model):
             return
         live = self._live_inline_ui_hint()
         marker = self._transcript.latest_entry("compaction")
         compaction_id = marker.id if marker is not None else None
+        replay_floor: str | None = None
         if self._inline_ui_head_latch is None:
-            if live is None or carries_signed_thinking(self._context.messages):
+            if live is None:
                 return
+            if carries_signed_thinking(self._context.messages):
+                if boundary_id is None:
+                    return
+                # A tool loop in flight (an assistant tool-call turn as the
+                # newest assistant) is not a clean boundary: Anthropic requires
+                # that turn's signed thinking, which this floor would drop.
+                last_assistant = next(
+                    (
+                        message
+                        for message in reversed(self._context.messages)
+                        if getattr(message, "role", None) == "assistant"
+                    ),
+                    None,
+                )
+                if last_assistant is not None and getattr(last_assistant, "tool_calls", None):
+                    return
+                replay_floor = boundary_id
             decided = live
         elif compaction_id != self._inline_ui_head_latch_compaction_id:
             if carries_signed_thinking(self._context.messages):
@@ -10695,18 +10877,21 @@ class Session:
             decided = live
         else:
             return
-        if (decided, compaction_id) == (
+        if (decided, compaction_id, replay_floor) == (
             self._inline_ui_head_latch,
             self._inline_ui_head_latch_compaction_id,
+            self._inline_ui_replay_floor,
         ):
             return
         # Durable before the request that first carries it, like the prefix
         # epoch: a crash after dispatch must not resume without the row.
-        await self._transcript.append_custom(
-            INLINE_UI_HEAD_LATCH_CUSTOM_TYPE, {"text": decided, "compaction_id": compaction_id}
-        )
+        details: dict[str, object] = {"text": decided, "compaction_id": compaction_id}
+        if replay_floor is not None:
+            details["replay_floor"] = replay_floor
+        await self._transcript.append_custom(INLINE_UI_HEAD_LATCH_CUSTOM_TYPE, details)
         self._inline_ui_head_latch = decided
         self._inline_ui_head_latch_compaction_id = compaction_id
+        self._inline_ui_replay_floor = replay_floor
 
     def _inline_ui_head_hint(self, model: ModelSpec, live: str | None) -> str | None:
         """The hint a request for ``model`` carries: the latch where it binds."""
@@ -11529,7 +11714,9 @@ class Session:
         # switch, whichever edge produced it.
         announced = self._active_fallback is not None
         if announced:
-            self._drop_fallback_pin(model, "model switched")
+            # ``journal=False``: the deliberate switch journals its own
+            # "now X (was Y)" record below, without a reason line (R3).
+            self._drop_fallback_pin(model, "model switched", journal=False)
         notify = getattr(self._stream_fn, "on_model_changed", None)
         if callable(notify):
             notify(model)
@@ -11667,7 +11854,7 @@ class Session:
         self._selected_model_dirty = True
         self._spawn_selected_model_write()
 
-    def _drop_fallback_pin(self, primary: ModelSpec, reason: str) -> None:
+    def _drop_fallback_pin(self, primary: ModelSpec, reason: str, *, journal: bool = True) -> None:
         """Withdraw the pinned fallback: clear display state, persist, announce.
 
         Shared by the two withdrawal edges — a switch to a DIFFERENT model and an
@@ -11677,6 +11864,8 @@ class Session:
         withdrew; the ``ModelChangeEvent`` repaints any host display still
         naming the fallback.
         """
+        had_fallback = self._active_fallback is not None
+        previous_label = self.effective_model_label if had_fallback else ""
         self._active_fallback = None
         self._active_route = None
         self._active_route_reason = None
@@ -11687,6 +11876,28 @@ class Session:
         self._todo_render_origins.clear()
         self._spawn_background(self._persist_active_route(primary))
         self._spawn_model_change(primary, reason)
+        if had_fallback:
+            self.refresh_frontend_state()
+        if had_fallback and journal:
+            # The settle branch (``_on_route_settled``) tells the model and the
+            # canonical state it is back; this withdrawal edge told neither, so
+            # a hub/operator-forced return left the model believing the
+            # fallback still served and the sidebar painting it until the next
+            # unrelated refresh.
+            self._spawn_background(
+                self.journal_model_switch(
+                    f"{primary.provider}/{primary.model_id}",
+                    previous_label,
+                    reason=reason or "returned to primary model",
+                    transient=False,
+                )
+            )
+            # The operator's transcript too: its last route line otherwise
+            # stays "falling back to X" while the band already names the
+            # primary. Same words as the stream fn's settle notice (design D1).
+            self._spawn_background(
+                self._stream_notice(f"back to {primary.provider}/{primary.model_id}", "info")
+            )
 
     def _spawn_model_change(self, primary: ModelSpec, reason: str) -> None:
         """Announce ``primary`` as the model now serving, from sync code.
@@ -14779,7 +14990,7 @@ class Session:
         machine_input: bool = False,
         mesh_origin: Mapping[str, Any] | None = None,
         _file_capture: Any = ...,
-        input_surface: str = "tui",
+        input_surface: str | None = None,
         inline_ui: bool | None = None,
     ) -> None:
         """Run one user turn to completion (awaitable) or raise.
@@ -14984,6 +15195,7 @@ class Session:
             # owner) never call ``async_init``, so the first prompt is their
             # first async opportunity; a no-op once written.
             await self._journal_team_rederivation()
+            await self._journal_dropped_route()
             # Close the narrow completion-after-final-flush race: a shell
             # receipt may have queued while the previous holder still held the
             # lock. It must be visible before this prompt builds its request.
@@ -15036,22 +15248,54 @@ class Session:
             # default to None on ``Message``).
             if input_mode is not None:
                 extra["input_mode"] = input_mode
-            # SPOKEN-SUMMARY NOTE (docs/design/voice-spoken-summary.md): only a
-            # voice-DICTATED prompt, and only while this session holds the voice
-            # slot. A typed prompt, a wake, a monitor and a subagent's turn reach
-            # no listener, so none is asked for a spoken paragraph. The text is
-            # NOT touched: the stored row is exactly what the person said, and
-            # the note is appended per provider call to a request-local copy
-            # (``_compose_transform_context``), keyed by this message's id. One
-            # small slot read, so it is off the session loop and costs nothing
-            # for a prompt that was not dictated.
+            # SPOKEN-SUMMARY NOTE (docs/design/voice-spoken-summary.md): two arms
+            # share one mechanism.
+            #
+            # * Today's arm: a voice-DICTATED prompt while this session holds the
+            #   voice slot. A typed prompt, a wake, a monitor and a subagent's turn
+            #   reach no listener, so none is asked for a spoken paragraph.
+            # * The ``voice.summary_always`` arm (feature: spoken summary even with
+            #   voice off): the setting is ON and this is a REAL USER PROMPT —
+            #   typed or dictated, from a person-facing surface, not harness chrome,
+            #   not machine input and not a subagent run — with NO voice-slot
+            #   condition. Who must never be asked: wakes and monitors (they enter
+            #   ``_prompt_messages``, never this method), peer/hub messages (also
+            #   ``_prompt_messages``/steer; a legacy peer send arrives with surface
+            #   ``remote``), the scheduler's unattended run (a host without
+            #   ``owner_prompt_consent``) and any
+            #   child session. When both arms apply the DICTATED note wins: the
+            #   listener is live, so the stronger ask is the one to send.
+            #
+            # The text is NOT touched: the stored row is exactly what the person
+            # said, and the note is appended per provider call to a request-local
+            # copy (``_compose_transform_context``), keyed by this message's id.
+            # Both reads are small and off the session loop, so a prompt that earns
+            # neither costs nothing.
+            from local_operator.voice.summary_note import (
+                always_summary_eligible,
+                summary_always_enabled,
+            )
+
             wants_voice_note = False
+            voice_note_kind: str | None = None
             if input_mode == "dictated" and not harness_injected:
                 from local_operator.voice import slot as voice_slot
 
                 wants_voice_note = await asyncio.to_thread(
                     voice_slot.is_voice_session, self._config_dir, self._session_id
                 )
+                if wants_voice_note:
+                    voice_note_kind = "dictated"
+            if not wants_voice_note and always_summary_eligible(
+                person_host=self._owner_prompt_consent,
+                harness_injected=harness_injected,
+                machine_input=machine_input,
+                input_surface=input_surface,
+                subagent=self._is_subagent_session(),
+            ):
+                if await asyncio.to_thread(summary_always_enabled, self._config_dir):
+                    wants_voice_note = True
+                    voice_note_kind = "summary_always"
             if audio:
                 # The audio door is DAEMON-DERIVED, never client-asserted (the
                 # vocabulary's own rule): the blocks are on the message this
@@ -15074,6 +15318,7 @@ class Session:
                 user._delegated_input = delegated_prompt
             # Every other prompt disarms: only this message id is asked to carry it.
             self._voice_note_for = user.id if wants_voice_note else None
+            self._voice_note_kind = voice_note_kind if wants_voice_note else None
             voice_note_armed = wants_voice_note
             if not harness_injected:
                 self._file_owner().bind(user.id, _file_capture)
@@ -15087,16 +15332,17 @@ class Session:
             # A harness-minted row is not human input, so it carries no stamp and
             # the run inherits the conversation's last driver.
             if not harness_injected:
-                _stamp_input_surface(user, input_surface)
+                effective_surface = input_surface or "tui"
+                _stamp_input_surface(user, effective_surface)
                 user._guard_direct_input = bool(
                     owner_typed
                     and not machine_input
                     and not mesh_origin
                     and not delegated_prompt
-                    and input_surface in {"desktop", "tui"}
+                    and effective_surface in {"desktop", "tui"}
                     and not (images or audio or documents)
                 )
-                if inline_ui is True or (inline_ui is None and input_surface == "tui"):
+                if inline_ui is True or (inline_ui is None and effective_surface == "tui"):
                     user._inline_ui_viewer_capable = True
             if harness_injected:
                 user._loop_iteration = _loop_iteration
@@ -15116,7 +15362,9 @@ class Session:
                     **(user.provider_payload or {}),
                     RENDERED_INJECTION_KEY: True,
                 }
-            self._admit_owner_turn_input(user)
+            self._admit_owner_turn_input(
+                user, input_surface=input_surface if mesh_origin is None else None
+            )
             initial: list[AgentMessage] = [catchup, user] if catchup is not None else [user]
             # PARKED WAKES FOLD HERE, beside the catch-up fold above: a wake that
             # fired during the operator's conversation was held rather than
@@ -15174,6 +15422,7 @@ class Session:
             # them add a user message that would displace the id.
             if voice_note_armed:
                 self._voice_note_for = None
+                self._voice_note_kind = None
             # A body this person's turn left pending is served by its own turn.
             self._rearm_pending_body_followup()
             # The operator turn is CLOSED: wake-defer now measures the quiet
@@ -15228,7 +15477,7 @@ class Session:
         delivery: BusyDelivery | str | None = None,
         mesh_origin: Mapping[str, Any] | None = None,
         _file_capture: Any = ...,
-        input_surface: str = "tui",
+        input_surface: str | None = None,
         inline_ui: bool | None = None,
     ) -> None:
         """Inject an identified steering message into the running turn.
@@ -15322,15 +15571,16 @@ class Session:
         # ADR 0009: a steer is human input, so it flips the run it lands in (a
         # phone steer into a desk-started run makes that run mobile-origin).
         if not harness_injected:
-            _stamp_input_surface(message, input_surface)
+            effective_surface = input_surface or "tui"
+            _stamp_input_surface(message, effective_surface)
             message._guard_direct_input = bool(
                 owner_typed
                 and not machine_input
                 and not mesh_origin
-                and input_surface in {"desktop", "tui"}
+                and effective_surface in {"desktop", "tui"}
                 and not (images or audio or documents)
             )
-            if inline_ui is True or (inline_ui is None and input_surface == "tui"):
+            if inline_ui is True or (inline_ui is None and effective_surface == "tui"):
                 message._inline_ui_viewer_capable = True
         if harness_injected:
             # The stamp goes on the row THIS call mints, at the one place the
@@ -15344,7 +15594,9 @@ class Session:
                 RENDERED_INJECTION_KEY: True,
             }
         self._steering_queue.put_nowait(message)
-        self._admit_owner_turn_input(message)
+        self._admit_owner_turn_input(
+            message, input_surface=input_surface if mesh_origin is None else None
+        )
         if producer_command_id is not None:
             self._steering_producers[id(message)] = producer_command_id
         self._record_steer_delivery(message, delivery)
@@ -16030,7 +16282,32 @@ class Session:
             runtime = getattr(self, "bridge_runtime", None)
             if runtime is not None and authority_fence(runtime) is None:
                 owner = DisplayStore(runtime.config_dir).active_owner()
-                details.update(validated_display_receipt(display_carriage, owner=owner))
+                validated_receipt = validated_display_receipt(display_carriage, owner=owner)
+                details.update(validated_receipt)
+                receipt_block = validated_receipt.get("bridge_receipt")
+                conv_block = (
+                    receipt_block.get("conversation")
+                    if isinstance(receipt_block, Mapping)
+                    else None
+                )
+                if isinstance(conv_block, Mapping) and conv_block.get("external") is True:
+                    from local_operator.harness.bridge_egress import (
+                        EXTERNAL_READ_TAINT_KEY,
+                    )
+
+                    details[EXTERNAL_READ_TAINT_KEY] = True
+                    self._run_external_read_taint = True
+                    if hasattr(runtime, "run_external_read_tainted"):
+                        runtime.run_external_read_tainted = True
+                    source_block = validated_receipt.get("bridge_receipt_source")
+                    ext_cid = (
+                        source_block.get("conversation_id")
+                        if isinstance(source_block, Mapping)
+                        else None
+                    )
+                    ext_ids = getattr(runtime, "external_conversation_ids", None)
+                    if isinstance(ext_ids, set) and isinstance(ext_cid, str) and ext_cid:
+                        ext_ids.add(ext_cid)
         if bridge_meta is not None:
             # The internal bridge LOCATOR (H5a/F3) rides the row so the
             # issuance hook beside the durable append can find THIS machine's
@@ -16541,6 +16818,7 @@ class Session:
         from local_operator.session.transcript import (
             ENTRY_CUSTOM,
             _entry_to_message,
+            prefix_input_driver,
             resident_entries,
         )
 
@@ -16563,12 +16841,16 @@ class Session:
 
         try:
             # The resident suffix first: the backward walk returns the newest
-            # stamp, so a hit there is the eager answer. Only a suffix with no
-            # stamp at all re-reads the whole journal (counted, off boot: this
-            # runs at the first run's origin probe).
+            # stamp, so a hit there is the eager answer. On a miss with a
+            # dropped prefix, ask the transcript for its O(1) prefix fold (or
+            # bounded older-v1 fallback) instead of materialising the journal.
             found = walk(resident_entries(self._transcript))
             if found is None and getattr(self._transcript, "has_prefix", False) is True:
-                found = walk(self._transcript.entries())
+                handled, prefix_driver = prefix_input_driver(self._transcript)
+                if handled:
+                    found = prefix_driver
+                else:
+                    found = walk(self._transcript.entries())
             if found is not None:
                 return found
         except Exception:  # noqa: BLE001 — routing must never cost a turn
@@ -20973,6 +21255,9 @@ class Session:
         latch decides.
         """
         if self._published_tools is None:
+            # Boot admission may have learned the hub capability AFTER the
+            # factory built the session. Never change a published turn's prefix.
+            self._reconcile_bridge_tool()
             self._published_tools = self._publishable(self._tools)
         return self._published_tools
 
@@ -21550,7 +21835,12 @@ class Session:
         from local_operator.session.transcript import projection_entries
 
         # auxiliary_usage_v1 is a keep-set type: every row is in the projection.
-        receipts = fold_receipts(reversed(projection_entries(transcript)), strict=False)
+        entries = (
+            transcript.spend_projection()
+            if getattr(transcript, "spend_boundary", None) is not None
+            else projection_entries(transcript)
+        )
+        receipts = fold_receipts(reversed(entries), strict=False)
         changed = False
         for receipt in receipts:
             if receipt.request_id not in self._auxiliary_spend_ids:
@@ -21662,18 +21952,19 @@ class Session:
         """Configure core completion verification at turn yield.
 
         ``"off"`` (default on bare ``Session``) incurs zero filesystem scans and
-        zero auxiliary LLM calls. ``"auto"`` activates deterministic local gates
-        (Steps 2.25/2.30/2.5), Step 2.75 adaptive warm adversarial verification
-        when ``strategy == "verified"``, and fresh-context Step 3 verification
-        when ``strategy`` is ``"finisher"`` or ``"critic"``. ``"on"`` runs
-        active gates on every clean turn whose remaining budget permits.
+        zero auxiliary LLM calls. ``"auto"`` activates zero-cost deterministic
+        local gates (Steps 2.25/2.30), plus prose Step 2.5 and Step 2.75
+        adaptive warm adversarial verification when ``strategy == "verified"``,
+        and fresh-context Step 3 verification when ``strategy`` is ``"finisher"``
+        or ``"critic"``. ``"on"`` runs active gates on every clean turn whose
+        remaining budget permits.
 
-        ``strategy`` selects between the default Gen 15 verified mode
-        (``"verified"`` — Steps 2.25/2.30/2.5 + gated Step 2.75 warm verify,
-        skipping Step 3 cold LLM subagent), ``"deterministic"`` (Steps
-        2.25/2.30/2.5 only, zero extra LLM calls on clean runs), the opt-in
-        Gen 13 Independent Finisher (``"finisher"``), and the opt-in read-only
-        Critic v5 (``"critic"``). Omitting ``effort``, ``screenshot_provider``,
+        ``strategy`` selects between the default Gen 16 deterministic mode
+        (``"deterministic"`` — machine-verified Steps 2.25 + 2.30 only, zero
+        extra LLM calls on clean runs), opt-in ``"verified"`` (Steps
+        2.25/2.30/2.5 + gated Step 2.75 warm verify), opt-in Gen 13 Independent
+        Finisher (``"finisher"``), and opt-in read-only Critic v5
+        (``"critic"``). Omitting ``effort``, ``screenshot_provider``,
         ``strategy``, ``finisher_max_requests``, or ``finisher_wall_s`` (or
         passing ``None`` for strategy/finisher limits) preserves existing
         configuration. Passing ``effort=None`` or ``effort="inherit"``
@@ -21762,6 +22053,24 @@ class Session:
 
         held = {getattr(tool, "name", "") for tool in self._tools}
         return bool(CAPABILITY_CLASS_FLAGS["has_workspace"] & held)
+
+    def _is_no_ask_session(self) -> bool:
+        """Whether this session has no interactive human chat/clarification channel.
+
+        Mirrors :data:`local_operator.prompts_api.TOOL_GATED_PROSE_FLAGS["has_ask"]`
+        (native ``"ask"`` tool) plus interactive ``self._ask_user`` callbacks so
+        TUI/Desktop/Web sessions evaluate ``False`` (never forcing real checkout
+        when a human can reply in chat), while headless single-shot
+        ``guest_worker`` sessions evaluate ``True`` even when ``ask_dir`` mounts
+        ``mcp__desktop_ask_user`` (where ending the turn terminates the episode
+        with no turn-2 human reply loop).
+        """
+        if self._ask_user is not None:
+            return False
+        from local_operator.prompts_api import TOOL_GATED_PROSE_FLAGS
+
+        held = {str(getattr(tool, "name", "") or "").strip().lower() for tool in self._tools}
+        return not bool(TOOL_GATED_PROSE_FLAGS["has_ask"] & held)
 
     @property
     def completion_verification_mode(self) -> Literal["off", "auto", "on"]:
@@ -21866,6 +22175,16 @@ class Session:
             )
             active_visual_gate_requests = max(
                 active_vg_budget_used, self._turn_visual_gate_requests
+            )
+        active_skipped_verification_requests = 0
+        if self._turn_in_skipped_verification:
+            active_sv_budget_used = (
+                int(getattr(self._turn_skipped_verification_budget, "used", 0) or 0)
+                if self._turn_skipped_verification_budget is not None
+                else 0
+            )
+            active_skipped_verification_requests = max(
+                active_sv_budget_used, self._turn_skipped_verification_requests
             )
         active_warm_verify_requests = 0
         active_warm_verify_tool_calls = 0
@@ -21974,10 +22293,26 @@ class Session:
             "integrity_gate_requests": (
                 self._integrity_gate_completed_requests + active_integrity_gate_requests
             ),
+            "integrity_gate_budget_hit": bool(
+                self._integrity_gate_budget_hit
+                or _scoped_budget_hit(self._turn_integrity_gate_budget)
+            ),
             "visual_gate_triggered_count": self._visual_gate_triggered_count,
             "visual_gate_paths": list(self._visual_gate_paths),
             "visual_gate_requests": (
                 self._visual_gate_completed_requests + active_visual_gate_requests
+            ),
+            "visual_gate_budget_hit": bool(
+                self._visual_gate_budget_hit or _scoped_budget_hit(self._turn_visual_gate_budget)
+            ),
+            "skipped_verification_triggered": self._skipped_verification_triggered,
+            "skipped_verification_snippets": list(self._skipped_verification_snippets),
+            "skipped_verification_requests": (
+                self._skipped_verification_completed_requests + active_skipped_verification_requests
+            ),
+            "skipped_verification_budget_hit": bool(
+                self._skipped_verification_budget_hit
+                or _scoped_budget_hit(self._turn_skipped_verification_budget)
             ),
             "warm_verify_triggered": self._warm_verify_triggered,
             "warm_verify_requests": (
@@ -21988,11 +22323,7 @@ class Session:
             ),
             "warm_verify_nudge_sent": self._warm_verify_nudge_sent,
             "warm_verify_budget_hit": bool(
-                self._warm_verify_budget_hit
-                or (
-                    self._turn_warm_verify_budget is not None
-                    and getattr(self._turn_warm_verify_budget, "exhausted", False)
-                )
+                self._warm_verify_budget_hit or _scoped_budget_hit(self._turn_warm_verify_budget)
             ),
             "structural_diff_defects": self._structural_diff_defects,
             "git_secret_leak_defects": self._git_secret_leak_defects,
@@ -22343,6 +22674,101 @@ class Session:
         resolver = self._fallback_tool_resolver
         return resolver(name) if resolver is not None else None
 
+    def enable_exec_profile_proposals(self) -> None:
+        """Only the exec host opts in, and only for a recorded workstream."""
+        from local_operator.resume import ORIGIN_AGENT_WORKSTREAM, session_origin
+
+        if (
+            self._authorize_durable_write is None
+            and not self._parent_session_id
+            and self._job_id is None
+            and not self._side_conversation
+            and self._confinement_root is None
+            and self._shell_write_root is None
+            and session_origin(self._transcript.directory) == ORIGIN_AGENT_WORKSTREAM
+        ):
+            self._exec_profile_proposals = True
+
+    def _propose_workstream_write(
+        self, intent: "DurableWriteIntent"
+    ) -> "ProposedProfileWrite | None":
+        # A steer can arrive AFTER the turn's context was built. Require its
+        # consumption in this very run, not a viewer, a persisted driver, an
+        # ask answer, or the workstream's machine-authored opening brief.
+        if (
+            self._turn_task is None
+            or self._workstream_profile_run is None
+            or self._workstream_profile_run != self._attention_run_token
+            or _APPROVAL_RUN.get() != (self, self._workstream_profile_run)
+            or intent.operator_only
+            or intent.kind not in {"agent", "team", "skill"}
+            or intent.operation not in {"create", "update", "revert"}
+            or intent.proposal is None
+        ):
+            return None
+        return self._file_profile_proposal(intent, consent=False, review_only=True)
+
+    def _file_profile_proposal(
+        self, intent: "DurableWriteIntent", *, consent: bool, review_only: bool = False
+    ) -> "ProposedProfileWrite | None":
+        assert intent.proposal is not None
+        from local_operator import profile_proposals
+        from local_operator.harness.types import ProposedProfileWrite
+
+        # A skill proposal has no registry of its own: it lives in the same
+        # config root the agent/team ones do, the root ``profile_proposal``
+        # and ``decide_profile_proposal`` read (``agent or team`` registry).
+        registry = (
+            self.agent_registry
+            if intent.kind == "agent"
+            else (
+                self.team_registry
+                if intent.kind == "team"
+                else self.agent_registry or self.team_registry
+            )
+        )
+        if registry is None:
+            return None
+        lineage = self._profile_lineage_record()
+        if review_only:
+            # No later host may mistake an exec draft for an autonomous plan.
+            lineage["clean"] = False
+        record = profile_proposals.file(
+            Path(registry.config_dir),
+            session_id=self._session_id,
+            tool_call_id=intent.tool_call_id,
+            trust="untrusted" if not lineage["clean"] else "owner" if consent else "agent",
+            trigger=self._run_last_trigger or "internal",
+            lineage=lineage,
+            **intent.proposal,
+        )
+        if record["state"] == profile_proposals.STATE_PENDING:
+            # The receipt tells the model to show this proposal to the user,
+            # so it is what a LATER owner "yes" may refer to (see
+            # ``_note_run_input``, which binds each owner text to the
+            # proposal displayed before it arrived).
+            self._last_displayed_profile_proposal = record["id"]
+        return ProposedProfileWrite(
+            state=str(record["state"]),
+            review_only=review_only,
+            proposal_id=record["id"],
+            profile_kind=record["kind"],
+            profile_name=record["name"],
+            changes=intent.changes,
+            diff=tuple(intent.summary.splitlines()),
+            summary=tuple(
+                profile_proposals.summary_line(item)
+                for item in profile_proposals.summarize_changes(
+                    profile_proposals.changes(
+                        record.get("before"),
+                        record["after"],
+                        record.get("fields") or [],
+                        record["kind"],
+                    )
+                )
+            ),
+        )
+
     async def _authorize_account_profile_write(self, intent: "DurableWriteIntent") -> Any:
         """Use host-held input witnesses; otherwise file a bounded proposal.
 
@@ -22414,59 +22840,7 @@ class Session:
             ):
                 return f"owner-prompt:{self._session_id or 'session'}@{run_ms}"
         if intent.proposal is not None and not operator_only:
-            from local_operator import profile_proposals
-            from local_operator.harness.types import ProposedProfileWrite
-
-            # A skill proposal has no registry of its own: it lives in the same
-            # config root the agent/team ones do, the root ``profile_proposal``
-            # and ``decide_profile_proposal`` read (``agent or team`` registry).
-            registry = (
-                self.agent_registry
-                if intent.kind == "agent"
-                else (
-                    self.team_registry
-                    if intent.kind == "team"
-                    else self.agent_registry or self.team_registry
-                )
-            )
-            if registry is None:
-                return None
-            record = profile_proposals.file(
-                Path(registry.config_dir),
-                session_id=self._session_id,
-                tool_call_id=intent.tool_call_id,
-                trust=(
-                    "untrusted" if self.profile_lineage()[1] else "owner" if consent else "agent"
-                ),
-                trigger=self._run_last_trigger or "internal",
-                lineage=self._profile_lineage_record(),
-                **intent.proposal,
-            )
-            if record["state"] == profile_proposals.STATE_PENDING:
-                # The receipt tells the model to show this proposal to the user,
-                # so it is what a LATER owner "yes" may refer to (see
-                # ``_note_run_input``, which binds each owner text to the
-                # proposal displayed before it arrived).
-                self._last_displayed_profile_proposal = record["id"]
-            return ProposedProfileWrite(
-                state=str(record["state"]),
-                proposal_id=record["id"],
-                profile_kind=record["kind"],
-                profile_name=record["name"],
-                changes=intent.changes,
-                diff=tuple(intent.summary.splitlines()),
-                summary=tuple(
-                    profile_proposals.summary_line(item)
-                    for item in profile_proposals.summarize_changes(
-                        profile_proposals.changes(
-                            record.get("before"),
-                            record["after"],
-                            record.get("fields") or [],
-                            record["kind"],
-                        )
-                    )
-                ),
-            )
+            return self._file_profile_proposal(intent, consent=consent)
         gate = self._request_approval
         if gate is None:
             from local_operator.harness.approval import ApprovalUnavailableError
@@ -22537,6 +22911,7 @@ class Session:
         return own, bool(
             self._spawn_untrusted
             or self._run_untrusted_input
+            or self._has_external_read_taint()
             or self._run_untrusted_proposal_read
             or self._run_child_profile_taint
             or self._profile_episode_tainted()
@@ -22562,69 +22937,138 @@ class Session:
         """
         from local_operator.session.transcript import (
             ENTRY_CUSTOM,
+            ENTRY_MESSAGE,
+            Transcript,
             _entry_to_message,
+            prefix_entries_newest_first,
+            prefix_profile_trust_fold,
             resident_entries,
         )
 
+        def _record_tainted(entry: Any) -> bool:
+            details = entry.payload.get("details")
+            flag = details.get("untrusted") if isinstance(details, Mapping) else None
+            return not isinstance(flag, bool) or flag
+
+        def _is_untrusted_entry(entry: Any) -> bool:
+            if entry.type != ENTRY_MESSAGE:
+                return False
+            payload = entry.payload or {}
+            if payload.get("role") in ("tool", "assistant"):
+                return False
+            message = _entry_to_message(entry)
+            if message is None:
+                return False
+            return (
+                getattr(message, "role", None) not in {"assistant", "tool"}
+                and _profile_input_class(message) == "untrusted"
+            )
+
+        def _walk_legacy(
+            entries_desc: Iterable[Any], *, anchored: bool = False
+        ) -> tuple[bool | None, bool]:
+            for entry in entries_desc:
+                if entry.type != ENTRY_MESSAGE:
+                    continue
+                payload = entry.payload or {}
+                raw_role = payload.get("role")
+                if raw_role == "tool":
+                    continue
+                if raw_role == "assistant" and not anchored:
+                    continue
+                message = _entry_to_message(entry)
+                if message is None:
+                    continue
+                role = getattr(message, "role", None)
+                if role == "tool":
+                    continue
+                if role == "assistant":
+                    if anchored:
+                        return (False, anchored)
+                    continue
+                kind = _profile_input_class(message)
+                if kind == "untrusted":
+                    return (True, anchored)
+                if kind == "owner":
+                    anchored = True
+            return (None, anchored)
+
         try:
-            entries = resident_entries(self._transcript)
-            if getattr(self._transcript, "has_prefix", False) is True and not any(
-                entry.type == ENTRY_CUSTOM
-                and entry.payload.get("custom_type") == PROFILE_TRUST_CUSTOM_TYPE
-                for entry in entries
-            ):
-                # The episode needs message BODIES after the newest record; when
-                # that record is older than the resident suffix, read the whole
-                # journal back (counted, rare).
-                entries = self._transcript.entries()
-            start = 0
+            transcript: Any = self._transcript
+            resident = resident_entries(transcript)
+            # 1. Resident suffix first: if a profile_trust record lives here,
+            #    only resident entries after it matter (0 prefix reads).
+            for index in range(len(resident) - 1, -1, -1):
+                entry = resident[index]
+                if (
+                    entry.type == ENTRY_CUSTOM
+                    and entry.payload.get("custom_type") == PROFILE_TRUST_CUSTOM_TYPE
+                ):
+                    if _record_tainted(entry):
+                        return True
+                    return any(_is_untrusted_entry(row) for row in resident[index + 1 :])
+
+            has_prefix = getattr(transcript, "has_prefix", False) is True
+            if not has_prefix:
+                decision, _ = _walk_legacy(reversed(resident))
+                return bool(decision)
+
+            # 2. Fast path (O(1), 0 disk reads): exact 4-bool prefix fold from
+            #    cold scan or new-v1 sidecar.
+            fold = prefix_profile_trust_fold(transcript)
+            if fold is not None:
+                if fold.has_record:
+                    if fold.record_tainted:
+                        return True
+                    return any(_is_untrusted_entry(row) for row in resident)
+                decision, anchored = _walk_legacy(reversed(resident))
+                if decision is not None:
+                    return decision
+                return fold.untrusted_since_assistant if anchored else fold.legacy_tainted
+
+            # 3. Fallback for an older v1 sidecar lacking profile_trust_fold
+            #    (ZERO full materialisation).
+            if isinstance(transcript, Transcript):
+                latest_pt = transcript.latest_custom_entry(PROFILE_TRUST_CUSTOM_TYPE)
+                if latest_pt is not None:
+                    if _record_tainted(latest_pt):
+                        return True
+                    if any(_is_untrusted_entry(row) for row in resident):
+                        return True
+                    for entry in prefix_entries_newest_first(transcript):
+                        if (
+                            entry.type == ENTRY_CUSTOM
+                            and entry.payload.get("custom_type") == PROFILE_TRUST_CUSTOM_TYPE
+                        ):
+                            return _record_tainted(entry)
+                        if _is_untrusted_entry(entry):
+                            return True
+                    return False
+                decision, anchored = _walk_legacy(reversed(resident))
+                if decision is not None:
+                    return decision
+                decision, _ = _walk_legacy(
+                    prefix_entries_newest_first(transcript), anchored=anchored
+                )
+                return bool(decision)
+
+            # 4. Duck-typed non-Transcript double with has_prefix=True and no
+            #    fold helper: preserve exact eager compatibility.
+            entries = transcript.entries()
             for index in range(len(entries) - 1, -1, -1):
                 entry = entries[index]
                 if (
                     entry.type == ENTRY_CUSTOM
                     and entry.payload.get("custom_type") == PROFILE_TRUST_CUSTOM_TYPE
                 ):
-                    details = entry.payload.get("details")
-                    flag = details.get("untrusted") if isinstance(details, Mapping) else None
-                    if not isinstance(flag, bool):
+                    if _record_tainted(entry):
                         return True
-                    if flag:
-                        return True
-                    start = index + 1
-                    break
-            else:
-                start = -1
-            messages = [
-                message
-                for entry in entries[max(start, 0) :]
-                if (message := _entry_to_message(entry)) is not None
-            ]
+                    return any(_is_untrusted_entry(row) for row in entries[index + 1 :])
+            decision, _ = _walk_legacy(reversed(entries))
+            return bool(decision)
         except Exception:  # noqa: BLE001 — unknown history fails closed
             logger.warning("could not rebuild the profile-trust episode", exc_info=True)
             return True
-        if start >= 0:
-            return any(
-                getattr(message, "role", None) not in {"assistant", "tool"}
-                and _profile_input_class(message) == "untrusted"
-                for message in messages
-            )
-        # No record: classify inputs newest-first until the owner anchor, then
-        # the anchor's own batch (inputs back to the previous assistant row).
-        anchored = False
-        for message in reversed(messages):
-            role = getattr(message, "role", None)
-            if role == "tool":
-                continue
-            if role == "assistant":
-                if anchored:
-                    return False
-                continue
-            kind = _profile_input_class(message)
-            if kind == "untrusted":
-                return True
-            if kind == "owner":
-                anchored = True
-        return False
 
     def _note_profile_episode(self, input_class: str) -> None:
         """Advance the episode bit for one run input; persist any change.
@@ -22638,6 +23082,7 @@ class Session:
         before = self._profile_episode_tainted()
         if (
             self._run_untrusted_input
+            or self._has_external_read_taint()
             or self._run_untrusted_proposal_read
             or self._run_child_profile_taint
         ):
@@ -22744,7 +23189,9 @@ class Session:
                 return False
         return True
 
-    def _admit_owner_turn_input(self, message: Message) -> None:
+    def _admit_owner_turn_input(
+        self, message: Message, *, input_surface: str | None = None
+    ) -> None:
         """Track typed prompt/steer acceptance without licensing a pending row."""
         if _profile_input_class(message) == "owner":
             # Prompt and steer admission run synchronously on the session loop.
@@ -22752,6 +23199,16 @@ class Session:
             # neither retains discarded input nor rolls back its watermark.
             self._owner_turn_admission += 1
             self._owner_turn_admitted_input = weakref.ref(message)
+            # Only an explicit, connection-derived local surface counts here.
+            # Headless argv also defaults to "tui" for notification routing.
+            self._owner_turn_from_local_ui = input_surface in ("tui", "desktop")
+
+    def _has_external_read_taint(self) -> bool:
+        """Whether this run has read content from an external Crossing channel."""
+        return bool(
+            getattr(self, "_run_external_read_taint", False)
+            or getattr(getattr(self, "bridge_runtime", None), "run_external_read_tainted", False)
+        )
 
     def owner_turn_witness(self, required_text: str) -> Any:
         """Host-only: did the operator's OWN typed turn in THIS run name ``required_text``?
@@ -22771,7 +23228,29 @@ class Session:
         try:
             from local_operator.guardrails.provenance import session_lineage
 
-            _, operator_opened = session_lineage(self._session_id)
+            if owner_turn.transfer_command(required_text):
+                # No second card for an exact transfer command. The default
+                # notification surface (including headless argv) is NOT evidence
+                # of a local person, nor is an old row in another run.
+                if (
+                    not self._owner_turn_from_local_ui
+                    or not self._run_control_input
+                    or not self._has_local_foreground_approval_input()
+                    or self._job_id is not None
+                    or self._confinement_root is not None
+                    or self._shell_write_root is not None
+                ):
+                    return owner_turn.OwnerTurnWitness(
+                        False, reason=owner_turn.REASON_NOT_OWNER_HOST
+                    )
+                _, operator_opened = session_lineage(
+                    self._session_id,
+                    self._ancestor_session_ids(),
+                    state_root=self._config_dir,
+                    strict=True,
+                )
+            else:
+                _, operator_opened = session_lineage(self._session_id)
         except Exception:  # noqa: BLE001 -- unknown lineage is not operator-opened
             logger.debug("owner_turn_witness: lineage unreadable", exc_info=True)
             operator_opened = False
@@ -22781,6 +23260,7 @@ class Session:
             operator_opened=operator_opened,
             owner_rows=list(zip(self._run_owner_entry_ids, self._run_owner_texts, strict=False)),
             untrusted_input=self._run_untrusted_input,
+            external_read_taint=self._has_external_read_taint(),
             last_trigger_typed=self._run_last_trigger == TRIGGER_TYPED,
             required_text=required_text,
         )
@@ -22920,6 +23400,7 @@ class Session:
             not self._parent_session_id
             and (self._run_owner_texts or self._run_owner_consent)
             and not self._run_untrusted_input
+            and not self._has_external_read_taint()
         )
 
     async def decide_profile_proposal(self, proposal_id: str, action: str) -> str:
@@ -22949,6 +23430,10 @@ class Session:
         from local_operator.profile_scope import owner_text_assents
 
         if action not in {"apply", "reject", "show"}:
+            return "refused"
+        # This host can file for review, not decide — even a trusted pre-file
+        # from the same session must not reach either autonomous-apply rung.
+        if self._exec_profile_proposals and action != "show":
             return "refused"
         if self._parent_session_id and action == "reject":
             return "refused"
@@ -23414,6 +23899,12 @@ class Session:
         """
         for message in reversed(messages):
             if isinstance(message, Message) and message.usage is not None:
+                # A tool boundary rescans the entire context. When this turn
+                # reported no usage, replay's copy of an inherited receipt is
+                # still not a local call, even though it is a new Usage object.
+                if message.id in self._inherited_usage_ids:
+                    return
+                self._inherited_usage = None
                 self._last_usage = message.usage
                 if message.usage.context_tokens:
                     self._context_tokens_hint = int(message.usage.context_tokens)
@@ -23462,6 +23953,7 @@ class Session:
         figures describe a different, write-once request and would poison both
         the trigger and the cache-TTL hint.
         """
+        self._inherited_usage = None
         self._last_usage = usage
         if usage.context_tokens:
             self._context_tokens_hint = int(usage.context_tokens)
@@ -23487,6 +23979,8 @@ class Session:
         Read-only and synchronous: it serves an already-parsed field off the
         replayed history, so a front end may call it on the paint path.
         """
+        if getattr(self, "_inherited_usage", None) is not None:
+            return None
         return self._last_usage
 
     def restored_search_spend(self) -> tuple[dict[str, Any], ...]:
@@ -23687,6 +24181,8 @@ class Session:
         where a per-turn fat checkpoint was not.
         """
         details = self.spend.to_details()
+        if getattr(self._transcript, "spend_boundary", None) is not None:
+            details["spend_session_id"] = self.session_id
         if self._auxiliary_spend_ids:
             details["auxiliary_request_ids"] = sorted(self._auxiliary_spend_ids)
         previous = self._spend_persisted_micro
@@ -23750,6 +24246,10 @@ class Session:
             return False
         if not isinstance(checkpoint, Mapping):
             return False
+        if getattr(transcript, "spend_boundary", None) is not None and not owns_total(
+            checkpoint, transcript.directory.name, transcript.spend_boundary
+        ):
+            return False
         state = checkpoint.get("state")
         if not isinstance(state, Mapping):
             return False
@@ -23782,6 +24282,17 @@ class Session:
             transcript_prefix_flag,
         )
 
+        if getattr(transcript, "spend_boundary", None) is not None:
+            # New forks start tracked, even from pre-tracking parents. The
+            # legacy marker check above also accepts a copied tracking marker.
+            return (
+                "legacy"
+                if any(
+                    Session._entry_counts_as_channel_activity(entry)
+                    for entry in transcript.spend_projection()
+                )
+                else "fresh"
+            )
         if transcript_prefix_flag(transcript, "has_channel_activity"):
             # Same predicate, evaluated on the dropped prefix at open.
             return "legacy"
@@ -23837,6 +24348,26 @@ class Session:
         """The live parent session, when this is a child and it still exists."""
         ref = self._parent_session_ref
         return ref() if ref is not None else None
+
+    def _is_subagent_session(self) -> bool:
+        """Whether THIS session is a delegated child run.
+
+        Live parent link, ``_job_id`` (every subagent child is launched with
+        one and gets the durable marker), OR the durable ``origin.json``
+        marker: a resumed child carries no constructor parent, and the startup
+        backfill marks a pre-marker child as ``ORIGIN_SUBAGENT`` without a
+        parent. A user's own fork also records a parent, but it is the person's
+        conversation (``ORIGIN_FORK`` is in ``USER_ORIGINS``), so it stays
+        eligible.
+        """
+        if self._parent_session_id or self._job_id is not None:
+            return True
+        from local_operator.resume import ORIGIN_FORK, ORIGIN_SUBAGENT, session_origin
+
+        origin = session_origin(self._transcript.directory)
+        if origin == ORIGIN_SUBAGENT:
+            return True
+        return bool(self._origin_parent_session_id) and origin != ORIGIN_FORK
 
     def _ancestor_session_ids(self) -> tuple[str, ...]:
         """Parent, grandparent ... ids, nearest first (guardrail creation ledger).
@@ -23996,6 +24527,11 @@ class Session:
             await self._transcript.append_custom(
                 CHANNEL_SPEND_CUSTOM_TYPE, record.to_details(), preserve_mtime=True
             )
+            # An idle dictation can be this runtime's only work. Mark the
+            # actual append, not a sidecar read: on reopen the same records
+            # are still there, but the fold rejects them before this point.
+            if write_marker and record.channel == "stt":
+                self._stt_journaled_since_engage = True
         except Exception:  # noqa: BLE001 — a lost row is not a failed turn
             logger.debug("channel record append failed", exc_info=True)
         # Publish WHAT THE FOLD HOLDS even if the append failed: the money is
@@ -24084,6 +24620,28 @@ class Session:
                 publish(self)
             except Exception:  # noqa: BLE001 — a publish must never break a turn
                 logger.debug("channel spend publish failed", exc_info=True)
+
+    async def ingest_stt_handoffs(self) -> None:
+        """Runtime-owner only: fold the daemon's durable composer charges.
+
+        Never append from a daemon, display reader or speculative open. The
+        owner already serializes transcript compaction with record_channel_spend;
+        that same entry point retires the marker and publishes the money edge.
+        """
+        path = self._transcript.directory / PENDING_SIDECAR_NAME
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            return
+        inode, offset = getattr(self, "_stt_handoff_cursor", (None, 0))
+        if info.st_ino != inode or info.st_size < offset:
+            offset = 0
+        if info.st_size == offset:
+            return
+        end, records = await asyncio.to_thread(read_stt_handoffs, path, offset, self._session_id)
+        for record in records:
+            self.record_channel_spend(record)
+        self._stt_handoff_cursor = (info.st_ino, end)
 
     def pending_channel_records(self) -> list[dict[str, Any]]:
         """The §4.2 fallback markers this fold does NOT already hold.
@@ -24245,8 +24803,8 @@ class Session:
 
         - **never on the paint path**: this is called from the adopt seam the
           app already uses (``refresh_frontend_usage``), never from a renderer;
-        - **once per session per process**, by the ``_spend_rebuild_started``
-          flag, asserted by a call count rather than by timing;
+        - **once per session per process**, by the ``_spend_rebuild_task``
+          latch, asserted by a call count rather than by timing;
         - **never blocking the open**: the task is fire-and-forget and publishes
           through the frontend mutation path, so the band paints the pre-rebuild
           state (today's behaviour) until the correction lands;
@@ -24257,7 +24815,7 @@ class Session:
           loss check and price, and only the publish returns to the loop;
         - **never decreasing a persisted total**, checked again after the work.
         """
-        if self._spend_rebuild_started or self._spend_recorded:
+        if self._spend_rebuild_task is not None or self._spend_recorded:
             return
         # A SEEDED floor is not a reason to skip: it carries one restored
         # receipt, and the whole point of the rebuild is to replace it with the
@@ -24270,8 +24828,7 @@ class Session:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        self._spend_rebuild_started = True
-        task = loop.create_task(self._rebuild_spend())
+        task = self._spend_rebuild_task = loop.create_task(self._rebuild_spend())
         self._spend_tasks.add(task)
         task.add_done_callback(self._spend_tasks.discard)
 
@@ -24872,6 +25429,7 @@ class Session:
         # The same route for a re-derived team binding's one-time notice
         # (memoised by clearing, so every caller after the first is a no-op).
         await self._journal_team_rederivation()
+        await self._journal_dropped_route()
         # The read that carries the reconcile answer, and the one the incident's
         # log shows dying: 36 of its 60 `database is locked` occurrences, and all
         # 36 of those are the daemon's scan records -- a scan record carries the
@@ -25492,6 +26050,12 @@ class Session:
                     self._run_owner_entry_ids.append(str(getattr(message, "id", "") or ""))
                     pending = self._owner_turn_admitted_input
                     if pending is not None and message is pending():
+                        if (
+                            self._exec_profile_proposals
+                            and self._owner_turn_from_local_ui
+                            and delegated is None
+                        ):
+                            self._workstream_profile_run = self._attention_run_token
                         self._run_owner_turn_admission = self._owner_turn_admission
                         self._owner_turn_admitted_input = None
                     else:
@@ -25514,6 +26078,7 @@ class Session:
             and origin[1] == self._attention_run_token
             and bool(self._run_owner_texts or self._run_owner_consent)
             and not self._run_untrusted_input
+            and not self._has_external_read_taint()
             and self._run_triggers.isdisjoint(
                 (WAKE_PROMPT_MESSAGE_TYPE, MONITOR_PROMPT_MESSAGE_TYPE)
             )
@@ -26162,6 +26727,40 @@ class Session:
         if not self._session_is_listed():
             return None
         return self._notify_inbox
+
+    def _reconcile_bridge_tool(self) -> None:
+        """Bind only an already-held Bridge to the owner host, then follow status.
+
+        The factory's warm context has no owner-turn witness. Both the schema
+        and executor capture that audience, so update them together through the
+        same declaration and op filters. A runtime is not itself a tool grant.
+        """
+        runtime = getattr(self, "bridge_runtime", None)
+        if (
+            runtime is None
+            or not self._owner_prompt_consent
+            or self._parent_session_ref is not None
+            or self._parent_session_id
+            or self._job_id is not None
+            or self._side_conversation
+            or getattr(runtime, "session_id", None) != self._session_id
+        ):
+            return
+        from local_operator.team_bridge.tool import bridge_needs_owner_binding
+
+        held = next((tool for tool in self._tools if tool.name == "bridge"), None)
+        if held is None or not bridge_needs_owner_binding(held, runtime):
+            return
+        # A resumed child may no longer have a live parent. Use the same
+        # durable provenance as the witness, including for policy reads.
+        from local_operator.guardrails.provenance import session_lineage
+
+        try:
+            _, owner = session_lineage(self._session_id, state_root=self._config_dir, strict=True)
+        except (OSError, ValueError):
+            return
+        if owner:
+            self._merge_capability_tools(("bridge",))
 
     def _reconcile_notify_tool(self) -> None:
         """Apply external authority changes at the next turn's inventory boundary.
@@ -27760,6 +28359,7 @@ class Session:
         """
         if target is None:
             had_fallback = self._active_fallback is not None
+            left_label = self.effective_model_label if had_fallback else ""
             self._invalidate_idle_cache_route(self._model)
             self._active_fallback = None
             self._active_route = None
@@ -27790,6 +28390,7 @@ class Session:
             # future, unlike the outbound fallback below.
             await self.journal_model_switch(
                 f"{self._model.provider}/{self._model.model_id}",
+                left_label,
                 reason=reason or "returned to primary model",
                 transient=False,
             )
@@ -27831,15 +28432,17 @@ class Session:
                 context_window=int(spec.context_window),
             )
         )
-        # Tell the model it is now answering on a FALLBACK. Transient: the
-        # session may return to its primary at a later boundary (the target=None
-        # branch above), and the model should know the change may not persist so
-        # it does not, for example, record the fallback as its identity.
+        # Tell the model it is now answering on a FALLBACK. Transient wording:
+        # the session may return to its primary later (the target=None branch
+        # above), so the model must not record the fallback as its identity.
+        # Persisted all the same, so the fact survives compaction and reload
+        # while the restored route keeps serving.
         await self.journal_model_switch(
             f"{spec.provider}/{spec.model_id}",
             f"{self._model.provider}/{self._model.model_id}",
             reason=reason,
             transient=True,
+            persist=True,
         )
         # THE LEVEL IS PART OF WHAT JUST MOVED, so it gets said out loud.
         #
@@ -28600,12 +29203,19 @@ class Session:
                 self._turn_git_start_head,
                 self._turn_baseline_stats,
                 self._turn_initial_fingerprints,
-            ) = await asyncio.to_thread(self._capture_turn_start_workspace_snapshot_sync, self._cwd)
+                self._turn_initial_backups,
+                self._turn_backup_dir,
+            ) = await asyncio.to_thread(
+                self._capture_turn_start_workspace_snapshot_sync,
+                self._cwd,
+                self._scratchpad_dir(),
+            )
             if self._turn_artifact_ledger is not None:
                 self._turn_artifact_ledger.set_workspace_baseline(
                     self._turn_baseline_stats,
                     self._turn_initial_fingerprints,
                     git_start_head=self._turn_git_start_head,
+                    initial_backups=self._turn_initial_backups,
                 )
         begin_message = getattr(self._stream_fn, "begin_message", None)
         if callable(begin_message):
@@ -28659,8 +29269,13 @@ class Session:
         self._run_owner_text_bindings = []
         self._run_owner_entry_ids = []
         self._run_owner_turn_admission = None
+        self._workstream_profile_run = None
         self._run_owner_consent = False
         self._run_untrusted_input = False
+        self._run_external_read_taint = False
+        _bridge_rt = getattr(self, "bridge_runtime", None)
+        if _bridge_rt is not None and hasattr(_bridge_rt, "run_external_read_tainted"):
+            _bridge_rt.run_external_read_tainted = False
         #: This run DISPLAYED an untrusted-origin proposal (``profile_proposal
         #: op=show``): its payload is now in the model's context, so the run's
         #: own autonomous writes (and children it spawns) must not launder it
@@ -28676,6 +29291,10 @@ class Session:
         # labels this one (a wake after a phone prompt inherits it instead).
         self._run_input_surface = None
         self._run_inline_ui_viewer_capable = False
+        # A clean boundary for the inline-UI latch floor: the id of the human
+        # user message that OPENS this run (None for a wake/cadence/steer-only
+        # run). Consumed by this run's first latch settle; never inherited.
+        self._inline_ui_boundary_id = None
         self._turn_items = []
         self._prepared_writes = {}
         self._turn_text_budget = TURN_TEXT_BUDGET
@@ -28781,6 +29400,7 @@ class Session:
                 opened_body=opened_body,
                 pending_attention_started=pending_attention_started,
                 unattended_team_opening=unattended_team_opening,
+                held_opening=held.unanswered,
             )
             await self._settle_quiet_request()
             logically_settled = self._held_end is not None
@@ -28797,6 +29417,12 @@ class Session:
         finally:
             _APPROVAL_RUN.reset(approval_origin)
             self._turn_task = None
+            # Tool steps and in-lock continuations are over. Retire the peer
+            # body even on failure; a later wake must neither match it against
+            # a changed tree nor fall back to billing the previous user. The
+            # empty owner has no query until a new user or peer is admitted.
+            if self._peer_advice is not None:
+                self._peer_advice = ("", "")
             await self._flush_held_end()
             # Capture the turn outcome BEFORE ``_publish_attention_outcome``
             # consumes ``_attention_outcome`` so Aida's greeting settles on the
@@ -28933,6 +29559,34 @@ class Session:
             return None
         if not isinstance(fetched, Mapping) or fetched.get("message_id") != message_id:
             return None
+        if (
+            fetched.get("hold_class") == "awaiting_review"
+            or fetched.get("agent_delivery_status") == "held"
+        ):
+            return None
+        sender_tid = fetched.get("sender_tenant_id")
+        if not isinstance(sender_tid, str) or not sender_tid:
+            raw_sender = fetched.get("sender")
+            if isinstance(raw_sender, Mapping):
+                sender_tid = raw_sender.get("tenant_id")
+        ext_ids = getattr(runtime, "external_conversation_ids", None)
+        is_external_body = (
+            fetched.get("external") is True
+            or (
+                isinstance(sender_tid, str)
+                and bool(sender_tid)
+                and bool(runtime.tenant_id)
+                and sender_tid != runtime.tenant_id
+            )
+            or (isinstance(ext_ids, set) and conversation_id in ext_ids)
+        )
+        if is_external_body:
+            self._run_external_read_taint = True
+            if hasattr(runtime, "run_external_read_tainted"):
+                runtime.run_external_read_tainted = True
+            if isinstance(ext_ids, set) and conversation_id:
+                ext_ids.add(conversation_id)
+            self._taint_profile_episode()
         body = fetched.get("body")
         body_hash = fetched.get("body_hash")
         if not isinstance(body, str) or not isinstance(body_hash, str):
@@ -29458,9 +30112,15 @@ class Session:
         )
         if newest is None or newest.id != armed:
             return messages
-        from local_operator.voice.summary_note import VOICE_SUMMARY_NOTE
+        from local_operator.voice.summary_note import (
+            SUMMARY_ALWAYS_NOTE,
+            VOICE_SUMMARY_NOTE,
+        )
 
-        note = Message.user(VOICE_SUMMARY_NOTE)
+        text = (
+            SUMMARY_ALWAYS_NOTE if self._voice_note_kind == "summary_always" else VOICE_SUMMARY_NOTE
+        )
+        note = Message.user(text)
         note._ephemeral = True
         return [*messages, note]
 
@@ -29686,6 +30346,7 @@ class Session:
         pending_attention_started: tuple[str, dict[str, Any]] | None = None,
         opener: str | None = None,
         unattended_team_opening: bool = False,
+        held_opening: Sequence[AgentMessage] = (),
     ) -> None:
         """One loop run + persistence. Caller holds ``_turn_lock``.
 
@@ -29703,6 +30364,18 @@ class Session:
         """
         if opener is not None:
             self._turn_opener = _turn_opener(opener)
+        # The run opens on a human user message (a typed prompt) only when it is
+        # the LAST opening input: a wake folded ahead of it still leaves it the
+        # human's turn, a wake/steer-only run has none. A clean boundary for the
+        # inline-UI latch floor (``_settle_inline_ui_head_latch``).
+        self._inline_ui_boundary_id = (
+            initial[-1].id
+            if initial
+            and isinstance(initial[-1], Message)
+            and initial[-1].role == "user"
+            and _input_surface_of(initial[-1]) is not None
+            else None
+        )
         if self._quiet_accepted_generation is not None:
             # Fail before touching initial/queued input or issuing inference.
             # A real new turn must use pipeline admission, which resets the
@@ -29941,6 +30614,32 @@ class Session:
                     pending_attention_started[0], pending_attention_started[1]
                 )
                 pending_attention_started = None
+            # Only now are all opening rows durable. An abort or failed append
+            # must not change advice for the next request. Include replayed
+            # inputs the model still owes a response, not already answered rows.
+            opening = (*held_opening, *initial)
+            # Without a live routing owner, the transcript's last user is
+            # history, not a new recommendation request. A warm user task
+            # can still harvest its late answer. Never do this on a steering
+            # drain: a courtesy delivery there belongs to the ongoing turn.
+            # Bridge body/fallback turns can carry their input in context alone.
+            if (
+                not self._has_live_user_advice
+                and (opening or opened_body is not None or self._turn_opener == "card_fallback")
+                and all(
+                    isinstance(m, CustomMessage)
+                    and m.custom_type
+                    in (
+                        WAKE_PROMPT_MESSAGE_TYPE,
+                        MONITOR_PROMPT_MESSAGE_TYPE,
+                        TEAM_BRIDGE_MESSAGE_TYPE,
+                    )
+                    for m in opening
+                )
+            ):
+                self._peer_advice = ("", "")
+            else:
+                self._note_advice_inputs(opening)
             # Hydrate deferred digest-ref images, announce USER MessageStartEvent
             # with hydrated bytes (never ``data=""`` since ``digest`` is excluded
             # on the wire), ensure selected model, and run the 90m+ idle sweep —
@@ -29949,6 +30648,17 @@ class Session:
             # post-admission, so emit a terminal ``AgentEndEvent(error=...)`` before
             # propagating so desktop/TUI subscribers never hang indefinitely.
             try:
+                # An older fork may have local calls but no trustworthy total.
+                # Join adoption's off-loop rebuild (or start it headlessly)
+                # AFTER admission, before the first charge can supersede it.
+                # A cancelled prompt must not cancel the shared recovery.
+                if (
+                    getattr(self._transcript, "spend_boundary", None) is not None
+                    and not self._spend_recorded
+                ):
+                    self.rebuild_spend_if_needed()
+                    if self._spend_rebuild_task is not None:
+                        await asyncio.shield(self._spend_rebuild_task)
                 await self._hydrate_deferred_images(initial, strict=True)
                 for message in initial:
                     # Announce USER turns to every subscriber (exempting harness
@@ -30417,6 +31127,7 @@ class Session:
                 get_inline_ui_hint=lambda model: self._inline_ui_head_hint(
                     model, self._live_inline_ui_hint()
                 ),
+                get_native_replay_floor=lambda: self._inline_ui_replay_floor,
                 get_steering_messages=self._drain_steering,
                 has_steering_messages=lambda: not self._steering_queue.empty(),
                 drain_steering_on_open=drain_steering_on_open,
@@ -30866,6 +31577,12 @@ class Session:
                     ):
                         self._turn_visual_gate_requests += 1
                     if (
+                        self._turn_in_skipped_verification
+                        and isinstance(event.message, Message)
+                        and event.message.usage is not None
+                    ):
+                        self._turn_skipped_verification_requests += 1
+                    if (
                         self._turn_in_warm_verify
                         and isinstance(event.message, Message)
                         and event.message.usage is not None
@@ -31126,6 +31843,11 @@ class Session:
             # the claim that all three cases are one).
             self._discard_queued_notices()
             self._finalize_completion_verification_turn()
+            # Remove per-turn pre-mutation OOXML backups as soon as the turn
+            # ends (Step 2.25 only runs inside the turn above) so untouched
+            # workspace copies never linger in ``scratchpad/`` or leak into
+            # ``network/sync`` session manifests across idle/read-only turns.
+            await self._cleanup_turn_pre_mutation_backups_async()
             # Release any direct desktop input/stream lease acquired during this
             # attention turn (and cancel workers if the turn was aborted/cancelled).
             _turn_aborted = bool(
@@ -32049,8 +32771,40 @@ class Session:
         return self._bridge_taint.is_latched()
 
     def _on_bridge_taint_commit(self, entries: Any, _source: Any = None) -> None:
+        from local_operator.harness.bridge_egress import entry_has_external_read_taint
+
         latch = self._bridge_taint
-        latch.observe_entries((entry.type, entry.payload) for entry in entries)
+        rows = [(entry.type, entry.payload) for entry in entries]
+        latch.observe_entries(rows)
+        tainted_payloads = [
+            payload
+            for entry_type, payload in rows
+            if entry_has_external_read_taint(entry_type, payload)
+        ]
+        if tainted_payloads:
+            self._run_external_read_taint = True
+            runtime = getattr(self, "bridge_runtime", None)
+            if runtime is not None:
+                if hasattr(runtime, "run_external_read_tainted"):
+                    runtime.run_external_read_tainted = True
+                ext_ids = getattr(runtime, "external_conversation_ids", None)
+                if isinstance(ext_ids, set):
+                    for payload in tainted_payloads:
+                        if not isinstance(payload, Mapping):
+                            continue
+                        details = payload.get("details")
+                        if isinstance(details, Mapping):
+                            src = details.get("bridge_receipt_source")
+                            cid = src.get("conversation_id") if isinstance(src, Mapping) else None
+                            if isinstance(cid, str) and cid:
+                                ext_ids.add(cid)
+                        prov = payload.get("provider_payload")
+                        p_details = prov.get("details") if isinstance(prov, Mapping) else None
+                        if isinstance(p_details, Mapping):
+                            cid = p_details.get("conversation_id")
+                            if isinstance(cid, str) and cid:
+                                ext_ids.add(cid)
+            self._taint_profile_episode()
         if latch.latched and not latch.row_present:
             self._schedule_bridge_latch_row()
 
@@ -32277,6 +33031,9 @@ class Session:
             # the session because this context is rebuilt every turn; ``None``
             # is a refusal, never a permission (see the constructor field).
             authorize_durable_write=self._authorize_durable_write,
+            propose_profile_write=(
+                self._propose_workstream_write if self._exec_profile_proposals else None
+            ),
             decide_profile_proposal=self.decide_profile_proposal,
             # Host-held witness for ops that act AS the owner (bridge
             # channel_rename); a model argument can never supply it.
@@ -32372,6 +33129,11 @@ class Session:
             # ``jobs`` cannot observe or cancel detached jobs, so ``bash`` stays
             # strictly synchronous up to ``timeout`` (auto-background disabled).
             allow_background_jobs=any(tool.name == "jobs" for tool in self._tools),
+            # Same derivation, for ``read <url>`` sugar: sessions whose active
+            # tool inventory omits ``web_fetch`` (for example
+            # ``--tools read,edit,write,grep,glob``) must not bypass that
+            # exclusion through ``read("https://...")``.
+            allow_web_fetch=any(tool.name == "web_fetch" for tool in self._tools),
             jobs=self.jobs,
             peer_arrival=self._peer_arrival,
             subagent_comms=self.subagent_comms,
@@ -34009,6 +34771,8 @@ class Session:
                         if exec_tool in {"write", "edit"}:
                             await self._maybe_capture_pre_mutation_fingerprint_for_write(raw_args)
                             await self._maybe_capture_pre_mutation_git_heads(exec_tool, raw_args)
+                        elif exec_tool in {"read", "read_file", "view_file"}:
+                            await self._maybe_capture_pre_mutation_fingerprint_for_write(raw_args)
                         elif exec_tool == "bash":
                             await self._maybe_capture_pre_mutation_git_heads(exec_tool, raw_args)
             elif stage == "executed":
@@ -34747,8 +35511,15 @@ class Session:
         *,
         reason: str = "",
         transient: bool = False,
+        persist: bool = False,
     ) -> None:
         """Make a model change visible to the MODEL, not just the UI.
+
+        ``persist`` keeps a TRANSIENT (fallback) record in the transcript as
+        well: the route itself is persisted and restored on resume
+        (``active_model_route``), so the record is no longer stale there, and a
+        live-only row was lost to compaction/reload while the fallback kept
+        serving -- the 2026-12-18 run then believed it was back on Opus.
 
         A deliberate ``/model`` switch and a failover fallback both already
         emit a ``ModelChangeEvent`` the front end repaints from, and the
@@ -34761,8 +35532,9 @@ class Session:
         ``session_model_switch`` message to the live context so the next turn
         sees the change. A non-transient (deliberate, or return-to-primary)
         record is also persisted so a resumed session replays it; a TRANSIENT
-        fallback record is live-only, because a fallback that outlives the
-        process is stale on resume (see ``_is_persistable_message``, review R1).
+        record is live-only unless ``persist`` (see ``_is_persistable_message``).
+        A resume that does not restore the persisted fallback journals its own
+        correction (:meth:`_journal_dropped_route`).
 
         Deduplicated against the last switch record so the two edges that can
         both fire for one change (``set_model`` and a route-settled event) do
@@ -34793,6 +35565,7 @@ class Session:
                 "new_label": new_label,
                 "previous_label": previous_label,
                 "transient": transient,
+                "persist": persist,
             },
         )
         try:
@@ -36751,6 +37524,51 @@ class Session:
             return _HeldInputSplit(messages, [], [])
         return _HeldInputSplit(kept, unanswered, answered_rows)
 
+    def _note_advice_inputs(self, messages: Sequence[AgentMessage]) -> None:
+        """Only actual openers and consumed steers own advice, never mailbox receipts."""
+        if not messages:
+            return
+        peer = next(
+            (
+                message
+                for message in reversed(messages)
+                if isinstance(message, CustomMessage)
+                and message.custom_type == PEER_MESSAGE_MESSAGE_TYPE
+            ),
+            None,
+        )
+        if peer is None and self._has_live_user_advice:
+            # The provider follows the durable user index from here; no need
+            # to resolve it again until a peer takes ownership.
+            return
+        if any(isinstance(m, Message) and m.role == "user" for m in messages):
+            # Use exactly the provider's provenance rule: a real user wins a
+            # mixed batch in either order, a harness continuation does not.
+            from local_operator.session_factory import _knowledge_task_id
+
+            owner = _knowledge_task_id(self._transcript, self._transcript.latest_user_entry())
+            if any(m.id == owner for m in messages):
+                self._has_live_user_advice = True
+                self._peer_advice = None
+                return
+        if peer is None:
+            return
+        # A peer-only turn must never reclassify the last user. Mesh delivery
+        # is stamped by the receiver; it gets no local suggestions either.
+        sender = peer.details.get("sender")
+        body = peer.details.get("body")
+        local = (
+            isinstance(sender, Mapping)
+            and not sender.get("remote_origin")
+            and not sender.get("mesh_device_id")
+            and sender.get("source") != TEAM_BRIDGE_MESSAGE_TYPE
+            and not self._parent_session_id
+            and not self._origin_parent_session_id
+            and not self._side_conversation
+        )
+        self._has_live_user_advice = False
+        self._peer_advice = (peer.id, body if local and isinstance(body, str) else "")
+
     async def _drain_steering(self) -> list[AgentMessage]:
         """Consume the steering queue. Steering messages are real injected
         turns, so they are persisted here — the loop never returns them in its
@@ -36785,6 +37603,7 @@ class Session:
         self._opening_drain_ids = None
         self._flush_context_journal()
         messages: list[AgentMessage] = []
+        advice_inputs: list[AgentMessage] = []
         while not self._steering_queue.empty():
             if self._body_turn_yields_to_person():
                 # A person's words must never ride a request that carries a
@@ -36832,7 +37651,9 @@ class Session:
                 held = self._drop_already_held_input([message], seam="steering_drain")
                 if held.kept:
                     messages.append(message)
+                    advice_inputs.append(message)
                 elif held.unanswered:
+                    advice_inputs.append(message)
                     self._steering_held_unanswered = True
                     self._note_run_input(message)
                 continue
@@ -36863,6 +37684,7 @@ class Session:
             # write a twin record under the same message id.
             self._fork_audio_sidecars(message)
             messages.append(message)
+            advice_inputs.append(message)
         # The drain is the ONLY consumer, so every courtesy message queued
         # before this boundary just left with it; anything queued after is a
         # fresh count.
@@ -36896,6 +37718,7 @@ class Session:
         # covered by ``awaiting_user`` instead).
         for message in messages:
             self._note_run_input(message)
+        self._note_advice_inputs(advice_inputs)
         return messages
 
     def _has_urgent_steering(self) -> bool:
@@ -37629,17 +38452,88 @@ class Session:
     @staticmethod
     def _capture_turn_start_workspace_snapshot_sync(
         cwd: str,
-    ) -> tuple[str | None, dict[str, tuple[int, int]], dict[str, Any]]:
-        """Capture turn-start git HEAD, workspace stat baseline, and initial fingerprints."""
-        from local_operator.harness.artifact_ledger import capture_workspace_baseline
+        scratchpad_dir: str | None = None,
+    ) -> tuple[
+        str | None,
+        dict[str, tuple[int, int]],
+        dict[str, Any],
+        dict[str, Path],
+        Path | None,
+    ]:
+        """Capture turn-start git HEAD, workspace stat baseline, initial fingerprints & backups."""
+        from local_operator.harness.artifact_ledger import (
+            PRE_MUTATION_BACKUP_DIRNAME,
+            capture_workspace_baseline,
+        )
 
         git_head = Session._capture_git_head_sync(cwd)
-        baseline_stats, initial_fps = capture_workspace_baseline(cwd)
-        return git_head, baseline_stats, initial_fps
+        backup_dir = (
+            Path(scratchpad_dir).expanduser() / PRE_MUTATION_BACKUP_DIRNAME
+            if scratchpad_dir and str(scratchpad_dir).strip()
+            else None
+        )
+        initial_backups: dict[str, Path] = {}
+        baseline_stats, initial_fps = capture_workspace_baseline(
+            cwd,
+            backup_dir=backup_dir,
+            backups_out=initial_backups,
+        )
+        return git_head, baseline_stats, initial_fps, initial_backups, backup_dir
+
+    def _cleanup_turn_pre_mutation_backups(self, *, clear_ledger: bool = False) -> None:
+        """Remove per-turn pre-mutation OOXML backups safely without touching user files."""
+        ledger = self._turn_artifact_ledger
+        if ledger is not None:
+            fn_name = "clear" if clear_ledger else "clear_backups"
+            fn = getattr(ledger, fn_name, None) or getattr(ledger, "clear", None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:  # noqa: BLE001 — cleanup must never raise
+                    logger.debug("artifact ledger backup cleanup failed", exc_info=True)
+        backup_dir = self._turn_backup_dir
+        self._turn_backup_dir = None
+        self._turn_initial_backups = {}
+        if backup_dir is None:
+            # Crash/SIGKILL + ``--resume`` fallback: a freshly constructed
+            # Session starts with ``_turn_backup_dir is None``, so inspect an
+            # existing scratchpad directory (never creating it) to sweep any
+            # orphaned ``.pre_mutation_backups/`` left behind by a crashed run.
+            scratchpad_dir = self._scratchpad_dir()
+            if scratchpad_dir and str(scratchpad_dir).strip():
+                try:
+                    scratchpad_path = Path(scratchpad_dir).expanduser()
+                    if scratchpad_path.is_dir():
+                        from local_operator.harness.artifact_ledger import (
+                            PRE_MUTATION_BACKUP_DIRNAME,
+                        )
+
+                        candidate = scratchpad_path / PRE_MUTATION_BACKUP_DIRNAME
+                        if candidate.is_dir() and not candidate.is_symlink():
+                            backup_dir = candidate
+                except OSError:
+                    backup_dir = None
+        if backup_dir is not None:
+            try:
+                from local_operator.harness.artifact_ledger import (
+                    cleanup_pre_mutation_backups,
+                )
+
+                cleanup_pre_mutation_backups(backup_dir)
+            except Exception:  # noqa: BLE001 — cleanup must never raise
+                logger.debug("pre-mutation backup cleanup failed", exc_info=True)
+
+    async def _cleanup_turn_pre_mutation_backups_async(self) -> None:
+        """Off-loop cleanup wrapper called at turn end and during session disposal."""
+        try:
+            await asyncio.to_thread(self._cleanup_turn_pre_mutation_backups, clear_ledger=False)
+        except Exception:  # noqa: BLE001 — teardown must always proceed
+            logger.debug("async pre-mutation backup cleanup failed", exc_info=True)
 
     def _reset_completion_verification_turn_state(self) -> None:
         """Reset per-turn completion verification ledger, latch, and repair state."""
         self._finalize_completion_verification_turn()
+        self._cleanup_turn_pre_mutation_backups(clear_ledger=True)
         self._turn_start_ns = 0
         self._turn_start_monotonic = 0.0
         self._turn_git_start_head = None
@@ -37647,6 +38541,8 @@ class Session:
         self._turn_git_write_probe_dirs = []
         self._turn_baseline_stats = {}
         self._turn_initial_fingerprints = {}
+        self._turn_initial_backups = {}
+        self._turn_backup_dir = None
         self._turn_artifact_ledger = None
         self._turn_ledger_folded = False
         self._turn_executed_tool_calls = 0
@@ -37676,11 +38572,19 @@ class Session:
         self._turn_integrity_gate_budget = None
         self._turn_integrity_gate_uninstall = None
         self._turn_integrity_gate_requests = 0
+        self._integrity_gate_budget_hit = False
         self._turn_visual_gate_attempted = False
         self._turn_in_visual_gate = False
         self._turn_visual_gate_budget = None
         self._turn_visual_gate_uninstall = None
         self._turn_visual_gate_requests = 0
+        self._visual_gate_budget_hit = False
+        self._turn_skipped_verification_attempted = False
+        self._turn_in_skipped_verification = False
+        self._turn_skipped_verification_budget = None
+        self._turn_skipped_verification_uninstall = None
+        self._turn_skipped_verification_requests = 0
+        self._skipped_verification_budget_hit = False
         self._turn_integrity_gate_checked_watermark = None
         self._turn_warm_verify_ran = False
         self._turn_in_warm_verify = False
@@ -37727,16 +38631,20 @@ class Session:
                 cwd=Path(self._cwd) if self._cwd else None,
                 secrets=self._verification_secrets(),
                 turn_start_ns=(self._turn_start_ns if self._turn_start_ns > 0 else None),
+                scratchpad_dir=self._scratchpad_dir(),
+                initial_backups=self._turn_initial_backups,
             )
             if (
                 self._turn_baseline_stats
                 or self._turn_initial_fingerprints
+                or self._turn_initial_backups
                 or self._turn_git_start_head
             ):
                 self._turn_artifact_ledger.set_workspace_baseline(
                     self._turn_baseline_stats,
                     self._turn_initial_fingerprints,
                     git_start_head=self._turn_git_start_head,
+                    initial_backups=self._turn_initial_backups,
                 )
             if self._turn_start_ns <= 0:
                 self._turn_start_ns = time.time_ns()
@@ -38036,7 +38944,9 @@ class Session:
             except Exception:  # noqa: BLE001 — cleanup must never raise
                 logger.debug("integrity gate budget uninstall failed", exc_info=True)
 
-        exhausted = bool(budget is not None and getattr(budget, "exhausted", False))
+        budget_hit = _scoped_budget_hit(budget)
+        if budget_hit:
+            self._integrity_gate_budget_hit = True
         was_active = bool(
             self._turn_in_integrity_gate
             or budget is not None
@@ -38049,7 +38959,7 @@ class Session:
             )
         self._turn_in_integrity_gate = False
         self._turn_integrity_gate_requests = 0
-        return exhausted
+        return budget_hit
 
     def _finalize_active_visual_gate(self) -> bool:
         """Uninstall any active Step 2.30 visual gate budget and fold its request count once."""
@@ -38063,7 +38973,9 @@ class Session:
             except Exception:  # noqa: BLE001 — cleanup must never raise
                 logger.debug("visual gate budget uninstall failed", exc_info=True)
 
-        exhausted = bool(budget is not None and getattr(budget, "exhausted", False))
+        budget_hit = _scoped_budget_hit(budget)
+        if budget_hit:
+            self._visual_gate_budget_hit = True
         was_active = bool(
             self._turn_in_visual_gate or budget is not None or self._turn_visual_gate_requests > 0
         )
@@ -38074,7 +38986,36 @@ class Session:
             )
         self._turn_in_visual_gate = False
         self._turn_visual_gate_requests = 0
-        return exhausted
+        return budget_hit
+
+    def _finalize_active_skipped_verification_gate(self) -> bool:
+        """Uninstall any active Step 2.45 skipped-verification budget and fold telemetry once."""
+        budget = self._turn_skipped_verification_budget
+        uninstall = self._turn_skipped_verification_uninstall
+        self._turn_skipped_verification_budget = None
+        self._turn_skipped_verification_uninstall = None
+        if callable(uninstall):
+            try:
+                uninstall()
+            except Exception:  # noqa: BLE001 — cleanup must never raise
+                logger.debug("skipped verification gate budget uninstall failed", exc_info=True)
+
+        budget_hit = _scoped_budget_hit(budget)
+        if budget_hit:
+            self._skipped_verification_budget_hit = True
+        was_active = bool(
+            self._turn_in_skipped_verification
+            or budget is not None
+            or self._turn_skipped_verification_requests > 0
+        )
+        if was_active:
+            budget_used = int(getattr(budget, "used", 0) or 0) if budget is not None else 0
+            self._skipped_verification_completed_requests += max(
+                budget_used, self._turn_skipped_verification_requests
+            )
+        self._turn_in_skipped_verification = False
+        self._turn_skipped_verification_requests = 0
+        return budget_hit
 
     def _finalize_active_warm_verify(self) -> bool:
         """Uninstall any active Step 2.75 warm verify budget and fold its telemetry once."""
@@ -38088,8 +39029,8 @@ class Session:
             except Exception:  # noqa: BLE001 — cleanup must never raise
                 logger.debug("warm verify budget uninstall failed", exc_info=True)
 
-        exhausted = bool(budget is not None and getattr(budget, "exhausted", False))
-        if exhausted:
+        budget_hit = _scoped_budget_hit(budget)
+        if budget_hit:
             self._warm_verify_budget_hit = True
         was_active = bool(
             self._turn_in_warm_verify or budget is not None or self._turn_warm_verify_requests > 0
@@ -38110,12 +39051,13 @@ class Session:
         self._turn_in_warm_verify = False
         self._turn_warm_verify_requests = 0
         self._turn_warm_verify_tool_calls = 0
-        return exhausted
+        return budget_hit
 
     def _finalize_completion_verification_turn(self) -> None:
         """Unconditionally clean up any gate/repair/self-fix budgets and fold turn telemetry."""
         self._finalize_active_integrity_gate()
         self._finalize_active_visual_gate()
+        self._finalize_active_skipped_verification_gate()
         self._finalize_active_self_confession_fix()
         self._finalize_active_warm_verify()
         self._finalize_active_completion_repair()
@@ -38686,7 +39628,7 @@ class Session:
         :func:`local_operator.harness.artifact_integrity.check_artifacts_batch`
         (strictly filtering to ``blocking=True`` findings for zero false
         positives) and, only when blocking structural defects exist, issues ONE
-        bounded warm continuation (``ScopedRequestBudget(6,
+        bounded warm continuation (``ScopedRequestBudget(12,
         scope="artifact-integrity-gate")``, hard 1/turn latch).
         """
         if self._completion_verification_mode == "off":
@@ -38809,6 +39751,12 @@ class Session:
         pre_fingerprints: dict[str, Any] = (
             dict(raw_pre_fps) if isinstance(raw_pre_fps, Mapping) else {}
         )
+        raw_pre_backups = getattr(ledger, "pre_mutation_backups", None)
+        pre_mutation_backups: dict[str, Path] = (
+            {str(k): Path(v) for k, v in raw_pre_backups.items()}
+            if isinstance(raw_pre_backups, Mapping)
+            else {}
+        )
         extra_git_probe_dirs: list[Path] = []
         extra_git_mutated_paths: list[Path] = []
         seen_mut_real: set[str] = set()
@@ -38850,6 +39798,9 @@ class Session:
         effective_git_start_head = self._turn_git_start_head or getattr(
             ledger, "git_start_head", None
         )
+        source_files_read = tuple(getattr(ledger, "source_files_read", ()) or ())
+        baseline_stats = dict(self._turn_baseline_stats) if self._turn_baseline_stats else None
+        final_text = self._last_turn_assistant_text() or ""
         try:
             integrity_blocking, struct_blocking, git_blocking = await asyncio.to_thread(
                 _run_step225_checks_sync,
@@ -38862,6 +39813,11 @@ class Session:
                 subdir_git_start_heads=dict(self._turn_subdir_git_start_heads),
                 turn_start_ns=self._turn_start_ns,
                 extra_git_mutated_paths=extra_git_mutated_paths,
+                source_files_read=source_files_read,
+                baseline_stats=baseline_stats,
+                request_text=request_text,
+                final_text=final_text,
+                pre_mutation_backups=pre_mutation_backups,
             )
         except Exception:  # noqa: BLE001 — integrity gate fails open on unexpected errors
             logger.debug("artifact integrity check failed; failing open", exc_info=True)
@@ -38896,6 +39852,9 @@ class Session:
             self._turn_git_secret_leak_defects += len(git_blocking)
             self._git_secret_leak_defects += len(git_blocking)
 
+        from local_operator.harness.artifact_integrity import (
+            compute_step225_repair_budget,
+        )
         from local_operator.harness.request_admission import ScopedRequestBudget
 
         # Hard 1/turn latch BEFORE installing the scoped budget so any later
@@ -38908,8 +39867,12 @@ class Session:
         ]
         self._integrity_gate_defects.extend(defect_summaries)
 
+        gate_max_requests = compute_step225_repair_budget(
+            blocking_findings,
+            base_requests=ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS,
+        )
         gate_budget = ScopedRequestBudget(
-            ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS,
+            gate_max_requests,
             scope="artifact-integrity-gate",
         )
         uninstall = self.install_scoped_request_budget(gate_budget)
@@ -38949,6 +39912,7 @@ class Session:
             self._turn_completion_verified
             or self._turn_completion_rounds > 0
             or self._turn_in_completion_repair
+            or self._integrity_gate_budget_hit
             or self._has_active_scoped_request_budget()
         ):
             return []
@@ -38978,7 +39942,12 @@ class Session:
             return []
         raw_seqs = getattr(ledger, "mutated_file_seqs", None)
         mutated_file_seqs: Mapping[str, int] = raw_seqs if isinstance(raw_seqs, Mapping) else {}
+        raw_write_seqs = getattr(ledger, "explicit_write_file_seqs", None)
+        explicit_write_file_seqs: Mapping[str, int] = (
+            raw_write_seqs if isinstance(raw_write_seqs, Mapping) else {}
+        )
         last_img_seq = int(getattr(ledger, "last_image_inspection_seq", 0) or 0)
+        last_img_ns = int(getattr(ledger, "last_image_inspection_ns", 0) or 0)
 
         from local_operator.harness.artifact_integrity import xlsx_has_charts
         from local_operator.harness.verifier import MAX_REQUEST_CHARS
@@ -39002,7 +39971,23 @@ class Session:
             if resolved is None:
                 continue
             try:
-                if resolved.stat().st_size <= 0:
+                st = resolved.stat()
+                if st.st_size <= 0:
+                    continue
+                # If on-disk mtime has not advanced since the last successful
+                # image-returning tool call AND no direct write tool/sink ran
+                # for this path after that visual inspection, a conservatively-
+                # mutating command (e.g. ``python verify.py file.xlsx`` after a
+                # GUI Ctrl+S + screenshot) did not modify the file — skip cleanly.
+                # Requiring ``direct_write_seq <= last_img_seq`` closes the
+                # 1s-coarse-mtime / same-4ms-tick race where an explicit write
+                # immediately after a screenshot has ``st_mtime_ns <= last_img_ns``.
+                direct_write_seq = explicit_write_file_seqs.get(raw_path)
+                if (
+                    last_img_ns > 0
+                    and st.st_mtime_ns <= last_img_ns
+                    and (direct_write_seq is None or int(direct_write_seq) <= last_img_seq)
+                ):
                     continue
                 real_key = os.path.realpath(str(resolved))
             except OSError:
@@ -39066,6 +40051,106 @@ class Session:
             )
         ]
 
+    async def _skipped_verification_continuation(self) -> list[AgentMessage]:
+        """Step 2.45 of ``_guardrail_continuations``: laser-precision skipped-verification gate.
+
+        Runs under ``strategy == "deterministic"`` ONLY (right after Step 2.30
+        and before Step 2.5) with a hard 1/turn latch and
+        ``ScopedRequestBudget(SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS,
+        scope="skipped-verification-gate")``. Fires ONLY on mutating or GUI
+        turns when the final summary explicitly admits skipping an observable
+        check, stopping on a preview/import dialog, or (in no-ask sessions)
+        abandoning a requested booking/order/payment.
+        """
+        if self._completion_verification_mode == "off":
+            return []
+        if self._completion_verification_strategy != "deterministic":
+            return []
+        if not self.has_workspace_tools():
+            return []
+        if self._turn_skipped_verification_attempted:
+            self._finalize_active_skipped_verification_gate()
+            return []
+        if (
+            self._turn_completion_verified
+            or self._turn_completion_rounds > 0
+            or self._turn_in_completion_repair
+            or self._integrity_gate_budget_hit
+            or self._visual_gate_budget_hit
+            or self._has_active_scoped_request_budget()
+        ):
+            return []
+        if not self._completion_turn_ended_cleanly():
+            return []
+        ledger = self._turn_artifact_ledger
+        if ledger is None:
+            return []
+        mutation_count = int(getattr(ledger, "mutation_count", 0) or 0)
+        gui_tool_calls = int(getattr(ledger, "gui_tool_calls", 0) or 0)
+        if mutation_count < 1 and gui_tool_calls < 1:
+            return []
+
+        from local_operator.harness.completion_gate import (
+            SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS,
+            SKIPPED_VERIFICATION_GATE_MIN_USD,
+            SKIPPED_VERIFICATION_GATE_MIN_WALL_S,
+            build_skipped_verification_prompt,
+            detect_skipped_verification_admissions,
+        )
+
+        remaining_wall_s = self._remaining_wall_s()
+        if remaining_wall_s is not None and (
+            not math.isfinite(remaining_wall_s)
+            or remaining_wall_s < SKIPPED_VERIFICATION_GATE_MIN_WALL_S
+        ):
+            return []
+        remaining_usd = self._remaining_usd()
+        if remaining_usd is not None and (
+            not math.isfinite(remaining_usd) or remaining_usd < SKIPPED_VERIFICATION_GATE_MIN_USD
+        ):
+            return []
+
+        final_text = self._last_turn_assistant_text() or ""
+        if not final_text.strip():
+            return []
+
+        from local_operator.redaction_shapes import scrub_secrets
+
+        secrets = self._verification_secrets()
+        scrubbed_final_text = scrub_secrets(final_text, secrets)
+        snippets = detect_skipped_verification_admissions(
+            scrubbed_final_text,
+            no_ask=self._is_no_ask_session(),
+        )
+        if not snippets:
+            return []
+
+        from local_operator.harness.request_admission import ScopedRequestBudget
+
+        # Hard 1/turn latch BEFORE installing the scoped budget so any later
+        # error, abort, or yield never re-enters Step 2.45 in this turn.
+        self._turn_skipped_verification_attempted = True
+        scrubbed_snippets = [scrub_secrets(snippet, secrets) for snippet in snippets]
+        self._skipped_verification_triggered = True
+        self._skipped_verification_snippets.extend(scrubbed_snippets)
+
+        skipped_budget = ScopedRequestBudget(
+            SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS,
+            scope="skipped-verification-gate",
+        )
+        uninstall = self.install_scoped_request_budget(skipped_budget)
+        self._turn_skipped_verification_budget = skipped_budget
+        self._turn_skipped_verification_uninstall = uninstall
+        self._turn_in_skipped_verification = True
+        self._turn_skipped_verification_requests = 0
+
+        return [
+            Message.user(
+                build_skipped_verification_prompt(scrubbed_snippets),
+                provider_payload={RENDERED_INJECTION_KEY: True},
+            )
+        ]
+
     async def _self_confession_continuation(self) -> list[AgentMessage]:
         """Step 2.5 of ``_guardrail_continuations``: zero-cost warm self-confession fix.
 
@@ -39079,7 +40164,14 @@ class Session:
         """
         if self._completion_verification_mode == "off":
             return []
+        if self._completion_verification_strategy == "deterministic":
+            # Deterministic strategy runs the local precision gates (Steps 2.25
+            # + 2.30 + 2.45) rather than the broader Step 2.5 caveat fixer.
+            return []
         if not self.has_workspace_tools():
+            return []
+        if self._turn_warm_verify_ran:
+            # Never re-fire Step 2.5 on Step 2.75's own closing caveats.
             return []
         if self._turn_self_confession_fix_attempted:
             self._finalize_active_self_confession_fix()
@@ -40015,7 +41107,9 @@ class Session:
         budgets (or issue Step 2.75's 1-time zero-tool nudge), then todos
         (Step 1), projects (Step 2), deterministic artifact integrity +
         structural diff + git secret gate (Step 2.25), post-mutation visual
-        inspection gate (Step 2.30), warm self-confession auto-fix (Step 2.5),
+        inspection gate (Step 2.30), laser-precision skipped-verification gate
+        (Step 2.45 under ``strategy == "deterministic"``), warm self-confession
+        auto-fix (Step 2.5),
         adaptive warm adversarial verification (Step 2.75 when
         ``strategy == "verified"``), then Step 3 fresh-context completion
         verification (only for ``strategy in ("finisher", "critic")``).
@@ -40024,6 +41118,8 @@ class Session:
             self._finalize_active_integrity_gate()
         if self._turn_in_visual_gate:
             self._finalize_active_visual_gate()
+        if self._turn_in_skipped_verification:
+            self._finalize_active_skipped_verification_gate()
         if self._turn_in_self_confession_fix:
             # Uninstall the Step 2.5 scoped budget and fold its request count
             # before evaluating open todos, projects, Step 2.75, or Step 3.
@@ -40042,6 +41138,9 @@ class Session:
         visual_check = await self._visual_inspection_continuation()
         if visual_check:
             return visual_check
+        skipped_check = await self._skipped_verification_continuation()
+        if skipped_check:
+            return skipped_check
         confession_fix = await self._self_confession_continuation()
         if confession_fix:
             return confession_fix
@@ -42455,6 +43554,7 @@ class Session:
             purpose=keepalive.KEEPALIVE_PURPOSE,
             system_blocks=list(blocks),
             inline_ui_hint=self._inline_ui_head_hint(self._model, None),
+            native_replay_floor=self._inline_ui_replay_floor,
             system_blocks_frozen=self._system_blocks_are_frozen(),
             system_stable_head_blocks=self._system_stable_head_blocks(),
             messages=messages,
@@ -46902,6 +48002,7 @@ class Session:
             # signed blocks lose their prefix (``_settle_inline_ui_head_latch``);
             # elsewhere helpers still carry no hint.
             inline_ui_hint=self._inline_ui_head_hint(self._model, None),
+            native_replay_floor=self._inline_ui_replay_floor,
             system_blocks_frozen=self._system_blocks_are_frozen(),
             system_stable_head_blocks=self._system_stable_head_blocks(),
             messages=messages,
@@ -47023,6 +48124,7 @@ class Session:
             # signed blocks lose their prefix (``_settle_inline_ui_head_latch``);
             # elsewhere helpers still carry no hint.
             inline_ui_hint=self._inline_ui_head_hint(self._model, None),
+            native_replay_floor=self._inline_ui_replay_floor,
             system_blocks_frozen=self._system_blocks_are_frozen(),
             system_stable_head_blocks=self._system_stable_head_blocks(),
             messages=messages,
@@ -47277,6 +48379,7 @@ class Session:
             # signed blocks lose their prefix (``_settle_inline_ui_head_latch``);
             # elsewhere helpers still carry no hint.
             inline_ui_hint=self._inline_ui_head_hint(self._model, None),
+            native_replay_floor=self._inline_ui_replay_floor,
             system_blocks_frozen=self._system_blocks_are_frozen(),
             system_stable_head_blocks=self._system_stable_head_blocks(),
             messages=messages,
@@ -49942,10 +51045,10 @@ class Session:
           page reads (the child panel, ``subagent_view``), never through the
           cold replay this row would bound, and a wide roster would pay one
           checkpoint per child per run for nothing.
-        * **A runtime that ended no turn is skipped.** ``dispose`` is reached by
-          runtimes that only looked at a conversation, and a session a user
-          merely opened must not gain a row for it (the same principle the cold
-          viewer states: opening a terminal is not work).
+        * **A read-only runtime is skipped.** A session a user merely opened
+          must not gain a row for it. Journaling a live STT charge is work
+          even if the user never sends the words: cold viewers read their
+          money from this checkpoint, not the channel journal.
         * **Nothing the durable row already holds richer is lowered.** Readers
           take the NEWEST row, so this write is replacement state: the row it read
           is merged UNDER this runtime's view field by field
@@ -49959,7 +51062,9 @@ class Session:
           closing row costs one open the cost this method exists to remove —
           never the conversation, which is already on disk.
         """
-        if self._job_id is not None or not self._turn_ended_since_engage:
+        if self._job_id is not None or not (
+            self._turn_ended_since_engage or self._stt_journaled_since_engage
+        ):
             return
         store = getattr(self, "_frontend_state_store", None)
         transcript = getattr(self, "_transcript", None)
@@ -49989,6 +51094,7 @@ class Session:
         from local_operator.session.frontend_state import (
             FRONTEND_CHECKPOINT_CUSTOM_TYPE,
             FrontendSessionState,
+            _fresh_usage,
             closing_state_overrides,
         )
         from local_operator.session.transcript import read_latest_custom_entry
@@ -50014,6 +51120,12 @@ class Session:
             if not isinstance(payload, dict):
                 return
             durable = FrontendSessionState.model_validate(payload)
+            # The closing merge takes the larger cumulative values. Without
+            # the same cut as restore it would reimport the parent on dispose.
+            if not owns_total(
+                details, self.session_id, getattr(transcript, "spend_boundary", None)
+            ):
+                durable = durable.model_copy(update=_fresh_usage())
             overrides = closing_state_overrides(store.state, durable)
             if overrides:
                 store.mutate(**overrides)
@@ -50374,17 +51486,11 @@ class Session:
 
     def _patience_rows(self, cutoff_ms: int) -> list[Any]:
         """Rows for the patience scan: the resident suffix when it reaches back
-        past ``cutoff_ms`` (the scan stops there), else the whole journal."""
-        from local_operator.session.transcript import resident_entries
+        past ``cutoff_ms`` (the scan stops there), else only the bounded prefix
+        slice strictly newer than the cutoff stop row."""
+        from local_operator.session.transcript import entries_since_ms
 
-        rows = resident_entries(self._transcript)
-        if (
-            getattr(self._transcript, "has_prefix", False) is True
-            and rows
-            and int(float(getattr(rows[0], "ts", 0) or 0) * 1000) > cutoff_ms
-        ):
-            return self._transcript.entries()
-        return rows
+        return entries_since_ms(self._transcript, cutoff_ms)
 
     def _restore_selected_model(self) -> None:
         """Restore conversation identity independently of today's defaults."""
@@ -50594,6 +51700,12 @@ class Session:
         front end subscribes, so hosts read ``effective_model`` when they build
         their chrome — the same way they read ``model_label`` — and the replayed
         transcript already narrates the original failure.
+
+        A DROPPED route (primary mismatch, unresolvable fallback) is not quiet
+        for the model: the fallback's switch record is persisted, so the last
+        one replayed would still claim the fallback serves. The drop is parked
+        on ``_pending_route_drop`` for :meth:`_journal_dropped_route`, since
+        construction has no loop to write from.
         """
         details = self._transcript.latest_custom(ACTIVE_ROUTE_CUSTOM_TYPE)
         if not details:
@@ -50607,6 +51719,7 @@ class Session:
         current = f"{self._model.provider}/{self._model.model_id}"
         persisted_primary = str(details.get("primary") or "")
         if persisted_primary and persisted_primary != current:
+            self._pending_route_drop = (selector, "the selected model changed")
             return
         raw_effort = active.get("effort")
         effort = str(raw_effort) if isinstance(raw_effort, str) and raw_effort else None
@@ -50624,6 +51737,7 @@ class Session:
         spec = self._spec_for_route(selector, effort)
         if spec is None:
             logger.warning("dropping unresolvable persisted fallback route: %r", selector)
+            self._pending_route_drop = (selector, "the saved fallback no longer resolves")
             return
         self._active_fallback = spec
         self._active_route = (selector, effort)
@@ -50634,6 +51748,29 @@ class Session:
         restore = getattr(self._stream_fn, "restore_fallback", None)
         if callable(restore):
             restore(selector, effort, current)
+
+    async def _journal_dropped_route(self) -> None:
+        """Correct the model's record after the restore dropped a saved fallback.
+
+        Persists ``active: None`` first, so the next open does not drop (and
+        re-announce) the same row, then journals a non-transient "now on
+        <current> (was <fallback>)" switch. Same callers as
+        :meth:`_journal_team_rederivation` (``async_init``, the attention tick,
+        the first prompt) because some hosts never call ``async_init``; a no-op
+        once written.
+        """
+        pending = self._pending_route_drop
+        if pending is None or self._disposed:
+            return
+        self._pending_route_drop = None
+        fallback, why = pending
+        await self._persist_active_route(self._model)
+        await self.journal_model_switch(
+            f"{self._model.provider}/{self._model.model_id}",
+            fallback,
+            reason=f"saved fallback route dropped on resume: {why}",
+            transient=False,
+        )
 
     async def set_wake_schedules(self, schedules: list[WakeSchedule]) -> None:
         """Full-list update from the wake tool: persists then re-arms."""
@@ -53685,8 +54822,8 @@ class Session:
                 # stay queued for the report below rather than abort teardown.
                 await self._flush_queued_before_release()
                 await self._report_unlanded_records()
-            # C3: THE CLOSING CHECKPOINT. Written once per runtime that ended a
-            # turn, UI or not — see :meth:`_write_closing_checkpoint` for why
+            # C3: THE CLOSING CHECKPOINT. Written once per working runtime,
+            # UI or not — see :meth:`_write_closing_checkpoint` for why
             # this is what keeps the next cold open bounded rather than O(file).
             await self._write_closing_checkpoint()
             self._transcript.flush()
@@ -53737,6 +54874,7 @@ class Session:
                 # Own finally: a fault in the notice flush or console cleanup must
                 # not leak this session's servers (the reap never raises itself).
                 await self._reap_session_process_groups()
+                await self._cleanup_turn_pre_mutation_backups_async()
                 # The manager can outlive this session (a borrowed parent
                 # manager, the server host): drop its ledger. Never raises.
                 self._forget_mcp_seen_urls()

@@ -21,7 +21,9 @@ What this does, in order:
 6. The result is capped at ``max_spoken_chars`` on a sentence boundary when one
    exists inside the cap, else a word boundary, and a short closing sentence
    says the rest is on screen. The closing sentence is spoken, so it rides
-   INSIDE the cap rather than after it (see :func:`cap`).
+   INSIDE the cap rather than after it (see :func:`cap`). The ONE exception is
+   the agent's selected ``Spoken:`` paragraph, which :func:`speakable` caps at
+   ``MAX_MAX_SPOKEN_CHARS`` instead so a summary is read whole.
 
 Pure and dependency-free, so it is cheap to pin in tests and safe to call on
 the request path.
@@ -415,8 +417,15 @@ def speakable(
     ``clean`` (``source="summary"``); a missing, empty or cleaned-away paragraph
     falls back to the whole reply, byte-for-byte what shipped before selection
     existed (an empty final marker is dropped from it first: the label is never
-    spoken). Either way the same ``clean`` and the same cap apply, so
-    ``max_chars`` guards a six-sentence summary exactly as it guards a reply.
+    spoken).
+
+    THE SUMMARY IS NOT CAPPED AT ``max_chars`` (Ben, 2026-12-17: "The summary
+    should be fully read cause that's the point of creating it"). The summary
+    exists so the listener hears the point instead of a cut preamble, so a
+    ``voice.max_spoken_chars`` tuned for the whole-reply fallback must not clip
+    it; the selected paragraph gets its own ceiling, ``MAX_MAX_SPOKEN_CHARS``,
+    which only a runaway paragraph reaches. The reply fallback keeps
+    ``max_chars``: that is the path the setting was sized for.
 
     ``summary=False`` skips selection. A pending approval card's text can quote
     model-written arguments, and a paragraph in one that happened to open with
@@ -428,7 +437,7 @@ def speakable(
     if chosen:
         cleaned = clean(chosen, code_omitted=code_omitted, link=link)
         if cleaned:
-            return replace(cap(cleaned, limit, tail=tail), source="summary")
+            return replace(cap(cleaned, MAX_MAX_SPOKEN_CHARS, tail=tail), source="summary")
     if chosen == "" and marker is not None:
         # An empty final marker: speak the reply, but never the label itself.
         text = text[: marker[0]] + text[marker[1] :]

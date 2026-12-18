@@ -63,6 +63,16 @@ class MockComputerHostServer:
         self.next_act_ok: bool = True
         self.next_act_details: dict[str, Any] = {"mock": True}
         self.next_observe_overrides: list[dict[str, Any]] = []
+        self.next_observe_error: tuple[int, str, str, dict[str, Any]] | None = None
+        self.permissions: dict[str, str] = {
+            "accessibility": "granted",
+            "screen_recording": "granted",
+            "microphone": "not_determined",
+            "input": "granted",
+        }
+        self.support_cursor_state: bool = True
+        self.cursor_states: list[dict[str, Any]] = []
+        self.guide_calls: list[dict[str, Any]] = []
         self.windows_created: int = 0
         self.focus_changes: int = 0
         self._obs_counter = 0
@@ -312,12 +322,7 @@ class MockComputerHostServer:
                     "arch": "arm64",
                     "app_version": "0.1.0-test",
                     "capabilities": sorted(state_store.KNOWN_CAPABILITIES),
-                    "permissions": {
-                        "accessibility": "granted",
-                        "screen_recording": "granted",
-                        "microphone": "not_determined",
-                        "input": "granted",
-                    },
+                    "permissions": dict(self.permissions),
                     "frontmost_app_id": "com.example.Notes",
                     "displays": [
                         {
@@ -368,6 +373,10 @@ class MockComputerHostServer:
             )
 
         if path == "/observe":
+            if self.next_observe_error is not None:
+                err_status, err_code, err_msg, err_details = self.next_observe_error
+                self.next_observe_error = None
+                return self._err(err_status, req_id, err_code, err_msg, details=err_details)
             self._obs_counter += 1
             obs_id = f"obs-{self._obs_counter}"
             target = params.get("target") or {"app_id": "com.example.Notes"}
@@ -592,16 +601,25 @@ class MockComputerHostServer:
                 return self._ok(req_id, {"lease_id": env.get("lease_id"), "lease": None})
 
         if path == "/permissions/guide":
+            perm = str(params.get("permission", "accessibility"))
+            opened = bool(params.get("open"))
+            self.guide_calls.append({"permission": perm, "open": opened})
             return self._ok(
                 req_id,
                 {
-                    "permission": params.get("permission", "accessibility"),
-                    "state": "granted",
-                    "opened": False,
+                    "permission": perm,
+                    "state": self.permissions.get(perm, "unknown"),
+                    "opened": opened,
                     "restart_required": False,
                     "instructions": "Open Privacy & Security in System Settings.",
                 },
             )
+
+        if path == "/cursor/state":
+            if not self.support_cursor_state:
+                return self._err(404, req_id, "invalid_request", "unknown path /cursor/state")
+            self.cursor_states.append(dict(params))
+            return self._ok(req_id, {"supported": True, "mode": params.get("mode", "pointer")})
 
         if path == "/hud/show":
             self.windows_created += 1

@@ -157,6 +157,11 @@ WINDOWS_TEST_PATHS = frozenset(
         "tests/unit/server/test_edit_workspace_boundary.py",
         "tests/unit/network/test_credentials_private_paths.py",
         "tests/unit/network/test_mobility_windows.py",
+        "tests/unit/test_windows_guard_startup.py",
+        "tests/unit/test_windows_shell_and_scratchpad.py",
+        "tests/unit/test_windows_functional_smoke.py",
+        "tests/unit/network/test_windows_file_pull.py",
+        "tests/unit/network/test_windows_control_approvals.py",
         # The receiver's native Windows step (`Verify the Team Bridge receiver's
         # Windows arm`): a test-only change to it must still reach Windows.
         "tests/unit/team_bridge/test_connector_platforms.py",
@@ -196,6 +201,7 @@ WINDOWS_LOADED_PATHS = frozenset(
         "tests/unit/__init__.py",
         "tests/unit/server/__init__.py",
         "tests/unit/team_bridge/__init__.py",
+        "tests/unit/network/test_mentioned_file_read_audit.py",
         "tests/unit/network/test_credential_inherit.py",
         "tests/unit/network/test_credentials_consent.py",
         "tests/unit/network/test_approvals_store.py",
@@ -283,6 +289,8 @@ WINDOWS_PYTHON_PREFIXES: tuple[str, ...] = (
     "local_operator/server/",
     "local_operator/agents/",
     "local_operator/tools/",
+    "local_operator/guardrails/",
+    "local_operator/harness_import/",
 )
 WINDOWS_PYTHON_FILES: frozenset[str] = frozenset(
     {
@@ -290,6 +298,12 @@ WINDOWS_PYTHON_FILES: frozenset[str] = frozenset(
         "local_operator/cli.py",
         "local_operator/paths.py",
         "local_operator/config.py",
+        "local_operator/scratchpad.py",
+        "local_operator/disk_pressure.py",
+        "local_operator/session/scratchpad_audit.py",
+        "local_operator/exec_startup.py",
+        "local_operator/session_factory.py",
+        "local_operator/session/runtime/control.py",
     }
 )
 

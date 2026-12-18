@@ -10,7 +10,8 @@ import { useScrollCues } from "../lib/use-scroll-cues";
  * the bottom. Scrolling up to read must never be yanked back by a repaint.
  */
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import type { AssistantPart, InlineUiMessages } from "../inline-ui-parts";
+import type { AssistantPart, InlineUiMessages, ReplyCard } from "../inline-ui-parts";
+import { replyKey, usePublishReplies } from "./inline-replies";
 import { AssistantContent } from "./inline-ui";
 import { AskRow } from "./ask-row";
 import { useAskChipHost } from "./ask-id";
@@ -297,6 +298,24 @@ function hubReceiptExplicitSender(entry: TranscriptEntry): string | null {
 	return jobId || null;
 }
 
+function ForkPoint() {
+	return (
+		<div data-fork-point="" className="mb-2 flex min-w-0 items-center gap-2 text-meta text-ink-dim select-none">
+			<span aria-hidden="true" className="flex-1 border-t border-hairline" />
+			<span className="flex min-w-0 items-center gap-1.5">
+				<svg aria-hidden="true" focusable="false" className="size-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+					<circle cx="5" cy="5" r="3" />
+					<circle cx="19" cy="5" r="3" />
+					<circle cx="12" cy="19" r="3" />
+					<path d="M5 8v1a3 3 0 0 0 3 3h8a3 3 0 0 0 3-3V8M12 12v4" />
+				</svg>
+				<span className="min-w-0 text-center [overflow-wrap:anywhere]">{messageRuntime.t("relay.fork_point.label")}</span>
+			</span>
+			<span aria-hidden="true" className="flex-1 border-t border-hairline" />
+		</div>
+	);
+}
+
 function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = false, overlay }: {
 	entry: TranscriptEntry;
 	pid: string;
@@ -327,7 +346,7 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 			   wrapped lines; `UserText`). Opening the turn removes `condensed`, restoring
 			   the identical full bubble and attachments rather than a separately
 			   reconstructed row. */
-			return (
+			const bubble = (
 				<div className="flex min-w-0 justify-end">
 					<div className="flex max-w-[85%] flex-col gap-1.5 rounded-md border border-control bg-surface px-3 py-1.5">
 						{/* Attachments render inline like the TUI's image block: the
@@ -352,6 +371,9 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 					</div>
 				</div>
 			);
+			// Keep the divider with its row through paging, but outside the
+			// selectable message and its fold. Pending echoes have no such fact.
+			return <>{entry.fork_point === true ? <ForkPoint /> : null}{bubble}</>;
 		}
 		case "steer":
 			return (
@@ -490,7 +512,7 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 			   report). */
 			return (
 				<div className="min-w-0 text-body leading-normal break-words">
-					<AssistantContent messageId={entry.final && entry.text_complete !== false ? entry.id : undefined} text={entry.text} overlay={overlay} live={liveText} askChips={askChips} sessionChips={sessionChips} />
+					<AssistantContent rowId={entry.id} messageId={entry.final && entry.text_complete !== false ? entry.id : undefined} text={entry.text} overlay={overlay} live={liveText} askChips={askChips} sessionChips={sessionChips} />
 					{entry.final && !!entry.images?.length && (
 						<div className="flex flex-wrap gap-1.5 pt-2">
 							{entry.images.map((img) => (
@@ -1076,8 +1098,8 @@ export function Transcript({
 	// while a settled row scrolling out of the live tail may keep its last view.
 	const heldInlineUi = useRef(new WeakMap<TranscriptEntry, readonly AssistantPart[]>());
 	const currentRows = useMemo(() => new Set(entries), [entries]);
-	const overlayFor = (entry: TranscriptEntry) => currentRows.has(entry)
-		? inlineUi?.get(entry.id) : heldInlineUi.current.get(entry);
+	const overlayFor = useMemo(() => (entry: TranscriptEntry) => currentRows.has(entry)
+		? inlineUi?.get(entry.id) : heldInlineUi.current.get(entry), [currentRows, inlineUi]);
 	/* Retention is a merge input, not a second UI state update. The current
 	   frame already owns the render; writing the same rows into state after
 	   paint ran the folds and scroll geometry a second time on every delta. */
@@ -1322,6 +1344,28 @@ export function Transcript({
 		if (detachedOpener) heldMap.delete(rowKey(detachedOpener));
 		return [...heldMap.values()];
 	}, [older, heldLive, pinnedOpener, entries, detachedOpener]);
+	// Use the very same live-over-history authority as the visible rows. The
+	// reply picker also reaches cards outside the mounted transcript window.
+	const publish = usePublishReplies();
+	useLayoutEffect(() => {
+		if (!publish) return;
+		const cards = new Map<string, ReplyCard>();
+		for (const entry of merged) {
+			if (entry.kind !== "assistant") continue;
+			const overlay = overlayFor(entry);
+			if (!overlay) continue;
+			let slot = 0;
+			for (const part of overlay) {
+				if (part.kind !== "ui") continue;
+				if (part.value.type === "actions" || part.value.type === "preferences") {
+					cards.set(replyKey(entry.id, slot, part.value), part.value);
+				}
+				slot++;
+			}
+		}
+		publish(cards);
+	}, [merged, overlayFor, publish]);
+	useLayoutEffect(() => () => publish?.(new Map()), [publish]);
 	/* Long projections pin the opening user row ahead of a disjoint tail. It is
 	   already retained, but it is not the tail's chronological history cursor;
 	   anchor at the next row so the API can return the missing middle. The

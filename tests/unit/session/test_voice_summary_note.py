@@ -38,7 +38,7 @@ from local_operator.providers.clients import (
 )
 from local_operator.session.preview import condense_entries
 from local_operator.voice import slot as voice_slot
-from local_operator.voice.summary_note import VOICE_SUMMARY_NOTE
+from local_operator.voice.summary_note import SUMMARY_ALWAYS_NOTE, VOICE_SUMMARY_NOTE
 from tests.unit.session.test_session import (
     ScriptedStream,
     echo_tool,
@@ -47,6 +47,17 @@ from tests.unit.session.test_session import (
 )
 
 WORDS = "what changed today"
+
+
+def _enable_summary_always(session: Any) -> None:
+    """Write ``voice.summary_always = true`` into this session's config root."""
+    from local_operator import settings_io
+    from local_operator.config import ConfigManager
+
+    session._config_dir.mkdir(parents=True, exist_ok=True)
+    settings_io.write_setting(
+        ConfigManager(session._config_dir), settings_io.BY_KEY["voice.summary_always"], True
+    )
 
 
 def _stops(count: int = 3) -> list[list[Any]]:
@@ -79,6 +90,10 @@ def _texts(request: ChatRequest) -> list[str]:
 
 def _carries_note(session: Any) -> bool:
     return any(VOICE_SUMMARY_NOTE in _texts(request) for request in session._stream_fn.requests)
+
+
+def _carries_always_note(session: Any) -> bool:
+    return any(SUMMARY_ALWAYS_NOTE in _texts(request) for request in session._stream_fn.requests)
 
 
 @pytest.mark.asyncio
@@ -313,9 +328,196 @@ def test_the_note_asks_for_the_label_the_server_selects() -> None:
     from local_operator.voice import speakable
 
     assert "`Spoken:`" in VOICE_SUMMARY_NOTE
+    assert "`Spoken:`" in SUMMARY_ALWAYS_NOTE
     # A reply that follows the note's instruction is exactly what the server selects.
     reply = "Long answer.\n\nSpoken: Done. Two things changed."
     assert speakable.select_spoken(reply) == "Done. Two things changed."
+
+
+# --- the ``voice.summary_always`` arm (2026-12-17) -----------------------------------
+
+
+def _always_session(tmp_path: Path, **kwargs: Any) -> Any:
+    """A person-facing session (``owner_prompt_consent``) with the setting ON."""
+    kwargs.setdefault("owner_prompt_consent", True)
+    session = _session(tmp_path, holds_slot=False, **kwargs)
+    _enable_summary_always(session)
+    return session
+
+
+@pytest.mark.asyncio
+async def test_the_setting_arm_asks_a_typed_prompt_with_voice_off(tmp_path: Path) -> None:
+    session = _always_session(tmp_path)
+    await session.prompt(WORDS)
+    request = session._stream_fn.requests[0]
+    assert _texts(request)[-2:] == [WORDS, SUMMARY_ALWAYS_NOTE]
+    assert VOICE_SUMMARY_NOTE not in _texts(request)
+    assert session._voice_note_kind is None  # the turn disarms it
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_the_setting_arm_asks_a_dictated_prompt_without_the_slot(tmp_path: Path) -> None:
+    session = _always_session(tmp_path)
+    await session.prompt(WORDS, input_mode="dictated", input_path="qwen_s2s")
+    assert _texts(session._stream_fn.requests[0])[-1] == SUMMARY_ALWAYS_NOTE
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_the_dictated_note_wins_when_both_arms_apply(tmp_path: Path) -> None:
+    session = _session(tmp_path, holds_slot=True, owner_prompt_consent=True)
+    _enable_summary_always(session)
+    await session.prompt(WORDS, input_mode="dictated")
+    texts = _texts(session._stream_fn.requests[0])
+    assert texts[-1] == VOICE_SUMMARY_NOTE
+    assert SUMMARY_ALWAYS_NOTE not in texts
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_the_setting_off_is_today_s_behavior(tmp_path: Path) -> None:
+    session = _session(tmp_path, holds_slot=False, owner_prompt_consent=True)
+    await session.prompt(WORDS)
+    assert not _carries_note(session) and not _carries_always_note(session)
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"harness_injected": True},
+        {"machine_input": True},
+        {"input_surface": "remote"},
+        {"input_surface": "unknown"},
+    ],
+    ids=["harness_injected", "machine_input", "remote_surface", "unknown_surface"],
+)
+async def test_the_setting_arm_skips_non_person_prompts(tmp_path: Path, kwargs: Any) -> None:
+    session = _always_session(tmp_path)
+    await session.prompt(WORDS, **kwargs)
+    assert not _carries_always_note(session)
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_the_setting_arm_skips_a_host_without_a_person(tmp_path: Path) -> None:
+    """The scheduler's unattended run, the SDK and the legacy chat facade are
+    ``owner_prompt_consent=False``: no note even with the setting on."""
+    session = _always_session(tmp_path, owner_prompt_consent=False)
+    await session.prompt(WORDS)
+    assert not _carries_always_note(session)
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_the_setting_arm_skips_a_subagent_marked_only_by_origin(
+    tmp_path: Path,
+) -> None:
+    """A resumed or backfilled child carries ``origin.json`` = subagent and no
+    constructor parent: it is still a child, so no note."""
+    (tmp_path / "sess").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "sess" / "origin.json").write_text(
+        json.dumps({"origin": "subagent", "backfilled": True}), encoding="utf-8"
+    )
+    session = _always_session(tmp_path)
+    await session.prompt(WORDS)
+    assert not _carries_always_note(session)
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_the_setting_arm_asks_a_user_fork(tmp_path: Path) -> None:
+    """A fork records a parent in ``origin.json`` but is the person's own work."""
+    (tmp_path / "sess").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "sess" / "origin.json").write_text(
+        json.dumps({"origin": "fork", "parent": "parent-session"}), encoding="utf-8"
+    )
+    session = _always_session(tmp_path)
+    await session.prompt(WORDS)
+    assert _carries_always_note(session)
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"parent_session_id": "parent-session"}, {"job_id": "job-1"}],
+    ids=["parent_session_id", "job_id"],
+)
+async def test_the_setting_arm_skips_a_subagent_session(tmp_path: Path, kwargs: Any) -> None:
+    session = _always_session(tmp_path, **kwargs)
+    await session.prompt(WORDS)
+    assert not _carries_always_note(session)
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_the_setting_arm_note_is_never_stored_and_no_surface_shows_it(
+    tmp_path: Path,
+) -> None:
+    session = _always_session(tmp_path)
+    events: list[AgentEvent] = []
+    session.subscribe(events.append)
+    await session.prompt(WORDS)
+    assert _carries_always_note(session)
+    assert _first_user_text(session) == WORDS
+    entries = _stored_entries(tmp_path)
+    assert SUMMARY_ALWAYS_NOTE not in json.dumps(entries)
+    assert [t.text for t in condense_entries(entries) if t.role == "user"] == [WORDS]
+    rows = fold_messages_to_entries(list(session._context.messages))
+    assert [row.text for row in rows if row.kind == "user"] == [WORDS]
+    painted = [
+        e.message.text
+        for e in events
+        if isinstance(e, MessageStartEvent)
+        and isinstance(e.message, Message)
+        and e.message.role == "user"
+    ]
+    assert painted == [WORDS]
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_wake_after_a_setting_arm_turn_gets_no_note(tmp_path: Path) -> None:
+    session = _always_session(tmp_path)
+    await session.prompt(WORDS)
+    sent = len(session._stream_fn.requests)
+    session._last_operator_turn_end = None
+    schedule = WakeSchedule(id="w1", message="check the build", next_due_at=0, created_at=0)
+    await session._deliver_wake(
+        DueWake(schedule=schedule, occurrence=1, planned_total=1, final=True)
+    )
+    await wait_for(lambda: len(session._stream_fn.requests) > sent)
+    await session.dispose()
+    assert all(SUMMARY_ALWAYS_NOTE not in _texts(r) for r in session._stream_fn.requests[sent:])
+
+
+@pytest.mark.asyncio
+async def test_the_transform_picks_the_kind_note_and_defaults_to_dictated(tmp_path: Path) -> None:
+    session = _session(tmp_path, holds_slot=False)
+    user = Message.user(WORDS)
+    context = [Message.user("earlier"), Message.assistant("reply"), user]
+    session._voice_note_for = user.id
+    session._voice_note_kind = "summary_always"
+    shaped = session._with_voice_note(context)
+    assert shaped[-1].text == SUMMARY_ALWAYS_NOTE and shaped[-1]._ephemeral is True
+    assert context[-1].text == WORDS  # the input list is never mutated
+    # ``None`` is today's dictated note (a direct assignment keeps the old behaviour).
+    session._voice_note_kind = None
+    assert session._with_voice_note(context)[-1].text == VOICE_SUMMARY_NOTE
+    await session.dispose()
+
+
+def test_both_notes_carry_the_hard_length() -> None:
+    """Ben, 2026-12-17: the notes ask for a short paragraph, in hard numbers."""
+    for note in (VOICE_SUMMARY_NOTE, SUMMARY_ALWAYS_NOTE):
+        assert "300" in note and "45" in note
+        assert note.startswith("(") and note.endswith(")")
+    assert "60 words" in SUMMARY_ALWAYS_NOTE
+    assert "final reply" in SUMMARY_ALWAYS_NOTE
+    assert "Skip it for questions back, one-line acks and errors." in SUMMARY_ALWAYS_NOTE
 
 
 # --- the wire: an ephemeral user message AFTER the tool results, per encoder ----------

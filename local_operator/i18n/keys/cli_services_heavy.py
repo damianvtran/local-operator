@@ -87,6 +87,10 @@ def start_by() -> Msg:
     return Msg("cli.services_heavy.start_by", {})
 
 
+def start_unconfirmed(*, reason: str) -> Msg:
+    return Msg("cli.services_heavy.start_unconfirmed", {"reason": reason})
+
+
 def status() -> Msg:
     return Msg("cli.services_heavy.status", {})
 
@@ -101,6 +105,10 @@ def timeout(*, wait_seconds: str, env_name: str) -> Msg:
 
 def uncontained(*, reason: str) -> Msg:
     return Msg("cli.services_heavy.uncontained", {"reason": reason})
+
+
+def uncontained_no_slot(*, reason: str) -> Msg:
+    return Msg("cli.services_heavy.uncontained_no_slot", {"reason": reason})
 
 
 def wait() -> Msg:

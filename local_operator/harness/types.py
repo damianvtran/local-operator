@@ -2491,6 +2491,8 @@ class ProposedProfileWrite:
     #: re-filing of an already-decided or expired proposal reports that state
     #: so the receipt never claims a pending proposal that does not exist.
     state: str = "pending"
+    #: This host can file drafts, but cannot accept conversational assent.
+    review_only: bool = False
 
 
 #: Kept for one release so out-of-tree imports of the old name keep resolving;
@@ -2911,6 +2913,11 @@ class ToolContext(BaseModel):
         Callable[[DurableWriteIntent], Awaitable[str | ProposedProfileWrite | QueuedHubPull | None]]
         | None
     ) = Field(default=None, exclude=True, repr=False)
+    #: A listed exec workstream may file a draft, never issue a write grant.
+    #: Keep it separate from the owner seam that clean children may inherit.
+    propose_profile_write: Callable[[DurableWriteIntent], ProposedProfileWrite | None] | None = (
+        Field(default=None, exclude=True, repr=False)
+    )
     #: Host-held consent decision, never a model-supplied permission flag.
     decide_profile_proposal: Callable[[str, str], Awaitable[str]] | None = Field(
         default=None, exclude=True, repr=False
@@ -3030,6 +3037,14 @@ class ToolContext(BaseModel):
     #: so sessions without ``jobs`` run ``bash`` synchronously up to ``timeout``
     #: and never detach commands into unreachable background jobs.
     allow_background_jobs: bool = True
+    #: Whether ``read`` may delegate ``http://`` / ``https://`` URLs to
+    #: ``web_fetch``. ``True`` by default for standalone contexts without a
+    #: session; DERIVED from the live inventory in ``Session._build_tool_context``
+    #: (``"web_fetch" in active tools``) so sessions launched with a restricted
+    #: ``--tools`` inventory omitting ``web_fetch`` (e.g.
+    #: ``--tools read,edit,write,grep,glob``) cannot bypass that exclusion via
+    #: ``read <url>`` sugar.
+    allow_web_fetch: bool = True
     # The user's persistent agent registry (``local_operator.agents``), behind
     # the ``agent`` tool and behind role resolution for ``task(agent=...)``.
     # Typed ``Any`` because that module is heavy (dill, yaml, the whole agent
@@ -4562,6 +4577,9 @@ class LoopConfig(BaseModel):
     get_inline_ui_hint: Callable[["ModelSpec"], str | None] | None = Field(
         default=None, exclude=True
     )
+    # The conversation's inline-UI replay floor (a message id at or after which
+    # native signed thinking may replay). Read per call beside the hint.
+    get_native_replay_floor: Callable[[], str | None] | None = Field(default=None, exclude=True)
 
     # Required in practice: stream one assistant response. Providers implement
     # this; the loop only knows the signature.
@@ -5405,6 +5423,12 @@ class ChatRequest(BaseModel):
     # it only after encoding the durable prefix. As a declared field it is
     # still covered by the armed one-turn retry/copy integrity check.
     inline_ui_hint: str | None = Field(default=None, exclude=True, repr=False)
+    # Durable message-id anchor for the inline-UI head-row latch. When set, the
+    # Anthropic renderer refuses NATIVE replay (signed thinking) for every
+    # message BEFORE this id: those blocks were signed without the latched head
+    # row, so replaying them under it is HTTP 400. ``None`` (every request built
+    # before the latch needed a floor) keeps today's behaviour exactly.
+    native_replay_floor: str | None = Field(default=None, exclude=True, repr=False)
     # The generation bound for THIS call. Left ``None`` it is filled from
     # :func:`turn_output_budget` by the validator at the end of this class, so a
     # request built anywhere in the harness is bounded without the caller having

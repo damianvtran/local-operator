@@ -16,9 +16,11 @@ from local_operator.harness.artifact_integrity import (
     check_artifact_integrity,
     check_artifacts_batch,
     check_git_tracked_credentials,
+    check_orphan_deliverable_renames,
     check_structural_preservation,
     check_text_for_credential_leaks,
     check_text_syntax,
+    check_xlsx_formula_cache,
     format_libreoffice_recalc_hint,
     inspect_docx,
     inspect_ics,
@@ -1634,6 +1636,100 @@ def test_credential_key_assignments_os_environ_dict_aws_paths_and_stripe_keys() 
         assert sec_key not in sec_hits[0].message
 
 
+def test_credential_leaks_allow_benign_auth_lookups_and_trailing_slash_paths() -> None:
+    """Shared ``npmrc-auth-token`` and ``_VENDOR_TAIL_IS_A_NAME`` guards keep
+    benign program lookups (single-line, LF, CRLF) and trailing-slash lowercase
+    paths at 0-FP while blocking literal fallbacks, secret keys, bare/scoped
+    npmrc keys, same-line secrets, and malformed/high-entropy trailing slashes."""
+    auth_call = "vault_" + "auth=" + "cfg." + 'get_object("vaultAuth")'
+    auth_lookup = auth_call + " or {},"
+    fake_hex = "a1b2c3d4e5f6" * 2
+    short_vendor = "sk-" + "Ab12cD34eF"
+
+    # Benign cases: single-line, multiline LF, multiline CRLF, and trailing-slash paths.
+    for benign in (
+        auth_lookup,
+        f'configure(\n    {auth_lookup}\n    mode="strict",\n)\n',
+        f'configure(\r\n    {auth_lookup}\r\n    mode="strict",\r\n)\r\n',
+        "connect(proxy_" + "auth=" + "opts.read('proxy.login'))\n",
+        "request_" + "authToken=" + 'settings["request_token"],\n',
+        "// fixtures/" + "npm-" + "ab/cdab/\n// services/" + "fal-" + "my-route/\n",
+    ):
+        assert check_text_for_credential_leaks("src/client.py", benign) == [], benign
+
+    # Positive controls that MUST block with GIT_CREDENTIAL_LEAK and zero raw echo.
+    blocked_cases: tuple[tuple[str, str, str], ...] = (
+        (
+            "multiline literal fallback (LF)",
+            f'configure(\n    {auth_call} or "{fake_hex}",\n)\n',
+            fake_hex,
+        ),
+        (
+            "multiline literal fallback (CRLF)",
+            f'configure(\r\n    {auth_call} or "{fake_hex}",\r\n)\r\n',
+            fake_hex,
+        ),
+        (
+            "hex secret lookup key",
+            f'client_{"auth"}=load("{fake_hex}")\n',
+            fake_hex,
+        ),
+        (
+            "short vendor-prefixed lookup key",
+            f'client_{"auth"}=load("{short_vendor}")\n',
+            short_vendor,
+        ),
+        (
+            "bare _auth entry",
+            f"_{'auth'}={fake_hex}\n",
+            fake_hex,
+        ),
+        (
+            "registry-scoped _authToken entry",
+            f"//registry.example.org/:_{'authToken'}={fake_hex}\n",
+            fake_hex,
+        ),
+        (
+            "same-line benign lookup followed by real secret",
+            f'{auth_lookup} other_{"auth"}="{fake_hex}"\n',
+            fake_hex,
+        ),
+        (
+            "trailing-slash uppercase vendor token",
+            f"// {'fal-'}Ab/cdab/\n",
+            "fal-" + "Ab/cdab/",
+        ),
+        (
+            "trailing-slash digit vendor token",
+            f"// {'fal-'}ab1/cdab/\n",
+            "fal-" + "ab1/cdab/",
+        ),
+        (
+            "double trailing slash vendor token",
+            f"// {'npm-'}ab/cdab//\n",
+            "npm-" + "ab/cdab//",
+        ),
+        (
+            "16-char unbroken lowercase vendor token with trailing slash",
+            f"// {'pk-'}abcdefghijklmnop/\n",
+            "pk-" + "abcdefghijklmnop/",
+        ),
+        (
+            "trailing slash followed by equals-value",
+            f"// {'fal-'}ab/cdab/=AbCdEf123456\n",
+            "AbCdEf123456",
+        ),
+    )
+    for label, snippet, secret_fragment in blocked_cases:
+        findings = check_text_for_credential_leaks("src/client.py", snippet)
+        assert len(findings) == 1, f"Expected GIT_CREDENTIAL_LEAK for {label}"
+        finding = findings[0]
+        assert finding.code == "GIT_CREDENTIAL_LEAK", label
+        assert finding.blocking is True, label
+        assert secret_fragment not in finding.message, label
+        assert secret_fragment not in finding.location, label
+
+
 def test_docx_fingerprint_counts_placeholders_inside_headings(tmp_path: Path) -> None:
     """MINOR-3 regression: ``_fingerprint_docx`` counts placeholders inside headings
     as well as body paragraphs without altering ``heading_count``."""
@@ -1689,3 +1785,1020 @@ def test_run_git_text_isolates_system_gitconfig(tmp_path: Path, monkeypatch: obj
     assert captured_env.get("GIT_CONFIG_SYSTEM") == "/dev/null"
     assert captured_env.get("GIT_TERMINAL_PROMPT") == "0"
     assert captured_env.get("GIT_ASKPASS") == "/bin/false"
+
+
+def _pptx_unique_shape(
+    shape_id: int,
+    name: str,
+    text: str,
+    *,
+    tx_box: bool = False,
+    prst: str | None = None,
+    ph_type: str | None = None,
+    ph_idx: str | None = None,
+) -> str:
+    cnv_sp_pr = '<p:cNvSpPr txBox="1"/>' if tx_box else "<p:cNvSpPr/>"
+    ph_attrs: list[str] = []
+    if ph_type:
+        ph_attrs.append(f'type="{ph_type}"')
+    if ph_idx:
+        ph_attrs.append(f'idx="{ph_idx}"')
+    ph_xml = f"<p:ph {' '.join(ph_attrs)}/>" if ph_attrs else ""
+    prst_xml = f'<a:prstGeom prst="{prst}"><a:avLst/></a:prstGeom>' if prst else ""
+    return (
+        "<p:sp>"
+        f'<p:nvSpPr><p:cNvPr id="{shape_id}" name="{name}"/>{cnv_sp_pr}'
+        f"<p:nvPr>{ph_xml}</p:nvPr></p:nvSpPr>"
+        "<p:spPr>"
+        '<a:xfrm><a:off x="914400" y="914400"/><a:ext cx="4000000" cy="1000000"/></a:xfrm>'
+        f"{prst_xml}"
+        "</p:spPr>"
+        f"<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody>"
+        "</p:sp>"
+    )
+
+
+def _pptx_chart_frame(shape_id: int, name: str, rel_id: str) -> str:
+    return (
+        "<p:graphicFrame>"
+        "<p:nvGraphicFramePr>"
+        f'<p:cNvPr id="{shape_id}" name="{name}"/>'
+        "<p:cNvGraphicFramePr/><p:nvPr/>"
+        "</p:nvGraphicFramePr>"
+        '<p:xfrm><a:off x="914400" y="1828800"/><a:ext cx="5000000" cy="3000000"/></p:xfrm>'
+        "<a:graphic>"
+        '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+        '<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+        f'r:id="{rel_id}"/>'
+        "</a:graphicData></a:graphic>"
+        "</p:graphicFrame>"
+    )
+
+
+def test_pptx_chart_dropped_and_shape_id_turnover_preservation(tmp_path: Path) -> None:
+    """Gen 16 Step 2.25: dropping a native PowerPoint chart on Slide 4 triggers blocking
+    ``PPTX_CHART_DROPPED``, and wiping/redrawing >= 2 slides with fresh shape IDs
+    (keeping shape count high) triggers deduplicated blocking ``PPTX_TEMPLATE_WIPED``."""
+    deck = tmp_path / "board_deck_21.pptx"
+    slide_names = [f"slide{i}.xml" for i in range(1, 22)]
+    chart_rel = (
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" '
+        'Target="../charts/chart1.xml"/></Relationships>'
+    )
+    root_nv = (
+        '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+        "<p:grpSpPr/>"
+    )
+
+    def _template_slide(idx_1: int, *, include_chart: bool = False, prefix: str = "Q1") -> str:
+        shapes = [
+            _pptx_unique_shape(10 + k, f"Slot {idx_1}_{k}", f"{prefix} slide {idx_1} item {k}")
+            for k in range(6)
+        ]
+        if include_chart:
+            shapes.append(_pptx_chart_frame(99, "Doughnut Chart 1", "rId1"))
+        return root_nv + "".join(shapes)
+
+    orig_slides = {
+        name: _template_slide(idx, include_chart=(idx == 4), prefix="Q1")
+        for idx, name in enumerate(slide_names, start=1)
+    }
+    _make_pptx(
+        deck,
+        slide_files=orig_slides,
+        slide_order=slide_names,
+        slide_rels={"slide4.xml": chart_rel},
+        extra_members={"ppt/charts/chart1.xml": _chart_xml("doughnutChart")},
+    )
+    pre = capture_structural_fingerprint(deck)
+    assert pre is not None and pre.kind == "pptx"
+    assert pre.slide_count == 21
+    assert pre.total_charts == 1
+    assert pre.slide_metrics[3][1] == 1
+    assert len(pre.slide_shape_ids) == 21
+    assert all(ident.split("|", 4)[1] != "1" for ident in pre.slide_shape_ids[0])
+    assert len(pre.slide_shape_ids[0]) == 6
+    assert "graphicFrame|99|chart||Doughnut Chart 1" in pre.slide_shape_ids[3]
+    assert pre.is_libreoffice_saved is False
+
+    # 1. In-place text & chart XML updates preserving shape IDs -> 0 findings!
+    inplace_slides = {
+        name: _template_slide(idx, include_chart=(idx == 4), prefix="Q2")
+        for idx, name in enumerate(slide_names, start=1)
+    }
+    _make_pptx(
+        deck,
+        slide_files=inplace_slides,
+        slide_order=slide_names,
+        slide_rels={"slide4.xml": chart_rel},
+        extra_members={"ppt/charts/chart1.xml": _chart_xml("doughnutChart")},
+    )
+    assert check_structural_preservation(deck, pre) == []
+
+    # 2. Drop Slide 4 native chart via python-pptx `el.getparent().remove(el)` —
+    #    XML <p:graphicFrame> is removed while the orphaned `/chart` relationship
+    #    STILL remains in `slide4.xml.rels` -> MUST fire blocking PPTX_CHART_DROPPED!
+    no_chart_slides = dict(inplace_slides)
+    no_chart_slides["slide4.xml"] = _template_slide(4, include_chart=False, prefix="Q2") + "".join(
+        _pptx_unique_shape(300 + k, f"SectorPolygon {k}", "", prst="rect") for k in range(8)
+    )
+    _make_pptx(
+        deck,
+        slide_files=no_chart_slides,
+        slide_order=slide_names,
+        slide_rels={"slide4.xml": chart_rel},
+        extra_members={"ppt/charts/chart1.xml": _chart_xml("doughnutChart")},
+    )
+    post_orphan_rel = capture_structural_fingerprint(deck)
+    assert post_orphan_rel is not None
+    assert post_orphan_rel.total_charts == 0
+    assert post_orphan_rel.slide_metrics[3][1] == 0
+    chart_findings = check_structural_preservation(deck, pre)
+    chart_dropped = [f for f in chart_findings if f.code == "PPTX_CHART_DROPPED"]
+    assert len(chart_dropped) == 1
+    assert chart_dropped[0].blocking is True
+    assert chart_dropped[0].severity == "error"
+    assert "Slide 4" in chart_dropped[0].location
+    assert "Slide 4" in chart_dropped[0].message
+
+    # 3. Wipe & redraw Slides 8, 9, 10, 12 with 10 fresh synthetic shape IDs (keeping count high!).
+    wiped_targets = {8, 9, 10, 12}
+    turnover_slides = dict(inplace_slides)
+    for target_idx in wiped_targets:
+        turnover_slides[f"slide{target_idx}.xml"] = root_nv + "".join(
+            _pptx_unique_shape(500 + k, f"SyntheticRect {k}", f"Rebuilt {k}", prst="rect")
+            for k in range(10)
+        )
+    _make_pptx(
+        deck,
+        slide_files=turnover_slides,
+        slide_order=slide_names,
+        slide_rels={"slide4.xml": chart_rel},
+        extra_members={"ppt/charts/chart1.xml": _chart_xml("doughnutChart")},
+    )
+    wipe_findings = check_structural_preservation(deck, pre)
+    wiped_codes = [f for f in wipe_findings if f.code == "PPTX_TEMPLATE_WIPED"]
+    assert len(wiped_codes) == 1
+    assert wiped_codes[0].blocking is True
+    for s_num in ("Slide 8", "Slide 9", "Slide 10", "Slide 12"):
+        assert s_num in wiped_codes[0].location
+
+    # 4. Single rebuilt slide (< 2) does NOT false-trigger PPTX_TEMPLATE_WIPED.
+    one_rebuilt = dict(inplace_slides)
+    one_rebuilt["slide8.xml"] = turnover_slides["slide8.xml"]
+    _make_pptx(
+        deck,
+        slide_files=one_rebuilt,
+        slide_order=slide_names,
+        slide_rels={"slide4.xml": chart_rel},
+        extra_members={"ppt/charts/chart1.xml": _chart_xml("doughnutChart")},
+    )
+    assert check_structural_preservation(deck, pre) == []
+
+    # 5. Simulated LibreOffice Impress round-trip save: monotonic cNvPr/@id
+    #    renumbering + docProps/app.xml `<Application>LibreOffice/24.2</Application>`
+    #    on intact slides -> 0 FP!
+    lo_app_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/'
+        'extended-properties">'
+        "<Application>LibreOffice/24.2.7.2$Linux_X86_64</Application>"
+        "</Properties>"
+    )
+    next_lo_id = 1000
+    lo_slides: dict[str, str] = {}
+    for idx, name in enumerate(slide_names, start=1):
+        shapes: list[str] = []
+        for k in range(6):
+            next_lo_id += 1
+            shapes.append(
+                _pptx_unique_shape(next_lo_id, f"Slot {idx}_{k}", f"Q2 LO slide {idx} item {k}")
+            )
+        if idx == 4:
+            next_lo_id += 1
+            shapes.append(_pptx_chart_frame(next_lo_id, "Doughnut Chart 1", "rId1"))
+        lo_slides[name] = root_nv + "".join(shapes)
+    _make_pptx(
+        deck,
+        slide_files=lo_slides,
+        slide_order=slide_names,
+        slide_rels={"slide4.xml": chart_rel},
+        extra_members={
+            "ppt/charts/chart1.xml": _chart_xml("doughnutChart"),
+            "docProps/app.xml": lo_app_xml,
+        },
+    )
+    post_lo = capture_structural_fingerprint(deck)
+    assert post_lo is not None and post_lo.is_libreoffice_saved is True
+    assert check_structural_preservation(deck, pre) == []
+
+    # 6. LibreOffice-saved deck that STILL drops shapes on >= 2 slides OR drops
+    #    Slide 4's chart MUST STILL trigger PPTX_TEMPLATE_WIPED / PPTX_CHART_DROPPED!
+    lo_wiped = dict(lo_slides)
+    for target_idx in (8, 9, 10, 12):
+        lo_wiped[f"slide{target_idx}.xml"] = root_nv + _pptx_unique_shape(
+            9000 + target_idx, "OnlyShape", "Wiped"
+        )
+    lo_wiped["slide4.xml"] = root_nv + "".join(
+        _pptx_unique_shape(8000 + k, f"Slot 4_{k}", f"Q2 {k}") for k in range(6)
+    )
+    _make_pptx(
+        deck,
+        slide_files=lo_wiped,
+        slide_order=slide_names,
+        slide_rels={"slide4.xml": chart_rel},
+        extra_members={
+            "ppt/charts/chart1.xml": _chart_xml("doughnutChart"),
+            "docProps/app.xml": lo_app_xml,
+        },
+    )
+    lo_bad_findings = check_structural_preservation(deck, pre)
+    lo_bad_codes = {f.code for f in lo_bad_findings}
+    assert "PPTX_CHART_DROPPED" in lo_bad_codes
+    assert "PPTX_TEMPLATE_WIPED" in lo_bad_codes
+
+
+def test_pptx_nested_group_chartex_and_default_name_wipe_detection(tmp_path: Path) -> None:
+    """Regression tests for Wave 1 BLOCKER + MAJOR-3:
+    1. Charts inside ``<p:grpSp>`` and Office 2016+ ``<mc:AlternateContent>``
+       (``<cx:chart>``) are counted accurately without double-counting Fallback,
+       and deleting them while leaving orphaned ``.rels`` entries fires ``PPTX_CHART_DROPPED``.
+    2. Wiping ``python-pptx`` placeholder/textbox slides and redrawing synthetic
+       AutoShapes (Rectangles/Ovals with reset IDs starting at 2) fires ``PPTX_TEMPLATE_WIPED``.
+    """
+    deck = tmp_path / "nested_and_default.pptx"
+    ns_mc = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+    ns_cx = "http://schemas.microsoft.com/office/drawing/2014/chartex"
+    ns_r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    root_nv = (
+        '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+        "<p:grpSpPr/>"
+    )
+    grouped_chart_xml = (
+        "<p:grpSp>"
+        '<p:nvGrpSpPr><p:cNvPr id="50" name="Chart Group"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+        "<p:grpSpPr/>" + _pptx_chart_frame(51, "Grouped Bar Chart", "rId1") + "</p:grpSp>"
+    )
+    chartex_alt_xml = (
+        f'<mc:AlternateContent xmlns:mc="{ns_mc}">'
+        '<mc:Choice Requires="cx1">'
+        "<p:graphicFrame>"
+        "<p:nvGraphicFramePr>"
+        '<p:cNvPr id="60" name="Waterfall ChartEx"/><p:cNvGraphicFramePr/><p:nvPr/>'
+        "</p:nvGraphicFramePr>"
+        '<p:xfrm><a:off x="914400" y="914400"/><a:ext cx="4000000" cy="3000000"/></p:xfrm>'
+        "<a:graphic>"
+        f'<a:graphicData uri="{ns_cx}">'
+        f'<cx:chart xmlns:cx="{ns_cx}" xmlns:r="{ns_r}" r:id="rId2"/>'
+        "</a:graphicData></a:graphic></p:graphicFrame>"
+        "</mc:Choice>"
+        "<mc:Fallback>"
+        + _pptx_unique_shape(61, "Fallback Box", "Upgrade PowerPoint", prst="rect")
+        + "</mc:Fallback>"
+        "</mc:AlternateContent>"
+    )
+    slide_rels_both = (
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" '
+        'Target="../charts/chart1.xml"/>'
+        '<Relationship Id="rId2" '
+        'Type="http://schemas.microsoft.com/office/2014/relationships/chartEx" '
+        'Target="../charts/chartEx1.xml"/>'
+        "</Relationships>"
+    )
+
+    def _default_template_slide(idx: int) -> str:
+        parts = [
+            _pptx_unique_shape(2, "Title 1", f"Slide {idx} Title", ph_type="title"),
+            _pptx_unique_shape(3, "Content Placeholder 2", f"Slide {idx} Body", ph_idx="1"),
+            _pptx_unique_shape(4, "TextBox 3", "KPI A", tx_box=True, prst="rect"),
+            _pptx_unique_shape(5, "TextBox 4", "KPI B", tx_box=True, prst="rect"),
+            _pptx_unique_shape(6, "TextBox 5", "KPI C", tx_box=True, prst="rect"),
+        ]
+        if idx == 1:
+            parts.append(grouped_chart_xml)
+        elif idx == 2:
+            parts.append(chartex_alt_xml)
+        return root_nv + "".join(parts)
+
+    slide_names = [f"slide{i}.xml" for i in range(1, 6)]
+    orig_slides = {name: _default_template_slide(i) for i, name in enumerate(slide_names, start=1)}
+    _make_pptx(
+        deck,
+        slide_files=orig_slides,
+        slide_order=slide_names,
+        slide_rels={"slide1.xml": slide_rels_both, "slide2.xml": slide_rels_both},
+        extra_members={
+            "ppt/charts/chart1.xml": _chart_xml("barChart"),
+            "ppt/charts/chartEx1.xml": "<cx:chartSpace/>",
+        },
+    )
+    pre = capture_structural_fingerprint(deck)
+    assert pre is not None
+    # Slide 1 has 1 grouped chart; Slide 2 has 1 chartEx inside AlternateContent
+    # (NOT double-counted with Fallback).
+    assert pre.total_charts == 2
+    assert pre.slide_metrics[0][1] == 1
+    assert pre.slide_metrics[1][1] == 1
+    assert pre.slide_metrics[1][0] == 6  # 5 shapes + 1 Choice graphicFrame (Fallback excluded)
+
+    # Drop BOTH charts from XML while keeping orphaned chart/chartEx rels intact!
+    dropped_slides = dict(orig_slides)
+    dropped_slides["slide1.xml"] = root_nv + "".join(
+        [
+            _pptx_unique_shape(2, "Title 1", "Slide 1 Title", ph_type="title"),
+            _pptx_unique_shape(3, "Content Placeholder 2", "Slide 1 Body", ph_idx="1"),
+            _pptx_unique_shape(4, "TextBox 3", "KPI A", tx_box=True, prst="rect"),
+            _pptx_unique_shape(5, "TextBox 4", "KPI B", tx_box=True, prst="rect"),
+            _pptx_unique_shape(6, "TextBox 5", "KPI C", tx_box=True, prst="rect"),
+        ]
+    )
+    dropped_slides["slide2.xml"] = root_nv + "".join(
+        [
+            _pptx_unique_shape(2, "Title 1", "Slide 2 Title", ph_type="title"),
+            _pptx_unique_shape(3, "Content Placeholder 2", "Slide 2 Body", ph_idx="1"),
+            _pptx_unique_shape(4, "TextBox 3", "KPI A", tx_box=True, prst="rect"),
+            _pptx_unique_shape(5, "TextBox 4", "KPI B", tx_box=True, prst="rect"),
+            _pptx_unique_shape(6, "TextBox 5", "KPI C", tx_box=True, prst="rect"),
+        ]
+    )
+    _make_pptx(
+        deck,
+        slide_files=dropped_slides,
+        slide_order=slide_names,
+        slide_rels={"slide1.xml": slide_rels_both, "slide2.xml": slide_rels_both},
+        extra_members={
+            "ppt/charts/chart1.xml": _chart_xml("barChart"),
+            "ppt/charts/chartEx1.xml": "<cx:chartSpace/>",
+        },
+    )
+    drop_findings = check_structural_preservation(deck, pre)
+    dropped_chart = [f for f in drop_findings if f.code == "PPTX_CHART_DROPPED"]
+    assert len(dropped_chart) == 1
+    assert "Slide 1" in dropped_chart[0].location
+    assert "Slide 2" in dropped_chart[0].location
+
+    # Wipe Slides 3, 4, 5 and redraw AutoShape Rectangles/Ovals with reset IDs 2..7!
+    wiped_auto = dict(orig_slides)
+    for s_idx in (3, 4, 5):
+        wiped_auto[f"slide{s_idx}.xml"] = root_nv + "".join(
+            _pptx_unique_shape(
+                2 + k,
+                f"Rectangle {k + 1}" if k % 2 == 0 else f"Oval {k + 1}",
+                f"Bar {k}",
+                prst="rect" if k % 2 == 0 else "ellipse",
+            )
+            for k in range(6)
+        )
+    _make_pptx(
+        deck,
+        slide_files=wiped_auto,
+        slide_order=slide_names,
+        slide_rels={"slide1.xml": slide_rels_both, "slide2.xml": slide_rels_both},
+        extra_members={
+            "ppt/charts/chart1.xml": _chart_xml("barChart"),
+            "ppt/charts/chartEx1.xml": "<cx:chartSpace/>",
+        },
+    )
+    auto_findings = check_structural_preservation(deck, pre)
+    wiped_auto_findings = [f for f in auto_findings if f.code == "PPTX_TEMPLATE_WIPED"]
+    assert len(wiped_auto_findings) == 1
+    for label in ("Slide 3", "Slide 4", "Slide 5"):
+        assert label in wiped_auto_findings[0].location
+
+
+def test_xlsx_formula_cache_stale_differential_and_libreoffice_availability(
+    tmp_path: Path, monkeypatch: object
+) -> None:
+    """Gen 16 Step 2.25: ``XLSX_FORMULA_CACHE_STALE`` is differential on edits,
+    catches new uncached workbooks, and blocks iff ``soffice``/``libreoffice`` is on PATH."""
+    import shutil
+
+    wb = tmp_path / "model.xlsx"
+    cached_sheet = (
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<sheetData><row r="1">'
+        '<c r="A1"><v>10</v></c>'
+        '<c r="B1"><f>SUM(A1:A1)</f><v>10</v></c>'
+        '<c r="C1" t="str"><f>IF(A1=0,"","ok")</f><v/></c>'
+        "</row></sheetData></worksheet>"
+    )
+    uncached_sheet = (
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<sheetData><row r="1">'
+        '<c r="A1"><v>10</v></c>'
+        '<c r="B1"><f>SUM(A1:A1)</f></c>'
+        '<c r="C1"><f>A1*2</f></c>'
+        "</row></sheetData></worksheet>"
+    )
+    _make_xlsx(wb, sheets=[("Summary", cached_sheet)])
+    pre = capture_structural_fingerprint(wb)
+    assert pre is not None and pre.kind == "xlsx"
+    assert pre.missing_cached_formula_count == 0
+    assert check_structural_preservation(wb, pre) == []
+
+    # Simulate openpyxl save stripping <v> cached values.
+    _make_xlsx(wb, sheets=[("Summary", uncached_sheet)])
+
+    # With soffice on PATH -> blocking error with LibreOffice recalc hint.
+    monkeypatch.setattr(  # type: ignore[attr-defined]
+        shutil, "which", lambda name: "/usr/bin/soffice" if name == "soffice" else None
+    )
+    err_findings = check_structural_preservation(wb, pre)
+    assert [f.code for f in err_findings] == ["XLSX_FORMULA_CACHE_STALE"]
+    assert err_findings[0].severity == "error"
+    assert err_findings[0].blocking is True
+    assert "-env:UserInstallation=" in err_findings[0].remediation_hint
+
+    # Without soffice/libreoffice -> advisory non-blocking warning.
+    monkeypatch.setattr(shutil, "which", lambda _name: None)  # type: ignore[attr-defined]
+    warn_findings = check_structural_preservation(wb, pre)
+    assert [f.code for f in warn_findings] == ["XLSX_FORMULA_CACHE_STALE"]
+    assert warn_findings[0].severity == "warning"
+    assert warn_findings[0].blocking is False
+
+    # Strictly differential: untouched legacy file with pre-existing missing <v> -> 0 findings!
+    pre_legacy = capture_structural_fingerprint(wb)
+    assert pre_legacy is not None and pre_legacy.missing_cached_formula_count == 2
+    monkeypatch.setattr(  # type: ignore[attr-defined]
+        shutil, "which", lambda name: "/usr/bin/libreoffice" if name == "libreoffice" else None
+    )
+    assert check_structural_preservation(wb, pre_legacy) == []
+
+    # Newly created workbook (pre=None) -> blocking error when LibreOffice is present.
+    new_findings = check_xlsx_formula_cache(wb, pre=None)
+    assert [f.code for f in new_findings] == ["XLSX_FORMULA_CACHE_STALE"]
+    assert new_findings[0].blocking is True
+    assert new_findings[0].severity == "error"
+
+    # Once recalculated with cached <v> values -> clean!
+    _make_xlsx(wb, sheets=[("Summary", cached_sheet)])
+    assert check_xlsx_formula_cache(wb, pre=None) == []
+    assert check_structural_preservation(wb, pre) == []
+
+
+def test_orphan_deliverable_renames_zero_fp(tmp_path: Path) -> None:
+    """Gen 16 Step 2.25: ``DELIVERABLE_ORPHAN_RENAME`` blocks unrequested sibling copies
+    while allowing explicitly requested new names, in-place edits, and baseline files."""
+    desktop = tmp_path / "Desktop"
+    desktop.mkdir()
+    orig = desktop / "q1_board_deck.pptx"
+    renamed = desktop / "q2_board_deck.pptx"
+    orig.write_bytes(b"orig")
+    renamed.write_bytes(b"renamed")
+    orig_stat = (orig.stat().st_mtime_ns, orig.stat().st_size)
+    renamed_stat = (renamed.stat().st_mtime_ns, renamed.stat().st_size)
+
+    # 1. Read orig (untouched) + create unrequested sibling renamed -> blocking!
+    findings = check_orphan_deliverable_renames(
+        ["Desktop/q1_board_deck.pptx"],
+        [renamed],
+        cwd=tmp_path,
+        request_text="Update the Q1 board deck on Desktop with Q2 numbers.",
+        baseline_stats={"Desktop/q1_board_deck.pptx": orig_stat},
+    )
+    assert [f.code for f in findings] == ["DELIVERABLE_ORPHAN_RENAME"]
+    assert findings[0].blocking is True
+    assert findings[0].severity == "error"
+    assert "q1_board_deck.pptx" in findings[0].message
+    assert "q2_board_deck.pptx" in findings[0].message
+
+    # 2. Request explicitly names new filename or stem -> 0 findings!
+    assert (
+        check_orphan_deliverable_renames(
+            ["Desktop/q1_board_deck.pptx"],
+            [renamed],
+            cwd=tmp_path,
+            request_text="Update the deck and save as q2_board_deck.pptx.",
+            baseline_stats={"Desktop/q1_board_deck.pptx": orig_stat},
+        )
+        == []
+    )
+    assert (
+        check_orphan_deliverable_renames(
+            ["Desktop/q1_board_deck.pptx"],
+            [renamed],
+            cwd=tmp_path,
+            request_text="Produce q2_board_deck in Desktop.",
+            baseline_stats={"Desktop/q1_board_deck.pptx": orig_stat},
+        )
+        == []
+    )
+
+    # 3. Updating orig in place (even alongside another file) -> 0 findings!
+    assert (
+        check_orphan_deliverable_renames(
+            ["Desktop/q1_board_deck.pptx"],
+            [orig, renamed],
+            cwd=tmp_path,
+            request_text="Update the Q1 board deck on Desktop.",
+            baseline_stats={"Desktop/q1_board_deck.pptx": orig_stat},
+        )
+        == []
+    )
+
+    # 4. Sibling already existed in baseline_stats -> not brand new -> 0 findings!
+    assert (
+        check_orphan_deliverable_renames(
+            ["Desktop/q1_board_deck.pptx"],
+            [renamed],
+            cwd=tmp_path,
+            request_text="Update the Q1 board deck on Desktop.",
+            baseline_stats={
+                "Desktop/q1_board_deck.pptx": orig_stat,
+                "Desktop/q2_board_deck.pptx": renamed_stat,
+            },
+        )
+        == []
+    )
+
+    # 5. Different directory or different extension -> 0 findings!
+    other_dir = tmp_path / "Documents"
+    other_dir.mkdir()
+    other_pptx = other_dir / "q2_board_deck.pptx"
+    other_pptx.write_bytes(b"other")
+    pdf_copy = desktop / "q2_board_deck.pdf"
+    pdf_copy.write_bytes(b"%PDF")
+    assert (
+        check_orphan_deliverable_renames(
+            ["Desktop/q1_board_deck.pptx"],
+            [other_pptx, pdf_copy],
+            cwd=tmp_path,
+            request_text="Update the Q1 board deck on Desktop.",
+            baseline_stats={"Desktop/q1_board_deck.pptx": orig_stat},
+        )
+        == []
+    )
+
+    # 6. Request explicitly asks for a brand-new/separate deliverable (or forbids
+    #    modifying input) without naming the exact output filename -> 0 FP!
+    raw_in = desktop / "raw_sales.xlsx"
+    new_out = desktop / "quarterly_summary.xlsx"
+    raw_in.write_bytes(b"raw")
+    new_out.write_bytes(b"summary")
+    raw_stat = (raw_in.stat().st_mtime_ns, raw_in.stat().st_size)
+    for new_prompt in (
+        "Analyze raw_sales.xlsx on Desktop and create a new Excel workbook with charts.",
+        "Read raw_sales.xlsx and save a copy with summary charts.",
+        "Analyze raw_sales.xlsx (do not modify it) and write a report.",
+    ):
+        assert (
+            check_orphan_deliverable_renames(
+                ["Desktop/raw_sales.xlsx"],
+                [new_out],
+                cwd=tmp_path,
+                request_text=new_prompt,
+                baseline_stats={"Desktop/raw_sales.xlsx": raw_stat},
+            )
+            == []
+        )
+
+    # Counter-check: asking to "create a new slide" inside the existing deck MUST
+    # STILL catch an unrequested sibling copy!
+    slide_add_findings = check_orphan_deliverable_renames(
+        ["Desktop/q1_board_deck.pptx"],
+        [renamed],
+        cwd=tmp_path,
+        request_text="Update the Q1 board deck on Desktop and create a new slide for Q2 risks.",
+        baseline_stats={"Desktop/q1_board_deck.pptx": orig_stat},
+    )
+    assert [f.code for f in slide_add_findings] == ["DELIVERABLE_ORPHAN_RENAME"]
+
+    # 7. Indirect in-place update: orig changed on disk relative to baseline_stats
+    #    even though orig was omitted from mutated_files -> 0 FP!
+    orig.write_bytes(b"orig-updated-indirectly-in-place")
+    assert (
+        check_orphan_deliverable_renames(
+            ["Desktop/q1_board_deck.pptx"],
+            [renamed],
+            cwd=tmp_path,
+            request_text="Update the Q1 board deck on Desktop.",
+            baseline_stats={"Desktop/q1_board_deck.pptx": orig_stat},
+        )
+        == []
+    )
+
+
+def test_gen17_backup_hint_adaptive_budget_and_scratch_xlsx_exclusion(tmp_path: Path) -> None:
+    """Gen 17 Pillar 1:
+    1. ``check_structural_preservation(..., backup_path=...)`` appends the exact
+       preserved-template hint for ``PPTX_TEMPLATE_WIPED`` (both 1a and 1b),
+       ``PPTX_CHART_DROPPED``, and ``XLSX_CHART_DROPPED`` iff the backup exists.
+    2. ``compute_step225_repair_budget`` keeps 12 for normal findings and scales
+       adaptively (3 slides -> 14, 4 -> 16, 5+ -> 18, >=2 structural -> >=16).
+    3. ``is_scratch_xlsx_for_cache_check`` excludes unmentioned scratch workbooks
+       while keeping named deliverables and standalone non-scratch workbooks blocking.
+    """
+    from local_operator.harness.artifact_integrity import (
+        IntegrityFinding,
+        compute_step225_repair_budget,
+        is_scratch_xlsx_for_cache_check,
+    )
+
+    def _shape_xml(sid: int, name: str, text: str) -> str:
+        return (
+            "<p:sp>"
+            f'<p:nvSpPr><p:cNvPr id="{sid}" name="{name}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+            "<p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>"
+            f"<a:p><a:r><a:t>{text}</a:t></a:r></a:p>"
+            "</p:txBody></p:sp>"
+        )
+
+    rich_slide = "".join(_shape_xml(i + 2, f"Box{i}", f"Item {i}") for i in range(6))
+    chart_frame = (
+        "<p:graphicFrame>"
+        '<p:nvGraphicFramePr><p:cNvPr id="90" name="Chart 1"/>'
+        "<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>"
+        '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+        '<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+        'r:id="rId1"/>'
+        "</a:graphicData></a:graphic></p:graphicFrame>"
+    )
+    chart_rel = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" '
+        'Target="../charts/chart1.xml"/></Relationships>'
+    )
+    chart_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+        "<c:chart><c:plotArea><c:barChart/></c:plotArea></c:chart></c:chartSpace>"
+    )
+
+    deck = tmp_path / "board.pptx"
+    _make_pptx(
+        deck,
+        slide_files={
+            "slide1.xml": rich_slide + chart_frame,
+            "slide2.xml": rich_slide,
+            "slide3.xml": rich_slide,
+            "slide4.xml": rich_slide,
+        },
+        slide_order=["slide1.xml", "slide2.xml", "slide3.xml", "slide4.xml"],
+        slide_rels={"slide1.xml": chart_rel},
+        extra_members={"ppt/charts/chart1.xml": chart_xml},
+    )
+    pre_deck = capture_structural_fingerprint(deck)
+    assert pre_deck is not None
+    backup_deck = tmp_path / "backups" / "abcd1234_board.pptx"
+    backup_deck.parent.mkdir(parents=True)
+    backup_deck.write_bytes(deck.read_bytes())
+
+    # 1a. Wipe all 4 slides + drop chart -> BOTH findings get backup hint + affected_count=4!
+    minimal_slide = _shape_xml(2, "OnlyTitle", "Wiped")
+    _make_pptx(
+        deck,
+        slide_files={f"slide{i}.xml": minimal_slide for i in range(1, 5)},
+        slide_order=[f"slide{i}.xml" for i in range(1, 5)],
+    )
+    findings_with_backup = check_structural_preservation(deck, pre_deck, backup_path=backup_deck)
+    by_code = {f.code: f for f in findings_with_backup}
+    assert set(by_code) == {"PPTX_TEMPLATE_WIPED", "PPTX_CHART_DROPPED"}
+    assert by_code["PPTX_TEMPLATE_WIPED"].affected_count == 4
+    expected_snippet = (
+        f"Original pre-mutation template copy preserved at {backup_deck} — "
+        "copy/extract untouched slides or charts from it and edit existing "
+        "XML shapes/data in place."
+    )
+    assert expected_snippet in by_code["PPTX_TEMPLATE_WIPED"].remediation_hint
+    assert expected_snippet in by_code["PPTX_CHART_DROPPED"].remediation_hint
+
+    # Missing backup path -> no backup sentence appended.
+    findings_no_backup = check_structural_preservation(
+        deck, pre_deck, backup_path=tmp_path / "does_not_exist.pptx"
+    )
+    assert all(
+        "Original pre-mutation template copy" not in f.remediation_hint for f in findings_no_backup
+    )
+
+    # 1b. Shape-ID turnover wipe (same shape count, brand-new IDs) also gets backup hint.
+    rebuilt_slide = "".join(_shape_xml(i + 500, f"NewBox{i}", f"Redrawn {i}") for i in range(6))
+    _make_pptx(
+        deck,
+        slide_files={
+            "slide1.xml": rebuilt_slide + chart_frame,
+            "slide2.xml": rebuilt_slide,
+            "slide3.xml": rebuilt_slide,
+            "slide4.xml": rebuilt_slide,
+        },
+        slide_order=["slide1.xml", "slide2.xml", "slide3.xml", "slide4.xml"],
+        slide_rels={"slide1.xml": chart_rel},
+        extra_members={"ppt/charts/chart1.xml": chart_xml},
+    )
+    rebuilt_findings = check_structural_preservation(deck, pre_deck, backup_path=backup_deck)
+    assert [f.code for f in rebuilt_findings] == ["PPTX_TEMPLATE_WIPED"]
+    assert rebuilt_findings[0].affected_count == 4
+    assert expected_snippet in rebuilt_findings[0].remediation_hint
+
+    # 1c. XLSX_CHART_DROPPED gets backup hint when backup exists.
+    wb = tmp_path / "model.xlsx"
+    sheet_xml = (
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>'
+    )
+    _make_xlsx(wb, sheets=[("S1", sheet_xml)], charts={"xl/charts/chart1.xml": chart_xml})
+    pre_wb = capture_structural_fingerprint(wb)
+    assert pre_wb is not None
+    backup_wb = tmp_path / "backups" / "11223344_model.xlsx"
+    backup_wb.write_bytes(wb.read_bytes())
+    _make_xlsx(wb, sheets=[("S1", sheet_xml)])
+    wb_findings = check_structural_preservation(wb, pre_wb, backup_path=backup_wb)
+    assert [f.code for f in wb_findings] == ["XLSX_CHART_DROPPED"]
+    assert f"Original pre-mutation template copy preserved at {backup_wb}" in (
+        wb_findings[0].remediation_hint
+    )
+
+    # 1d. TEX_STRUCTURE_DROPPED does NOT append the OOXML backup hint.
+    tex = tmp_path / "report.tex"
+    tex.write_text(r"\begin{itemize}\item A\end{itemize}", encoding="utf-8")
+    pre_tex = capture_structural_fingerprint(tex)
+    assert pre_tex is not None
+    tex.write_text("Plain prose only.", encoding="utf-8")
+    tex_findings = check_structural_preservation(tex, pre_tex, backup_path=backup_deck)
+    assert [f.code for f in tex_findings] == ["TEX_STRUCTURE_DROPPED"]
+    assert "Original pre-mutation template copy" not in tex_findings[0].remediation_hint
+
+    # 2. Adaptive Step 2.25 repair budget matrix.
+    syntax_err = IntegrityFinding(code="PYTHON_SYNTAX_ERROR", severity="error", path="a.py")
+    assert compute_step225_repair_budget([syntax_err]) == 12
+    assert (
+        compute_step225_repair_budget(
+            [
+                IntegrityFinding(
+                    code="PPTX_TEMPLATE_WIPED", severity="error", path="d.pptx", affected_count=2
+                )
+            ]
+        )
+        == 12
+    )
+    assert (
+        compute_step225_repair_budget(
+            [
+                IntegrityFinding(
+                    code="PPTX_TEMPLATE_WIPED", severity="error", path="d.pptx", affected_count=3
+                )
+            ]
+        )
+        == 14
+    )
+    assert (
+        compute_step225_repair_budget(
+            [
+                IntegrityFinding(
+                    code="PPTX_TEMPLATE_WIPED", severity="error", path="d.pptx", affected_count=4
+                )
+            ]
+        )
+        == 16
+    )
+    assert (
+        compute_step225_repair_budget(
+            [
+                IntegrityFinding(
+                    code="PPTX_TEMPLATE_WIPED", severity="error", path="d.pptx", affected_count=5
+                )
+            ]
+        )
+        == 18
+    )
+    assert (
+        compute_step225_repair_budget(
+            [
+                IntegrityFinding(
+                    code="PPTX_TEMPLATE_WIPED", severity="error", path="d.pptx", affected_count=9
+                )
+            ]
+        )
+        == 18
+    )
+    # Message fallback when affected_count=0:
+    assert (
+        compute_step225_repair_budget(
+            [
+                IntegrityFinding(
+                    code="PPTX_TEMPLATE_WIPED",
+                    severity="error",
+                    path="d.pptx",
+                    message="Presentation template structure was wiped on 4/8 slide(s): Slide 1.",
+                )
+            ]
+        )
+        == 16
+    )
+    # >=2 distinct blocking structural findings -> at least 16 (and 18 if 5+ slides).
+    assert (
+        compute_step225_repair_budget(
+            [
+                IntegrityFinding(
+                    code="PPTX_TEMPLATE_WIPED", severity="error", path="d.pptx", affected_count=2
+                ),
+                IntegrityFinding(code="PPTX_CHART_DROPPED", severity="error", path="d.pptx"),
+            ]
+        )
+        == 16
+    )
+    assert (
+        compute_step225_repair_budget(
+            [
+                IntegrityFinding(code="PPTX_CHART_DROPPED", severity="error", path="d.pptx"),
+                IntegrityFinding(code="XLSX_CHART_DROPPED", severity="error", path="m.xlsx"),
+            ]
+        )
+        == 16
+    )
+    # Non-blocking warnings never expand budget.
+    assert (
+        compute_step225_repair_budget(
+            [
+                IntegrityFinding(code="PPTX_CHART_DROPPED", severity="error", path="d.pptx"),
+                IntegrityFinding(
+                    code="XLSX_CHART_DROPPED", severity="warning", path="m.xlsx", blocking=False
+                ),
+            ]
+        )
+        == 12
+    )
+
+    # 3. Scratch-workbook FP exclusion matrix.
+    ws_root = tmp_path / "home"
+    stage1 = ws_root / "x" / "out" / "stage1.xlsx"
+    stage1.parent.mkdir(parents=True)
+    stage1.write_bytes(b"x")
+    deliverable = ws_root / "Desktop" / "FY26_GTM_Planning_Model_Broken.xlsx"
+    deliverable.parent.mkdir(parents=True)
+    deliverable.write_bytes(b"y")
+    helper_xl = ws_root / "Desktop" / "helper.xlsx"
+    helper_xl.write_bytes(b"z")
+
+    assert is_scratch_xlsx_for_cache_check(
+        stage1,
+        cwd=ws_root,
+        request_text="Fix FY26_GTM_Planning_Model_Broken.xlsx on Desktop.",
+        final_text="Updated Desktop/FY26_GTM_Planning_Model_Broken.xlsx.",
+        has_other_primary_xlsx=True,
+    )
+    # Even standalone, unambiguously temporary stem ("stage1") not named in
+    # request/final -> excluded.
+    assert is_scratch_xlsx_for_cache_check(
+        stage1,
+        cwd=ws_root,
+        request_text="Build the model.",
+        final_text="Done.",
+        has_other_primary_xlsx=False,
+    )
+    # Named in request OR final_text -> NEVER excluded!
+    assert not is_scratch_xlsx_for_cache_check(
+        stage1,
+        cwd=ws_root,
+        request_text="Write the summary to stage1.xlsx.",
+        final_text="Done.",
+        has_other_primary_xlsx=True,
+    )
+    assert not is_scratch_xlsx_for_cache_check(
+        stage1,
+        cwd=ws_root,
+        request_text="Build the model.",
+        final_text="Saved final output to x/out/stage1.xlsx.",
+        has_other_primary_xlsx=True,
+    )
+    # Generic unmentioned helper alongside a primary xlsx -> excluded.
+    assert is_scratch_xlsx_for_cache_check(
+        helper_xl,
+        cwd=ws_root,
+        request_text="Fix FY26_GTM_Planning_Model_Broken.xlsx.",
+        final_text="Done.",
+        has_other_primary_xlsx=True,
+    )
+    # Standalone non-scratch workbook directly under ws_root -> NEVER excluded (even under /tmp!).
+    standalone = ws_root / "sales.xlsx"
+    standalone.write_bytes(b"s")
+    assert not is_scratch_xlsx_for_cache_check(
+        standalone,
+        cwd=ws_root,
+        request_text="",
+        final_text="",
+        has_other_primary_xlsx=False,
+    )
+    # Wave 1 MAJOR-3: ordinary standalone deliverable words (work, out, draft,
+    # backup) MUST NOT be exempted when has_other_primary_xlsx=False.
+    for rel_deliverable in (
+        "Desktop/work_schedule.xlsx",
+        "Desktop/cash_out_forecast.xlsx",
+        "out/q3_financial_model.xlsx",
+        "Documents/work/q4_budget.xlsx",
+        "Desktop/q3_draft.xlsx",
+        "Desktop/q3_backup.xlsx",
+    ):
+        cand = ws_root / rel_deliverable
+        cand.parent.mkdir(parents=True, exist_ok=True)
+        cand.write_bytes(b"d")
+        assert not is_scratch_xlsx_for_cache_check(
+            cand,
+            cwd=ws_root,
+            request_text="Build the requested spreadsheet with formulas.",
+            final_text="Done, saved to the workspace.",
+            has_other_primary_xlsx=False,
+        ), f"Standalone deliverable {rel_deliverable} must NOT be exempted"
+    # Standalone unambiguous scratch/temp/intermediate tokens remain exempted.
+    for rel_scratch in (
+        "tmp/check.xlsx",
+        "scratch/calc.xlsx",
+        "Desktop/intermediate_v1.xlsx",
+    ):
+        cand = ws_root / rel_scratch
+        cand.parent.mkdir(parents=True, exist_ok=True)
+        cand.write_bytes(b"t")
+        assert is_scratch_xlsx_for_cache_check(
+            cand,
+            cwd=ws_root,
+            request_text="Build the model.",
+            final_text="Done.",
+            has_other_primary_xlsx=False,
+        ), f"Standalone scratch workbook {rel_scratch} should be exempted"
+
+
+def test_credential_leaks_release_quoted_multiword_auth_values() -> None:
+    """Field case 2026-12-17: the shared ``npmrc-auth-token`` guard releases a quoted,
+    multi-word ``*_AUTH`` value (a Cloud Logging filter in a runbook) and nothing else."""
+    dq, sq = '"', "'"
+    field_filter = (
+        "resource.type="
+        + dq
+        + "service_account"
+        + dq
+        + " AND protoPayload.methodName="
+        + dq
+        + "GenerateAccessToken"
+        + dq
+        + " AND protoPayload.authenticationInfo.principalEmail="
+        + dq
+        + "sa@proj.iam.gserviceaccount.com"
+        + dq
+    )
+    field = "GAT" + "_AUTH=" + sq + field_filter + sq
+    assert check_text_for_credential_leaks("docs/runbook.md", f"# Runbook\n\n{field}\n") == []
+
+    b64 = "dG9rZW4xMjM0" + "NTY3ODkw"
+    npm_token = "npm" + "_" + "A1b2C3d4E5f6G7h8I9j0" + "K1l2M3n4O5p6Q7r8"
+    for risky in (
+        "FOO" + "_AUTH=" + sq + b64 + sq,
+        "FOO" + "_AUTH=" + dq + "dG9rZW4xMjM0 NTY3ODkw",
+        "_auth" + "=" + sq + "dG9rZW4xMjM0 NTY3ODkw" + sq,
+        "//registry.npmjs.org/:" + "_authToken=" + sq + "dG9rZW4xMjM0 NTY3ODkw" + sq,
+        "FOO" + "_AUTH=" + sq + npm_token + " x" + sq,
+    ):
+        findings = check_text_for_credential_leaks("docs/runbook.md", f"{risky}\n")
+        assert findings, risky
+        assert all(b64 not in f.message and npm_token not in f.message for f in findings)
+
+
+# Round-1 review on PR #5399 (R1-1): credential-shaped `*_AUTH` values whose
+# secret sits in the 2nd/3rd word or an inner pair must stay blocked. Every
+# token is built by concatenation so this file never carries a credential shape.
+_R11_TOK = "Zq7" + "Lm2Xp9Rt4Vb8Nc1Kd6Hs3Jw5Fy0Ga" + "Ue4TiOo9Pq"
+_R11_UUID = "3f2b9c1e" + "-4d5a-4b6c-9e8f-" + "1a2b3c4d5e6f"
+_R11_B64 = "dG9rZW4xMjM0" + "NTY3ODkw"
+_R11_SHORT_B64 = "dXNlcjpwYXNz" + "=="
+_R11_HEX = "9f86d081884c7d65" + "9a2feaa0c55ad015"
+_R11_SID = "AC" + _R11_HEX[::-1]
+_R11_PW = "hunter2" + "Pass9"
+_R11_CREDENTIAL_LINES = (
+    "API" + "_AUTH" + '="Bearer ' + _R11_TOK + '"',
+    "SPLUNK" + "_AUTH" + '="Splunk ' + _R11_UUID + '"',
+    "SF" + "_AUTH" + '="OAuth ' + _R11_TOK + '"',
+    "export SERVICE" + "_AUTH" + '="Basic ' + _R11_B64 + '"',
+    "NPM" + "_AUTH" + '="' + _R11_SHORT_B64 + ' x"',
+    "NPM_CONFIG_" + "_AUTH" + '="' + _R11_SHORT_B64 + ' x"',
+    "export NPM" + "_AUTH" + "='" + _R11_B64 + " # rotated'",
+    "HDR" + "_AUTH" + '="Authorization: Bearer ' + _R11_TOK + '"',
+    "PROXY" + "_AUTH" + '="Proxy-Authorization: Basic ' + _R11_B64 + '"',
+    "AZ" + "_AUTH" + '="SharedKey acct:' + _R11_TOK + '"',
+    "REDIS" + "_AUTH" + '="default ' + _R11_PW + '"',
+    "TWILIO" + "_AUTH" + '="' + _R11_SID + " " + _R11_HEX + '"',
+    "GIT" + "_AUTH" + '="x-access-token ' + _R11_TOK + '"',
+    "FOO" + "_AUTH" + '="' + _R11_TOK + " " + _R11_TOK + '"',
+    "DB" + "_AUTH" + '="--password ' + _R11_PW + '"',
+    "FOO" + "_AUTH" + '="' + _R11_HEX + ' prod"',
+    "PG" + "_AUTH" + '="host=db user=app password=' + _R11_PW + '"',
+    "KAFKA" + "_AUTH" + '=\'PlainLoginModule required username="app" password="' + _R11_PW + "\";'",
+    "DOCKER"
+    + "_AUTH"
+    + '=\'{"auths": {"registry.example.com": {"auth": "'
+    + _R11_SHORT_B64
+    + "\"}}}'",
+    "FOO" + "_AUTHTOKEN" + '="' + _R11_B64 + ' x"',
+    "BASIC" + "_AUTH" + '="admin ' + _R11_PW + '"',
+)
+
+
+def test_r1_1_credential_shaped_auth_values_stay_blocked_in_artifacts() -> None:
+    for line in _R11_CREDENTIAL_LINES:
+        findings = check_text_for_credential_leaks("scripts/env.sh", f"{line}\n")
+        assert findings, line

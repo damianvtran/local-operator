@@ -245,11 +245,26 @@ def test_aida_goes_by_the_name_the_operator_configured() -> None:
 def test_aida_hands_off_work_a_team_should_own() -> None:
     """The manager handoff: refresh the project, spawn the manager session
     with the brief, let the manager drive it, and say the handoff out loud —
-    who owns it and when she will look again. Without these beats she sits in
-    the middle of work that a manager session should carry."""
+    the active driving session and when she will look again. Without these beats
+    she sits in the middle of work that a manager session should carry."""
     flat = " ".join(seed("aida").instructions.split())
     assert "spawn the manager session with the brief" in flat
-    assert "who owns it now" in flat
+    assert "active driving session" in flat
+    assert "who owns it now" not in flat
+
+
+def test_installed_aida_routes_team_improvement_to_the_public_hub_playbook(tmp_path) -> None:
+    from local_operator.guides import discover_guides, make_guide_resolver
+
+    registry = AgentRegistry(tmp_path)
+    _install(registry, "aida")
+    profile = resolve_profile("aida", registry=registry)
+    assert profile is not None
+    assert "guide://teams" in profile.preamble and "unsubscribed" in profile.preamble
+    resolver = make_guide_resolver({guide.name: guide for guide in discover_guides()})
+    playbook = resolver("guide://teams")
+    assert playbook and "lop teams search --json" in playbook
+    assert "lop teams sync --name <name> --dry-run --json" in playbook
 
 
 def test_aida_names_the_approval_route_a_headless_delegation_needs() -> None:
@@ -319,10 +334,9 @@ def test_aidas_seed_reaches_the_loader_whole() -> None:
 def test_aidas_seed_body_stays_within_the_desktop_app_save_cap() -> None:
     """The app refuses profile saves above 8,000 characters, so its bound is
     stricter than the runtime constant (``MAX_INSTRUCTIONS_CHARS`` is 10,000).
-    The body measures 7,969 through the loader (7,970 in the file, which keeps
-    a trailing newline), so the next addition would pass every other gate and
-    still fail to save in the app. The harness has no 8,000 rule of its own,
-    so the policy lives here as a test rather than in library code."""
+    A longer body could pass the runtime gate but still fail to save in the
+    app. The harness has no 8,000 rule of its own, so the policy lives here
+    as a test rather than in library code."""
     text = (SEEDS_DIR / "aida.md").read_text(encoding="utf-8")
     _meta, body = _split_frontmatter(text)
     assert len(body) <= 8_000, (

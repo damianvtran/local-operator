@@ -59,8 +59,11 @@ def test_shipped_wire_namespaces_exist() -> None:
         # Agent badges are now fully audited in every supported locale; pin
         # this single admitted namespace without admitting future wire slices.
         "wire.agent_badges",
+        # Exact credential deletion consent carried by every supported locale.
+        "wire.credential_delete",
         "wire.errors",
         "wire.errors.agents",
+        "wire.errors.approval",
         "wire.errors.auth",
         "wire.errors.desktop",
         # Receipt-bound skill adoption owns its preview/consent vocabulary.
@@ -118,6 +121,10 @@ def test_shipped_wire_namespaces_exist() -> None:
         "wire.session_status",
         "wire.language_receipts",
         "wire.voice_availability",
+        # Radient Voice Lock Stage A speaker-isolated dictation settings section
+        # (`stt.voice_lock.*`): dedicated child namespace so `wire.settings`
+        # stays byte-identical.
+        "wire.voice_lock",
         "wire.harness_import_detail",
         "wire.wakes_supervisor",
         "wire.settings",
@@ -282,6 +289,8 @@ def test_shipped_wire_namespaces_exist() -> None:
     assert catalogues.load_catalogue("en", "wire.aida_cadence") != {}
     # Populated, never a stub, so it is NOT in _PENDING_EXTRACTION.
     assert catalogues.load_catalogue("en", "wire.console") != {}
+    assert catalogues.load_catalogue("en", "wire.credential_delete") != {}
+    assert catalogues.load_catalogue("en", "wire.errors.approval") != {}
     assert "tui.welcome" in catalogues.namespaces("en")
     assert catalogues.load_catalogue("en", "tui.welcome") != {}
 
@@ -289,6 +298,8 @@ def test_shipped_wire_namespaces_exist() -> None:
 @pytest.mark.parametrize(
     "target_namespace",
     [
+        "wire.credential_delete",
+        "wire.errors.approval",
         "wire.errors.files",
         "wire.errors.sdk_spec",
         "wire.settings.account_policy",

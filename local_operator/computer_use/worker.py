@@ -44,16 +44,25 @@ from local_operator.computer_use.backend import (
 )
 from local_operator.computer_use.policy import (
     ComputerPolicyStore,
+    PolicyError,
     is_hard_denied_app,
     normalize_app_id,
+    validate_app_id,
 )
-from local_operator.computer_use.protocol import ErrorCode, LeaseMode, Target
+from local_operator.computer_use.protocol import (
+    CursorScope,
+    ErrorCode,
+    FrameGeometry,
+    LeaseMode,
+    Target,
+)
 from local_operator.computer_use.trajectory import (
     TrajectoryQueryResult,
     TrajectoryStore,
 )
 
 if TYPE_CHECKING:
+    from local_operator.computer_use.system1 import System1VisualAdapter
     from local_operator.harness.types import AgentTool
     from local_operator.session.session import Session
 
@@ -79,6 +88,7 @@ WORKER_ALLOWED_COMPUTER_OPS: frozenset[str] = frozenset(
         "status",
         "apps",
         "observe",
+        "ground",
         "act",
         "batch",
         "lease_acquire",
@@ -94,27 +104,38 @@ COMPUTER_WORKER_SYSTEM_INSTRUCTIONS = """\
 You are a fast, disciplined Local Operator Computer Use worker executing one \
 bounded desktop task.
 
-Speed & Efficiency Rules:
-1. Accessibility-first (Tier 0): Start with `computer(op="observe", mode="ax")` \
-and use `mode="ax_diff"` with `base_observation_id` on subsequent steps. Use \
-semantic `ax_action` (`press`, `set_value`, `focus`) whenever the target node \
-supports it — zero cursor travel, zero screenshot overhead.
-2. Batch sequential safe actions: When filling multiple fields or performing \
-known key/click sequences from one observation, dispatch them together with \
-`computer(op="batch", actions=[...])` instead of burning extra model turns.
-3. Single-frame screenshots only when needed (Tier 1): Request \
+Fast Hybrid Speed & Efficiency Rules:
+1. Tier-0 Accessibility first: Start with `computer(op="observe", mode="ax")` \
+and use `mode="ax_diff"` with `base_observation_id` on subsequent steps for \
+zero-Screen-Recording native controls. Use `op="apps", operation="list"` \
+to find the exact window_id first if missing. Prefer `ax_action` on known refs.
+2. System 1 Visual Grounding (`op="ground"`): When a target is visual-only \
+(canvas, icon, custom widget, or web widget missing AX) or ambiguous, call \
+`computer(op="ground", target_description=...)` to get calibrated System 1 \
+coordinates in a single pass (reusing cached frames or capturing a single \
+Tier-1 window screenshot automatically). If `found` is false, re-observe \
+instead of guessing coordinates.
+3. Batch deterministic, same-window steps with `computer(op="batch", actions=[...])`. \
+Clicks, typing, keys and focus require an assigned foreground input lease.
+4. Single-frame screenshots only when needed (Tier 1): Request \
 `mode="window_screenshot"` ONLY when AX nodes are missing, ambiguous, canvas/\
 visual-only, or to verify final visual state. Never request persistent capture \
 streams unless explicitly instructed.
-4. Event-driven waits: Prefer `wait_until` (`ax_change`, `window_title`, \
+5. Event-driven waits: Prefer `wait_until` (`ax_change`, `window_title`, \
 `element_present`) over blind fixed `wait` sleeps.
-5. Lease discipline: Acquire an `input` lease before mutating actions and \
-always call `computer(op="lease_release")` as soon as your task finishes or \
-cannot proceed.
+6. Acquire the assigned lease with `op="lease_acquire", app_id=..., window_id=...` \
+before mutating. Release with `op="lease_release"` before changing apps and \
+when done or blocked. Background: AX press/set_value and waits ONLY. No focus, \
+launch, raising, global captures or input fallback. The app itself may open UI. \
+If unsupported, stop and report it. Never replace a revoked lease on your own.
 
 Safety & Steering Rules:
+- Web tasks belong to `browser`; never work around a browser or site denial.
+- Keep the assigned app-only or cross-app cursor scope. On supported hosts a \
+click-through agent cursor shows your public `i` label. \
+Describe the goal briefly, never typed text, credentials, window titles or reasoning.
 - Never attempt to automate security dialogs, password fields, Keychain, TCC, \
-UAC, polkit, or Local Operator Computer's own controls.
+UAC, polkit, credential managers, or Local Operator Computer's own controls.
 - If a tool call reports `user_interrupted`, `paused`, or a new steering \
 generation, immediately stop your old plan, respect the new instruction, and \
 re-observe before acting.
@@ -171,6 +192,17 @@ def find_live_worker(
     return None
 
 
+@dataclass(frozen=True)
+class ComputerLease:
+    """Keep authority and presentation tied to the same verified lease lifetime."""
+
+    lease_id: str
+    mode: LeaseMode
+    target: Target
+    cursor_scope: CursorScope
+    turn_id: str | None
+
+
 @dataclass
 class ComputerUseWorkerRecord:
     """Mutable runtime state for one background ComputerUseWorker."""
@@ -187,8 +219,10 @@ class ComputerUseWorkerRecord:
     observed_generation: int = 0
     latest_instruction: str | None = None
     job_id: str | None = None
-    lease_id: str | None = None
-    lease_mode: LeaseMode | None = None
+    # The parent assignment survives pause/release, unlike the active lease.
+    required_mode: LeaseMode | None = None
+    cursor_scope: CursorScope = "app"
+    lease: ComputerLease | None = None
     step_count: int = 0
     last_error: str | None = None
     final_summary: str | None = None
@@ -201,7 +235,22 @@ class ComputerUseWorkerRecord:
     _lease_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
     def __post_init__(self) -> None:
+        if self.target is not None and self.app_ids is None:
+            self.app_ids = (normalize_app_id(self.target.app_id),)
+        if self.required_mode is None:
+            single_app = self.app_ids is not None and len(set(self.app_ids)) == 1
+            self.required_mode = "background" if single_app else "input"
+        if self.required_mode == "background":
+            self.cursor_scope = "app"
         self._pause_event.set()
+
+    @property
+    def lease_id(self) -> str | None:
+        return self.lease.lease_id if self.lease else None
+
+    @property
+    def lease_mode(self) -> LeaseMode | None:
+        return self.lease.mode if self.lease else None
 
     def is_terminal(self) -> bool:
         return self.state in TERMINAL_WORKER_STATES
@@ -224,6 +273,8 @@ class ComputerUseWorkerRecord:
             "max_steps": self.max_steps,
             "lease_id": self.lease_id,
             "lease_mode": self.lease_mode,
+            "required_mode": self.required_mode,
+            "cursor_scope": self.cursor_scope,
             "latest_instruction": self.latest_instruction,
             "last_error": self.last_error,
             "final_summary": self.final_summary,
@@ -232,6 +283,23 @@ class ComputerUseWorkerRecord:
             "ended_at": self.ended_at,
             "trajectory_path": str(self.trajectory.path),
         }
+
+
+@dataclass(frozen=True)
+class CachedFrame:
+    """In-memory raw screenshot frame cache entry for fast ``op="ground"`` reuse.
+
+    Raw bytes stay strictly in process memory (bounded to 8 recent frames) and
+    are NEVER serialized into tool text, details, or JSONL trajectory files.
+    """
+
+    observation_id: str
+    frame_id: str
+    image_bytes: bytes
+    mime_type: str
+    geometry: FrameGeometry
+    app_id: str | None = None
+    window_id: str | None = None
 
 
 WorkerRunnerFactory = Callable[
@@ -253,6 +321,8 @@ class ComputerUseWorkerController:
         client: ComputerHostClient | None = None,
         policy_store: ComputerPolicyStore | None = None,
         runner_factory: WorkerRunnerFactory | None = None,
+        system1_adapter: "System1VisualAdapter | None" = None,
+        direct_trajectory: TrajectoryStore | None = None,
     ) -> None:
         self.session_id = session_id
         self._config_dir = config_dir
@@ -263,12 +333,17 @@ class ComputerUseWorkerController:
         self._client = client or ComputerHostClient(config_dir)
         self._policy_store = policy_store or ComputerPolicyStore(config_dir)
         self._runner_factory = runner_factory
+        self._system1_adapter = system1_adapter
+        self._owns_system1_adapter = system1_adapter is None
+        self._direct_trajectory = direct_trajectory
         self._workers: dict[str, ComputerUseWorkerRecord] = {}
         #: Direct (non-worker) lease held by the parent session in the current turn.
-        self._direct_lease_id: str | None = None
-        self._direct_lease_turn_id: str | None = None
+        self.direct_lease: ComputerLease | None = None
+        self.direct_interrupted = False
         #: Recent observation cache for coordinate/ref validation (`observation_id -> dict`).
         self._recent_observations: dict[str, dict[str, Any]] = {}
+        #: Bounded in-memory frame cache for ``op="ground"`` (`observation_id -> CachedFrame`).
+        self._recent_frames: dict[str, CachedFrame] = {}
         self._lock = asyncio.Lock()
         register_live_controller(self)
 
@@ -279,6 +354,28 @@ class ComputerUseWorkerController:
     @property
     def policy_store(self) -> ComputerPolicyStore:
         return self._policy_store
+
+    @property
+    def system1_adapter(self) -> "System1VisualAdapter":
+        if self._system1_adapter is None:
+            from local_operator.computer_use.system1 import System1VisualAdapter
+
+            self._system1_adapter = System1VisualAdapter(
+                config_dir=self._config_dir,
+                session_id=self.session_id,
+            )
+            self._owns_system1_adapter = True
+        return self._system1_adapter
+
+    @property
+    def direct_trajectory(self) -> TrajectoryStore:
+        if self._direct_trajectory is None:
+            self._direct_trajectory = TrajectoryStore(
+                self._effective_session_dir(),
+                "direct",
+                self.session_id or "session",
+            )
+        return self._direct_trajectory
 
     def _parent_session(self) -> "Session | None":
         return self._parent_session_ref() if self._parent_session_ref is not None else None
@@ -297,13 +394,9 @@ class ComputerUseWorkerController:
         fallback.mkdir(parents=True, exist_ok=True)
         return fallback
 
-    def record_direct_lease(self, lease_id: str | None, *, turn_id: str | None = None) -> None:
-        self._direct_lease_id = lease_id
-        self._direct_lease_turn_id = turn_id if lease_id is not None else None
-
     @property
     def direct_lease_id(self) -> str | None:
-        return self._direct_lease_id
+        return self.direct_lease.lease_id if self.direct_lease else None
 
     def remember_observation(self, obs_data: Mapping[str, Any]) -> None:
         obs_id = obs_data.get("observation_id")
@@ -317,6 +410,64 @@ class ComputerUseWorkerController:
 
     def get_cached_observation(self, observation_id: str) -> dict[str, Any] | None:
         return self._recent_observations.get(observation_id)
+
+    def get_cached_window_titles(self, *, app_id: str) -> set[str]:
+        """Display vetoes only, never evidence of the current window for policy or RPCs."""
+        # A diff can omit the title, and focus can omit or change the window ID.
+        # Check every recent title for this app, including unscoped observations
+        # that can't safely be attributed to a different app.
+        app = normalize_app_id(app_id)
+        titles: set[str] = set()
+        for observation in self._recent_observations.values():
+            title = observation.get("window_title")
+            if not isinstance(title, str) or not title:
+                continue
+            target = observation.get("target")
+            observed_app = target.get("app_id") if isinstance(target, Mapping) else None
+            if not isinstance(observed_app, str) or normalize_app_id(observed_app) == app:
+                titles.add(title)
+        return titles
+
+    def remember_frame(
+        self,
+        *,
+        observation_id: str,
+        frame_id: str,
+        image_bytes: bytes,
+        mime_type: str,
+        geometry: FrameGeometry,
+        app_id: str | None = None,
+        window_id: str | None = None,
+    ) -> None:
+        """Cache raw screenshot bytes in memory (bounded to 8 entries) for ``op='ground'``."""
+        if not observation_id or not image_bytes:
+            return
+        self._recent_frames.pop(observation_id, None)
+        self._recent_frames[observation_id] = CachedFrame(
+            observation_id=observation_id,
+            frame_id=frame_id,
+            image_bytes=image_bytes,
+            mime_type=mime_type,
+            geometry=geometry,
+            app_id=app_id,
+            window_id=window_id,
+        )
+        while len(self._recent_frames) > 8:
+            oldest = next(iter(self._recent_frames))
+            self._recent_frames.pop(oldest, None)
+
+    def get_cached_frame(self, observation_id: str) -> CachedFrame | None:
+        return self._recent_frames.get(observation_id)
+
+    def get_latest_cached_frame(self, *, app_id: str | None = None) -> CachedFrame | None:
+        """Return the most recent cached screenshot frame (optionally filtered by ``app_id``)."""
+        norm_filter = normalize_app_id(app_id) if app_id else None
+        for cached in reversed(list(self._recent_frames.values())):
+            if norm_filter is None:
+                return cached
+            if cached.app_id and normalize_app_id(cached.app_id) == norm_filter:
+                return cached
+        return None
 
     def get_record(self, worker_id: str) -> ComputerUseWorkerRecord | None:
         return self._workers.get(worker_id)
@@ -407,6 +558,8 @@ class ComputerUseWorkerController:
         goal: str,
         target: Target | None = None,
         app_ids: Sequence[str] | None = None,
+        lease_mode: LeaseMode | None = None,
+        cursor_scope: CursorScope = "app",
         max_steps: int = DEFAULT_WORKER_MAX_STEPS,
     ) -> ComputerUseWorkerRecord:
         """Start a fast, steerable background ComputerUseWorker."""
@@ -415,18 +568,23 @@ class ComputerUseWorkerController:
             raise ValueError("worker goal must be non-empty")
         bounded_steps = max(1, min(int(max_steps), MAX_WORKER_MAX_STEPS))
 
-        # Validate hard deny-list up front (fail fast before spawning a child).
+        # Validate app_ids & hard deny-list up front (fail fast before spawning a child).
         normalized_apps: tuple[str, ...] | None = None
         if app_ids is not None:
-            cleaned = tuple(normalize_app_id(item) for item in app_ids if str(item).strip())
-            if not cleaned:
-                raise ValueError("app_ids, when provided, must contain at least one app_id")
-            for app_id in cleaned:
-                if is_hard_denied_app(app_id):
+            validated: list[str] = []
+            for item in app_ids:
+                try:
+                    norm_item = validate_app_id(item)
+                except PolicyError as exc:
+                    raise ValueError(exc.message) from exc
+                if is_hard_denied_app(norm_item):
                     raise ValueError(
-                        f"app_id {app_id!r} is on the non-overridable security deny-list"
+                        f"app_id {norm_item!r} is on the non-overridable security deny-list"
                     )
-            normalized_apps = cleaned
+                validated.append(norm_item)
+            if not validated:
+                raise ValueError("app_ids, when provided, must contain at least one app_id")
+            normalized_apps = tuple(dict.fromkeys(validated))
         if target is not None:
             if is_hard_denied_app(target.app_id):
                 raise ValueError(
@@ -453,9 +611,12 @@ class ComputerUseWorkerController:
             trajectory=trajectory,
             target=target,
             app_ids=normalized_apps,
+            required_mode=lease_mode,
+            cursor_scope=cursor_scope,
             max_steps=bounded_steps,
             state="starting",
         )
+        normalized_apps = record.app_ids
         self._workers[worker_id] = record
         trajectory.append(
             "worker_start",
@@ -535,8 +696,10 @@ class ComputerUseWorkerController:
             if ErrorCode.USER_INTERRUPTED.value in combined:
                 record.state = "interrupted"
                 record.last_error = "user_interrupted"
-            elif "not approved for computer use" in combined or "policy_denied" in combined:
+            elif ErrorCode.PERMISSION_DENIED.value in combined:
                 record.state = "waiting_approval"
+                record.last_error = "permission_denied"
+            elif ErrorCode.POLICY_DENIED.value in combined:
                 record.last_error = "policy_denied"
 
         # Use an empty ceiling plus `host_tools=(worker_tool,)` so the child
@@ -561,6 +724,10 @@ class ComputerUseWorkerController:
             prompt_lines.append(f"Primary target: {target_desc}")
         if normalized_apps is not None:
             prompt_lines.append(f"Narrowed app scope: {', '.join(normalized_apps)}")
+        prompt_lines.append(
+            f"Required lease_mode={record.required_mode}; cursor_scope={record.cursor_scope}. "
+            "These settings are inherited. Do not override them."
+        )
         prompt_lines.append(f"Step budget: {bounded_steps} steps.")
 
         job_id = run_subagent(
@@ -701,8 +868,7 @@ class ComputerUseWorkerController:
         # /lease release RPC is still in flight on another coroutine.
         async with record._lease_lock:
             lease_id = record.lease_id
-            record.lease_id = None
-            record.lease_mode = None
+            record.lease = None
             if lease_id is None:
                 return
             try:
@@ -865,12 +1031,11 @@ class ComputerUseWorkerController:
         cancel_workers: bool = False,
     ) -> None:
         """Attention-turn teardown hook: release direct leases and optionally cancel workers."""
-        lease_id = self._direct_lease_id
-        if lease_id is not None and (
-            turn_id is None or self._direct_lease_turn_id in (None, turn_id)
-        ):
-            self._direct_lease_id = None
-            self._direct_lease_turn_id = None
+        lease = self.direct_lease
+        self.direct_interrupted = False
+        if lease is not None and (turn_id is None or lease.turn_id in (None, turn_id)):
+            lease_id = lease.lease_id
+            self.direct_lease = None
             try:
                 await self._client.lease_release(
                     lease_id=lease_id,
@@ -912,6 +1077,11 @@ class ComputerUseWorkerController:
                 await self._client.aclose()
             except Exception:  # noqa: BLE001
                 logger.debug("computer client pool close failed", exc_info=True)
+            if self._system1_adapter is not None and self._owns_system1_adapter:
+                try:
+                    await self._system1_adapter.aclose()
+                except Exception:  # noqa: BLE001
+                    logger.debug("system1 adapter close failed", exc_info=True)
             unregister_live_controller(self)
 
 
@@ -921,6 +1091,7 @@ __all__ = [
     "MAX_WORKER_MAX_STEPS",
     "TERMINAL_WORKER_STATES",
     "WORKER_ALLOWED_COMPUTER_OPS",
+    "CachedFrame",
     "ComputerUseWorkerController",
     "ComputerUseWorkerRecord",
     "SteerCommand",

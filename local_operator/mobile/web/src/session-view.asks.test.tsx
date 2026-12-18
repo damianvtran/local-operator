@@ -16,8 +16,8 @@
 //    This is the leak the design's routing rule exists to prevent — the blocked
 //    path's composer swallow is exactly the behaviour being replaced.
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { askOpenPolicy } from "./lib/ask-open-policy";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { requestAskOpen } from "./lib/ask-open-request";
 import { SessionScreen } from "./screens/session-view";
 import type { PendingAsk, PendingRequest, SessionProjection } from "./types";
 
@@ -120,26 +120,11 @@ function projection(patch: Partial<SessionProjection> = {}): SessionProjection {
 	} satisfies SessionProjection;
 }
 
-/* THE OPEN-BY-DEFAULT POLICY IS OFF FOR THIS FILE, deliberately. Every cell here is
-   about the DOOR — the dock and the header entry, which a user presses — and each one
-   mounts a conversation that already has an ask waiting, which is precisely the state
-   the policy now answers by opening the sheet on its own. An open sheet makes the rest
-   of the screen `inert`/`aria-hidden`, so these cells could no longer find the controls
-   they exist to press, and they would be asserting the policy's behaviour by accident.
-   That behaviour is pinned where it belongs, in `session-view.asks-open.test.tsx`, which
-   runs the same real screen with the policy ON; this file keeps testing the door. */
-beforeEach(() => {
-	askOpenPolicy.reset();
-	askOpenPolicy.setEnabled(false);
-});
-
 afterEach(() => {
 	cleanup();
 	localStorage.clear();
 	vi.clearAllMocks();
 	slot = { projection: null, connected: true };
-	askOpenPolicy.setEnabled(true);
-	askOpenPolicy.reset();
 });
 
 describe("SessionScreen and queued asks", () => {
@@ -198,6 +183,24 @@ describe("SessionScreen and queued asks", () => {
 			"s1",
 			expect.objectContaining({ op: "prompt", text: "an ordinary message" }),
 		);
+	});
+
+	it("NEVER opens the sheet by itself on entry, with one ask or two (operator ruling 2026-12-17)", () => {
+		slot = { projection: projection({ asks: [ask(), ask({ ask_id: "a-9a2c" })], asks_open: 2 }), connected: true };
+		render(<SessionScreen sessionId="s1" />);
+		expect(screen.getByTestId("ask-dock").getAttribute("data-ask-count")).toBe("2");
+		expect(screen.queryByRole("dialog")).toBeNull();
+	});
+
+	it("opens the sheet on the banner's request, once, for this conversation only", async () => {
+		slot = { projection: projection({ asks: [ask()], asks_open: 1 }), connected: true };
+		requestAskOpen("s1", "a1");
+		render(<SessionScreen sessionId="s1" />);
+		await waitFor(() => expect(screen.getByRole("dialog")).toBeTruthy());
+		cleanup();
+		requestAskOpen("s-other", "a1");
+		render(<SessionScreen sessionId="s1" />);
+		expect(screen.queryByRole("dialog")).toBeNull();
 	});
 
 	it("opens the answer surface from the dock, the screen's only ask door", async () => {

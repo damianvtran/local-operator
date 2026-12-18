@@ -1093,6 +1093,14 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             await unbind_hub_pool()
         except Exception:  # noqa: BLE001 — teardown of a socket pool must never be the failure
             logger.debug("hub http pool close failed at shutdown", exc_info=True)
+        # Close the shared Radient STT keep-alive transport alongside the hub
+        # pool so no pooled TCP/TLS socket outlives daemon shutdown. Never raises.
+        try:
+            from local_operator.stt.cascade import close_radient_stt_transport
+
+            close_radient_stt_transport()
+        except Exception:  # noqa: BLE001 — teardown of a socket pool must never be the failure
+            logger.debug("radient stt http pool close failed at shutdown", exc_info=True)
         # The org-hub gate refresh writes under the config root too (see where
         # it starts); wait for it before the indexer and before the lifespan
         # returns. Bounded, because its memberships read is a network call:
@@ -1335,6 +1343,7 @@ _LEGACY_GATED_PREFIXES = (
     "/v1/schedules",
     "/v1/sse/jobs",
     "/v1/sse/messages",
+    "/v1/stt/voice-profiles",
     "/v1/teams",
 )
 
@@ -1942,7 +1951,11 @@ app.include_router(notification_sounds.router)
 # `/utterance` and `/text` children. Literal paths that no template above
 # declares, so declaration order cannot make one swallow them.
 app.include_router(desktop_voice.router)
-# Native Computer Use companion status, signed per-app approvals, and live worker peering.
+# Voice Lock Stage B's `WS /v1/desktop/voice/live`: its own router because the
+# voice router's `require_desktop` dependency cannot bind a WebSocket; the route
+# applies the same Host/Origin/bearer rules itself before accepting.
+app.include_router(desktop_voice.live_router)
+# Native Computer Use companion status, app block list, and live worker peering.
 app.include_router(desktop_computer.router)
 
 # Install the loop-local work fence before lifespan publishes its reload

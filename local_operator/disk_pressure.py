@@ -160,6 +160,7 @@ from typing import Any, Callable, Iterable, Mapping
 # scrubbed, system config and prompts disabled, ``GIT_OPTIONAL_LOCKS=0`` so an
 # inspection never refreshes the index it is judging). A second environment
 # recipe beside it would be a way for the two to drift.
+from local_operator.scratchpad import stat_allocated_bytes
 from local_operator.session.delegated_retention import _git
 
 # --------------------------------------------------------------------------
@@ -675,7 +676,7 @@ def walk_allocated(
                 if len(result.pruned) < 5:
                     result.pruned.append(entry.path)
                 continue
-            result.allocated_bytes += st.st_blocks * 512
+            result.allocated_bytes += stat_allocated_bytes(st)
             if st.st_mtime_ns > result.newest_mtime_ns:
                 result.newest_mtime_ns = st.st_mtime_ns
             if cutoff_ns is not None and st.st_mtime_ns >= cutoff_ns:

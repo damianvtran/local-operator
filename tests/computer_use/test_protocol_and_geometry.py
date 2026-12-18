@@ -214,3 +214,16 @@ def test_validate_action_for_observation_checks_bounds_and_refs() -> None:
     assert isinstance(drag, DragAction)
     with pytest.raises(ValidationError):
         ScrollAction(observation_id="obs-1", frame_id="f1", x=10, y=10, delta_x=0, delta_y=0)
+
+    # BLOCKER-1: Target rejects control chars, NUL bytes, invisible format chars, and blank IDs
+    for bad_app_id in (
+        "com.apple.securityagent\x00",
+        "com.example.Notes\n",
+        "com.example.Notes\r",
+        "com.example.Notes\x1f",
+        "com.example.Notes\x7f",
+        "com.example.Notes\u200b",
+        "   ",
+    ):
+        with pytest.raises(ValidationError):
+            Target(app_id=bad_app_id)

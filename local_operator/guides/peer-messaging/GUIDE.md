@@ -100,9 +100,12 @@ rather than matched. Those words name a delegation (`task(agent='<role>')`) or a
 once landed on a session whose *title* simply contained "manager". The refusal
 names the teams that define the role and asks for a `pid`/`session`.
 
-Before a manager hands off work, verify the owner's actual job/session state:
-a queued delivery receipt is not a running worker. Resume a COMPLETED owner's
-existing history explicitly; do not spawn a duplicate actor or wait on an unknown job.
+Before a manager hands off work, verify the target session's actual job/session
+state: a queued delivery receipt is not a running worker. Resume a COMPLETED
+session's existing history explicitly; do not spawn a duplicate actor or wait
+on an unknown job. Use `send` to collaborate with active peer sessions on
+overlapping work — never to seek permission to do your own work or hunt for
+feature owners.
 
 Don't send a message that is only an acknowledgement or a status with no ask;
 say 'reply needed' if you need one — the receiver may stay silent (`no_reply`).

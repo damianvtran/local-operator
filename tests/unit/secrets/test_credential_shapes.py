@@ -1085,7 +1085,16 @@ def test_every_guard_rendered_shape_masks_its_credential_and_keeps_the_rest() ->
         "credential-query-param",
         # Guarded since PR #3789 (R4): kubectl, not the client, owns ``-p`` there.
         "client-inline-password",
+        # Guarded so benign program auth lookups stay readable across all scanners.
+        "npmrc-auth-token",
     }
+    npm_value = "SyntheticNpm" + "Token7X9q2"
+    npm_masked, npm_hits = scrub_shapes_with_hits(f"//registry.example.org/:_authToken={npm_value}")
+    assert npm_masked == f"//registry.example.org/:_authToken={REDACTION_MARKER}"
+    assert npm_value not in npm_masked
+    assert "npmrc-auth-token" in {hit.label for hit in npm_hits}
+    bare_npm = scrub_shapes(f"_auth={npm_value}")
+    assert bare_npm == f"_auth={REDACTION_MARKER}"
     client_value = "Guarded" + "Inline" + "Pw7X9q"
     assert scrub_shapes(f"mysql -h db -u app -p{client_value} appdb") == (
         f"mysql -h db -u app -p{REDACTION_MARKER} appdb"
@@ -6865,7 +6874,28 @@ _CORPUS_GRADING_DIGEST = "f1707c1f7bc4b8448998f19e32988b55fdbbb313f76f9ff7ae46de
 #:     ``POSITIVE_CASES`` moves 313 -> 323 and ``NEGATIVE_CASES`` 214 -> 220. The six
 #:     negatives are MASKED under ``origin/main``'s module and released under this one; the
 #:     ``=value`` positive is masked under BOTH.
-_CORPUS_GRADING_DIGEST = "c878ef5cc134d864afeda25990359d0af5e0d4ebb78a75d990a361f34146dcb3"
+#:
+#: MOVED ONCE MORE on 2026-12-16 by the trailing-slash vendor-path and shared
+#: ``npmrc-auth-token`` program auth-lookup guard fixes:
+#:
+#: 15. **The MODULE change moved NOTHING in the pre-existing corpus, measured before the
+#:     corpus grew.** All 543 pre-existing rows (323 positives, 220 negatives) were graded
+#:     field for field (masked text, label, value, window, ``complete``, ``exposed``) under
+#:     ``origin/main``'s ``redaction_shapes.py`` and this module: **zero moved** — the
+#:     543-row corpus reproduces ``c878ef5c…``
+#:     (``c878ef5cc134d864afeda25990359d0af5e0d4ebb78a75d990a361f34146dcb3``)
+#:     byte for byte under both modules.
+#:
+#: 16. **The corpus change is FIFTEEN specification rows:** TWELVE positives (seven
+#:     trailing-slash vendor-token controls — uppercase, digit, base64 ``+``, doubled ``//``,
+#:     trailing ``/=value``, and 16-char unbroken lowercase — plus five ``npmrc-auth-token``
+#:     controls: literal fallback, hex lookup key, short vendor-prefixed lookup key, bare
+#:     ``_auth`` and registry-scoped ``_authToken`` with call-like values) and THREE
+#:     negatives (two all-lowercase separator-joined trailing-slash paths and one benign
+#:     single-key program auth lookup with ``or {},``). ``POSITIVE_CASES`` moves 323 -> 335
+#:     and ``NEGATIVE_CASES`` moves 220 -> 223. All three new negatives were MASKED under
+#:     ``origin/main`` and are released here; all twelve new positives stay masked under BOTH.
+_CORPUS_GRADING_DIGEST = "615dde6b90d16c29642b809efecd696f9c87b30a4995ac475183f098bb9573b5"
 
 
 def test_the_corpus_masks_and_grades_byte_for_byte_as_it_always_has() -> None:
@@ -9047,3 +9077,117 @@ def test_the_new_secret_task_advisories_steer(command: str, label: str) -> None:
 )
 def test_the_new_advisories_stay_quiet_on_the_safe_forms(command: str) -> None:
     assert credential_dump_notice(command) is None, command
+
+
+def test_program_auth_lookup_guard_handles_multiline_lf_and_crlf() -> None:
+    """Shared ``npmrc-auth-token`` guard stops at line ends (LF/CRLF) without crossing lines."""
+    auth_call = "vault_" + "auth=" + "cfg." + 'get_object("vaultAuth")'
+    auth_lookup = auth_call + " or {},"
+    fake_hex = "a1b2c3d4e5f6" * 2
+
+    for text in (
+        f'configure(\n    {auth_lookup}\n    mode="strict",\n)\n',
+        f'configure(\r\n    {auth_lookup}\r\n    mode="strict",\r\n)\r\n',
+    ):
+        masked, hits = scrub_shapes_with_hits(text)
+        assert masked == text and not hits
+
+    # Multiline literal fallback and same-line trailing secret still mask.
+    for risky in (
+        f'configure(\n    {auth_call} or "{fake_hex}",\n)\n',
+        f'configure(\r\n    {auth_call} or "{fake_hex}",\r\n)\r\n',
+        f'{auth_lookup} other_{"auth"}="{fake_hex}"',
+        f'{auth_lookup}\n_{"auth"}={fake_hex}\n',
+    ):
+        masked, hits = scrub_shapes_with_hits(risky)
+        assert masked != risky and any(h.label == "npmrc-auth-token" for h in hits), risky
+
+
+def test_npmrc_guard_releases_quoted_multiword_auth_values() -> None:
+    """Field case 2026-12-17: a quoted, multi-word ``*_AUTH`` filter is prose, not npm auth."""
+    dq, sq = '"', "'"
+    field_filter = (
+        "resource.type="
+        + dq
+        + "service_account"
+        + dq
+        + " AND protoPayload.methodName="
+        + dq
+        + "GenerateAccessToken"
+        + dq
+        + " AND protoPayload.authenticationInfo.principalEmail="
+        + dq
+        + "sa@proj.iam.gserviceaccount.com"
+        + dq
+    )
+    field = "GAT" + "_AUTH=" + sq + field_filter + sq
+    for text in (field, f"Run:\n\n    {field}\n", f"{field}\r\nnext line\r\n"):
+        masked, hits = scrub_shapes_with_hits(text)
+        assert masked == text and not hits, text
+
+    b64 = "dG9rZW4xMjM0" + "NTY3ODkw"
+    npm_token = "npm" + "_" + "A1b2C3d4E5f6G7h8I9j0" + "K1l2M3n4O5p6Q7r8"
+    for risky in (
+        "FOO" + "_AUTH=" + sq + b64 + sq,
+        "FOO" + "_AUTH=" + dq + "dG9rZW4xMjM0 NTY3ODkw",
+        "FOO" + "_AUTH=" + sq + "dG9rZW4xMjM0\nNTY3ODkw" + sq,
+        "_auth" + "=" + sq + "dG9rZW4xMjM0 NTY3ODkw" + sq,
+        "//registry.npmjs.org/:" + "_authToken=" + sq + "dG9rZW4xMjM0 NTY3ODkw" + sq,
+        "FOO" + "_AUTH=" + sq + npm_token + " x" + sq,
+        "PROXY" + "_AUTH=" + dq + "Bearer " + "abcDEF123456ghiJKL789" + dq,
+    ):
+        masked, hits = scrub_shapes_with_hits(risky)
+        assert masked != risky and any(h.label == "npmrc-auth-token" for h in hits), risky
+
+
+# Round-1 review on PR #5399 (R1-1): credential-shaped `*_AUTH` values whose
+# secret sits in the 2nd/3rd word or an inner pair must stay blocked. Every
+# token is built by concatenation so this file never carries a credential shape.
+_R11_TOK = "Zq7" + "Lm2Xp9Rt4Vb8Nc1Kd6Hs3Jw5Fy0Ga" + "Ue4TiOo9Pq"
+_R11_UUID = "3f2b9c1e" + "-4d5a-4b6c-9e8f-" + "1a2b3c4d5e6f"
+_R11_B64 = "dG9rZW4xMjM0" + "NTY3ODkw"
+_R11_SHORT_B64 = "dXNlcjpwYXNz" + "=="
+_R11_HEX = "9f86d081884c7d65" + "9a2feaa0c55ad015"
+_R11_SID = "AC" + _R11_HEX[::-1]
+_R11_PW = "hunter2" + "Pass9"
+_R11_CREDENTIAL_LINES = (
+    "API" + "_AUTH" + '="Bearer ' + _R11_TOK + '"',
+    "SPLUNK" + "_AUTH" + '="Splunk ' + _R11_UUID + '"',
+    "SF" + "_AUTH" + '="OAuth ' + _R11_TOK + '"',
+    "export SERVICE" + "_AUTH" + '="Basic ' + _R11_B64 + '"',
+    "NPM" + "_AUTH" + '="' + _R11_SHORT_B64 + ' x"',
+    "NPM_CONFIG_" + "_AUTH" + '="' + _R11_SHORT_B64 + ' x"',
+    "export NPM" + "_AUTH" + "='" + _R11_B64 + " # rotated'",
+    "HDR" + "_AUTH" + '="Authorization: Bearer ' + _R11_TOK + '"',
+    "PROXY" + "_AUTH" + '="Proxy-Authorization: Basic ' + _R11_B64 + '"',
+    "AZ" + "_AUTH" + '="SharedKey acct:' + _R11_TOK + '"',
+    "REDIS" + "_AUTH" + '="default ' + _R11_PW + '"',
+    "TWILIO" + "_AUTH" + '="' + _R11_SID + " " + _R11_HEX + '"',
+    "GIT" + "_AUTH" + '="x-access-token ' + _R11_TOK + '"',
+    "FOO" + "_AUTH" + '="' + _R11_TOK + " " + _R11_TOK + '"',
+    "DB" + "_AUTH" + '="--password ' + _R11_PW + '"',
+    "FOO" + "_AUTH" + '="' + _R11_HEX + ' prod"',
+    "PG" + "_AUTH" + '="host=db user=app password=' + _R11_PW + '"',
+    "KAFKA" + "_AUTH" + '=\'PlainLoginModule required username="app" password="' + _R11_PW + "\";'",
+    "DOCKER"
+    + "_AUTH"
+    + '=\'{"auths": {"registry.example.com": {"auth": "'
+    + _R11_SHORT_B64
+    + "\"}}}'",
+    "FOO" + "_AUTHTOKEN" + '="' + _R11_B64 + ' x"',
+    "BASIC" + "_AUTH" + '="admin ' + _R11_PW + '"',
+)
+
+
+def test_r1_1_credential_shaped_auth_values_stay_masked() -> None:
+    # Every line is masked again (by `npmrc-auth-token`, or by a header shape that
+    # wins the overlap), as before PR #5399. The npm shape's value group stops at
+    # whitespace, so a FIRST-word secret is what it hides: the review found the
+    # base64 of an `NPM_AUTH` / `NPM_CONFIG__AUTH` value left unmasked in output
+    # by the word-shape-only release.
+    for line in _R11_CREDENTIAL_LINES:
+        masked, hits = scrub_shapes_with_hits(line)
+        assert masked != line and hits, line
+    for line in _R11_CREDENTIAL_LINES[4:7]:
+        masked, _hits = scrub_shapes_with_hits(line)
+        assert _R11_SHORT_B64 not in masked and _R11_B64 not in masked, line

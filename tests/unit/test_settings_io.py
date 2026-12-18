@@ -766,13 +766,23 @@ def _consumer_defaults() -> dict[str, object]:
 
     # The cleanup policy's own default, asked of the module the routes read.
     from local_operator.stt import cleanup as cleanup_policy
+    from local_operator.stt import voice_lock as voice_lock_policy
 
     consumers["speech.transcription.cleanup"] = cleanup_policy.DEFAULT_CLEANUP
+    consumers["stt.voice_lock.mode"] = voice_lock_policy.DEFAULT_VOICE_LOCK_MODE
+    consumers["stt.voice_lock.profile_id"] = voice_lock_policy.DEFAULT_VOICE_LOCK_PROFILE_ID
+    consumers["stt.voice_lock.sensitivity"] = voice_lock_policy.DEFAULT_VOICE_LOCK_SENSITIVITY
+    consumers["stt.voice_lock.fail_mode"] = voice_lock_policy.DEFAULT_VOICE_LOCK_FAIL_MODE
     # Voice mode's cap: the registry literal against ``/voice/text``'s own
     # fallback (``voice.speakable``), imported here for the same reason.
     from local_operator.voice import speakable as voice_speakable
 
     consumers["voice.max_spoken_chars"] = voice_speakable.DEFAULT_MAX_SPOKEN_CHARS
+    # The spoken-summary switch: the registry literal against the reader's own
+    # fallback (``voice.summary_note``), the same pairing as the cap above.
+    from local_operator.voice import summary_note as voice_summary_note
+
+    consumers["voice.summary_always"] = voice_summary_note.DEFAULT_SUMMARY_ALWAYS
     # The chosen speech provider: the reader's own "nothing valid chosen" answer
     # (``voice.provider``), asked of an empty directory.
     from local_operator.voice import provider as voice_provider
@@ -3934,7 +3944,7 @@ def test_delegated_max_age_refuses_a_bool_and_a_float() -> None:
 def test_delegated_rows_carry_the_contract_a_bounded_control_needs() -> None:
     """minimum/maximum/unit are the whole contract the desktop control renders."""
     hours = settings_io.BY_KEY["session.cleanup.delegated.max_age_hours"]
-    assert (hours.minimum, hours.maximum, hours.unit, hours.default) == (2, 720, "hours", 48)
+    assert (hours.minimum, hours.maximum, hours.unit, hours.default) == (2, 720, "hours", 24)
     assert hours.gated_by == "session.cleanup.delegated.enabled"
     switch = settings_io.BY_KEY["session.cleanup.delegated.enabled"]
     assert switch.default is True and switch.kind is Kind.BOOL

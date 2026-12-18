@@ -176,7 +176,8 @@ async def test_configured_typesafe_precedes_vertex(bare_manager):
     subject = service(bare_manager, auth, lambda req: posts.append(req.url.host) or native())
     try:
         assert (await subject.recommend_resources(REQUEST, automatic=True)).vendor == "typesafe"
-        assert posts == ["api.typesafe.ai"] and not auth.calls
+        assert posts == ["api.typesafe.ai"]
+        assert {call[3] for call in auth.calls} == {"gemini-decision-2"}
     finally:
         await subject.aclose()
 
@@ -196,7 +197,7 @@ async def test_usable_radient_keeps_existing_native_roll_forward(bare_manager):
         rec = await subject.recommend_resources(REQUEST, automatic=True)
         assert rec.vendor == "typesafe"
         assert posts == ["api.radienthq.com", "api.typesafe.ai"]
-        assert not auth.calls
+        assert {call[3] for call in auth.calls} == {"gemini-decision-2"}
     finally:
         await subject.aclose()
 
@@ -219,7 +220,7 @@ async def test_generated_route_is_never_reused_by_shared_typed_decide(bare_manag
             Question("check", "choice", "", {"yes": "yes", "no": "no"}),
         ):
             assert await subject.decide(state="synthetic apple", question=question) is None
-        assert not auth.calls
+        assert {call[3] for call in auth.calls} == {"gemini-decision-2"}
         assert posts == ["us-central1-aiplatform.googleapis.com"]
     finally:
         await subject.aclose()
@@ -706,7 +707,10 @@ async def test_owner_authority_is_rechecked_after_async_radient_fence(bare_manag
         async def get_oauth_access(self, *args, **kwargs):
             nonlocal resolutions
             access = await super().get_oauth_access(*args, **kwargs)
-            resolutions += 1
+            # This regression targets the generated hint's send fence, not
+            # preliminary native availability probes.
+            if kwargs["model_id"] == "gemini-3.1-flash-lite":
+                resolutions += 1
             return access
 
     auth = ObservedAuth(store, mesh=None, config_dir=bare_manager)

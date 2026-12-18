@@ -5,7 +5,9 @@ Loads environment variables from a .env file using python-dotenv,
 and provides a typed EnvConfig for dependency injection.
 
 EnvConfig currently supports:
-- RADIENT_API_BASE_URL: Optional[str]
+- RADIENT_API_BASE_URL: str
+- RADIENT_CLIENT_ID: str
+- OPENROUTER_API_BASE: Optional[str]
 """
 
 import os
@@ -116,6 +118,72 @@ def resolve_radient_api_base_url(configured: Optional[str] = None) -> str:
     return get_env_config().radient_api_base_url
 
 
+#: The canonical OpenRouter API root — the ONE place this host is written.
+DEFAULT_OPENROUTER_API_BASE = "https://openrouter.ai/api/v1"
+
+
+def normalize_http_base_url(value: Optional[str]) -> Optional[str]:
+    """Return a validated, stripped ``http(s)`` base URL without trailing slash, or ``None``.
+
+    Shared across SDK/provider base-URL environment overrides
+    (``ANTHROPIC_BASE_URL``, ``OPENAI_BASE_URL``, ``OPENROUTER_API_BASE``,
+    ``OPENROUTER_BASE_URL``). Preserves the caller's path verbatim (for example
+    ``/api/v1`` or ``/v1`` on a local shim like ``http://127.0.0.1:18080/api/v1``)
+    while stripping surrounding whitespace and trailing slashes. Rejects blank,
+    malformed, credential-bearing, query/fragment-bearing, or non-HTTP(S) values
+    so bad env overrides fail closed to the provider's default endpoint.
+    """
+    if not value:
+        return None
+    stripped = value.strip()
+    if not stripped or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stripped):
+        return None
+    if "?" in stripped or "#" in stripped:
+        return None
+    try:
+        parsed = urlsplit(stripped)
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return None
+    if not parsed.hostname:
+        return None
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return None
+    if parsed.netloc.endswith(":"):
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    if parsed.query or parsed.fragment:
+        return None
+    return stripped.rstrip("/")
+
+
+#: Backwards-compatible name for :func:`normalize_http_base_url` on OpenRouter paths.
+normalize_openrouter_api_base = normalize_http_base_url
+
+
+def resolve_openrouter_api_base(configured: Optional[str] = None) -> str:
+    """Resolve the OpenRouter API base URL a caller should address.
+
+    Precedence: explicit ``configured`` override, then ``OPENROUTER_API_BASE``
+    (via :func:`get_env_config`), then ``OPENROUTER_BASE_URL`` (the SDK-style
+    override used by evaluation workers), then :data:`DEFAULT_OPENROUTER_API_BASE`.
+    Trailing slashes are stripped without rewriting caller-supplied paths.
+    """
+    explicit = normalize_http_base_url(configured)
+    if explicit:
+        return explicit
+    env_override = get_env_config().openrouter_api_base
+    if env_override:
+        return env_override
+    sdk_override = normalize_http_base_url(os.getenv("OPENROUTER_BASE_URL"))
+    if sdk_override:
+        return sdk_override
+    return DEFAULT_OPENROUTER_API_BASE
+
+
 @dataclass(frozen=True)
 class EnvConfig:
     """
@@ -124,6 +192,7 @@ class EnvConfig:
     Attributes:
         radient_api_base_url: Base URL for the Radient API.
         radient_client_id: Client ID for Radient API OAuth flows.
+        openrouter_api_base: Optional override base URL for the OpenRouter API.
     """
 
     # Plain dataclass defaults: this is a stdlib dataclass, not a pydantic
@@ -131,6 +200,7 @@ class EnvConfig:
     # default and hand callers a FieldInfo where the annotation promises a str.
     radient_api_base_url: str = DEFAULT_RADIENT_API_BASE_URL
     radient_client_id: str = ""
+    openrouter_api_base: Optional[str] = None
 
 
 def get_env_config() -> EnvConfig:
@@ -146,6 +216,9 @@ def get_env_config() -> EnvConfig:
     it one configuration resolved two destinations, working in the CLI and
     404ing in the desktop transport.
 
+    ``OPENROUTER_API_BASE`` is similarly trimmed and validated here without
+    rewriting its path, returning ``None`` when unset, blank, or invalid.
+
     Returns:
         EnvConfig: The loaded environment configuration.
     """
@@ -153,5 +226,6 @@ def get_env_config() -> EnvConfig:
         radient_api_base_url=normalize_radient_api_base_url(
             os.getenv("RADIENT_API_BASE_URL", DEFAULT_RADIENT_API_BASE_URL)
         ),
+        openrouter_api_base=normalize_openrouter_api_base(os.getenv("OPENROUTER_API_BASE")),
         radient_client_id=os.getenv("RADIENT_CLIENT_ID", "b0fd1aa8-05a2-4ca2-bac2-82db293e7584"),
     )

@@ -1,0 +1,57 @@
+{
+  "schema": 1,
+  "locale": "fr",
+  "namespace": "cli.sessions_list",
+  "history_sha256": "11cdea39ce4c743e30b91e679a14dc37fa78dde8696cd9e0d93ba6b5da95c49a",
+  "entries": [
+    {
+      "locale": "fr",
+      "namespace": "cli.sessions_list",
+      "source_sha256": "43542dedd40c1bc8186746c81712c0633bf00c15657bf8bec1be4199aef5a4f4",
+      "context_sha256": "6b0e079e88a75e0ac8b6315dfee387efdc6c4711842656192571daf930967ace",
+      "target_sha256": "f1097342311b86e9e83f7ed2116330a036d5bdd7163f612f757cdfc21dd52322",
+      "translator": {
+        "agent": "i18n-translator (lopdev team), session a47bbfbbef23; did not author the English source (commit 02e83ae50)",
+        "session": "a47bbfbbef23",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-10"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt for PR #5083 (fix/tolerant-sidecar-reader, head 02e83ae50d3): 1 new key skipped_unreadable in the new namespace cli.sessions_list. Read against en + .context.json, i18n/glossary.md and i18n/style-guides/fr.md. {ids} exactly once per arm, at the end, untranslated; # kept in every arm. Choices: ignorée (skipped, as cli.browser_node.step_skipped), illisible (as cli.sessions_move_workset), session feminine with agreement; one/many/other per CLDR (many 'de sessions'); U+202F before ':' per fr guide. NFC; no bidi/control characters. fr carries this namespace without a passed row, so generate.py un-ships the locale until an independent i18n-auditor appends a passed receipt against this source hash. No rendered, pseudo or native review claimed."
+    },
+    {
+      "locale": "fr",
+      "namespace": "cli.sessions_list",
+      "source_sha256": "43542dedd40c1bc8186746c81712c0633bf00c15657bf8bec1be4199aef5a4f4",
+      "context_sha256": "6b0e079e88a75e0ac8b6315dfee387efdc6c4711842656192571daf930967ace",
+      "target_sha256": "f1097342311b86e9e83f7ed2116330a036d5bdd7163f612f757cdfc21dd52322",
+      "translator": {
+        "agent": "i18n-translator (lopdev team), session a47bbfbbef23; did not author the English source (commit 02e83ae50)",
+        "session": "a47bbfbbef23",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-10"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team), session 6cb5e5f84ba6; independent of the translator (a47bbfbbef23)",
+        "session": "6cb5e5f84ba6",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed in this session",
+        "date": "2026-12-10",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0
+      },
+      "status": "passed",
+      "note": "Audit r1 PR #5083 @1666650e5: {ids} once/arm at end, # every arm, NFC, rendered 0/1/2/5/21/1.5/1e6. 0/1/1,5 one, 2/5/21 other, 1e6 many 'de sessions'; ignorée/illisible as sibling keys; U+202F before ':' in all arms."
+    }
+  ]
+}

@@ -793,6 +793,20 @@ def scratchpad_contains(path: Path, root: Path) -> bool:
     return _relative_parts(path, root) is not None
 
 
+def stat_allocated_bytes(info: os.stat_result) -> int:
+    """Allocated bytes on disk for ``info`` (``st_blocks * 512`` on POSIX).
+
+    ``os.stat_result.st_blocks`` is Unix-only and raises ``AttributeError`` on
+    Windows. Fall back there to ``0`` for directories and apparent ``st_size``
+    for other entries. Explicitly tests ``blocks is not None`` rather than
+    truthiness so POSIX sparse files with ``st_blocks == 0`` stay ``0``.
+    """
+    blocks = getattr(info, "st_blocks", None)
+    if blocks is not None:
+        return int(blocks) * 512
+    return 0 if stat.S_ISDIR(info.st_mode) else info.st_size
+
+
 def _pad_bytes_below(root: Path, replaced: Path | None, budget: int, cap: int) -> tuple[int, bool]:
     """``(bytes under ``root`` excluding a file at ``replaced``, whether the walk hit ``cap``)``.
 
@@ -847,7 +861,7 @@ def _pad_bytes_below(root: Path, replaced: Path | None, budget: int, cap: int) -
                         # comparison, and the name is tested first so the walk
                         # pays one string compare per entry rather than a join.
                         continue
-                    total += entry.stat(follow_symlinks=False).st_blocks * 512
+                    total += stat_allocated_bytes(entry.stat(follow_symlinks=False))
                 except OSError:
                     continue
                 if total > budget:
@@ -1054,7 +1068,7 @@ def check_scratchpad_write(path: Path, root: Path, url: str, size: int | None = 
     try:
         replaced_stat = replaced.stat(follow_symlinks=False)
         replaced_allocated = (
-            0 if stat.S_ISDIR(replaced_stat.st_mode) else replaced_stat.st_blocks * 512
+            0 if stat.S_ISDIR(replaced_stat.st_mode) else stat_allocated_bytes(replaced_stat)
         )
     except OSError:
         # The budget walk likewise treats an entry it cannot stat as zero.

@@ -64,6 +64,16 @@ PINS_FILE = "sidebar-pins.json"
 #: Librarian would find the row back at the next launch, which reads as "the
 #: pin keeps re-pinning itself". Only a HUMAN write records or clears it — a
 #: programmatic reassert (``source="bootstrap"``) leaves the intent alone.
+#:
+#: NOT CAPPED, deliberately — ``PINS_LIMIT`` does not apply here. The ledger is
+#: already bounded by the session store: every read drops an id with no
+#: ``sessions/<id>`` directory, and every write rewrites from that pruned read,
+#: so the file can never hold more markers than there are sessions. The pin
+#: list's cap is a UX bound on what the sidebar shows; on intent it is a
+#: correctness hazard, because a full ledger then had to drop something, and
+#: whichever marker it dropped became a pin the bootstrap put back. Written
+#: NEWEST-FIRST (insertion order, never sorted) so no id's position depends on
+#: how it sorts.
 UNPINNED_FILE = "sidebar-pins.unpinned.json"
 
 #: ``set_pin`` provenance. ``"user"`` is the desktop route and every direct
@@ -146,36 +156,50 @@ def read_pins(config_dir: Path) -> list[str]:
     ]
 
 
-def explicitly_unpinned(config_dir: Path) -> set[str]:
-    """Session ids a person deliberately unpinned; ``set()`` when unusable.
+def _read_unpinned_ordered(directory: Path) -> list[str]:
+    """The deliberate-unpin markers in FILE order (newest first); ``[]`` when unusable.
 
     Pruned against the session store on read for the same reason the pin list
     is: a marker for a conversation that no longer exists has nothing left to
-    protect and must not accumulate forever.
+    protect and must not accumulate forever. Order is preserved because the
+    writer is newest-first and must not re-sort what it read; duplicates are
+    dropped (first occurrence wins) so a hand-edited file cannot grow a marker
+    twice.
     """
-    directory = Path(config_dir)
     try:
         raw = json.loads((directory / UNPINNED_FILE).read_text())
     except FileNotFoundError:
-        return set()
+        return []
     except (OSError, ValueError):
         logger.debug("sidebar unpin ledger unreadable; ignoring it", exc_info=True)
-        return set()
+        return []
     if not isinstance(raw, list):
-        return set()
+        return []
     sessions = directory / "sessions"
-    return {
-        item
-        for item in raw
-        if isinstance(item, str)
-        and item == Path(item).name
-        and session_directory_name(item)
-        and (sessions / item).is_dir()
-    }
+    ordered: dict[str, None] = {}
+    for item in raw:
+        if (
+            isinstance(item, str)
+            and item == Path(item).name
+            and session_directory_name(item)
+            and (sessions / item).is_dir()
+        ):
+            ordered.setdefault(item)
+    return list(ordered)
 
 
-def _write_unpinned(directory: Path, ids: set[str]) -> None:
-    """Record the deliberate-unpin set, atomically and best-effort (caller locks)."""
+def explicitly_unpinned(config_dir: Path) -> set[str]:
+    """Session ids a person deliberately unpinned; ``set()`` when unusable."""
+    return set(_read_unpinned_ordered(Path(config_dir)))
+
+
+def _write_unpinned(directory: Path, ids: list[str]) -> None:
+    """Record the deliberate-unpin markers in ``ids`` order, atomically, best-effort.
+
+    Caller holds the lock. Written as given — no sort and no cap (see
+    ``UNPINNED_FILE``): the caller supplies newest-first, and truncating here is
+    what once turned a full ledger into silently forgotten human intent.
+    """
     try:
         directory.mkdir(parents=True, exist_ok=True)
         if not ids:
@@ -184,7 +208,7 @@ def _write_unpinned(directory: Path, ids: set[str]) -> None:
         handle_fd, temporary = tempfile.mkstemp(dir=directory, prefix=".sidebar-unpinned-")
         try:
             with os.fdopen(handle_fd, "w") as handle:
-                json.dump(sorted(ids)[:PINS_LIMIT], handle)
+                json.dump(ids, handle)
             os.replace(temporary, directory / UNPINNED_FILE)
         except BaseException:
             Path(temporary).unlink(missing_ok=True)
@@ -242,7 +266,8 @@ def set_pin(
             # reassert repairs the file.
             return pinned
         current = read_pins(directory)
-        marked = explicitly_unpinned(directory)
+        ledger = _read_unpinned_ordered(directory)
+        marked = set(ledger)
         if pinned and source == SOURCE_BOOTSTRAP and session_id in marked:
             # THE CHECK AND THE WRITE ARE ONE LOCKED OPERATION. This used to be
             # a caller-side read followed by this call, and a human unpin could
@@ -255,9 +280,9 @@ def set_pin(
             # A HUMAN write is intent in BOTH directions: pinning clears an
             # earlier deliberate unpin, unpinning records one.
             if pinned and session_id in marked:
-                _write_unpinned(directory, marked - {session_id})
+                _write_unpinned(directory, [item for item in ledger if item != session_id])
             elif not pinned and session_id not in marked:
-                _write_unpinned(directory, marked | {session_id})
+                _write_unpinned(directory, [session_id, *ledger])
         if pinned:
             if session_id in current:
                 return True
@@ -291,13 +316,13 @@ def toggle_pin(config_dir: Path, session_id: str) -> bool:
         entries = [item for item in current if item != session_id]
         # Nothing was removed, so this is a pin rather than an unpin.
         pinned = len(entries) == len(current)
-        marked = explicitly_unpinned(directory)
+        ledger = _read_unpinned_ordered(directory)
         if pinned:
             entries.insert(0, session_id)
-            if session_id in marked:
-                _write_unpinned(directory, marked - {session_id})
-        elif session_id not in marked:
-            _write_unpinned(directory, marked | {session_id})
+            if session_id in ledger:
+                _write_unpinned(directory, [item for item in ledger if item != session_id])
+        elif session_id not in ledger:
+            _write_unpinned(directory, [session_id, *ledger])
         _write_pins(directory, entries)
         return pinned
 
