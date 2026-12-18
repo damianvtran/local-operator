@@ -957,6 +957,86 @@ class McpAuthorizationUrlError(ValueError):
 
 
 _AUTHORIZATION_HOSTNAME_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_IPV4_MAX = 0xFFFFFFFF
+
+
+def _ascii_digits(value: str) -> bool:
+    return bool(value) and all("0" <= char <= "9" for char in value)
+
+
+def _ends_in_number(host: str) -> bool:
+    """Whether host parsing must use the numeric IPv4 rules.
+
+    Keep every ``0x``-prefixed final label in this lane, even when its digits
+    are invalid: otherwise a malformed numeric authority could fall back to
+    DNS-label validation and be accepted under a different interpretation.
+    """
+    last = host.rsplit(".", 1)[-1]
+    return _ascii_digits(last) or last.lower().startswith("0x")
+
+
+def _parse_ipv4_number(part: str) -> int | None:
+    """Parse one WHATWG IPv4 number without sockets or platform variation."""
+    if not part:
+        return None
+    radix = 10
+    digits = part
+    if len(part) >= 2 and part[:2].lower() == "0x":
+        radix = 16
+        digits = part[2:]
+        # WHATWG records a validation error for a bare prefix. Local Operator
+        # deliberately refuses it as a malformed numeric authority.
+        if not digits:
+            return None
+    elif len(part) >= 2 and part[0] == "0":
+        radix = 8
+        digits = part[1:]
+
+    allowed = (
+        "0123456789abcdefABCDEF"
+        if radix == 16
+        else ("01234567" if radix == 8 else "0123456789")
+    )
+    if not digits or any(char not in allowed for char in digits):
+        return None
+
+    # Do not use int(part, 0): its accepted spelling differs from browsers,
+    # and its integer-string digit limit is interpreter-dependent. Manual
+    # ASCII/radix parsing is deterministic and bounds every intermediate.
+    value = 0
+    for char in digits:
+        digit = int(char, 16) if radix == 16 else ord(char) - ord("0")
+        value = value * radix + digit
+        if value > _IPV4_MAX:
+            return None
+    return value
+
+
+def _parse_whatwg_ipv4(host: str) -> int | None:
+    """Return the value of a valid WHATWG IPv4 spelling, otherwise ``None``.
+
+    One through four parts and the spec's shortened-form range checks are
+    supported. The value is for validation only: callers must retain the
+    original URL and query rather than canonicalizing the host.
+    """
+    parts = host.split(".")
+    if not host or len(parts) > 4 or any(not part for part in parts):
+        return None
+    numbers: list[int] = []
+    for part in parts:
+        number = _parse_ipv4_number(part)
+        if number is None:
+            return None
+        numbers.append(number)
+    if not numbers or any(number > 255 for number in numbers[:-1]):
+        return None
+    if numbers[-1] >= 256 ** (5 - len(numbers)):
+        return None
+
+    value = numbers[-1]
+    for index, number in enumerate(numbers[:-1]):
+        value += number * 256 ** (3 - index)
+    return value
 
 
 def validate_authorization_url(url: str) -> str:
@@ -989,6 +1069,9 @@ def validate_authorization_url(url: str) -> str:
         # the public failure or a log record.
         raise McpAuthorizationUrlError() from None
 
+    # The literal HTTP allowlist check deliberately precedes numeric parsing:
+    # browser canonicalization must never turn an alternate HTTP spelling into
+    # an allowed loopback destination.
     if (
         scheme not in {"http", "https"}
         or not host
@@ -996,20 +1079,29 @@ def validate_authorization_url(url: str) -> str:
         or port == 0
         or parsed.netloc.endswith(":")
         or "://" in parsed.netloc
+        or any(not label for label in host.split("."))
         or (scheme == "http" and host not in LOOPBACK_HOSTS)
     ):
         raise McpAuthorizationUrlError()
 
-    # Validate literal IPs and DNS labels without resolving the host. In
-    # particular, a name that merely resolves to loopback is not an HTTP
-    # exception, and a deceptive suffix such as 127.0.0.1.example is not one
-    # either. LOOPBACK_HOSTS is defined with the callback constants below; the
-    # module is fully initialized before any SDK handler can call this guard.
-    if ":" in host or host.replace(".", "").isdigit():
+    # Validate numeric hosts with the explicit WHATWG-style parser above;
+    # it never rewrites the URL. DNS labels and IPv6 are checked without
+    # resolving the host. LOOPBACK_HOSTS is defined with the callback constants
+    # below; the module is fully initialized before any SDK handler calls this.
+    if ":" in host:
         try:
-            ipaddress.ip_address(host)
+            ipaddress.IPv6Address(host)
         except ValueError:
             raise McpAuthorizationUrlError() from None
+    elif _ends_in_number(host):
+        try:
+            numeric_host = _parse_whatwg_ipv4(host)
+        except Exception:
+            # Keep even an unexpected parser failure on the same sanitized
+            # refusal path as an ordinary malformed numeric authority.
+            raise McpAuthorizationUrlError() from None
+        if numeric_host is None:
+            raise McpAuthorizationUrlError()
     elif host in {"http", "https"} or any(
         not _AUTHORIZATION_HOSTNAME_LABEL_RE.fullmatch(label) for label in host.split(".")
     ):

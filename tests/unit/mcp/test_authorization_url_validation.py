@@ -19,8 +19,63 @@ from local_operator.mcp.desktop import observe_authorization
 _DEFUSED_CREDENTIAL = "synthetic-" + "credential"
 
 
+_NUMERIC_QUERY = "state=synthetic&x=1"
+_NUMERIC_URLS = {
+    # Allowed HTTPS spellings. Exact URL equality in the tests below pins the
+    # query bytes through redirect, launcher, and observer publication.
+    "https-numeric-decimal": ("https", "2130706433"),
+    "https-numeric-decimal-max": ("https", "4294967295"),
+    "https-numeric-shortened": ("https", "127.1"),
+    "https-numeric-three-part": ("https", "127.0.1"),
+    "https-numeric-dotted": ("https", "127.0.0.1"),
+    "https-numeric-hex": ("https", "0x7f000001"),
+    "https-numeric-hex-shortened": ("https", "0x7f.1"),
+    "https-numeric-uppercase-hex": ("https", "0X7F000001"),
+    "https-numeric-octal": ("https", "0177.0.0.1"),
+    "https-numeric-octal-shortened": ("https", "0177.1"),
+    "https-numeric-leading-zero": ("https", "000177.0.0.1"),
+    # Malformed numeric HTTPS authorities.
+    "https-numeric-decimal-overflow": ("https", "4294967296"),
+    "https-numeric-out-of-range-last": ("https", "1.2.3.999"),
+    "https-numeric-shortened-out-of-range": ("https", "1.16777216"),
+    "https-numeric-invalid-hex": ("https", "0xGG"),
+    "https-numeric-empty-hex": ("https", "0x"),
+    "https-numeric-invalid-octal": ("https", "09"),
+    "https-numeric-too-many": ("https", "1.2.3.4.5"),
+    "https-numeric-empty-label": ("https", "127..0.1"),
+    "https-numeric-trailing-dot": ("https", "127.0.0.1."),
+    # Alternate numeric HTTP forms must never be canonicalized into the
+    # literal LOOPBACK_HOSTS allowlist, including alternate loopback spellings.
+    "http-numeric-decimal": ("http", "2130706433"),
+    "http-numeric-shortened": ("http", "127.1"),
+    "http-numeric-hex": ("http", "0x7f000001"),
+    "http-numeric-octal": ("http", "0177.0.0.1"),
+    "http-numeric-alternate-loopback": ("http", "127.0.1"),
+    "http-numeric-hex-loopback": ("http", "0x7f.1"),
+    "http-numeric-octal-loopback": ("http", "0177.1"),
+    "http-numeric-expanded-ipv6": ("http", "[0:0:0:0:0:0:0:1]"),
+}
+_NUMERIC_HTTPS_ALLOWED = [
+    "https-numeric-decimal",
+    "https-numeric-decimal-max",
+    "https-numeric-shortened",
+    "https-numeric-three-part",
+    "https-numeric-dotted",
+    "https-numeric-hex",
+    "https-numeric-hex-shortened",
+    "https-numeric-uppercase-hex",
+    "https-numeric-octal",
+    "https-numeric-octal-shortened",
+    "https-numeric-leading-zero",
+]
+_NUMERIC_REFUSED = [kind for kind in _NUMERIC_URLS if kind not in _NUMERIC_HTTPS_ALLOWED]
+
+
 def _url(kind: str) -> str:
     """Build labelled synthetic inputs without putting secrets in test IDs."""
+    if kind in _NUMERIC_URLS:
+        scheme, host = _NUMERIC_URLS[kind]
+        return f"{scheme}://{host}/authorize?{_NUMERIC_QUERY}"
     if kind == "https":
         return (
             "https://provider.invalid/authorize?client_id=synthetic"
@@ -73,8 +128,8 @@ _REFUSED = [
     "port-zero",
     "control-character",
     "http-deceptive-host",
-]
-_ALLOWED = ["https", "http-ipv4", "http-localhost", "http-ipv6"]
+] + _NUMERIC_REFUSED
+_ALLOWED = ["https", "http-ipv4", "http-localhost", "http-ipv6"] + _NUMERIC_HTTPS_ALLOWED
 
 
 async def _drive_redirect(
