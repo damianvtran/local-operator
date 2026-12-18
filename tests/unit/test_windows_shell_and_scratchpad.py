@@ -751,8 +751,8 @@ def test_wsl_lop_shim_stages_lf_wrapper_with_escaping_and_guards_dirs(
             text=True,
             check=True,
         )
-        assert out_cmd_fallback.stdout.strip().startswith("CMD:/c|")
-        assert out_cmd_fallback.stdout.strip().endswith("|--version")
+        cmd_bin = cmd_scratch / "bin"
+        assert out_cmd_fallback.stdout.strip() == f"CMD:/c|{cmd_bin / 'lop.cmd'}|--version"
 
 
 def test_wsl_lop_shim_skips_when_already_reachable_or_blocked_by_dir(
@@ -956,3 +956,96 @@ async def test_execute_bash_wsl_env_and_shim_respect_shell_env_exclusions(
     env3 = seen_envs[-1]
     assert "OPENAI_API_KEY" not in env3
     assert "OPENAI_API_KEY" not in env3.get("WSLENV", "")
+
+
+def test_config_list_survives_cp1252_stdout_and_preserves_utf8_borders(tmp_path: Path) -> None:
+    """``lop config list`` degrades box-drawing and non-cp1252 glyphs cleanly on cp1252."""
+    home = tmp_path / "home"
+    cfg = tmp_path / "cfg"
+    home.mkdir()
+    cfg.mkdir()
+    # Include an unrecognised setting with non-cp1252 glyphs to prove both
+    # border fallback and arbitrary value/description encoding safety.
+    (cfg / "config.yml").write_text(
+        'values:\n  custom_glyph_note: "arrow → snowman ☃"\n',
+        encoding="utf-8",
+    )
+    base_env = {
+        **os.environ,
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "LOCAL_OPERATOR_CONFIG_DIR": str(cfg),
+    }
+    base_env.pop("PYTHONUTF8", None)
+
+    cp1252_proc = subprocess.run(
+        [sys.executable, "-m", "local_operator", "config", "list"],
+        env={**base_env, "PYTHONIOENCODING": "cp1252"},
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert cp1252_proc.returncode == 0, cp1252_proc.stderr.decode("cp1252", errors="replace")
+    cp1252_out = cp1252_proc.stdout.decode("cp1252")
+    assert "+- " in cp1252_out
+    assert "| bash.shell:" in cp1252_out
+    assert "| custom_glyph_note:" in cp1252_out
+    assert "+---" in cp1252_out
+    assert "╭" not in cp1252_out
+    assert "╰" not in cp1252_out
+
+    utf8_proc = subprocess.run(
+        [sys.executable, "-m", "local_operator", "config", "list"],
+        env={**base_env, "PYTHONIOENCODING": "utf-8"},
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert utf8_proc.returncode == 0, utf8_proc.stderr.decode("utf-8", errors="replace")
+    utf8_out = utf8_proc.stdout.decode("utf-8")
+    assert "╭─ " in utf8_out
+    assert "│ bash.shell:" in utf8_out
+    assert "╰───" in utf8_out
+
+
+def test_chatgpt_adapter_without_posix_open_flags_absent_and_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ChatGPTAdapter never raises AttributeError when O_DIRECTORY/O_NOFOLLOW are absent."""
+    from local_operator.harness_import.sources import chatgpt
+
+    cfg_absent = tmp_path / "cfg-absent"
+    cfg_absent.mkdir()
+
+    cfg_present = tmp_path / "cfg-present"
+    present = chatgpt.ChatGPTAdapter(cfg_present)
+    present.root.mkdir(parents=True)
+    (present.root / "conversations.json").write_text("[]", encoding="utf-8")
+
+    with monkeypatch.context() as patch:
+        patch.delattr(os, "O_DIRECTORY", raising=False)
+        patch.delattr(os, "O_NOFOLLOW", raising=False)
+
+        # Missing inbox: probe()/detect()/scan() cleanly report absence with no warnings.
+        absent = chatgpt.ChatGPTAdapter(cfg_absent)
+        assert absent.probe().detected is False
+        absent_scan = absent.scan(snapshot_ids=set())
+        assert absent_scan.info.detected is False
+        assert absent_scan.sessions == []
+        assert absent_scan.warnings == []
+        assert absent_scan.info.availability == "full"
+        assert absent.detect().detected is False
+
+        # Present inbox: fails closed cleanly with archive_unreadable (no AttributeError).
+        present_scan = present.scan(snapshot_ids=set())
+        assert present_scan.info.detected is True
+        assert present_scan.sessions == []
+        assert present_scan.info.availability == "unsupported"
+        assert [w.code for w in present_scan.warnings] == ["archive_unreadable"]
+        present_detect = present.detect()
+        assert present_detect.detected is True
+        assert present_detect.session_count == 0
+        assert present_detect.availability == "unsupported"
+        # Matching opencode/grokbot: probe() propagates OSError rather than claiming absence.
+        with pytest.raises(OSError):
+            present.probe()

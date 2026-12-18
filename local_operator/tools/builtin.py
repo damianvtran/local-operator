@@ -863,7 +863,8 @@ def _launcher_shim_dir(root: Path, launcher: Path, *, posix_wrapper: bool = Fals
                 # WSL binfmt_misc can only directly exec PE `.exe` binaries,
                 # never batch shims: delegate `.cmd`/`.bat` through `cmd.exe /c`
                 # using the original Windows path when `wslpath` confirms it,
-                # falling back to the staged sibling via `wslpath -w`.
+                # falling back to the staged sibling via `wslpath -w` (or the
+                # sibling path itself when `wslpath` is absent or returns empty).
                 wrapper_bytes = (
                     "#!/bin/sh\n"
                     "if command -v wslpath >/dev/null 2>&1; then\n"
@@ -872,8 +873,13 @@ def _launcher_shim_dir(root: Path, launcher: Path, *, posix_wrapper: bool = Fals
                     f"    exec cmd.exe /c '{escaped_desired}' \"$@\"\n"
                     "  fi\n"
                     "fi\n"
-                    f'exec cmd.exe /c "$(wslpath -w "$(dirname "$0")/{launcher_name}" 2>/dev/null '
-                    f'|| printf \'%s\' "$(dirname "$0")/{launcher_name}")" "$@"\n'
+                    f'sibling="$(dirname "$0")/{launcher_name}"\n'
+                    'fallback=""\n'
+                    "if command -v wslpath >/dev/null 2>&1; then\n"
+                    '  fallback="$(wslpath -w "$sibling" 2>/dev/null || true)"\n'
+                    "fi\n"
+                    '[ -n "$fallback" ] || fallback="$sibling"\n'
+                    'exec cmd.exe /c "$fallback" "$@"\n'
                 ).encode("utf-8")
             else:
                 wrapper_bytes = (

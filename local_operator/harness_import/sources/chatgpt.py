@@ -903,7 +903,24 @@ class ChatGPTAdapter:
     def _open_inbox(self) -> Iterator[int]:
         # No inbox component can redirect the read outside the chosen config.
         # Resolve each component by fd so a check-then-open race cannot follow a link.
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        directory = getattr(os, "O_DIRECTORY", 0)
+        if not (
+            nofollow
+            and directory
+            and os.open in os.supports_dir_fd
+            and os.listdir in os.supports_fd
+        ):
+            # A missing staged inbox is normal on platforms without dir_fd opens
+            # (e.g. Windows): raise FileNotFoundError so probe()/scan() report
+            # absence rather than unreadable, while still failing closed if an
+            # inbox directory or link actually exists there.
+            try:
+                os.lstat(self.root)
+            except FileNotFoundError:
+                raise FileNotFoundError(self.root) from None
+            raise OSError("confined ChatGPT inbox reads are unavailable on this platform")
+        flags = os.O_RDONLY | directory | nofollow
         with ExitStack() as stack:
             fd = os.open(self._config, flags)
             stack.callback(os.close, fd)
