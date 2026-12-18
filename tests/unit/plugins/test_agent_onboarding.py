@@ -6,7 +6,9 @@ import argparse
 import asyncio
 import base64
 import hashlib
+import html
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -133,9 +135,20 @@ class Script:
         return receipt.details
 
 
+_DEFAULT_APPROVAL = object()
+
+
+async def _approve_all_prompts(_tool_name: str, _description: str) -> bool:
+    return True
+
+
 @asynccontextmanager
 async def owner_session(
-    tmp_path: Path, *, parent: str = "", enabled: list[str] | None = None, approval=None
+    tmp_path: Path,
+    *,
+    parent: str = "",
+    enabled: list[str] | None = None,
+    approval: Any = _DEFAULT_APPROVAL,
 ):
     root = tmp_path / "config"
     sid = "f00d01cab1"
@@ -153,6 +166,7 @@ async def owner_session(
         return make_guide_resolver(guides)(url)
 
     tools = create_tools(ToolContext(), enabled=["read"])
+    resolved_approval = _approve_all_prompts if approval is _DEFAULT_APPROVAL else approval
     session = Session(
         model=ModelSpec(provider="test", model_id="m", context_window=50_000),
         stream_fn=script.stream,
@@ -165,7 +179,7 @@ async def owner_session(
         cwd=str(cwd),
         construction_tools=frozenset(enabled) if enabled is not None else None,
         skill_resolver=resolve,
-        request_approval=approval,
+        request_approval=resolved_approval,
     )
     session.subscribe(script.event)
     manager = await factory.wire_mcp_into_session(session, tools, str(cwd), hooks, has_ui=True)
@@ -187,6 +201,29 @@ async def loopback_get(url: str) -> bytes:
         writer.write(
             f"GET {path} HTTP/1.1\r\nHost: {parsed.netloc}\r\nConnection: close\r\n\r\n".encode()
         )
+        await writer.drain()
+        return await reader.read()
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+async def loopback_post_form(url: str, form: dict[str, str]) -> bytes:
+    """Submit an application/x-www-form-urlencoded POST to the loopback listener."""
+    parsed = urlsplit(url)
+    assert parsed.hostname in {"localhost", "127.0.0.1"} and parsed.port
+    body = urlencode(form).encode("utf-8")
+    reader, writer = await asyncio.open_connection("127.0.0.1", parsed.port)
+    try:
+        path = parsed.path + ("?" + parsed.query if parsed.query else "")
+        request = (
+            f"POST {path} HTTP/1.1\r\n"
+            f"Host: {parsed.netloc}\r\n"
+            "Content-Type: application/x-www-form-urlencoded\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("latin-1") + body
+        writer.write(request)
         await writer.drain()
         return await reader.read()
     finally:
@@ -282,6 +319,22 @@ class Provider:
         if self.mode == "unreachable":
             return False
         response = await loopback_get(url)
+        if self.provider == GOOGLE:
+            # Google Workspace serves a prominent pre-consent HTML disclosure at
+            # GET /launch and redirects (303) only after CSRF-protected POST /launch/confirm.
+            assert response.startswith(b"HTTP/1.1 200 OK\r\n"), response[:200]
+            body = response.split(b"\r\n\r\n", 1)[1].decode("utf-8")
+            assert "Review Google Workspace sign-in" in body
+            match = re.search(
+                r'action="/launch/confirm"[^>]*>.*?name="csrf_token"\s+value="([^"]+)"',
+                body,
+                re.DOTALL,
+            )
+            assert match is not None, "disclosure page missing CSRF confirm form"
+            csrf_token = html.unescape(match.group(1))
+            confirm_url = url.removesuffix("/launch") + "/launch/confirm"
+            response = await loopback_post_form(confirm_url, {"csrf_token": csrf_token})
+            assert response.startswith(b"HTTP/1.1 303 See Other\r\n"), response[:200]
         location = next(
             line.split(b": ", 1)[1]
             for line in response.split(b"\r\n")
@@ -1158,7 +1211,11 @@ def test_add_only_identity_decision_serializes_two_sqlite_connections(tmp_path):
             row, added = a.result(timeout=5)
             same_row, matched_new = b.result(timeout=5)
             assert added and not matched_new
-            assert row == same_row and row.data["access"] == "test-first"
+            from local_operator.plugins.token_seal import unseal_plugin_tokens
+
+            assert row == same_row
+            assert "access" not in row.data
+            assert unseal_plugin_tokens(row.data, tmp_path)["access"] == "test-first"
             assert first.list_credentials(MICROSOFT_365_AUTH_PROVIDER) == [row]
     finally:
         first.close()

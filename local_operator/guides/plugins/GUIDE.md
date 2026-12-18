@@ -17,10 +17,18 @@ This guide is for the first-party native `google-workspace` and `microsoft-365` 
 
 ## Keep permissions and accounts intentional
 
-- **Gmail / Google Workspace:** `gmail_read_draft` is the default. It requests Gmail read and compose scopes; Google's compose scope itself allows sending. The plugin's separate `gmail_send` bundle requests sending and message modification. Other supported opt-ins are `calendar` and `drive`; no full-Drive grant is requested here.
+- **Gmail / Google Workspace:** `gmail_read_draft` is the sole default bundle. It requests `gmail.readonly` (search and read messages, threads, and attachments you ask about) and `gmail.compose` (create reply drafts in your Gmail Drafts folder; Google's compose scope itself technically permits sending, while read-and-draft creates drafts without sending). Sending (`gmail_send`), Calendar (`calendar`), and Drive (`drive`) are opt-in bundles requested only when explicitly named; no full-Drive grant is requested by default.
+- **Pre-consent disclosure & Google data handling:** Before Google sign-in begins, Local Operator shows an explicit in-app disclosure gate (never bypassed by `--yolo` or auto-approve) and a local browser review page before redirecting to Google. Local Operator (OAuth app: **Radient Cloud**) sends Google API requests directly over HTTPS from your device to Google; Radient's OAuth broker is stateless and stores no OAuth tokens or Gmail data. Message or file content you direct an agent to process is sent to your configured AI model provider solely to fulfill your request. OAuth tokens are encrypted at rest locally on your device. Local Operator adheres to the Google API Services User Data Policy (`https://developers.google.com/terms/api-services-user-data-policy`) and Google Workspace API User Data and Developer Policy, including Limited Use — never sold, never used for advertising, and never used to train generalized AI/ML models. See the Privacy Policy at `https://radienthq.com/privacy-policy#privacy-google-workspace`.
 - **Outlook / Microsoft 365:** `mail_read_draft` is the default. Microsoft grants `Mail.ReadWrite` for mail and drafts, not `Mail.Send`. Supported opt-ins are `mail_send`, `calendar`, `onedrive`, and `sharepoint`. Your organization may require approval for selected access.
 - Only include `optional_bundles` when the operator explicitly names them in the same setup request, for example **“Connect my Outlook including calendar”**. You may decline individual permissions in the provider's consent screen. Do not widen scopes to work around a missing permission.
 - To add a different account, the operator can say **“Connect another Gmail account”** or **“Add a second Outlook account.”** Use `op=connect` with `add_account=true` and let the operator choose the other identity in the browser. Existing accounts and their grants are left intact. Selecting an existing identity does not replace its grant. This tool does not reset, remove, reauthenticate, or upgrade existing accounts.
+
+## Manage and delete your data
+
+- **List connected accounts (token-free):** run `lop plugins accounts` (or `lop plugins accounts google-workspace` / `lop plugins accounts microsoft-365`, optionally with `--json`).
+- **Disconnect and delete local OAuth tokens:** run `lop plugins disconnect google-workspace` (or pass `--account <email|label|account_id>` when multiple accounts are connected, or `--all` to remove every account for that provider). Disconnecting removes both the account row from `auth.db` and its encrypted access/refresh tokens from Local Operator's local SecretStore.
+- **Delete local session transcripts:** remove saved sessions under `~/.local-operator/sessions/` (or via `lop sessions`) if you also want to erase local conversation history that referenced email content.
+- **Revoke Google access remotely:** remove **Local Operator / Radient Cloud** anytime at `https://myaccount.google.com/permissions`.
 
 ## If setup cannot finish
 
