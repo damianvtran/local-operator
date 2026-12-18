@@ -31662,8 +31662,44 @@ class Session:
             # ended. The inner ``finally`` runs that teardown exactly once whether the
             # join returns, raises or is cancelled, and a pending ``CancelledError``
             # still propagates to the caller afterwards (it is never swallowed here).
+            _guard_friction_v1: dict[str, Any] | None = None
             try:
                 await self._stop_in_turn_keepalive(clear_tools=True)
+                if _guard_ctx_token is not None:
+                    try:
+                        from local_operator.guard import work_runtime as _guard_rt
+
+                        _pre_live_team = getattr(self, "active_team", None)
+                        _pre_live_team_id = (
+                            str(getattr(_pre_live_team, "id", "") or "")
+                            if _pre_live_team is not None
+                            else ""
+                        )
+                        _pre_user_aborted = _guard_user_aborted or (
+                            self._abort_requested and not _guard_provider_error
+                        )
+                        if _pre_live_team_id == _guard_team_id and not _pre_user_aborted:
+                            _pre_outcome = (
+                                _guard_rt._act.TERMINAL_DROPPED
+                                if _guard_provider_error
+                                else _guard_rt._act.TERMINAL_DONE
+                            )
+                            _seam = getattr(self, "supplement_seam", None)
+                            _cls_svc = _seam() if callable(_seam) else None
+                            if _cls_svc is not None:
+                                _guard_friction_v1 = await _guard_rt.evaluate_active_trace_friction(
+                                    self._config_dir,
+                                    self._session_id,
+                                    outcome=_pre_outcome,
+                                    classification_service=_cls_svc,
+                                    messages=new_messages,
+                                    enrichment={"tool_call_count": _guard_turn_tool_calls},
+                                    team_id=_pre_live_team_id or None,
+                                )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001 -- Guard friction never blocks turn close
+                        _guard_friction_v1 = None
             finally:
                 try:
                     from local_operator.guard import diagnostics as _guard_diag
@@ -31722,6 +31758,8 @@ class Session:
                                     cache_missed_tokens=_guard_turn_cache_missed_tokens or None,
                                     team_label=_guard_team_label or None,
                                 )
+                                if _guard_friction_v1 is not None:
+                                    _turn_enrichment["friction_v1"] = _guard_friction_v1
                                 _guard_rt.settle_auto_work_turn(
                                     self._config_dir,
                                     self._session_id,

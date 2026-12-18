@@ -42230,7 +42230,7 @@ async def execute_ask(
         # actions. A parallel close can win before both, not in between them.
         lock = handoff_resource.lock if handoff_resource is not None else contextlib.nullcontext()
         async with lock:
-            return await _queue_ask_receipt(
+            queued_res = await _queue_ask_receipt(
                 tool_call_id,
                 questions,
                 params.timeout,
@@ -42238,6 +42238,11 @@ async def execute_ask(
                 context,
                 handoff_surface=handoff_surface,
             )
+        if not queued_res.is_error and "local_operator.guard.work_runtime" in sys.modules:
+            _guard_rt = sys.modules.get("local_operator.guard.work_runtime")
+            if _guard_rt is not None:
+                _guard_rt.observe_queued_ask_call()
+        return queued_res
     # A HOST THAT KNOWS IT CANNOT ASK REFUSES IN WORDS (review round 1,
     # MINOR-1 / QA Q1). ``AskUnavailableError`` is raised only by the
     # queued-only ask surface when something awaits it with the engine off;

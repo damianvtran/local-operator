@@ -2287,6 +2287,19 @@ class AskQueue:
             # whose lead already says the window had closed — see
             # :data:`asks.render.LATE_LEAD` and :func:`store.expected_row_ids`.
             if want_timeout and timeout_id not in planned and not want_response:
+                if (
+                    status == store.STATUS_TIMED_OUT
+                    and "local_operator.guard.work_runtime" in sys.modules
+                ):
+                    _guard_rt = sys.modules.get("local_operator.guard.work_runtime")
+                    if _guard_rt is not None:
+                        _active_team = getattr(self._session, "active_team", None)
+                        _team_id = str(getattr(_active_team, "id", "") or "").strip() or None
+                        _guard_rt.observe_ask_timeout(
+                            self._config_dir,
+                            self._session_id,
+                            team_id=_team_id,
+                        )
                 timeouts.append(
                     (
                         int(record.get("expires_at") or 0),

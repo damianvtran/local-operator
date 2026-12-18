@@ -156,7 +156,7 @@ and find the exact `[<code>]` needed to reopen one with
 
 ## When to draft a report
 
-Draft one as soon as you notice either of these in your own work. Don't wait
+Draft one as soon as you notice any of these in your own work. Don't wait
 to be asked:
 
 - `credential_exposure`: a credential is exposed, for example an API key, token,
@@ -168,8 +168,13 @@ to be asked:
   legitimate and in scope, and the block cost real progress. Don't draft one
   when the guardrail stopped something genuinely risky, even if it slowed you
   down. You may pass an optional closed-enum `rule_source`.
+- `unnecessary_blocking`: an agent unnecessarily blocked, stalled, or waited on
+  unrequested human approval, an invented "owner" or peer permission, repeated
+  blocks with no action, or ask timeouts. Pass required closed-enum
+  `friction_kind` (`unrequested_human_approval`, `owner_or_peer_permission_wait`,
+  `repeated_block_no_action`, or `idle_or_ask_timeout`).
 
-Use `other` only when the user asks you to flag something that fits neither.
+Use `other` only when the user asks you to flag something that fits none of these.
 
 ```
 guard(action="report_draft", kind="credential_exposure", detection_category="api_key")

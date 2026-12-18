@@ -138,6 +138,7 @@ _NOTIFICATION_RULE_EVENT_TYPES = frozenset(
         "guardrail_ask",
         "guardrail_error",
         "excessive_guardrail",
+        "excessive_blocking_friction",
         "other_report",
     }
 )
@@ -188,8 +189,8 @@ _FORBIDDEN_TEXT_CODEPOINTS: frozenset[int] = frozenset(
     {0x061C, 0x200E, 0x200F, 0xFEFF} | set(range(0x202A, 0x202F)) | set(range(0x2066, 0x206A))
 )
 
-# Closed 31-code advisory catalog mirrored from agent-server internal/guard/advisory_state.go:
-# 18 org-scope codes (6 Q1 security + 12 Q3 org diagnostics) + 13 member-scope codes.
+# Closed 33-code advisory catalog mirrored from agent-server internal/guard/advisory_state.go:
+# 19 org-scope codes (6 Q1 security + 13 Q3 org diagnostics) + 14 member-scope codes.
 ORG_ADVISORY_CODES: tuple[str, ...] = (
     # Q1 Security (6)
     "credential_exposure_detected",
@@ -198,7 +199,7 @@ ORG_ADVISORY_CODES: tuple[str, ...] = (
     "outdated_harness_security_rules",
     "high_guardrail_block_friction",
     "guardrail_evaluation_errors",
-    # Q3 Org Diagnostics (12)
+    # Q3 Org Diagnostics (13)
     "org_credential_exposures",
     "org_guardrails_weakened",
     "org_unhealthy_mcp_servers",
@@ -211,6 +212,7 @@ ORG_ADVISORY_CODES: tuple[str, ...] = (
     "org_api_spend_spike",
     "org_subscription_usage_surge",
     "org_excessive_human_approval_asks",
+    "org_unnecessary_agent_blocking",
 )
 MEMBER_ADVISORY_CODES: tuple[str, ...] = (
     "guardrails_disabled",
@@ -226,6 +228,7 @@ MEMBER_ADVISORY_CODES: tuple[str, ...] = (
     "api_spend_spike",
     "subscription_usage_surge",
     "excessive_human_approval_asks",
+    "unnecessary_agent_blocking",
 )
 _ORG_ADVISORY_CODE_SET: frozenset[str] = frozenset(ORG_ADVISORY_CODES)
 _MEMBER_ADVISORY_CODE_SET: frozenset[str] = frozenset(MEMBER_ADVISORY_CODES)
@@ -255,6 +258,7 @@ AdvisoryCodeLiteral = Literal[
     "org_api_spend_spike",
     "org_subscription_usage_surge",
     "org_excessive_human_approval_asks",
+    "org_unnecessary_agent_blocking",
     "guardrails_disabled",
     "credential_exposure_reported",
     "guardrails_critical_override",
@@ -268,6 +272,7 @@ AdvisoryCodeLiteral = Literal[
     "api_spend_spike",
     "subscription_usage_surge",
     "excessive_human_approval_asks",
+    "unnecessary_agent_blocking",
 ]
 AdvisoryStatusLiteral = Literal["active", "acknowledged", "addressed", "dismissed"]
 AdvisoryScopeLiteral = Literal["me", "org", "member"]
@@ -318,6 +323,13 @@ RuleSourceLiteral = Literal[
     "unknown",
 ]
 
+FrictionKindLiteral = Literal[
+    "unrequested_human_approval",
+    "owner_or_peer_permission_wait",
+    "repeated_block_no_action",
+    "idle_or_ask_timeout",
+]
+
 EffortLiteral = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 SeverityLiteral = Literal["critical", "high", "medium", "low"]
 WorkflowClassLiteral = Literal[
@@ -349,7 +361,10 @@ class GuardParams(BaseModel):
             "notification_rules"
         )
     )
-    kind: Literal["credential_exposure", "excessive_guardrail", "other"] | None = Field(
+    kind: (
+        Literal["credential_exposure", "excessive_guardrail", "unnecessary_blocking", "other"]
+        | None
+    ) = Field(
         default=None, description="report_draft: what you observed. No secret or detail is sent."
     )
     detection_category: DetectionCategoryLiteral | None = Field(
@@ -359,6 +374,13 @@ class GuardParams(BaseModel):
     rule_source: RuleSourceLiteral | None = Field(
         default=None,
         description="report_draft: optional closed-enum guardrail rule source.",
+    )
+    friction_kind: FrictionKindLiteral | None = Field(
+        default=None,
+        description=(
+            "report_draft: required closed-enum reason when kind='unnecessary_blocking' "
+            "(forbidden for other kinds)."
+        ),
     )
     tenant: str | None = Field(
         default=None, description="Org tenant id; omit when there is one Guard org."
@@ -606,6 +628,21 @@ class GuardParams(BaseModel):
         # receive an actionable validation error instead of an opaque HTTP 400.
         if self.action != "diagnose_asks" and (self.days is not None or self.repo_path is not None):
             raise ValueError("days and repo_path are only valid for action='diagnose_asks'")
+        if self.action != "report_draft" and self.friction_kind is not None:
+            raise ValueError("friction_kind is only valid for action='report_draft'")
+        if self.action == "report_draft":
+            if self.kind == "unnecessary_blocking":
+                if self.friction_kind is None:
+                    raise ValueError(
+                        "report_draft with kind='unnecessary_blocking' requires friction_kind"
+                    )
+                if self.detection_category is not None or self.rule_source is not None:
+                    raise ValueError(
+                        "detection_category and rule_source are not allowed when "
+                        "kind='unnecessary_blocking'"
+                    )
+            elif self.friction_kind is not None:
+                raise ValueError("friction_kind is only valid when kind='unnecessary_blocking'")
         if self.action == "traces" and self.limit is not None and self.limit > _MAX_TRACES_LIMIT:
             raise ValueError(f"limit for traces must be between 1 and {_MAX_TRACES_LIMIT}")
         if self.action == "advisory_history":
@@ -693,6 +730,9 @@ _DESCRIPTION = (
     "in your work (a key in output, a file, a log) or a guardrail blocking legitimate "
     "work, draft a report with report_draft: closed kind (and optional bounded "
     "detection_category/rule_source) only, never the value or any file path. "
+    "When you observe unnecessary blocking (unrequested human approval, waiting for an "
+    "owner or peer permission, repeated blocks with no action, or ask timeouts), draft "
+    "with report_draft(kind='unnecessary_blocking', friction_kind=...). "
     "A person sends or discards it in /guard; you cannot send it. status shows whether "
     "this computer shares Guard stats. my_insights returns your own models, harnesses, "
     "cache hit rate, latency, harness version, teams/skills freshness, guardrail health, "
@@ -970,6 +1010,7 @@ def _project_advisory_handoff(
         "credential_exposure",
         "guardrail_block",
         "guardrail_error",
+        "excessive_blocking_friction",
     ):
         selectors["event_type"] = args["event_type"]
     elif action == "my_insights" and "workflow_class" in args:
@@ -3958,7 +3999,8 @@ def _execute(
         return _error(
             tool_call_id,
             TOOL_NAME,
-            "report_draft needs kind: credential_exposure, excessive_guardrail or other.",
+            "report_draft needs kind: credential_exposure, excessive_guardrail, "
+            "unnecessary_blocking or other.",
         )
     picked = _pick_tenant(params.tenant, [(s.tenant, s.org) for s in states])
     if isinstance(picked, str):
@@ -3971,7 +4013,14 @@ def _execute(
         params.kind,
         detection_category=params.detection_category,
         rule_source=params.rule_source,
+        friction_kind=params.friction_kind,
     )
+    if params.kind == "unnecessary_blocking" and draft.friction_kind and active_session is not None:
+        _wr.observe_friction_self_report(
+            active_session[0],
+            active_session[1],
+            friction_kind=draft.friction_kind,
+        )
     lead = "Drafted" if created else "Already drafted"
     details: dict[str, Any] = {
         "action": "report_draft",
@@ -3984,6 +4033,8 @@ def _execute(
         details["detection_category"] = draft.detection_category
     if draft.rule_source:
         details["rule_source"] = draft.rule_source
+    if draft.friction_kind:
+        details["friction_kind"] = draft.friction_kind
     return _text(
         tool_call_id,
         TOOL_NAME,
