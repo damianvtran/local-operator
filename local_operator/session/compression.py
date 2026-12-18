@@ -4149,7 +4149,11 @@ def run_compression(
             # as "already compressed" AND has no readable transcript, so it
             # would never be revisited (review M2). One stat per candidate.
             if _recover_quarantine(directory):
-                activity = _plain_transcript_mtime(directory)
+                # Leave the recovered plain transcript on disk for this pass so
+                # the next pass starts from a clean slate (matching
+                # `_recover_quarantine`'s contract and preventing tight crash loops).
+                skip(name, "recovered from interrupted compression")
+                continue
         plain_present = plain_path(directory).exists()
         if not plain_present:
             skip(
