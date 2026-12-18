@@ -5632,6 +5632,42 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                                 raw_images, root=store_root(request)
                             )
                         images = await bridge.prepare_peer_images(raw_images)
+                        if body.mode == "steer":
+                            # Synchronously forward mid-turn steers directly to any
+                            # live non-terminal ComputerUseWorker owned by this
+                            # session so ``record.generation`` advances BEFORE the
+                            # next OS action can fire, and publish live SSE feedback.
+                            from local_operator.computer_use.worker import (
+                                find_active_workers_for_session,
+                            )
+
+                            for worker_ctrl, worker_rec in find_active_workers_for_session(
+                                session_id
+                            ):
+                                try:
+                                    await worker_ctrl.steer(
+                                        worker_rec.worker_id,
+                                        command="instruct",
+                                        instruction=body.text,
+                                    )
+                                    announce_steer = getattr(
+                                        pool, "announce_computer_worker_steered", None
+                                    )
+                                    if callable(announce_steer):
+                                        res = announce_steer(
+                                            session_id,
+                                            worker_id=worker_rec.worker_id,
+                                            generation=worker_rec.generation,
+                                            request_id=body.request_id,
+                                        )
+                                        if inspect.isawaitable(res):
+                                            await res
+                                except Exception:  # noqa: BLE001 — parent steer still proceeds
+                                    logger.debug(
+                                        "direct computer worker steer skipped for %s",
+                                        worker_rec.worker_id,
+                                        exc_info=True,
+                                    )
                         detail, duplicate = await bridge.remote.admit_prompt(
                             body.text,
                             command_id=body.request_id,

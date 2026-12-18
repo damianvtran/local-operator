@@ -160,6 +160,27 @@ _LIVE_CONTROLLERS_LOCK = threading.Lock()
 _LIVE_CONTROLLERS: dict[str, "weakref.ref[ComputerUseWorkerController]"] = {}
 
 
+def find_active_workers_for_session(
+    session_id: str,
+) -> list[tuple["ComputerUseWorkerController", "ComputerUseWorkerRecord"]]:
+    """Return all live non-terminal ComputerUseWorker records owned by ``session_id``.
+
+    Used by desktop ``mode="steer"`` and voice admission routes to synchronously
+    forward mid-turn instructions directly to running workers in-process (bumping
+    ``record.generation`` before the next OS action fires).
+    """
+    if not session_id:
+        return []
+    matches: list[tuple[ComputerUseWorkerController, ComputerUseWorkerRecord]] = []
+    for controller in list_live_controllers():
+        if controller.session_id != session_id:
+            continue
+        for record in list(controller._workers.values()):
+            if not record.is_terminal():
+                matches.append((controller, record))
+    return matches
+
+
 def register_live_controller(controller: "ComputerUseWorkerController") -> None:
     if not controller.session_id:
         return
@@ -372,8 +393,11 @@ class ComputerUseWorkerController:
         if self._system1_adapter is None:
             from local_operator.computer_use.system1 import System1VisualAdapter
 
+            parent = self._parent_session()
+            parent_auth = getattr(getattr(parent, "_stream_fn", None), "_auth_store", None)
             self._system1_adapter = System1VisualAdapter(
                 config_dir=self._config_dir,
+                auth_store=parent_auth,
                 session_id=self.session_id,
             )
             self._owns_system1_adapter = True

@@ -7658,6 +7658,9 @@ class Session:
         # while tools are running and are aborted/joined before the next model
         # turn dispatches.
         self._in_turn_active_tools: set[str] = set()
+        # Narrow stream-only preemption signal registered by AgentLoop while
+        # streaming a model response (cleared before tool execution starts).
+        self._active_stream_preempt: AbortSignal | None = None
         self._in_turn_keepalive_task: asyncio.Task[None] | None = None
         self._in_turn_keepalive_signal: AbortSignal | None = None
         # Monotonic timestamp anchoring the active turn's cache-TTL clock
@@ -15680,6 +15683,22 @@ class Session:
         for message in snapshot:
             self._steering_queue.put_nowait(message)
         return snapshot
+
+    def _set_active_stream_preempt(self, signal: AbortSignal | None) -> None:
+        self._active_stream_preempt = signal
+
+    def interrupt_stream_for_steer(self, reason: str = "voice_steer_superseded") -> bool:
+        """Preempt an obsolete non-tool LLM stream so a mid-turn steer lands in <20ms.
+
+        Only fires when a model response is actively streaming AND no tool calls
+        are executing (``_in_turn_active_tools`` is empty). Never sets the
+        turn-level abort signal and never penalizes provider failover state.
+        """
+        preempt = self._active_stream_preempt
+        if preempt is None or self._in_turn_active_tools:
+            return False
+        preempt.abort(reason)
+        return True
 
     def steer_message(self, message: Message, delivery: BusyDelivery | str | None = None) -> None:
         """Queue a caller-built steering message, sharing the caller's object.
@@ -31189,6 +31208,7 @@ class Session:
                 ),
                 get_native_replay_floor=lambda: self._inline_ui_replay_floor,
                 get_steering_messages=self._drain_steering,
+                register_stream_preempt=self._set_active_stream_preempt,
                 has_steering_messages=lambda: not self._steering_queue.empty(),
                 drain_steering_on_open=drain_steering_on_open,
                 opening_drain_held_input=self._opening_drain_held_input,
@@ -31607,6 +31627,10 @@ class Session:
                     if not event.is_error:
                         self._record_project_sync_tool_end(event.tool_name, tool_args, details)
                 if isinstance(event, TurnEndEvent):
+                    # GAP-F4: Metered recovery re-probe between long parent tool
+                    # batches (not only in ComputerUseWorker) so multi-step
+                    # direct turns recover to primary after cooldown expires.
+                    self.request_route_reprobe_if_due()
                     # Defense-in-depth boundary: an unmatched ToolExecutionStartEvent
                     # must never leave ``_in_turn_active_tools`` populated or a
                     # keep-alive task alive across model turns.

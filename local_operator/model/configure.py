@@ -18,6 +18,7 @@ and dispatching to the right wire client through
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import functools
 import inspect
@@ -29,6 +30,7 @@ import re
 import threading
 import time
 import uuid
+import weakref
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
@@ -5021,6 +5023,14 @@ class SessionStreamFn:
         # notice handler above — the stream owns routing, the session owns
         # ordered event delivery.
         self._route_handler: Callable[[Any, str], Awaitable[None] | None] | None = None
+        # Deduped background usage-refresh task when serving immediately from a
+        # sticky fallback under ``usageAwareFallback: true`` (GAP-F3).
+        self._bg_usage_refresh_task: asyncio.Task[None] | None = None
+        self._bg_usage_refresh_started_at: float = 0.0
+        self._in_stream_call_preflight: bool = False
+        # Optional parent stream mirror callback installed on inherit-model
+        # forked children (MEDIUM-1); guarded by selector/epoch/fault gates.
+        self._parent_route_mirror: Callable[[], None] | None = None
         # The mesh credential binding recorder, installed by the session factory
         # (``set_credential_binding``): every request boundary notes the
         # credential serving this session, so the durable binding row tracks the
@@ -5710,14 +5720,24 @@ class SessionStreamFn:
             )
         return notices
 
-    def fork(self, session_id: str, *, cache_lineage_id: str | None = None) -> "SessionStreamFn":
+    def fork(
+        self,
+        session_id: str,
+        *,
+        cache_lineage_id: str | None = None,
+        inherit_route_state: bool = False,
+        primary_selector: str | None = None,
+    ) -> "SessionStreamFn":
         """Create a conversation owner sharing transport and parent activity count.
 
         Route pins, callbacks, effort decisions and usage attribution are local
-        to the child. Cache lineage sharing is opt-in for true transcript forks;
-        a fresh delegated prompt does not inherit a parent's cache identity.
-        Nested forks retain the same parent-owned counter so one scalar answers
-        whether any delegated model request is outstanding.
+        to the child. When ``inherit_route_state`` is True (an inherit-model
+        child running the parent's primary model with no launch pin), snapshot-
+        copy the parent's active failover route state so the child does not
+        cold-hit a dead primary or benched intermediate hop; the child still
+        owns its own ``FailoverRouteState`` instance and never shares mutable
+        state by reference. Cache lineage sharing is opt-in for true transcript
+        forks and one-way seeds the child's healthy OAuth sticky credential.
         """
         if self._closed:
             raise RuntimeError("cannot fork a closed session stream")
@@ -5747,6 +5767,35 @@ class SessionStreamFn:
         # Inherit active scoped request budgets so any descendant spawned during
         # a bounded repair turn or budgeted subagent shares the same atomic cap.
         child._scoped_request_budgets = list(getattr(self, "_scoped_request_budgets", ()))
+        if inherit_route_state:
+            parent_selector = self._primary_selector
+            if primary_selector is None or parent_selector is None or parent_selector == primary_selector:
+                src = self._route_state
+                dst = child._route_state
+                dst.active = src.active
+                dst.primary_retry_at_ms = src.primary_retry_at_ms
+                dst.quota_pinned = src.quota_pinned
+                dst.target_retry_at_ms = dict(src.target_retry_at_ms)
+                dst.fast_refused = set(src.fast_refused)
+                dst.route_epoch_ms = src.route_epoch_ms
+                dst.settled_at_ms = src.settled_at_ms
+                dst.settled_fault_kind = src.settled_fault_kind
+                dst.settled_verified = src.settled_verified
+                # Never inherit an in-flight probe flag; the child earns its own probe.
+                dst.primary_probe_pending = False
+                child._primary_selector = parent_selector or primary_selector
+                child._usage_checked_selector = self._usage_checked_selector
+                child._usage_checked_at = self._usage_checked_at
+                # Install a strictly gated child->parent settled-route mirror.
+                parent_ref = weakref.ref(self)
+
+                def _mirror_to_parent() -> None:
+                    parent = parent_ref()
+                    if parent is None or parent._closed:
+                        return
+                    parent._mirror_child_route_state(child)
+
+                child._parent_route_mirror = _mirror_to_parent
         if cache_lineage_id:
             # A TRUE transcript fork replays a byte-identical prefix, so the
             # parent's host is genuinely warm for it — the same reasoning that
@@ -5778,7 +5827,64 @@ class SessionStreamFn:
             child._provider_slow_released = {
                 model: set(hosts) for model, hosts in self._provider_slow_released.items()
             }
+            # One-way seed the child's own AuthStore sticky + valid affinity
+            # receipt slots so the forked transcript hits the parent's cached
+            # OAuth account on turn 1 without sharing mutable state.
+            seed_copy = getattr(self._auth_store, "copy_warm_sticky_seed", None)
+            if callable(seed_copy) and self._session_id:
+                try:
+                    seed_copy(self._session_id, session_id)
+                except Exception:  # noqa: BLE001
+                    logger.debug("Warm sticky seed copy failed", exc_info=True)
         return child
+
+    def _mirror_child_route_state(self, child: "SessionStreamFn") -> None:
+        """Merge a verified settled route from an inherit-model child into parent.
+
+        Enforces all four MEDIUM-1 safety invariants:
+        1. ``child._route_state.launch_pin is None`` and matching primary selector.
+        2. Only mirrors verified completions (``settled_verified is True``);
+           fallback activations must be provider-level faults (``quota`` or
+           ``server``), never request/billing/aborted/cancelled faults.
+        3. Monotonic epoch/timestamp gate: ignores any stale child settle older
+           than the parent's latest route epoch or primary success.
+        4. Never mirrors ``quota_pinned=True`` with ``primary_retry_at_ms == 0``;
+           always preserves at least a 60s cooldown floor.
+        """
+        c_state = child._route_state
+        p_state = self._route_state
+        if c_state.launch_pin is not None:
+            return
+        if not child._primary_selector or child._primary_selector != self._primary_selector:
+            return
+        if not c_state.settled_verified:
+            return
+        if c_state.settled_at_ms <= p_state.route_epoch_ms:
+            return
+        now_ms = int(time.time() * 1000)
+        # Always merge still-active fallback target benches (advisory).
+        for key, deadline in c_state.target_retry_at_ms.items():
+            if deadline > now_ms:
+                p_state.target_retry_at_ms[key] = max(p_state.target_retry_at_ms.get(key, 0), deadline)
+        if c_state.active is not None:
+            if c_state.settled_fault_kind not in ("quota", "server"):
+                return
+            min_retry = now_ms + 60_000
+            retry_at = max(c_state.primary_retry_at_ms, min_retry)
+            p_state.active = c_state.active
+            p_state.primary_retry_at_ms = max(p_state.primary_retry_at_ms, retry_at)
+            p_state.quota_pinned = c_state.quota_pinned
+            p_state.settled_at_ms = c_state.settled_at_ms
+            p_state.settled_fault_kind = c_state.settled_fault_kind
+            p_state.settled_verified = True
+            p_state.route_epoch_ms = max(p_state.route_epoch_ms + 1, c_state.settled_at_ms)
+            p_state.cancel_primary_probe()
+        elif p_state.active is not None:
+            # Child proved primary recovered cleanly after our pin!
+            p_state.clear()
+            p_state.settled_verified = True
+            p_state.settled_at_ms = c_state.settled_at_ms
+            p_state.route_epoch_ms = max(p_state.route_epoch_ms + 1, c_state.settled_at_ms)
 
     def subscribe_requests(self, handler: Callable[[Any], None]) -> Callable[[], None]:
         """Opt this stream's TREE into request-final observation.
@@ -6864,6 +6970,12 @@ class SessionStreamFn:
 
     async def _on_route_settle(self, target: Any, reason: str) -> None:
         """Forward the effective-route edge (fallback pinned / primary back)."""
+        mirror = getattr(self, "_parent_route_mirror", None)
+        if callable(mirror):
+            try:
+                mirror()
+            except Exception:  # noqa: BLE001
+                logger.debug("child->parent route mirror failed on settle", exc_info=True)
         if target is None:
             # The recovery deserves the same narration the failure got: the
             # fallback edge printed "falling back to X", and without this line
@@ -7362,7 +7474,57 @@ class SessionStreamFn:
             base=getattr(self._auth_store, "_config_dir", None),
         )
 
-    async def preflight_usage(self, model: ModelSpec, *, consume_boundary: bool = True) -> None:
+    RECOVERY_HYSTERESIS_PERCENT: float = 5.0
+    PREFLIGHT_QUOTA_COOLDOWN_MS: int = 60_000
+    BACKGROUND_USAGE_REFRESH_MIN_GAP_S: float = 15.0
+
+    async def _has_primary_api_key_fallback(self, model: ModelSpec) -> bool:
+        """True when primary provider still has a healthy non-OAuth (API-key) tier."""
+        try:
+            alt = await self._auth_store.get_oauth_access(
+                model.provider,
+                self._session_id,
+                read_only=True,
+                model_id=model.model_id,
+            )
+        except Exception:  # noqa: BLE001
+            return False
+        return alt is not None and alt.kind != "oauth"
+
+    def _schedule_background_usage_refresh(self, model: ModelSpec) -> None:
+        """Refresh usage off the hot turn path when already sticky on a fallback."""
+        if self._closed:
+            return
+        existing = getattr(self, "_bg_usage_refresh_task", None)
+        if existing is not None and not existing.done():
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_bg_usage_refresh_started_at", 0.0) < self.BACKGROUND_USAGE_REFRESH_MIN_GAP_S:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._bg_usage_refresh_started_at = now
+
+        async def _refresh() -> None:
+            try:
+                await self.preflight_usage(
+                    model, consume_boundary=False, non_blocking_sticky=False
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                logger.debug("background usage refresh failed", exc_info=True)
+
+        self._bg_usage_refresh_task = loop.create_task(_refresh())
+
+    async def preflight_usage(
+        self,
+        model: ModelSpec,
+        *,
+        consume_boundary: bool = True,
+    ) -> None:
         """Check reliable OAuth quota once per user-message boundary.
 
         Unknown/unreachable usage fails open. A low account is suppressed only
@@ -7420,6 +7582,20 @@ class SessionStreamFn:
         # cheaply. When ``usageAwareFallback`` is disabled no usage probe runs,
         # so quota pins must honor both guards just like transport pins.
         live_quota_reprobe = retry.usage_aware_fallback and self._route_state.quota_pinned
+
+        if (
+            self._in_stream_call_preflight
+            and live_quota_reprobe
+            and self._route_state.active is not None
+            and not self._route_state.primary_probe_pending
+            and not self._route_state.primary_retry_due()
+        ):
+            # GAP-F3: Already sticky on a healthy fallback within its cooldown.
+            # Serve this turn immediately without blocking voice/text TTFT on
+            # synchronous fetch_usage HTTP; refresh in the background so the
+            # NEXT turn probes primary once it recovers past hysteresis.
+            self._schedule_background_usage_refresh(model)
+            return
 
         now = time.monotonic()
         if (
@@ -7570,6 +7746,7 @@ class SessionStreamFn:
                         await self._route_state.activate(
                             fallback,
                             f"{model.provider} credentials temporarily unavailable",
+                            cooldown_ms=self.PREFLIGHT_QUOTA_COOLDOWN_MS,
                             quota=True,
                         )
                     else:
@@ -7595,7 +7772,24 @@ class SessionStreamFn:
                         else "no credential resolved while some row is unblocked"
                     )
                 return
-            if access.kind != "oauth" or access.credential_id in attempted_ids:
+
+            def _maybe_probe_on_indeterminate() -> bool:
+                # HIGH-2: Never strand a session on fallback forever when the
+                # primary uses an API key, has no usage endpoint, or returns an
+                # indeterminate report — once primary cooldown is due, arm one
+                # wire probe matching ``usageAwareFallback: false``.
+                if (
+                    self._route_state.active is not None
+                    and self._route_state.primary_retry_due()
+                ):
+                    self._route_state.schedule_primary_probe("primary model recovered")
+                    return True
+                return False
+
+            if access.credential_id in attempted_ids:
+                return
+            if access.kind != "oauth":
+                _maybe_probe_on_indeterminate()
                 return
             attempted_ids.add(access.credential_id)
 
@@ -7618,7 +7812,8 @@ class SessionStreamFn:
                 credential_id=access.credential_id,
             )
             if report is None:
-                self._log_pin_kept("usage report unavailable")
+                if not _maybe_probe_on_indeterminate():
+                    self._log_pin_kept("usage report unavailable")
                 return
             health = usage_health(
                 report,
@@ -7626,6 +7821,27 @@ class SessionStreamFn:
                 reserve_percent=retry.usage_reserve_percent,
             )
             if health.state == "healthy":
+                from local_operator.providers.failover import parse_selector
+
+                # MEDIUM-4: When already settled on a same-provider reserve hop,
+                # require remaining quota to clear reserve + hysteresis before
+                # flipping back to primary so boundary noise doesn't ping-pong
+                # prompt cache.
+                if (
+                    self._route_state.active is not None
+                    and health.remaining_fraction is not None
+                    and parse_selector(self._route_state.active.selector)[0] == model.provider
+                ):
+                    hysteresis_floor = min(
+                        1.0,
+                        (
+                            min(100.0, max(0.0, float(retry.usage_reserve_percent)))
+                            + self.RECOVERY_HYSTERESIS_PERCENT
+                        )
+                        / 100.0,
+                    )
+                    if health.remaining_fraction < hysteresis_floor:
+                        return
                 # Arm a one-shot probe rather than settling ahead of wire proof;
                 # ``stream_with_failover`` calls ``clear_settled`` once the
                 # primary completes a non-error stream. Also drop the
@@ -7639,7 +7855,8 @@ class SessionStreamFn:
                 # Fail-open, indeterminate: NOT a transition. Leave the latch as
                 # it stands so an unreadable probe between two low readings does
                 # not reset the dedup and let the next low reading re-announce.
-                self._log_pin_kept("usage health unknown")
+                if not _maybe_probe_on_indeterminate():
+                    self._log_pin_kept("usage health unknown")
                 return
 
             shared_remaining, tier_binding = shared_tier_saturation(
@@ -7795,7 +8012,12 @@ class SessionStreamFn:
                         f"— continuing until {model.provider} quota is exhausted",
                         "info",
                     )
-                    self._route_state.schedule_primary_probe("primary model still has quota")
+                    if (
+                        self._route_state.active is None
+                        or health.remaining_fraction is None
+                        or health.remaining_fraction >= self.RECOVERY_HYSTERESIS_PERCENT / 100.0
+                    ):
+                        self._route_state.schedule_primary_probe("primary model still has quota")
                     return
                 # The last account's family depletion is still a definite
                 # verdict even when no fallback exists. Persist only its binding
@@ -7808,6 +8030,14 @@ class SessionStreamFn:
                     health,
                     max(60_000, health.reset_after_ms or self.DEFAULT_USAGE_BLOCK_MS),
                 )
+                # HIGH-4: Check whether the primary provider still has a healthy
+                # lower-tier API key before jumping to an outer fallback provider.
+                if await self._has_primary_api_key_fallback(model):
+                    if self._route_state.active is not None:
+                        self._route_state.schedule_primary_probe(
+                            "primary provider api key available"
+                        )
+                    return
                 fallback = await self._first_available_fallback(
                     model,
                     reserve_percent=retry.usage_reserve_percent,
@@ -7846,6 +8076,7 @@ class SessionStreamFn:
                 await self._route_state.activate(
                     fallback,
                     f"{model.provider} {condition}{remaining} for {model.model_id}",
+                    cooldown_ms=self.PREFLIGHT_QUOTA_COOLDOWN_MS,
                     quota=True,
                 )
                 return
@@ -8017,6 +8248,7 @@ class SessionStreamFn:
                 f"{model.provider} {condition}{remaining} — continuing until "
                 f"{model.provider} quota is exhausted",
                 keep_effort=False,
+                remaining_fraction=health.remaining_fraction,
             )
             return False
 
@@ -8065,7 +8297,15 @@ class SessionStreamFn:
                             f"— resuming {model.provider}",
                             "info",
                         )
-                        self._route_state.schedule_primary_probe("recovered account has quota")
+                        if (
+                            self._route_state.active is None
+                            or rec_health.remaining_fraction is None
+                            or rec_health.remaining_fraction
+                            >= self.RECOVERY_HYSTERESIS_PERCENT / 100.0
+                        ):
+                            self._route_state.schedule_primary_probe(
+                                "recovered account has quota"
+                            )
                     return False
                 # Recovered but depleted: the shared policy re-blocks and
                 # activates the fallback; whether a sibling then takes over
@@ -8083,6 +8323,13 @@ class SessionStreamFn:
                     usage_memo,
                     boundary_sticky_id,
                 )
+            # HIGH-4: Every OAuth account on this provider is depleted; check
+            # whether a lower-tier API key on the same provider can serve before
+            # jumping to an outer fallback provider.
+            if await self._has_primary_api_key_fallback(model):
+                if self._route_state.active is not None:
+                    self._route_state.schedule_primary_probe("primary provider api key available")
+                return False
 
         if not siblings and fallback is None:
             from local_operator.providers.failover import PINNED_FALLBACK_SAME_FAMILY
@@ -8162,6 +8409,7 @@ class SessionStreamFn:
                 f"{model.provider} {condition}{remaining} — staying on this account to "
                 "keep the prompt cache warm",
                 keep_effort=True,
+                remaining_fraction=health.remaining_fraction,
             )
             return False
 
@@ -8222,12 +8470,19 @@ class SessionStreamFn:
         await self._route_state.activate(
             fallback,
             f"{model.provider} {condition}{remaining}",
+            cooldown_ms=self.PREFLIGHT_QUOTA_COOLDOWN_MS,
             quota=True,
         )
         return False
 
     async def _settle_on_reserve_account(
-        self, model: ModelSpec, fallback: Any, text: str, *, keep_effort: bool
+        self,
+        model: ModelSpec,
+        fallback: Any,
+        text: str,
+        *,
+        keep_effort: bool,
+        remaining_fraction: float | None = None,
     ) -> None:
         """Keep serving on an account that is low but still holds quota.
 
@@ -8259,8 +8514,22 @@ class SessionStreamFn:
         if fallback is not None and not keep_effort:
             fallback_provider, _model_id = parse_selector(fallback.selector)
             if fallback_provider == model.provider:
-                await self._route_state.activate(fallback, text, quota=True)
+                await self._route_state.activate(
+                    fallback,
+                    text,
+                    cooldown_ms=self.PREFLIGHT_QUOTA_COOLDOWN_MS,
+                    quota=True,
+                )
                 return
+        # MEDIUM-4: When already settled on a warm fallback after depletion, do
+        # not bounce back to primary on a tiny 1% rolling tick; wait until
+        # remaining quota clears the hysteresis floor (>= 5%) or is uncapped.
+        if (
+            self._route_state.active is not None
+            and remaining_fraction is not None
+            and remaining_fraction < self.RECOVERY_HYSTERESIS_PERCENT / 100.0
+        ):
+            return
         await self._announce_quota_change(
             f"{model.provider}/{model.model_id}", "account:reserve", text, "info"
         )
@@ -8883,7 +9152,11 @@ class SessionStreamFn:
             self._note_cache_prefix(request)
         if request.purpose == "turn" and not request.same_route_retry:
             self._arm_midturn_reprobe()
-            await self.preflight_usage(request.model)
+            self._in_stream_call_preflight = True
+            try:
+                await self.preflight_usage(request.model)
+            finally:
+                self._in_stream_call_preflight = False
         current_credential_id = (
             self._auth_store.session_credential_id(request.model.provider, self._session_id)
             if request.cache_diagnostics_previous_id is not None
@@ -9901,6 +10174,18 @@ class SessionStreamFn:
         if self._closed:
             return
         self._closed = True
+        bg_task = getattr(self, "_bg_usage_refresh_task", None)
+        if bg_task is not None and not bg_task.done():
+            bg_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await bg_task
+        self._bg_usage_refresh_task = None
+        mirror = getattr(self, "_parent_route_mirror", None)
+        if callable(mirror):
+            try:
+                mirror()
+            except Exception:  # noqa: BLE001
+                logger.debug("child->parent route mirror failed on close", exc_info=True)
         # This stream fn's Google comparison chain can never be used again;
         # evict it now instead of leaving it to the module-level LRU bound.
         from local_operator.providers.clients import forget_google_cache_chain

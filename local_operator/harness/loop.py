@@ -2720,7 +2720,7 @@ def _provider_turn_start(
 async def _abortable_stream(
     stream: AsyncIterator[StreamEvent],
     signal: AbortSignal | None,
-    cut: AbortSignal | None = None,
+    *cuts: AbortSignal | None,
 ) -> AsyncIterator[StreamEvent]:
     """Yield from ``stream`` but stop as soon as ``signal`` aborts.
 
@@ -2766,7 +2766,7 @@ async def _abortable_stream(
     watcher per signal rather than ``AbortSignal.any_of``: these watchers die
     in the ``finally`` below on every exit, so nothing outlives the stream.
     """
-    signals = [s for s in (signal, cut) if s is not None]
+    signals = [s for s in (signal, *cuts) if s is not None]
     if not signals:
         async for event in stream:
             yield event
@@ -3884,6 +3884,26 @@ class AgentLoop:
                     # ``_current_model``), so clearing here is what keeps the
                     # retreat bounded to the retry it announced.
                     effort_ceiling = None
+
+                    if stop_reason == "steer_superseded" and not (signal and signal.aborted):
+                        # Turn-preserving stream preemption: an obsolete non-tool
+                        # LLM stream was cut by a mid-turn voice/typed steer.
+                        # Drop the superseded assistant stub (if it carried no
+                        # tool calls), close the turn cleanly with zero failover
+                        # penalty, drain pending steering immediately, and loop.
+                        if not assistant.tool_calls:
+                            if context.messages and context.messages[-1] is assistant:
+                                context.messages.pop()
+                            if new_messages and new_messages[-1] is assistant:
+                                new_messages.pop()
+                        yield TurnEndEvent(
+                            message=_scrub_history_arguments(assistant, None),
+                            tool_results=[],
+                        )
+                        if config.get_steering_messages is not None:
+                            pending = await config.get_steering_messages()
+                        has_more_tool_calls = True
+                        continue
 
                     if not (turn_connectivity_loss or turn_retryable_interruption):
                         # A CLEAN turn reaps the fault-only window: the run has
@@ -6245,7 +6265,10 @@ class AgentLoop:
             # ends the stream through the same pump cancellation an abort uses,
             # but never touches ``signal`` -- see ``_abortable_stream``.
             degeneration_cut = AbortSignal()
+            steer_cut = AbortSignal()
             reasoning_guard = StreamDegenerationGuard("reasoning")
+            if config.register_stream_preempt is not None:
+                config.register_stream_preempt(steer_cut)
             # Armed BEFORE dispatch so the stream fn's decorated copy of this
             # request shares it: the usage recorder reads it to book the cut
             # call's spend as an ESTIMATE rather than as unknown (review m3; see
@@ -6264,7 +6287,7 @@ class AgentLoop:
                     else None
                 )
             provider_stream = config.stream_fn(request, signal)
-            stream = _abortable_stream(provider_stream, signal, degeneration_cut)
+            stream = _abortable_stream(provider_stream, signal, degeneration_cut, steer_cut)
             from local_operator.providers.failover import _one_turn_scrub_stream_event
 
             prose = _StreamProse(assistant, text_parts, secret_active=secret_active)
@@ -6724,8 +6747,22 @@ class AgentLoop:
                 getattr(exc, "connectivity_loss", False)
             )
         finally:
+            if config.register_stream_preempt is not None:
+                config.register_stream_preempt(None)
             if _guard_model_span is not None and _guard_model_builder is not None:
                 _guard_model_builder.end_span(_guard_model_span)
+
+        if steer_cut.aborted and not (signal is not None and signal.aborted):
+            # Preempted cleanly for an incoming mid-turn voice/typed steer:
+            # non-error, zero failover penalty, and never enters connectivity
+            # retry. The run loop drops the superseded assistant turn and
+            # immediately drains ``_steering_queue``.
+            stop_reason = "steer_superseded"
+            error = None
+            connectivity_loss = False
+            retryable_interruption = False
+            if usage is None and cut_receipt is not None and cut_receipt.estimated_usage:
+                usage = cut_receipt.estimated_usage
 
         if degenerate is not None:
             # The guard cut this stream, so no ``StreamEndEvent`` set a reason

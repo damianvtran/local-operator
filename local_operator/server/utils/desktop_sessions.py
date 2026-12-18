@@ -3585,15 +3585,28 @@ class DesktopSessionBridge:
             self.attention_refresh = None
         self.attention_served_stale = False
 
-    async def close(self) -> None:
+    async def close(self, *, terminal_frame: tuple[str, dict[str, Any]] | None = None) -> None:
         self._closing = True
         self._order_pending.clear()
         if self._order_correction is not None:
             self._order_correction.cancel()
         if self._source_wait_task is not None:
             self._source_wait_task.cancel()
+        encoded_terminal: PreEncodedFrame | None = None
+        if terminal_frame is not None:
+            kind, payload = terminal_frame
+            self.sequence += 1
+            encoded_terminal = PreEncodedFrame(
+                {
+                    "session_id": self.session_id,
+                    "epoch": self.epoch,
+                    "seq": self.sequence,
+                    "type": kind,
+                    "payload": payload,
+                }
+            )
         for sub in self.subscribers.values():
-            self._disconnect(sub)
+            self._disconnect(sub, terminal=encoded_terminal)
         self._cancel_dwells()
         async with self.lock:
             await self._detach()
@@ -3646,12 +3659,16 @@ class DesktopSessionBridge:
             self.subscribers.pop(sub_id, None)
         self._cancel_passive_dwell()
 
-    def _disconnect(self, sub: DesktopSubscription) -> None:
+    def _disconnect(
+        self, sub: DesktopSubscription, *, terminal: PreEncodedFrame | None = None
+    ) -> None:
         sub.overflow = True
         sub.visible = sub.can_notify = False
         while not sub.queue.empty():
             sub.queue.get_nowait()
         sub.queued_bytes = 0
+        if terminal is not None:
+            sub.queue.put_nowait((terminal, terminal.byte_len))
         sub.queue.put_nowait(None)
 
     def _evict_oldest(self, sub: DesktopSubscription) -> None:
@@ -10619,6 +10636,8 @@ class DesktopSessions:
     ) -> None:
         self.root = root
         self._executors = executors
+        # Cached (canonical_root, root_key) for hot Computer session probes.
+        self._canonical_root_key: tuple[Path, str] | None = None
         self.bridges: dict[str, DesktopSessionBridge] = {}
         self.lock = asyncio.Lock()
         #: Single shared 1 Hz attention coordinator for all local bridges in
@@ -11200,7 +11219,13 @@ class DesktopSessions:
         # must find the id gone. What a close that fails costs is one resident
         # bridge until the next delete or restart, which the log line names.
         try:
-            await self.forget(session_id)
+            await self.forget(
+                session_id,
+                terminal_frame=(
+                    "session_deleted",
+                    {"type": "session_deleted", "session_id": session_id},
+                ),
+            )
         except Exception:
             logger.exception("desktop pool could not drop the deleted session %s", session_id)
         return result
@@ -13293,6 +13318,42 @@ class DesktopSessions:
             dedupe_key=f"accepted:{request_id}",
         )
 
+    def cached_root_key(self) -> tuple[Path, str]:
+        """Return cached ``(canonical_root, root_key)`` avoiding repeat resolve+SHA256."""
+        cached = self._canonical_root_key
+        if cached is not None:
+            return cached
+        from local_operator.computer_use import session_registry
+
+        canonical = self.root.resolve()
+        key = session_registry.root_key(canonical)
+        self._canonical_root_key = (canonical, key)
+        return self._canonical_root_key
+
+    async def announce_computer_worker_steered(
+        self,
+        session_id: str,
+        *,
+        worker_id: str,
+        generation: int,
+        request_id: str,
+    ) -> bool:
+        """Emit live SSE notification when an active ComputerUseWorker is steered."""
+        bridge = await self._resident_bridge(session_id)
+        if bridge is None:
+            return False
+        bridge.publish(
+            "computer_worker_steered",
+            {
+                "type": "computer_worker_steered",
+                "worker_id": worker_id,
+                "generation": generation,
+                "request_id": request_id,
+            },
+            replay=False,
+        )
+        return True
+
     async def announce_admission_failure(
         self, session_id: str, *, request_id: str, mode: str, detail: str
     ) -> bool:
@@ -13909,7 +13970,12 @@ class DesktopSessions:
             }
         return await transcript_index.checkpoints_view(self.root, session_id)
 
-    async def forget(self, session_id: str) -> bool:
+    async def forget(
+        self,
+        session_id: str,
+        *,
+        terminal_frame: tuple[str, dict[str, Any]] | None = None,
+    ) -> bool:
         """Drop a removed conversation's resident bridge; True if one existed.
 
         WHY A SESSION EVER HAS TO BE FORGOTTEN (desktop QA round 2, PR #390):
@@ -13941,7 +14007,7 @@ class DesktopSessions:
         self.bump_list_epoch()
         if bridge is None:
             return False
-        await bridge.close()
+        await bridge.close(terminal_frame=terminal_frame)
         return True
 
     async def _refuse_deleted_temporary(self, session_id: str) -> None:

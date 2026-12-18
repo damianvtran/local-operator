@@ -135,25 +135,31 @@ class AccountRequestBoundary:
     endpoint_mode: EndpointModeResolver | None = None
 
 
-def request_compatibility(request: "ChatRequest") -> str:
-    """Hash compatibility inputs, never store a prompt or replay a request body.
+#: Number of leading system blocks considered cache-prefix-stable (matching
+#: ``prompts_api.STABLE_HEAD_BLOCK_COUNT`` without importing the prompt builder).
+_STABLE_HEAD_BLOCK_COUNT = 2
 
-    This is a conservative settings/prefix identity, not exact cache-token proof.
-    The initial message changes after compaction; later appended turns do not
-    destroy affinity to an otherwise still-useful shared prefix.
+
+def request_compatibility(request: "ChatRequest") -> str:
+    """Hash cache-prefix-anchoring compatibility inputs, never store prompts.
+
+    Excludes per-turn auto-effort (``reasoning`` / ``effort_override`` /
+    ``effort_ceiling``), volatile tail ``system_blocks`` beyond the stable head,
+    and appended deferred tools so routine turn-to-turn adjustments preserve the
+    warm subscription receipt and prompt cache on the same OAuth account.
     """
     spec = request.model
+    stable_system = (
+        list(request.system_blocks[:_STABLE_HEAD_BLOCK_COUNT]) if request.system_blocks else []
+    )
     payload = {
         "provider": spec.provider,
         "model": spec.model_id,
         "endpoint": spec.base_url,
         "responses": spec.supports_responses_api,
-        "reasoning": spec.reasoning_effort,
         "fast": spec.fast_mode,
-        "effort_override": request.effort_override,
-        "effort_ceiling": request.effort_ceiling,
-        "system": request.system_blocks,
-        "tools": [tool.model_dump(mode="json") for tool in request.tools],
+        "system_head": stable_system,
+        "has_tools": bool(request.tools),
         "tool_choice": _effective_affinity_tool_choice(request),
         "first_message": (
             request.messages[0].model_dump(
@@ -513,6 +519,49 @@ class AccountAffinityStore:
         ):
             return None
         return receipt
+
+    def copy_session_receipts(self, source_session_id: str, target_session_id: str) -> None:
+        """One-way seed ``target_session_id`` with valid receipts from ``source_session_id``.
+
+        Copies into ``target_session_id``'s own in-memory map (without sharing
+        mutable state or extending expiries) so a true transcript fork hits the
+        parent's warm account on its first turn while independent child failures
+        never mutate the parent's receipts.
+        """
+        if not source_session_id or not target_session_id or source_session_id == target_session_id:
+            return
+        source = self._load(source_session_id)
+        if not source:
+            return
+        now = int(time.time() * 1000)
+        mono = time.monotonic()
+        target = self._load(target_session_id)
+        changed = False
+        for provider, receipt in source.items():
+            if provider in target:
+                continue
+            deadline = self._deadlines.get((source_session_id, provider), -math.inf)
+            if not receipt.valid(now) or mono >= deadline:
+                continue
+            target[provider] = AccountAffinityReceipt(
+                receipt.schema,
+                target_session_id,
+                receipt.provider,
+                receipt.namespace,
+                receipt.account_id,
+                receipt.account_created_at,
+                receipt.model_id,
+                receipt.endpoint_mode,
+                receipt.compatibility,
+                receipt.sent_at_ms,
+                receipt.completed_at_ms,
+                receipt.expires_at_ms,
+                receipt.ttl_source,
+            )
+            self._deadlines[(target_session_id, provider)] = deadline
+            changed = True
+        if changed:
+            self._cache[target_session_id] = target
 
     def record(
         self,

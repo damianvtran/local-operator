@@ -6940,6 +6940,12 @@ class ServingSessionHandle(SessionHandle):
             if "inline_ui" in parameters and (inline_ui or input_surface == "tui"):
                 fields["inline_ui"] = inline_ui
             self._session.steer(text, blocks, **fields)
+            # Preempt an obsolete non-tool LLM stream immediately for dictated
+            # voice or desktop mid-turn steers (non-error, zero failover penalty).
+            if input_mode == "dictated" or input_surface == "desktop":
+                preempt = getattr(self._session, "interrupt_stream_for_steer", None)
+                if callable(preempt):
+                    preempt("voice_steer_superseded")
         except Exception:
             # No queue insertion means no durable acceptance exists; the same
             # producer identity must remain retryable after this terminal reject.

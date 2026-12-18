@@ -499,7 +499,13 @@ def failure_block_window(
 
     family = model_family(model_id) if model_id else ""
     scope = f"model:{family}" if (usage_limited and family) else ""
-    window = max(floor_ms, int(retry_after_ms or 0))
+    if usage_limited and retry_after_ms is not None and 0 < int(retry_after_ms) <= 30_000:
+        # Short burst RPM/TPM/concurrency 429s advertise an explicit brief
+        # backoff; keep cross-process blocks proportionate instead of flooring
+        # a 2-second burst to a full 60-second outage across all sessions.
+        window = max(5_000, int(retry_after_ms))
+    else:
+        window = max(floor_ms, int(retry_after_ms or 0))
     return scope, min(window, MAX_CREDENTIAL_BLOCK_MS)
 
 
@@ -1827,6 +1833,11 @@ class AuthStore:
         self._refresh_watch: Any = None
         self._store_uid: str | None = None
         self._sticky: dict[tuple[str, str], int] = {}
+        # Monotonic timestamp of the last clean stream completion per
+        # (storage_id, session_id). Provides bounded in-process warm session
+        # stickiness (5 min TTL) for providers outside account_affinity._LIFETIMES
+        # while still letting cold/idle sessions re-pick via reset-soonest.
+        self._sticky_success_at: dict[tuple[str, str], float] = {}
         self._round_robin: dict[str, int] = {}
         # A successful desktop account read identifies the person shown in the
         # UI. Keep row identity only, separate from anonymous request rotation.
@@ -6167,16 +6178,102 @@ class AuthStore:
             return receipt.account_id
         return None
 
+    _WARM_STICKY_TTL_S: float = 300.0
+
     def record_account_failure(
         self, provider: str, session_id: str | None, access: OAuthAccess | None, sent_at_ms: int
     ) -> None:
         if session_id and access is not None and access.credential_id > 0:
+            storage = self._storage_id(provider)
             self._account_affinity_store().invalidate(
                 session_id,
-                self._storage_id(provider),
+                storage,
                 account_id=access.credential_id,
                 sent_at_ms=sent_at_ms,
             )
+            success_at = getattr(self, "_sticky_success_at", None)
+            if isinstance(success_at, dict):
+                success_at.pop((storage, session_id), None)
+
+    def record_warm_sticky_success(
+        self, provider: str, session_id: str | None, credential_id: int | None
+    ) -> None:
+        """Record a clean completion timestamp for bounded in-process warm stickiness."""
+        if not session_id or not credential_id or credential_id <= 0:
+            return
+        storage = self._storage_id(provider)
+        self._sticky[(storage, session_id)] = credential_id
+        success_at = getattr(self, "_sticky_success_at", None)
+        if not isinstance(success_at, dict):
+            success_at = {}
+            self._sticky_success_at = success_at
+        success_at[(storage, session_id)] = time.monotonic()
+
+    def copy_warm_sticky_seed(self, parent_session_id: str, child_session_id: str) -> None:
+        """One-way seed a transcript fork with its parent's warm OAuth credential pins.
+
+        Copies into ``child_session_id``'s own slots (never sharing mutable
+        state by reference) so the child starts on the parent's cached account
+        while later child rotations or failures cannot disturb the parent.
+        """
+        if not parent_session_id or not child_session_id or parent_session_id == child_session_id:
+            return
+        success_at = getattr(self, "_sticky_success_at", None)
+        for (storage, sid), cid in list(self._sticky.items()):
+            if sid != parent_session_id:
+                continue
+            if (storage, child_session_id) not in self._sticky:
+                self._sticky[(storage, child_session_id)] = cid
+                if isinstance(success_at, dict) and (storage, parent_session_id) in success_at:
+                    success_at[(storage, child_session_id)] = success_at[(storage, parent_session_id)]
+        # Also copy any live AccountAffinityReceipt entries one-way so
+        # wire-affinity providers (Anthropic/OpenAI/Google) hit the parent's
+        # prompt cache on the fork's very first turn.
+        affinity_store = getattr(self, "_account_affinity", None)
+        if affinity_store is not None:
+            copy_fn = getattr(affinity_store, "copy_session_receipts", None)
+            if callable(copy_fn):
+                try:
+                    copy_fn(parent_session_id, child_session_id)
+                except Exception:  # noqa: BLE001
+                    logger.debug("Affinity receipt seed copy failed", exc_info=True)
+
+    @staticmethod
+    def _uses_wire_affinity_lifetime(provider: str) -> bool:
+        """Whether ``provider`` writes wire-derived ``AccountAffinityReceipt`` leases."""
+        normalized = (provider or "").strip().lower()
+        return normalized in (
+            "anthropic",
+            "anthropic-key",
+            "openai",
+            "openai-key",
+            "openai-codex",
+            "codex",
+            "google",
+            "google-key",
+            "google-vertex",
+            "google-vertex-key",
+            "google-vertex-sa",
+        )
+
+    def _warm_sticky_credential_id(
+        self, rows: list[StoredCredential], provider: str, session_id: str
+    ) -> int | None:
+        """Return a still-warm in-process sticky row for non-wire-affinity providers."""
+        if self._uses_wire_affinity_lifetime(provider):
+            return None
+        storage = self._storage_id(provider)
+        key = (storage, session_id)
+        cid = self._sticky.get(key)
+        if cid is None:
+            return None
+        success_at = getattr(self, "_sticky_success_at", None)
+        if not isinstance(success_at, dict):
+            return None
+        ts = success_at.get(key)
+        if ts is None or (time.monotonic() - ts) >= self._WARM_STICKY_TTL_S:
+            return None
+        return cid if any(row.id == cid for row in rows) else None
 
     def record_account_success(
         self,
@@ -6200,6 +6297,7 @@ class AuthStore:
             sent_at_ms=sent_at_ms,
             sent_monotonic=sent_monotonic,
         )
+        self.record_warm_sticky_success(provider, session_id, access.credential_id)
 
     def _base_selection_order(
         self,
@@ -6249,6 +6347,13 @@ class AuthStore:
                 [by_id[tentative], *(row for row in rows if row.id != tentative)],
                 "request_pick",
                 fallback_basis="request_fallback",
+            )
+        warm_sticky = self._warm_sticky_credential_id(rows, provider, session_id)
+        if warm_sticky is not None:
+            return record_order(
+                [by_id[warm_sticky], *(row for row in rows if row.id != warm_sticky)],
+                "affinity",
+                fallback_basis="affinity_fallback",
             )
         # Outside the one-request boundary, a pointer is not successful
         # inference and cannot turn expiry into indefinite account binding.
@@ -6660,6 +6765,9 @@ class AuthStore:
                 boundary.picks[provider] = credential_id
         if credential_id is None:
             self._sticky.pop((provider, session_id), None)
+            success_at = getattr(self, "_sticky_success_at", None)
+            if isinstance(success_at, dict):
+                success_at.pop((provider, session_id), None)
         else:
             self._sticky[(provider, session_id)] = credential_id
 

@@ -43,7 +43,7 @@ import os
 import re
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -697,10 +697,22 @@ async def _resolve_provider_api_key(
     config_dir: Path | None,
     provider_id: str,
     env_key_names: Sequence[str],
+    *,
+    auth_store: AdvisoryAuthSource | None = None,
+    session_id: str | None = None,
 ) -> SecretStr | None:
-    """Store-first + OAuth credential lookup mirroring ``classification.vendors``."""
+    """Store-first + session-sticky OAuth/API-key lookup mirroring ``classification.vendors``."""
     from local_operator.providers.registry import provider_secret_value
 
+    if auth_store is not None:
+        get_key = getattr(auth_store, "get_api_key", None)
+        if callable(get_key):
+            try:
+                stored_sticky = await get_key(provider_id, session_id, read_only=True)
+            except TypeError:
+                stored_sticky = await get_key(provider_id, session_id)
+            if stored_sticky:
+                return SecretStr(str(stored_sticky))
     stored = await auth_store_api_key(config_dir, provider_id)
     if stored:
         return SecretStr(stored)
@@ -712,6 +724,133 @@ async def _resolve_provider_api_key(
         if exported:
             return SecretStr(exported)
     return None
+
+
+def _parse_retry_after_seconds(headers: Mapping[str, str] | None) -> float | None:
+    """Parse numeric ``Retry-After`` seconds header, or ``None`` if absent/invalid."""
+    if not headers:
+        return None
+    raw = headers.get("retry-after") or headers.get("Retry-After")
+    if not raw:
+        return None
+    try:
+        val = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) and val > 0 else None
+
+
+class System1RouteBench:
+    """Per-adapter sticky leg cooldown bench for System 1 visual grounding/vetting.
+
+    Strict benching rules (never penalizes transient blips or model output quality):
+    - ONLY bench on:
+      * HTTP 402 (payment/credits exhausted) -> 300s cooldown
+      * HTTP 429 -> if Retry-After > 10s, min(max(60s, Retry-After), 300s);
+        otherwise bench 60s only after >= 2 consecutive 429s
+      * Exhausted 401/403 (after refresh + tier advance failed) -> 300s cooldown
+      * >= 3 consecutive 5xx or transport timeouts -> 60s cooldown
+    - NEVER bench on: HTTP 200 malformed JSON, low confidence, single 5xx/timeout
+      blip, or HTTP 400 request errors.
+    """
+
+    DEFAULT_COOLDOWN_S: float = 60.0
+    BILLING_AUTH_COOLDOWN_S: float = 300.0
+    MAX_COOLDOWN_S: float = 300.0
+
+    def __init__(self, *, clock: Callable[[], float] | None = None) -> None:
+        self._clock = clock or time.monotonic
+        self._bench_until: dict[str, float] = {}
+        self._consecutive_429: dict[str, int] = {}
+        self._consecutive_5xx: dict[str, int] = {}
+        self.preferred_leg: str | None = None
+
+    def is_benched(self, leg_key: str) -> bool:
+        until = self._bench_until.get(leg_key)
+        if until is None:
+            return False
+        if self._clock() >= until:
+            # Cooldown expired: allow one single recovery probe.
+            self._bench_until.pop(leg_key, None)
+            return False
+        return True
+
+    def remaining_s(self, leg_key: str) -> float:
+        until = self._bench_until.get(leg_key)
+        if until is None:
+            return 0.0
+        return max(0.0, until - self._clock())
+
+    def record_success(self, leg_key: str) -> None:
+        self._bench_until.pop(leg_key, None)
+        self._consecutive_429.pop(leg_key, None)
+        self._consecutive_5xx.pop(leg_key, None)
+        self.preferred_leg = leg_key
+
+    def reset(self, leg_key: str | None = None) -> None:
+        if leg_key is None:
+            self._bench_until.clear()
+            self._consecutive_429.clear()
+            self._consecutive_5xx.clear()
+            self.preferred_leg = None
+        else:
+            self._bench_until.pop(leg_key, None)
+            self._consecutive_429.pop(leg_key, None)
+            self._consecutive_5xx.pop(leg_key, None)
+
+    def order_legs(self, legs: Sequence[Any], *, key: Callable[[Any], str]) -> list[Any]:
+        """Return non-benched legs in priority order with ``preferred_leg`` first."""
+        eligible = [leg for leg in legs if not self.is_benched(key(leg))]
+        if self.preferred_leg is not None:
+            preferred = [leg for leg in eligible if key(leg) == self.preferred_leg]
+            others = [leg for leg in eligible if key(leg) != self.preferred_leg]
+            return preferred + others
+        return eligible
+
+    def record_failure(
+        self,
+        leg_key: str,
+        *,
+        status: int | None,
+        retry_after_s: float | None = None,
+    ) -> float | None:
+        """Apply strict benching rules and return applied cooldown seconds (or None)."""
+        now = self._clock()
+        if status in (200, 400):
+            # Never bench on malformed JSON (200) or bad input (400).
+            return None
+        if status in (401, 402, 403):
+            cooldown = self.BILLING_AUTH_COOLDOWN_S
+            if retry_after_s is not None:
+                cooldown = min(self.MAX_COOLDOWN_S, max(cooldown, retry_after_s))
+            self._bench_until[leg_key] = now + cooldown
+            return cooldown
+        if status == 429:
+            self._consecutive_5xx.pop(leg_key, None)
+            if retry_after_s is not None and retry_after_s > 10.0:
+                cooldown = min(self.MAX_COOLDOWN_S, max(self.DEFAULT_COOLDOWN_S, retry_after_s))
+                self._bench_until[leg_key] = now + cooldown
+                self._consecutive_429[leg_key] = 0
+                return cooldown
+            count = self._consecutive_429.get(leg_key, 0) + 1
+            self._consecutive_429[leg_key] = count
+            if count >= 2:
+                cooldown = self.DEFAULT_COOLDOWN_S
+                self._bench_until[leg_key] = now + cooldown
+                self._consecutive_429[leg_key] = 0
+                return cooldown
+            return None
+        if status is None or status >= 500:
+            self._consecutive_429.pop(leg_key, None)
+            count = self._consecutive_5xx.get(leg_key, 0) + 1
+            self._consecutive_5xx[leg_key] = count
+            if count >= 3:
+                cooldown = self.DEFAULT_COOLDOWN_S
+                self._bench_until[leg_key] = now + cooldown
+                self._consecutive_5xx[leg_key] = 0
+                return cooldown
+            return None
+        return None
 
 
 class _MultimodalRadientLeg(RadientVendor):
@@ -784,6 +923,13 @@ class System1VisualAdapter:
             "anthropic": anthropic_model,
             "radient": radient_vision_model,
         }
+        self._bench = System1RouteBench()
+        self._per_leg_timeout_s: float = 2.5
+        self._total_budget_s: float = 6.0
+
+    @property
+    def route_bench(self) -> System1RouteBench:
+        return self._bench
 
     async def aclose(self) -> None:
         """Close the adapter-owned HTTP client if one was created."""
@@ -957,6 +1103,7 @@ class System1VisualAdapter:
             raise _LegFailed(
                 f"{leg.name} returned HTTP {resp.status_code}: {scrubbed}",
                 status=resp.status_code,
+                retry_after_s=_parse_retry_after_seconds(resp.headers),
             )
 
         try:
@@ -1041,7 +1188,23 @@ class System1VisualAdapter:
                 if qid not in ("present", "where"):
                     questions[str(qid)] = dict(qspec)
 
+        total_deadline = t_start + max(self._total_budget_s, min(timeout_s, 6.0))
+        native_leg_timeout = min(timeout_s, self._per_leg_timeout_s)
         for leg in self._native_legs:
+            leg_key = f"native:{leg.name}"
+            if self._bench.is_benched(leg_key):
+                fallback_trace.append(
+                    {
+                        "vendor": leg.name,
+                        "model": canonical_model_id(leg.model_id),
+                        "mode": "system1_decision",
+                        "status": "skipped_benched",
+                    }
+                )
+                continue
+            remaining_budget = total_deadline - time.monotonic()
+            if remaining_budget <= 0.05:
+                break
             leg_started = time.monotonic()
             body = {
                 "model": leg.model_id,
@@ -1060,7 +1223,7 @@ class System1VisualAdapter:
                     leg,
                     body,
                     include_images_header=True,
-                    timeout_s=timeout_s,
+                    timeout_s=min(native_leg_timeout, remaining_budget),
                 )
             except _LegUnavailable:
                 fallback_trace.append(
@@ -1073,6 +1236,9 @@ class System1VisualAdapter:
                 )
                 continue
             except _LegFailed as exc:
+                self._bench.record_failure(
+                    leg_key, status=exc.status, retry_after_s=exc.retry_after_s
+                )
                 fallback_trace.append(
                     {
                         "vendor": leg.name,
@@ -1097,6 +1263,7 @@ class System1VisualAdapter:
                 fallback_trace=fallback_trace,
             )
             if parsed is not None:
+                self._bench.record_success(leg_key)
                 return parsed
             fallback_trace.append(
                 {
@@ -1119,6 +1286,20 @@ class System1VisualAdapter:
             model = self._vision_models.get(provider, "")
             if not model:
                 continue
+            leg_key = f"vision:{provider}"
+            if self._bench.is_benched(leg_key):
+                fallback_trace.append(
+                    {
+                        "vendor": provider,
+                        "model": model,
+                        "mode": "fast_vision_fallback",
+                        "status": "skipped_benched",
+                    }
+                )
+                continue
+            remaining_budget = total_deadline - time.monotonic()
+            if remaining_budget <= 0.05:
+                break
             leg_started = time.monotonic()
             try:
                 raw_json, cost_usd = await self._call_vision_fallback(
@@ -1128,7 +1309,7 @@ class System1VisualAdapter:
                     user_prompt=user_prompt,
                     b64_image=b64_image,
                     mime_type=norm_mime,
-                    timeout_s=timeout_s,
+                    timeout_s=min(timeout_s, remaining_budget),
                 )
             except _LegUnavailable:
                 fallback_trace.append(
@@ -1141,6 +1322,9 @@ class System1VisualAdapter:
                 )
                 continue
             except _LegFailed as exc:
+                self._bench.record_failure(
+                    leg_key, status=exc.status, retry_after_s=exc.retry_after_s
+                )
                 fallback_trace.append(
                     {
                         "vendor": provider,
@@ -1163,6 +1347,7 @@ class System1VisualAdapter:
                     }
                 )
                 continue
+            self._bench.record_success(leg_key)
             norm_box, box_conf = _parse_normalized_box(raw_json.get("box"))
             return self._finalize_grounding(
                 present_confidence=present_conf,
@@ -1396,7 +1581,23 @@ class System1VisualAdapter:
 
         fallback_trace: list[dict[str, Any]] = []
         asset_key = f"img_{uuid.uuid4().hex}" if has_image else None
+        total_deadline = t_start + max(self._total_budget_s, min(timeout_s, 6.0))
+        native_leg_timeout = min(timeout_s, self._per_leg_timeout_s)
         for leg in self._native_legs:
+            leg_key = f"native:{leg.name}"
+            if self._bench.is_benched(leg_key):
+                fallback_trace.append(
+                    {
+                        "vendor": leg.name,
+                        "model": canonical_model_id(leg.model_id),
+                        "mode": "system1_decision",
+                        "status": "skipped_benched",
+                    }
+                )
+                continue
+            remaining_budget = total_deadline - time.monotonic()
+            if remaining_budget <= 0.05:
+                break
             leg_started = time.monotonic()
             state: dict[str, Any] = {"action": summary, "context": screen_context}
             body: dict[str, Any] = {
@@ -1418,7 +1619,7 @@ class System1VisualAdapter:
                     leg,
                     body,
                     include_images_header=has_image,
-                    timeout_s=timeout_s,
+                    timeout_s=min(native_leg_timeout, remaining_budget),
                 )
             except _LegUnavailable:
                 fallback_trace.append(
@@ -1431,6 +1632,9 @@ class System1VisualAdapter:
                 )
                 continue
             except _LegFailed as exc:
+                self._bench.record_failure(
+                    leg_key, status=exc.status, retry_after_s=exc.retry_after_s
+                )
                 fallback_trace.append(
                     {
                         "vendor": leg.name,
@@ -1470,6 +1674,7 @@ class System1VisualAdapter:
                 )
                 continue
 
+            self._bench.record_success(leg_key)
             action_kind: ActionKind = raw_kind  # type: ignore[assignment]
             allow_auto = (safe_conf >= threshold) and (action_kind != "destructive")
             raw_model = str(payload.get("model") or leg.model_id)
@@ -1498,6 +1703,20 @@ class System1VisualAdapter:
             model = self._vision_models.get(provider, "")
             if not model:
                 continue
+            leg_key = f"vision:{provider}"
+            if self._bench.is_benched(leg_key):
+                fallback_trace.append(
+                    {
+                        "vendor": provider,
+                        "model": model,
+                        "mode": "fast_vision_fallback",
+                        "status": "skipped_benched",
+                    }
+                )
+                continue
+            remaining_budget = total_deadline - time.monotonic()
+            if remaining_budget <= 0.05:
+                break
             leg_started = time.monotonic()
             try:
                 raw_json, cost_usd = await self._call_vision_fallback(
@@ -1507,7 +1726,7 @@ class System1VisualAdapter:
                     user_prompt=user_prompt,
                     b64_image=b64_image,
                     mime_type=norm_mime,
-                    timeout_s=timeout_s,
+                    timeout_s=min(timeout_s, remaining_budget),
                 )
             except _LegUnavailable:
                 fallback_trace.append(
@@ -1520,6 +1739,9 @@ class System1VisualAdapter:
                 )
                 continue
             except _LegFailed as exc:
+                self._bench.record_failure(
+                    leg_key, status=exc.status, retry_after_s=exc.retry_after_s
+                )
                 fallback_trace.append(
                     {
                         "vendor": provider,
@@ -1543,6 +1765,7 @@ class System1VisualAdapter:
                     }
                 )
                 continue
+            self._bench.record_success(leg_key)
             action_kind = raw_kind  # type: ignore[assignment]
             allow_auto = (safe_conf >= threshold) and (action_kind != "destructive")
             return ActionVetResult(
@@ -1636,7 +1859,13 @@ class System1VisualAdapter:
         mime_type: str,
         timeout_s: float,
     ) -> tuple[dict[str, Any], float | None]:
-        key = await _resolve_provider_api_key(self._config_dir, provider, env_key_names)
+        key = await _resolve_provider_api_key(
+            self._config_dir,
+            provider,
+            env_key_names,
+            auth_store=self._auth_store,
+            session_id=self._session_id,
+        )
         if key is None or not key.get_secret_value():
             raise _LegUnavailable(f"{provider}: no credential")
         secret_val = key.get_secret_value()
@@ -1782,7 +2011,13 @@ class System1VisualAdapter:
         mime_type: str,
         timeout_s: float,
     ) -> tuple[dict[str, Any], float | None]:
-        key = await _resolve_provider_api_key(self._config_dir, "anthropic", ("ANTHROPIC_API_KEY",))
+        key = await _resolve_provider_api_key(
+            self._config_dir,
+            "anthropic",
+            ("ANTHROPIC_API_KEY",),
+            auth_store=self._auth_store,
+            session_id=self._session_id,
+        )
         if key is None or not key.get_secret_value():
             raise _LegUnavailable("anthropic: no credential")
         secret_val = key.get_secret_value()
@@ -1862,9 +2097,16 @@ class _LegUnavailable(Exception):
 class _LegFailed(Exception):
     """Internal sentinel: leg attempted a request and failed; cascade to next leg."""
 
-    def __init__(self, message: str, *, status: int | None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None,
+        retry_after_s: float | None = None,
+    ) -> None:
         super().__init__(message)
         self.status = status
+        self.retry_after_s = retry_after_s
 
 
 __all__ = [

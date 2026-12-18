@@ -93,33 +93,59 @@ def active_path(config_dir: Path | str) -> Path:
     return voice_dir(config_dir) / ACTIVE_NAME
 
 
+#: Per-path ``(mtime_ns, size, slot)`` cache for :func:`read_slot`.
+#: Checked via a single ``os.stat()`` syscall so hot voice admission routes
+#: skip reopening and JSON-parsing ``voice-slot.json`` when unchanged.
+_SLOT_CACHE: dict[str, tuple[int, int, VoiceSlot | None]] = {}
+
+
 def read_slot(config_dir: Path | str) -> VoiceSlot | None:
     """The enabled session, or ``None``. Never raises (see the module docstring)."""
     path = active_path(config_dir)
+    cache_key = str(path)
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        _SLOT_CACHE.pop(cache_key, None)
+        return None
+    except OSError:
+        _SLOT_CACHE.pop(cache_key, None)
+        logger.warning("voice: unreadable slot at %s; treating as empty", path, exc_info=True)
+        return None
+    cached = _SLOT_CACHE.get(cache_key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
     try:
         with path.open("r", encoding="utf-8") as handle:
             data = json.load(handle)
     except FileNotFoundError:
+        _SLOT_CACHE.pop(cache_key, None)
         return None
     except (OSError, ValueError):
+        _SLOT_CACHE.pop(cache_key, None)
         logger.warning("voice: unreadable slot at %s; treating as empty", path, exc_info=True)
         return None
     if not isinstance(data, dict):
         logger.warning("voice: slot at %s is not an object; treating as empty", path)
+        _SLOT_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, None)
         return None
     session_id = data.get("session_id")
     enabled_at = data.get("enabled_at")
     instance_id = data.get("instance_id")
     if not isinstance(session_id, str) or not session_id:
+        _SLOT_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, None)
         return None
     # ``bool`` is an ``int`` subclass; a ``true`` here is a hand edit, not a time.
     if not isinstance(enabled_at, int) or isinstance(enabled_at, bool):
+        _SLOT_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, None)
         return None
-    return VoiceSlot(
+    slot = VoiceSlot(
         session_id=session_id,
         enabled_at=enabled_at,
         instance_id=instance_id if isinstance(instance_id, str) else "",
     )
+    _SLOT_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, slot)
+    return slot
 
 
 def is_voice_session(config_dir: Path | str, session_id: str) -> bool:

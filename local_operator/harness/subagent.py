@@ -6069,9 +6069,26 @@ async def _construct_child_session(
     fork_stream = getattr(parent_stream, "fork", None)
     # Transport pooling is shared infrastructure; routing, callbacks, effort,
     # usage attribution and cache identity belong to this conversation.
-    child_stream: Any = (
-        fork_stream(transcript.directory.name) if callable(fork_stream) else parent_stream
+    # Inherit-model children (no explicit launch pin, running parent's primary
+    # model) receive a snapshot copy of parent's sticky failover route state so
+    # spawned workers never cold-hit a dead primary or benched intermediate hop.
+    effective_child_model = model_spec if model_spec is not None else parent_session.model
+    inherit_route = not pin_model and (
+        effective_child_model.provider == parent_session.model.provider
+        and effective_child_model.model_id == parent_session.model.model_id
     )
+    child_primary_selector = f"{effective_child_model.provider}/{effective_child_model.model_id}"
+    if callable(fork_stream):
+        try:
+            child_stream = fork_stream(
+                transcript.directory.name,
+                inherit_route_state=inherit_route,
+                primary_selector=child_primary_selector,
+            )
+        except TypeError:
+            child_stream = fork_stream(transcript.directory.name)
+    else:
+        child_stream = parent_stream
     subagent_budget: Any | None = None
     uninstall_subagent_budget: Callable[[], None] | None = None
     parent_subagent_max = getattr(parent_session, "_subagent_max_requests", None)

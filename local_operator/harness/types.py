@@ -4707,6 +4707,13 @@ class LoopConfig(BaseModel):
     get_steering_messages: Callable[[], Awaitable[list[AgentMessage]]] | None = Field(
         default=None, exclude=True
     )
+    #: Registers the current model-call stream preemption signal while an LLM
+    #: response is streaming (cleared in ``finally``). Used by
+    #: ``Session.interrupt_stream_for_steer()`` to abort an obsolete non-tool
+    #: stream in <20ms without marking the turn aborted or penalizing failover.
+    register_stream_preempt: Callable[[AbortSignal | None], None] | None = Field(
+        default=None, exclude=True
+    )
     has_steering_messages: Callable[[], bool] | None = Field(default=None, exclude=True)
     #: Run-scoped opt-in: drain the steering queue ONCE before this run's first
     #: event/request, instead of only from the second inner iteration onward.

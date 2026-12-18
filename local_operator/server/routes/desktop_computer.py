@@ -42,6 +42,7 @@ import asyncio
 import logging
 import os
 import sqlite3
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -93,7 +94,10 @@ from local_operator.server.utils.desktop_receipts import (
     ReceiptStoreIdentityError,
     ReceiptStoreSafetyError,
 )
-from local_operator.server.utils.desktop_sessions import write_desktop_marker
+from local_operator.server.utils.desktop_sessions import (
+    DesktopSessions,
+    write_desktop_marker,
+)
 from local_operator.session.retention import (
     COMPUTER_SHAPE,
     DESKTOP_SHAPE_KEY,
@@ -183,12 +187,17 @@ def _session_answer(
     *,
     created: bool = False,
     replayed: bool = False,
+    cached_root_key: str | None = None,
 ) -> CRUDResponse[ComputerSessionResult]:
     return desktop_reply(
         ComputerSessionResult(
             session_id=session_id,
             binding=binding,
-            root_key=session_registry.root_key(root),
+            root_key=(
+                cached_root_key
+                if cached_root_key is not None
+                else session_registry.root_key(root)
+            ),
             revision=record.revision if record is not None else "",
             created=created,
             replayed=replayed,
@@ -437,6 +446,54 @@ async def _ensure_locked(
         # mints a fresh generation.  Corruption never reaches this branch.
 
 
+def _probe_computer_session_sync(
+    root: Path,
+    binding: str,
+    servable_fn: Callable[[str], bool] | None,
+) -> tuple[session_registry.SessionRecord | None, str | None]:
+    """Single-thread-hop read-only probe for ``create=false`` hotkey ensure."""
+    record = session_registry.read_record(root, binding)
+    if record is None:
+        return None, None
+    if record.session_id is None:
+        raise session_registry.SessionRegistryError("computer_session_indeterminate")
+    if servable_fn is None:
+        return record, None
+    _ensure_computer_shape(root, record.session_id, repair=False)
+    state = session_registry.classify_session(
+        root,
+        record.session_id,
+        servable_fn,
+        expected_shape=COMPUTER_SHAPE,
+    )
+    return record, state
+
+
+def _validate_existing_probe_sync(
+    root: Path,
+    session_id: str,
+    servable_fn: Callable[[str], bool],
+) -> str:
+    """Validate computer shape and servability in one thread hop."""
+    _ensure_computer_shape(root, session_id, repair=False)
+    return session_registry.classify_session(
+        root,
+        session_id,
+        servable_fn,
+        expected_shape=COMPUTER_SHAPE,
+    )
+
+
+def _pooled_computer_host_client(request: Request, root: Path) -> ComputerHostClient:
+    """Reuse one persistent ``ComputerHostClient`` on ``app.state`` per root."""
+    existing = getattr(request.app.state, "computer_host_client", None)
+    if isinstance(existing, ComputerHostClient) and existing.root == root:
+        return existing
+    client = ComputerHostClient(root)
+    request.app.state.computer_host_client = client
+    return client
+
+
 @router.post(
     "/v1/desktop/computer/session",
     response_model=CRUDResponse[ComputerSessionResult],
@@ -458,22 +515,41 @@ async def ensure_computer_session(
         root = _config_root(request)
         if not body.create:
             # No pool, lock, receipt store, directory, or record is created on
-            # this path.  Atomic record publication makes the unlocked read safe.
-            record = await asyncio.to_thread(session_registry.read_record, root, body.binding)
+            # a null probe. When DesktopSessions is already initialized, coalesce
+            # record read + shape check + servability into ONE worker thread hop
+            # and reuse its cached root_key for <5ms warm hotkey probes.
+            existing_pool = getattr(request.app.state, "desktop_sessions", None)
+            if isinstance(existing_pool, DesktopSessions):
+                _, pool_root_key = existing_pool.cached_root_key()
+                record, state = await asyncio.to_thread(
+                    _probe_computer_session_sync,
+                    root,
+                    body.binding,
+                    existing_pool.session_id_servable,
+                )
+                if record is None:
+                    return _session_answer(
+                        root, body.binding, None, None, cached_root_key=pool_root_key
+                    )
+                return _session_answer(
+                    root,
+                    body.binding,
+                    record,
+                    record.session_id if state == "valid" else None,
+                    cached_root_key=pool_root_key,
+                )
+            record, _ = await asyncio.to_thread(
+                _probe_computer_session_sync, root, body.binding, None
+            )
             if record is None:
                 return _session_answer(root, body.binding, None, None)
-            if record.session_id is None:
-                raise session_registry.SessionRegistryError("computer_session_indeterminate")
+            assert record.session_id is not None
             pool = _pool_for(root, request)
-            # A probe validates with repair=False: a legacy/missing/foreign
-            # shape or hidden purpose fails closed without a writer call.
-            await asyncio.to_thread(_ensure_computer_shape, root, record.session_id, repair=False)
             state = await asyncio.to_thread(
-                session_registry.classify_session,
+                _validate_existing_probe_sync,
                 root,
                 record.session_id,
                 pool.session_id_servable,
-                expected_shape=COMPUTER_SHAPE,
             )
             return _session_answer(
                 root,
@@ -554,12 +630,12 @@ async def get_computer_status(request: Request) -> CRUDResponse[dict[str, Any]]:
     live_status: dict[str, Any] | None = None
     live_error: str | None = None
     if liv is not state_store.Liveness.ABSENT:
-        async with ComputerHostClient(root) as client:
-            try:
-                live = await client.status(session_id="desktop-api-status", timeout_s=3.0)
-                live_status = live.model_dump(mode="json")
-            except (ComputerHostUnreachable, ComputerHostError) as exc:
-                live_error = str(exc)
+        client = _pooled_computer_host_client(request, root)
+        try:
+            live = await client.status(session_id="desktop-api-status", timeout_s=3.0)
+            live_status = live.model_dump(mode="json")
+        except (ComputerHostUnreachable, ComputerHostError) as exc:
+            live_error = str(exc)
 
     return CRUDResponse[dict[str, Any]](
         status=200,
