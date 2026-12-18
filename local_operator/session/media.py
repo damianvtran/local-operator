@@ -255,11 +255,29 @@ def session_media(
         if not isinstance(digest, str) or re.fullmatch(r"[a-f0-9]{32}", digest) is None:
             return None
         store = store_for_transcript_dir(directory)
-        retained_mime = store.mime_type_for(digest)
-        if retained_mime is None:
+        desc = store.describe_blob(digest)
+        if desc is None:
             return None
-        mime = str(block.get("content_type") or block.get("mime_type") or retained_mime)
-        path = store.path_for(digest)
+        # Tier 1 lossy transcoding (e.g. PNG -> WebP) updates the stored MIME in
+        # the sidecar while leaving immutable transcript rows untouched, so the
+        # sidecar MIME takes precedence for lossy blobs.
+        mime = (
+            desc.mime_type
+            if desc.tier == "lossy"
+            else str(block.get("content_type") or block.get("mime_type") or desc.mime_type)
+        )
+        if desc.encoding == "zstd":
+            resolved = store.get_bytes(digest)
+            if resolved is None:
+                return None
+            decoded, _decoded_mime = resolved
+            return SessionMedia(
+                mime,
+                hashlib.sha256(decoded).hexdigest(),
+                len(decoded),
+                data=decoded,
+            )
+        path = desc.path
         try:
             before = path.stat()
             hasher = hashlib.sha256()
@@ -274,7 +292,7 @@ def session_media(
             ):
                 return None
             identity = hasher.hexdigest()
-            if not identity.startswith(digest):
+            if not desc.matches_disk_sha256(identity):
                 return None
             return SessionMedia(
                 mime,
@@ -708,9 +726,10 @@ def supplement_digest_media(
     if not referenced:
         return SUPPLEMENT_MISSING
     store = store_for_transcript_dir(directory)
-    mime = store.mime_type_for(digest)
-    if mime is None:
+    desc = store.describe_blob(digest)
+    if desc is None:
         return SUPPLEMENT_MISSING
+    mime = desc.mime_type
     if kind == "sound":
         # The local sound route's rule: the store's "no stated type" sentinel
         # stands in as mpeg, and anything not audio is NEVER served through the
@@ -719,7 +738,21 @@ def supplement_digest_media(
             mime = "audio/mpeg"
         if not mime.startswith("audio/"):
             return SUPPLEMENT_MISSING
-    path = store.path_for(digest)
+    if desc.encoding == "zstd":
+        if (
+            kind == "document"
+            and desc.original_bytes is not None
+            and desc.original_bytes > SUPPLEMENT_DOCUMENT_MAX_BYTES
+        ):
+            return SUPPLEMENT_TOO_LARGE
+        resolved = store.get_bytes(digest)
+        if resolved is None:
+            return SUPPLEMENT_MISSING
+        decoded, _decoded_mime = resolved
+        if kind == "document" and len(decoded) > SUPPLEMENT_DOCUMENT_MAX_BYTES:
+            return SUPPLEMENT_TOO_LARGE
+        return SessionMedia(mime, hashlib.sha256(decoded).hexdigest(), len(decoded), data=decoded)
+    path = desc.path
     try:
         before = path.stat()
         if kind == "document" and before.st_size > SUPPLEMENT_DOCUMENT_MAX_BYTES:
@@ -735,6 +768,6 @@ def supplement_digest_media(
     if (before.st_ino, before.st_size, before.st_mtime_ns) != fingerprint:
         return SUPPLEMENT_MISSING
     identity = hasher.hexdigest()
-    if not identity.startswith(digest):
+    if not desc.matches_disk_sha256(identity):
         return SUPPLEMENT_MISSING
     return SessionMedia(mime, identity, after.st_size, path=path, fingerprint=fingerprint)

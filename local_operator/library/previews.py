@@ -361,12 +361,33 @@ def _cap_meta(meta: dict[str, Any] | None) -> dict[str, Any] | None:
     return out
 
 
+def _is_zstd_attachment_blob(path: Path) -> bool:
+    """True when ``path`` is a ``<32hex>.bin`` blob whose sidecar says ``encoding=zstd``."""
+    if path.suffix != ".bin" or len(path.stem) != 32:
+        return False
+    from local_operator.session.attachments import AttachmentStore
+
+    parent = path.parent
+    store_root = parent.parent if len(parent.name) == 2 and parent.name == path.stem[:2] else parent
+    desc = AttachmentStore(store_root).describe_blob(path.stem)
+    return desc is not None and desc.encoding == "zstd"
+
+
 def _read_bounded_text(path: Path, max_bytes: int = MAX_TEXT_READ_BYTES) -> tuple[str, bool] | None:
     """Read at most ``max_bytes`` bytes as UTF-8 text. Returns ``(text, is_complete)``."""
     try:
-        with path.open("rb") as handle:
-            raw = handle.read(max_bytes + 1)
-    except OSError:
+        if _is_zstd_attachment_blob(path):
+            from local_operator.session.compression import zstd_decoder
+
+            decoder = zstd_decoder()
+            if decoder is None:
+                return None
+            with decoder.ZstdFile(path, "rb") as stream:
+                raw = stream.read(max_bytes + 1)
+        else:
+            with path.open("rb") as handle:
+                raw = handle.read(max_bytes + 1)
+    except Exception:  # noqa: BLE001 - unreadable/corrupt blob degrades to no preview
         return None
     if not raw:
         return ("", True)

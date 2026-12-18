@@ -35,7 +35,7 @@ import sys
 from pathlib import Path
 
 from local_operator.logger import get_logger
-from local_operator.projects import ATTACHMENT_MAX_BYTES
+from local_operator.projects import ATTACHMENT_MAX_BYTES, read_project_attachment
 
 logger = get_logger(__name__)
 
@@ -152,14 +152,14 @@ def read_attachment_for_preview(path: str) -> tuple[str, str] | None:
         source = Path(path)
         if not source.is_file():
             return None
-        if source.stat().st_size > ATTACHMENT_MAX_BYTES:
-            logger.debug("attachment preview refused: %s is over the store's cap", path)
-            return None
-        data = source.read_bytes()
+        data, mime_type = read_project_attachment(
+            source,
+            max_bytes=ATTACHMENT_MAX_BYTES,
+            default_mime=mimetypes.guess_type(path)[0] or "image/png",
+        )
     except Exception:  # noqa: BLE001 — an unreadable copy is a degraded row, not a crash
         logger.debug("attachment preview read failed: %s", path, exc_info=True)
         return None
-    mime_type = mimetypes.guess_type(path)[0] or "image/png"
     return base64.b64encode(data).decode("ascii"), mime_type
 
 
