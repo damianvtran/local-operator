@@ -126,7 +126,7 @@ _ACTIONS = (
     # onboarding gesture — file, read, answer, and run when this build has a runner.
     "approvals",
     # MESH FILE TRANSFER (docs/design/mesh-file-transfer.md): bytes out of a session
-    # on another device, verified end to end. S1 ships `pull` only.
+    # on another device (`pull`, S1) or into one (`push`, S2), verified end to end.
     "files",
 )
 
@@ -499,15 +499,17 @@ def add_parser(
         "path or attachment:<id> is what that session reports when it saves a file;\n"
         "read its replies with `lop network sessions --peer PEER --peek SESSION`.\n\n"
         "  lop network files pull laptop 9f3ac1e0b7d2 scratchpad://shots/frame.png "
-        "--out frame.png"
+        "--out frame.png\n"
+        "  lop network files push laptop 9f3ac1e0b7d2 ./design.png"
     )
     files_parser = actions.add_parser(
         "files",
-        help="Copy files out of sessions on other devices, verified",
+        help="Copy files to and from sessions on other devices, verified",
         description=(
             "Copy a file a session on another device saved (its scratchpad, or an image "
             "or file in its conversation) to this device, byte for byte, checked against "
-            "its sha256 before anything is written."
+            "its sha256 before anything is written; or push a file of yours into that "
+            "session the same way."
         ),
         epilog=files_epilog,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -544,6 +546,65 @@ def add_parser(
         "--force", action="store_true", help="Let --out replace an existing file"
     )
     file_pull.add_argument("--json", action="store_true")
+    # `lop network files push`: the other direction (mesh-file-transfer.md, S2). The
+    # description names who may do it, where the file lands and the size the pad takes,
+    # because all three are decided by the RECEIVING device and the person pushing cannot
+    # see any of them from here. The size is the PAD's own per-write ceiling, read from
+    # ``scratchpad`` rather than typed a second time, so the help cannot drift from the
+    # refusal. Hard-wrapped (RawDescriptionHelpFormatter does not wrap) to fit 80 columns.
+    from local_operator.scratchpad import (
+        SCRATCHPAD_MAX_WRITE_BYTES,
+        scratchpad_size_text,
+    )
+
+    push_ceiling = scratchpad_size_text(SCRATCHPAD_MAX_WRITE_BYTES)
+    push_description = "\n".join(
+        (
+            "Push one file of yours into a session on another device.",
+            "",
+            "It is checked end to end (sha256) before anything is filed, then saved in that",
+            "session's scratchpad under received/ and in that device's attachment store. A",
+            "file with the same name is never replaced: the new one is saved as",
+            "'report (1).txt'.",
+            "",
+            f"Up to {push_ceiling} per file. Archives, programs and model files (such as .zip,",
+            ".exe and .pt) are not accepted, and credential-looking files (~/.ssh, .env,",
+            "this device's config folder) are refused here, before anything is sent. You",
+            "need drive access (the 'prompt' capability) on that device. A push cut off",
+            "part-way resumes when you run the same command again.",
+        )
+    )
+    push_epilog = "\n".join(
+        (
+            "Find the session id with `lop network sessions --peer PEER`.",
+            "",
+            "  lop network files push laptop 9f3ac1e0b7d2 ./design.png",
+            "",
+            "A push saves the file but does not tell the session. To have it look:",
+            "",
+            "  lop network sessions --peer laptop --send 9f3ac1e0b7d2 \\",
+            '      "read scratchpad://received/design.png"',
+        )
+    )
+    file_push = file_actions.add_parser(
+        "push",
+        help="Push one local file into a session on a peer",
+        description=push_description,
+        epilog=push_epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    file_push.add_argument("peer", help="The device that holds the session (name or id)")
+    file_push.add_argument(
+        "session", help="The session id, from `lop network sessions --peer PEER`"
+    )
+    file_push.add_argument("file", help="The local file to push")
+    file_push.add_argument(
+        "--name",
+        metavar="NAME",
+        help="File it under this name (a plain file name, no folders) instead of the "
+        "local file's own",
+    )
+    file_push.add_argument("--json", action="store_true")
 
     peers = actions.add_parser("peers", help="Reachable peers right now")
     peers.add_argument("--json", action="store_true")
@@ -14487,12 +14548,15 @@ def _guard_approvals_subcommand(args: argparse.Namespace) -> int:
 
 
 def _guard_files_subcommand(args: argparse.Namespace) -> int:
-    """``lop network files`` with no verb is a usage error: S1 ships ``pull`` only."""
+    """``lop network files`` with no verb is a usage error: the verbs are ``pull``, ``push``."""
     if getattr(args, "files_command", None) == "pull":
         return _cmd_files_pull(args)
+    if getattr(args, "files_command", None) == "push":
+        return _cmd_files_push(args)
     print(
         "usage: lop network files pull <peer> <session> <scratchpad://path|digest> "
-        "[--out PATH] [--force] [--json]",
+        "[--out PATH] [--force] [--json]\n"
+        "       lop network files push <peer> <session> <file> [--name NAME] [--json]",
         file=sys.stderr,
     )
     return 2
@@ -14698,6 +14762,76 @@ def _cmd_files_pull(args: argparse.Namespace) -> int:
     if resumed > 0:
         lines.append(f"resumed: {files.human_bytes(resumed)} was already here")
     return _emit(args, receipt, lines)
+
+
+def _cmd_files_push(args: argparse.Namespace) -> int:
+    """``lop network files push``: check and clone the file, then ask THIS relay to push it.
+
+    Every refusal that needs only this device (a credential-looking source, a missing
+    file, a bad ``--name``) is answered HERE, before the relay is asked and so before any
+    dial. The relay receives a clone TOKEN, never a path and never bytes: it reads only
+    inside its own root. The receiving device re-checks everything that matters to it.
+    """
+    from local_operator.network import file_put, files
+
+    staged = file_put.stage_source(str(args.file), name=getattr(args, "name", None))
+    try:
+        detail = _relay_answer(
+            "session_file_push",
+            timeout=file_put.PUSH_CLIENT_TIMEOUT_S,
+            peer=str(args.peer),
+            session_id=str(args.session),
+            clone=staged.clone,
+            name=staged.name,
+        )
+    finally:
+        # The relay removes it when it is done; this covers a relay that never ran it.
+        file_put.discard_clone(staged.clone)
+    size = int(detail.get("bytes") or 0)
+    name = files._printable(str(detail.get("name") or ""))  # noqa: SLF001 — one escaper
+    requested = files._printable(str(detail.get("requested_name") or name))  # noqa: SLF001
+    peer = files._printable(str(detail.get("peer") or ""))  # noqa: SLF001
+    session = files._printable(str(detail.get("session_id") or ""))  # noqa: SLF001
+    raw_landed = detail.get("landed")
+    landed: dict[str, Any] = raw_landed if isinstance(raw_landed, dict) else {}
+    where = file_put.pad_reference(name)
+    lines = [
+        # What the person pushed, under the name they gave it; where it landed is below.
+        f"pushed {requested} to {peer}: {file_put.size_with_bytes(size)}, "
+        f"{detail.get('sha256')}, verified",
+    ]
+    if name and name != requested:
+        lines.append(file_put.collision_note(requested, name))
+    lines.append(
+        f"saved in session {session} as {where}, and in {peer}'s attachment store as "
+        f"{files._printable(str(landed.get('store') or ''))}"  # noqa: SLF001
+    )
+    resumed = int(detail.get("resumed_bytes") or 0)
+    if resumed > 0:
+        lines.append(f"resumed: {file_put.size_text(resumed)} was already there")
+    if detail.get("warning"):
+        lines.append(files._printable(str(detail["warning"])))  # noqa: SLF001
+    # A push writes into the session's pad and nothing else: no transcript row, no
+    # mailbox write. The session only knows when it is told, so say how.
+    lines.append(
+        "next: tell the session, e.g. "
+        + _push_next_step(peer=peer, session=session, reference=where)
+    )
+    return _emit(args, detail, lines)
+
+
+def _push_next_step(*, peer: str, session: str, reference: str) -> str:
+    """The runnable ``sessions --send`` line that tells the session about the new file.
+
+    Each word is shell-quoted, and the message is wrapped in double quotes whenever that is
+    safe (the form people expect and the help shows), else single-quoted by ``shlex``: a
+    name is chosen by the sender and may hold a space, a quote or a ``$``.
+    """
+    import shlex
+
+    message = f"read {reference}"
+    quoted = f'"{message}"' if not re.search(r'["$`\\!]', message) else shlex.quote(message)
+    return f"lop network sessions --peer {shlex.quote(peer)} --send {shlex.quote(session)} {quoted}"
 
 
 def _guard_member_subcommand(args: argparse.Namespace) -> int:

@@ -1517,6 +1517,16 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "live under (the stub module pinning §3.6's decided names) — an identifier, "
         "not a path, and never a file in a session directory",
     ),
+    "local_operator/network/file_put.py": (
+        2,
+        "``RECEIVED_DIRNAME`` ('received') is a sub-folder INSIDE ``scratchpad/`` (already "
+        "``COPY_SET_TREES``), not an entry of a session directory: a pushed file under "
+        "``scratchpad/received/`` travels with the session as an ordinary scratchpad file "
+        "(``_tree_entries`` walks it), so no copy-set row is needed. ``PART_SUFFIX`` "
+        "('.put.part') names a resumable push's staged part under "
+        "<config>/network/staging/files/ beside ``sessions/``: relay staging, never an entry "
+        "of a session directory and never copied to a peer.",
+    ),
     "local_operator/session/placement.py": (
         2,
         "``network`` again and the handoff journal inside it: both outside ``sessions/``",

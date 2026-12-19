@@ -809,6 +809,7 @@ SLICE_PEER_OPS: frozenset[str] = frozenset(
         "net_session_move",
         "net_sync",
         "net_file_get",
+        "net_file_put",
         "net_session_files",
         "net_mentioned_file",
         "net_broker",
@@ -843,6 +844,7 @@ SLICE_LOCAL_OPS: frozenset[str] = frozenset(
         "session_move",
         "session_sync",
         "session_file_pull",
+        "session_file_push",
         "peer_session_files",
         "session_lifecycle",
         "session_receipt",
@@ -886,6 +888,9 @@ SLICE_MODULES: tuple[str, ...] = (
     # The single-file pull. After ``sync`` because it reuses that module's chunk
     # framing and containment primitives; it starts no thread of its own.
     "local_operator.network.files",
+    # The single-file push. After ``files`` because it reuses that module's framing,
+    # staging and refusal vocabulary; like it, it starts no thread of its own.
+    "local_operator.network.file_put",
     "local_operator.network.credentials",
     "local_operator.network.definitions",
     "local_operator.network.readiness",
@@ -20331,6 +20336,7 @@ def _owning_document(op: str) -> str:
         "net_forward": "mesh-session-mobility.md",
         "net_sync": "mesh-session-mobility.md (R22)",
         "net_file_get": "mesh-file-transfer.md (S1)",
+        "net_file_put": "mesh-file-transfer.md (S2)",
         "net_mentioned_file": "mesh-account-binding.md (§5, P3 serving)",
         "net_session_files": "remote-files-parity.md (§2)",
         "net_broker": "mesh-credentials.md",
@@ -20344,6 +20350,7 @@ def _owning_document(op: str) -> str:
         "session_move": "mesh-session-mobility.md",
         "session_sync": "mesh-session-mobility.md (R22)",
         "session_file_pull": "mesh-file-transfer.md (S1)",
+        "session_file_push": "mesh-file-transfer.md (S2)",
         "peer_session_files": "remote-files-parity.md (§2)",
         "session_lifecycle": "mesh-session-mobility.md",
         "session_receipt": "mesh-session-mobility.md",

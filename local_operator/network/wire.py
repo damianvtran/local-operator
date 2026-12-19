@@ -250,6 +250,8 @@ LINK_CAPABILITIES: tuple[str, ...] = (
     "member-list-push-v1",
     # The single-file pull (``files.py``'s ``net_file_get``); see MESH_FILE_V1.
     "mesh-file-v1",
+    # The single-file PUSH (``file_put.py``'s ``net_file_put``); see MESH_FILE_PUT_V1.
+    "mesh-file-put-v1",
     # A peer session's Files index (``file_index.py``'s ``net_session_files``).
     "mesh-file-index-v1",
     # Origin-only completion/notice fields on catalogue rows; see
@@ -374,6 +376,12 @@ MESH_RESTART_V1 = "mesh-restart-v1"
 #: answered by some other route (the base64-through-the-model path this replaces is
 #: what corrupted bytes).
 MESH_FILE_V1 = "mesh-file-v1"
+#: The single-file PUSH (``network/file_put.py``; mesh-file-transfer.md S2). A SEPARATE
+#: string from :data:`MESH_FILE_V1` on purpose: a build with the pull and without the
+#: push advertises the first only, and a pusher that took ``mesh-file-v1`` as proof of
+#: the second would ask it ``net_file_put`` and get the relay's unknown-op answer
+#: instead of the named "update that device". Checked BEFORE the first request.
+MESH_FILE_PUT_V1 = "mesh-file-put-v1"
 #: Turn-supplement bytes (a Highlight's component document, featured file or sound)
 #: over the owner-folded mobile read: ``peer_session_history`` with
 #: ``mobile_session_read="supplement"`` (``mobile/remote_sessions.py``). It adds no op,
