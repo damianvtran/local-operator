@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "cli.team_bridge",
-  "history_sha256": "46c89fde2e66ef77cb0e23e84913e5d0140c962d7f6c388c6aecb7cc345d3407",
+  "history_sha256": "dbcebbc3b596d5927e469c163b1134b023b2127e439fdf5c7f92a7df0c7d260a",
   "entries": [
     {
       "locale": "vi",
@@ -274,6 +274,70 @@
           "base": "ad03a820c2b1"
         }
       }
+    },
+    {
+      "locale": "vi",
+      "namespace": "cli.team_bridge",
+      "source_sha256": "d6686159815aa3042071c5024ed721c2f644e6c84d275209ab104c7f90f722de",
+      "context_sha256": "a3bda9185a09029e1bb6063ef6eb3e12078e3370183ea2b95be98dcf09e8f703",
+      "target_sha256": "e76fc3d4d9817e01fe1b9ecef2d2e6406844f8a671fac806f5330569563e3d50",
+      "translator": {
+        "agent": "i18n-translator (team lopdev), commit a838fc4f6 'translate teammate-reject notice keys', PR #5468",
+        "model": "unrecorded - the translator's serving model is not available to this auditor; not inferred",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (team lopdev), independent subagent; not the translator, edited only the small wording corrections listed in the note",
+        "session": "53116a745875",
+        "model": "anthropic/claude-sonnet-5-5",
+        "fallback": "none observed (harness system prompt: Model: anthropic/claude-sonnet-5-5)",
+        "date": "2026-12-18",
+        "result": "passed",
+        "findings": 2,
+        "unresolved_blocker_major": 0,
+        "severity_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 2,
+          "nit": 0
+        }
+      },
+      "status": "passed",
+      "note": "Independent audit of PR #5468 (damianvtran/local-operator, branch fix/bridge-screening-rejection-visibility) at translations a838fc4f6 over English source 9d6ddfa8f; the 12 cli.team_bridge.notify.teammate_reject_* keys (notify.teammate_reject_title/_body/_more_title/_more_body/_unnamed_sender/_unnamed_conversation/_class_manipulation/_class_personal_info/_class_abusive/_class_unsafe_content/_class_out_of_scope/_class_unspecified) were audited for accuracy, fluency, register, placeholders ({sender} {conversation} {count} {latest} {reason}), ICU plural arms for the locale's CLDR categories, command backticks, and consistency with cli.team_bridge screening/reject terms (ui.ownerAudit has no catalogue in this core tree; tui.community, wire.bridge_taint and wire.tool_rows.bridge used as terminology anchors). Nothing implies deletion, a report to anyone, or malice beyond the English. Findings: minor vi-1 teammate rendered 'đồng nghiệp' while cli.team_bridge and wire.bridge_taint use 'đồng đội' (FIXED in unnamed_sender, more_title, more_body). minor vi-2 class_manipulation 'có vẻ nhằm thao túng' (appears intended to manipulate) attributes intent beyond English 'looked like manipulation' and the no-blame tone (FIXED to 'trông giống như thao túng'). The other keys in cli.team_bridge are unchanged and keep their earlier passed audits; this receipt rebinds the namespace to the current English source hash. No native-speaker review claimed; rendered fit not verified.",
+      "round": "pr5468-teammate-reject",
+      "keys_audited": 12
+    },
+    {
+      "locale": "vi",
+      "namespace": "cli.team_bridge",
+      "source_sha256": "d2e096dc5c326b8212894a1cb00e0062553da16ae11284bfb97ec8eb4b970ee9",
+      "context_sha256": "a729c0e216b1add86b18c8e7e3540bc8a5dc918588a58be34fbb7151dca410c9",
+      "target_sha256": "1d835a342c2766b65916e25e1b33991959c3939f43072b0b2e6b91a3f2f7cd39",
+      "translator": {
+        "agent": "i18n-translator (team lopdev), commit 424ed3283 'translate CoS resend notice keys', PR #5468",
+        "model": "unrecorded - the translator's serving model is not available to this auditor; not inferred",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (team lopdev), independent subagent; not the translator",
+        "session": "cb66b89c63ea",
+        "model": "anthropic/claude-sonnet-5-5",
+        "fallback": "none observed (harness system prompt: Model: anthropic/claude-sonnet-5-5)",
+        "date": "2026-12-18",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "severity_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 0,
+          "nit": 0
+        }
+      },
+      "status": "passed",
+      "note": "Independent audit of PR #5468 (damianvtran/local-operator, branch fix/bridge-screening-rejection-visibility) at translations 424ed3283 over English source 1229300b9; the 2 new keys cli.team_bridge.notify.teammate_reject_agent_body and cli.team_bridge.notify.teammate_reject_unnamed_person were audited for accuracy against the English (agent's screening turned away message(s); agent was not given it; a turned-away message cannot be delivered from here; sender is an agent so asking it again would be turned away the same way; remedy is to ask the PERSON {person} to send it directly), fluency, register, placeholders ({count} {sender} {conversation} {latest} {reason} {person}), ICU plural arms for the locale's CLDR categories, command backticks, and consistency with the already-audited sibling teammate_reject_body/_more_body terms in the same locale. Confirmed by git diff 84e1e4fdd 1229300b9 that the only English change to cli.team_bridge.json since the previous audit (source d6686159...) is these 2 keys. Nothing implies more than the English (no deletion, report, blame). The other keys are unchanged and keep their earlier passed audits; this receipt rebinds the namespace to the current English source hash. No native-speaker review claimed; rendered fit not verified. vi: 'hãy nhờ {person} gửi trực tiếp cho bạn' reads naturally for a name and for fallback 'người đứng sau tác nhân đó'; plural 'other' only (correct); terms tác nhân/sàng lọc match siblings. No findings.",
+      "round": "pr5468-cos-resend",
+      "keys_audited": 2
     }
   ]
 }

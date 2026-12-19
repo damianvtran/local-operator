@@ -69,27 +69,25 @@ process, authorize a helper or lift a refusal.
 
 ## Evaluation order (first refusal wins)
 
-1. **Built-in dangerous-delete** (`tool:bash`): CRITICAL refuses with no model
-   call; HIGH normally goes to a forked context-free judge (fail closed on timeout); LOW
-   runs with zero model calls.
-2. **Built-in guard-policy-write** (non-bash tools): edits to `<config_dir>/rules/*.md`,
-   `hooks.json`, `config.yml`, `hooks.*`/`guardrails.*` settings, or non-read-only
-   `eval` referencing those paths go to a policy judge.
-3. **User rules** (`<config_dir>/rules/*.md` plus `guardrails.rules_dir`): match
-   command text (bash) or JSON arguments (other tools). Rules only ADD restriction;
-   `guardrails.enabled` toggles user rules only, never the built-in check.
+1. **Hard deterministic security controls:** `guard-credential` (Radient Guard install key, `auth.db`, Guard consent routes), `pre-push-secret-leak` (staged API keys), `secret-transform` (fail-open secret text transforms/print sinks), and direct `write`/`edit`/`evidence` writes to transcript/lineage/ask evidence files refuse deterministically with zero model calls.
+2. **Built-in dangerous-delete (`tool:bash` / `eval` `shutil.rmtree`):** Deterministic parsing acts only as a fast pre-filter and fact gatherer. LOW-risk calls (including safe non-clobbering `mv` into your own scratchpad or within a repo/worktree, caches, build artifacts, temp/scratch, own creations, and clean finished idle worktrees) run directly with **zero model calls**. Every flagged call (HIGH or CRITICAL, including protected paths, clobbering moves, busy/dirty worktrees, and vanished/empty expansions) is triaged by the **System 1 decision model (`jev-1.16`)** with structured `<operator>`, `<command>`, `<intent>`, and `<facts>` blocks, falling back to a context-free chat judge if System 1 is unavailable (and failing closed only when neither reaches a verdict).
+3. **Built-in irreversible-verb mismatch (`bash`, `eval`, `browser`, `desktop_actions`):** Fast keyword/AST pre-filter routes suspected irreversible lifecycle mismatches (e.g. `aws ec2 terminate-instances` after a reversible "stop" request) to System 1 (or fallback chat judge) for triage.
+4. **Built-in guard-policy-write (non-bash tools):** Calls touching `<config_dir>/rules/*.md`, `hooks.json`, `config.yml`, or `hooks.*`/`guardrails.*` settings route to System 1 (with `<operator>(none)</operator>` when no operator turn is present) and fall back to the context-free chat judge.
+5. **User rules (`<config_dir>/rules/*.md` plus `guardrails.rules_dir`):** `action: block` refuses deterministically; `action: review` routes through System 1 first (falling back to context-free chat judge); `action: warn` appends guidance. Rules only ADD restriction; `guardrails.enabled` toggles user rules only, never built-in checks.
 
-## Built-in dangerous-delete tiers
+## Built-in dangerous-delete pre-filter tiers
 
 | Tier | What lands here | Outcome |
 | --- | --- | --- |
-| **CRITICAL** | `/` and top-level system dirs (`/System`, `/Users`, `/Applications`, `/Library`, `/usr`, `/etc`, `/var`, `/bin`, `/sbin`, `/private/etc`, `/private/var` — exact match only, not children like `/Library/Caches/*`), `$HOME`, user credential dirs (`~/.ssh`, `~/.aws`, `~/.gnupg` and their children/globs), harness state root, `config.yml`, `secrets/`, `rules/`, `hooks.json`, `analytics.db*`, creation ledger, installed `lop` generations, session transcripts/lineage/asks writes, and open-PR worktrees. | Refused outright; never liftable. |
-| **HIGH** | Primary git repository roots and `<repo>/.git`, top-level `$HOME` directories (except caches and non-git `~/qa-*`), another session's live files/ledger-recorded non-cache dirs, `git clean`, write-protection escalations (`chmod -R u+w`, `chflags nouchg`, `chattr -i`) outside own creations, dirty/held/unmerged foreign worktrees, and opaque/unresolved delete targets. | Sent to the forked judge (or operator `ask` if blocked). |
-| **LOW** | Home cache roots (`~/.cache`, `~/Library/Caches`, `~/.npm`, `~/.pnpm-store`, `DerivedData`, `go/pkg/mod`, Cargo/Gradle/Maven/Bun caches), deep build/env dirs (`target`, `node_modules`, `.venv`, `venv`, `build`, `dist`, `.next`, `.turbo`, `.pytest_cache`, `.ruff_cache`, `__pycache__`, `coverage`, etc., outside state roots and not holding `.git`), temp children (`/tmp/*`, `$TMPDIR/*`), non-git scratch (`~/workspace/*`, `~/worktrees/*` without foreign ledger rows, `~/qa-*`, `/Users/Shared/lopqa-*`), own scratchpad/session/lineage creations, finished idle worktrees, glob-bound `for` loops over allowed targets, read-only `python3 -c` reads, and prose flags on `git commit`/`gh`/`glab`. | Runs directly with zero model calls. |
+| **CRITICAL** | `/` and top-level system dirs (`/System`, `/Users`, `/Applications`, `/Library`, `/usr`, `/etc`, `/var`, `/bin`, `/sbin`, `/private/etc`, `/private/var` — exact match only, not children like `/Library/Caches/*`), `$HOME`, user credential dirs (`~/.ssh`, `~/.aws`, `~/.gnupg` and their children/globs), harness state root, `config.yml`, `secrets/`, `rules/`, `hooks.json`, `analytics.db*`, creation ledger, installed `lop` generations, session transcripts/lineage/asks, and open-PR worktrees. | Flagged with `Severity: CRITICAL` facts for **System 1 (`jev-1.16`)** triage (fallback chat judge if unavailable); direct `write`/`edit`/`evidence` writes to guard evidence remain hard-refused. |
+| **HIGH** | Primary git repository roots and `<repo>/.git`, top-level `$HOME` directories (except caches and non-git `~/qa-*`), another session's live files/ledger-recorded non-cache dirs, `git clean`, clobbering `mv` overwriting an existing non-scratch file, write-protection escalations (`chmod -R u+w`, `chflags nouchg`, `chattr -i`) outside own creations, busy/dirty/held/unmerged foreign worktrees, vanished `rm` operands, and opaque/unresolved delete targets. | Flagged with structured facts (including explicit `Action: move (...)` facts for `mv` and ask history as context) for **System 1 (`jev-1.16`)** triage (fallback chat judge if unavailable). |
+| **LOW** | Safe non-clobbering `mv` of non-protected files into your own scratchpad or within the same repo/worktree, home cache roots (`~/.cache`, `~/Library/Caches`, `~/.npm`, `~/.pnpm-store`, `DerivedData`, `go/pkg/mod`, Cargo/Gradle/Maven/Bun caches), deep build/env dirs (`target`, `node_modules`, `.venv`, `venv`, `build`, `dist`, `.next`, `.turbo`, `.pytest_cache`, `.ruff_cache`, `__pycache__`, `coverage`, etc., outside state roots and not holding `.git`), temp children (`/tmp/*`, `$TMPDIR/*`), non-git scratch (`~/workspace/*`, `~/worktrees/*` without foreign ledger rows, `~/qa-*`, `/Users/Shared/lopqa-*`), own scratchpad/session/lineage creations, finished idle worktrees, glob-bound `for` loops over allowed targets, read-only `python3 -c` reads, and prose flags on `git commit`/`gh`/`glab`. | Runs directly with **zero model calls**. |
 
-If every written `rm` or `grm` operand disappears during expansion, the guard
-refuses without a judge: there is no path to verify. This is different from
-writing no operand or supplying another operand that remains in the argument list.
+If every written `rm` or `grm` operand disappears during expansion, or if a move
+clobbers an existing destination, the pre-filter flags the call with explicit
+warning/move facts for System 1 triage rather than short-circuiting. When
+System 1 confirms a `busy_worktree` block on a live-cwd worktree, the refusal
+preserves the retryable `(busy hold)` marker.
 
 ## Worktree and cache cleanup rules
 

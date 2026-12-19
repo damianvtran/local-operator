@@ -2710,6 +2710,9 @@ class ToolContext(BaseModel):
     bridge_runtime: Any | None = Field(default=None, exclude=True, repr=False)
     # Host identity frozen for this dispatch context, not a model argument.
     bridge_session_agent_display: str | None = Field(default=None, exclude=True, repr=False)
+    #: Session-scoped System 1 pre-execution guardrail reviewer (e.g. for
+    #: ``computer`` per-action guardrail checks). Never serialized on the wire.
+    guard_system1: Any | None = Field(default=None, exclude=True, repr=False)
     # The path a READER resolved, reported by the reader itself the instant it
     # resolved it: ``(resolved_path, resolvable)``. Installed by the loop for the
     # duration of ONE call -- the recorder it holds is bound to that call's own id
@@ -4853,6 +4856,10 @@ class LoopConfig(BaseModel):
     guard_judge_forked: Callable[[str, str], Awaitable[str]] | None = Field(
         default=None, exclude=True
     )
+    #: Pre-execution System 1 guardrail reviewer (Jev 1.16 decision model).
+    #: Runs first on flagged guardrail calls; falls back to ``guard_judge``
+    #: when unavailable or returning no verdict.
+    guard_system1: Any | None = Field(default=None, exclude=True)
     # Which guardrail LOOSENINGS (``guardrails.check.LOOSENING_KEYS``) an
     # operator — not the model — authorised in this process (``harness.approval.
     # loosening_is_authorised``). Read per call; ``None`` means none. A bare

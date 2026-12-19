@@ -822,9 +822,8 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ToolDocOp(
                 op="take_up",
                 blurb=(
-                    "Fetch the FULL screened body of one message and verify it "
-                    "against the body_sha256 the wake payload carried. A mismatch "
-                    "is a hold: nothing acked, no text returned."
+                    "Fetch one message's FULL screened body and verify its wake "
+                    "body_sha256; mismatch holds (no ack, no text)."
                 ),
             ),
             ToolDocOp(
@@ -876,11 +875,9 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ToolDocOp(
                 op="shared_conversations",
                 blurb=(
-                    "Conversations your OWNER explicitly shared with you (the "
-                    "chief-of-staff read grant). Metadata only. A conversation "
-                    "that was not shared never appears; a revoked grant takes "
-                    "effect immediately, and every page you read is audited on "
-                    "the hub."
+                    "Owner-shared conversations (chief-of-staff read grant); "
+                    "metadata only. Unshared rooms stay hidden, revokes apply "
+                    "immediately, and reads are hub-audited."
                 ),
             ),
             ToolDocOp(
@@ -975,8 +972,8 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
         notes=(
             "Operational constraints:\n"
             "\n"
-            "- Wake excerpts are bounded: `take_up` verifies the full screened "
-            "body's sha256. Mismatch is a HOLD; never ack or relay it.\n"
+            "- Wake excerpts are bounded; `take_up` verifies body sha256 "
+            "(mismatch = HOLD, never ack/relay).\n"
             "- No `decide` op: only the recipient HUMAN's ask-queue Approve/Deny "
             "answer may call it. Decline, dismiss or timeout leaves it pending. "
             "Decision outcomes are server-generated, never free-text approvals.\n"
@@ -997,6 +994,9 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "CSV/Markdown uses existing screening and exact file-set grants, "
             "not sender, incident or extension exemptions.\n"
             "- IMAGES: no base64 in bodies; `attachments` if hub allows.\n"
+            "- CITE: link alerts, threads, messages, channels & DMs as "
+            "`[Label](bridge://bcv_…[/bcmsg_root[/bcmsg_reply]])` using `cite:` "
+            "URIs, not bare `#channel`/`seq`.\n"
             "- Any session may collaborate; `take_up`/`ack`/`send`/`reply`, "
             "`channels` and `shared_*` are chief-of-staff only. `not_designated` "
             "is not an account problem or retryable: hand off to that session."

@@ -19,12 +19,14 @@ import pytest
 
 from local_operator.guardrails import provenance as prov
 from local_operator.guardrails.check import (
-    BUILTIN_HOLD_CLEANUP,
+    BUILTIN_JUDGE,
     CallContext,
     GuardOutcome,
     GuardSettings,
     check_tool_call,
+    cleanup_hold_text,
 )
+from local_operator.guardrails.classify import classify_bash
 from local_operator.guardrails.preview import (
     BUILTIN_PASS,
     PreviewReport,
@@ -168,6 +170,25 @@ async def _check(args: dict[str, str], context: CallContext) -> GuardOutcome:
     return outcome
 
 
+async def _check_held(args: dict[str, str], context: CallContext) -> tuple[GuardOutcome, list[str]]:
+    prompts: list[str] = []
+
+    async def _blocking_judge(_system: str, prompt: str) -> str:
+        prompts.append(prompt)
+        return "BLOCK: worktree cleanup could not be verified"
+
+    outcome = await check_tool_call(
+        "bash",
+        args,
+        context,
+        settings=GuardSettings(),
+        judge=_blocking_judge,
+        forked_judge=_blocking_judge,
+    )
+    assert outcome is not None
+    return outcome, prompts
+
+
 def _force_preview(case: Fixture, tree: Path, sid: str = CHILD) -> PreviewReport:
     return preview_tool_call(
         "bash",
@@ -227,14 +248,13 @@ async def test_plain_deletions_hold_is_guidance_not_authority(case: Fixture, exa
     context = replace(case.context(), env={**case.env, "CHECKOUT": str(tree)})
     args = {"command": command}
     preview = preview_tool_call("bash", args, context, settings=GuardSettings())
-    assert preview.builtin_effect == BUILTIN_HOLD_CLEANUP, preview.render()
-    result = await _check(args, context)
+    assert preview.builtin_effect == BUILTIN_JUDGE, preview.render()
+    assert any("cleanup hold" in f.lower() for f in preview.builtin_facts), preview.render()
+    result, prompts = await _check_held(args, context)
     assert result.blocked and tree.exists(), result.text
+    assert len(prompts) == 1
     assert "plain Git refuses a dirty checkout" in result.text
-    assert "Do not ask for approval or re-issue" in result.text
-    assert "read-only `preview_tool_call`" in result.text
-    assert "A preview is not authority" in result.text
-    assert "commit or stash edits" not in result.text
+    assert "plain Git refuses a dirty checkout" in prompts[0]
 
 
 def _write(path: Path) -> None:
@@ -244,11 +264,13 @@ def _write(path: Path) -> None:
 
 async def _assert_force_held(case: Fixture, tree: Path, reason: str) -> None:
     report = _force_preview(case, tree)
-    assert report.builtin_effect == BUILTIN_HOLD_CLEANUP, report.render()
+    assert report.builtin_effect == BUILTIN_JUDGE, report.render()
+    assert any("cleanup hold" in f.lower() for f in report.builtin_facts), report.render()
     assert reason in report.builtin_targets, report.render()
     args = {"command": shlex.join(case.command(tree, "--force"))}
-    outcome = await _check(args, case.context())
+    outcome, prompts = await _check_held(args, case.context())
     assert outcome.blocked and reason in outcome.text, outcome.text
+    assert len(prompts) == 1 and reason in prompts[0]
     assert tree.is_dir() and str(tree) in _git(case.repo, "worktree", "list", "--porcelain")
 
 
@@ -354,9 +376,20 @@ def test_mixed_plain_failures_do_not_recommend_a_recovery_plan(case: Fixture, mi
         "bash", {"command": command}, case.context(), settings=GuardSettings()
     )
     assert report.builtin_risk == ("CRITICAL" if mixed == "critical" else "HIGH"), report.render()
+    assert report.builtin_effect == BUILTIN_JUDGE, report.render()
     assert "assess a separate" not in report.render()
     if mixed != "critical":
-        assert "commit or stash edits" in report.render()
+        assert any("cleanup hold" in f.lower() for f in report.builtin_facts), report.render()
+        verdict = classify_bash(
+            command,
+            cwd=str(case.home),
+            env=case.env,
+            scratchpad=None,
+            session_id=CHILD,
+        )
+        hold_copy = cleanup_hold_text(verdict)
+        assert "assess a separate" not in hold_copy
+        assert "commit or stash edits" in hold_copy
 
 
 @pytest.mark.parametrize(
@@ -465,7 +498,8 @@ def test_unknown_or_locked_never_authorizes(
         marker = "index.lock" if fault == "index-lock" else "rebase-merge/git-rebase-todo"
         _write(admin / marker)
     report = _force_preview(case, tree)
-    assert report.builtin_effect == BUILTIN_HOLD_CLEANUP, report.render()
+    assert report.builtin_effect == BUILTIN_JUDGE, report.render()
+    assert any("cleanup hold" in f.lower() for f in report.builtin_facts), report.render()
 
 
 @pytest.mark.parametrize("sid, inside", [(PARENT, False), (SIBLING, True), (DESCENDANT, True)])
@@ -474,7 +508,8 @@ def test_live_owner_or_other_session_cwd_holds(case: Fixture, sid: str, inside: 
     _deletions_only(tree)
     case.running[sid] = tree / "app" if inside else case.home
     report = _force_preview(case, tree)
-    assert report.builtin_effect == BUILTIN_HOLD_CLEANUP, report.render()
+    assert report.builtin_effect == BUILTIN_JUDGE, report.render()
+    assert any("cleanup hold" in f.lower() for f in report.builtin_facts), report.render()
 
 
 def test_live_cwd_inventory_has_no_family_exemption(
@@ -489,7 +524,8 @@ def test_live_cwd_inventory_has_no_family_exemption(
 
     monkeypatch.setattr(prov, "_cwd_entries", locations)
     report = _force_preview(case, tree)
-    assert report.builtin_effect == BUILTIN_HOLD_CLEANUP, report.render()
+    assert report.builtin_effect == BUILTIN_JUDGE, report.render()
+    assert any("cleanup hold" in f.lower() for f in report.builtin_facts), report.render()
 
 
 @pytest.mark.parametrize(
@@ -525,7 +561,8 @@ def test_live_origin_must_preserve_head(case: Fixture, missing: bool) -> None:
         _git(case.origin, "update-ref", "refs/heads/main", orphan)
         _git(case.repo, "merge-base", "--is-ancestor", case.head, "origin/main")
     report = _force_preview(case, tree)
-    assert report.builtin_effect == BUILTIN_HOLD_CLEANUP, report.render()
+    assert report.builtin_effect == BUILTIN_JUDGE, report.render()
+    assert any("cleanup hold" in f.lower() for f in report.builtin_facts), report.render()
     assert "origin" in report.builtin_targets
 
 
@@ -575,7 +612,8 @@ def test_settlement_rechecks_changed_evidence(
     monkeypatch.setattr(prov, "_git_proc", probe)
     monkeypatch.setattr(prov, "pushed_worktree_head", after_origin)
     report = _force_preview(case, tree)
-    assert observed and report.builtin_effect == BUILTIN_HOLD_CLEANUP, report.render()
+    assert observed and report.builtin_effect == BUILTIN_JUDGE, report.render()
+    assert any("cleanup hold" in f.lower() for f in report.builtin_facts), report.render()
 
 
 @pytest.mark.parametrize("caller", [CHILD, PARENT], ids=["creator", "parent-of-ended-creator"])

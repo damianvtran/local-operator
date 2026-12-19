@@ -35,6 +35,7 @@ from typing import (
 import httpx
 
 from local_operator.harness.types import AbortSignal, ModelSpec
+from local_operator.model.catalogue import DEFAULT_TTL_S
 from local_operator.model.configure import (  # noqa: F401  (used by callers)
     build_model_spec,
 )
@@ -47,7 +48,7 @@ from local_operator.model.discovery import (
     invalidate_listing,
     is_meta_route_id,
 )
-from local_operator.model.naming import model_label
+from local_operator.model.naming import is_missing_or_echo_name, model_label
 from local_operator.model.registry import static_models
 from local_operator.providers.qwencloud_console import (
     QWENCLOUD_CONSOLE_PROVIDER,
@@ -165,6 +166,14 @@ REAUTH_REQUIRED_STATUS = "reauth_required"
 #: Deliberately narrow: only states the user can act on and that no other
 #: field already says. ``stale``/``empty`` stay with ``catalogue_failures``.
 NOTICE_STATUSES = frozenset({REAUTH_REQUIRED_STATUS})
+
+#: Discovery statuses whose rows came from an actual upstream or cached
+#: listing rather than a static fallback, missing/dead auth, or empty answer.
+#: Only these statuses may trigger a live ``models.dev`` refresh: offline,
+#: static, and dead-grant catalogue reads (for example mobile's dead Vertex
+#: sign-in check) must perform zero network I/O while still allowing disk-only
+#: ``_enrich_prices`` over every row.
+PRICE_REFRESH_LISTING_STATUSES = frozenset({"ok", "cached", "stale"})
 
 #: Notes for the QwenCloud console-ticket states the user can ACT ON. All are
 #: painted by ``usage_panel.py``'s body builder, which prefixes a two-cell
@@ -3950,27 +3959,39 @@ class ProviderController:
             return definition, connected, models, status
 
         results = await asyncio.gather(*[_fetch_provider(defn) for defn in registry])
-        # A successful provider refresh can change limits and capabilities as
-        # well as picker membership. Drop derived model-info/ladder memos before
-        # publishing the new rows so a long-lived process does not keep quoting
-        # yesterday's metadata. Failures leave the previous answer intact.
-        if any(result[3] == "ok" for result in results):
-            from local_operator.model.configure import invalidate_model_info_cache
-
-            invalidate_model_info_cache()
         listed: list[tuple[ProviderDefinition, bool, list[DiscoveredModel]]] = []
         for definition, connected, models, status in results:
             statuses[definition.id] = status
             listed.append((definition, connected, models))
 
-        # Prices for the rows no listing priced, from the same keyless chain the
-        # status band resolves through (see :func:`_enrich_prices`). After the
-        # listings rather than per provider so the two documents are read ONCE
-        # for the whole catalogue, and off-loop for the same reason the listings
-        # are: the OpenRouter document is ~120 KB of JSON.
-        rows_by_provider = await asyncio.to_thread(
-            _enrich_prices, [(definition, models) for definition, _connected, models in listed]
+        provider_rows = [(definition, models) for definition, _connected, models in listed]
+        refresh_rows = [
+            (definition, models)
+            for definition, _connected, models, status in results
+            if status in PRICE_REFRESH_LISTING_STATUSES
+        ]
+        refreshed_prices = (
+            await asyncio.to_thread(_refresh_price_catalogue_for_rows, refresh_rows)
+            if refresh_rows
+            else False
         )
+        # A successful provider or models.dev refresh can change limits, display
+        # names, prices and effort ladders as well as picker membership. Drop
+        # derived model-info/ladder memos before publishing the new rows so a
+        # long-lived process does not keep quoting yesterday's metadata.
+        # Failures leave the previous answer intact.
+        if any(result[3] == "ok" for result in results) or refreshed_prices:
+            from local_operator.model.configure import invalidate_model_info_cache
+
+            invalidate_model_info_cache()
+
+        # Prices and metadata for rows whose provider listing left holes, from
+        # the same keyless chain the status band resolves through (see
+        # :func:`_enrich_prices`). After the listings rather than per provider
+        # so the two documents are read ONCE for the whole catalogue, and
+        # off-loop for the same reason the listings are: the OpenRouter document
+        # is ~120 KB of JSON.
+        rows_by_provider = await asyncio.to_thread(_enrich_prices, provider_rows)
         for definition, connected, _models in listed:
             for model in rows_by_provider[definition.id]:
                 if definition.id in oauth_context:
@@ -4323,12 +4344,55 @@ def _invalidate_cached_listing(storage_id: str) -> None:
         logger.debug("model-info invalidation failed for %s", storage_id, exc_info=True)
 
 
+def _has_human_name(row: DiscoveredModel) -> bool:
+    """Whether ``row.name`` is a real human display name rather than blank,
+    ``"unknown"``, or a raw echo of ``row.id``."""
+    return not is_missing_or_echo_name(row.name, row.id)
+
+
+def _refresh_price_catalogue_for_rows(
+    listed: list[tuple[ProviderDefinition, list[DiscoveredModel]]],
+    *,
+    cache_dir: Any = None,
+    ttl_s: float = DEFAULT_TTL_S,
+) -> bool:
+    """Refresh ``models-dev.listing.json`` when live rows lack metadata it carries.
+
+    Returns ``True`` when a fresh fetch landed so callers can invalidate
+    derived in-process memos (``_paint_memo``, ``_catalogue_effort_memo``).
+    """
+    from local_operator.model import prices
+
+    missing: list[tuple[str, str]] = []
+    for definition, rows in listed:
+        if definition.local_setup or definition.id in AGGREGATOR_PROVIDERS:
+            continue
+        canonical = credential_provider_id(definition.id)
+        if canonical not in prices._PRICE_CATALOGUE_KEYS:
+            continue
+        for row in rows:
+            needs_price = not (row.input_price > 0 or row.output_price > 0 or row.free)
+            needs_window = not row.context_window
+            needs_name = not _has_human_name(row)
+            needs_effort = (
+                canonical in prices.CATALOGUE_EFFORT_PROVIDERS and row.reasoning_efforts is None
+            )
+            if needs_price or needs_window or needs_name or needs_effort:
+                missing.append((canonical, row.id))
+    if not missing:
+        return False
+    _providers, fetched = prices.refresh_models_dev_providers(
+        missing, ttl_s=ttl_s, cache_dir=cache_dir
+    )
+    return fetched
+
+
 def _enrich_prices(
     listed: list[tuple[ProviderDefinition, list[DiscoveredModel]]],
     *,
     cache_dir: Any = None,
 ) -> dict[str, list[DiscoveredModel]]:
-    """Each provider's rows with price/limit HOLES filled from the keyless chain.
+    """Each provider's rows with price/limit/name/effort HOLES filled from disk.
 
     WHY: the picker used to price a row from ``merge_models(registry, listing)``
     alone, while the status band priced the same model through the resolver's
@@ -4342,24 +4406,35 @@ def _enrich_prices(
     is ~141 KB and the OpenRouter document ~120 KB; parsing either per row would
     turn 400 OpenRouter rows into seconds, and ``resolve_model_info`` per row is
     a three-leg memoised resolution that may fetch. The OpenRouter rows come
-    straight from the ``openrouter`` provider's own listing, which this same
-    ``live_catalogue`` call has just read under the picker's TTL — so no second
-    document, no second request. (2) Only rows whose listing quoted NO money are
-    touched, and only the money and the limits the listing left at zero: a price
-    the provider's own listing stated is authoritative and never overridden.
-    (3) Aggregator rows are never enriched — their listing IS the priced source —
-    and a provider the chain does not map (``ollama``, ``radient``) is left as
-    is, so a keyless provider's genuine ``free`` stays free (``_price``). An
-    aggregator's ``:free`` routes therefore take their ``free`` flag straight
-    from ``discovery._row_from_openai_entry``, the parser that saw the explicit
-    ``0`` on the wire, and never pass through here at all.
+    straight from the ``openrouter`` provider's own listing when present in
+    ``listed``, or from disk-cached ``cached_available_models("openrouter")``
+    when OpenRouter was not in ``listed`` (zero HTTP). (2) A price the
+    provider's own listing stated (including ``free=True``) is authoritative and
+    never overridden, while still filling missing limits, human display names,
+    audio modality, and (for ``CATALOGUE_EFFORT_PROVIDERS`` from models.dev
+    only) effort ladders. (3) Aggregator rows are never enriched — their listing
+    IS the priced source — and a provider the chain does not map (``ollama``,
+    ``radient``) is left as is, so a keyless provider's genuine ``free`` stays
+    free (``_price``).
     """
-    from local_operator.model.prices import models_dev_providers, price_row
+    from local_operator.model.prices import (
+        CATALOGUE_EFFORT_PROVIDERS,
+        catalogue_effort_ladder,
+        models_dev_providers,
+        price_row,
+    )
 
     models_dev = models_dev_providers(cache_dir=cache_dir)
+    openrouter_in_listed = any(definition.id == "openrouter" for definition, _rows in listed)
     openrouter: list[DiscoveredModel] = next(
         (rows for definition, rows in listed if definition.id == "openrouter"), []
     )
+    if not openrouter and not openrouter_in_listed:
+        or_rows, or_status = cached_available_models(
+            "openrouter", cache_dir=cache_dir, allow_shared=False
+        )
+        if or_status == "cached" and or_rows:
+            openrouter = or_rows
     result: dict[str, list[DiscoveredModel]] = {}
     for definition, rows in listed:
         if (
@@ -4374,65 +4449,78 @@ def _enrich_prices(
         canonical = credential_provider_id(definition.id)
         enriched: list[DiscoveredModel] = []
         for row in rows:
-            if row.input_price > 0 or row.output_price > 0 or row.free:
-                # ``free`` counts as priced: the listing already ANSWERED the
-                # money question with a quoted zero, and re-asking the chain
-                # could only replace that answer with a third party's rate.
+            already_priced = row.input_price > 0 or row.output_price > 0 or row.free
+            needs_name = not _has_human_name(row)
+            needs_window = not row.context_window
+            needs_max_tokens = not row.max_tokens
+            needs_audio = row.supports_audio_input is None
+            needs_effort = canonical in CATALOGUE_EFFORT_PROVIDERS and row.reasoning_efforts is None
+            if already_priced and not (
+                needs_name or needs_window or needs_max_tokens or needs_audio or needs_effort
+            ):
                 enriched.append(row)
                 continue
             found = price_row(canonical, row.id, models_dev=models_dev, openrouter=openrouter)
-            if found is None:
-                enriched.append(row)
-                continue
-            if found.free:
-                # A stated zero fills the HOLE without filling the prices: the
-                # numbers stay 0.0 and the flag is what the picker reads. Kept
-                # ahead of the positive-price test below because a free row has
-                # no positive leg and would otherwise be dropped as unanswered.
-                enriched.append(dataclasses.replace(row, free=True))
-                continue
-            if not (found.input_price > 0 or found.output_price > 0):
-                enriched.append(row)
-                continue
-            enriched.append(
-                dataclasses.replace(
-                    row,
-                    # Fill display name when the provider's listing returned only
-                    # the bare model id (e.g. Vertex AI's ``publisherModels``).
-                    name=row.name or found.name,
-                    input_price=found.input_price,
-                    output_price=found.output_price,
-                    cache_read_price=row.cache_read_price or found.cache_read_price,
-                    cache_write_price=row.cache_write_price or found.cache_write_price,
-                    long_context_threshold=(
-                        row.long_context_threshold or found.long_context_threshold
-                    ),
-                    long_context_input_price=(
-                        row.long_context_input_price or found.long_context_input_price
-                    ),
-                    long_context_output_price=(
-                        row.long_context_output_price or found.long_context_output_price
-                    ),
-                    long_context_cache_read_price=(
-                        row.long_context_cache_read_price or found.long_context_cache_read_price
-                    ),
-                    long_context_cache_write_price=(
-                        row.long_context_cache_write_price or found.long_context_cache_write_price
-                    ),
-                    # Limits only where the listing gave none: the provider's
-                    # own window is the right number for its endpoint.
-                    context_window=row.context_window or found.context_window,
-                    max_tokens=row.max_tokens or found.max_tokens,
-                    supports_audio_input=(
-                        row.supports_audio_input
-                        if row.supports_audio_input is not None
-                        else found.supports_audio_input
-                    ),
-                    supports_prompt_cache=(
-                        row.supports_prompt_cache or found.supports_prompt_cache
-                    ),
-                )
+            # Effort ladders come strictly from models.dev for
+            # CATALOGUE_EFFORT_PROVIDERS — never borrowed from OpenRouter rows.
+            effort_ladder = (
+                catalogue_effort_ladder(canonical, row.id, models_dev=models_dev)
+                if needs_effort
+                else None
             )
+            if found is None and not effort_ladder:
+                enriched.append(row)
+                continue
+            updates: dict[str, Any] = {}
+            if found is not None:
+                if not already_priced:
+                    if found.free:
+                        # A stated zero fills the money hole without inventing
+                        # positive prices, while still letting metadata below
+                        # (name, limits, audio, effort) merge cleanly.
+                        updates["free"] = True
+                    elif found.input_price > 0 or found.output_price > 0:
+                        updates["input_price"] = found.input_price
+                        updates["output_price"] = found.output_price
+                        updates["cache_read_price"] = row.cache_read_price or found.cache_read_price
+                        updates["cache_write_price"] = (
+                            row.cache_write_price or found.cache_write_price
+                        )
+                        updates["long_context_threshold"] = (
+                            row.long_context_threshold or found.long_context_threshold
+                        )
+                        updates["long_context_input_price"] = (
+                            row.long_context_input_price or found.long_context_input_price
+                        )
+                        updates["long_context_output_price"] = (
+                            row.long_context_output_price or found.long_context_output_price
+                        )
+                        updates["long_context_cache_read_price"] = (
+                            row.long_context_cache_read_price or found.long_context_cache_read_price
+                        )
+                        updates["long_context_cache_write_price"] = (
+                            row.long_context_cache_write_price
+                            or found.long_context_cache_write_price
+                        )
+                        updates["supports_prompt_cache"] = (
+                            row.supports_prompt_cache or found.supports_prompt_cache
+                        )
+                # Fill display name when the provider's listing left it blank,
+                # "Unknown", or echoing the bare model id (e.g. Vertex AI's
+                # ``publisherModels``).
+                if needs_name and found.name:
+                    updates["name"] = found.name
+                # Limits only where the listing gave none: the provider's own
+                # window is the right number for its endpoint.
+                if needs_window and found.context_window > 0:
+                    updates["context_window"] = found.context_window
+                if needs_max_tokens and found.max_tokens > 0:
+                    updates["max_tokens"] = found.max_tokens
+                if needs_audio and found.supports_audio_input is not None:
+                    updates["supports_audio_input"] = found.supports_audio_input
+            if effort_ladder:
+                updates["reasoning_efforts"] = effort_ladder
+            enriched.append(dataclasses.replace(row, **updates) if updates else row)
         result[definition.id] = enriched
     return result
 

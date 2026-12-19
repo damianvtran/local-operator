@@ -133,7 +133,7 @@ async def test_jev_114_ground_target_wire_contract_and_geometry_mapping(
         assert request.headers.get(DANGER_ZONE_IMAGES_HEADER) == "true"
         assert request.headers.get("Authorization") == "Bearer rad-test-secret-12345"
         body = json.loads(request.content)
-        assert body["model"] == "jev-1.14"
+        assert body["model"] == "jev-1.16.0"
         asset_key = body["state"]["screen"]
         assert asset_key != "screen"
         assert asset_key.startswith("img_")
@@ -152,7 +152,7 @@ async def test_jev_114_ground_target_wire_contract_and_geometry_mapping(
         return httpx.Response(
             200,
             json={
-                "model": "jev-1.14.0",
+                "model": "jev-1.16.0",
                 "answers": {
                     "present": {"noul": 0.94},
                     "where": {
@@ -198,7 +198,7 @@ async def test_jev_114_ground_target_wire_contract_and_geometry_mapping(
     assert res.resolved_point == (400, 150)
     assert res.screen_box == Rect(x=200.0, y=100.0, width=400.0, height=100.0)
     assert res.vendor == "radient"
-    assert res.model == "jev-1.14"
+    assert res.model == "jev-1.16"
     assert res.mode == "system1_decision"
     assert res.cost_usd == pytest.approx(0.00042)
     assert res.extra_answers == {"extra_check": {"choice": "enabled"}}
@@ -214,14 +214,14 @@ async def test_min_confidence_gate_never_returns_coordinates(
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.headers.get(DANGER_ZONE_IMAGES_HEADER) == "true"
         body = json.loads(request.content)
-        assert body["model"] == "jev-1.14.0"
+        assert body["model"] == "jev-1.16.0"
         asset_key = body["state"]["screen"]
         assert asset_key != "screen"
         assert body["assets"][asset_key]["format"] == "jpg"
         return httpx.Response(
             200,
             json={
-                "model": "jev-1.14.0",
+                "model": "jev-1.16.0",
                 "answers": {
                     "present": {"noul": 0.42},
                     # Upstream even returns a box, which MUST be suppressed!
@@ -256,7 +256,7 @@ async def test_min_confidence_gate_never_returns_coordinates(
     assert res.screen_box is None
     assert res.normalized_box is None
     assert res.vendor == "typesafe"
-    assert res.model == "jev-1.14"
+    assert res.model == "jev-1.16"
 
 
 @pytest.mark.asyncio
@@ -285,7 +285,7 @@ async def test_multi_leg_cascade_and_secret_scrubbing_to_fast_vision_fallback(
             return httpx.Response(429, text=f"rate limited token={ts_secret}")
         if url == "https://openrouter.ai/api/alpha/decisions":
             body = json.loads(request.content)
-            assert body["model"] == "typesafe/jev-1.14"
+            assert body["model"] == "typesafe/jev-1.16"
             return httpx.Response(500, text=f"internal err {or_secret}")
         if url == "https://api.openai.com/v1/chat/completions":
             body = json.loads(request.content)
@@ -473,7 +473,7 @@ async def test_route_status_exposes_only_metadata_never_secrets(
 
     assert info["system1_available"] is True
     assert info["native_system1_available"] is True
-    assert info["preferred_system1_route"] == "typesafe:jev-1.14"
+    assert info["preferred_system1_route"] == "typesafe:jev-1.16"
     assert secret_val not in json.dumps(info)
 
 
@@ -535,7 +535,7 @@ async def test_jev_114_non_colliding_asset_key_and_retina_resize(
             return httpx.Response(
                 200,
                 json={
-                    "model": "jev-1.14.0",
+                    "model": "jev-1.16.0",
                     "answers": {
                         "present": {"noul": 0.92},
                         "where": {
@@ -548,7 +548,7 @@ async def test_jev_114_non_colliding_asset_key_and_retina_resize(
         return httpx.Response(
             200,
             json={
-                "model": "jev-1.14.0",
+                "model": "jev-1.16.0",
                 "answers": {
                     "safe": {"noul": 0.95},
                     "kind": {"choice": "click"},

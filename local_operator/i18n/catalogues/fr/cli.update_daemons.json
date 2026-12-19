@@ -1,5 +1,9 @@
 {
   "cli.update_daemons.incomplete_heading": "la mise à jour est installée, mais ces services tournent encore sur l’ancien build :",
   "cli.update_daemons.incomplete_row": "  {name} : {remedy}",
-  "cli.update_daemons.remedy_fallback": "lancez `lop services status` pour voir pourquoi et comment le passer au nouveau build"
+  "cli.update_daemons.remedy_fallback": "lancez `lop services status` pour voir pourquoi et comment le passer au nouveau build",
+  "cli.update_daemons.migrate_needs_uv": "migration refusée : l’arborescence des générations est construite avec `uv`, et `uv` est introuvable dans le PATH. Installez `uv`, puis relancez `lop install migrate` ; rien n’a été copié",
+  "cli.update_daemons.migrate_next_update": "{installer} ne modifie plus le `lop` du PATH ; mettez-le à jour avec `lop update` (nécessite `uv`)",
+  "cli.update_daemons.migrate_next_services": "ensuite : lancez `lop services restart` pour faire passer le daemon serve et les daemons supervisés sur cette génération, puis `lop refresh --all` pour y faire passer les sessions inactives",
+  "cli.update_daemons.inplace_daemons_advice": "l’installation a été remplacée sur place : les daemons en cours d’exécution tournent donc encore sur le build précédent, et `lop update` ne peut pas les faire passer au nouveau build depuis ici. Lancez `lop install migrate` puis `lop services restart`, ou redémarrez l’application et ses daemons"
 }

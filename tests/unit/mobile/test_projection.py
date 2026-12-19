@@ -6737,3 +6737,40 @@ def test_detached_media_tool_details_and_video_status_allowlist_across_live_repl
         "content_type": "video/mp4",
     }
     assert by_id["plain-bash"]["details"] == {}
+
+
+def test_phone_wake_notice_keeps_identity_and_shows_the_skip_note_then_the_message() -> None:
+    """Review round 1, D1: a note placed before the envelope made the phone's 400-char
+    notice start with 181 chars of model-facing markup and truncate the user's words.
+    The REAL delivered text (envelope first) must fold to identity + note + message."""
+    from local_operator.harness.types import CustomMessage
+    from local_operator.harness.wake import (
+        WAKE_PROMPT_MESSAGE_TYPE,
+        DueWake,
+        WakeSchedule,
+        format_wake_delivery_text,
+        render_wake_skip_text,
+        wake_skip_paragraph,
+    )
+
+    schedule = WakeSchedule(
+        id="w1", message="check the deploy", next_due_at=1, every_ms=86_400_000, created_at=1
+    )
+    text = render_wake_skip_text(
+        format_wake_delivery_text(DueWake(schedule=schedule, occurrence=1)),
+        previous_count=0,
+        total_count=2,
+    )
+    history: list[Any] = [
+        CustomMessage(
+            custom_type=WAKE_PROMPT_MESSAGE_TYPE,
+            details={"text": text, "wake_id": "w1", "occurrence": 1, "skipped_occurrences": 2},
+        )
+    ]
+    (row,) = fold_messages_to_entries(history)
+    assert row.kind == "notice"
+    assert row.text == f"w1 (1, every 1d) — {wake_skip_paragraph(2)} check the deploy"
+    assert len(row.text) < 400
+    assert "cancel with wake(" not in row.text
+    assert "(alarm)" not in row.text
+    assert row.details == {"notice_kind": "wake", "wake_headline_chars": len("w1 (1, every 1d)")}

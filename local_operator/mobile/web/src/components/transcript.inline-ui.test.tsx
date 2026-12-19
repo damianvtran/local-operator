@@ -487,6 +487,45 @@ describe("live session inline UI negotiation", () => {
 		expect(screen.queryByRole("table", { name: "Legacy preview", hidden: true })).toBeNull();
 	});
 
+	it("renders computer_setup as a collapsible desktop-only card and rejects extra keys", () => {
+		const valid = {
+			type: "computer_setup",
+			title: "Enable Local Operator Computer",
+			description: "Turn on the global shortcut to summon or dismiss it.",
+			suggestedShortcut: "Alt+Space",
+			ctaLabel: "Enable",
+		};
+		render(transcript("Legacy prose", undefined, overlay([{ offset: 0, payload: valid }])));
+		const toggle = screen.getByRole("button", { name: /Enable Local Operator Computer/ });
+		expect(toggle.getAttribute("aria-expanded")).toBe("true");
+		expect(screen.getByText("alt+space")).toBeTruthy();
+		expect(screen.getByText("alt+space").getAttribute("dir")).toBe("ltr");
+		// Title inherits section RTL/LTR direction with explicit bidi isolation (never <bdi dir="auto">).
+		const titleEl = screen.getByText("Enable Local Operator Computer");
+		expect(titleEl.tagName.toLowerCase()).toBe("span");
+		expect(titleEl.className).toContain("[unicode-bidi:isolate]");
+		expect(screen.getByText("Desktop only")).toBeTruthy();
+		fireEvent.click(toggle);
+		expect(toggle.getAttribute("aria-expanded")).toBe("false");
+		expect(screen.queryByText("alt+space")).toBeNull();
+		cleanup();
+		render(transcript("Legacy prose", undefined, overlay([{ offset: 0, payload: { ...valid, extra: true } }])));
+		expect(screen.queryByText("Enable Local Operator Computer")).toBeNull();
+		expect(screen.getByText("Legacy prose")).toBeTruthy();
+		cleanup();
+		for (const invalid of [
+			{ ...valid, suggestedShortcut: "alt+\u202espace" },
+			{ ...valid, ctaLabel: "🌐".repeat(33) },
+			{ ...valid, title: "🌐".repeat(129) },
+			{ ...valid, description: null },
+		]) {
+			render(transcript("Legacy prose", undefined, overlay([{ offset: 0, payload: invalid }])));
+			expect(screen.queryByText(/Enable/)).toBeNull();
+			expect(screen.getByText("Legacy prose")).toBeTruthy();
+			cleanup();
+		}
+	});
+
 	it("negotiates older pages without replacing or reviving the live overlay", async () => {
 		const historyPath = `/api/sessions/${sessionId}/history`;
 		const historicalAnswer = entry("Legacy history", { id: "older-answer" });

@@ -1129,6 +1129,50 @@ def _ensure_budget_episode_table(conn: sqlite3.Connection) -> None:
     )
 
 
+#: How long a teammate-reject row is kept (the rejections list's horizon).
+TEAMMATE_REJECT_RETENTION_S = 7 * 24 * 3600.0
+
+
+def _ensure_teammate_reject_table(conn: sqlite3.Connection) -> None:
+    """Create ``screening_teammate_rejects`` on a store that predates it.
+
+    WHY (operator report 2026-12-18). Screening rejected a teammate's chief of
+    staff relaying an approval, and nobody found out: no inbox item, nothing in
+    the holds list. Receipts cannot feed a list on their own: they do not say
+    whether a sender was a teammate or an outsider, and they carry no display
+    names. This table records exactly the rejects the owner is told about.
+
+    CONTENT LAW. IDs, display names and closed values only (the coarse
+    :func:`refusal_class`, never a category, reason or body). Rows older than
+    :data:`TEAMMATE_REJECT_RETENTION_S` are pruned on every write. Purely
+    ADDITIVE like :func:`_ensure_budget_episode_table`: a lost row costs one
+    list entry, never authority (nothing here admits or releases anything).
+    """
+
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS screening_teammate_rejects ("
+        "owner_key TEXT NOT NULL, message_id TEXT NOT NULL, "
+        "conversation_id TEXT NOT NULL, conversation_name TEXT NOT NULL DEFAULT '', "
+        "sender_account_id TEXT NOT NULL, sender_kind TEXT NOT NULL, "
+        "sender_name TEXT NOT NULL DEFAULT '', refusal_class TEXT, "
+        "rejected_at REAL NOT NULL, burst INTEGER NOT NULL, notified_at REAL, "
+        "resend_to_name TEXT NOT NULL DEFAULT '', "
+        "PRIMARY KEY (owner_key, message_id))"
+    )
+    # ``resend_to_name`` (review round 1, MAJOR-1) postdates the first build of
+    # this table; add it additively to a table that build created.
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(screening_teammate_rejects)")}
+    if "resend_to_name" not in columns:
+        conn.execute(
+            "ALTER TABLE screening_teammate_rejects "
+            "ADD COLUMN resend_to_name TEXT NOT NULL DEFAULT ''"
+        )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_screening_teammate_rejects_burst "
+        "ON screening_teammate_rejects (owner_key, sender_account_id, conversation_id, burst)"
+    )
+
+
 def _ensure_producer_table(conn: sqlite3.Connection) -> None:
     """Add the producer table on a MIGRATION without repairing partial ones.
 
@@ -2721,6 +2765,7 @@ CREATE TABLE IF NOT EXISTS body_reservations (
     updated_at REAL NOT NULL,
     card_posted_at REAL,
     routed_session TEXT,
+    thread_root_id TEXT,
     PRIMARY KEY (owner_key, conversation_id, message_id)
 );
 CREATE INDEX IF NOT EXISTS body_reservations_eligible
@@ -4053,9 +4098,9 @@ class Store:
         nothing else: the raw hold code, retry time, failure class and anything
         else on the row stay here (:func:`delivery_hold_class` collapses the code
         exactly as the delivery-state publisher does). It never reads
-        ``screening_receipts``: a reject is not derivable from this machine's
-        point of view without disclosing moderation detail, so the caller cannot
-        ask for it. Read-only over an EXISTING store, under the same live-owner
+        ``screening_receipts``; the one reject fact an agent may see, a bare
+        ``rejected`` with no category, is :meth:`reject_states_readonly`'s
+        separate answer. Read-only over an EXISTING store, under the same live-owner
         fence as :meth:`screening_status_readonly`; an absent store or a fenced
         owner answers ``{}``.
 
@@ -4097,6 +4142,260 @@ class Store:
                 prior["created_at"] = created
                 prior["hold_class"] = delivery_hold_class(row["hold_code"])
         return held
+
+    def reject_states_readonly(
+        self, owner: OwnerSnapshot, message_ids: Sequence[str], conversation_id: str
+    ) -> set[str]:
+        """Which of ``message_ids`` THIS machine's screener rejected in ``conversation_id``.
+
+        WHY (operator report 2026-12-18). The hub never projects ``rejected`` to
+        the recipient endpoint, so a message the owner's screening refused read
+        ``not_admitted`` exactly like one that never arrived, and the chief of
+        staff told its owner twice that a refused message "never arrived". The
+        operator authorized (2026-12-18) deriving the bare ``rejected`` state
+        locally; this is that one fact.
+
+        TEAMMATES ONLY (review round 1, MINOR-2). A message counts only when it
+        was recorded as a TEAMMATE's reject (``screening_teammate_rejects``,
+        for this ``conversation_id``): an external, cross-tenant or integration
+        sender's reject stays ``not_admitted``. Otherwise the chief of staff
+        could tell an outside prober whether a message got through, undoing
+        the hub's anti-oracle clamp. A teammate row is kept seven days
+        (:data:`TEAMMATE_REJECT_RETENTION_S`); past that the row reads
+        ``not_admitted`` again.
+
+        CONTENT LAW. Answers bare message ids and nothing else: never the
+        categories, the verdict reason, the template or the time. A message is
+        counted only when its CURRENT receipt is a reject, that receipt names
+        this ``conversation_id`` (a reject elsewhere never matches), it is not
+        the owner's own Discard (``OWNER_RELEASE_SHA256``: a person's decision,
+        not screening's), and no hold row stands for it (a releasable reject
+        still waiting for the owner is ``held``, not refused). Read-only over
+        an EXISTING store under the live-owner fence; an absent store, a fenced
+        owner, a store whose receipts predate ``conversation_id`` or one with
+        no teammate-reject table answers an empty set, so the row stays
+        ``not_admitted``.
+        """
+
+        wanted = {value for value in message_ids if isinstance(value, str) and value}
+        if not wanted or not isinstance(conversation_id, str) or not conversation_id:
+            return set()
+        with self._connect_readonly() as conn:
+            if conn is None:
+                return set()
+            if self._live_generation(conn, owner) != owner.enrollment_generation:
+                return set()
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(screening_receipts)")}
+            if "conversation_id" not in columns:
+                return set()
+            key = _owner_key(owner)
+            ordered = sorted(wanted)
+            rejected: set[str] = set()
+            for start in range(0, len(ordered), 500):
+                chunk = ordered[start : start + 500]
+                try:
+                    rows = conn.execute(
+                        "SELECT r.message_id FROM screening_receipts r WHERE r.owner_key = ? "
+                        "AND r.verdict = 'reject' AND r.conversation_id = ? "
+                        "AND r.template_sha256 != ? "
+                        f"AND r.message_id IN ({','.join('?' * len(chunk))}) "
+                        "AND EXISTS (SELECT 1 FROM screening_teammate_rejects t "
+                        "WHERE t.owner_key = r.owner_key AND t.message_id = r.message_id "
+                        "AND t.conversation_id = r.conversation_id)",
+                        (key, conversation_id, _owner_release_sha256(), *chunk),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    return set()  # no teammate reject was ever recorded here
+                rejected.update(str(row["message_id"]) for row in rows)
+            if not rejected:
+                return set()
+            held = {
+                screening_hold_message_id(str(row["message_id"]))
+                for row in conn.execute(
+                    "SELECT message_id FROM screening_holds WHERE owner_key = ?", (key,)
+                )
+            }
+        return rejected - held
+
+    # -- teammate rejects (operator report 2026-12-18) -----------------------
+
+    def latest_teammate_reject_burst(
+        self, owner: OwnerSnapshot, sender_account_id: str, conversation_id: str
+    ) -> int:
+        """The newest burst number recorded for this sender in this conversation, else 0."""
+
+        with self._connect_readonly() as conn:
+            if conn is None:
+                return 0
+            try:
+                row = conn.execute(
+                    "SELECT MAX(burst) AS burst FROM screening_teammate_rejects "
+                    "WHERE owner_key = ? AND sender_account_id = ? AND conversation_id = ?",
+                    (_owner_key(owner), sender_account_id, conversation_id),
+                ).fetchone()
+            except sqlite3.OperationalError:
+                return 0  # the table predates this build: no burst yet
+        return int(row["burst"] or 0) if row is not None else 0
+
+    def record_teammate_reject(
+        self,
+        owner: OwnerSnapshot,
+        *,
+        message_id: str,
+        conversation_id: str,
+        conversation_name: str,
+        sender_account_id: str,
+        sender_kind: str,
+        sender_name: str,
+        refusal_class: str | None,
+        burst: int,
+        now: float,
+        resend_to_name: str = "",
+    ) -> int | None:
+        """Record one teammate reject; answer its burst's size, or ``None`` for a repeat.
+
+        ``resend_to_name`` is the display name of the PERSON to ask to send it
+        directly: the sender for a human, the member behind it for an agent
+        (``""`` when the directory did not name them).
+
+        Keyed on owner + message id: a redelivered reject of the same message
+        (a retried drain, a second connector) answers ``None`` and counts once.
+        Rows past :data:`TEAMMATE_REJECT_RETENTION_S` are pruned in the same
+        write. A fenced owner records nothing (``None``).
+        """
+
+        with self._connect() as conn:
+            self._init(conn)
+            self._begin_write(conn)
+            if self._live_generation(conn, owner) != owner.enrollment_generation:
+                return None
+            _ensure_teammate_reject_table(conn)
+            key = _owner_key(owner)
+            conn.execute(
+                "DELETE FROM screening_teammate_rejects WHERE rejected_at < ?",
+                (float(now) - TEAMMATE_REJECT_RETENTION_S,),
+            )
+            inserted = conn.execute(
+                "INSERT OR IGNORE INTO screening_teammate_rejects (owner_key, message_id, "
+                "conversation_id, conversation_name, sender_account_id, sender_kind, "
+                "sender_name, refusal_class, rejected_at, burst, resend_to_name) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    key,
+                    message_id,
+                    conversation_id,
+                    conversation_name,
+                    sender_account_id,
+                    sender_kind,
+                    sender_name,
+                    refusal_class,
+                    float(now),
+                    int(burst),
+                    resend_to_name,
+                ),
+            ).rowcount
+            if inserted != 1:
+                return None
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM screening_teammate_rejects WHERE owner_key = ? "
+                "AND sender_account_id = ? AND conversation_id = ? AND burst = ?",
+                (key, sender_account_id, conversation_id, int(burst)),
+            ).fetchone()
+            return int(row["n"])
+
+    def mark_teammate_reject_burst_notified(
+        self,
+        owner: OwnerSnapshot,
+        sender_account_id: str,
+        conversation_id: str,
+        burst: int,
+        *,
+        now: float,
+    ) -> None:
+        """Stamp every row of one burst as carried by its own inbox item."""
+
+        with self._connect() as conn:
+            self._init(conn)
+            self._begin_write(conn)
+            _ensure_teammate_reject_table(conn)
+            conn.execute(
+                "UPDATE screening_teammate_rejects SET notified_at = COALESCE(notified_at, ?) "
+                "WHERE owner_key = ? AND sender_account_id = ? AND conversation_id = ? "
+                "AND burst = ?",
+                (float(now), _owner_key(owner), sender_account_id, conversation_id, int(burst)),
+            )
+
+    def unnotified_teammate_rejects(self, owner: OwnerSnapshot, *, since: float = 0.0) -> int:
+        """How many kept rejects since ``since`` no per-burst item carries.
+
+        The overflow item's count: ``since`` is its generation's opening time,
+        so a new "more" item never re-counts what a dismissed one carried.
+        """
+
+        with self._connect_readonly() as conn:
+            if conn is None:
+                return 0
+            try:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS n FROM screening_teammate_rejects "
+                    "WHERE owner_key = ? AND notified_at IS NULL AND rejected_at >= ?",
+                    (_owner_key(owner), float(since)),
+                ).fetchone()
+            except sqlite3.OperationalError:
+                return 0
+        return int(row["n"]) if row is not None else 0
+
+    def teammate_rejects_readonly(
+        self, owner: OwnerSnapshot, *, since: float | None = None, now: float | None = None
+    ) -> list[dict[str, Any]]:
+        """The kept teammate rejects, newest first: what the list surfaces print.
+
+        Read-only over an EXISTING store, under the live-owner fence (a fenced
+        owner or an absent store or table answers ``[]``). Rows past the
+        retention horizon are filtered here too, so a store nobody wrote to
+        since never shows a stale row. ``resend_to_account_id`` is the
+        sender's ACCOUNT: an agent sender's account is its member's
+        (:func:`is_owner_principal`'s premise), so the person to ask to send it
+        directly is that account as a human, whoever relayed it.
+        ``resend_to_name`` is that person's display name (``""`` if unknown).
+        """
+
+        at = time.time() if now is None else float(now)
+        floor = at - TEAMMATE_REJECT_RETENTION_S
+        if since is not None:
+            floor = max(floor, float(since))
+        with self._connect_readonly() as conn:
+            if conn is None:
+                return []
+            if self._live_generation(conn, owner) != owner.enrollment_generation:
+                return []
+            try:
+                rows = conn.execute(
+                    "SELECT message_id, conversation_id, conversation_name, sender_account_id, "
+                    "sender_kind, sender_name, refusal_class, rejected_at, notified_at, "
+                    "resend_to_name FROM screening_teammate_rejects "
+                    "WHERE owner_key = ? AND rejected_at >= ? "
+                    "ORDER BY rejected_at DESC, message_id",
+                    (_owner_key(owner), floor),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return []
+        return [
+            {
+                "message_id": str(row["message_id"]),
+                "conversation_id": str(row["conversation_id"]),
+                "conversation_name": str(row["conversation_name"] or ""),
+                "sender_account_id": str(row["sender_account_id"]),
+                "sender_kind": str(row["sender_kind"]),
+                "sender_name": str(row["sender_name"] or ""),
+                "refusal_class": row["refusal_class"],
+                "rejected_at": float(row["rejected_at"]),
+                "notified": row["notified_at"] is not None,
+                "resend_to_account_id": str(row["sender_account_id"]),
+                "resend_to_name": str(row["resend_to_name"] or ""),
+            }
+            for row in rows
+        ]
 
     def receiver_state_readonly(
         self, owner: OwnerSnapshot, message_ids: Sequence[str] = ()
@@ -4420,6 +4719,7 @@ class Store:
         now: float,
         routed_session: str | None = None,
         wake_class: str | None = None,
+        thread_root_id: str | None = None,
     ) -> bool:
         """Record one admitted message. Idempotent by primary key.
 
@@ -4437,6 +4737,12 @@ class Store:
         Only the connector writes it; a value equal to the designation is
         stored as NULL, so "routed" always means "not the designated session".
         A replay never rewrites it (``DO NOTHING``): the first decision stands.
+
+        ``thread_root_id`` records the parent thread root for a reply so the
+        hydrated ``VERIFIED SOURCE`` header emits ``thread_root_id:`` and the
+        3-segment ``cite: bridge://<cid>/<root>/<mid>`` URI. Validated against
+        the closed ``bcmsg_`` grammar; a self-referential value equal to
+        ``message_id`` is normalized to NULL (root message).
         """
 
         from local_operator.team_bridge.types import (
@@ -4448,6 +4754,11 @@ class Store:
             raise StoreRefused("invalid_body_reservation", "conversation_id")
         if not is_conversation_message_id(message_id):
             raise StoreRefused("invalid_body_reservation", "message_id")
+        if thread_root_id is not None:
+            if not is_conversation_message_id(thread_root_id):
+                raise StoreRefused("invalid_body_reservation", "thread_root_id")
+            if thread_root_id == message_id:
+                thread_root_id = None
         self._reservation_field("body_sha256", body_sha256, _HEX64)
         self._reservation_field("screening_fingerprint", screening_fingerprint, _HEX64)
         self._reservation_field("designated_session", designated_session, _SESSION_TOKEN)
@@ -4471,6 +4782,7 @@ class Store:
             self._ensure_routed_session_column(conn)
             self._ensure_card_handoff_column(conn)
             self._ensure_wake_class_column(conn)
+            self._ensure_thread_root_id_column(conn)
             # ``card_handoff_id = ''`` is the PROVENANCE mark: this row was
             # written by a build that binds a card identity before dispatch, so
             # an unbound value later means "no card attempted yet". A NULL can
@@ -4482,7 +4794,8 @@ class Store:
                 "conversation_id, message_id, conversation_seq, mention, body_sha256, "
                 "screening_fingerprint, policy_epoch, consent_version, designated_session, "
                 "state, created_at, updated_at, card_handoff_id, routed_session, "
-                "wake_class) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'',?,?) "
+                "wake_class, thread_root_id) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'',?,?,?) "
                 "ON CONFLICT(owner_key, conversation_id, message_id) DO NOTHING",
                 (
                     _owner_key(owner),
@@ -4506,6 +4819,7 @@ class Store:
                     float(now),
                     routed_session,
                     wake_class,
+                    thread_root_id,
                 ),
             )
             return cursor.rowcount == 1
@@ -4966,6 +5280,22 @@ class Store:
             row[1] == "routed_session"
             for row in conn.execute("PRAGMA table_info(body_reservations)")
         )
+
+    @staticmethod
+    def _ensure_thread_root_id_column(conn: sqlite3.Connection) -> None:
+        """Add ``thread_root_id`` to a carrying table that predates it.
+
+        ADDITIVE AND NULLABLE, with NO schema-version bump (same rule as
+        :meth:`_ensure_routed_session_column` / :meth:`_ensure_wake_class_column`):
+        NULL means "root message or thread root not recorded", matching every row
+        written before this column existed. NOT in ``_BODY_RESERVATION_COLUMNS``
+        so an existing v8 store validates cleanly, read-only readers never mutate
+        the file, and the first writer adds the column idempotently.
+        """
+
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(body_reservations)")}
+        if "thread_root_id" not in columns:
+            conn.execute("ALTER TABLE body_reservations ADD COLUMN thread_root_id TEXT")
 
     @staticmethod
     def _ensure_receipt_rendered_template_column(conn: sqlite3.Connection) -> None:

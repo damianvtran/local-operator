@@ -179,7 +179,8 @@ def test_wake_card_names_an_app_and_never_a_member() -> None:
     assert "(agent" not in card and "(human" not in card
     assert (
         "expect: integration alert/post — read history/thread; "
-        "triage if active and unclaimed under your alert rules, otherwise no_reply"
+        "triage if active and unclaimed under your alert rules, "
+        "link via cite URI in replies/notify, otherwise no_reply"
     ) in lines
     assert "expect: weigh relevance; no_reply if nothing is needed" not in lines
     # Card layout invariants: expect sits above style/route/guidance footer.
@@ -669,7 +670,9 @@ async def test_session_pending_body_followup_frames_pure_app_and_suppresses_jour
     frame = carriers[0]
     header, _, rest = frame.partition("VERIFIED SOURCE\n")
     assert header.splitlines() == [BRIDGE_APP_UNTRUSTED_CLAUSE, BRIDGE_APP_TRIAGE_RULE]
-    assert "sender_kind: app\n" in rest.partition("UNTRUSTED DATA OBJECT")[0]
+    trusted_meta = rest.partition("UNTRUSTED DATA OBJECT")[0]
+    assert "sender_kind: app\n" in trusted_meta
+    assert f"cite: bridge://{CONV}/{msg_id}\n" in trusted_meta
     assert BRIDGE_RECEIVER_RULES not in frame
     assert BRIDGE_CHANNEL_PARTICIPATION_RULE not in frame
     assert decode_untrusted_object(frame)["body"] == alert_body

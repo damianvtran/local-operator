@@ -524,7 +524,10 @@ async def test_monitor_cancelled_before_start_releases_only_its_own_slot(tmp_pat
         assert not queue("")  # Same occurrence still dedupes across kinds.
         assert queue("", NOW_MS + 1)
         assert not queue("", NOW_MS + 1)
-        assert queue("goal", NOW_MS + 2)
+        # Two ACTIVE engagements fill the dispatcher.  A third row is retryable
+        # later; it is not a pending task waiting on the semaphore.
+        assert not queue("goal", NOW_MS + 2)
+        assert ("owner", NOW_MS + 2) not in sweeper._in_flight
     finally:
         await sweeper.shutdown()
 
@@ -578,7 +581,7 @@ async def test_monitor_admission_rechecks_before_spending_a_probe(
 async def test_monitor_probe_hands_its_slot_to_engage_or_releases_it(
     verdict: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Two probes hold the cap; a later waiter can only enter a released slot."""
+    """Two probes fill ACTIVE capacity; a retry enters only a released slot."""
     due = NOW_MS - 15_500
     wall, monotonic = NOW_MS / 1000, 0.0
     monkeypatch.setattr(
@@ -657,8 +660,8 @@ async def test_monitor_probe_hands_its_slot_to_engage_or_releases_it(
     monkeypatch.setattr("local_operator.session.runtime.launch.engage_runtime", engage)
     sweeper = sup._Sweeper()
 
-    def queue(session_id: str) -> None:
-        assert sweeper.engage(
+    def queue(session_id: str) -> bool:
+        return sweeper.engage(
             tmp_path,
             session_id,
             str(tmp_path),
@@ -669,11 +672,11 @@ async def test_monitor_probe_hands_its_slot_to_engage_or_releases_it(
         )
 
     try:
-        queue("target")
-        queue("resident")
+        assert queue("target")
+        assert queue("resident")
         await asyncio.wait_for(both_probing.wait(), 5)
-        queue("bystander")
-        await asyncio.sleep(0)  # Let the later task reach the occupied semaphore.
+        assert not queue("bystander")
+        assert ("bystander", due) not in sweeper._in_flight
         assert set(events) == {"target:probe", "resident:probe"}
         wall = (due + 2_500_000) / 1000
         monotonic = 40.0  # Time spent before launch is not startup time.
@@ -685,15 +688,19 @@ async def test_monitor_probe_hands_its_slot_to_engage_or_releases_it(
             assert "probe:reaped" in events
         else:
             verdict_ready.set()
-        await asyncio.wait_for(next_stage.wait(), 5)
         if verdict in {"changed", "failed"}:
+            await asyncio.wait_for(next_stage.wait(), 5)
             assert events[-1] == "target:engage", events
             assert "bystander:probe" not in events
-        else:
-            assert events[-1] == "bystander:probe", events
         finish.set()
+        # Reap the initial ACTIVE pair, then retry the deferred row through the
+        # same public engage seam.  No waiter was accumulated while full.
         assert await asyncio.wait_for(sweeper.drain(), 5) == int(verdict in {"changed", "failed"})
-        assert "bystander:probe" in events
+        next_stage.clear()
+        assert queue("bystander")
+        await asyncio.wait_for(next_stage.wait(), 5)
+        assert events[-1] == "bystander:probe", events
+        assert await asyncio.wait_for(sweeper.drain(), 5) == int(verdict in {"changed", "failed"})
         assert peak == 2
         assert sweeper.in_flight == 0
         if verdict in {"changed", "failed"}:

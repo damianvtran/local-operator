@@ -5682,6 +5682,7 @@ async def _construct_child_session(
         web_search_settings=ConfigManager(config_dir()).get_config_value("web_search", None),
         web_fetch_settings=ConfigManager(config_dir()).get_config_value("web_fetch", None),
         shell_write_root=shell_write_root,
+        guard_system1=getattr(parent_session, "_guard_system1", None),
     )
     # ``restricted`` also carries a sticky MCP-activation denial inherited by
     # plain descendants; that is not a role allowlist and must not shrink their
@@ -6185,6 +6186,7 @@ async def _construct_child_session(
         # descendants): the same value the construction context above carried,
         # so the executor wraps every command the ``read``-tier schema admitted.
         shell_write_root=shell_write_root,
+        guard_system1=getattr(parent_session, "_guard_system1", None),
         request_approval=request_approval,
         inherited_bridge_taint=inherited_bridge_taint,
         include_tool_intent=effective_include_intent,

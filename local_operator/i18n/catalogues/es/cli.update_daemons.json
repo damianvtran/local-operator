@@ -1,5 +1,9 @@
 {
   "cli.update_daemons.incomplete_heading": "la actualización se instaló, pero estos servicios siguen en la compilación anterior:",
   "cli.update_daemons.incomplete_row": "  {name}: {remedy}",
-  "cli.update_daemons.remedy_fallback": "ejecuta `lop services status` para ver por qué y cómo pasarlo a la nueva compilación"
+  "cli.update_daemons.remedy_fallback": "ejecuta `lop services status` para ver por qué y cómo pasarlo a la nueva compilación",
+  "cli.update_daemons.migrate_needs_uv": "migración rechazada: la estructura de generaciones se crea con `uv`, y no se encontró `uv` en el PATH. Instala `uv` y vuelve a ejecutar `lop install migrate`; no se copió nada",
+  "cli.update_daemons.migrate_next_update": "{installer} ya no modifica el `lop` del PATH; actualízalo con `lop update` (requiere `uv`)",
+  "cli.update_daemons.migrate_next_services": "siguiente paso: ejecuta `lop services restart` para pasar el daemon serve y los daemons supervisados a esta generación y, después, `lop refresh --all` para pasar las sesiones en reposo",
+  "cli.update_daemons.inplace_daemons_advice": "la instalación se reemplazó in situ, así que los daemons en ejecución siguen en la compilación anterior y `lop update` no puede pasarlos a la nueva desde aquí. Ejecuta `lop install migrate` y luego `lop services restart`, o reinicia la aplicación y sus daemons"
 }

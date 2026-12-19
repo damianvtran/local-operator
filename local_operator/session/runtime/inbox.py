@@ -301,6 +301,17 @@ class InboxLine:
     #: merges on the next drain without double-counting: the total is the sum of
     #: what each member already stood for. See :func:`coalesce_wake_rows`.
     wake_fires: int = 1
+    #: How many scheduled OCCURRENCES were skipped (collapsed into this delivery)
+    #: that the row's text reports.  A different counter from ``wake_fires``:
+    #: firings are deliveries the runtime made while draining, skips are
+    #: occurrences that never fired separately (a clock jump, a stall, a restart
+    #: gap), and one drain can have either without the other.  Carried
+    #: STRUCTURALLY — never re-derived from the paragraph in ``text`` — so a
+    #: coalesce, re-coalesce or deferral re-spool sums what each member already
+    #: stood for instead of keeping only the latest row's note.  Additive and
+    #: defaulted to 0: a row an older build wrote has no key and reads as 0, and a
+    #: zero is NOT written, so rows with nothing to report keep their exact bytes.
+    skipped_occurrences: int = 0
     #: See the class docstring: an OWNER row's mesh origin stamp, else ``None``.
     mesh_origin: dict[str, Any] | None = None
     #: Optional pre-staged ``AttachmentStore`` image/file references carried on
@@ -338,6 +349,7 @@ class InboxLine:
             bridge_meta=dict(bridge) if isinstance(bridge, dict) else {},
             wake_id=str(payload.get("wake_id", "") or ""),
             wake_fires=_fire_count(payload.get("wake_fires", 1)),
+            skipped_occurrences=_skip_count(payload.get("skipped_occurrences", 0)),
             mesh_origin=_owner_mesh_origin(payload),
             inline_ui=(payload.get("source") == SOURCE_USER and payload.get("inline_ui") is True),
             image_refs=_owner_attachment_refs(payload, "image_refs"),
@@ -359,6 +371,13 @@ class InboxLine:
             "bridge_meta": self.bridge_meta,
             "wake_id": self.wake_id,
             "wake_fires": self.wake_fires,
+            # ABSENT when zero, like ``mesh_origin``: rows that report no skipped
+            # occurrence keep the exact bytes older builds wrote.
+            **(
+                {"skipped_occurrences": self.skipped_occurrences}
+                if self.skipped_occurrences
+                else {}
+            ),
             **(
                 {"inline_ui": True} if self.source == SOURCE_USER and self.inline_ui is True else {}
             ),
@@ -419,6 +438,22 @@ def _fire_count(raw: Any) -> int:
     except (TypeError, ValueError):
         return 1
     return value if value >= 1 else 1
+
+
+def _skip_count(raw: Any) -> int:
+    """``skipped_occurrences`` off a persisted row, coerced rather than trusted.
+
+    Same untrusted-spool reasoning as :func:`_fire_count`, but the default and
+    floor are ZERO: a missing, malformed, boolean or negative value reports no
+    skips, never a made-up one.
+    """
+    if isinstance(raw, bool):
+        return 0
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return 0
+    return value if value >= 1 else 0
 
 
 def inbox_path(session_dir: Path) -> Path:
@@ -1058,12 +1093,24 @@ def coalesce_wake_rows(lines: list[InboxLine]) -> list[InboxLine]:
         last = indices[-1]
         latest = lines[last]
         fires = sum(lines[index].wake_fires for index in indices)
+        # SKIPPED OCCURRENCES ARE SUMMED STRUCTURALLY, independently of the fire
+        # count: the earlier member's report must survive a latest row that is
+        # punctual (count 0) or carries its own smaller count (review round 1,
+        # MAJOR 4 / D3), and a re-coalesce sums already-aggregated rows without
+        # re-counting members or parsing prose.
+        skipped = sum(lines[index].skipped_occurrences for index in indices)
         # The note goes AFTER the text's leading segment, which is the envelope for
         # every fire that was not annotated as missed — see ``_COALESCED_NOTE``. A
         # note a previous merge left in the remainder is stripped from the REMAINDER
         # only, never from the leading segment, which is the identity this row's
         # collapse and receipt read.
         envelope, _, remainder = latest.text.partition("\n\n")
+        # The previously generated skip paragraph sits FIRST in the remainder, so it
+        # is removed first — by the latest row's own structural count (its exact
+        # generated string, never a search of the message) — and only then the
+        # coalesced note behind it.
+        if latest.skipped_occurrences > 0:
+            remainder = _strip_skip_paragraph(remainder, latest.skipped_occurrences)
         # GATED ON THE ROW HAVING ALREADY BEEN COALESCED (review round 2). A merge
         # is the ONLY writer of a note, and a merge always sets ``wake_fires`` above
         # one, so a row that stands for a single fire cannot be carrying one — and
@@ -1071,12 +1118,22 @@ def coalesce_wake_rows(lines: list[InboxLine]) -> list[InboxLine]:
         # own first paragraph happens to be the note sentence, on the FIRST merge.
         if latest.wake_fires > 1:
             remainder = _strip_coalesced_note(remainder)
-        text = (
-            f"{envelope}\n\n{_flagged_note(fires)}\n\n{remainder}"
-            if remainder
-            else f"{envelope}\n\n{_flagged_note(fires)}"
-        )
-        merged[last] = replace(latest, text=text, wake_fires=fires)
+        # envelope, [skip paragraph], coalesced note, verbatim message: the
+        # envelope stays the identity segment and a zero total adds NOTHING, so a
+        # group with no skips composes exactly the text it always did.
+        parts = [envelope]
+        if skipped:
+            # Imported here, not at module scope: this module is on the wake
+            # supervisor's startup path, whose import closure is pinned, and the
+            # paragraph is only needed when a group actually reports skips.
+            from local_operator.harness.wake import wake_skip_paragraph
+
+            parts.append(wake_skip_paragraph(skipped))
+        parts.append(_flagged_note(fires))
+        if remainder:
+            parts.append(remainder)
+        text = "\n\n".join(parts)
+        merged[last] = replace(latest, text=text, wake_fires=fires, skipped_occurrences=skipped)
         folded.update(indices[:-1])
     if not merged:
         return list(lines)
@@ -1091,6 +1148,23 @@ def coalesce_wake_rows(lines: list[InboxLine]) -> list[InboxLine]:
 def _flagged_note(fires: int) -> str:
     """The ONE line a coalesced row carries, after the leading envelope."""
     return _COALESCED_NOTE.format(count=fires)
+
+
+def _strip_skip_paragraph(remainder: str, count: int) -> str:
+    """Drop the skip paragraph a previous render generated for ``count`` skips.
+
+    Anchored at the START of the text after the envelope and matched as the exact
+    generated string for the row's STRUCTURAL count, so the same words inside the
+    wake's own message are never touched.
+    """
+    from local_operator.harness.wake import wake_skip_paragraph
+
+    paragraph = wake_skip_paragraph(count)
+    if remainder == paragraph:
+        return ""
+    if remainder.startswith(paragraph + "\n\n"):
+        return remainder[len(paragraph) + 2 :]
+    return remainder
 
 
 def _strip_coalesced_note(remainder: str) -> str:

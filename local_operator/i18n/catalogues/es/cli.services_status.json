@@ -12,5 +12,8 @@
   "cli.services_status.supervised_by": "supervisado por: {unit}",
   "cli.services_status.supervision_unknown": "supervisión desconocida: no se pudo resolver ninguna unidad de systemd",
   "cli.services_status.unsupervised_scope": "sin supervisión: {scope}; systemd no puede reiniciarlo",
-  "cli.services_status.unsupervised_unknown": "sin supervisión: no se encontró ninguna unidad de systemd; systemd no puede reiniciarlo"
+  "cli.services_status.unsupervised_unknown": "sin supervisión: no se encontró ninguna unidad de systemd; systemd no puede reiniciarlo",
+  "cli.services_status.restart_inplace_no_pointer": "advertencia: esta es una instalación {kind} sin puntero de generación, así que ningún servicio puede pasar a una nueva compilación y no se envió NINGUNA señal. Ejecuta `lop install migrate` y luego `lop services restart`, o reinicia la aplicación y sus daemons.",
+  "cli.services_status.install_inplace_no_pointer": "install: instalación {kind} sin puntero de generación, así que no se pueden comparar servicios con ella ni pasarlos desde ella",
+  "cli.services_status.serve_inplace_no_pointer": "sin puntero de generación, así que ningún daemon serve puede pasar automáticamente a la nueva compilación; ejecuta `lop install migrate` y luego `lop services restart`, o reinicia la aplicación y sus daemons"
 }

@@ -329,7 +329,7 @@ async def test_status_reads_the_resolved_child_model_through_the_desktop_route(
         "model_id": model_id,
         "label": "google-vertex/gemini-4-neon",
         "requested_label": "",
-        "display_name": "Gemini 4 Neon",
+        "display_name": "Vertex Gemini 4 Neon",
     }
 
     for wrong_id, code in (("bashjob", "foreign_job"), ("nope", "unknown_job")):

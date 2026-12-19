@@ -8,8 +8,10 @@ the coarse class and an age leaves this machine's store.
 
 Pinned here:
 
-* a null row with no hold says ``not_admitted`` and ``rejected`` is NEVER derived
-  locally (the receipts table is not read for this);
+* a null row with no hold says ``not_admitted``; ``rejected`` is derived locally
+  only from a reject receipt that names the conversation being read (operator
+  authorization 2026-12-18; pinned in ``test_teammate_reject_visibility.py``), so
+  a receipt with no conversation (a pre-v10 row) changes nothing;
 * a hold row — bare or composite keyed — says ``held`` with a coarse class and an
   age, never the raw hold code, a category or any body text;
 * the agent's own post that could not be restored says ``unavailable``;
@@ -148,7 +150,7 @@ async def test_bare_and_composite_holds_both_report_held(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
-async def test_a_reject_receipt_changes_nothing_and_rejected_is_never_derived(
+async def test_a_reject_receipt_naming_no_conversation_changes_nothing(
     tmp_path: Path,
 ) -> None:
     hub = FakeHub()
@@ -163,7 +165,9 @@ async def test_a_reject_receipt_changes_nothing_and_rejected_is_never_derived(
     rows = await _history(_runtime(hub, tmp_path))
 
     # A REJECT is terminal and this machine keeps no hold for it: the row must
-    # stay unknown rather than promise a retry that will never come (M1).
+    # stay unknown rather than promise a retry that will never come (M1). A
+    # receipt that names no conversation cannot be scoped to this read, so it
+    # never becomes ``rejected`` either.
     assert rows[rejected]["body_state"] == _UNKNOWN_NOT_ADMITTED
     assert "delay" not in rows[rejected]["body_state"]
     assert rows[held]["body_state"]["state"] == "held"

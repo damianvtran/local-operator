@@ -17,7 +17,12 @@ import pytest
 from rich.cells import cell_len
 
 from local_operator.model.configure import build_model_spec
-from local_operator.model.naming import _ID_MARGIN, model_label
+from local_operator.model.naming import (
+    _ID_MARGIN,
+    canonical_display_name,
+    is_missing_or_echo_name,
+    model_label,
+)
 from local_operator.model.registry import (
     STATIC_MODEL_HOSTINGS,
     ModelInfo,
@@ -395,3 +400,99 @@ def test_the_router_name_is_gated_on_the_aggregator_hosting(provider: str) -> No
     # Whatever these rendered before, they are not the router's NAME: the
     # fallback is the selector, exactly as an unlisted id.
     assert label.full == f"{provider}/auto"
+
+
+def test_vertex_and_ai_studio_canonical_display_names_and_borrowing_guard() -> None:
+    """Vertex AI dynamically discovered models carry the canonical ``Vertex ``
+    prefix while AI Studio keeps the bare Gemini name; borrowed names from
+    other providers or other Google models are still refused."""
+    assert model_label("google-vertex", "gemini-helium", "Gemini Helium").full == (
+        "Vertex Gemini Helium"
+    )
+    assert model_label("google", "gemini-helium", "Gemini Helium").full == "Gemini Helium"
+    assert model_label("google-vertex", "gemini-4-neon", "Gemini 4 Neon").full == (
+        "Vertex Gemini 4 Neon"
+    )
+    assert model_label("google-vertex", "gemini-helium", "Vertex Gemini Helium").full == (
+        "Vertex Gemini Helium"
+    )
+    # Cross-provider borrowed names and another Google model's curated name are
+    # never prefixed and still refused by the honesty rule.
+    assert model_label("google-vertex", "some-proxy", "Claude Opus 5").full == (
+        "google-vertex/some-proxy"
+    )
+    assert model_label("google-vertex", "gemini-9-fake", "Gemini 4 Neon").full == (
+        "google-vertex/gemini-9-fake"
+    )
+    # Echoing the id never gets promoted into "Vertex gemini-helium".
+    assert model_label("google-vertex", "gemini-helium", "gemini-helium").full == (
+        "google-vertex/gemini-helium"
+    )
+    assert model_label("google-vertex", "gemini-helium", "models/gemini-helium").full == (
+        "google-vertex/gemini-helium"
+    )
+    assert model_label("google-vertex", "gemini-helium", "Models/gemini-helium").full == (
+        "google-vertex/gemini-helium"
+    )
+    assert (
+        canonical_display_name("google-vertex", "MODELS/Gemini-4-Neon", "Gemini 4 Neon")
+        == "Vertex Gemini 4 Neon"
+    )
+
+    helium_info = ModelInfo(
+        id="gemini-helium",
+        name="Gemini Helium",
+        description="",
+        context_window=1_048_576,
+        max_tokens=65_536,
+    )
+    assert build_model_spec("google-vertex", "gemini-helium", helium_info).display_name == (
+        "Vertex Gemini Helium"
+    )
+    assert build_model_spec("google", "gemini-helium", helium_info).display_name == "Gemini Helium"
+
+
+def test_is_missing_or_echo_name_preserves_curated_names_and_catches_mixed_case_echoes() -> None:
+    """Curated title-case names (``GPT-4o``, ``Grok-3``, ``GLM-5``,
+    ``GLM-4.7-Flash``) are never classified as id echoes, while lowercase echoes
+    against mixed-case ids and ``MODELS/...`` resource paths are refused."""
+    # Every shipped row with a curated human name (i.e. not a raw Bedrock
+    # Converse foundation id whose ``name`` literally equals ``model_id``) must
+    # pass as a real display name.
+    curated_failures = [
+        f"{hosting}/{model_id}: {name!r}"
+        for hosting, model_id, name in _curated_rows()
+        if name != model_id and is_missing_or_echo_name(name, model_id)
+    ]
+    assert curated_failures == [], f"curated names misclassified as echoes: {curated_failures}"
+
+    # Explicitly pin the title-case hyphenated names that case-folding used to
+    # misclassify as nameless echoes.
+    for model_id, curated_name in (
+        ("gpt-4o", "GPT-4o"),
+        ("gpt-4.1", "GPT-4.1"),
+        ("gpt-4", "GPT-4"),
+        ("gpt-audio", "GPT-Audio"),
+        ("grok-3", "Grok-3"),
+        ("glm-5", "GLM-5"),
+        ("glm-5.4", "GLM-5.4"),
+        ("glm-4.7-flash", "GLM-4.7-Flash"),
+    ):
+        assert is_missing_or_echo_name(curated_name, model_id) is False
+
+    # Mixed-case caller id with lowercase echo, and uppercase `MODELS/` resource
+    # path echo must never be promoted or prefixed with "Vertex ".
+    assert is_missing_or_echo_name("gemini-helium", "Gemini-Helium") is True
+    assert is_missing_or_echo_name("MODELS/Gemini-Helium", "gemini-helium") is True
+    assert canonical_display_name("google-vertex", "Gemini-Helium", "gemini-helium") == (
+        "gemini-helium"
+    )
+    assert canonical_display_name("google-vertex", "gemini-helium", "MODELS/Gemini-Helium") == (
+        "MODELS/Gemini-Helium"
+    )
+    assert model_label("google-vertex", "Gemini-Helium", "gemini-helium").full == (
+        "google-vertex/Gemini-Helium"
+    )
+    assert model_label("google-vertex", "gemini-helium", "MODELS/Gemini-Helium").full == (
+        "google-vertex/gemini-helium"
+    )

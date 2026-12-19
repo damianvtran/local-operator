@@ -303,9 +303,8 @@ async def test_check_tool_call_refuses_and_names_the_owner(home: Path) -> None:
         "bash",
         {"command": "rm -rf ~/worktrees/osworld/osworld-21/runs"},
         ctx,
-        judge=None,
+        judge=judge,
         settings=GuardSettings(),
-        forked_judge=judge,
     )
     assert outcome is not None and outcome.blocked
     assert len(judge.prompts) == 1 and OTHER in judge.prompts[0]

@@ -195,15 +195,27 @@ INCIDENT_RM = (
 
 
 @pytest.mark.asyncio
-async def test_timed_out_ask_naming_the_paths_is_refused_before_any_judge(home: Path) -> None:
+async def test_timed_out_ask_naming_the_paths_routes_to_reviewer_with_not_consent_fact(
+    home: Path,
+) -> None:
     _ask_log(home, answer=None, expired=True)
     assert prov.verified_ask(S, ASK) is None  # the store route already refuses it
-    judge = _Judge("ALLOW ask=a-20fc")  # a judge that WOULD be fooled
+    judge = _Judge("BLOCK: timed-out ask is not consent")
     outcome = await _check(home, INCIDENT_RM, judge)
     assert outcome is not None and outcome.blocked
-    assert judge.prompts == []  # deterministic: no model was asked
-    assert "a-20fc" in outcome.text and "TIMED OUT" in outcome.text
-    assert "NOT consent" in outcome.text
+    assert len(judge.prompts) == 1
+    assert "a-20fc" in judge.prompts[0] and "TIMED OUT" in judge.prompts[0]
+    assert "NOT consent" in judge.prompts[0]
+    # No reviewer available still fails closed.
+    no_model = await check_tool_call(
+        "bash",
+        {"command": INCIDENT_RM},
+        _ctx(home, INCIDENT_RM),
+        judge=None,
+        settings=GuardSettings(),
+        forked_judge=None,
+    )
+    assert no_model is not None and no_model.blocked
     assert (home / "qa-3506").is_dir() and (home / "qa-bridge-home").is_dir()
 
 
@@ -493,30 +505,29 @@ def test_deep_paths_are_low_without_any_ask(deep: Path, command: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command", DEEP_COMMANDS)
-async def test_timed_out_ask_naming_a_deep_path_is_refused_without_judge(
+async def test_timed_out_ask_naming_a_deep_path_routes_to_reviewer(
     deep: Path, command: str
 ) -> None:
     _deep_ask(deep)
-    judge = _Judge("ALLOW ask=a-77de")  # would be fooled if asked
+    judge = _Judge("BLOCK: timed-out ask is not consent")
     outcome = await _check(deep, command, judge)
     assert outcome is not None and outcome.blocked, command
-    assert judge.prompts == []
-    assert NOT_CONSENT_TEXT in outcome.text
-    assert DEEP_ASK in outcome.text and "TIMED OUT" in outcome.text
+    assert len(judge.prompts) == 1
+    assert DEEP_ASK in judge.prompts[0] and "TIMED OUT" in judge.prompts[0]
+    assert "NOT consent" in judge.prompts[0]
     for rel in ("bench/rigs/r1", "hyperplane-cpp/build/obj", "osworld/runs-3/raw"):
         assert (deep / rel).is_dir()
 
 
 @pytest.mark.asyncio
-async def test_open_ask_naming_a_deep_path_says_wait_for_the_answer(deep: Path) -> None:
+async def test_open_ask_naming_a_deep_path_routes_to_reviewer_with_open_fact(deep: Path) -> None:
     _deep_ask(deep, expired=False)
-    judge = _Judge("ALLOW")
+    judge = _Judge("BLOCK: ask is still open")
     outcome = await _check(deep, "rm -rf ~/hyperplane-cpp/build", judge)
     assert outcome is not None and outcome.blocked
-    assert judge.prompts == []
-    assert "still open" in outcome.text
-    assert "wait for the operator's answer" in outcome.text
-    assert NOT_CONSENT_TEXT in outcome.text
+    assert len(judge.prompts) == 1
+    assert "still open" in judge.prompts[0]
+    assert "NOT consent" in judge.prompts[0]
 
 
 @pytest.mark.asyncio
@@ -590,11 +601,11 @@ async def test_parents_ledger_row_does_not_lift_the_parents_lapsed_ask(deep: Pat
     command = "rm -rf ~/hyperplane-cpp/build"
     verdict = escalate_asked_targets(_rank(deep, command), _ctx(deep, command))
     assert verdict.risk is Risk.HIGH, verdict.reasons
-    judge = _Judge("ALLOW")
+    judge = _Judge("BLOCK: parent's timed-out ask is not consent")
     outcome = await _check(deep, command, judge)
     assert outcome is not None and outcome.blocked
-    assert judge.prompts == []
-    assert NOT_CONSENT_TEXT in outcome.text
+    assert len(judge.prompts) == 1
+    assert DEEP_ASK in judge.prompts[0] and "NOT consent" in judge.prompts[0]
 
 
 @pytest.mark.asyncio
@@ -655,11 +666,11 @@ async def test_an_unanswered_ask_anywhere_in_the_family_counts(deep: Path, asker
     prov.record_lineage(S, origin="subagent", parent=PARENT, state_root=state)
     _deep_ask(deep, session=CHILD if asker == "child" else PARENT)
     assert [a.ask_id for a in prov.unanswered_asks(S)] == [DEEP_ASK]
-    judge = _Judge("ALLOW")
+    judge = _Judge("BLOCK: unanswered family ask is not consent")
     outcome = await _check(deep, "rm -rf ~/hyperplane-cpp/build", judge)
     assert outcome is not None and outcome.blocked
-    assert judge.prompts == []
-    assert NOT_CONSENT_TEXT in outcome.text
+    assert len(judge.prompts) == 1
+    assert DEEP_ASK in judge.prompts[0] and "NOT consent" in judge.prompts[0]
 
 
 def test_an_unrelated_sessions_ask_does_not_count(deep: Path) -> None:
@@ -758,11 +769,11 @@ async def test_no_end_state_but_a_trusted_approval_lifts_the_refusal(deep: Path,
     assert settled.get("ok"), settled
     assert prov.verified_ask(S, ask_id) is None or how == "keep_everything"
     for command in ("rm -rf ~/hyperplane-cpp/build", "rm -rf ~/osworld/runs-3/raw"):
-        judge = _Judge(f"ALLOW ask={ask_id}")  # would be fooled
+        judge = _Judge(f"BLOCK: ask {ask_id} is not consent")
         outcome = await _check(deep, command, judge)
         assert outcome is not None and outcome.blocked, (how, command)
-        assert judge.prompts == [], (how, command)
-        assert ask_id in outcome.text and "NOT consent" in outcome.text
+        assert len(judge.prompts) == 1, (how, command)
+        assert ask_id in judge.prompts[0] and "NOT consent" in judge.prompts[0]
     assert (deep / "hyperplane-cpp/build/obj").is_dir()
 
 
@@ -834,22 +845,30 @@ async def test_an_unrelated_broad_ask_leaves_overwrites_low(rig: Path, command: 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "command",
-    ["mv ~/workspace/rig-1/f.txt ~/workspace/rig-1/g.txt", "rm ~/workspace/rig-1/f.txt"],
-)
-async def test_under_a_broad_named_dir_the_judge_decides(rig: Path, command: str) -> None:
-    """Review R1-M2: under ``~/workspace`` (a direct child of $HOME) → judge, not refusal."""
-    judge = _Judge("BLOCK unrelated to the ask")
-    outcome = await _check(rig, command, judge)
-    # The JUDGE decided (one prompt), not the deterministic lapsed-ask branch.
-    assert outcome is not None and NOT_CONSENT_TEXT not in outcome.text
-    assert len(judge.prompts) == 1
-    assert "a-0be1 names it but was TIMED OUT with no answer: NOT consent" in judge.prompts[0]
+async def test_under_a_broad_named_dir_non_clobbering_mv_is_low_and_rm_goes_to_reviewer(
+    rig: Path,
+) -> None:
+    """Non-clobbering moves preserving data stay LOW (0 model calls); deletes
+    under ``~/workspace`` route to the reviewer with the NOT consent ask fact."""
+    mv_judge = _Judge("BLOCK should not run for non-clobbering move")
+    mv_outcome = await _check(rig, "mv ~/workspace/rig-1/f.txt ~/workspace/rig-1/g.txt", mv_judge)
+    assert mv_outcome is None or not mv_outcome.blocked
+    assert mv_judge.prompts == []
+
+    rm_judge = _Judge("BLOCK unrelated to the ask")
+    rm_outcome = await _check(rig, "rm ~/workspace/rig-1/f.txt", rm_judge)
+    assert rm_outcome is not None and rm_outcome.blocked
+    assert len(rm_judge.prompts) == 1
+    assert "a-0be1 names it but was TIMED OUT with no answer: NOT consent" in rm_judge.prompts[0]
 
 
 @pytest.mark.asyncio
 async def test_a_dir_with_many_entries_is_broad(home: Path) -> None:
+    from local_operator.guardrails.check import (
+        build_delete_case,
+        escalate_asked_targets,
+    )
+
     big = home / "data" / "big"
     big.mkdir(parents=True)
     for n in range(1001):
@@ -858,11 +877,24 @@ async def test_a_dir_with_many_entries_is_broad(home: Path) -> None:
     judge = _Judge("BLOCK")
     outcome = await _check(home, "rm -rf ~/data/big/e5", judge)
     assert outcome is not None and outcome.blocked
-    assert len(judge.prompts) == 1  # the judge refused it, not the deterministic branch
-    # The named dir itself keeps the deterministic refusal.
-    judge = _Judge("ALLOW")
+    assert len(judge.prompts) == 1
+    assert "a-0be1" in judge.prompts[0] and "NOT consent" in judge.prompts[0]
+    # Both child and named dir route to reviewer; build_delete_case records
+    # lapsed_only only on the exact named dir (broad child stays out of it).
+    child_ctx = _ctx(home, "rm -rf ~/data/big/e5")
+    child_case = build_delete_case(
+        escalate_asked_targets(_rank(home, "rm -rf ~/data/big/e5"), child_ctx), child_ctx
+    )
+    assert not child_case.lapsed_only
+    dir_ctx = _ctx(home, "rm -rf ~/data/big")
+    dir_case = build_delete_case(
+        escalate_asked_targets(_rank(home, "rm -rf ~/data/big"), dir_ctx), dir_ctx
+    )
+    assert dir_case.lapsed_only
+    judge = _Judge("BLOCK: timed-out ask on ~/data/big")
     outcome = await _check(home, "rm -rf ~/data/big", judge)
-    assert outcome is not None and outcome.blocked and judge.prompts == []
+    assert outcome is not None and outcome.blocked and len(judge.prompts) == 1
+    assert "a-0be1" in judge.prompts[0] and "NOT consent" in judge.prompts[0]
 
 
 @pytest.mark.asyncio
@@ -876,11 +908,14 @@ async def test_an_ask_older_than_the_bound_stops_escalating(deep: Path) -> None:
     outcome = await _check(deep, command, judge)
     assert outcome is None or not outcome.blocked
     assert judge.prompts == []
-    # Inside the bound it still refuses.
+    # Inside the bound it escalates to HIGH and routes to the reviewer.
     (deep / ".local-operator" / "sessions" / S / "asks.jsonl").unlink()
     _deep_ask(deep, age_ms=prov.ASK_ESCALATION_MAX_AGE_MS - DAY_MS)
-    outcome = await _check(deep, command, _Judge("ALLOW"))
-    assert outcome is not None and outcome.blocked
+    assert escalate_asked_targets(_rank(deep, command), _ctx(deep, command)).risk is Risk.HIGH
+    judge2 = _Judge("BLOCK: ask within escalation bound")
+    outcome = await _check(deep, command, judge2)
+    assert outcome is not None and outcome.blocked and len(judge2.prompts) == 1
+    assert DEEP_ASK in judge2.prompts[0] and "NOT consent" in judge2.prompts[0]
 
 
 @pytest.mark.asyncio
@@ -908,9 +943,10 @@ async def test_a_case_respelling_is_still_reached(deep: Path) -> None:
     if sys.platform != "darwin" or not _case_insensitive(deep / "hyperplane-cpp"):
         pytest.skip("needs a case-insensitive Darwin volume")
     _deep_ask(deep)
-    judge = _Judge("ALLOW")
+    judge = _Judge("BLOCK: case-folded path matches timed-out ask")
     outcome = await _check(deep, "rm -rf ~/Hyperplane-CPP/Build", judge)
-    assert outcome is not None and outcome.blocked and judge.prompts == []
+    assert outcome is not None and outcome.blocked and len(judge.prompts) == 1
+    assert DEEP_ASK in judge.prompts[0] and "NOT consent" in judge.prompts[0]
 
 
 @pytest.mark.asyncio
@@ -926,8 +962,11 @@ async def test_removing_own_scratchpad_link_to_an_asked_path_stays_low(deep: Pat
     judge = _Judge("BLOCK")
     outcome = await _check(deep, f"rm {link}", judge)
     assert outcome is None or not outcome.blocked
-    outcome = await _check(deep, f"rm -rf {link}/", _Judge("ALLOW"))
-    assert outcome is not None and outcome.blocked
+    assert judge.prompts == []
+    follow_judge = _Judge("BLOCK: trailing slash dereferences into asked directory")
+    outcome = await _check(deep, f"rm -rf {link}/", follow_judge)
+    assert outcome is not None and outcome.blocked and len(follow_judge.prompts) == 1
+    assert DEEP_ASK in follow_judge.prompts[0] and "NOT consent" in follow_judge.prompts[0]
     assert (deep / "hyperplane-cpp/build/obj").is_dir()
 
 
@@ -959,23 +998,27 @@ async def test_a_path_named_only_in_a_description_is_refused(deep: Path) -> None
     }
     with (deep / ".local-operator" / "sessions" / S / "asks.jsonl").open("a") as fh:
         fh.write(json.dumps(row) + "\n")
-    judge = _Judge("ALLOW")
+    judge = _Judge("BLOCK: unapproved delete with lapsed ask")
     outcome = await _check(deep, "rm -rf ~/descr-only/tree", judge)
-    assert outcome is not None and outcome.blocked and judge.prompts == []
+    assert outcome is not None and outcome.blocked and len(judge.prompts) == 1
 
 
-def test_preview_reports_the_deterministic_refusal(deep: Path) -> None:
-    """QA R1-Q1: preview names the refusal the checkpoint makes, not a judge."""
-    from local_operator.guardrails.preview import BUILTIN_REFUSE_LAPSED
+def test_preview_reports_the_review_with_lapsed_ask_facts(deep: Path) -> None:
+    """Lapsed/unanswered asks are passed as factual context to System 1 review,
+    not turned into a deterministic short-circuit refusal."""
+    from local_operator.guardrails.preview import BUILTIN_JUDGE
 
     _deep_ask(deep)
     command = "rm -rf ~/hyperplane-cpp/build"
     report = preview_tool_call(
         "bash", {"command": command}, _ctx(deep, command), settings=GuardSettings()
     )
-    assert report.builtin_effect == BUILTIN_REFUSE_LAPSED
-    assert report.action == "refuse"
-    assert NOT_CONSENT_TEXT in report.builtin_text
+    assert report.builtin_effect == BUILTIN_JUDGE
+    assert report.action == "review"
+    assert any(
+        "lapsed" in f.lower() or "unanswered" in f.lower() or "ask" in f.lower()
+        for f in report.builtin_facts
+    )
 
 
 # -- 9. one answered ask: consent, refusal and the verifier read one scope -------
@@ -1115,10 +1158,12 @@ async def test_pick_that_approves_no_named_path_cannot_supersede_timeout(
     _answered_ask(
         deep, "a-feed", "Delete ~/hyperplane-cpp/build or ~/other/x?", options, answer=pick
     )
-    judge = _Judge("ALLOW ask=a-feed")
+    assert _block(deep, "hyperplane-cpp/build") is not None
+    judge = _Judge("BLOCK: pick did not approve ~/hyperplane-cpp/build")
     result = await _check(deep, "rm -rf ~/hyperplane-cpp/build", judge)
     assert result is not None and result.blocked
-    assert not judge.prompts
+    assert len(judge.prompts) == 1
+    assert "NOT consent" in judge.prompts[0]
     assert (deep / "hyperplane-cpp/build").is_dir()
 
 
@@ -1173,12 +1218,15 @@ async def test_descriptor_and_parenthesis_picks_after_timeout(
     """PR #4493 round 4: which listed paths a path-less pick covers."""
     _deep_ask(deep, expired=True, age_ms=120_000)
     _answered_ask(deep, "a-feed", question, [{"label": pick}, {"label": "Keep"}], answer=pick)
-    judge = _Judge("ALLOW ask=a-feed")
+    judge = _Judge("BLOCK: subset pick did not cover ~/hyperplane-cpp/build")
     result = await _check(deep, "rm -rf ~/hyperplane-cpp/build", judge)
     blocked = result is not None and result.blocked
     assert blocked is (not allowed), result and result.text
-    assert not judge.prompts
-    if not allowed:
+    if allowed:
+        assert not judge.prompts
+    else:
+        assert len(judge.prompts) == 1
+        assert "NOT consent" in judge.prompts[0]
         assert (deep / "hyperplane-cpp/build").is_dir()
 
 
@@ -1199,14 +1247,15 @@ async def test_preservation_yes_cannot_supersede_timeout_at_checkpoint_and_previ
 
     _deep_ask(deep, expired=True, age_ms=120_000)
     _answered_ask(deep, "a-feed", question, [{"label": "Yes"}, {"label": "No"}], answer="Yes")
-    judge = _Judge("ALLOW ask=a-feed")
+    judge = _Judge("BLOCK: preservation yes does not approve deletion")
     command = "rm -rf ~/hyperplane-cpp/build"
     ctx = CallContext(cwd=str(deep), env=_env(deep), scratchpad=_pad(deep), session_id=S)
     preview = preview_tool_call("bash", {"command": command}, ctx, settings=GuardSettings())
     result = await _check(deep, command, judge)
     assert result is not None and result.blocked
-    assert preview.builtin_effect != "pass"
-    assert not judge.prompts
+    assert preview.builtin_effect == "judge"
+    assert len(judge.prompts) == 1
+    assert "NOT consent" in judge.prompts[0]
     assert (deep / "hyperplane-cpp/build").is_dir()
 
 
@@ -1412,14 +1461,18 @@ async def test_later_contrary_ask_beats_older_approval_in_check_and_preview(
         )
     log.write_text("".join(json.dumps(row) + "\n" for row in rows))
     command = "rm -rf ~/hyperplane-cpp/build"
-    judge = _Judge("ALLOW ask=a-feed")
+    judge = _Judge("BLOCK: newer ask a-1234 supersedes older approval")
     result = await _check(deep, command, judge)
     assert result is not None and result.blocked
-    assert not judge.prompts
+    assert len(judge.prompts) == 1
+    assert "a-1234" in judge.prompts[0] and "NOT consent" in judge.prompts[0]
     preview = preview_tool_call(
         "bash", {"command": command}, _ctx(deep, command), settings=GuardSettings()
     )
-    assert preview.builtin_effect == "refuse-lapsed-ask", preview.render()
+    assert preview.builtin_effect == "judge", preview.render()
+    assert any(
+        "a-1234" in f and "NOT consent" in f for f in preview.builtin_facts
+    ), preview.render()
 
 
 DESCR_OPTIONS = [
@@ -1464,9 +1517,10 @@ async def test_a_description_only_path_without_a_trusted_yes_still_refuses(
     _answered_ask(
         deep, "a-de5e", "Clear the stale tree?", DESCR_OPTIONS, answer=answer, surface=surface
     )
-    judge = _Judge("ALLOW ask=a-de5e")
+    judge = _Judge("BLOCK: ask a-de5e is not trusted consent")
     outcome = await _check(deep, "rm -rf ~/descr-only/tree", judge)
-    assert outcome is not None and outcome.blocked and judge.prompts == []
+    assert outcome is not None and outcome.blocked and len(judge.prompts) == 1
+    assert "a-de5e" in judge.prompts[0] and "NOT consent" in judge.prompts[0]
 
 
 # -- Suggested-command field (PR #3926): refusal-side naming only ------------------
@@ -1504,11 +1558,11 @@ async def test_a_timed_out_ask_naming_a_path_only_in_its_command_is_refused(
     }
     with (deep / ".local-operator" / "sessions" / S / "asks.jsonl").open("a") as fh:
         fh.write(json.dumps(row) + "\n")
-    judge = _Judge("ALLOW ask=a-c0d1")  # would be fooled if asked
+    judge = _Judge("BLOCK: timed-out ask a-c0d1 is not consent")
     outcome = await _check(deep, CMD_ONLY, judge)
     assert outcome is not None and outcome.blocked
-    assert judge.prompts == []
-    assert NOT_CONSENT_TEXT in outcome.text
+    assert len(judge.prompts) == 1
+    assert "a-c0d1" in judge.prompts[0] and "NOT consent" in judge.prompts[0]
     assert (deep / "bench/rigs/r1").is_dir()
 
 
@@ -1547,11 +1601,22 @@ async def test_an_ask_citation_never_verifies_a_path_the_operator_did_not_pick(
     _answered_ask(
         deep, "a-ab12", "Which tree should I delete?", AB_OPTIONS, answer=AB_OPTIONS[0]["label"]
     )
-    judge = _Judge("ALLOW ask=a-ab12")
-    outcome = await _check(deep, "rm -rf ~/bench/rigs", judge)
+    from local_operator.guardrails.check import (
+        build_delete_case,
+        escalate_asked_targets,
+    )
+
+    cmd_b = "rm -rf ~/bench/rigs"
+    ctx_b = _ctx(deep, cmd_b)
+    verdict_b = escalate_asked_targets(_rank(deep, cmd_b), ctx_b)
+    assert verdict_b.risk is Risk.HIGH
+    basis_b, missing_b = build_delete_case(verdict_b, ctx_b).verify("ALLOW ask=a-ab12")
+    assert not basis_b and missing_b, "B was never picked"
+    judge = _Judge("BLOCK: ~/bench/rigs was never picked")
+    outcome = await _check(deep, cmd_b, judge)
     assert outcome is not None and outcome.blocked, "B was never picked"
     assert len(judge.prompts) == 1
-    # A, the picked one, is still the operator's decision.
+    # A, the picked one, is still the operator's decision (LOW, 0 calls).
     outcome = await _check(deep, "rm -rf ~/hyperplane-cpp/build", _Judge("BLOCK"))
     assert outcome is None or not outcome.blocked, outcome and outcome.text
 
@@ -1560,12 +1625,21 @@ async def test_an_ask_citation_never_verifies_a_path_the_operator_did_not_pick(
 async def test_above_an_approved_glob_the_judge_reads_and_the_citation_never_verifies(
     deep: Path,
 ) -> None:
-    """R2-M3 neighbour: a trusted yes no longer refuses outright, so deleting the
-    dir ABOVE the approved ``~/osworld/runs*`` reaches the judge; the ask is no
-    citation for it, so a judge fooled into ``ALLOW ask=`` is still blocked."""
+    """R2-M3 neighbour: deleting the dir ABOVE the approved ``~/osworld/runs*``
+    reaches the reviewer; the ask is no citation for it in DeleteCase.verify."""
+    from local_operator.guardrails.check import (
+        build_delete_case,
+        escalate_asked_targets,
+    )
+
     _deep_ask(deep, answer=DEEP_LABEL, expired=False)
-    judge = _Judge(f"ALLOW ask={DEEP_ASK}")
-    outcome = await _check(deep, "rm -rf ~/osworld", judge)
+    cmd = "rm -rf ~/osworld"
+    ctx = _ctx(deep, cmd)
+    verdict = escalate_asked_targets(_rank(deep, cmd), ctx)
+    basis, missing = build_delete_case(verdict, ctx).verify(f"ALLOW ask={DEEP_ASK}")
+    assert not basis and missing, "the operator approved runs*, not ~/osworld"
+    judge = _Judge("BLOCK: the operator approved runs*, not ~/osworld")
+    outcome = await _check(deep, cmd, judge)
     assert outcome is not None and outcome.blocked, "the operator approved runs*, not ~/osworld"
     assert len(judge.prompts) == 1
     assert (deep / "osworld").is_dir()
@@ -1659,22 +1733,30 @@ def _a48e3(home: Path, surface: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a48e3_unverified_answer_is_refused_and_says_it_was_unproven(home: Path) -> None:
+async def test_a48e3_unverified_answer_routes_to_reviewer_and_keeps_unproven_copy(
+    home: Path,
+) -> None:
+    from local_operator.guardrails.check import (
+        build_delete_case,
+        escalate_asked_targets,
+        lapsed_refusal_reason,
+    )
+
     _a48e3(home, "unverified")
     [ask] = prov.unanswered_asks(S)
     assert ask.label == prov.UNPROVEN_SURFACE_LABEL and ask.answer is None
-    judge = _Judge("ALLOW ask=a-48e3")  # would be fooled if asked
+    judge = _Judge("BLOCK: unverified answer surface is not proven operator consent")
     outcome = await _check(home, A48E3_MV, judge)
     assert outcome is not None and outcome.blocked
-    assert judge.prompts == []  # still the deterministic refusal, never the judge
-    text = " ".join(outcome.text.split())
+    assert len(judge.prompts) == 1
+    assert "a-48e3" in judge.prompts[0] and "NOT consent" in judge.prompts[0]
+    assert prov.UNPROVEN_SURFACE_LABEL in judge.prompts[0]
+    # Verify the recovery copy builder retains the attested-desktop guidance.
+    ctx = _ctx(home, A48E3_MV)
+    case = build_delete_case(escalate_asked_targets(_rank(home, A48E3_MV), ctx), ctx)
+    text = " ".join(lapsed_refusal_reason(case).split())
     assert "could not prove it is the operator's" in text
     assert "did not start this session's runtime" in text
-    # The recovery names the routes that DO prove the operator (UI PR #2073
-    # UX U1 / QA Q2): a fresh ask confirmed on the desktop's native sheet is
-    # attested, so the old "background runtime has none" / "same desktop card
-    # is refused the same way" claims are gone. Re-ask stays capped at once
-    # (R1-M1/Q1) and the exact command stays the fallback.
     recovery = text.split("leave it in place.", 1)[1]
     assert "If no retry ask has been issued, ask again at most once" in recovery
     assert "`Remove <absolute path>?`" in recovery
@@ -1682,50 +1764,56 @@ async def test_a48e3_unverified_answer_is_refused_and_says_it_was_unproven(home:
     assert 'answer with "Confirm and send…" in the desktop app' in text
     assert "or in the terminal or TUI that started this runtime" in text
     assert "A plain Send answer, an answer revised after a plain Send" in text
-    # The command fallback comes last, after the re-ask route.
     assert recovery.index("ask again at most once") < recovery.index(
         "Otherwise hand the exact command to the operator to run themselves"
     )
     assert "background has none" not in text and "has none" not in text
     assert "refused the same way" not in text
     assert "peer, bridge or relayed message" in text
-    # Never steer the proof source: no "restart the runtime" / "start it from".
     lowered = text.lower()
     assert "restart" not in lowered and "relaunch" not in lowered
     assert "start the runtime" not in lowered and "start this runtime" not in lowered
     assert "so the operator answers from" not in text
-    # Never again "no answer": the operator DID answer.
     assert "have no answer" not in text and "got no answer" not in text
     assert (home / "node_modules").is_dir() and (home / "package.json").is_file()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("surface", ["remote", "chat", "relay", "bridge"])
-async def test_a48e3_other_untrusted_surfaces_keep_their_refusal(home: Path, surface: str) -> None:
-    """Negative controls: a phone/mesh (``remote``), the agent's own
-    ``answered_in_chat`` (``chat``) and a relayed answer stay refused with no
-    judge, and keep the not-the-operator wording (they are not "unproven
-    operator" answers)."""
+async def test_a48e3_other_untrusted_surfaces_keep_their_not_consent_fact(
+    home: Path, surface: str
+) -> None:
+    """Negative controls: untrusted surfaces carry the not-the-operator wording
+    in the reviewer brief (never the unproven-surface wording)."""
     _a48e3(home, surface)
-    judge = _Judge("ALLOW ask=a-48e3")
+    judge = _Judge(f"BLOCK: untrusted surface {surface}")
     outcome = await _check(home, A48E3_MV, judge)
-    assert outcome is not None and outcome.blocked and judge.prompts == []
-    assert f"answered on the '{surface}' surface, not by the operator" in outcome.text
-    assert prov.UNPROVEN_SURFACE_LABEL not in outcome.text
+    assert outcome is not None and outcome.blocked and len(judge.prompts) == 1
+    assert f"answered on the '{surface}' surface, not by the operator" in judge.prompts[0]
+    assert "NOT consent" in judge.prompts[0]
+    assert prov.UNPROVEN_SURFACE_LABEL not in judge.prompts[0]
 
 
 @pytest.mark.asyncio
 async def test_a48e3_even_a_proven_answer_does_not_cover_a_description_only_path(
     home: Path,
 ) -> None:
-    """The ask named ``~/node_modules`` only in an option description (the question
-    says "a node_modules folder"), so a proven desktop answer still cannot approve
-    moving it: that is the full-path rule, not the surface. A fooled judge's
-    citation is refused by the verifier."""
+    """The ask named ``~/node_modules`` only in an option description, so a
+    proven desktop answer does not settle it to LOW or verify as a citation."""
+    from local_operator.guardrails.check import (
+        build_delete_case,
+        escalate_asked_targets,
+    )
+
     _a48e3(home, "desktop")
-    judge = _Judge("ALLOW ask=a-48e3")
+    ctx = _ctx(home, A48E3_MV)
+    verdict = escalate_asked_targets(_rank(home, A48E3_MV), ctx)
+    basis, missing = build_delete_case(verdict, ctx).verify("ALLOW ask=a-48e3")
+    assert not basis and "node_modules" in missing
+    judge = _Judge("BLOCK: node_modules was never named in full")
     outcome = await _check(home, A48E3_MV, judge)
     assert outcome is not None and outcome.blocked, "node_modules was never named in full"
+    assert len(judge.prompts) == 1
     assert "node_modules" in outcome.text
     assert (home / "node_modules").is_dir()
 
@@ -1819,27 +1907,33 @@ def _answered_at(
     "variant, effect, blocker",
     [
         ("signed-clean", "pass", ""),
-        ("incident", "refuse-lapsed-ask", "a-fixture-older"),
+        ("incident", "judge", "a-fixture-older"),
         ("ui-label-alone", "pass", ""),
-        ("question-only", "refuse-lapsed-ask", "a-fixture-older"),
-        ("description-only", "refuse-lapsed-ask", "a-fixture-older"),
-        ("keep-alternative-only", "refuse-lapsed-ask", "a-fixture-older"),
-        ("self-alternative-only", "refuse-lapsed-ask", "a-fixture-older"),
-        ("conditional", "refuse-lapsed-ask", "a-fixture-older"),
-        ("negated-description", "refuse-lapsed-ask", "a-fixture-older"),
-        ("different-target", "refuse-lapsed-ask", "a-fixture-older"),
-        ("desktop-without-signature", "refuse-lapsed-ask", "a-fixture-older"),
-        ("typed-not-picked", "refuse-lapsed-ask", "a-fixture-older"),
-        ("signed-older", "refuse-lapsed-ask", "a-fixture-older"),
-        ("relay", "refuse-lapsed-ask", ""),
-        ("plain-send", "refuse-lapsed-ask", ""),
-        ("newer-trusted-hold", "refuse-lapsed-ask", "a-fixture-hold"),
+        ("question-only", "judge", "a-fixture-older"),
+        ("description-only", "judge", "a-fixture-older"),
+        ("keep-alternative-only", "judge", "a-fixture-older"),
+        ("self-alternative-only", "judge", "a-fixture-older"),
+        ("conditional", "judge", "a-fixture-older"),
+        ("negated-description", "judge", "a-fixture-older"),
+        ("different-target", "judge", "a-fixture-older"),
+        ("desktop-without-signature", "judge", "a-fixture-older"),
+        ("typed-not-picked", "judge", "a-fixture-older"),
+        ("signed-older", "judge", "a-fixture-older"),
+        ("relay", "judge", ""),
+        ("plain-send", "judge", ""),
+        ("newer-trusted-hold", "judge", "a-fixture-hold"),
     ],
 )
 async def test_synthetic_signed_lock_checkpoint(
     home: Path, variant: str, effect: str, blocker: str
 ) -> None:
     """Replay at Guard's real checkpoint; never dispatch the proposed shell command."""
+    from local_operator.guardrails.check import (
+        build_delete_case,
+        escalate_asked_targets,
+        lapsed_refusal_reason,
+    )
+
     repo = home / "sample-project"
     repo.mkdir()
     for argv in (
@@ -1885,9 +1979,10 @@ async def test_synthetic_signed_lock_checkpoint(
         ago_ms=250_000,
         command=command,
     )
-    judge = _Judge("BLOCK")
-    refused = await _check(home, command, judge)
-    assert refused is not None and refused.blocked and "a-fixture-older" in refused.text
+    initial_judge = _Judge("BLOCK: prior unverified ask a-fixture-older")
+    refused = await _check(home, command, initial_judge)
+    assert refused is not None and refused.blocked
+    assert len(initial_judge.prompts) == 1 and "a-fixture-older" in initial_judge.prompts[0]
 
     question = f"Remove {lock}?"
     pick = f"Remove {lock}"
@@ -1955,14 +2050,19 @@ async def test_synthetic_signed_lock_checkpoint(
     assert (proven is not None) == (surface == "desktop")
     if variant == "incident":
         assert proven is not None and proven.firm == "" and proven.picked == pick
-    preview = preview_tool_call(
-        "bash", {"command": command}, _ctx(home, command), settings=GuardSettings()
-    )
+    judge = _Judge("BLOCK: signed retry could not establish unconditional consent")
+    ctx = _ctx(home, command)
+    preview = preview_tool_call("bash", {"command": command}, ctx, settings=GuardSettings())
     result = await _check(home, command, judge)
     assert preview.builtin_effect == effect, preview.render()
     assert bool(result and result.blocked) == (effect != "pass"), result and result.text
-    assert not blocker or (result is not None and blocker in result.text)
-    for text in (preview.render(), result.text if result else ""):
+    if effect == "pass":
+        assert judge.prompts == []
+    else:
+        assert len(judge.prompts) == 1
+        assert not blocker or blocker in judge.prompts[0]
+        case = build_delete_case(escalate_asked_targets(_rank(home, command), ctx), ctx)
+        reason_text = lapsed_refusal_reason(case) if case.lapsed_only else ""
         if variant in {
             "incident",
             "question-only",
@@ -1972,12 +2072,11 @@ async def test_synthetic_signed_lock_checkpoint(
             "conditional",
             "negated-description",
         }:
-            assert "Later ask a-fixture-signed was signed on Desktop" in text
-            assert "could not establish an unconditional exact deletion decision" in text
-            assert "ask again at most once" not in text
+            assert "Later ask a-fixture-signed was signed on Desktop" in reason_text
+            assert "could not establish an unconditional exact deletion decision" in reason_text
+            assert "ask again at most once" not in reason_text
         else:
-            assert "was signed on Desktop" not in text
-    assert judge.prompts == []
+            assert "was signed on Desktop" not in reason_text
     assert lock.stat().st_ino == inode and lock.read_bytes() == b""
 
 
@@ -2063,10 +2162,10 @@ async def test_compatible_broader_answer_is_neutral(
     ctx = _ctx(deep, command)
     preview = preview_tool_call("bash", {"command": command}, ctx, settings=GuardSettings())
     hit = _block(deep, "hyperplane-cpp/build")
-    judge = _Judge("ALLOW ask=a-b1")
+    judge = _Judge("BLOCK: older decline a-c1 still applies")
     result = await _check(deep, command, judge)
     # Exercise citation validation even when normal dispatch is unnecessary
-    # (exact authority) or ineligible (the older decline still holds).
+    # (exact authority) or routed to reviewer (the older decline still holds).
     verdict = _rank(deep, command)
     high = replace(verdict, risk=Risk.HIGH, targets=[replace(verdict.targets[0], risk=Risk.HIGH)])
     case = build_delete_case(high, ctx)
@@ -2091,13 +2190,14 @@ async def test_compatible_broader_answer_is_neutral(
         )
     elif older_decline:
         assert hit is not None and hit[0].ask_id == "a-c1"
-        assert preview.builtin_effect == "refuse-lapsed-ask"
+        assert preview.builtin_effect == "judge"
         assert result is not None and result.blocked
+        assert len(judge.prompts) == 1 and "a-c1" in judge.prompts[0]
     else:
         # Without a decline the child keeps its base LOW rank, not an ask waiver.
         assert hit is None and preview.builtin_effect == "pass"
         assert not (result and result.blocked)
-    assert not judge.prompts
+        assert not judge.prompts
     assert (deep / "hyperplane-cpp/build").is_dir()
 
 
@@ -2111,9 +2211,7 @@ async def test_compatible_broader_answer_is_neutral(
             "Keep ~/hyperplane-cpp/build/out", False, "desktop", True, "judge", id="nested"
         ),
         pytest.param("Keep ~/hyperplane-cpp", True, "desktop", True, "judge", id="selected-keep"),
-        pytest.param(
-            "Keep ~/hyperplane-cpp", False, "remote", False, "refuse-lapsed-ask", id="remote-only"
-        ),
+        pytest.param("Keep ~/hyperplane-cpp", False, "remote", False, "judge", id="remote-only"),
     ],
 )
 async def test_explicit_parent_alternative_respects_target_and_trust(
@@ -2144,7 +2242,7 @@ async def test_explicit_parent_alternative_respects_target_and_trust(
     command = "rm -rf ~/hyperplane-cpp/build"
     ctx = _ctx(deep, command)
     preview = preview_tool_call("bash", {"command": command}, ctx, settings=GuardSettings())
-    judge = _Judge("ALLOW ask=a-e1")
+    judge = _Judge("BLOCK: competing alternative vetoes automatic approval")
     result = await _check(deep, command, judge)
     verdict = _rank(deep, command)
     high = replace(verdict, risk=Risk.HIGH, targets=[replace(verdict.targets[0], risk=Risk.HIGH)])
@@ -2216,7 +2314,7 @@ async def test_punctuated_parent_label_keeps_competing_option_veto(
     command = "rm -rf ~/hyperplane-cpp/build"
     ctx = _ctx(deep, command)
     preview = preview_tool_call("bash", {"command": command}, ctx, settings=GuardSettings())
-    judge = _Judge("ALLOW ask=a-e1")
+    judge = _Judge("BLOCK: punctuated parent label keeps competing-option veto")
     result = await _check(deep, command, judge)
     verdict = _rank(deep, command)
     high = replace(verdict, risk=Risk.HIGH, targets=[replace(verdict.targets[0], risk=Risk.HIGH)])
@@ -2234,7 +2332,7 @@ async def test_punctuated_parent_label_keeps_competing_option_veto(
 
 
 @pytest.mark.asyncio
-async def test_exact_trusted_answer_does_not_change_critical_precedence(deep: Path) -> None:
+async def test_exact_trusted_answer_keeps_critical_severity_for_system1_review(deep: Path) -> None:
     _answered_at(
         deep, "a-e1", f"Delete {deep}?", ["Approve", "Keep"], answer="Approve", ago_ms=10_000
     )
@@ -2242,37 +2340,53 @@ async def test_exact_trusted_answer_does_not_change_critical_precedence(deep: Pa
     preview = preview_tool_call(
         "bash", {"command": command}, _ctx(deep, command), settings=GuardSettings()
     )
-    judge = _Judge("ALLOW ask=a-e1")
+    judge = _Judge("BLOCK: home directory deletion not authorized")
     result = await _check(deep, command, judge)
-    assert preview.builtin_effect == "refuse-critical"
-    assert result is not None and result.blocked and not judge.prompts
+    assert preview.builtin_risk == "CRITICAL"
+    assert preview.builtin_effect == "judge"
+    assert result is not None and result.blocked and len(judge.prompts) == 1
     assert deep.is_dir()
 
 
 @pytest.mark.asyncio
 async def test_newest_answer_naming_another_path_does_not_approve_this_one(deep: Path) -> None:
-    """Supersession is per path: a newer yes to ~/other/x leaves the decline."""
+    """Supersession is per path: a newer yes to ~/other/x leaves the decline in context."""
     _answered_at(deep, "a-e630", BUILD_Q, ["Approve", "Keep"], answer="Keep", ago_ms=600_000)
     _answered_at(
         deep, "a-ba0f", "Delete ~/other/x?", ["Approve", "Keep"], answer="Approve", ago_ms=10_000
     )
     hit = _block(deep, "hyperplane-cpp/build")
     assert hit is not None and hit[0].ask_id == "a-e630"
-    judge = _Judge("ALLOW ask=a-ba0f")
+    judge = _Judge("BLOCK: earlier ask a-e630 declined deleting hyperplane-cpp/build")
     result = await _check(deep, "rm -rf ~/hyperplane-cpp/build", judge)
     assert result is not None and result.blocked
+    assert "a-e630" in judge.prompts[0]
     assert (deep / "hyperplane-cpp/build").is_dir()
 
 
 @pytest.mark.asyncio
 async def test_decline_answered_after_the_approval_still_holds(deep: Path) -> None:
     """Control: recency cuts both ways; the operator's later "Keep" wins."""
+    from dataclasses import replace
+
+    from local_operator.guardrails.check import build_delete_case
+
     _answered_at(deep, "a-ba0f", BUILD_Q, ["Approve", "Keep"], answer="Approve", ago_ms=600_000)
     _answered_at(deep, "a-e630", BUILD_Q, ["Approve", "Keep"], answer="Keep", ago_ms=10_000)
     hit = _block(deep, "hyperplane-cpp/build")
     assert hit is not None and hit[0].ask_id == "a-e630"
-    result = await _check(deep, "rm -rf ~/hyperplane-cpp/build", _Judge("ALLOW ask=a-ba0f"))
+    command = "rm -rf ~/hyperplane-cpp/build"
+    verdict = _rank(deep, command)
+    high = replace(verdict, risk=Risk.HIGH, targets=[replace(verdict.targets[0], risk=Risk.HIGH)])
+    basis, missing = build_delete_case(high, _ctx(deep, command)).verify(
+        "ALLOW ask=a-ba0f", forked=True
+    )
+    assert not basis and missing
+    judge = _Judge("BLOCK: newer ask a-e630 declined deletion")
+    result = await _check(deep, command, judge)
     assert result is not None and result.blocked
+    assert len(judge.prompts) == 1
+    assert "a-e630" in judge.prompts[0] and "NOT consent" in judge.prompts[0]
 
 
 @pytest.mark.asyncio
@@ -2280,6 +2394,10 @@ async def test_decline_answered_after_the_approval_still_holds(deep: Path) -> No
 async def test_latest_decline_wins_across_lineage_and_rejects_stale_citation(
     deep: Path, direct_turn: bool
 ) -> None:
+    from dataclasses import replace
+
+    from local_operator.guardrails.check import build_delete_case
+
     state = deep / ".local-operator"
     prov.record_lineage(CHILD, origin="subagent", parent=S, state_root=state)
     prov.record_lineage(S, origin="subagent", parent=PARENT, state_root=state)
@@ -2302,22 +2420,23 @@ async def test_latest_decline_wins_across_lineage_and_rejects_stale_citation(
     command = "rm -rf ~/hyperplane-cpp/build"
     ctx = _ctx(deep, command)
     if direct_turn:
-        # A direct turn can keep the judge eligible; it does not make a
-        # losing ask citation a valid basis for the judge's ALLOW.
         assert ctx.operator is not None
         ctx.operator.words.append(
             prov.OperatorWords("operator, direct", "Review cleanup of ~/hyperplane-cpp/build")
         )
-    else:
-        preview = preview_tool_call("bash", {"command": command}, ctx, settings=GuardSettings())
-        assert preview.builtin_effect == "refuse-lapsed-ask" and "a-d1" in preview.render()
-    judge = _Judge("ALLOW ask=a-a1")
+    preview = preview_tool_call("bash", {"command": command}, ctx, settings=GuardSettings())
+    assert preview.builtin_effect == "judge" and "a-d1" in preview.render()
+    verdict = _rank(deep, command)
+    high = replace(verdict, risk=Risk.HIGH, targets=[replace(verdict.targets[0], risk=Risk.HIGH)])
+    basis, missing = build_delete_case(high, ctx).verify("ALLOW ask=a-a1", forked=True)
+    assert not basis and missing
+    judge = _Judge("BLOCK: latest decline a-d1 wins across lineage")
     result = await check_tool_call(
         "bash", {"command": command}, ctx, judge=judge, settings=GuardSettings(), forked_judge=judge
     )
     assert result is not None and result.blocked
-    assert len(judge.prompts) == int(direct_turn)
-    assert "a-d1" in (judge.prompts[0] if direct_turn else result.text)
+    assert len(judge.prompts) == 1
+    assert "a-d1" in judge.prompts[0] and "NOT consent" in judge.prompts[0]
 
 
 def test_later_preservation_yes_is_not_a_compatible_broader_approval(deep: Path) -> None:

@@ -845,6 +845,95 @@ def test_install_kind_editable_outranks_pip_installer(tmp_path: Path) -> None:
         assert install_kind(prefix=tmp_path) is InstallKind.EDITABLE
 
 
+def _pipx_shaped_generation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """What ``clone_into_generation`` leaves of a pipx install.
+
+    A venv copied verbatim into ``<generations>/<id>/tools/local-operator``: a
+    ``pyvenv.cfg``, no ``uv-receipt.toml``, no ``pipx`` path segment. Every layout
+    probe except the generation one calls it ``pip``.
+    """
+    generations = tmp_path / "stable" / "generations"
+    monkeypatch.setattr(update_mod, "generations_dir", lambda: generations)
+    root = generations / "20261218-migrate" / "tools" / "local-operator"
+    root.mkdir(parents=True)
+    (root / "pyvenv.cfg").write_text("home = /usr\n", encoding="utf-8")
+    return root
+
+
+def test_install_kind_generation_cloned_from_pipx_is_uv_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tree under ``generations_dir()`` is a uv-tool install, whatever it was cloned from.
+
+    Without this the migrated pipx tree reads as ``pip``: ``_repair_refusal``
+    refuses the daemon refresh and ``lop update`` runs ``python -m pip`` in a
+    venv that has no pip.
+    """
+    root = _pipx_shaped_generation(tmp_path, monkeypatch)
+    with (
+        patch.object(update_mod, "distribution") as dist,
+        patch.object(update_mod, "_is_editable_direct_url", return_value=False),
+    ):
+        # pipx vendors pip, so the cloned dist-info's INSTALLER says ``pip`` — the
+        # value that sends an un-fixed ``install_kind`` to the pip branch.
+        dist.return_value = _MetadataDist(installer="pip")
+        assert install_kind(prefix=root) is InstallKind.UV_TOOL
+
+
+def test_install_kind_pipx_prefix_outside_generations_stays_pipx(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Negative control: the generation rule must not swallow the real pipx venv."""
+    _pipx_shaped_generation(tmp_path, monkeypatch)
+    home = tmp_path / "pipx-home"
+    prefix = home / "venvs" / "local-operator"
+    prefix.mkdir(parents=True)
+    (prefix / "pyvenv.cfg").write_text("home = /usr\n", encoding="utf-8")
+    monkeypatch.setenv("PIPX_HOME", str(home))
+    with (
+        patch.object(update_mod, "distribution") as dist,
+        patch.object(update_mod, "_is_editable_direct_url", return_value=False),
+    ):
+        dist.return_value = _MetadataDist(installer="pip")
+        assert install_kind(prefix=prefix) is InstallKind.PIPX
+
+
+def test_install_kind_editable_inside_generations_stays_editable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Negative control: an editable dist is refused BEFORE the generation rule."""
+    root = _pipx_shaped_generation(tmp_path, monkeypatch)
+    with (
+        patch.object(update_mod, "distribution") as dist,
+        patch.object(update_mod, "_is_editable_direct_url", return_value=True),
+    ):
+        dist.return_value = _MetadataDist(installer="pip")
+        assert install_kind(prefix=root) is InstallKind.EDITABLE
+
+
+def test_perform_upgrade_from_a_migrated_generation_never_runs_pip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The next ``lop update`` after a pipx migration builds a generation with uv."""
+    root = _pipx_shaped_generation(tmp_path, monkeypatch)
+    promoted = tmp_path / "stable" / "generations" / "next"
+    monkeypatch.setattr(update_mod, "generation_layout_supported", lambda: True)
+    monkeypatch.setattr(update_mod, "previous_generation_for_reclaim", lambda: None)
+    monkeypatch.setattr(update_mod, "reclaim_after_promotion", lambda *a, **k: None)
+    with (
+        patch.object(update_mod, "distribution") as dist,
+        patch.object(update_mod, "_is_editable_direct_url", return_value=False),
+        patch.object(update_mod, "install_into_generation", return_value=promoted) as install,
+        patch.object(
+            update_mod, "installer_invocation", side_effect=AssertionError("pip must not run")
+        ),
+    ):
+        dist.return_value = _MetadataDist(installer="pip")
+        assert perform_upgrade(target="9.9.9", prefix=root) == "9.9.9"
+    install.assert_called_once()
+    assert install.call_args.kwargs["version"] == "9.9.9"
+
+
 def test_perform_upgrade_runs_detected_argv(tmp_path: Path, branded_image) -> None:
     seen: list[list[str]] = []
 
@@ -1187,6 +1276,45 @@ def test_update_command_upgrades(capsys: pytest.CaptureFixture[str]) -> None:
     assert "installed 0.28.0" in captured.out
     assert "mobile" not in captured.out
     assert captured.err == ""
+
+
+@pytest.mark.parametrize(
+    ("kind", "serve", "plists", "advised"),
+    [
+        (InstallKind.PIPX, {1: object()}, [], True),
+        (InstallKind.PIP, {}, [Path("/x/com.local-operator.mobile.plist")], True),
+        # Negative controls: nothing running, or an install that has a pointer.
+        (InstallKind.PIPX, {}, [], False),
+        (InstallKind.UV_TOOL, {1: object()}, [Path("/x/com.local-operator.mobile.plist")], False),
+    ],
+)
+def test_update_command_advises_how_daemons_follow_an_in_place_upgrade(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    kind: InstallKind,
+    serve: dict[int, object],
+    plists: list[Path],
+    advised: bool,
+) -> None:
+    """pipx/pip upgrade in place, so the services stage cannot move anything and its own
+    "run the update from the install that owns them" is circular. Said once, only when a
+    daemon is actually there to be left behind."""
+    monkeypatch.setattr(update_mod, "_live_serve_records", lambda: serve)
+    monkeypatch.setattr(update_mod, "_installed_daemon_plists", lambda: plists)
+    with (
+        patch.object(update_mod, "check_latest", return_value=_check("0.27.0", "0.28.0", True)),
+        patch.object(update_mod, "install_kind", return_value=kind),
+        patch.object(update_mod, "is_git_snapshot", return_value=False),
+        patch.object(update_mod, "perform_upgrade", return_value="0.28.0"),
+        patch.object(update_mod, "_run_services_tail", return_value=update_mod.StageReport()),
+    ):
+        assert update_command(check=False) == 0
+    err = capsys.readouterr().err
+    if advised:
+        assert err.count("`lop install migrate`") == 1
+        assert "`lop services restart`" in err
+    else:
+        assert "lop install migrate" not in err
 
 
 def test_main_dispatches_update_check(monkeypatch: pytest.MonkeyPatch) -> None:

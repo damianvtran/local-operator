@@ -153,9 +153,30 @@ def test_component_schemas_are_discovered_on_demand() -> None:
     assert "scatter plot" in available["inline-ui"].description
     body = make_guide_resolver(available)("guide://inline-ui")
     assert body is not None
-    for component in ("pie", "scatter", "histogram", "heatmap", "spreadsheet", "series"):
+    for component in (
+        "pie",
+        "scatter",
+        "histogram",
+        "heatmap",
+        "spreadsheet",
+        "series",
+        "computer_setup",
+    ):
         assert f"`{component}`" in body
         assert component not in INSTRUCTIONS
     for mode in ("grouped", "stacked", "percent", "dual"):
         assert f"`{mode}`" in body
     assert len(INSTRUCTIONS) < len(body) // 10
+
+
+def test_computer_guide_documents_quick_lookup_and_inline_setup_card() -> None:
+    guides = discover_guides()
+    available = {guide.name: guide for guide in guides_available(guides, None)}
+    assert "computer" in available
+    assert "shortcut" in available["computer"].description.lower()
+    body = make_guide_resolver(available)("guide://computer")
+    assert body is not None
+    assert "alt+space" in body
+    assert "ctrl+space" in body
+    assert '"type":"computer_setup"' in body
+    assert "Settings → Keyboard shortcuts → Local Operator Computer" in " ".join(body.split())

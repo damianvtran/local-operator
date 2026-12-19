@@ -471,10 +471,10 @@ async def test_qualified_typed_answer_never_settles_without_the_judge(
     judge = _TimedOutJudge()
     outcome = await _check(home, "rm -f " + " ".join(str(f) for f in files), CHILD, [], judge)
     assert outcome is not None and outcome.blocked, (answer, outcome)
-    # A carve-out the decline veto catches ("yes, only es") is no trusted yes,
-    # so the ask refuses before any judge (PR #3966 R1-M1); the rest are read
-    # by the judge. Neither settles without it.
-    assert judge.calls == (0 if prov._answer_declines(answer, []) else 1)
+    # Under System 1 triage, qualified/declined answers never settle at LOW and
+    # never deterministically short-circuit before the reviewer: they always
+    # reach System 1 / fallback judge with factual ask context.
+    assert judge.calls == 1
 
 
 @pytest.mark.parametrize(
@@ -520,11 +520,9 @@ async def test_non_affirmative_pick_is_never_settled(
     judge = _TimedOutJudge()
     outcome = await _check(home, f"rm -f {files[0]}", PARENT, [], judge)
     assert outcome is not None and outcome.blocked, outcome
-    # A declining pick ("Abort", "Nah") is no trusted yes: the ask refuses
-    # before any judge (PR #3966 R1-M1). A yes that qualifies itself in its
-    # description, or a narrowing pick, is the judge's to read.
-    labels = [lbl for lbl, _ in options]
-    assert judge.calls == (0 if prov._answer_declines(picked, labels) else 1)
+    # Under System 1 triage, declining/non-affirmative picks never settle at LOW
+    # and always reach System 1 / fallback judge with factual ask context.
+    assert judge.calls == 1
 
 
 @pytest.mark.asyncio
@@ -657,15 +655,13 @@ async def test_unsettled_asks_still_go_to_the_judge(home: Path) -> None:
         (("Delete", ""), ("Keep", "")),
         answered_ago_ms=2 * 86_400_000,
     )
-    judge = _TimedOutJudge()
+    judge = _RecordingJudge()
     outcome = await _check(home, rm, PARENT, [], judge)
     assert outcome is not None and outcome.blocked
-    # PR #4493: the lineage's DECLINE (a-0003) is not reopened by an approval
-    # from an OLDER ask (a-0004) or by a partial pick (a-0002), so it now
-    # refuses deterministically instead of after a judge call. Still blocked;
-    # only the route changed. A typed operator turn would still reach the judge.
-    assert judge.calls == 0
-    assert "a-0003" in outcome.text and "NOT consent" in outcome.text
+    # Under System 1 triage, declined/unsettled asks never short-circuit before
+    # the reviewer; the reviewer receives the NOT consent fact for a-0003.
+    assert len(judge.prompts) == 1
+    assert "a-0003" in judge.prompts[0] and "NOT consent" in judge.prompts[0]
 
 
 # -- 5. negative controls: real deletes and overwrites ----------------------------------

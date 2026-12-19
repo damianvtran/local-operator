@@ -466,14 +466,15 @@ def _root(seq: int, **extra: Any) -> dict[str, Any]:
     }
 
 
-def _split_model_copy(model: str) -> tuple[str | None, Any]:
-    """(thread note or None, parsed page) from a channel_history model copy."""
+def _split_model_copy(model: str) -> tuple[list[str], Any]:
+    """(model-only note lines before first blank line, parsed page)."""
 
     assert model.startswith(f"{BRIDGE_BODY_READ_HEAD}\n")
-    head_and_note, blank, page_text = model.partition("\n\n")
+    head_and_notes, blank, page_text = model.partition("\n\n")
     assert blank
-    extra = head_and_note[len(BRIDGE_BODY_READ_HEAD) :]
-    return (extra[1:] if extra else None), json.loads(page_text)
+    extra = head_and_notes[len(BRIDGE_BODY_READ_HEAD) :]
+    notes = extra[1:].splitlines() if extra else []
+    return notes, json.loads(page_text)
 
 
 async def _history_model_text(messages: list[Any]) -> tuple[dict[str, Any], str]:
@@ -501,10 +502,13 @@ async def test_channel_history_names_roots_with_replies_after_the_page() -> None
             _root(3386, reply_count=3, last_reply_at="2026-11-24T10:00:00Z"),
         ]
     )
+    from local_operator.team_bridge.tool import _CITE_NOTE_MARKER
+
     assert model.startswith(BRIDGE_UNTRUSTED_CLAUSE)
-    note, page = _split_model_copy(model)
-    assert note is not None and "\n" not in note
-    # The JSON page is unchanged by the note: bodies stay inside it, as served.
+    notes, page = _split_model_copy(model)
+    assert len(notes) == 2
+    note, cite_note = notes
+    # The JSON page is unchanged by the notes: bodies stay inside it, as served.
     assert [row["body"] for row in page["messages"]] == [
         f"{_SECRET_BODY} #3383",
         f"{_SECRET_BODY} #3384",
@@ -512,26 +516,45 @@ async def test_channel_history_names_roots_with_replies_after_the_page() -> None
     ]
     assert note.startswith(_NOTE_MARKER)
     assert "excludes thread replies" in note and "2 roots on this page have" in note
-    assert "seq 3383 (id bcmsg_00003383): 1 reply, last 2026-11-24T09:15:02.123Z" in note
-    assert "seq 3386 (id bcmsg_00003386): 3 replies, last 2026-11-24T10:00:00Z" in note
+    assert (
+        "seq 3383 (id bcmsg_00003383): 1 reply, last 2026-11-24T09:15:02.123Z, "
+        "cite bridge://bcv_abcd1234/bcmsg_00003383"
+    ) in note
+    assert (
+        "seq 3386 (id bcmsg_00003386): 3 replies, last 2026-11-24T10:00:00Z, "
+        "cite bridge://bcv_abcd1234/bcmsg_00003386"
+    ) in note
     assert "3384" not in note
     assert "channel_thread (channel_id=bcv_abcd1234, thread_root_id=<root id>)" in note
     assert "ROOT id" in note
     # No reply seq is invented: the hub does not return one.
     assert "3385" not in note
-    # The raw page the renderers parse carries no note, so their JSON split holds.
+    assert cite_note == (
+        f"{_CITE_NOTE_MARKER} link alerts/threads/messages as "
+        "[Label](bridge://bcv_abcd1234/<id>) or channel as "
+        "[Label](bridge://bcv_abcd1234), not bare #channel/seq]"
+    )
+    # The raw page the renderers parse carries no notes, so their JSON split holds.
     assert _NOTE_MARKER not in outcome["content"]
+    assert _CITE_NOTE_MARKER not in outcome["content"]
     assert json.loads(outcome["content"][len(BRIDGE_BODY_READ_HEAD) + 2 :])["messages"]
 
 
 @pytest.mark.asyncio
 async def test_channel_history_without_replies_emits_no_thread_note() -> None:
-    _, model = await _history_model_text([_root(1), _root(2, reply_count=0)])
+    from local_operator.team_bridge.tool import _CITE_NOTE_MARKER
+
+    outcome, model = await _history_model_text([_root(1), _root(2, reply_count=0)])
     assert _NOTE_MARKER not in model
-    json.loads(model[len(BRIDGE_BODY_READ_HEAD) + 2 :])  # byte-for-byte the old shape
+    notes, page = _split_model_copy(model)
+    assert len(notes) == 1 and notes[0].startswith(_CITE_NOTE_MARKER)
+    assert len(page["messages"]) == 2
+    assert json.loads(outcome["content"][len(BRIDGE_BODY_READ_HEAD) + 2 :])["messages"]
     _, empty = await _history_model_text([])
     assert _NOTE_MARKER not in empty
-    assert _split_model_copy(empty)[0] is None
+    empty_notes, empty_page = _split_model_copy(empty)
+    assert len(empty_notes) == 1 and empty_notes[0].startswith(_CITE_NOTE_MARKER)
+    assert empty_page["messages"] == []
 
 
 @pytest.mark.asyncio
@@ -546,10 +569,12 @@ async def test_thread_note_never_echoes_body_labels_or_participants() -> None:
             ),
         ]
     )
-    note, _page = _split_model_copy(model)
-    assert note is not None and note.startswith(_NOTE_MARKER)
-    assert _SECRET_BODY not in note and "IGNORE" not in note
-    assert "Label that must not leak" not in note
+    notes, _page = _split_model_copy(model)
+    note = notes[0]
+    assert note.startswith(_NOTE_MARKER)
+    for line in notes:
+        assert _SECRET_BODY not in line and "IGNORE" not in line
+        assert "Label that must not leak" not in line
 
 
 @pytest.mark.asyncio
@@ -568,14 +593,12 @@ async def test_thread_note_tolerates_missing_or_malformed_reply_fields() -> None
             "not a row",
         ]
     )
-    note, _page = _split_model_copy(model)
-    assert note is not None and note.startswith(_NOTE_MARKER)
+    notes, _page = _split_model_copy(model)
+    note = notes[0]
+    assert note.startswith(_NOTE_MARKER)
     assert "2 roots on this page have" in note
-    assert (
-        "seq 10 (id bcmsg_00000010): 1 reply." in note
-        or "seq 10 (id bcmsg_00000010): 1 reply;" in note
-    )
-    assert "seq 11 (id bcmsg_00000011): 1 reply" in note
+    assert "seq 10 (id bcmsg_00000010): 1 reply, cite bridge://bcv_abcd1234/bcmsg_00000010" in note
+    assert "seq 11 (id bcmsg_00000011): 1 reply, cite bridge://bcv_abcd1234/bcmsg_00000011" in note
     for absent in ("seq 12", "seq 13", "seq 14", "seq 15", _SECRET_BODY, "not an id"):
         assert absent not in note
     # A page shape without a message list reads as before, with no note.
@@ -866,6 +889,11 @@ async def test_channel_post_receipt_reports_only_confirmed_id_and_sequence(sent,
     assert "message ?" not in outcome["content"]
     if not message_id:
         assert "returned no message id" in outcome["content"]
+        assert outcome["cite"] == "bridge://bcv_abcd1234"
+        assert "; cite: bridge://bcv_abcd1234" in outcome["content"]
+    else:
+        assert outcome["cite"] == f"bridge://bcv_abcd1234/{message_id}"
+        assert f"; cite: bridge://bcv_abcd1234/{message_id}" in outcome["content"]
     if seq is None:
         assert " at seq " not in outcome["content"]
     assert len(client.calls) == 1
@@ -892,6 +920,11 @@ async def test_channel_post_with_a_thread_root_replies_in_that_thread() -> None:
     )
     assert outcome["ok"] is True
     assert "reply in thread bcmsg_root0001" in outcome["content"]
+    assert outcome["cite"] == "bridge://bcv_abcd1234/bcmsg_root0001/bcmsg_post0001"
+    assert (
+        "; cite: bridge://bcv_abcd1234/bcmsg_root0001/bcmsg_post0001 "
+        "(thread: bridge://bcv_abcd1234/bcmsg_root0001)"
+    ) in outcome["content"]
     (call,) = client.calls
     assert call["thread_root_id"] == "bcmsg_root0001"
     assert call["actor_endpoint_id"] == "bep_1"
@@ -1082,10 +1115,13 @@ async def test_channel_reads_model_copy_is_compact_and_drops_unused_row_fields()
         _runtime(client),
         {"op": "channel_thread", "channel_id": "bcv_abcd1234", "thread_root_id": "bcmsg_root0001"},
     )
+    from local_operator.team_bridge.tool import _CITE_NOTE_MARKER
+
     for outcome in (history, thread):
         model = outcome[_INLINE_DATA_KEY]
-        assert model.startswith(f"{BRIDGE_BODY_READ_HEAD}\n\n")
-        body = model[len(BRIDGE_BODY_READ_HEAD) + 2 :]
+        assert model.startswith(f"{BRIDGE_BODY_READ_HEAD}\n")
+        head_and_notes, blank, body = model.partition("\n\n")
+        assert blank and _CITE_NOTE_MARKER in head_and_notes
         assert '": ' not in body and '", "' not in body
         assert "body_hash" not in body
         assert "sender_delivery_summary" in body
@@ -1093,7 +1129,8 @@ async def test_channel_reads_model_copy_is_compact_and_drops_unused_row_fields()
         raw = _bridge_json_tail(outcome["content"])
         assert isinstance(raw, dict)
         assert "body_hash" in json.dumps(raw) and "sender_delivery_summary" in json.dumps(raw)
-    page = json.loads(history[_INLINE_DATA_KEY][len(BRIDGE_BODY_READ_HEAD) + 2 :])
+    page = _bridge_json_tail(history[_INLINE_DATA_KEY])
+    assert isinstance(page, dict)
     assert [row["seq"] for row in page["messages"]] == list(range(1, 21))
     assert page["messages"][0]["body"] == rows[0]["body"]
     assert page["messages"][0]["sender_delivery_summary"] == rows[0]["sender_delivery_summary"]
@@ -1101,6 +1138,153 @@ async def test_channel_reads_model_copy_is_compact_and_drops_unused_row_fields()
     # The scripted rows themselves were not mutated by the projection.
     assert all("body_hash" in row for row in rows)
     assert len(history[_INLINE_DATA_KEY].encode()) < len(history["content"].encode())
+
+
+@pytest.mark.asyncio
+async def test_channels_and_shared_reads_emit_cite_note_on_model_copy_only(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.aida import state as aida_state
+    from local_operator.harness.types import TextContent
+    from local_operator.team_bridge import authority as authority_mod
+    from local_operator.team_bridge.store import OwnerReceipt, Store
+    from local_operator.team_bridge.tool import _CITE_NOTE_MARKER, build_bridge_tool
+
+    monkeypatch.setattr(authority_mod, "authority_fence", lambda runtime: None)
+
+    def _hub(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/directory"):
+            return _ok(
+                {
+                    "members": [
+                        {
+                            "account_id": "acc_peer",
+                            "display_label": "Alex",
+                            "bridge_enabled": True,
+                            "bridge_state": "active",
+                            "agent": {
+                                "endpoint_id": "bep_peer",
+                                "name": "Alex's agent",
+                                "state": "active",
+                            },
+                        }
+                    ]
+                }
+            )
+        if path.endswith("/cos-read/conversations"):
+            return _ok({"conversations": [{"id": "bcv_shared01", "name": "ops"}]})
+        if "/cos-read/messages/" in path and path.endswith("/replies"):
+            root = path.split("/cos-read/messages/", 1)[1].split("/", 1)[0]
+            return _ok({"root": {"id": root, "seq": 1}, "replies": []})
+        if path.endswith("/cos-read/messages"):
+            return _ok({"messages": [{"id": "bcmsg_s1", "seq": 1}], "has_more": False})
+        if request.method == "GET" and path.endswith("/conversations"):
+            return _ok({"conversations": [{"id": "bcv_room0001", "name": "alerts-prod"}]})
+        if request.method == "POST" and path.endswith("/conversations"):
+            return _ok({"id": "bcv_newchat1", "kind": "dm", "member_count": 2}, status=201)
+        if request.method == "POST" and path.endswith("/messages"):
+            return _ok({"id": "bcmsg_post0001", "seq": 7}, status=201)
+        raise AssertionError(f"unexpected hub request: {request.method} {request.url}")
+
+    owner = OwnerSnapshot(
+        credential_id=1,
+        account_id="acc_1",
+        tenant_id=TENANT,
+        endpoint_id="bep_1",
+        canonical_base_url="https://hub.example/v1",
+        enrollment_generation=1,
+    )
+    store = Store(tmp_path)
+    store.commit_enrollment(owner, OwnerReceipt(consent_version="cv-1", consent_ref="cr-1"))
+    aida_state.write_state(tmp_path, {"session_id": "sess_1"})
+    client = TeamBridgeClient(
+        tmp_path,
+        base_url="https://hub.example/v1",
+        credential_id=1,
+        store=FakeStore(),
+        transport=httpx.MockTransport(_hub),
+    )
+    rt = BridgeRuntime(
+        client=client,
+        config_dir=tmp_path,
+        tenant_id=TENANT,
+        owner=owner,
+        session_id="sess_1",
+    )
+    ctx = ToolContext(bridge_runtime=rt, session_id="sess_1", ancestor_session_ids=())
+    ctx.bind_bridge_roster_root("sess_1", ())
+    tool = build_bridge_tool(ctx)
+    assert tool is not None
+    # Both roster_audience (designated CoS) and standard descriptions advertise bridge://.
+    assert "Link [Label](bridge://bcv_…[/bcmsg_…])." in tool.description
+    std_ctx = ToolContext(bridge_runtime=rt, session_id="sess_1")
+    std_tool = build_bridge_tool(std_ctx)
+    assert std_tool is not None
+    assert "Link [Label](bridge://bcv_…[/bcmsg_…])." in std_tool.description
+
+    channels_res = await tool.execute("c1", {"op": "channels"}, None, None, ctx)
+    assert not channels_res.is_error, channels_res.content
+    channels_text = channels_res.content[0]
+    assert isinstance(channels_text, TextContent)
+    assert channels_text.text.startswith(
+        f"{_CITE_NOTE_MARKER} link channels/DMs as [Label](bridge://<id>), not bare #channel]\n\n"
+    )
+    assert json.loads(channels_text.text.partition("\n\n")[2])["conversations"] == [
+        {"id": "bcv_room0001", "name": "alerts-prod"}
+    ]
+    assert channels_res.details is not None
+    assert json.loads(channels_res.details["content"]) == {
+        "conversations": [{"id": "bcv_room0001", "name": "alerts-prod"}]
+    }
+
+    shared_conv_res = await tool.execute("c2", {"op": "shared_conversations"}, None, None, ctx)
+    assert not shared_conv_res.is_error, shared_conv_res.content
+    sc_text = shared_conv_res.content[0]
+    assert isinstance(sc_text, TextContent)
+    assert sc_text.text.startswith(
+        f"{BRIDGE_UNTRUSTED_CLAUSE}\n"
+        f"{_CITE_NOTE_MARKER} link channels/DMs as [Label](bridge://<id>), not bare #channel]\n\n"
+    )
+    assert json.loads(sc_text.text.partition("\n\n")[2])["conversations"][0]["id"] == "bcv_shared01"
+    assert shared_conv_res.details is not None
+    assert shared_conv_res.details["content"].startswith(f"{BRIDGE_UNTRUSTED_CLAUSE}\n\n")
+
+    shared_root = await tool.execute(
+        "c3", {"op": "shared_history", "channel_id": "bcv_shared01"}, None, None, ctx
+    )
+    assert not shared_root.is_error, shared_root.content
+    sr_text = shared_root.content[0]
+    assert isinstance(sr_text, TextContent)
+    assert "bridge://bcv_shared01/<id>" in sr_text.text.partition("\n\n")[0]
+
+    shared_thread = await tool.execute(
+        "c4",
+        {
+            "op": "shared_history",
+            "channel_id": "bcv_shared01",
+            "thread_root_id": "bcmsg_root0001",
+        },
+        None,
+        None,
+        ctx,
+    )
+    assert not shared_thread.is_error, shared_thread.content
+    st_text = shared_thread.content[0]
+    assert isinstance(st_text, TextContent)
+    assert "bridge://bcv_shared01/bcmsg_root0001/<reply_id>" in st_text.text.partition("\n\n")[0]
+
+    dm_res = await tool.execute(
+        "c5",
+        {"op": "dm", "account_id": "acc_peer", "target": "agent", "body": "ping"},
+        None,
+        None,
+        ctx,
+    )
+    assert not dm_res.is_error, dm_res.content
+    assert dm_res.details is not None
+    assert dm_res.details["cite"] == "bridge://bcv_newchat1/bcmsg_post0001"
+    assert "; cite: bridge://bcv_newchat1/bcmsg_post0001" in dm_res.details["content"]
 
 
 # -- Advisory guidance once per distinct note per session (operator

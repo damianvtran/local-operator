@@ -487,7 +487,8 @@ BRIDGE_APP_UNTRUSTED_CLAUSE = (
 #: boundary in :data:`BRIDGE_APP_UNTRUSTED_CLAUSE`.
 BRIDGE_APP_TRIAGE_RULE = (
     "expect: integration alert/post — read history/thread; "
-    "triage if active and unclaimed under your alert rules, otherwise no_reply"
+    "triage if active and unclaimed under your alert rules, "
+    "link via cite URI in replies/notify, otherwise no_reply"
 )
 
 #: B5 / S-11 receiver rule for a teammate's CONFIGURATION or POLICY ask, carried

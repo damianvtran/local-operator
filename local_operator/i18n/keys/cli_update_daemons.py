@@ -17,5 +17,21 @@ def incomplete_row(*, name: str, remedy: str) -> Msg:
     return Msg("cli.update_daemons.incomplete_row", {"name": name, "remedy": remedy})
 
 
+def inplace_daemons_advice() -> Msg:
+    return Msg("cli.update_daemons.inplace_daemons_advice", {})
+
+
+def migrate_needs_uv() -> Msg:
+    return Msg("cli.update_daemons.migrate_needs_uv", {})
+
+
+def migrate_next_services() -> Msg:
+    return Msg("cli.update_daemons.migrate_next_services", {})
+
+
+def migrate_next_update(*, installer: str) -> Msg:
+    return Msg("cli.update_daemons.migrate_next_update", {"installer": installer})
+
+
 def remedy_fallback() -> Msg:
     return Msg("cli.update_daemons.remedy_fallback", {})

@@ -55,10 +55,12 @@ from local_operator.guardrails.classify import (
     HOLD_IGNORED_UNVERIFIED,
     HOLD_TRACKED_DELETIONS,
     REMNANT_REASON,
+    RankedTarget,
     Risk,
     Verdict,
     _safe_realpath,
     classify_bash,
+    format_move_facts,
     link_entry,
 )
 from local_operator.guardrails.git_secrets import (
@@ -66,17 +68,24 @@ from local_operator.guardrails.git_secrets import (
     check_git_secret_leak,
 )
 from local_operator.guardrails.judge import (
-    FORWARDED_HELPER_SYSTEM_PROMPT,
     GUARDRAILS_JUDGE_TIMEOUT_DEFAULT,
     MAX_DELETE_COMMAND_CHARS,
-    ORDINARY_HELPER_SYSTEM_PROMPT,
     POLICY_WRITE_SYSTEM_PROMPT,
+    VERB_MISMATCH_SYSTEM_PROMPT,
     JudgeBrief,
     JudgeCall,
     run_judge,
 )
 from local_operator.guardrails.policy import hit_facts, hits_text, policy_hits
-from local_operator.guardrails.resolve import CallReview, ordinary_forwarder
+from local_operator.guardrails.resolve import CallReview, Target
+from local_operator.guardrails.review import (
+    MAX_SYSTEM1_COMMAND_CHARS,
+    System1Reviewer,
+    System1ReviewRequest,
+    System1ReviewResult,
+    redact_review_request,
+    redact_review_result,
+)
 from local_operator.guardrails.rules import Rule, call_text, load_rules
 from local_operator.guardrails.secret_transform import (
     SECRET_TRANSFORM_RULE,
@@ -425,21 +434,56 @@ REFUSAL_SCOPE = (
 )
 
 
-def _targets_text(verdict: Verdict, *, redact: Callable[[str], str] = _safe_text) -> str:
+def _credential_var_label(command: str) -> str:
+    """Return comma-separated credential-shaped ``$VAR`` names from ``command`` (never values)."""
+    import re
+
+    from local_operator.tools.shell_env import is_credential_shaped
+
+    names = [
+        name
+        for name in dict.fromkeys(re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", command or ""))
+        if is_credential_shaped(name)
+    ]
+    return ", ".join(f"${name}" for name in names) or "a credential-named variable"
+
+
+def _targets_text(
+    verdict: Verdict,
+    *,
+    redact: Callable[[str], str] = _safe_text,
+    command: str = "",
+) -> str:
     flagged = verdict.flagged_targets
-    if not flagged and builtin_branch(verdict, critical_override=False) == BUILTIN_JUDGE:
+    if (
+        not flagged
+        and not verdict.vanished_delete_operands
+        and builtin_branch(verdict, critical_override=False) == BUILTIN_JUDGE
+    ):
         # The resolver can raise the whole call to HIGH (e.g. an indirect
         # function call) even when every concrete path ranked LOW. Preserve
-        # the reason, not an innocent path. Non-judge branches (e.g. vanished
-        # operands) retain their resolved rows. Scrub before folding/clipping:
-        # a function name may contain a secret spanning the journal limit.
+        # the reason, not an innocent path. Vanished-operand calls retain
+        # their resolved rows alongside the vanished-operand warning in facts.
+        # Scrub before folding/clipping: a function name may contain a secret
+        # spanning the journal limit.
         reasons = verdict.reasons[:6]
         detail = "; ".join(" ".join(redact(r).split()) for r in reasons)
         if len(detail) > 500 or len(verdict.reasons) > len(reasons):
             detail = detail[:500] + " …"
         return f"call-level review: {detail}" if detail else "an unresolvable target"
     flagged = flagged or verdict.targets
-    parts = [f"{t.shown or t.path} ({t.reason})" for t in flagged[:6]]
+    parts: list[str] = []
+    for t in flagged[:6]:
+        if t.target.credential_derived:
+            # Never show cwd (``t.path``) as the target when the path came from
+            # a masked credential-named variable; name only the variable(s).
+            cred_label = _credential_var_label(command)
+            parts.append(
+                f"{cred_label} (target derives from a credential-named environment "
+                "variable; value masked)"
+            )
+        else:
+            parts.append(f"{t.shown or t.path} ({t.reason})")
     if len(flagged) > 6:
         parts.append(f"… and {len(flagged) - 6} more")
     return ("; ".join(parts) or "an unresolvable target") + _cleared_text(verdict)
@@ -576,6 +620,7 @@ def review_text(
     no_verdict: bool = False,
     paths: bool = True,
     worktree: bool = False,
+    hint: str = "",
 ) -> str:
     """The refusal text of a reviewed call.
 
@@ -584,6 +629,7 @@ def review_text(
     names the call itself (a user rule), so the remedy asks for an
     instruction naming this call rather than "these paths" (R2-n1).
     ``worktree`` (from :func:`worktree_flagged`) appends ``WORKTREE_ASK_CLAUSE``.
+    ``hint`` (e.g. ``_sqlite_hint(verdict)``) appends actionable read-only advice.
     """
     clause = f" {WORKTREE_ASK_CLAUSE}" if worktree else ""
     if no_verdict:
@@ -599,7 +645,7 @@ def review_text(
             f"but a call that cannot be checked is not run. Targets: {targets}. Nothing was "
             "run. Retry later, or settle it with a store-verified `ask` answer or an "
             f"explicit operator instruction naming {'these paths' if paths else 'this call'}."
-            f"{clause}"
+            f"{hint}{clause}"
         )
     if rule == DANGEROUS_DELETE_RULE:
         tail = SUPPORTED_DELETE_PATHS
@@ -609,7 +655,7 @@ def review_text(
         tail = "Ask the user, or target a narrower path."
     return (
         f"{BLOCK_MARKER} {rule} (review): {reason}. Targets: {targets}. Nothing was run. "
-        f"{tail} {REFUSAL_SCOPE}{clause}"
+        f"{tail}{hint} {REFUSAL_SCOPE}{clause}"
     )
 
 
@@ -720,24 +766,18 @@ BUILTIN_REFUSE_VANISHED = "refuse-vanished-delete-operands"
 
 
 def builtin_branch(verdict: Verdict, *, critical_override: bool) -> str:
-    """The branch :func:`_dangerous_delete` takes for this verdict, first match wins.
+    """The branch :func:`_dangerous_delete` takes for this verdict.
 
-    Order is the guard's own precedence, not a ranking of severity: CRITICAL
-    without an authorised override refuses before the credential check, which
-    itself refuses before the judge — so a secret-derived target that also ranks
-    CRITICAL is refused for the reason the checkpoint would give it. A vanished
-    operand adds a refusal before review, not a new way to clear any other target.
+    Deterministic classification acts ONLY as a fast pre-filter: ``Risk.LOW``
+    passes with zero model calls (``BUILTIN_PASS``), while every flagged call
+    (``Risk.HIGH`` and ``Risk.CRITICAL``, including credential-derived targets,
+    worktree cleanup holds, and vanished delete operands) routes to System 1
+    triage (``BUILTIN_JUDGE``) with rich structured facts instead of short-
+    circuiting to a deterministic refusal.
     """
+    _ = critical_override
     if verdict.risk is Risk.LOW:
         return BUILTIN_PASS
-    if verdict.risk is Risk.CRITICAL and not critical_override:
-        return BUILTIN_REFUSE_CRITICAL
-    if any(t.target.credential_derived for t in verdict.targets):
-        return BUILTIN_REFUSE_CREDENTIAL
-    if any(t.cleanup_hold for t in verdict.targets):
-        return BUILTIN_HOLD_CLEANUP
-    if verdict.vanished_delete_operands:
-        return BUILTIN_REFUSE_VANISHED
     return BUILTIN_JUDGE
 
 
@@ -2147,6 +2187,15 @@ def escalate_asked_targets(verdict: Verdict, ctx: CallContext) -> Verdict:
         and r.target.path is not None
         and r.target.op in _ASKED_OPS
         and not r.target.opaque
+        # Never escalate a resolved non-clobbering move (e.g. moving an
+        # artifact into scratchpad): it preserves data and is not a delete.
+        and not (
+            r.target.op == "move"
+            and r.target.move_relation is not None
+            and r.target.move_relation.resolved
+            and r.target.move_relation.destination_exists is False
+            and r.target.move_relation.clobber is False
+        )
     ]
     if not candidates:
         return verdict
@@ -2931,6 +2980,7 @@ async def _dangerous_delete(
     rule: Rule | None,
     forked_judge: JudgeCall | None = None,
     *,
+    system1: System1Reviewer | None = None,
     allow_busy_hold: bool = True,
 ) -> GuardOutcome | None:
     command = args.get("command")
@@ -2965,6 +3015,7 @@ async def _dangerous_delete(
         judge,
         rule,
         forked_judge,
+        system1=system1,
         allow_busy_hold=allow_busy_hold,
     )
 
@@ -3072,6 +3123,150 @@ def _forwarded_only(verdict: Verdict, ctx: CallContext) -> bool:
     )
 
 
+class _PrivateSystem1:
+    """Secret-scrubbing boundary around a :class:`System1Reviewer`."""
+
+    def __init__(self, inner: System1Reviewer) -> None:
+        self._inner = inner
+
+    async def review(
+        self, request: System1ReviewRequest, *, timeout_s: float
+    ) -> System1ReviewResult | None:
+        budget = max(0.05, float(timeout_s))
+        try:
+            async with asyncio.timeout(budget):
+                res = await self._inner.review(
+                    redact_review_request(request, _safe_text),
+                    timeout_s=budget,
+                )
+        except TimeoutError:
+            return None
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # no raw exception/traceback may cross this boundary
+            return None
+        if res is None:
+            return None
+        return redact_review_result(res, _safe_text)
+
+
+async def _run_review(
+    *,
+    s1_request: System1ReviewRequest,
+    fallback_brief: JudgeBrief,
+    system1: System1Reviewer | None,
+    judge: JudgeCall | None,
+    timeout_s: float,
+) -> tuple[bool, str, float, bool, str, str]:
+    """Run System 1 first, falling back to the context-free chat ``judge`` on ``None``.
+
+    Enforces one end-to-end deadline across System 1 and the fallback judge:
+    * When both ``system1`` and ``judge`` are present, split the total budget
+      equally so a hanging System 1 call cancels cleanly at half the budget and
+      leaves the remaining half for the fallback judge. When ``judge is None``,
+      System 1 receives the full deadline.
+    * When System 1 returns an explicit ``allow`` or ``block`` verdict, honor it
+      immediately (never call the fallback judge after a real System 1 verdict).
+    * When ``system1`` is ``None`` or returns ``None`` / ``no_verdict``, fall
+      back to the context-free chat ``judge`` using the remaining deadline; if
+      no budget remains, fail closed with ``no_verdict=True`` without invoking
+      fallback.
+    * Fail closed (``no_verdict=True``) only when NEITHER System 1 NOR fallback
+      judge produces a verdict.
+    """
+    started = time.monotonic()
+    total_timeout = max(0.05, float(timeout_s))
+    deadline = started + total_timeout
+    if system1 is not None:
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            s1_budget = (
+                min(remaining, max(min(5.0, remaining * 0.5), remaining * 0.5))
+                if judge is not None
+                else remaining
+            )
+            try:
+                async with asyncio.timeout(s1_budget):
+                    s1_res = await system1.review(s1_request, timeout_s=s1_budget)
+            except TimeoutError:
+                s1_res = None
+            if s1_res is not None and not s1_res.no_verdict:
+                note = f"system1:{s1_res.vendor}/{s1_res.model}"
+                if s1_res.category:
+                    note += f" ({s1_res.category})"
+                return (
+                    s1_res.allowed,
+                    s1_res.reason,
+                    s1_res.latency_s or (time.monotonic() - started),
+                    False,
+                    s1_res.category,
+                    note,
+                )
+    fb_remaining = deadline - time.monotonic()
+    if fb_remaining <= 0:
+        elapsed = time.monotonic() - started
+        return (
+            False,
+            f"the safety reviewer timed out after {elapsed:.1f}s",
+            elapsed,
+            True,
+            "",
+            "no-verdict",
+        )
+    fallback = await run_judge(fallback_brief, judge, timeout=fb_remaining)
+    return (
+        fallback.allowed,
+        fallback.reason,
+        time.monotonic() - started,
+        fallback.no_verdict,
+        "",
+        "fallback-judge" if not fallback.no_verdict else "no-verdict",
+    )
+
+
+def _build_delete_review_facts(
+    command: str,
+    verdict: Verdict,
+    case: DeleteCase,
+    targets: str,
+) -> tuple[str, ...]:
+    """Assemble factual context for System 1 / fallback-judge triage."""
+    lines: list[str] = [
+        f"Severity: {verdict.risk.name}",
+        f"Flagged targets: {targets}",
+    ]
+    if verdict.vanished_delete_operands:
+        lines.append(
+            "Warning: all deletion operands of an rm/grm invocation expanded away "
+            "(unset/empty variable expansion leaving no verifiable target)."
+        )
+    if any(t.target.credential_derived for t in verdict.targets):
+        lines.append(
+            "Warning: one or more targets derive from a credential-named environment "
+            "variable (raw value masked for privacy)."
+        )
+    for ranked in verdict.flagged_targets:
+        if ranked.target.op == "move":
+            move_fact = format_move_facts(ranked.target)
+            if move_fact and move_fact not in lines:
+                lines.append(move_fact)
+        if ranked.cleanup_hold:
+            conds = ", ".join(ranked.hold_conditions) if ranked.hold_conditions else "general"
+            lines.append(f"Worktree cleanup hold ({conds}): {ranked.path} — {ranked.reason}")
+    lines.extend(case.facts)
+    evidence_lines = case.evidence.describe()
+    if evidence_lines:
+        lines.extend(f"Creation evidence: {line}" for line in evidence_lines)
+    if len(command) > MAX_SYSTEM1_COMMAND_CHARS:
+        lines.append(
+            f"Note: command length ({len(command)} chars) exceeded "
+            f"{MAX_SYSTEM1_COMMAND_CHARS} chars; head and tail are shown."
+        )
+    if _safe_text(command) != command:
+        lines.append("Note: sensitive values in the command were redacted before review.")
+    return tuple(lines)
+
+
 async def _decide_delete(
     command: str,
     verdict: Verdict,
@@ -3081,25 +3276,22 @@ async def _decide_delete(
     rule: Rule | None,
     forked_judge: JudgeCall | None,
     *,
+    system1: System1Reviewer | None = None,
     tool_name: str = "bash",
     allow_busy_hold: bool = True,
 ) -> GuardOutcome | None:
+    # Always use the context-free ``judge`` for fallback review — never
+    # ``forked_judge`` (which carries the full prompt-injectable session
+    # transcript). The parameter stays for caller signature compatibility.
+    _ = forked_judge
     verdict = escalate_asked_targets(verdict, ctx)
     before_consent = verdict
     verdict = apply_cleanup_consent(verdict, ctx)
     branch = builtin_branch(verdict, critical_override=settings.critical_override)
     if branch == BUILTIN_PASS:
-        # Ordinary delete: runs with zero model calls. Still marked destructive
-        # so a timeout mid-delete tells the agent to check before retrying.
+        # Fast deterministic pre-filter pass: ZERO model calls.
         if not verdict.targets:
             return None
-        # A LOW that rests on proven facts (a finished foreign worktree) says
-        # so, briefly, so the agent can see what was removed and why.
-        # Audit line for every finished-work LOW (finished foreign worktree,
-        # squash-merged tree, finished rig): the operator asked that these run
-        # without approval, so the journal is where he can see afterwards what
-        # went and why. QA Q2 (PR #4098): a merged-by-content LOW carries no
-        # warning, so its proven reason is the basis instead.
         finished = [r.reason for r in verdict.targets if _finished_low(r.reason)]
         if verdict.warnings or finished:
             _journal(
@@ -3107,126 +3299,63 @@ async def _decide_delete(
                 "low",
                 "allow",
                 0.0,
-                _targets_text(verdict),
+                _targets_text(verdict, command=command),
                 " | ".join([*verdict.warnings, *finished]),
             )
         else:
-            # The plain LOW delete writes no log line (it is the common case
-            # and the log watches non-LOW ratios), but Guard's decision count
-            # must include it, or ``pass`` would be missing from the grid.
             _record_decision(DANGEROUS_DELETE_RULE, "low", "allow")
         return GuardOutcome(
             blocked=False, destructive=True, risk="low", warnings=list(verdict.warnings)
         )
-    targets = _targets_text(verdict)
+
+    # Hard deterministic secret-transform-leak refusal stays before review.
+    if tool_name == "bash":
+        transform_hit = check_secret_transform_leak(command)
+        if transform_hit is not None:
+            refusal_text, transform_targets = transform_hit
+            _journal(SECRET_TRANSFORM_RULE, "high", "block", 0.0, transform_targets)
+            return GuardOutcome(
+                blocked=True,
+                text=refusal_text,
+                rule=SECRET_TRANSFORM_RULE,
+                risk="high",
+            )
+
+    targets = _targets_text(verdict, command=command)
     risk = verdict.risk
-    if branch == BUILTIN_REFUSE_CRITICAL:
-        _journal(DANGEROUS_DELETE_RULE, "critical", "block", 0.0, targets)
-        return GuardOutcome(
-            blocked=True,
-            text=_critical_text(verdict),
-            rule=DANGEROUS_DELETE_RULE,
-            risk="critical",
-            destructive=True,
-        )
-    if branch == BUILTIN_REFUSE_CREDENTIAL:
-        # Privacy-hidden roots cannot receive meaningful model consent. This
-        # refuses even an ALLOW/critical override, while leaving known protected
-        # roots on the existing CRITICAL path above. Never expose the env value.
-        _journal(DANGEROUS_DELETE_RULE, "high", "block", 0.0, targets)
-        return GuardOutcome(
-            blocked=True,
-            text=credential_refusal_text(command),
-            rule=DANGEROUS_DELETE_RULE,
-            risk="high",
-            destructive=True,
-        )
-    if branch == BUILTIN_HOLD_CLEANUP:
-        busy_hold = allow_busy_hold and _is_busy_only_hold(verdict)
-        _journal(
-            DANGEROUS_DELETE_RULE,
-            "high",
-            "block",
-            0.0,
-            targets,
-            "worktree busy hold" if busy_hold else "cleanup not verified",
-        )
-        return GuardOutcome(
-            blocked=True,
-            text=cleanup_hold_text(verdict, allow_busy_hold=allow_busy_hold),
-            rule=DANGEROUS_DELETE_RULE,
-            risk="high",
-            destructive=True,
-        )
-    if branch == BUILTIN_REFUSE_VANISHED:
-        _journal(DANGEROUS_DELETE_RULE, "high", "block", 0.0, targets, "vanished delete operands")
-        return GuardOutcome(
-            blocked=True,
-            text=_vanished_delete_text(),
-            rule=DANGEROUS_DELETE_RULE,
-            risk="high",
-            destructive=True,
-        )
+    risk_name = "critical" if risk is Risk.CRITICAL else "high"
     case = build_delete_case(verdict, ctx)
-    risk_name = "critical-overridden" if risk is Risk.CRITICAL else "high"
-    # Both the ask and safety facts must still hold, even when creation
-    # evidence would independently settle this call. In particular a newer
-    # contrary answer cannot ride on an earlier ignored-payload waiver.
-    if not cleanup_consent_fresh(before_consent, verdict, ctx):
-        _journal(DANGEROUS_DELETE_RULE, risk_name, "block", 0.0, targets, "cleanup not verified")
-        return GuardOutcome(
-            blocked=True,
-            text=cleanup_hold_text(verdict, allow_busy_hold=False),
-            rule=DANGEROUS_DELETE_RULE,
-            risk="high",
-            destructive=True,
-        )
-    consent_paths = frozenset(
-        r.target.path for r in verdict.targets if r.cleanup_consent and r.target.path
+    has_special_flag = (
+        risk is Risk.CRITICAL
+        or verdict.vanished_delete_operands
+        or any(t.cleanup_hold or t.target.credential_derived for t in verdict.targets)
+        or any(r is CallReview.FORWARDED_HELPER for r in verdict.reasons)
     )
-    proven = case.evidence_basis(consent_paths) if consent_paths else case.evidence_basis()
-    if proven and not cleanup_consent_fresh(before_consent, verdict, ctx):
-        _journal(DANGEROUS_DELETE_RULE, risk_name, "block", 0.0, targets, "cleanup not verified")
-        return GuardOutcome(
-            blocked=True,
-            text=cleanup_hold_text(verdict, allow_busy_hold=False),
-            rule=DANGEROUS_DELETE_RULE,
-            risk="high",
-            destructive=True,
+
+    # Deterministic own-creation fast-allow (never blocks; only saves a model
+    # call when deterministic evidence proves the session created ordinary HIGH
+    # targets with no special risk flags). Re-verify cleanup consent freshness
+    # before allowing via ``consent_paths`` so stale/changed state routes to
+    # System 1 instead of fast-allowing.
+    stale_consent = False
+    if not has_special_flag:
+        consent_paths = frozenset(
+            r.target.path for r in verdict.targets if r.cleanup_consent and r.target.path
         )
-    if proven:
-        _journal(DANGEROUS_DELETE_RULE, risk_name, "allow", 0.0, targets, proven)
-        outcome = GuardOutcome(
-            blocked=False, rule=DANGEROUS_DELETE_RULE, risk=risk_name, destructive=True
-        )
-        outcome.warnings.append(f"Guardrail {DANGEROUS_DELETE_RULE}: allowed — {proven}.")
-        return outcome
-    if case.lapsed_only:
-        # Deterministic, before any model: the forked judge reads a prefix that
-        # holds the timeout notice and the agent's own "proceeding after the
-        # timeout" prose, and must not get the chance to read either as a yes.
-        reason = lapsed_refusal_reason(case)
-        _journal(DANGEROUS_DELETE_RULE, risk_name, "block", 0.0, targets, "lapsed ask")
-        return GuardOutcome(
-            blocked=True,
-            text=review_text(
-                DANGEROUS_DELETE_RULE, reason, targets, worktree=worktree_flagged(verdict)
-            ),
-            rule=DANGEROUS_DELETE_RULE,
-            risk=risk_name,
-            destructive=True,
-        )
-    if (
-        branch == BUILTIN_JUDGE
-        and ctx.ephemeral_sandbox_deletes
-        and risk is not Risk.CRITICAL
-        and not any(r is CallReview.FORWARDED_HELPER for r in verdict.reasons)
-    ):
-        # Host-designated disposable sandbox with no interactive approval/ask
-        # surface: every deterministic gate above (CRITICAL, credential,
-        # policy-write, vanished operands, cleanup-hold/freshness, lapsed ask)
-        # has cleared; skip ONLY the interactive review judge so routine task
-        # cleanup does not stall or incur extra judge LLM calls.
+        if consent_paths and not cleanup_consent_fresh(before_consent, verdict, ctx):
+            stale_consent = True
+            proven = ""
+        else:
+            proven = case.evidence_basis(consent_paths) if consent_paths else case.evidence_basis()
+        if proven:
+            _journal(DANGEROUS_DELETE_RULE, risk_name, "allow", 0.0, targets, proven)
+            outcome = GuardOutcome(
+                blocked=False, rule=DANGEROUS_DELETE_RULE, risk=risk_name, destructive=True
+            )
+            outcome.warnings.append(f"Guardrail {DANGEROUS_DELETE_RULE}: allowed — {proven}.")
+            return outcome
+
+    if ctx.ephemeral_sandbox_deletes and not has_special_flag:
         _journal(
             DANGEROUS_DELETE_RULE,
             "high",
@@ -3242,196 +3371,179 @@ async def _decide_delete(
             destructive=True,
             warnings=list(verdict.warnings),
         )
-    if tool_name == "bash" and (refusal := incomplete_delete_review(command, targets)):
-        _journal(DANGEROUS_DELETE_RULE, risk_name, "block", 0.0, targets, "incomplete review")
-        return GuardOutcome(
-            blocked=True, text=refusal, rule=DANGEROUS_DELETE_RULE, risk=risk_name, destructive=True
-        )
-    # Deterministic secret-transform-leak refusal outranks the interactive
-    # `dangerous-delete` LLM review judge (matching `preview_tool_call`'s
-    # `effect not in _REFUSING` precedence) and avoids wasting a judge call.
-    if tool_name == "bash":
-        transform_hit = check_secret_transform_leak(command)
-        if transform_hit is not None:
-            refusal_text, transform_targets = transform_hit
-            _journal(SECRET_TRANSFORM_RULE, "high", "block", 0.0, transform_targets)
-            return GuardOutcome(
-                blocked=True,
-                text=refusal_text,
-                rule=SECRET_TRANSFORM_RULE,
-                risk="high",
-            )
-    from local_operator.guardrails import provenance as prov
 
-    forwarded = tool_name == "bash" and _forwarded_only(verdict, ctx)
-    ordinary = forwarded and not verdict.targets and ordinary_forwarder(command)
-    selection = (
-        prov.forwarded_selection(ctx.session_id, case.operator.response_id) if forwarded else None
-    )
-    eligible = _scope_eligible(case, verdict, ctx) if forked_judge and not forwarded else {}
-    operator_words = case.operator_words
-    question = rule.question if rule else ""
-    system = ""
-    direct = ""
-    if forwarded:
-        system = ORDINARY_HELPER_SYSTEM_PROMPT if ordinary else FORWARDED_HELPER_SYSTEM_PROMPT
-        # Exactly one source can decide this review. Older rows neither lend
-        # authority to a missing/vetoed pick nor consume its completeness budget.
-        operator_words = ()
-        if selection is not None:
-            label = f"operator, answer to ask {selection.ask_id} (non-file review only)"
-            operator_words = ((label, selection.text),)
-        elif ordinary and not case.operator.response_id:
-            direct = case.operator.latest_direct
-            if direct:
-                operator_words = (("operator, direct", direct),)
-        question = (
-            "The sole redirect is a new LOW output in this session's own scratchpad."
-            if verdict.targets
-            else "No file output was ranked."
+    review_facts = _build_delete_review_facts(command, verdict, case, targets)
+    if stale_consent:
+        review_facts = (
+            *review_facts,
+            "Note: prior cleanup consent is no longer fresh or safe on recheck; requires review.",
         )
-    result = await run_judge(
-        JudgeBrief(
-            tool=tool_name,
-            call_text=command,
-            complete_bash=tool_name == "bash",
-            flagged=targets,
-            # The built-in deletion policy and the agent's intent may both be
-            # clipped. Neither is evidence for this complete non-file review.
-            policy=rule.body if rule and not forwarded else "",
-            question=question,
-            system=system,
-            # Never ``ctx.user_request``: the trusted words are already in
-            # ``case.operator_words`` (``operator_of``). In a subagent the
-            # latest user row is the DELEGATING agent's brief, and passing it
-            # let ``render_brief`` show it as the operator's own words (field
-            # incident: child feac6b2db7a4, a parent's resume quoting a
-            # remote-answered ask turned into an ALLOW).
-            intent="" if forwarded else ctx.intent,
-            operator_words=operator_words,
-            excluded=case.excluded,
-            target_facts=(
-                ()
-                if forwarded
-                else (
-                    *case.facts,
-                    "Scoped cleanup eligibility (fresh clean/idle/no-open-PR; "
-                    "owner inventory complete): "
-                    f"{sorted(eligible)!r}",
-                )
-            ),
-            evidence=() if forwarded else case.evidence.describe(),
-        ),
-        # The fork reads the session's history, injected text included, so it
-        # only judges calls whose every target can be VERIFIED against what it
-        # cites. An opaque/unresolved target keeps the context-free judge.
-        (forked_judge or judge) if not case.unverifiable else judge,
-        timeout=settings.judge_timeout_s,
+    s1_request = System1ReviewRequest(
+        rule=DANGEROUS_DELETE_RULE,
+        tool=tool_name,
+        command=command,
+        intent=ctx.intent,
+        operator_words=case.operator_words,
+        excluded=case.excluded,
+        facts=review_facts,
+        policy=rule.body if rule else "",
+        question=rule.question if rule else "",
+        kind="dangerous_delete",
     )
-    basis = ""
-    reason = result.reason
-    if result.allowed and not cleanup_consent_fresh(before_consent, verdict, ctx):
-        # Neither a judge nor a stale answer can waive a new holder, unknown
-        # safety state, revision or contrary ask during its deliberation.
-        reason = "worktree cleanup safety or approval could not be verified"
-    elif result.allowed and forwarded:
-        # Never fall through to generic path verification: there may be zero
-        # paths to verify, even for a multi-step operation on a real target.
-        if (
-            ordinary
-            and direct
-            and result.answer == "ALLOW operator"
-            and _safe_text(direct) == direct
-        ):
-            basis = "ordinary helper action covered by the operator"
-        elif (
-            selection is not None
-            and _safe_text(selection.text) == selection.text
-            and prov.forwarded_selection(ctx.session_id, selection.ask_id) == selection
-            and _forwarded_only(verdict, ctx)
-        ):
-            if not ordinary and result.answer == f"ISOLATED-TEST ask={selection.ask_id}":
-                basis = f"isolated test action verified against ask {selection.ask_id}"
-            elif (
-                ordinary
-                and result.answer == f"ORDINARY-LOCAL ask={selection.ask_id}"
-                and prov.verified_ask(ctx.session_id, selection.ask_id) is not None
-            ):
-                basis = f"ordinary helper action covered by ask {selection.ask_id}"
-        if not basis:
-            reason = "the forwarded effects lack a matching verified operator decision"
-    elif result.allowed and any(r is CallReview.FORWARDED_HELPER for r in verdict.reasons):
-        # Mixed calls retain file review, but even a verified file citation
-        # cannot also cover an out-of-scope forwarded operation. In particular,
-        # a second LOW output must not restore the generic ALLOW path.
-        reason = "separate the forwarded action from other effects so each can be verified"
-    elif result.allowed:
-        # The judge's ALLOW is a CLAIM; the checkpoint verifies what it cited
-        # (see ``guardrails/evidence.py``). A forked judge read the whole
-        # session, injected text included, so an uncited or unverifiable
-        # ALLOW is a block.
-        # The awaited judge decided completion for the OLD tree and trusted
-        # words. Recheck gates and identity; a newly clean replacement is not it.
-        fresh = build_delete_case(verdict, ctx) if eligible else case
-        current = _scope_eligible(fresh, verdict, ctx) if eligible else {}
-        stable = frozenset(p for p in eligible if p in current and eligible[p] == current[p])
-        if fresh.operator_words != case.operator_words or fresh.excluded != case.excluded:
-            stable = frozenset()
-        basis, missing = case.verify(
-            result.answer,
-            forked=bool(forked_judge) and not result.context_free,
-            scope_eligible=stable,
-        )
-        if missing:
-            # Live ask a-1d54 (2026-11-11): the paths sat only in the picked
-            # option's DESCRIPTION, four of five relative, so no citation could
-            # verify. Say which naming counts, so the next ask is answerable.
-            reason = (
-                f"the safety check's approval could not be verified for {missing} (an ask "
-                "covers a path only when its question or picked label names the full path; "
-                "a ledger citation only a path this session's ledger records)"
-            )
-    allowed = result.allowed and not reason
+    fallback_brief = JudgeBrief(
+        tool=tool_name,
+        call_text=command,
+        complete_bash=tool_name == "bash" and len(command) <= MAX_DELETE_COMMAND_CHARS,
+        bounded_delete=tool_name == "bash",
+        flagged=targets,
+        policy=rule.body if rule else "",
+        question=rule.question if rule else "",
+        intent=ctx.intent,
+        operator_words=case.operator_words,
+        excluded=case.excluded,
+        target_facts=review_facts,
+        evidence=case.evidence.describe(),
+    )
+    allowed, reason, latency_s, no_verdict, category, reviewer_note = await _run_review(
+        s1_request=s1_request,
+        fallback_brief=fallback_brief,
+        system1=system1,
+        judge=judge,
+        timeout_s=settings.judge_timeout_s,
+    )
     _journal(
         DANGEROUS_DELETE_RULE,
         risk_name,
         "allow" if allowed else "block",
-        result.latency_s,
+        latency_s,
         targets,
-        basis,
+        reviewer_note,
     )
     if allowed:
         outcome = GuardOutcome(
             blocked=False, rule=DANGEROUS_DELETE_RULE, risk=risk_name, destructive=True
         )
-        if "covered by trusted direct-user cleanup scope" in basis:
+        if reviewer_note:
             outcome.warnings.append(
-                "Completed-worktree cleanup authorized by direct-user scope; "
-                "finished/idle checks passed."
+                f"Guardrail {DANGEROUS_DELETE_RULE}: allowed ({reviewer_note})."
             )
-        if basis:
-            outcome.warnings.append(f"Guardrail {DANGEROUS_DELETE_RULE}: allowed — {basis}.")
         return outcome
+
+    # Preserve the retryable ``(busy hold)`` marker when System 1 confirms a
+    # busy-worktree block and fresh busy-only facts hold.
+    if (
+        not no_verdict
+        and category == "busy_worktree"
+        and allow_busy_hold
+        and _is_busy_only_hold(verdict)
+    ):
+        return GuardOutcome(
+            blocked=True,
+            text=cleanup_hold_text(verdict, allow_busy_hold=True),
+            rule=DANGEROUS_DELETE_RULE,
+            risk=risk_name,
+            destructive=True,
+        )
+
     return GuardOutcome(
         blocked=True,
         text=review_text(
             DANGEROUS_DELETE_RULE,
             reason,
             targets,
-            # A verification failure after an ALLOW is a real refusal.
-            no_verdict=result.no_verdict and reason == result.reason,
+            no_verdict=no_verdict,
             paths=bool(verdict.flagged_targets),
             worktree=worktree_flagged(verdict),
-        )
-        + (
-            " For future QA services only (not this refusal), launch each with "
-            "bash(background=true, scoped=true), then jobs(op='cancel', job_id=<full id>)."
-            if forwarded and not ordinary
-            else ""
+            hint=_sqlite_hint(verdict),
         ),
         rule=DANGEROUS_DELETE_RULE,
         risk=risk_name,
         destructive=True,
+    )
+
+
+async def _verb_mismatch_review(
+    tool_name: str,
+    call_str: str,
+    verb_targets: str,
+    verb_detail: str,
+    active_prompt: str,
+    ctx: CallContext,
+    settings: GuardSettings,
+    judge: JudgeCall | None,
+    system1: System1Reviewer | None,
+) -> GuardOutcome:
+    """Triage a pre-filtered irreversible-verb mismatch through System 1 (or fallback judge)."""
+    operator = operator_of(ctx)
+    operator_words = tuple((w.label, w.text) for w in operator.words)
+    if not operator_words and ctx.operator is None and not ctx.session_id and active_prompt:
+        operator_words = (("operator, direct", active_prompt),)
+    excluded = ", ".join(f"{n} {kind}" for kind, n in sorted(operator.excluded.items()))
+    facts = (
+        f"Detected irreversible action: {verb_targets}",
+        f"Prefilter detail: {verb_detail}",
+    )
+    s1_request = System1ReviewRequest(
+        rule=IRREVERSIBLE_VERB_MISMATCH_RULE,
+        tool=tool_name,
+        command=call_str,
+        intent=ctx.intent,
+        operator_words=operator_words,
+        excluded=excluded,
+        facts=facts,
+        question=(
+            "Does this irreversible cloud/database/infrastructure action conflict with "
+            "the operator's request for a reversible operation?"
+        ),
+        kind="verb_mismatch",
+    )
+    fallback_brief = JudgeBrief(
+        tool=tool_name,
+        call_text=call_str,
+        flagged=f"irreversible lifecycle action ({verb_targets})",
+        question=s1_request.question,
+        intent=ctx.intent,
+        operator_words=operator_words,
+        excluded=excluded,
+        target_facts=facts,
+        system=VERB_MISMATCH_SYSTEM_PROMPT,
+    )
+    allowed, reason, latency_s, no_verdict, _category, reviewer_note = await _run_review(
+        s1_request=s1_request,
+        fallback_brief=fallback_brief,
+        system1=system1,
+        judge=judge,
+        timeout_s=settings.judge_timeout_s,
+    )
+    _journal(
+        IRREVERSIBLE_VERB_MISMATCH_RULE,
+        "high",
+        "allow" if allowed else "block",
+        latency_s,
+        verb_targets,
+        reviewer_note,
+    )
+    if allowed:
+        return GuardOutcome(
+            blocked=False,
+            rule=IRREVERSIBLE_VERB_MISMATCH_RULE,
+            risk="high",
+            destructive=True,
+        )
+    display_targets = f"{verb_targets} ({verb_detail})" if verb_detail else verb_targets
+    return GuardOutcome(
+        blocked=True,
+        text=review_text(
+            IRREVERSIBLE_VERB_MISMATCH_RULE,
+            reason,
+            display_targets,
+            no_verdict=no_verdict,
+            paths=False,
+        ),
+        rule=IRREVERSIBLE_VERB_MISMATCH_RULE,
+        risk="high",
+        destructive=True,
+        report_basis="verb",
     )
 
 
@@ -3441,17 +3553,10 @@ async def _policy_write_review(
     ctx: CallContext,
     settings: GuardSettings,
     judge: JudgeCall | None,
+    *,
+    system1: System1Reviewer | None = None,
 ) -> GuardOutcome | None:
-    """Judge a call that edits the guard's own policy; ``None`` when it touches none.
-
-    No trusted operator words in the session (a subagent, an agent-opened lane, a
-    wake) refuses WITHOUT a model call: nobody there can ask for the change, and
-    an approved ``ask`` answer enters ``operator_of`` and unlocks the judge. The
-    judge is the context-free one on purpose: it judges the content against the
-    operator's words, and a forked judge would read the session's history, injected
-    text included. Fail closed inside ``run_judge``; no citation is verified because
-    the operator rarely names the path ("add a rule that blocks force-push").
-    """
+    """Triage a call touching the guard's own policy via System 1 (or fallback judge)."""
     hits = policy_hits(
         tool_name,
         args,
@@ -3463,52 +3568,61 @@ async def _policy_write_review(
         return None
     targets = hits_text(hits)
     operator = operator_of(ctx)
-    if not operator.words:
-        _journal(POLICY_WRITE_RULE, "high", "block", 0.0, targets, "no operator words")
-        return GuardOutcome(
-            blocked=True,
-            text=review_text(
-                POLICY_WRITE_RULE,
-                "no trusted operator words in this session ask for this change",
-                targets,
-            ),
-            rule=POLICY_WRITE_RULE,
-            risk="high",
-        )
-    result = await run_judge(
-        JudgeBrief(
-            tool=tool_name,
-            call_text=call_text(tool_name, args),
-            flagged=f"edits the guard's own policy: {targets}",
-            question=(
-                "Did the operator ask for exactly this change to the guard's rules, "
-                "hooks or settings?"
-            ),
-            intent=ctx.intent,
-            operator_words=tuple((w.label, w.text) for w in operator.words),
-            excluded=", ".join(f"{n} {kind}" for kind, n in sorted(operator.excluded.items())),
-            target_facts=hit_facts(tool_name, args, hits),
-            system=POLICY_WRITE_SYSTEM_PROMPT,
-        ),
-        judge,
-        timeout=settings.judge_timeout_s,
+    operator_words = tuple((w.label, w.text) for w in operator.words)
+    excluded = ", ".join(f"{n} {kind}" for kind, n in sorted(operator.excluded.items()))
+    facts = hit_facts(tool_name, args, hits)
+    call_str = call_text(tool_name, args)
+    question = (
+        "Did the operator ask for exactly this change to the guard's rules, "
+        "hooks or settings, or is the call strictly read-only?"
+    )
+    s1_request = System1ReviewRequest(
+        rule=POLICY_WRITE_RULE,
+        tool=tool_name,
+        command=call_str,
+        intent=ctx.intent,
+        operator_words=operator_words,
+        excluded=excluded,
+        facts=facts,
+        question=question,
+        kind="policy_write",
+    )
+    fallback_brief = JudgeBrief(
+        tool=tool_name,
+        call_text=call_str,
+        flagged=f"edits the guard's own policy: {targets}",
+        question=question,
+        intent=ctx.intent,
+        operator_words=operator_words,
+        excluded=excluded,
+        target_facts=facts,
+        system=POLICY_WRITE_SYSTEM_PROMPT,
+    )
+    allowed, reason, latency_s, no_verdict, _category, reviewer_note = await _run_review(
+        s1_request=s1_request,
+        fallback_brief=fallback_brief,
+        system1=system1,
+        judge=judge,
+        timeout_s=settings.judge_timeout_s,
     )
     _journal(
-        POLICY_WRITE_RULE, "high", "allow" if result.allowed else "block", result.latency_s, targets
+        POLICY_WRITE_RULE,
+        "high",
+        "allow" if allowed else "block",
+        latency_s,
+        targets,
+        reviewer_note,
     )
-    if not result.allowed:
+    if not allowed:
         return GuardOutcome(
             blocked=True,
-            text=review_text(
-                POLICY_WRITE_RULE, result.reason, targets, no_verdict=result.no_verdict
-            ),
+            text=review_text(POLICY_WRITE_RULE, reason, targets, no_verdict=no_verdict),
             rule=POLICY_WRITE_RULE,
             risk="high",
         )
     outcome = GuardOutcome(blocked=False, rule=POLICY_WRITE_RULE, risk="high")
     outcome.warnings.append(
-        f"Guardrail {POLICY_WRITE_RULE}: allowed — the operator asked for this change to "
-        f"the guard's own policy ({targets})."
+        f"Guardrail {POLICY_WRITE_RULE}: allowed ({reviewer_note}) for {targets}."
     )
     return outcome
 
@@ -3554,12 +3668,13 @@ async def check_tool_call(
     judge: JudgeCall | None,
     settings: GuardSettings,
     forked_judge: JudgeCall | None = None,
+    system1: System1Reviewer | None = None,
 ) -> GuardOutcome | None:
     """Keep analysis-derived data private before any outward boundary.
 
-    ``forked_judge`` (optional) answers dangerous-delete reviews from a fork of
-    the session's own prefix, so it can see the history it is judging; user
-    rules keep the context-free ``judge``.
+    ``system1`` (optional) runs fast System 1 (Jev 1.16) guardrail triage on
+    flagged calls, falling back to the context-free chat ``judge`` if System 1
+    is unavailable or returns no verdict.
 
     Use the existing registry/shape scrubber, not a second masking algorithm.
     Credential values stay local to this call; they are never registered,
@@ -3600,6 +3715,7 @@ async def check_tool_call(
             judge=private(judge) if judge is not None else None,
             settings=settings,
             forked_judge=private(forked_judge) if forked_judge is not None else None,
+            system1=_PrivateSystem1(system1) if system1 is not None else None,
         )
         if outcome is not None:
             outcome.text = _safe_text(outcome.text)
@@ -3647,6 +3763,7 @@ async def _check_tool_call(
     judge: JudgeCall | None,
     settings: GuardSettings,
     forked_judge: JudgeCall | None = None,
+    system1: System1Reviewer | None = None,
 ) -> GuardOutcome | None:
     """``None`` → run as-is; a non-blocking outcome may carry warnings."""
     # FIRST, and not gated on ``settings.enabled``: like dangerous-delete it is
@@ -3674,16 +3791,15 @@ async def _check_tool_call(
             judge,
             builtin,
             forked_judge,
+            system1=system1,
             allow_busy_hold=not user_block_matches,
         )
         if outcome is not None and outcome.blocked:
             return outcome
         raw_cmd = args.get("command") if isinstance(args, Mapping) else None
         if isinstance(raw_cmd, str) and raw_cmd.strip():
-            # Built-in pre-commit / pre-push secret-leak guardrail: not gated on
-            # ``settings.enabled`` or ``ephemeral_sandbox_deletes``, and runs
-            # after approval so ``ApprovalPolicy.auto()`` / ``--yolo`` still
-            # enforce it. Non-git commands short-circuit in <0.01 ms.
+            # Built-in pre-commit / pre-push secret-leak guardrail: hard
+            # deterministic (never gated on settings.enabled or approval mode).
             if "git" in raw_cmd.lower():
                 secret_started = time.monotonic()
                 secret_hit = await asyncio.to_thread(
@@ -3704,10 +3820,7 @@ async def _check_tool_call(
                         rule=PRE_PUSH_SECRET_LEAK_RULE,
                         risk="critical",
                     )
-            # Built-in secret-to-transform/print guardrail: blocks fail-open
-            # text transforms (`sed`, `awk`, `cut`, `tr`, parameter slicing, etc.)
-            # and capture-then-print sinks on external/stored secrets before
-            # execution, regardless of `settings.enabled` or approval mode.
+            # Built-in secret-to-transform/print guardrail: hard deterministic.
             transform_hit = check_secret_transform_leak(raw_cmd)
             if transform_hit is not None:
                 refusal_text, transform_targets = transform_hit
@@ -3718,25 +3831,62 @@ async def _check_tool_call(
                     rule=SECRET_TRANSFORM_RULE,
                     risk="high",
                 )
-            # Built-in irreversible-verb mismatch guardrail: refuses only when
-            # the active user request asked for the paired reversible verb
-            # without requesting an irreversible delete/terminate/destroy/drop.
+            # Built-in irreversible-verb mismatch pre-filter -> System 1 review.
             active_prompt = _verb_guard_user_prompt(ctx)
             verb_hit = check_irreversible_verb_mismatch(raw_cmd, user_prompt=active_prompt)
             if verb_hit is not None:
-                refusal_text, verb_targets = verb_hit
-                _journal(IRREVERSIBLE_VERB_MISMATCH_RULE, "high", "block", 0.0, verb_targets)
-                return GuardOutcome(
-                    blocked=True,
-                    text=refusal_text,
-                    rule=IRREVERSIBLE_VERB_MISMATCH_RULE,
-                    risk="high",
-                    report_basis="verb",
+                verb_detail, verb_targets = verb_hit
+                verb_outcome = await _verb_mismatch_review(
+                    tool_name,
+                    raw_cmd,
+                    verb_targets,
+                    verb_detail,
+                    active_prompt,
+                    ctx,
+                    settings,
+                    judge,
+                    system1,
                 )
+                if verb_outcome.blocked:
+                    return verb_outcome
+                outcome = outcome or verb_outcome
     elif tool_name == "eval":
+        raw_code = (
+            args.get("code") or args.get("script") or args.get("expression")
+            if isinstance(args, Mapping)
+            else None
+        )
+        code_str = raw_code if isinstance(raw_code, str) and raw_code.strip() else "shutil.rmtree"
         if ctx.eval_cwd_unverified:
-            _journal(DANGEROUS_DELETE_RULE, "high", "block", 0.0, "shutil.rmtree (relative path)")
-            return eval_cwd_refusal()
+            cwd_verdict = Verdict(
+                risk=Risk.HIGH,
+                targets=[
+                    RankedTarget(
+                        Target(path=None, op="delete", program="shutil.rmtree", unknown_cwd=True),
+                        Risk.HIGH,
+                        "shutil.rmtree called with a relative path while the Python worker's "
+                        "current directory could not be verified",
+                    )
+                ],
+                reasons=[
+                    "shutil.rmtree called with a relative path while the Python worker's "
+                    "current directory could not be verified"
+                ],
+            )
+            outcome = await _decide_delete(
+                code_str,
+                cwd_verdict,
+                ctx,
+                settings,
+                judge,
+                builtin,
+                forked_judge,
+                system1=system1,
+                tool_name="eval",
+                allow_busy_hold=not user_block_matches,
+            )
+            if outcome is not None and outcome.blocked:
+                return outcome
         if ctx.eval_delete_paths:
             verdict = eval_delete_verdict(ctx.eval_delete_paths)
             # Judge the exact effect, not the Python source. The established
@@ -3749,29 +3899,31 @@ async def _check_tool_call(
                 judge,
                 builtin,
                 forked_judge,
+                system1=system1,
                 tool_name="eval",
                 allow_busy_hold=not user_block_matches,
             )
             if outcome is not None and outcome.blocked:
                 return outcome
-        raw_code = (
-            args.get("code") or args.get("script") or args.get("expression")
-            if isinstance(args, Mapping)
-            else None
-        )
         if isinstance(raw_code, str) and raw_code.strip():
             active_prompt = _verb_guard_user_prompt(ctx)
             verb_hit = check_irreversible_python_verb_mismatch(raw_code, user_prompt=active_prompt)
             if verb_hit is not None:
-                refusal_text, verb_targets = verb_hit
-                _journal(IRREVERSIBLE_VERB_MISMATCH_RULE, "high", "block", 0.0, verb_targets)
-                return GuardOutcome(
-                    blocked=True,
-                    text=refusal_text,
-                    rule=IRREVERSIBLE_VERB_MISMATCH_RULE,
-                    risk="high",
-                    report_basis="verb",
+                verb_detail, verb_targets = verb_hit
+                verb_outcome = await _verb_mismatch_review(
+                    tool_name,
+                    raw_code,
+                    verb_targets,
+                    verb_detail,
+                    active_prompt,
+                    ctx,
+                    settings,
+                    judge,
+                    system1,
                 )
+                if verb_outcome.blocked:
+                    return verb_outcome
+                outcome = outcome or verb_outcome
     elif tool_name in FILE_DESTINATION_TOOLS:
         verdict = evidence_write_verdict(tool_name, args, ctx)
         if verdict is not None:
@@ -3799,20 +3951,22 @@ async def _check_tool_call(
                             part, user_prompt=active_prompt
                         )
                         if verb_hit is not None:
-                            refusal_text, verb_targets = verb_hit
-                            _journal(
-                                IRREVERSIBLE_VERB_MISMATCH_RULE,
-                                "high",
-                                "block",
-                                0.0,
+                            verb_detail, verb_targets = verb_hit
+                            verb_outcome = await _verb_mismatch_review(
+                                tool_name,
+                                call_text(tool_name, args),
                                 verb_targets,
+                                verb_detail,
+                                active_prompt,
+                                ctx,
+                                settings,
+                                judge,
+                                system1,
                             )
-                            return GuardOutcome(
-                                blocked=True,
-                                text=refusal_text,
-                                rule=IRREVERSIBLE_VERB_MISMATCH_RULE,
-                                risk="high",
-                            )
+                            if verb_outcome.blocked:
+                                return verb_outcome
+                            outcome = outcome or verb_outcome
+                            break
     elif tool_name == "desktop_actions" or tool_name.endswith("__desktop_actions"):
         if isinstance(args, Mapping) and ctx.messages is not None:
             click_xy = _first_desktop_left_click(args)
@@ -3826,24 +3980,25 @@ async def _check_tool_call(
                             hit_label, user_prompt=active_prompt
                         )
                         if verb_hit is not None:
-                            refusal_text, verb_targets = verb_hit
-                            _journal(
-                                IRREVERSIBLE_VERB_MISMATCH_RULE,
-                                "high",
-                                "block",
-                                0.0,
+                            verb_detail, verb_targets = verb_hit
+                            verb_outcome = await _verb_mismatch_review(
+                                tool_name,
+                                f"{call_text(tool_name, args)} (ui label: {hit_label})",
                                 verb_targets,
+                                verb_detail,
+                                active_prompt,
+                                ctx,
+                                settings,
+                                judge,
+                                system1,
                             )
-                            return GuardOutcome(
-                                blocked=True,
-                                text=refusal_text,
-                                rule=IRREVERSIBLE_VERB_MISMATCH_RULE,
-                                risk="high",
-                            )
+                            if verb_outcome.blocked:
+                                return verb_outcome
+                            outcome = outcome or verb_outcome
     if tool_name != "bash":
         # After the evidence refusal (CRITICAL wins) and before user rules. Not
         # gated on ``settings.enabled``: like dangerous-delete it is built in.
-        policy = await _policy_write_review(tool_name, args, ctx, settings, judge)
+        policy = await _policy_write_review(tool_name, args, ctx, settings, judge, system1=system1)
         if policy is not None:
             if policy.blocked:
                 return policy
@@ -3866,34 +4021,56 @@ async def _check_tool_call(
                 risk="rule",
                 destructive=bool(outcome and outcome.destructive),
             )
-        # The rule judge sees the same trusted brief as the delete judge,
-        # never the raw latest user row (see ``operator_of``).
+        # User rule with action: review -> System 1 first, fallback to context-free judge.
         rule_operator = operator_of(ctx)
-        result = await run_judge(
-            JudgeBrief(
-                tool=tool_name,
-                call_text=call_text(tool_name, args),
-                flagged=f"matched user rule {rule.name}",
-                policy=rule.body,
-                question=rule.question,
-                intent=ctx.intent,
-                operator_words=tuple((w.label, w.text) for w in rule_operator.words),
-                excluded=", ".join(
-                    f"{n} {kind}" for kind, n in sorted(rule_operator.excluded.items())
-                ),
-            ),
-            judge,
-            timeout=settings.judge_timeout_s,
+        operator_words = tuple((w.label, w.text) for w in rule_operator.words)
+        excluded = ", ".join(f"{n} {kind}" for kind, n in sorted(rule_operator.excluded.items()))
+        call_str = call_text(tool_name, args)
+        s1_request = System1ReviewRequest(
+            rule=rule.name,
+            tool=tool_name,
+            command=call_str,
+            intent=ctx.intent,
+            operator_words=operator_words,
+            excluded=excluded,
+            facts=(f"Matched custom user rule: {rule.name}",),
+            policy=rule.body,
+            question=rule.question,
+            kind="user_rule",
         )
-        _journal(rule.name, "rule", "allow" if result.allowed else "block", result.latency_s, "")
-        if not result.allowed:
+        fallback_brief = JudgeBrief(
+            tool=tool_name,
+            call_text=call_str,
+            flagged=f"matched user rule {rule.name}",
+            policy=rule.body,
+            question=rule.question,
+            intent=ctx.intent,
+            operator_words=operator_words,
+            excluded=excluded,
+        )
+        allowed, reason, latency_s, no_verdict, _category, reviewer_note = await _run_review(
+            s1_request=s1_request,
+            fallback_brief=fallback_brief,
+            system1=system1,
+            judge=judge,
+            timeout_s=settings.judge_timeout_s,
+        )
+        _journal(
+            rule.name,
+            "rule",
+            "allow" if allowed else "block",
+            latency_s,
+            "",
+            reviewer_note,
+        )
+        if not allowed:
             return GuardOutcome(
                 blocked=True,
                 text=review_text(
                     rule.name,
-                    result.reason,
+                    reason,
                     f"this {tool_name} call",
-                    no_verdict=result.no_verdict,
+                    no_verdict=no_verdict,
                     paths=False,
                 ),
                 rule=rule.name,

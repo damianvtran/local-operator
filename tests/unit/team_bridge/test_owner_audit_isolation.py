@@ -68,6 +68,7 @@ HUMAN_ONLY_MODULES = {
 AUDIT_METHODS = (
     "owner_audit_conversations",
     "owner_audit_messages",
+    "owner_audit_message",
     "owner_audit_replies",
     "owner_audit_attachment",
 )

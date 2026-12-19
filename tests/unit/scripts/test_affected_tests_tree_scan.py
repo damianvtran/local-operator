@@ -754,6 +754,15 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: tests/unit/secrets/test_audit.py:495 calls
 #: `secrets_dir.glob("audit-archive-*.jsonl.*")` on `tmp_path/secrets` to
 #: verify rotated audit archive naming, never scanning product code.
+#: 471 -> 472 after #5446 (6ff0695d92d, 2026-12-18):
+#: tests/unit/session/test_delegated_retention.py removed 4 `iterdir()`
+#: assertions and added 5 `rglob("*")` mtime-backdating walks (net +1,
+#: 28 -> 29, including `_settled_late_signal_pad:4990` and `_age_pad:5082`)
+#: on synthetic `tmp_path` scratchpad directories, never scanning product code.
+#: 472 -> 471 after #5464 (d298f160d4a, 2026-12-19):
+#: tests/unit/guardrails/test_delete_review_context.py removed 1 `iterdir()`
+#: check on `Path(ctx.env["LOCAL_OPERATOR_SCRATCHPAD"])` when dropping
+#: `test_second_output_cannot_restore_generic_approval` (net -1, 2 -> 1).
 _UNSEEN_WALKS = 471
 
 

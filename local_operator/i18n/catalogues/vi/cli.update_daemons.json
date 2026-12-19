@@ -1,5 +1,9 @@
 {
   "cli.update_daemons.incomplete_heading": "bản cập nhật đã được cài, nhưng các dịch vụ sau vẫn chạy bản dựng cũ:",
   "cli.update_daemons.incomplete_row": "  {name}: {remedy}",
-  "cli.update_daemons.remedy_fallback": "hãy chạy `lop services status` để xem lý do và cách chuyển nó sang bản dựng mới"
+  "cli.update_daemons.remedy_fallback": "hãy chạy `lop services status` để xem lý do và cách chuyển nó sang bản dựng mới",
+  "cli.update_daemons.migrate_needs_uv": "từ chối chuyển đổi: bố cục thế hệ được dựng bằng `uv`, nhưng không tìm thấy `uv` trong PATH. Hãy cài `uv`, rồi chạy lại `lop install migrate`; chưa sao chép gì",
+  "cli.update_daemons.migrate_next_update": "{installer} không còn thay đổi `lop` trên PATH nữa; hãy cập nhật nó bằng `lop update` (cần `uv`)",
+  "cli.update_daemons.migrate_next_services": "tiếp theo: chạy `lop services restart` để chuyển daemon serve và các daemon được giám sát sang thế hệ này, rồi chạy `lop refresh --all` để chuyển các phiên rảnh",
+  "cli.update_daemons.inplace_daemons_advice": "bản cài đã được thay thế tại chỗ, nên các daemon đang chạy vẫn ở bản dựng trước và `lop update` không thể chuyển chúng từ đây. Hãy chạy `lop install migrate` rồi `lop services restart`, hoặc khởi động lại ứng dụng và các daemon của nó"
 }

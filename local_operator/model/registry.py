@@ -541,9 +541,13 @@ def _dispatch_model_info(hosting: str, model: str) -> ModelInfo:
                 return candidate_info
     elif hosting == "google-ai-ultra":
         return google_ai_ultra_models.get(model, unknown_model_info)
-    elif hosting in ("google", "google-vertex"):
+    elif hosting == "google":
         if model in google_models:
             return google_models[model]
+    elif hosting == "google-vertex":
+        vertex_models = _STATIC_MODEL_MAPS["google-vertex"]
+        if model in vertex_models:
+            return vertex_models[model]
     elif hosting == "openai":
         return openai_models[model]
     elif hosting == "openrouter":

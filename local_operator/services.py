@@ -1178,6 +1178,27 @@ def _await_exit(
     return None if seen is None else False
 
 
+def _inplace_install_kind() -> str | None:
+    """``"pipx"``/``"pip"`` when this process is one of those installs, else ``None``.
+
+    Those two kinds upgrade site-packages in place and have no generation pointer,
+    so "the install that owns the services" has no other answer than the migration
+    (``lop install migrate``). An editable checkout, a uv tool and an unknown
+    install keep the sentences they already had; a failed probe is "not one of
+    those", never an error in a status line.
+    """
+    from local_operator import update
+
+    try:
+        kind = update.install_kind()
+    except Exception:  # noqa: BLE001 — a status line must not fail on a probe
+        logger.debug("install kind unreadable", exc_info=True)
+        return None
+    if kind in (update.InstallKind.PIPX, update.InstallKind.PIP):
+        return kind.value
+    return None
+
+
 def _current_stamp() -> Any:
     """The build the pointer names, or ``None`` when it cannot be read.
 
@@ -1307,17 +1328,24 @@ def reload_serve_daemons(
         # a fact about the machine, not about the pointer, and the one host where
         # this arm fires is a source checkout — where a stuck daemon holding the
         # app's address is exactly what the reader needs to see.
-        refreshes.append(
-            ServiceRefresh(
-                "serve daemons",
-                warnings=(
-                    "warning: this install has no build the pointer can name, so no "
-                    "service can be moved onto it and NOTHING was signalled. Run "
-                    "`lop services status` to see what is running, and `lop update` "
-                    "from the install that owns them.",
-                ),
+        inplace = _inplace_install_kind()
+        if inplace is not None:
+            # PIPX/PIP HAVE NO POINTER TO WAIT FOR: "run `lop update` from the install
+            # that owns them" is circular there, because this IS the install that owns
+            # them. The route that exists is the migration. The sentence below is what
+            # the guard was written for (an editable caller) and is unchanged.
+            from local_operator.i18n.keys import cli_services_status as copy
+            from local_operator.i18n.text import tr
+
+            warning = tr("cli.services_status")(copy.restart_inplace_no_pointer(kind=inplace))
+        else:
+            warning = (
+                "warning: this install has no build the pointer can name, so no "
+                "service can be moved onto it and NOTHING was signalled. Run "
+                "`lop services status` to see what is running, and `lop update` "
+                "from the install that owns them."
             )
-        )
+        refreshes.append(ServiceRefresh("serve daemons", warnings=(warning,)))
         return refreshes
     pending: list[Any] = []
 
@@ -1779,13 +1807,17 @@ def status_lines() -> list[str]:
     verb skips the very daemons the line is about.
     """
     stamp = _current_stamp()
-    lines: list[str] = [
-        (
-            f"install: {_label(stamp)}"
-            if stamp is not None
-            else "install: no build the pointer can name, so nothing can be compared"
-        )
-    ]
+    inplace = _inplace_install_kind() if stamp is None else None
+    if stamp is not None:
+        install_line = f"install: {_label(stamp)}"
+    elif inplace is not None:
+        from local_operator.i18n.keys import cli_services_status as copy
+        from local_operator.i18n.text import tr
+
+        install_line = tr("cli.services_status")(copy.install_inplace_no_pointer(kind=inplace))
+    else:
+        install_line = "install: no build the pointer can name, so nothing can be compared"
+    lines: list[str] = [install_line]
     # ONE SCAN, ONE ROW PER RECORD (review round 1, R1-6). Reading the fleet from
     # ``live_serve_daemons()`` and the stuck set from a SECOND scan let a daemon that
     # is live-and-deaf print twice — once as an ordinary row and once as a stuck one
@@ -1944,6 +1976,16 @@ def _fleet_action_lines(daemons: Sequence[Any], stamp: Any) -> list[str]:
         # evidence for its own noun, and the action it prescribed is the destructive
         # one: a hand restart drops the runtimes the in-place reload exists to keep. It
         # now says only what it knows, about the half it is about.
+        #
+        # A PIPX OR PIP INSTALL KNOWS MORE: it has no pointer, ever, and the one
+        # route that gives it one is the migration — so it says that instead of
+        # leaving the reader with a dead end. The checkout's sentence is unchanged.
+        inplace = _inplace_install_kind()
+        if inplace is not None:
+            from local_operator.i18n.keys import cli_services_status as copy
+            from local_operator.i18n.text import tr
+
+            return [tr("cli.services_status")(copy.serve_inplace_no_pointer())]
         return ["no build to compare against, so no serve daemon can be moved automatically"]
     stale = [r for r in daemons if not _serves_current_build(r, stamp)]
     if not stale:

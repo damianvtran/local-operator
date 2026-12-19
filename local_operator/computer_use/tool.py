@@ -634,6 +634,7 @@ async def _guardrail_check_single_action(
             call_ctx,
             judge=None,
             settings=settings,
+            system1=getattr(context, "guard_system1", None) if context is not None else None,
         )
     except Exception as exc:  # noqa: BLE001 - fail closed on guardrail error
         logger.error("computer per-action guardrail check raised", exc_info=True)

@@ -257,7 +257,7 @@ async def test_computer_tool_ground_end_to_end_records_trajectory_and_is_clickab
             return httpx.Response(
                 200,
                 json={
-                    "model": "jev-1.14.0",
+                    "model": "jev-1.16.0",
                     "answers": {
                         "present": {"noul": 0.96},
                         "where": {
@@ -271,7 +271,7 @@ async def test_computer_tool_ground_end_to_end_records_trajectory_and_is_clickab
         return httpx.Response(
             200,
             json={
-                "model": "jev-1.14.0",
+                "model": "jev-1.16.0",
                 "answers": {
                     "safe": {"noul": 0.95},
                     "kind": {"choice": "click"},
@@ -317,7 +317,7 @@ async def test_computer_tool_ground_end_to_end_records_trajectory_and_is_clickab
             assert st.is_error is False
             assert st.details is not None
             assert st.details["system1_available"] is True
-            assert st.details["preferred_system1_route"] == "radient:jev-1.14"
+            assert st.details["preferred_system1_route"] == "radient:jev-1.16"
             assert "rad-ground-key" not in json.dumps(st.details)
 
             # 2. op="ground" with auto_observe=True + vet_action captures frame & grounds
@@ -341,7 +341,7 @@ async def test_computer_tool_ground_end_to_end_records_trajectory_and_is_clickab
             assert g_res.details["frame_point"] == [400, 150]
             assert g_res.details["screen_point"] == [400, 150]
             assert g_res.details["vendor"] == "radient"
-            assert g_res.details["model"] == "jev-1.14"
+            assert g_res.details["model"] == "jev-1.16"
             assert g_res.details["mode"] == "system1_decision"
             assert g_res.details["vet"]["allow_auto"] is True
             suggested = g_res.details["suggested_click_action"]
@@ -374,7 +374,7 @@ async def test_computer_tool_ground_end_to_end_records_trajectory_and_is_clickab
             assert ground_ev.data["present_confidence"] == pytest.approx(0.96)
             assert ground_ev.data["screen_point"] == [400, 150]
             assert ground_ev.data["vendor"] == "radient"
-            assert ground_ev.data["model"] == "jev-1.14"
+            assert ground_ev.data["model"] == "jev-1.16"
             assert ground_ev.data["mode"] == "system1_decision"
             assert ground_ev.data["cost_usd"] == pytest.approx(0.0003)
 
@@ -650,7 +650,7 @@ async def test_computer_tool_ground_to_act_multidisplay_and_cropped_geometry(
         return httpx.Response(
             200,
             json={
-                "model": "jev-1.14.0",
+                "model": "jev-1.16.0",
                 "answers": {
                     "present": {"noul": 0.95},
                     "where": {"box": box, "confidence": 0.93},
@@ -773,7 +773,7 @@ async def test_computer_tool_ground_enforces_policy_on_targetless_cache_and_cont
         return httpx.Response(
             200,
             json={
-                "model": "jev-1.14.0",
+                "model": "jev-1.16.0",
                 "answers": {
                     "present": {"noul": 0.91},
                     "where": {

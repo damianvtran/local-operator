@@ -71,7 +71,6 @@ from local_operator.clients._http import scrub_secrets
 from local_operator.clients.radient_cost import cost_from_payload
 from local_operator.computer_use.protocol import FrameGeometry, Rect
 from local_operator.decision_models import (
-    CANONICAL_MULTIMODAL_DECISIONS_MODEL,
     OPENROUTER_MULTIMODAL_DECISIONS_MODEL,
     PINNED_MULTIMODAL_DECISIONS_MODEL,
     canonical_model_id,
@@ -82,8 +81,9 @@ logger = logging.getLogger(__name__)
 #: Required TypeSafe multimodal opt-in header for image assets on Jev 1.14.
 DANGER_ZONE_IMAGES_HEADER = "TypeSafe-Danger-Zone-Images"
 
-#: Default native Jev 1.14 wire model ids per cascade leg.
-RADIENT_MULTIMODAL_MODEL = CANONICAL_MULTIMODAL_DECISIONS_MODEL
+#: Default native Jev 1.16 wire model ids per cascade leg.
+#: Radient's ``/v1/decisions`` route currently serves ``jev-1.16.0``.
+RADIENT_MULTIMODAL_MODEL = PINNED_MULTIMODAL_DECISIONS_MODEL
 TYPESAFE_MULTIMODAL_MODEL = PINNED_MULTIMODAL_DECISIONS_MODEL
 OPENROUTER_MULTIMODAL_MODEL = OPENROUTER_MULTIMODAL_DECISIONS_MODEL
 

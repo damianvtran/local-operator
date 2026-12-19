@@ -22,7 +22,12 @@ import pytest
 
 from local_operator.guardrails import evidence as ev_mod
 from local_operator.guardrails import provenance as prov
-from local_operator.guardrails.check import CallContext, GuardSettings, check_tool_call
+from local_operator.guardrails.check import (
+    CallContext,
+    GuardSettings,
+    build_delete_case,
+    check_tool_call,
+)
 from local_operator.guardrails.classify import Risk, classify_bash
 from local_operator.guardrails.resolve import resolve_command
 from local_operator.harness.types import Message, ToolCall, Usage
@@ -91,9 +96,9 @@ def _history(command: str, at: float) -> list[Any]:
     return [call, Message(role="tool", tool_call_id="c1", content=[])]
 
 
-async def _check(home: Path, command: str, judge: _Judge, history: list[Any] | None = None):
+def _ctx(home: Path, command: str, history: list[Any] | None = None) -> CallContext:
     history = history or []
-    ctx = CallContext(
+    return CallContext(
         cwd=str(home),
         env=_env(home),
         scratchpad=_pad(home),
@@ -102,8 +107,15 @@ async def _check(home: Path, command: str, judge: _Judge, history: list[Any] | N
         operator=prov.operator_brief(history, session_id=SID, cited=(command,)),
         messages=history,
     )
+
+
+async def _check(home: Path, command: str, judge: _Judge | None, history: list[Any] | None = None):
     return await check_tool_call(
-        "bash", {"command": command}, ctx, judge=None, settings=GuardSettings(), forked_judge=judge
+        "bash",
+        {"command": command},
+        _ctx(home, command, history),
+        judge=judge,
+        settings=GuardSettings(),
     )
 
 
@@ -169,12 +181,19 @@ async def test_foreign_link_stays_judged_and_unverifiable_citation_refuses(home:
     verdict = _verdict(home, "rm $HOME/q1029")
     assert verdict.risk is Risk.HIGH
     assert "a symlink at the top level of the home directory" in verdict.targets[0].reason
-    # The judge cites a call that made nothing here: genuinely unverifiable.
-    judge = _Judge("ALLOW evidence=e1")
+    # DeleteCase.verify pins that an unverifiable citation fails on the LINK path.
+    case = build_delete_case(verdict, _ctx(home, "rm $HOME/q1029"))
+    basis, missing = case.verify("ALLOW evidence=e1")
+    assert not basis and str(home / "q1029") in missing
+    # Runtime triage routes the foreign link facts to the context-free judge.
+    judge = _Judge("BLOCK: foreign symlink")
     outcome = await _check(home, "rm $HOME/q1029", judge)
     assert outcome is not None and outcome.blocked
-    assert f"could not be verified for {home / 'q1029'}" in outcome.text
+    assert len(judge.prompts) == 1
+    assert str(home / "q1029") in judge.prompts[0]
     assert "only the link is removed" in outcome.text
+    no_judge = await _check(home, "rm $HOME/q1029", None)
+    assert no_judge is not None and no_judge.blocked
 
 
 def test_link_spellings_never_include_the_pointee(home: Path) -> None:
@@ -214,9 +233,16 @@ async def test_trailing_slash_ranks_and_verifies_the_pointee(home: Path) -> None
     verdict = _verdict(home, rm)
     assert verdict.risk is Risk.HIGH
     assert verdict.targets[0].reason == "a top-level directory of the home directory"
-    outcome = await _check(home, rm, _Judge(), _history(_link_cmd(home), start))
+    history = _history(_link_cmd(home), start)
+    case = build_delete_case(verdict, _ctx(home, rm, history))
+    basis, missing = case.verify("ALLOW evidence=e1")
+    assert not basis and os.path.realpath(_pad(home)) in missing
+    judge = _Judge("BLOCK: trailing slash targets the pointee directory")
+    outcome = await _check(home, rm, judge, history)
     assert outcome is not None and outcome.blocked
-    assert f"could not be verified for {os.path.realpath(_pad(home))}" in outcome.text
+    assert len(judge.prompts) == 1
+    assert os.path.realpath(_pad(home)) in judge.prompts[0]
+    assert str(home / "q1029") in outcome.text
     assert _verdict(home, "rm -rf $HOME/q1029/.").risk is Risk.HIGH
 
 
