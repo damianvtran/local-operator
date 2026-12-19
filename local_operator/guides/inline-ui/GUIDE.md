@@ -24,6 +24,7 @@ Place a single JSON object inside a top-level fenced block tagged `lop-ui`; put 
 | `spreadsheet` | A read-only grid preview for tabular data | Like `table`, but `null` for blank cells; formula-like strings are literal text |
 | `actions` | Direct the user to an app section or offer clickable follow-up replies | Optional `description`; `items` (1–8): `{label, description?, target \| prompt}` |
 | `preferences` | Capture structured user preferences or onboarding profile inline | Optional `description`, `submitLabel`; `fields` (1–6): `{id, label, kind, ...}` |
+| `computer_setup` | Let the user enable Local Operator Computer and configure its summon hotkey inline | Optional `description`, `suggestedShortcut` (e.g. `"alt+space"` or `"ctrl+space"`), `ctaLabel` |
 
 For `series`, specify `mode`, `labels` (category labels), and `series` (up to four objects, each with a `label` and `values` aligned to `labels`). Add `unit` when applicable. Choose:
 
@@ -44,6 +45,8 @@ For `preferences`, prefer `single` or `multi` with short labels when you can lis
 - `multi`: pick any (`options`: 2–10 labels, `default?` array of matching options).
 - `text`: only for a short, optional, open-ended detail (`placeholder?`, `default?`; no `options`).
 
+For `computer_setup`, emit a compact setup card when the user asks how to pop up, enable, or rebind Local Operator Computer so they can turn it on and record a hotkey inline (or dismiss the card) without digging through Settings. All fields beyond `type` and `title` are optional: `description`, `suggestedShortcut` (canonical ASCII chord such as `"alt+space"` on macOS or `"ctrl+space"` on Windows/Linux; omit to default to the host platform's default), and `ctaLabel` (short accent button label, e.g. `"Enable"`). The card never auto-enables on render — the user clicks the button to save.
+
 Examples:
 
 ```lop-ui
@@ -56,6 +59,10 @@ Examples:
 
 ```lop-ui
 {"type":"preferences","title":"How you work","description":"I'll save the preferences you send in global memory for future chats.","submitLabel":"Reply","fields":[{"id":"tasks","label":"What do you often work on?","kind":"multi","options":["Writing","Research","Code","Planning"]},{"id":"style","label":"How much detail do you prefer?","kind":"single","options":["Just the answer","Key points","Step by step"]}]}
+```
+
+```lop-ui
+{"type":"computer_setup","title":"Enable Local Operator Computer","description":"Turn on the global shortcut to summon or dismiss the floating command bar from anywhere.","suggestedShortcut":"alt+space","ctaLabel":"Enable"}
 ```
 
 Plot numbers must be finite and within the safe numeric range (absolute value at most 9,007,199,254,740,991). Put larger exact counts or decimals needing extra precision in a table as quoted values. The schema is strictly closed: no custom CSS, arbitrary URLs, extra fields, or unapproved navigation targets. If no component fits, use prose or a file deliverable instead of inventing a type.
