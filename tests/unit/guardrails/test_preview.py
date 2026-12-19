@@ -30,8 +30,10 @@ from local_operator.guardrails.check import (
 from local_operator.guardrails.git_secrets import PRE_PUSH_SECRET_LEAK_RULE
 from local_operator.guardrails.preview import (
     BUILTIN_REFUSE_GIT_SECRET_LEAK,
+    BUILTIN_REFUSE_SECRET_TRANSFORM,
     preview_tool_call,
 )
+from local_operator.guardrails.secret_transform import SECRET_TRANSFORM_RULE
 
 
 def _rule(name: str, action: str, conditions: list[str], body: str, question: str = "") -> str:
@@ -1233,3 +1235,88 @@ async def test_preview_git_secret_leak_precedes_secret_transform_matching_check_
     assert outcome.rule == PRE_PUSH_SECRET_LEAK_RULE
     assert outcome.risk == "critical"
     assert outcome.text == report.builtin_text
+
+
+@pytest.mark.asyncio
+async def test_preview_git_secret_leak_parity_under_high_and_critical_deletes(
+    tmp_path: Path,
+) -> None:
+    """M1 regression: ``preview_tool_call`` and ``check_tool_call`` must agree on
+    ``pre-push-secret-leak`` precedence (with zero judge calls and byte-identical
+    refusal text) when combined with HIGH or CRITICAL deletes and/or
+    ``secret-transform-leak``."""
+    guarded_home = tmp_path / "home"
+    (guarded_home / "Downloads").mkdir(parents=True)
+    (guarded_home / ".local-operator").mkdir(parents=True)
+
+    repo = _make_git_repo(tmp_path / "repo")
+    (repo / "leak.py").write_text(f'TOKEN = "{_PREVIEW_VENDOR_TOK}"\n', encoding="utf-8")
+    _run_git(repo, "add", "leak.py")
+
+    env = {**os.environ, **_PREVIEW_GIT_ENV, "HOME": str(guarded_home)}
+    ctx = CallContext(cwd=str(repo), env=env, scratchpad=None)
+    settings = GuardSettings(enabled=True, rules_dirs=())
+
+    judge_calls: list[tuple[str, str]] = []
+
+    async def spy_judge(system_prompt: str, brief: str) -> str:
+        judge_calls.append((system_prompt, brief))
+        return "ALLOW"
+
+    secret_cases = [
+        'rm -rf ~/Downloads && git commit -m "x"',
+        'rm -rf ~/.local-operator && git commit -m "x"',
+        (
+            "rm -rf ~/Downloads && "
+            "kubectl get secret s -o json | base64 -d | sed 's/a/b/' && "
+            'git commit -m "x"'
+        ),
+        (
+            "rm -rf ~/.local-operator && "
+            "kubectl get secret s -o json | base64 -d | sed 's/a/b/' && "
+            'git commit -m "x"'
+        ),
+    ]
+    for command in secret_cases:
+        args = {"command": command}
+        report = preview_tool_call("bash", args, ctx, settings=settings)
+        outcome_none = await check_tool_call("bash", args, ctx, judge=None, settings=settings)
+        outcome_spy = await check_tool_call("bash", args, ctx, judge=spy_judge, settings=settings)
+
+        assert judge_calls == []
+        assert report.action == "refuse"
+        assert report.rule == PRE_PUSH_SECRET_LEAK_RULE
+        assert report.builtin_rule == PRE_PUSH_SECRET_LEAK_RULE
+        assert report.builtin_effect == BUILTIN_REFUSE_GIT_SECRET_LEAK
+        assert report.builtin_risk == "CRITICAL"
+        assert "leak.py:1 (vendor-prefixed-token)" in report.builtin_text
+        assert _PREVIEW_VENDOR_TOK not in report.builtin_text
+        for outcome in (outcome_none, outcome_spy):
+            assert outcome is not None and outcome.blocked is True
+            assert outcome.rule == PRE_PUSH_SECRET_LEAK_RULE
+            assert outcome.risk == "critical"
+            assert outcome.text == report.builtin_text
+
+    # Negative control: without a staged git secret, HIGH/CRITICAL delete +
+    # secret-transform-leak must agree on secret-transform-leak with zero judge calls.
+    _run_git(repo, "rm", "--cached", "-f", "leak.py")
+    (repo / "leak.py").unlink()
+    transform_cmd = (
+        "rm -rf ~/Downloads && "
+        "kubectl get secret s -o json | base64 -d | sed 's/a/b/' && "
+        'git commit -m "clean"'
+    )
+    t_args = {"command": transform_cmd}
+    t_report = preview_tool_call("bash", t_args, ctx, settings=settings)
+    t_outcome = await check_tool_call("bash", t_args, ctx, judge=spy_judge, settings=settings)
+
+    assert judge_calls == []
+    assert t_report.action == "refuse"
+    assert t_report.rule == SECRET_TRANSFORM_RULE
+    assert t_report.builtin_rule == SECRET_TRANSFORM_RULE
+    assert t_report.builtin_effect == BUILTIN_REFUSE_SECRET_TRANSFORM
+    assert t_report.builtin_risk == "HIGH"
+    assert t_outcome is not None and t_outcome.blocked is True
+    assert t_outcome.rule == SECRET_TRANSFORM_RULE
+    assert t_outcome.risk == "high"
+    assert t_outcome.text == t_report.builtin_text

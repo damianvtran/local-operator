@@ -21,7 +21,8 @@ DESIGN & CONSTRAINTS
 - **Bounded & fail-open on git errors/timeouts:** every git subprocess uses
   stream-capped ``Popen`` reads (<= 2 MiB + 1 byte), a ``<= 3 s`` deadline,
   ``GIT_TERMINAL_PROMPT=0``, and ``-c core.quotePath=false -c
-  diff.mnemonicPrefix=false`` across at most 20 outgoing commits.
+  diff.mnemonicPrefix=false -c diff.relative=false -c diff.noprefix=false``
+  across at most 20 outgoing commits.
 - **Zero false positives on ordinary source code, never prints raw secrets:**
   restricts :mod:`local_operator.redaction_shapes` matching to an explicit
   high-precision allowlist (:data:`HIGH_PRECISION_CREDENTIAL_SHAPES`) —
@@ -947,13 +948,17 @@ def _run_git(
     work_tree: str | None = None,
     env: Mapping[str, str] | None = None,
     timeout: float = GIT_SUBPROCESS_TIMEOUT_S,
+    fail_on_truncation: bool = False,
 ) -> bytes | None:
     """Run one stream-capped read-only git command; fail-open on errors/timeouts.
 
-    Uses ``-c core.quotePath=false -c diff.mnemonicPrefix=false`` so non-ASCII
-    paths and diff prefixes parse predictably, and caps stdout reads at
-    ``MAX_DIFF_BYTES + 1`` bytes via ``Popen`` so giant binary diffs cannot
-    exhaust memory.
+    Uses ``-c core.quotePath=false -c diff.mnemonicPrefix=false -c
+    diff.relative=false -c diff.noprefix=false`` so non-ASCII paths and diff
+    prefixes parse predictably, and caps stdout reads at ``MAX_DIFF_BYTES + 1``
+    bytes via ``Popen`` so giant binary diffs cannot exhaust memory. When
+    ``fail_on_truncation`` is True, returns ``None`` if stdout exceeded
+    ``MAX_DIFF_BYTES`` so security-sensitive set-exclusion callers never act on
+    an incomplete result.
     """
     if not os.path.isdir(cwd):
         return None
@@ -965,6 +970,8 @@ def _run_git(
         "diff.mnemonicPrefix=false",
         "-c",
         "diff.relative=false",
+        "-c",
+        "diff.noprefix=false",
     ]
     if git_dir:
         cmd.extend(["--git-dir", git_dir])
@@ -1043,6 +1050,8 @@ def _run_git(
         sel.close()
         stdout.close()
 
+    if truncated and fail_on_truncation:
+        return None
     if not truncated and proc.returncode != 0:
         return None
     return b"".join(chunks)[:MAX_DIFF_BYTES]
@@ -1053,6 +1062,40 @@ def _parse_null_paths(raw: bytes | None) -> list[str] | None:
     if raw is None:
         return None
     return [path for path in raw.decode("utf-8", errors="replace").split("\x00") if path]
+
+
+def _parse_null_name_status(raw: bytes | None) -> list[tuple[str, str]] | None:
+    """Decode NUL-delimited ``git diff -z --name-status`` into ``(status, path)`` pairs."""
+    if raw is None:
+        return None
+    if not raw:
+        return []
+    parts = raw.decode("utf-8", errors="replace").split("\x00")
+    # Git terminates every record with NUL, leaving a single trailing empty token.
+    if parts and parts[-1] == "":
+        parts.pop()
+    entries: list[tuple[str, str]] = []
+    i = 0
+    total_parts = len(parts)
+    while i < total_parts:
+        status = parts[i]
+        i += 1
+        if not status:
+            continue
+        if status[0] in ("R", "C"):
+            # Rename/copy emits <status>\0<old>\0<new>\0; keep the destination path.
+            if i + 1 >= total_parts:
+                return None
+            path = parts[i + 1]
+            i += 2
+        else:
+            if i >= total_parts:
+                return None
+            path = parts[i]
+            i += 1
+        if path:
+            entries.append((status, path))
+    return entries
 
 
 def _iter_added_diff_lines(diff_bytes: bytes) -> Iterator[tuple[str, int, str]]:
@@ -1787,13 +1830,19 @@ def _read_remote_merge_parents(
     effective_cwd: str,
     env: Mapping[str, str] | None,
 ) -> list[str]:
-    """Return merge parent SHAs from ``MERGE_HEAD`` already reachable from ``--remotes``.
+    """Return merge parent commit SHAs from ``MERGE_HEAD`` already reachable from ``--remotes``.
 
     During ``git merge origin/main``, ``MERGE_HEAD`` names the upstream commit(s)
-    being merged into ``HEAD``. Only parents whose history is already present on
-    at least one remote-tracking ref (``git rev-list --max-count=1 <sha> --not
-    --remotes`` produces empty output) are returned; unpushed local branches,
-    repos without remotes, and unreadable/malformed SHAs fail closed (excluded).
+    being merged into ``HEAD``. Every candidate SHA is first verified to be a
+    commit object (``<sha>^{commit}``) so non-commit SHAs (trees/blobs/missing
+    objects) fail closed. Reachability from ``refs/remotes/`` is then checked in
+    three fast-path tiers (all fail-closed on errors/timeouts):
+
+    1. Ancestor of ``refs/remotes/origin/HEAD`` (fast single-ref graph check).
+    2. Exact match against remote-tracking tips via ``for-each-ref refs/remotes/``
+       (zero graph walk, fetched lazily once per call).
+    3. Full ``rev-list --max-count=1 <sha>^{commit} --not --remotes`` fallback
+       with an extended timeout for older non-tip commits on non-default remotes.
     """
     mh_out = _run_git(
         ["rev-parse", "--git-path", "MERGE_HEAD"],
@@ -1818,20 +1867,85 @@ def _read_remote_merge_parents(
 
     remote_parents: list[str] = []
     seen: set[str] = set()
+    remote_tips: set[str] | None = None
+    remote_tips_loaded = False
+    rev_list_timeout = max(GIT_SUBPROCESS_TIMEOUT_S * 3, 10.0)
+
     for line in raw_lines:
         sha = line.strip()
-        if not _COMMIT_SHA_RE.match(sha) or sha in seen:
+        if not _COMMIT_SHA_RE.match(sha):
             continue
-        seen.add(sha)
-        unpushed = _run_git(
-            ["rev-list", "--max-count=1", sha, "--not", "--remotes"],
+        # Strictly verify the candidate resolves to a commit object before any
+        # reachability check: ``git rev-list <tree_sha> --not --remotes`` exits
+        # 0 with empty stdout on non-commit objects, which would otherwise look
+        # falsely remote-reachable.
+        commit_out = _run_git(
+            ["rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}"],
             cwd=effective_cwd,
             git_dir=action.git_dir,
             work_tree=action.work_tree,
             env=env,
         )
+        if not commit_out:
+            continue
+        verified_sha = commit_out.decode("utf-8", errors="replace").strip()
+        if not _COMMIT_SHA_RE.match(verified_sha) or verified_sha in seen:
+            continue
+        seen.add(verified_sha)
+        commit_ref = f"{verified_sha}^{{commit}}"
+
+        # Tier 1: fast ancestor check against default remote HEAD.
+        if (
+            _run_git(
+                ["merge-base", "--is-ancestor", commit_ref, "refs/remotes/origin/HEAD"],
+                cwd=effective_cwd,
+                git_dir=action.git_dir,
+                work_tree=action.work_tree,
+                env=env,
+            )
+            is not None
+        ):
+            remote_parents.append(verified_sha)
+            continue
+
+        # Tier 2: zero-walk tip membership across all remote-tracking refs
+        # (loaded lazily at most once per call; fail closed on truncation).
+        if not remote_tips_loaded:
+            remote_tips_loaded = True
+            tips_out = _run_git(
+                ["for-each-ref", "--format=%(objectname)", "refs/remotes/"],
+                cwd=effective_cwd,
+                git_dir=action.git_dir,
+                work_tree=action.work_tree,
+                env=env,
+                fail_on_truncation=True,
+            )
+            if tips_out is not None:
+                remote_tips = {
+                    tip.strip().lower()
+                    for tip in tips_out.decode("utf-8", errors="replace").splitlines()
+                    if tip.strip()
+                }
+        if remote_tips is not None:
+            if verified_sha.lower() in remote_tips:
+                remote_parents.append(verified_sha)
+                continue
+            if not remote_tips:
+                # Repo has zero remote-tracking refs; nothing can be remote.
+                continue
+
+        # Tier 3: fallback graph walk for older non-tip commits on non-default
+        # remote branches, with an extended timeout for large ref sets.
+        unpushed = _run_git(
+            ["rev-list", "--max-count=1", commit_ref, "--not", "--remotes"],
+            cwd=effective_cwd,
+            git_dir=action.git_dir,
+            work_tree=action.work_tree,
+            env=env,
+            timeout=rev_list_timeout,
+        )
         if unpushed is not None and not unpushed.strip():
-            remote_parents.append(sha)
+            remote_parents.append(verified_sha)
     return remote_parents
 
 
@@ -1845,32 +1959,35 @@ def _scan_staged_remote_merge(
     """Scan staged merge changes excluding files/lines already verbatim in remote parents.
 
     Returns ``True`` when the remote-merge-aware scan completed (with or without
-    findings), or ``False`` if a required git query failed so the caller falls
-    back fail-safely to the full ``HEAD`` staged scan.
+    findings), or ``False`` if a required git query failed or truncated so the
+    caller falls back fail-safely to the full ``HEAD`` staged scan.
     """
+    # Include ``T`` (typechange) so replacing a tracked symlink (e.g. ``.env``
+    # or ``link.py``) with a regular file is never silently skipped.
     staged_vs_head = _parse_null_paths(
         _run_git(
-            ["diff", "--cached", "--no-renames", "--name-only", "--diff-filter=ACMR", "-z"],
+            ["diff", "--cached", "--no-renames", "--name-only", "--diff-filter=ACMRT", "-z"],
             cwd=effective_cwd,
             git_dir=action.git_dir,
             work_tree=action.work_tree,
             env=env,
+            fail_on_truncation=True,
         )
     )
     if staged_vs_head is None:
         return False
 
-    newly_added_sets: list[set[str]] = []
+    added_or_typechanged_sets: list[set[str]] = []
     changed_sets: list[set[str]] = []
     for parent in remote_merge_parents:
-        added_vs_p = _parse_null_paths(
+        status_vs_p = _parse_null_name_status(
             _run_git(
                 [
                     "diff",
                     "--cached",
                     "--no-renames",
-                    "--name-only",
-                    "--diff-filter=A",
+                    "--name-status",
+                    "--diff-filter=ACMRT",
                     "-z",
                     parent,
                 ],
@@ -1878,34 +1995,23 @@ def _scan_staged_remote_merge(
                 git_dir=action.git_dir,
                 work_tree=action.work_tree,
                 env=env,
+                fail_on_truncation=True,
             )
         )
-        changed_vs_p = _parse_null_paths(
-            _run_git(
-                [
-                    "diff",
-                    "--cached",
-                    "--no-renames",
-                    "--name-only",
-                    "--diff-filter=ACMR",
-                    "-z",
-                    parent,
-                ],
-                cwd=effective_cwd,
-                git_dir=action.git_dir,
-                work_tree=action.work_tree,
-                env=env,
-            )
-        )
-        if added_vs_p is None or changed_vs_p is None:
+        if status_vs_p is None:
             return False
-        newly_added_sets.append(set(added_vs_p))
-        changed_sets.append(set(changed_vs_p))
+        added_or_typechanged_sets.append(
+            {path for status, path in status_vs_p if status[:1] in ("A", "T", "R", "C")}
+        )
+        changed_sets.append({path for _, path in status_vs_p})
 
-    # 1a. Filenames: catch brand-new secret files (or renames into secret names
-    #     like ``foo -> .env`` via ``--no-renames --diff-filter=A``) without
-    #     re-flagging filenames already tracked in a remote merge parent.
-    new_filenames = [path for path in staged_vs_head if all(path in s for s in newly_added_sets)]
+    # 1a. Filenames: catch brand-new secret files, renames into secret names
+    #     (``foo -> .env`` via ``--no-renames``), and symlink->regular-file
+    #     typechanges (``T``) without re-flagging filenames already tracked
+    #     unchanged in a remote merge parent.
+    new_filenames = [
+        path for path in staged_vs_head if all(path in s for s in added_or_typechanged_sets)
+    ]
     if new_filenames:
         _scan_filenames("\n".join(new_filenames).encode("utf-8"), findings)
     if len(findings) >= MAX_FINDINGS_REPORTED:
@@ -1942,13 +2048,27 @@ def _scan_staged_remote_merge(
             git_dir=action.git_dir,
             work_tree=action.work_tree,
             env=env,
+            fail_on_truncation=True,
         )
+        if head_diff is None:
+            # Fail safe to the full HEAD staged scan on error or truncation.
+            return False
         if not head_diff:
             continue
-        surviving = _collect_added_diff_lines(head_diff)
-        if not surviving:
+        # Filter to lines matching at least one secret shape before querying
+        # remote parents: set intersection commutes with predicate filtering,
+        # so clean conflict-resolved files skip parent ``diff`` calls entirely
+        # and large non-secret files cannot crowd out smaller files in ``p_diff``.
+        suspicious: list[tuple[str, int, tuple[str, ...]]] = []
+        for path, line_no, added_text in _iter_added_diff_lines(head_diff):
+            shapes = tuple(scan_line_for_secret_shapes(added_text))
+            if shapes:
+                suspicious.append((path, line_no, shapes))
+        if not suspicious:
             continue
         for parent in remote_merge_parents:
+            surviving_paths = list(dict.fromkeys(path for path, _, _ in suspicious))
+            p_pathspecs = [f":(top,literal){path}" for path in surviving_paths]
             p_diff = _run_git(
                 [
                     "diff",
@@ -1959,25 +2079,61 @@ def _scan_staged_remote_merge(
                     "--no-renames",
                     parent,
                     "--",
-                    *pathspecs,
+                    *p_pathspecs,
                 ],
                 cwd=effective_cwd,
                 git_dir=action.git_dir,
                 work_tree=action.work_tree,
                 env=env,
+                fail_on_truncation=True,
             )
-            if p_diff is None:
-                # Fail safe for this parent: do not exclude any surviving lines.
+            if p_diff is not None:
+                p_added_keys = {
+                    (path, line_no) for path, line_no, _ in _collect_added_diff_lines(p_diff)
+                }
+            elif len(surviving_paths) == 1:
+                # Single-file parent diff failed or truncated (> MAX_DIFF_BYTES):
+                # fail safe by keeping all suspicious lines for this file.
                 continue
-            p_added_keys = {
-                (path, line_no) for path, line_no, _ in _collect_added_diff_lines(p_diff)
-            }
-            surviving = [entry for entry in surviving if (entry[0], entry[1]) in p_added_keys]
-            if not surviving:
+            else:
+                # Multi-file parent diff failed or truncated (e.g. one large
+                # branch file crowding out later files in the chunk): isolate
+                # per-file so a big diff never drops secrets in smaller files.
+                p_added_keys = set()
+                for path in surviving_paths:
+                    single_diff = _run_git(
+                        [
+                            "diff",
+                            "--cached",
+                            "--unified=0",
+                            "--no-color",
+                            "--no-ext-diff",
+                            "--no-renames",
+                            parent,
+                            "--",
+                            f":(top,literal){path}",
+                        ],
+                        cwd=effective_cwd,
+                        git_dir=action.git_dir,
+                        work_tree=action.work_tree,
+                        env=env,
+                        fail_on_truncation=True,
+                    )
+                    if single_diff is not None:
+                        for p_path, line_no, _ in _collect_added_diff_lines(single_diff):
+                            p_added_keys.add((p_path, line_no))
+                    else:
+                        # Single file still exceeded MAX_DIFF_BYTES or failed:
+                        # fail safe by keeping every suspicious line for it.
+                        for h_path, line_no, _ in suspicious:
+                            if h_path == path:
+                                p_added_keys.add((h_path, line_no))
+            suspicious = [entry for entry in suspicious if (entry[0], entry[1]) in p_added_keys]
+            if not suspicious:
                 break
 
-        for path, line_no, added_text in surviving:
-            for shape in scan_line_for_secret_shapes(added_text):
+        for path, line_no, shapes in suspicious:
+            for shape in shapes:
                 key = (path, line_no, shape)
                 if key not in seen:
                     seen.add(key)
@@ -2026,7 +2182,7 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
         )
     if not handled_remote_merge:
         staged_names = _run_git(
-            ["diff", "--cached", "--name-only", "--diff-filter=ACMR"],
+            ["diff", "--cached", "--name-only", "--diff-filter=ACMRT"],
             cwd=effective_cwd,
             git_dir=action.git_dir,
             work_tree=action.work_tree,
@@ -2060,7 +2216,7 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
         or action.staged_by_earlier_add_update
     ) and len(findings) < MAX_FINDINGS_REPORTED:
         wt_names = _run_git(
-            ["diff", "--name-only", "--diff-filter=ACMR"],
+            ["diff", "--name-only", "--diff-filter=ACMRT"],
             cwd=effective_cwd,
             git_dir=action.git_dir,
             work_tree=action.work_tree,
@@ -2210,7 +2366,7 @@ def _scan_push_action(action: _GitAction, env: Mapping[str, str] | None) -> list
     findings: list[SecretFinding] = []
     # Check added/modified filenames across outgoing commits (catches binary keystores too).
     names_out = _run_git(
-        ["show", "--format=", "--name-only", "--diff-filter=ACMR", *commits],
+        ["show", "--format=", "--name-only", "--diff-filter=ACMRT", *commits],
         cwd=effective_cwd,
         git_dir=action.git_dir,
         work_tree=action.work_tree,

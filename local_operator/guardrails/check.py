@@ -3308,8 +3308,30 @@ async def _decide_delete(
             blocked=False, destructive=True, risk="low", warnings=list(verdict.warnings)
         )
 
-    # Hard deterministic secret-transform-leak refusal stays before review.
+    # Hard deterministic secret refusals stay before review so neither
+    # ``pre-push-secret-leak`` nor ``secret-transform-leak`` wastes a judge
+    # call or drifts from ``preview_tool_call`` precedence.
     if tool_name == "bash":
+        if "git" in command.lower():
+            secret_started = time.monotonic()
+            secret_hit = await asyncio.to_thread(
+                check_git_secret_leak, command, cwd=ctx.cwd, env=ctx.env
+            )
+            if secret_hit is not None:
+                refusal_text, secret_targets = secret_hit
+                _journal(
+                    PRE_PUSH_SECRET_LEAK_RULE,
+                    "critical",
+                    "block",
+                    time.monotonic() - secret_started,
+                    secret_targets,
+                )
+                return GuardOutcome(
+                    blocked=True,
+                    text=refusal_text,
+                    rule=PRE_PUSH_SECRET_LEAK_RULE,
+                    risk="critical",
+                )
         transform_hit = check_secret_transform_leak(command)
         if transform_hit is not None:
             refusal_text, transform_targets = transform_hit
@@ -3804,39 +3826,43 @@ async def _check_tool_call(
             return outcome
         raw_cmd = args.get("command") if isinstance(args, Mapping) else None
         if isinstance(raw_cmd, str) and raw_cmd.strip():
-            # Built-in pre-commit / pre-push secret-leak guardrail: hard
-            # deterministic (never gated on settings.enabled or approval mode).
-            if "git" in raw_cmd.lower():
-                secret_started = time.monotonic()
-                secret_hit = await asyncio.to_thread(
-                    check_git_secret_leak, raw_cmd, cwd=ctx.cwd, env=ctx.env
-                )
-                if secret_hit is not None:
-                    refusal_text, secret_targets = secret_hit
-                    _journal(
-                        PRE_PUSH_SECRET_LEAK_RULE,
-                        "critical",
-                        "block",
-                        time.monotonic() - secret_started,
-                        secret_targets,
+            # Built-in hard deterministic secret refusals (never gated on
+            # settings.enabled or approval mode). Skip re-running when
+            # ``_decide_delete`` already evaluated them on a HIGH/CRITICAL
+            # delete branch.
+            already_checked_secrets = outcome is not None and outcome.risk in ("high", "critical")
+            if not already_checked_secrets:
+                if "git" in raw_cmd.lower():
+                    secret_started = time.monotonic()
+                    secret_hit = await asyncio.to_thread(
+                        check_git_secret_leak, raw_cmd, cwd=ctx.cwd, env=ctx.env
                     )
+                    if secret_hit is not None:
+                        refusal_text, secret_targets = secret_hit
+                        _journal(
+                            PRE_PUSH_SECRET_LEAK_RULE,
+                            "critical",
+                            "block",
+                            time.monotonic() - secret_started,
+                            secret_targets,
+                        )
+                        return GuardOutcome(
+                            blocked=True,
+                            text=refusal_text,
+                            rule=PRE_PUSH_SECRET_LEAK_RULE,
+                            risk="critical",
+                        )
+                # Built-in secret-to-transform/print guardrail: hard deterministic.
+                transform_hit = check_secret_transform_leak(raw_cmd)
+                if transform_hit is not None:
+                    refusal_text, transform_targets = transform_hit
+                    _journal(SECRET_TRANSFORM_RULE, "high", "block", 0.0, transform_targets)
                     return GuardOutcome(
                         blocked=True,
                         text=refusal_text,
-                        rule=PRE_PUSH_SECRET_LEAK_RULE,
-                        risk="critical",
+                        rule=SECRET_TRANSFORM_RULE,
+                        risk="high",
                     )
-            # Built-in secret-to-transform/print guardrail: hard deterministic.
-            transform_hit = check_secret_transform_leak(raw_cmd)
-            if transform_hit is not None:
-                refusal_text, transform_targets = transform_hit
-                _journal(SECRET_TRANSFORM_RULE, "high", "block", 0.0, transform_targets)
-                return GuardOutcome(
-                    blocked=True,
-                    text=refusal_text,
-                    rule=SECRET_TRANSFORM_RULE,
-                    risk="high",
-                )
             # Built-in irreversible-verb mismatch pre-filter -> System 1 review.
             active_prompt = _verb_guard_user_prompt(ctx)
             verb_hit = check_irreversible_verb_mismatch(raw_cmd, user_prompt=active_prompt)
