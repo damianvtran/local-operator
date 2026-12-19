@@ -69,12 +69,29 @@ from local_operator.computer_use.protocol import (
     LeaseMode,
     Node,
     Observation,
+    RecordScope,
     Target,
     Tree,
     apply_tree_diff,
     has_forbidden_app_id_chars,
     validate_action,
     validate_action_for_observation,
+)
+from local_operator.computer_use.recording import (
+    RECORD_MAX_BYTES,
+    RECORD_MAX_FPS,
+    RECORD_MAX_TIMEOUT_S,
+    RECORD_MAX_WIDTH,
+    RECORD_MIN_BYTES,
+    RECORD_MIN_FPS,
+    RECORD_MIN_TIMEOUT_S,
+    RECORD_MIN_WIDTH,
+    format_record_start_result,
+    format_record_status_result,
+    format_record_stop_result,
+    resolve_recording_path,
+    validate_record_start_args,
+    validate_record_start_options,
 )
 from local_operator.computer_use.worker import (
     DEFAULT_WORKER_MAX_STEPS,
@@ -106,6 +123,9 @@ ComputerOp = Literal[
     "lease_acquire",
     "lease_release",
     "permissions_guide",
+    "record_start",
+    "record_stop",
+    "record_status",
     "worker_start",
     "worker_status",
     "worker_steer",
@@ -113,7 +133,14 @@ ComputerOp = Literal[
 ]
 
 READ_ONLY_OPS: frozenset[str] = frozenset(
-    {"status", "observe", "ground", "permissions_guide", "worker_status"}
+    {
+        "status",
+        "observe",
+        "ground",
+        "permissions_guide",
+        "record_status",
+        "worker_status",
+    }
 )
 
 
@@ -125,8 +152,8 @@ class ComputerParams(BaseModel):
     op: ComputerOp = Field(
         description=(
             "Operation: status, apps, observe, ground, act, batch, lease_acquire, "
-            "lease_release, permissions_guide, worker_start, worker_status, "
-            "worker_steer, worker_stop."
+            "lease_release, permissions_guide, record_start, record_stop, "
+            "record_status, worker_start, worker_status, worker_steer, worker_stop."
         )
     )
     # Target / apps fields
@@ -221,6 +248,51 @@ class ComputerParams(BaseModel):
     vet_action: str | None = Field(
         default=None, description="Optional action summary to vet alongside op='ground'."
     )
+    # Screen recording fields (op='record_start' / 'record_stop')
+    path: str | None = Field(
+        default=None,
+        description="record_start: output .mp4 path (omit to auto-generate).",
+    )
+    scope: RecordScope | None = Field(
+        default=None,
+        description="record_start: capture one window or full display.",
+    )
+    fps: int | None = Field(
+        default=None,
+        ge=RECORD_MIN_FPS,
+        le=RECORD_MAX_FPS,
+        description="record_start: target fps (5-60, default 30).",
+    )
+    max_width: int | None = Field(
+        default=None,
+        ge=RECORD_MIN_WIDTH,
+        le=RECORD_MAX_WIDTH,
+        description="record_start: max even width px (480-3840, default 1920).",
+    )
+    show_cursor: bool | None = Field(
+        default=None,
+        description="record_start: include OS cursor in video (default true).",
+    )
+    timeout_s: int | None = Field(
+        default=None,
+        ge=RECORD_MIN_TIMEOUT_S,
+        le=RECORD_MAX_TIMEOUT_S,
+        description="record_start: auto-stop ceiling seconds (1-600, default 120).",
+    )
+    max_bytes: int | None = Field(
+        default=None,
+        ge=RECORD_MIN_BYTES,
+        le=RECORD_MAX_BYTES,
+        description="record_start: max file bytes (default 64 MiB, max 256 MiB).",
+    )
+    record_events: bool | None = Field(
+        default=None,
+        description="record_start: write <stem>.events.jsonl timeline (default true).",
+    )
+    recording_id: str | None = Field(
+        default=None,
+        description="record_stop: optional active recording id.",
+    )
 
 
 def _computer_tier_for(args: Mapping[str, Any]) -> Literal["read", "write", "exec"]:
@@ -229,6 +301,8 @@ def _computer_tier_for(args: Mapping[str, Any]) -> Literal["read", "write", "exe
         return "read"
     if op == "apps" and (args.get("operation") or "list") == "list":
         return "read"
+    if op in ("record_start", "record_stop"):
+        return "write"
     return "exec"
 
 
@@ -253,6 +327,10 @@ def _describe_computer_approval(args: Mapping[str, Any], cwd: str = "") -> str:
     if op == "worker_start":
         goal = str(args.get("goal") or "")[:80]
         return f"computer worker_start: {goal}"
+    if op == "record_start":
+        target = str(args.get("app_id") or args.get("scope") or "display")
+        dest = str(args.get("path") or "").strip()
+        return f"computer record_start ({target})" + (f" -> {dest}" if dest else "")
     return f"computer {op}" + (f" ({app_id})" if app_id else "")
 
 
@@ -545,7 +623,7 @@ def _extract_missing_permissions(
         return [single.strip()]
     if params.op == "observe" and params.mode in ("window_screenshot", "screenshot"):
         return ["screen_recording"]
-    if params.op == "ground":
+    if params.op in ("ground", "record_start", "record_stop", "record_status"):
         return ["screen_recording"]
     return ["accessibility"]
 
@@ -842,6 +920,11 @@ class _OpContext:
             return _error_result(ErrorCode.USER_INTERRUPTED.value, "Stop until fresh instruction.")
         if params.op == "worker_start":
             # A new worker has its own assignment, never the parent's active lease.
+            return None
+        if params.op in ("record_start", "record_stop", "record_status"):
+            # Screen recording runs independently of desktop input/stream/background
+            # leases so it works cleanly alongside watch-and-act automation without
+            # injecting lease app/window bindings or disturbing active leases.
             return None
         if worker:
             self.effective_allowed_apps = _effective_allowed_app_ids(
@@ -2166,6 +2249,133 @@ async def _op_worker_stop(oc: _OpContext) -> ToolResult:
     )
 
 
+async def _op_record_start(oc: _OpContext) -> ToolResult:
+    from local_operator.paths import config_dir as default_config_dir
+    from local_operator.tools.confinement import confinement_of
+
+    params = oc.params
+    cfg_dir = (
+        oc.controller._config_dir
+        or _resolve_config_dir(oc.active_ctx)
+        or default_config_dir()
+    )
+    cwd = (
+        Path(oc.active_ctx.cwd)
+        if (oc.active_ctx is not None and oc.active_ctx.cwd)
+        else Path.cwd()
+    )
+    raw_session_id: str | None = None
+    if oc.active_ctx is not None and oc.active_ctx.session_id:
+        raw_session_id = oc.active_ctx.session_id
+    elif oc.controller.session_id and oc.controller.session_id not in ("anonymous",):
+        raw_session_id = oc.controller.session_id
+
+    # 1. Validate options and enforce ComputerPolicyStore BEFORE resolving/creating
+    #    any recording directory so policy refusals leave zero filesystem side effects.
+    record_events = True if params.record_events is None else params.record_events
+    options = validate_record_start_options(
+        scope=params.scope,
+        app_id=params.app_id,
+        window_id=params.window_id,
+        fps=params.fps,
+        max_width=params.max_width,
+        show_cursor=params.show_cursor,
+        timeout_s=params.timeout_s,
+        max_bytes=params.max_bytes,
+        record_events=record_events,
+    )
+
+    target_app_id = options["app_id"]
+    target_window_id = options["window_id"]
+    if target_app_id is not None:
+        decision = oc.policy.check_target(
+            Target(app_id=target_app_id, window_id=target_window_id),
+            session_id=oc.session_id,
+            allowed_app_ids=oc.effective_allowed_apps,
+        )
+        if not decision.allowed:
+            return _policy_denied_result(decision, session_id=oc.session_id)
+    elif oc.effective_allowed_apps is not None:
+        return _error_result(
+            ErrorCode.POLICY_DENIED.value,
+            "a narrowed app_ids scope requires an explicit allowed app_id for record_start.",
+        )
+
+    # 2. Resolve and validate output path (and optional confinement).
+    explicit_path = bool((params.path or "").strip())
+    resolved_path = resolve_recording_path(
+        params.path,
+        cwd=cwd,
+        config_dir=cfg_dir,
+        session_id=raw_session_id,
+        check_sidecar=options["record_events"],
+    )
+    if explicit_path:
+        confinement = confinement_of(oc.active_ctx)
+        if confinement is not None:
+            denial = confinement.path_denial(resolved_path, resolvable=True)
+            if denial is not None:
+                return _error_result(ErrorCode.POLICY_DENIED.value, denial)
+
+    validated = validate_record_start_args(
+        path=resolved_path,
+        scope=options["scope"],
+        app_id=target_app_id,
+        window_id=target_window_id,
+        fps=options["fps"],
+        max_width=options["max_width"],
+        show_cursor=options["show_cursor"],
+        timeout_s=options["timeout_s"],
+        max_bytes=options["max_bytes"],
+        record_events=options["record_events"],
+    )
+
+    result = await oc.client.record_start(
+        path=validated["path"],
+        scope=validated["scope"],
+        app_id=target_app_id,
+        window_id=target_window_id,
+        fps=validated["fps"],
+        max_width=validated["max_width"],
+        show_cursor=validated["show_cursor"],
+        timeout_s=validated["timeout_s"],
+        max_bytes=validated["max_bytes"],
+        record_events=validated["record_events"],
+        session_id=oc.session_id,
+        turn_id=oc.turn_id,
+        worker_id=oc.worker_id,
+    )
+    return _ok_result(
+        content=[TextContent(text=format_record_start_result(result))],
+        details=result.model_dump(mode="json"),
+    )
+
+
+async def _op_record_stop(oc: _OpContext) -> ToolResult:
+    result = await oc.client.record_stop(
+        recording_id=oc.params.recording_id,
+        session_id=oc.session_id,
+        turn_id=oc.turn_id,
+        worker_id=oc.worker_id,
+    )
+    return _ok_result(
+        content=[TextContent(text=format_record_stop_result(result))],
+        details=result.model_dump(mode="json"),
+    )
+
+
+async def _op_record_status(oc: _OpContext) -> ToolResult:
+    result = await oc.client.record_status(
+        session_id=oc.session_id,
+        turn_id=oc.turn_id,
+        worker_id=oc.worker_id,
+    )
+    return _ok_result(
+        content=[TextContent(text=format_record_status_result(result))],
+        details=result.model_dump(mode="json"),
+    )
+
+
 _OP_HANDLERS: dict[str, Callable[[_OpContext], Any]] = {
     "status": _op_status,
     "apps": _op_apps,
@@ -2176,6 +2386,9 @@ _OP_HANDLERS: dict[str, Callable[[_OpContext], Any]] = {
     "lease_acquire": _op_lease_acquire,
     "lease_release": _op_lease_release,
     "permissions_guide": _op_permissions_guide,
+    "record_start": _op_record_start,
+    "record_stop": _op_record_stop,
+    "record_status": _op_record_status,
     "worker_start": _op_worker_start,
     "worker_status": _op_worker_status,
     "worker_steer": _op_worker_steer,

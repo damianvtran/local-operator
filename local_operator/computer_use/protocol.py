@@ -79,6 +79,14 @@ ObserveMode: TypeAlias = Literal["ax", "ax_diff", "window_screenshot", "screensh
 AxOp: TypeAlias = Literal["press", "set_value", "focus", "show_menu", "raise"]
 WaitUntilKind: TypeAlias = Literal["ax_change", "window_title", "element_present"]
 LeaseMode: TypeAlias = Literal["input", "stream", "background"]
+RecordScope: TypeAlias = Literal["window", "display"]
+RecordingStatus: TypeAlias = Literal[
+    "stopped",
+    "timed_out",
+    "max_bytes",
+    "secure_input_stopped",
+    "stream_error",
+]
 CursorScope: TypeAlias = Literal["app", "desktop"]
 CursorMode: TypeAlias = Literal[
     "hidden",
@@ -140,6 +148,8 @@ class ErrorCode(str, enum.Enum):
     BATCH_FAILED = "batch_failed"
     APP_NOT_FOUND = "app_not_found"
     WINDOW_NOT_FOUND = "window_not_found"
+    RECORDING_ACTIVE = "recording_active"
+    RECORDING_NOT_FOUND = "recording_not_found"
     CAPABILITY_UNSUPPORTED = "capability_unsupported"
     TIMEOUT = "timeout"
     HOST_UNAVAILABLE = "host_unavailable"
@@ -800,6 +810,69 @@ class HostStatusResult(_WireModel):
     capture_tier: Literal[0, 1, 2] = 0
 
 
+class RecordStartResult(_WireModel):
+    """Response payload for ``POST /record/start``."""
+
+    recording_id: Identifier
+    path: str = Field(min_length=1)
+    events_path: str | None = None
+    scope: RecordScope
+    app_id: str | None = None
+    window_id: str | None = None
+    width: int = Field(ge=2)
+    height: int = Field(ge=2)
+    fps: int = Field(ge=1)
+    show_cursor: bool
+    timeout_s: int = Field(ge=1)
+    max_bytes: int = Field(ge=1)
+    started_at: float
+    capture_bounds: Rect
+    backing_scale: float = Field(gt=0.0)
+
+    @field_validator("width", "height")
+    @classmethod
+    def _validate_even_dimensions(cls, value: int) -> int:
+        if value % 2 != 0:
+            raise ValueError(f"encoded video dimension must be an even integer, got {value}")
+        return value
+
+
+class RecordStopResult(_WireModel):
+    """Response payload for ``POST /record/stop`` (and ``last_stopped`` receipt)."""
+
+    recording_id: Identifier
+    path: str = Field(min_length=1)
+    events_path: str | None = None
+    status: RecordingStatus
+    duration_s: float = Field(ge=0.0)
+    frame_count: int = Field(ge=0)
+    measured_fps: float = Field(ge=0.0)
+    bytes: int = Field(ge=0)
+    width: int = Field(ge=0)
+    height: int = Field(ge=0)
+    codec: Literal["h264"] = "h264"
+    dropped_secure_frames: int = Field(default=0, ge=0)
+    event_count: int = Field(default=0, ge=0)
+    capture_bounds: Rect
+    backing_scale: float = Field(gt=0.0)
+
+
+class RecordStatusResult(_WireModel):
+    """Response payload for ``POST /record/status``."""
+
+    active: bool
+    recording_id: str | None = None
+    path: str | None = None
+    events_path: str | None = None
+    elapsed_s: float = Field(default=0.0, ge=0.0)
+    frame_count: int = Field(default=0, ge=0)
+    bytes: int = Field(default=0, ge=0)
+    width: int | None = Field(default=None, ge=0)
+    height: int | None = Field(default=None, ge=0)
+    fps: int | None = Field(default=None, ge=1)
+    last_stopped: RecordStopResult | None = None
+
+
 class CursorStateParams(_WireModel):
     """Backwards-compatible ``proto: 1`` parameters for ``POST /cursor/state``."""
 
@@ -925,6 +998,11 @@ __all__ = [
     "PermissionState",
     "Permissions",
     "Receipt",
+    "RecordScope",
+    "RecordStartResult",
+    "RecordStatusResult",
+    "RecordStopResult",
+    "RecordingStatus",
     "Rect",
     "RpcError",
     "RpcErrorResponse",

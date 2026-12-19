@@ -651,7 +651,11 @@ MEASURED_TOKENS: dict[str, int] = {
     # public `i` label and privacy guidance in the tool://computer description).
     # RE-MEASURED 2026-12-17 via this ledger: 1484 -> 1580 (+96 deferred tokens
     # for background leases, cursor scope and worker/browser guidance).
-    "computer": 1580,
+    # RE-MEASURED 2026-12-18 via this ledger (computer screen recording):
+    # 1580 -> 1911 (+331 deferred tokens for record_start, record_stop,
+    # record_status and their 9 parameters in tool://computer; deferred so
+    # start-of-session wire context budget is unchanged).
+    "computer": 1911,
     "console": 1228,
     # The ordered-hunks and anchor-line descriptions were shortened without
     # changing their contract; this is the measured tool://edit cost (347 -> 326).

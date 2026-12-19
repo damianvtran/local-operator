@@ -1682,6 +1682,41 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                 fields=("permission",),
             ),
             ToolDocOp(
+                op="record_start",
+                blurb=(
+                    "Start H.264 MP4 recording of a window or display (macOS "
+                    "screen_recording_video); runs alongside leases."
+                ),
+                fields=(
+                    "path",
+                    "scope",
+                    "app_id",
+                    "window_id",
+                    "fps",
+                    "max_width",
+                    "show_cursor",
+                    "timeout_s",
+                    "max_bytes",
+                    "record_events",
+                    "app_ids",
+                ),
+            ),
+            ToolDocOp(
+                op="record_stop",
+                blurb=(
+                    "Stop active recording (or collect unconsumed auto-stop receipt) "
+                    "and finalize MP4."
+                ),
+                fields=("recording_id",),
+            ),
+            ToolDocOp(
+                op="record_status",
+                blurb=(
+                    "Read-only recording status, elapsed stats, and any unconsumed "
+                    "auto-stop receipt."
+                ),
+            ),
+            ToolDocOp(
                 op="worker_start",
                 blurb=(
                     "Start a steerable worker. Single-app workers default to background; "
