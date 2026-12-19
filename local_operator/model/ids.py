@@ -40,6 +40,13 @@ _OPENAI_DEVELOPER_INSTRUCTIONS_RE = re.compile(
 #: ``gemma-3-27b``, ``xgemini-4`` and ``gemini-exp-1206`` do not match.
 _GEMINI_VERSION_RE = re.compile(r"^gemini-(\d+)(?:\.(\d+))?(?:-|$)")
 
+#: Unversioned Gemini 4-series elemental model ids (released without ``-4-`` in
+#: the slug, e.g. ``gemini-helium`` / ``gemini-helium-20261218``). Checked only
+#: on the cleaned final path segment so ``gemini-exp-1206``, ``gemma-*``, and
+#: ``xgemini-4`` stay unaffected while Gemini 4+ wire rules (implicit cache
+#: telemetry, thoughtSignature replay, 1h cache TTL, sampling omission) apply.
+_GEMINI_UNVERSIONED_4_RE = re.compile(r"^gemini-helium(?:-|$)")
+
 #: Recognizes any Gemini family id on the cleaned final path segment, including
 #: unversioned experimental ids (``gemini-exp-1206``) while excluding sibling
 #: families (``gemma-3-27b``), substrings (``xgemini-4``, ``my-gemini-proxy``),
@@ -66,15 +73,20 @@ def gemini_model_version(model_id: str) -> tuple[int, int] | None:
     """Return ``(major, minor)`` for a versioned Gemini model id, else ``None``.
 
     Minor defaults to ``0`` when absent (``gemini-4-neon`` -> ``(4, 0)``).
-    Unversioned experimental ids (``gemini-exp-1206``), non-Gemini families
-    (``gemma-3-27b``), and opaque routers (``openrouter/auto``) return ``None``.
+    Unversioned Gemini 4-series elemental models (``gemini-helium``) map to
+    ``(4, 0)``. Unversioned experimental ids (``gemini-exp-1206``), non-Gemini
+    families (``gemma-3-27b``), and opaque routers (``openrouter/auto``) return
+    ``None``.
     """
-    match = _GEMINI_VERSION_RE.match(_strip_gemini_segment(model_id))
-    if match is None:
-        return None
-    major = int(match.group(1))
-    minor = int(match.group(2)) if match.group(2) is not None else 0
-    return (major, minor)
+    segment = _strip_gemini_segment(model_id)
+    match = _GEMINI_VERSION_RE.match(segment)
+    if match is not None:
+        major = int(match.group(1))
+        minor = int(match.group(2)) if match.group(2) is not None else 0
+        return (major, minor)
+    if _GEMINI_UNVERSIONED_4_RE.match(segment) is not None:
+        return (4, 0)
+    return None
 
 
 def is_gemini_model(model_id: str) -> bool:

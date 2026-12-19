@@ -526,6 +526,9 @@ async def test_v1_models_probes_providers_concurrently_and_closes_all_controller
                 active -= 1
 
     monkeypatch.setattr(models_route, "available_models", concurrent_available_models)
+    monkeypatch.setattr(
+        models_route, "_refresh_price_catalogue_for_rows", lambda pairs, **_kw: False
+    )
     monkeypatch.setattr(models_route, "_enrich_prices", lambda pairs: {})
     monkeypatch.setattr(
         "local_operator.providers.registry.provider_env_key", lambda *_a, **_k: None
@@ -600,6 +603,9 @@ async def test_v1_models_closes_controller_on_error_and_handles_provider_timeout
         return [DiscoveredModel(id=f"{provider_id}-fast", name=provider_id)], "ok"
 
     monkeypatch.setattr(models_route, "available_models", slow_anthropic)
+    monkeypatch.setattr(
+        models_route, "_refresh_price_catalogue_for_rows", lambda pairs, **_kw: False
+    )
     monkeypatch.setattr(models_route, "_enrich_prices", lambda pairs: {})
     monkeypatch.setattr(
         "local_operator.providers.registry.provider_env_key", lambda *_a, **_k: None

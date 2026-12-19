@@ -4049,6 +4049,10 @@ def _projection(monkeypatch, providers):
         return providers
 
     monkeypatch.setattr("local_operator.model.prices.models_dev_providers", fake)
+    monkeypatch.setattr(
+        "local_operator.model.prices.refresh_models_dev_providers",
+        lambda *_args, **_kwargs: (providers, False),
+    )
     return reads
 
 
@@ -4293,6 +4297,458 @@ def test_the_static_catalogue_reads_nothing_and_still_paints(controller, monkeyp
     assert controller.static_catalogue()
 
 
+@pytest.mark.asyncio
+async def test_live_catalogue_refreshes_stale_models_dev_for_vertex_and_ai_studio_gemini_helium(
+    controller, store, tmp_path, monkeypatch
+) -> None:
+    """``live_catalogue`` refreshes a stale ``models-dev.listing.json`` when
+    newly discovered Vertex AI / AI Studio rows (``gemini-helium``) are absent,
+    invalidates model-info memos, and populates 1M context, canonical labels,
+    prices, audio input, and the 5-rung effort ladder."""
+    import json
+
+    from local_operator.model import prices
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    cache_dir = tmp_path / ".local-operator" / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    # Plant a stale (20m old) models.dev projection lacking gemini-helium.
+    stale_projection = prices.project(
+        {
+            "google": {"id": "google", "models": {}},
+            "google-vertex": {"id": "google-vertex", "models": {}},
+        },
+        '"stale-etag"',
+    )
+    (cache_dir / f"{prices.PRICE_CATALOGUE_KEY}.json").write_text(
+        json.dumps({"fetched_at": time.time() - 20 * 60, "payload": stale_projection}),
+        encoding="utf-8",
+    )
+
+    helium_entry = {
+        "id": "gemini-helium",
+        "name": "Gemini Helium",
+        "cost": {"input": 1.5, "output": 7.5, "cache_read": 0.15},
+        "limit": {"context": 1_048_576, "output": 65_536},
+        "modalities": {"input": ["text", "image", "audio"], "output": ["text"]},
+        "reasoning_options": [
+            {"type": "effort", "values": ["minimal", "low", "medium", "high", "xhigh"]}
+        ],
+    }
+    fresh_body = {
+        "google": {"id": "google", "models": {"gemini-helium": helium_entry}},
+        "google-vertex": {"id": "google-vertex", "models": {"gemini-helium": helium_entry}},
+    }
+    requests_seen: list[dict[str, Any]] = []
+
+    def fake_get(url: str, **kwargs: Any) -> httpx.Response:
+        requests_seen.append({"url": url, "headers": dict(kwargs.get("headers") or {})})
+        return httpx.Response(
+            200,
+            json=fresh_body,
+            headers={"etag": '"fresh-etag"'},
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr("httpx.get", fake_get)
+
+    store.upsert_credential("google-vertex", {"key": "AQ.vertex", "type": "api_key"})
+    store.upsert_credential("google", {"key": "AIza.studio", "type": "api_key"})
+    _listing(
+        monkeypatch,
+        {
+            "google-vertex": [DiscoveredModel(id="gemini-helium", name="gemini-helium")],
+            "google": [DiscoveredModel(id="gemini-helium", name="gemini-helium")],
+        },
+        status="cached",
+    )
+
+    invalidations: list[str] = []
+    from local_operator.model import configure as configure_mod
+
+    real_invalidate = configure_mod.invalidate_model_info_cache
+
+    def spy_invalidate() -> None:
+        invalidations.append("invalidated")
+        real_invalidate()
+
+    monkeypatch.setattr(configure_mod, "invalidate_model_info_cache", spy_invalidate)
+
+    entries, _statuses = await controller.live_catalogue(providers={"google-vertex", "google"})
+
+    assert len(requests_seen) == 1
+    assert requests_seen[0]["headers"] == {"If-None-Match": '"stale-etag"'}
+    assert invalidations == ["invalidated"]
+
+    by_sel = _by_selector(entries)
+    vertex = by_sel["google-vertex/gemini-helium"]
+    assert vertex.label == "Vertex Gemini Helium"
+    assert vertex.context_window == 1_048_576
+    assert vertex.max_output_tokens == 65_536
+    assert (vertex.input_price, vertex.output_price) == (1.5, 7.5)
+    assert vertex.reasoning_efforts == ("minimal", "low", "medium", "high", "xhigh")
+    assert vertex.supports_audio_input is True
+
+    studio = by_sel["google/gemini-helium"]
+    assert studio.label == "Gemini Helium"
+    assert studio.context_window == 1_048_576
+    assert studio.max_output_tokens == 65_536
+    assert (studio.input_price, studio.output_price) == (1.5, 7.5)
+    assert studio.reasoning_efforts == ("minimal", "low", "medium", "high", "xhigh")
+    assert studio.supports_audio_input is True
+
+
+@pytest.mark.asyncio
+async def test_live_catalogue_skips_models_dev_refresh_for_non_live_listing_statuses(
+    controller, store, monkeypatch
+) -> None:
+    """``live_catalogue`` must NOT trigger ``prices.refresh_models_dev_providers``
+    (zero HTTP to ``models.dev``) when providers only return ``static``,
+    ``unauthenticated``, ``reauth_required``, ``empty``, or
+    ``owner_unavailable``, while still applying disk-only ``_enrich_prices``."""
+    from local_operator.model import prices
+    from local_operator.providers.controller import REAUTH_REQUIRED_STATUS
+
+    # Dead Vertex OAuth grant converts discovery's ``unauthenticated`` into
+    # ``REAUTH_REQUIRED_STATUS`` without touching the network.
+    store.upsert_credential(
+        "google-vertex",
+        {"type": "oauth", "access": "synthetic", "refresh": "synthetic"},
+    )
+    monkeypatch.setattr(store, "grant_is_dead", lambda _cid: True, raising=False)
+
+    per_provider_result: dict[str, tuple[list[DiscoveredModel], str]] = {
+        "google-vertex": (
+            [DiscoveredModel(id="gemini-helium", name="gemini-helium")],
+            "unauthenticated",
+        ),
+        "google": (
+            [DiscoveredModel(id="gemini-helium", name="gemini-helium")],
+            "static",
+        ),
+        "anthropic": (
+            [DiscoveredModel(id="claude-fable-5-1", name="claude-fable-5-1")],
+            "unauthenticated",
+        ),
+        "openai": (
+            [DiscoveredModel(id="gpt-5.4", name="gpt-5.4")],
+            "empty",
+        ),
+        "deepseek": (
+            [DiscoveredModel(id="deepseek-chat", name="deepseek-chat")],
+            "owner_unavailable",
+        ),
+    }
+
+    def fake_available_models(provider_id: str, **_kwargs: Any):
+        return per_provider_result[provider_id]
+
+    monkeypatch.setattr(
+        "local_operator.providers.controller.available_models", fake_available_models
+    )
+    # Disk-only projection must still enrich rows even though refresh is skipped.
+    monkeypatch.setattr(
+        prices,
+        "models_dev_providers",
+        lambda **_kwargs: {
+            "google": {
+                "gemini-helium": {
+                    "name": "Gemini Helium",
+                    "cost": {"input": 1.5, "output": 7.5},
+                    "limit": {"context": 1_048_576, "output": 65_536},
+                }
+            }
+        },
+    )
+
+    refresh_calls: list[list[tuple[str, str]]] = []
+
+    def spy_refresh(missing, **_kwargs: Any):
+        refresh_calls.append(list(missing))
+        raise AssertionError("refresh_models_dev_providers must not run for non-live statuses")
+
+    def no_network(*_args: Any, **_kwargs: Any):
+        raise AssertionError("models.dev HTTP must not fire for non-live statuses")
+
+    monkeypatch.setattr(prices, "refresh_models_dev_providers", spy_refresh)
+    monkeypatch.setattr("httpx.get", no_network)
+    monkeypatch.setattr("httpx.Client.send", no_network)
+
+    entries, statuses = await controller.live_catalogue(providers=set(per_provider_result))
+
+    assert statuses == {
+        "google-vertex": REAUTH_REQUIRED_STATUS,
+        "google": "static",
+        "anthropic": "unauthenticated",
+        "openai": "empty",
+        "deepseek": "owner_unavailable",
+    }
+    assert refresh_calls == []
+    studio = _by_selector(entries)["google/gemini-helium"]
+    assert studio.label == "Gemini Helium"
+    assert (studio.input_price, studio.output_price) == (1.5, 7.5)
+    assert studio.context_window == 1_048_576
+
+
+def test_enrich_prices_replaces_echo_names_fills_free_and_unpriced_and_blocks_openrouter_effort(
+    tmp_path, monkeypatch
+) -> None:
+    """``_enrich_prices`` fills missing metadata for priced, free, and unpriced
+    models.dev rows, replaces echo names, and never leaks OpenRouter effort
+    ladders onto direct providers."""
+    from local_operator.providers.controller import _enrich_prices
+
+    projection = {
+        "google-vertex": {
+            "gemini-helium": {
+                "name": "Gemini Helium",
+                "cost": {"input": 1.5, "output": 7.5, "cache_read": 0.15},
+                "limit": {"context": 1_048_576, "output": 65_536},
+                "input_modalities": ["text", "image", "audio"],
+                "output_modalities": ["text"],
+                "effort_levels": ["minimal", "low", "medium", "high", "xhigh"],
+            },
+            "gemini-free-preview": {
+                "name": "Gemini Free Preview",
+                "cost": {"input": 0, "output": 0},
+                "limit": {"context": 1_048_576, "output": 32_768},
+                "input_modalities": ["text", "audio"],
+                "output_modalities": ["text"],
+                "effort_levels": ["low", "medium", "high"],
+            },
+            "gemini-unpriced-stub": {
+                "name": "Gemini Unpriced Stub",
+                "cost": {},
+                "limit": {"context": 512_000, "output": 16_384},
+                "input_modalities": ["text", "audio"],
+                "output_modalities": ["text"],
+                "effort_levels": ["low", "high"],
+            },
+        },
+        "anthropic": {},
+    }
+    _projection(monkeypatch, projection)
+
+    vertex_def = get_provider_definition("google-vertex")
+    anthropic_def = get_provider_definition("anthropic")
+    openrouter_def = get_provider_definition("openrouter")
+    assert vertex_def is not None and anthropic_def is not None and openrouter_def is not None
+
+    openrouter_rows = [
+        DiscoveredModel(
+            id="google/gemini-or-only",
+            name="Google: Gemini OR Only",
+            context_window=2_000_000,
+            max_tokens=65_536,
+            input_price=2.0,
+            output_price=8.0,
+            reasoning_efforts=("low", "high"),
+        ),
+        DiscoveredModel(
+            id="anthropic/claude-or-only",
+            name="Anthropic: Claude OR Only",
+            context_window=200_000,
+            input_price=3.0,
+            output_price=15.0,
+            reasoning_efforts=("low", "high"),
+        ),
+    ]
+
+    enriched = _enrich_prices(
+        [
+            (
+                vertex_def,
+                [
+                    # Priced row with echo name & missing window/effort: keep prices, fill gaps.
+                    DiscoveredModel(
+                        id="gemini-helium",
+                        name="gemini-helium",
+                        input_price=9.0,
+                        output_price=18.0,
+                    ),
+                    # Free models.dev row with "Unknown" name: fill free + all metadata.
+                    DiscoveredModel(id="gemini-free-preview", name="Unknown"),
+                    # Unpriced models.dev stub with echo name: fill metadata, keep prices unset.
+                    DiscoveredModel(id="gemini-unpriced-stub", name="models/gemini-unpriced-stub"),
+                    # OpenRouter-only fallback on Vertex: price/window filled, effort NOT leaked.
+                    DiscoveredModel(id="gemini-or-only", name="gemini-or-only"),
+                ],
+            ),
+            (
+                anthropic_def,
+                [DiscoveredModel(id="claude-or-only", name="claude-or-only")],
+            ),
+            (openrouter_def, openrouter_rows),
+        ],
+        cache_dir=tmp_path,
+    )
+
+    v_by_id = {row.id: row for row in enriched["google-vertex"]}
+
+    helium = v_by_id["gemini-helium"]
+    assert (helium.input_price, helium.output_price) == (9.0, 18.0)
+    assert helium.name == "Gemini Helium"
+    assert helium.context_window == 1_048_576
+    assert helium.max_tokens == 65_536
+    assert helium.supports_audio_input is True
+    assert helium.reasoning_efforts == ("minimal", "low", "medium", "high", "xhigh")
+
+    free_row = v_by_id["gemini-free-preview"]
+    assert free_row.free is True
+    assert (free_row.input_price, free_row.output_price) == (0.0, 0.0)
+    assert free_row.name == "Gemini Free Preview"
+    assert free_row.context_window == 1_048_576
+    assert free_row.max_tokens == 32_768
+    assert free_row.supports_audio_input is True
+    assert free_row.reasoning_efforts == ("low", "medium", "high")
+
+    stub = v_by_id["gemini-unpriced-stub"]
+    assert stub.free is False
+    assert (stub.input_price, stub.output_price) == (0.0, 0.0)
+    assert stub.name == "Gemini Unpriced Stub"
+    assert stub.context_window == 512_000
+    assert stub.max_tokens == 16_384
+    assert stub.supports_audio_input is True
+    assert stub.reasoning_efforts == ("low", "high")
+
+    or_vertex = v_by_id["gemini-or-only"]
+    assert (or_vertex.input_price, or_vertex.output_price) == (2.0, 8.0)
+    assert or_vertex.context_window == 2_000_000
+    assert or_vertex.reasoning_efforts is None, "OpenRouter must never leak effort ladders"
+
+    or_anth = enriched["anthropic"][0]
+    assert (or_anth.input_price, or_anth.output_price) == (3.0, 15.0)
+    assert or_anth.reasoning_efforts is None, "non-catalogue provider must not gain effort ladder"
+
+
+def test_enrich_prices_and_refresh_preserve_curated_title_case_names(tmp_path, monkeypatch) -> None:
+    """Curated title-case names (``GPT-4o``, ``Grok-3``, ``GLM-5``,
+    ``GLM-4.7-Flash``) are real human names, so ``_enrich_prices`` must not
+    overwrite them with OpenRouter strings and ``_refresh_price_catalogue_for_rows``
+    must not treat them as missing."""
+    from local_operator.model import prices
+    from local_operator.providers.controller import (
+        _enrich_prices,
+        _refresh_price_catalogue_for_rows,
+    )
+
+    _projection(monkeypatch, {})
+    refresh_calls: list[list[tuple[str, str]]] = []
+
+    def spy_refresh(missing, **_kwargs):
+        refresh_calls.append(list(missing))
+        return {}, False
+
+    monkeypatch.setattr(prices, "refresh_models_dev_providers", spy_refresh)
+
+    openai_def = get_provider_definition("openai")
+    xai_def = get_provider_definition("xai")
+    zai_def = get_provider_definition("zai")
+    openrouter_def = get_provider_definition("openrouter")
+    assert (
+        openai_def is not None
+        and xai_def is not None
+        and zai_def is not None
+        and openrouter_def is not None
+    )
+
+    listed = [
+        (
+            openai_def,
+            [
+                DiscoveredModel(
+                    id="gpt-4o",
+                    name="GPT-4o",
+                    context_window=128_000,
+                    max_tokens=16_384,
+                    input_price=2.5,
+                    output_price=10.0,
+                    supports_audio_input=False,
+                )
+            ],
+        ),
+        (
+            xai_def,
+            [
+                DiscoveredModel(
+                    id="grok-3",
+                    name="Grok-3",
+                    context_window=131_072,
+                    max_tokens=16_384,
+                    input_price=3.0,
+                    output_price=15.0,
+                    supports_audio_input=False,
+                )
+            ],
+        ),
+        (
+            zai_def,
+            [
+                DiscoveredModel(
+                    id="glm-5",
+                    name="GLM-5",
+                    context_window=200_000,
+                    max_tokens=16_384,
+                    input_price=1.0,
+                    output_price=3.0,
+                    supports_audio_input=False,
+                ),
+                DiscoveredModel(
+                    id="glm-4.7-flash",
+                    name="GLM-4.7-Flash",
+                    context_window=200_000,
+                    max_tokens=16_384,
+                    free=True,
+                    supports_audio_input=False,
+                ),
+            ],
+        ),
+        (
+            openrouter_def,
+            [
+                DiscoveredModel(
+                    id="openai/gpt-4o",
+                    name="OpenAI: GPT-4o",
+                    context_window=128_000,
+                    input_price=2.5,
+                    output_price=10.0,
+                ),
+                DiscoveredModel(
+                    id="x-ai/grok-3",
+                    name="xAI: Grok 3",
+                    context_window=131_072,
+                    input_price=3.0,
+                    output_price=15.0,
+                ),
+                DiscoveredModel(
+                    id="z-ai/glm-5",
+                    name="Z.AI: GLM 5",
+                    context_window=200_000,
+                    input_price=1.0,
+                    output_price=3.0,
+                ),
+                DiscoveredModel(
+                    id="z-ai/glm-4.7-flash",
+                    name="Z.AI: GLM 4.7 Flash",
+                    context_window=200_000,
+                    input_price=0.5,
+                    output_price=1.5,
+                ),
+            ],
+        ),
+    ]
+
+    assert _refresh_price_catalogue_for_rows(listed, cache_dir=tmp_path) is False
+    assert refresh_calls == []
+
+    enriched = _enrich_prices(listed, cache_dir=tmp_path)
+    assert enriched["openai"][0].name == "GPT-4o"
+    assert enriched["xai"][0].name == "Grok-3"
+    assert [row.name for row in enriched["zai"]] == ["GLM-5", "GLM-4.7-Flash"]
+
+
 # ---------------------------------------------------------------------------
 # Credential-change invalidation (ported from bbqben's #535)
 # ---------------------------------------------------------------------------
@@ -4482,6 +4938,10 @@ def _spy_available_models(monkeypatch, *, live: dict[str, list[str]] | None = No
         return [DiscoveredModel(id=model_id, name=model_id) for model_id in ids], "ok"
 
     monkeypatch.setattr("local_operator.providers.controller.available_models", fake)
+    monkeypatch.setattr(
+        "local_operator.model.prices.refresh_models_dev_providers",
+        lambda *_args, **_kwargs: (None, False),
+    )
     return calls
 
 

@@ -1012,3 +1012,80 @@ def test_a_swallowed_price_leg_fault_is_reported_to_the_metadata_memo(
     with catalogue.collect_unavailable() as healthy:
         prices.price_catalogue_row("anthropic", "claude-fable-5-1", cache_dir=tmp_path)
     assert healthy == []
+
+
+def test_refresh_models_dev_providers_refetches_when_missing_id_in_stale_doc(tmp_path) -> None:
+    """``refresh_models_dev_providers`` sends ``If-None-Match`` when a newly
+    discovered model is missing from a cached projection older than
+    ``MISS_REFETCH_MIN_AGE_S``, skips when already present or younger, and
+    never raises on error."""
+    helium_entry = {
+        "id": "gemini-helium",
+        "name": "Gemini Helium",
+        "cost": {"input": 1.5, "output": 7.5, "cache_read": 0.15},
+        "limit": {"context": 1_048_576, "output": 65_536},
+        "modalities": {"input": ["text", "image", "audio"], "output": ["text"]},
+        "reasoning_options": [
+            {"type": "effort", "values": ["minimal", "low", "medium", "high", "xhigh"]}
+        ],
+    }
+    updated = json.loads(json.dumps(_MODELS_DEV_BODY))
+    updated.setdefault("google", {"id": "google", "models": {}})["models"][
+        "gemini-helium"
+    ] = helium_entry
+    updated.setdefault("google-vertex", {"id": "google-vertex", "models": {}})["models"][
+        "gemini-helium"
+    ] = helium_entry
+
+    # 1. Stale cached projection (> MISS_REFETCH_MIN_AGE_S) lacking gemini-helium -> refetches.
+    _plant(tmp_path, project(_MODELS_DEV_BODY, '"stale-etag"'), age_s=20 * 60)
+    recorder = _Canned([_ok(updated, '"fresh-etag"')])
+    with patch("httpx.get", recorder):
+        providers, fetched = prices.refresh_models_dev_providers(
+            [
+                ("google-vertex", "gemini-helium"),
+                ("google", "gemini-helium"),
+                ("ollama", "ignored"),
+            ],
+            cache_dir=tmp_path,
+        )
+
+    assert fetched is True
+    assert providers is not None
+    assert "gemini-helium" in providers["google-vertex"]
+    assert "gemini-helium" in providers["google"]
+    assert len(recorder.calls) == 1
+    assert recorder.calls[0]["headers"] == {"If-None-Match": '"stale-etag"'}
+
+    # 2. All ids already present -> skips refetch (zero HTTP).
+    no_more = _Canned([])
+    with patch("httpx.get", no_more):
+        providers2, fetched2 = prices.refresh_models_dev_providers(
+            [("google-vertex", "gemini-helium"), ("google", "gemini-helium")],
+            cache_dir=tmp_path,
+        )
+    assert fetched2 is False
+    assert providers2 is not None and "gemini-helium" in providers2["google-vertex"]
+    assert no_more.calls == []
+
+    # 3. Document younger than MISS_REFETCH_MIN_AGE_S lacking an id -> skips refetch.
+    _plant(tmp_path, project(_MODELS_DEV_BODY, '"young-etag"'), age_s=60)
+    with patch("httpx.get", no_more):
+        providers3, fetched3 = prices.refresh_models_dev_providers(
+            [("google-vertex", "gemini-helium")],
+            cache_dir=tmp_path,
+        )
+    assert fetched3 is False
+    assert providers3 is not None and "gemini-helium" not in providers3.get("google-vertex", {})
+    assert no_more.calls == []
+
+    # 4. Internal exception never raises and reports unavailability.
+    with (
+        patch.object(prices, "read_listing", side_effect=RuntimeError("boom")),
+        catalogue.collect_unavailable() as unavailable,
+    ):
+        err_providers, err_fetched = prices.refresh_models_dev_providers(
+            [("google-vertex", "gemini-helium")], cache_dir=tmp_path
+        )
+    assert (err_providers, err_fetched) == (None, False)
+    assert "models.dev catalogue" in unavailable

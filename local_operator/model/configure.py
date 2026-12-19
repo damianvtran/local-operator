@@ -1424,6 +1424,10 @@ def build_model_spec(hosting: str, model_name: str, info: ModelInfo | None = Non
         # `gemini-2.5-pro` — the same model, a different string. This is the one
         # comparison in the file that has to agree with that matcher.
         resolved_name = ""
+    if resolved_name:
+        from local_operator.model.naming import canonical_display_name
+
+        resolved_name = canonical_display_name(canonical, str(model_name), resolved_name)
 
     spec = ModelSpec(
         provider=canonical,
@@ -2368,6 +2372,10 @@ def info_from_discovered_model(
     info = fallback.model_copy(deep=True)
     info.id = row.id
     info.name = row.name or info.name or row.id
+    if provider == "google-vertex" and info.name:
+        from local_operator.model.naming import canonical_display_name
+
+        info.name = canonical_display_name(provider, info.id, info.name)
     if row.context_window > 0:
         info.context_window = row.context_window
         info.default_context_window = row.default_context_window
@@ -2504,7 +2512,7 @@ def _remaining_budget(started: float) -> float:
     return max(0.01, DEFAULT_TIMEOUT_S - (time.monotonic() - started))
 
 
-def _fill_from_row(info: ModelInfo, row: "DiscoveredModel") -> ModelInfo:
+def _fill_from_row(info: ModelInfo, row: "DiscoveredModel", *, provider: str = "") -> ModelInfo:
     """``info`` with its HOLES filled from a second-hand catalogue row.
 
     .. note::
@@ -2555,8 +2563,20 @@ def _fill_from_row(info: ModelInfo, row: "DiscoveredModel") -> ModelInfo:
             info.long_context_cache_reads_price = row.long_context_cache_read_price
         if row.long_context_cache_write_price > 0:
             info.long_context_cache_writes_price = row.long_context_cache_write_price
-    if (not info.name or info.name == info.id) and row.name:
+    from local_operator.model.naming import (
+        canonical_display_name,
+        is_missing_or_echo_name,
+    )
+
+    if is_missing_or_echo_name(info.name, info.id) and row.name:
         info.name = row.name
+    if provider == "google-vertex" and info.name:
+        info.name = canonical_display_name(provider, info.id, info.name)
+    if info.supports_audio_input is None and row.supports_audio_input is not None:
+        # Three-state contract (prices.py OQ-2): only silence defers; an
+        # explicit False/True from the provider's own listing or static row
+        # stays untouched, and supports_images is never taken from here.
+        info.supports_audio_input = row.supports_audio_input
     if not _has_real_window(info) and row.context_window > 0:
         # A missing window is not cosmetic and not merely a rendering gap: the
         # compaction threshold is derived from it, so an unknown window disables
@@ -2630,7 +2650,7 @@ def _from_price_catalogue(
         # A key with no cost and no limit answers neither question this leg is
         # here for; models.dev carries such stubs for plan catalogues.
         return info
-    return _fill_from_row(info, row)
+    return _fill_from_row(info, row, provider=provider)
 
 
 def _from_aggregator_catalogue(
@@ -3095,6 +3115,7 @@ def invalidate_model_info_cache() -> None:
     # leaving that cached would keep the band on the table's answer for a full
     # bucket after the user pasted the key that would have corrected it.
     _effort_memo.clear()
+    _catalogue_effort_memo.clear()
     # The sampling-support memo is warmed by the same listing read and degrades
     # for the same fixable reasons, so it is invalidated together with it.
     _sampling_support_memo.clear()
@@ -3402,6 +3423,10 @@ def cached_model_info_stale_ok(
                 if mp == canonical and mm == name and mb > best_bucket:
                     if any(dk[:3] == (canonical, name, mb) for dk in degraded_keys):
                         continue
+                    # Never let a windowless prior-bucket memo row bypass
+                    # Step 3 disk enrichment and completeness gating.
+                    if not _has_real_window(minfo):
+                        continue
                     best_bucket = mb
                     best_info = minfo
             if best_info is not None:
@@ -3409,9 +3434,10 @@ def cached_model_info_stale_ok(
 
         # 3. Account- or provider-scoped cached discovery document on disk (zero HTTP).
         account_id: str | None = None
+        is_oauth_cred = False
         if canonical in ("openai", "meta-muse"):
             try:
-                secret, _is_oauth, cred_acct = _catalogue_credential(canonical, base=base)
+                secret, is_oauth_cred, cred_acct = _catalogue_credential(canonical, base=base)
                 account_id = cred_acct or None
                 if canonical == "meta-muse" and not account_id and secret:
                     import hashlib
@@ -3419,6 +3445,8 @@ def cached_model_info_stale_ok(
                     account_id = "credential:" + hashlib.sha256(secret.encode()).hexdigest()
             except Exception:  # noqa: BLE001
                 account_id = None
+                is_oauth_cred = False
+        is_openai_oauth = canonical == "openai" and (is_oauth_cred or account_id is not None)
         try:
             from local_operator.model.discovery import cached_available_models
 
@@ -3433,9 +3461,94 @@ def cached_model_info_stale_ok(
             ):
                 row = _match_row(rows)
                 if row is not None:
-                    return info_from_discovered_model(
+                    from local_operator.model.naming import is_missing_or_echo_name
+
+                    info = info_from_discovered_model(
                         canonical, name, row, _registry_fallback(canonical, name)
                     )
+                    found: Any | None = None
+                    needs_name = is_missing_or_echo_name(info.name, info.id)
+                    if (
+                        not is_mesh_openai
+                        and canonical not in LOCAL_PROVIDER_IDS
+                        and canonical != "deepseek"
+                        and (_needs_enrichment(info) or needs_name)
+                    ):
+                        from local_operator.model import prices
+
+                        # Strictly disk-only enrichment (zero HTTP): fills
+                        # context_window, canonical display name, prices and
+                        # audio modality from cached models.dev / OpenRouter.
+                        # Key on matched ``row.id`` (not raw caller ``name``) so
+                        # ``models/...`` or mixed-case caller ids still match
+                        # models.dev and OpenRouter's vendor namespace.
+                        models_dev = prices.models_dev_providers()
+                        found = prices.price_row(
+                            canonical, row.id, models_dev=models_dev, openrouter=None
+                        )
+                        if (
+                            found is None
+                            or not (found.input_price > 0 or found.output_price > 0 or found.free)
+                        ) and canonical in prices.OPENROUTER_NAMESPACE:
+                            or_rows, or_status = cached_available_models(
+                                "openrouter", config_dir=base, allow_shared=False
+                            )
+                            if or_status == "cached" and or_rows:
+                                found = prices.price_row(
+                                    canonical, row.id, models_dev=models_dev, openrouter=or_rows
+                                )
+                        if found is not None and (
+                            found.input_price > 0
+                            or found.output_price > 0
+                            or found.context_window > 0
+                            or found.name
+                            or found.max_tokens > 0
+                            or found.free
+                        ):
+                            oauth_ctx = (
+                                (
+                                    info.context_window,
+                                    info.default_context_window,
+                                    info.max_context_window,
+                                )
+                                if is_openai_oauth
+                                else None
+                            )
+                            info = _fill_from_row(info, found, provider=canonical)
+                            if oauth_ctx is not None:
+                                (
+                                    info.context_window,
+                                    info.default_context_window,
+                                    info.max_context_window,
+                                ) = oauth_ctx
+                    # Completeness gate: refuse to hand serving.py a bare
+                    # windowless placeholder (context_window=-1 -> 128k) or an
+                    # unpriced, nameless stub when live resolve_model_info can
+                    # refetch models.dev and warm _paint_memo properly.
+                    if (
+                        not is_mesh_openai
+                        and canonical not in LOCAL_PROVIDER_IDS
+                        and not is_openai_oauth
+                    ):
+                        if not _has_real_window(info):
+                            return None
+                        from local_operator.model import prices
+
+                        still_nameless = is_missing_or_echo_name(info.name, info.id)
+                        priced_or_free = bool(
+                            info.input_price
+                            or info.output_price
+                            or row.free
+                            or (found is not None and found.free)
+                        )
+                        if (
+                            canonical != "deepseek"
+                            and canonical in prices._PRICE_CATALOGUE_KEYS
+                            and not priced_or_free
+                            and still_nameless
+                        ):
+                            return None
+                    return info
         except Exception:  # noqa: BLE001
             pass
 
