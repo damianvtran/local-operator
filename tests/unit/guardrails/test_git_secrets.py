@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from local_operator import redaction_shapes
+from local_operator.guardrails import git_secrets as git_secrets_mod
 from local_operator.guardrails.check import (
     BLOCK_MARKER,
     CallContext,
@@ -22,6 +23,9 @@ from local_operator.guardrails.git_secrets import (
     _MAX_UNTRACKED_FILES,
     HIGH_PRECISION_CREDENTIAL_SHAPES,
     PRE_PUSH_SECRET_LEAK_RULE,
+    _collect_added_diff_lines,
+    _extract_git_actions,
+    _read_remote_merge_parents,
     _walk_uninitialized_worktree,
     check_git_secret_leak,
     is_secret_filename,
@@ -1289,3 +1293,775 @@ async def test_r1_1_credential_auth_files_are_refused_on_commit(tmp_path: Path, 
     assert f"{path}:2 (npmrc-auth-token)" in outcome.text
     for secret in (_R11_TOK, _R11_UUID, _R11_B64):
         assert secret not in outcome.text
+
+
+# --- Remote merge-commit handling & combined-diff scanning (PR #5306) -------
+
+# Concatenated so this test source file never carries a literal token shape.
+_MERGE_VENDOR_TOK_1 = "sk-" + "ant-api03-" + "Aa11Bb22Cc33Dd44Ee55Ff66Gg77Hh88"
+_MERGE_VENDOR_TOK_2 = "sk-" + "proj-" + "Zz99Yy88Xx77Ww66Vv55Uu44Tt33Ss22"
+
+
+def _init_repo_with_remote(tmp_path: Path) -> tuple[Path, Path]:
+    """Create a bare ``origin.git`` remote and a cloned repo with ``main`` pushed."""
+    bare = tmp_path / "origin.git"
+    bare.mkdir(parents=True, exist_ok=True)
+    _git(bare, "init", "--bare", "-b", "main")
+    repo = tmp_path / "repo"
+    subprocess.run(
+        ["git", "clone", str(bare), str(repo)],
+        env={**os.environ, **_GIT_ENV},
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=True,
+    )
+    _git(repo, "config", "user.email", "dev@example.com")
+    _git(repo, "config", "user.name", "Test Dev")
+    (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-m", "chore: initial commit")
+    _git(repo, "push", "-u", "origin", "main")
+    return bare, repo
+
+
+def _git_allow_conflict(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(repo),
+        env={**os.environ, **_GIT_ENV},
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+
+
+def test_collect_added_diff_lines_unified_and_combined_diffs() -> None:
+    """``_collect_added_diff_lines`` parses 1-parent unified diffs and N-parent
+    ``diff --cc`` combined diffs with exact line numbers, skipping parent-inherited
+    lines and never mistaking ``+++ `` indented octopus body lines for headers."""
+    unified = (
+        "diff --git a/app.py b/app.py\n"
+        "index 111..222 100644\n"
+        "--- a/app.py\n"
+        "+++ b/app.py\n"
+        "@@ -4,1 +4,2 @@ def f():\n"
+        " keep\n"
+        "+added_on_5\n"
+    ).encode("utf-8")
+    assert _collect_added_diff_lines(unified) == [("app.py", 5, "added_on_5")]
+
+    combined_2 = (
+        "diff --cc shared.py\n"
+        "index 111,222..333\n"
+        "--- a/shared.py\n"
+        "+++ b/shared.py\n"
+        "@@@ -10,1 -12,2 +13,4 @@@\n"
+        "- removed_from_p1\n"
+        " -removed_from_p2\n"
+        "--removed_from_both\n"
+        "+ inherited_from_p2_line_13\n"
+        " +inherited_from_p1_line_14\n"
+        "  context_line_15\n"
+        "++brand_new_line_16\n"
+    ).encode("utf-8")
+    assert _collect_added_diff_lines(combined_2) == [("shared.py", 16, "brand_new_line_16")]
+
+    combined_3 = (
+        "diff --cc oct.py\n"
+        "index 111,222,333..444\n"
+        "--- a/oct.py\n"
+        "+++ b/oct.py\n"
+        "@@@@ -1,0 -1,0 -1,0 +7,3 @@@@\n"
+        "++ inherited_from_p3_line_7\n"
+        "+++def f():\n"
+        "+++    indented_line_9\n"
+    ).encode("utf-8")
+    assert _collect_added_diff_lines(combined_3) == [
+        ("oct.py", 8, "def f():"),
+        ("oct.py", 9, "    indented_line_9"),
+    ]
+
+
+def test_remote_merge_allows_unchanged_upstream_fixtures_including_subdir_and_worktree(
+    tmp_path: Path,
+) -> None:
+    """PR #5306 regression: merging ``origin/main`` carrying upstream token fixtures
+    and upstream-tracked filenames must not false-positive on ``git commit`` from
+    repo root, a subdirectory (even with ``diff.relative=true``), or a linked worktree."""
+    _, repo = _init_repo_with_remote(tmp_path)
+
+    # Feature branch diverges cleanly.
+    _git(repo, "checkout", "-b", "feat")
+    (repo / "feat.py").write_text("FEATURE = True\n", encoding="utf-8")
+    _git(repo, "add", "feat.py")
+    _git(repo, "commit", "-m", "feat: add feature")
+
+    # Upstream main adds unit-test files containing vendor-prefixed-token fixtures
+    # plus an upstream-tracked .env file, and pushes to origin/main.
+    _git(repo, "checkout", "main")
+    (repo / "tests" / "unit").mkdir(parents=True)
+    (repo / "tests" / "unit" / "test_verifier.py").write_text(
+        f'FIXTURE = "{_MERGE_VENDOR_TOK_1}"\n', encoding="utf-8"
+    )
+    (repo / "tests" / "unit" / "test_wiring.py").write_text(
+        f'FIXTURE = "{_MERGE_VENDOR_TOK_2}"\n', encoding="utf-8"
+    )
+    (repo / ".env").write_text("UPSTREAM_FLAG=1\n", encoding="utf-8")
+    _git(repo, "add", "tests", ".env")
+    _git(repo, "commit", "-m", "test: upstream fixtures")
+    _git(repo, "push", "origin", "main")
+
+    # 1. Merge origin/main into feat in main repo (root + subdir with diff.relative=true).
+    _git(repo, "checkout", "feat")
+    _git(repo, "config", "diff.relative", "true")
+    _git(repo, "merge", "--no-commit", "--no-ff", "origin/main")
+
+    assert check_git_secret_leak('git commit -m "merge origin/main"', cwd=str(repo)) is None
+    assert (
+        check_git_secret_leak('git commit -m "merge origin/main"', cwd=str(repo / "tests" / "unit"))
+        is None
+    )
+
+    # Negative control from subdirectory: staging a NEW secret file in repo root
+    # while cwd is ``tests/unit`` must STILL block (proves ``:(top,literal)`` works).
+    (repo / "new_leak[1].py").write_text(f'TOKEN = "{_MERGE_VENDOR_TOK_2}"\n', encoding="utf-8")
+    _git(repo, "add", "new_leak[1].py")
+    sub_hit = check_git_secret_leak(
+        'git commit -m "merge origin/main"', cwd=str(repo / "tests" / "unit")
+    )
+    assert sub_hit is not None
+    assert "new_leak[1].py:1 (vendor-prefixed-token)" in sub_hit[0]
+    assert _MERGE_VENDOR_TOK_2 not in sub_hit[0]
+    _git(repo, "merge", "--abort")
+    (repo / "new_leak[1].py").unlink(missing_ok=True)
+
+    # 2. Linked git worktree (root + subdirectory, plus negative control).
+    wt = tmp_path / "wt-feat"
+    _git(repo, "worktree", "add", "-b", "feat-wt", str(wt), "feat")
+    _git(wt, "merge", "--no-commit", "--no-ff", "origin/main")
+    assert check_git_secret_leak('git commit -m "merge origin/main"', cwd=str(wt)) is None
+    assert (
+        check_git_secret_leak('git commit -m "merge origin/main"', cwd=str(wt / "tests" / "unit"))
+        is None
+    )
+    (wt / "wt_leak.py").write_text(f'TOKEN = "{_MERGE_VENDOR_TOK_2}"\n', encoding="utf-8")
+    _git(wt, "add", "wt_leak.py")
+    wt_hit = check_git_secret_leak(
+        'git commit -m "merge origin/main"', cwd=str(wt / "tests" / "unit")
+    )
+    assert wt_hit is not None
+    assert "wt_leak.py:1 (vendor-prefixed-token)" in wt_hit[0]
+    assert _MERGE_VENDOR_TOK_2 not in wt_hit[0]
+
+
+def test_remote_merge_conflict_resolution_clean_vs_new_leak_exact_line(tmp_path: Path) -> None:
+    """In a conflict-resolved remote merge where ``origin/main`` already carried a
+    token fixture (even shifted by line-number edits), clean resolution is allowed
+    while adding a brand-new token blocks naming ONLY the exact new line."""
+    _, repo = _init_repo_with_remote(tmp_path)
+
+    base_lines = [f"line_{i} = {i}" for i in range(1, 11)]
+    (repo / "sub").mkdir()
+    shared = repo / "sub" / "shared[1].py"
+    shared.write_text("\n".join(base_lines) + "\n", encoding="utf-8")
+    _git(repo, "add", "sub/shared[1].py")
+    _git(repo, "commit", "-m", "chore: seed shared")
+    _git(repo, "push", "origin", "main")
+
+    # Feature branch shifts lines down by adding 3 lines at top and edits line 10.
+    _git(repo, "checkout", "-b", "feat")
+    feat_lines = ["head_1 = 1", "head_2 = 2", "head_3 = 3", *base_lines[:-1], "line_10 = 'feat'"]
+    shared.write_text("\n".join(feat_lines) + "\n", encoding="utf-8")
+    _git(repo, "add", "sub/shared[1].py")
+    _git(repo, "commit", "-m", "feat: edit shared")
+
+    # Upstream main edits line 10 (causing a conflict) and appends an upstream fixture.
+    _git(repo, "checkout", "main")
+    upstream_lines = [*base_lines[:-1], "line_10 = 'main'", f'UPSTREAM = "{_MERGE_VENDOR_TOK_1}"']
+    shared.write_text("\n".join(upstream_lines) + "\n", encoding="utf-8")
+    _git(repo, "add", "sub/shared[1].py")
+    _git(repo, "commit", "-m", "main: add upstream fixture")
+    _git(repo, "push", "origin", "main")
+
+    # Merge origin/main into feat -> conflict on sub/shared[1].py.
+    _git(repo, "checkout", "feat")
+    merge_res = _git_allow_conflict(repo, "merge", "--no-commit", "--no-ff", "origin/main")
+    assert merge_res.returncode != 0
+
+    # Clean conflict resolution keeping the shifted upstream fixture on line 14.
+    clean_resolved = [
+        "head_1 = 1",
+        "head_2 = 2",
+        "head_3 = 3",
+        *base_lines[:-1],
+        "line_10 = 'merged'",
+        f'UPSTREAM = "{_MERGE_VENDOR_TOK_1}"',
+    ]
+    shared.write_text("\n".join(clean_resolved) + "\n", encoding="utf-8")
+    _git(repo, "add", "sub/shared[1].py")
+    assert check_git_secret_leak('git commit -m "merge origin/main"', cwd=str(repo)) is None
+    assert check_git_secret_leak('git commit -m "merge origin/main"', cwd=str(repo / "sub")) is None
+
+    # Leaky conflict resolution introducing a brand-new token on line 16.
+    leaky_resolved = [
+        *clean_resolved,
+        "extra_note = 'ok'",
+        f'NEW_LEAK = "{_MERGE_VENDOR_TOK_2}"',
+    ]
+    shared.write_text("\n".join(leaky_resolved) + "\n", encoding="utf-8")
+    _git(repo, "add", "sub/shared[1].py")
+    for check_cwd in (str(repo), str(repo / "sub")):
+        hit = check_git_secret_leak('git commit -m "merge origin/main"', cwd=check_cwd)
+        assert hit is not None
+        assert "sub/shared[1].py:16 (vendor-prefixed-token)" in hit[0]
+        assert "sub/shared[1].py:14" not in hit[0]
+        assert _MERGE_VENDOR_TOK_1 not in hit[0]
+        assert _MERGE_VENDOR_TOK_2 not in hit[0]
+
+
+def test_remote_merge_still_blocks_new_secret_files_renames_and_code_leaks(tmp_path: Path) -> None:
+    """During a remote merge, staging a new ``.env``, a new leaky code file, or
+    renaming an existing upstream file to ``.env`` must still block."""
+    _, repo = _init_repo_with_remote(tmp_path)
+
+    _git(repo, "checkout", "-b", "feat")
+    (repo / "feat.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", "feat.py")
+    _git(repo, "commit", "-m", "feat: work")
+
+    _git(repo, "checkout", "main")
+    (repo / "upstream_note.txt").write_text("hello upstream\n", encoding="utf-8")
+    (repo / "upstream_fixture.py").write_text(f'TOK = "{_MERGE_VENDOR_TOK_1}"\n', encoding="utf-8")
+    _git(repo, "add", "upstream_note.txt", "upstream_fixture.py")
+    _git(repo, "commit", "-m", "main: upstream files")
+    _git(repo, "push", "origin", "main")
+
+    _git(repo, "checkout", "feat")
+    _git(repo, "merge", "--no-commit", "--no-ff", "origin/main")
+    assert check_git_secret_leak('git commit -m "merge"', cwd=str(repo)) is None
+
+    # 1. Brand-new .env file added during merge.
+    (repo / ".env").write_text("PLAIN=1\n", encoding="utf-8")
+    _git(repo, "add", ".env")
+    env_hit = check_git_secret_leak('git commit -m "merge"', cwd=str(repo))
+    assert env_hit is not None
+    assert "- .env (secret-file)" in env_hit[0]
+    _git(repo, "rm", "--cached", "-f", ".env")
+    (repo / ".env").unlink()
+
+    # 2. Brand-new code file with a secret added during merge.
+    (repo / "leak.py").write_text(
+        f"a = 1\nb = 2\nKEY = '{_MERGE_VENDOR_TOK_2}'\n", encoding="utf-8"
+    )
+    _git(repo, "add", "leak.py")
+    code_hit = check_git_secret_leak('git commit -m "merge"', cwd=str(repo))
+    assert code_hit is not None
+    assert "leak.py:3 (vendor-prefixed-token)" in code_hit[0]
+    assert "upstream_fixture.py" not in code_hit[0]
+    assert _MERGE_VENDOR_TOK_2 not in code_hit[0]
+    _git(repo, "rm", "--cached", "-f", "leak.py")
+    (repo / "leak.py").unlink()
+
+    # 3. Renaming an upstream tracked file into .env during merge (--no-renames catches it).
+    _git(repo, "mv", "upstream_note.txt", ".env")
+    rename_hit = check_git_secret_leak('git commit -m "merge"', cwd=str(repo))
+    assert rename_hit is not None
+    assert "- .env (secret-file)" in rename_hit[0]
+
+
+def test_unpushed_local_branch_merge_still_blocks_with_and_without_remotes(tmp_path: Path) -> None:
+    """Security invariant: merging a local branch NOT reachable from ``--remotes``
+    must still block secrets, both in repos with remotes and local-only repos."""
+    # 1. Repo WITH a remote: unpushed local branch.
+    _, repo = _init_repo_with_remote(tmp_path / "with-remote")
+    _git(repo, "checkout", "-b", "feat")
+    (repo / "feat.py").write_text("ok = True\n", encoding="utf-8")
+    _git(repo, "add", "feat.py")
+    _git(repo, "commit", "-m", "feat: clean")
+
+    _git(repo, "checkout", "-b", "local-leaky", "main")
+    (repo / "local_leak.py").write_text(f'TOK = "{_MERGE_VENDOR_TOK_1}"\n', encoding="utf-8")
+    _git(repo, "add", "local_leak.py")
+    _git(repo, "commit", "-m", "local: secret not pushed")
+
+    _git(repo, "checkout", "feat")
+    _git(repo, "merge", "--no-commit", "--no-ff", "local-leaky")
+    hit_remote_repo = check_git_secret_leak('git commit -m "merge local"', cwd=str(repo))
+    assert hit_remote_repo is not None
+    assert "local_leak.py:1 (vendor-prefixed-token)" in hit_remote_repo[0]
+    assert _MERGE_VENDOR_TOK_1 not in hit_remote_repo[0]
+
+    # 2. Local-only repo WITH NO remotes.
+    local_repo = _init_repo(tmp_path / "local-only")
+    _git(local_repo, "checkout", "-b", "side")
+    (local_repo / "side_leak.py").write_text(f'TOK = "{_MERGE_VENDOR_TOK_2}"\n', encoding="utf-8")
+    _git(local_repo, "add", "side_leak.py")
+    _git(local_repo, "commit", "-m", "side: secret")
+
+    _git(local_repo, "checkout", "main")
+    (local_repo / "main.py").write_text("x = 1\n", encoding="utf-8")
+    _git(local_repo, "add", "main.py")
+    _git(local_repo, "commit", "-m", "main: diverge")
+
+    _git(local_repo, "merge", "--no-commit", "--no-ff", "side")
+    hit_local_only = check_git_secret_leak('git commit -m "merge side"', cwd=str(local_repo))
+    assert hit_local_only is not None
+    assert "side_leak.py:1 (vendor-prefixed-token)" in hit_local_only[0]
+    assert _MERGE_VENDOR_TOK_2 not in hit_local_only[0]
+
+
+def test_octopus_merge_remote_and_unpushed_local_parents(tmp_path: Path) -> None:
+    """In an octopus merge with one remote parent and one unpushed local parent,
+    verbatim remote files are allowed while a secret from the unpushed local parent blocks."""
+    _, repo = _init_repo_with_remote(tmp_path)
+
+    # Diverge main (HEAD).
+    _git(repo, "checkout", "-b", "feat")
+    (repo / "feat.py").write_text("feat = 1\n", encoding="utf-8")
+    _git(repo, "add", "feat.py")
+    _git(repo, "commit", "-m", "feat: commit")
+
+    # Remote parent branch (pushed to origin) carrying an upstream fixture.
+    _git(repo, "checkout", "-b", "upstream-a", "main")
+    (repo / "remote_fixture.py").write_text(f'FIX = "{_MERGE_VENDOR_TOK_1}"\n', encoding="utf-8")
+    _git(repo, "add", "remote_fixture.py")
+    _git(repo, "commit", "-m", "remote: upstream fixture")
+    _git(repo, "push", "-u", "origin", "upstream-a")
+
+    # Unpushed local parent branch carrying a clean file first.
+    _git(repo, "checkout", "-b", "local-clean", "main")
+    (repo / "local_clean.py").write_text("clean = 1\n", encoding="utf-8")
+    _git(repo, "add", "local_clean.py")
+    _git(repo, "commit", "-m", "local: clean")
+
+    # Unpushed local parent branch carrying a secret.
+    _git(repo, "checkout", "-b", "local-leaky", "main")
+    (repo / "local_secret.py").write_text(f'LEAK = "{_MERGE_VENDOR_TOK_2}"\n', encoding="utf-8")
+    _git(repo, "add", "local_secret.py")
+    _git(repo, "commit", "-m", "local: leak")
+
+    # 1. Octopus merge of remote + clean local -> ALLOW.
+    _git(repo, "checkout", "feat")
+    _git(repo, "merge", "--no-commit", "--no-ff", "origin/upstream-a", "local-clean")
+    assert check_git_secret_leak('git commit -m "octopus clean"', cwd=str(repo)) is None
+    _git(repo, "merge", "--abort")
+
+    # 2. Octopus merge of remote + leaky local -> BLOCK on local_secret.py only.
+    _git(repo, "merge", "--no-commit", "--no-ff", "origin/upstream-a", "local-leaky")
+    hit = check_git_secret_leak('git commit -m "octopus leaky"', cwd=str(repo))
+    assert hit is not None
+    assert "local_secret.py:1 (vendor-prefixed-token)" in hit[0]
+    assert "remote_fixture.py" not in hit[0]
+    assert _MERGE_VENDOR_TOK_2 not in hit[0]
+
+
+def test_outgoing_merge_commit_push_combined_diff_exact_lines_and_no_fp(tmp_path: Path) -> None:
+    """``git push`` scanning outgoing merge commits via ``git show`` combined diffs
+    (``diff --cc`` / ``@@@``) allows clean remote merges and flags new conflict-resolution
+    leaks at their exact result line number (never ``:1`` or shifted upstream lines)."""
+    _, repo = _init_repo_with_remote(tmp_path)
+
+    base_lines = [f"line_{i} = {i}" for i in range(1, 10)]
+    (repo / "shared.py").write_text("\n".join(base_lines) + "\n", encoding="utf-8")
+    _git(repo, "add", "shared.py")
+    _git(repo, "commit", "-m", "chore: seed shared")
+    _git(repo, "push", "origin", "main")
+
+    # Feature branch shifts lines down by 2 lines at top and edits line 9.
+    _git(repo, "checkout", "-b", "feat")
+    feat_lines = ["h1 = 1", "h2 = 2", *base_lines[:-1], "line_9 = 'feat'"]
+    (repo / "shared.py").write_text("\n".join(feat_lines) + "\n", encoding="utf-8")
+    _git(repo, "add", "shared.py")
+    _git(repo, "commit", "-m", "feat: edit shared")
+
+    # Upstream main adds an upstream fixture file + edits shared.py with an upstream token.
+    _git(repo, "checkout", "main")
+    (repo / "upstream_test.py").write_text(f'UP = "{_MERGE_VENDOR_TOK_1}"\n', encoding="utf-8")
+    main_lines = [*base_lines[:-1], "line_9 = 'main'", f'UP_TOK = "{_MERGE_VENDOR_TOK_1}"']
+    (repo / "shared.py").write_text("\n".join(main_lines) + "\n", encoding="utf-8")
+    _git(repo, "add", "upstream_test.py", "shared.py")
+    _git(repo, "commit", "-m", "main: upstream token fixtures")
+    _git(repo, "push", "origin", "main")
+
+    # 1. Clean conflict-resolved merge commit -> git push ALLOWS.
+    _git(repo, "checkout", "feat")
+    merge_res = _git_allow_conflict(repo, "merge", "--no-commit", "--no-ff", "origin/main")
+    assert merge_res.returncode != 0
+    clean_lines = [
+        "h1 = 1",
+        "h2 = 2",
+        *base_lines[:-1],
+        "line_9 = 'resolved'",
+        f'UP_TOK = "{_MERGE_VENDOR_TOK_1}"',
+    ]
+    (repo / "shared.py").write_text("\n".join(clean_lines) + "\n", encoding="utf-8")
+    _git(repo, "add", "shared.py")
+    _git(repo, "commit", "-m", "merge origin/main cleanly")
+    assert check_git_secret_leak("git push origin feat", cwd=str(repo)) is None
+
+    # 2. Merge commit whose conflict resolution adds a brand-new token on line 15 -> BLOCKS at :15.
+    _git(repo, "reset", "--hard", "HEAD~1")
+    merge_res2 = _git_allow_conflict(repo, "merge", "--no-commit", "--no-ff", "origin/main")
+    assert merge_res2.returncode != 0
+    leaky_lines = [
+        *clean_lines,  # lines 1..12 (line 12 is shifted upstream UP_TOK)
+        "pad_13 = 13",
+        "pad_14 = 14",
+        f'NEW_TOK = "{_MERGE_VENDOR_TOK_2}"',  # exact line 15
+    ]
+    (repo / "shared.py").write_text("\n".join(leaky_lines) + "\n", encoding="utf-8")
+    _git(repo, "add", "shared.py")
+    _git(repo, "commit", "-m", "merge origin/main with new leak")
+
+    push_hit = check_git_secret_leak("git push origin feat", cwd=str(repo))
+    assert push_hit is not None
+    assert "shared.py:15 (vendor-prefixed-token)" in push_hit[0]
+    assert "shared.py:1 " not in push_hit[0]
+    assert "shared.py:12" not in push_hit[0]
+    assert "upstream_test.py" not in push_hit[0]
+    assert _MERGE_VENDOR_TOK_1 not in push_hit[0]
+    assert _MERGE_VENDOR_TOK_2 not in push_hit[0]
+
+
+def test_remote_merge_truncated_parent_diff_and_name_status_still_blocks_leak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B1 + m2 regression: truncation of a parent diff chunk, a single-file parent
+    diff, a ``--name-status`` query, or a chunk ``head_diff`` during a remote merge
+    must never drop a newly staged secret."""
+    _, repo = _init_repo_with_remote(tmp_path)
+
+    # Feature branch introduces a large file ``a_big.txt`` (~12 KiB, absent from
+    # origin/main) plus several padded files so diffing against origin/main can
+    # trigger truncation independently of diffing against HEAD.
+    _git(repo, "checkout", "-b", "feat")
+    big_lines = [f"big_payload_{i:04d} = {'x' * 60}" for i in range(200)]
+    (repo / "a_big.txt").write_text("\n".join(big_lines) + "\n", encoding="utf-8")
+    for idx in range(8):
+        (repo / f"feat_padding_file_{idx:02d}.txt").write_text(f"pad {idx}\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "feat: large branch file")
+
+    # Upstream main adds a clean upstream fixture and pushes to origin/main.
+    _git(repo, "checkout", "main")
+    (repo / "upstream_fixture.py").write_text(f'UP = "{_MERGE_VENDOR_TOK_1}"\n', encoding="utf-8")
+    _git(repo, "add", "upstream_fixture.py")
+    _git(repo, "commit", "-m", "main: upstream fixture")
+    _git(repo, "push", "origin", "main")
+
+    # Merge origin/main into feat, inject a secret-shaped line at line 1 of
+    # a_big.txt (so BOTH a_big.txt and z_leak.py enter parent diff comparison
+    # and a_big.txt's >4096 B diff vs origin/main truncates the multi-file
+    # chunk before z_leak.py), and add z_leak.py.
+    _git(repo, "checkout", "feat")
+    _git(repo, "merge", "--no-commit", "--no-ff", "origin/main")
+    big_lines_edited = [f'BIG_TOK = "{_MERGE_VENDOR_TOK_1}"', *big_lines[1:]]
+    (repo / "a_big.txt").write_text("\n".join(big_lines_edited) + "\n", encoding="utf-8")
+    (repo / "z_leak.py").write_text(f'TOK = "{_MERGE_VENDOR_TOK_2}"\n', encoding="utf-8")
+    _git(repo, "add", "a_big.txt", "z_leak.py")
+
+    # 1. Chunk p_diff truncates (> 4096 bytes) while head_diff is tiny: per-file
+    #    fallback must isolate z_leak.py and block at z_leak.py:1.
+    real_run_git = git_secrets_mod._run_git
+    per_file_calls: list[list[str]] = []
+
+    def _spy_per_file(args: Any, **kwargs: Any) -> bytes | None:
+        if (
+            len(args) >= 2
+            and args[0] == "diff"
+            and "--unified=0" in args
+            and ":(top,literal)z_leak.py" in args
+            and ":(top,literal)a_big.txt" not in args
+        ):
+            per_file_calls.append(list(args))
+        return real_run_git(args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(git_secrets_mod, "MAX_DIFF_BYTES", 4096)
+        mp.setattr(git_secrets_mod, "_run_git", _spy_per_file)
+        hit = check_git_secret_leak('git commit -m "merge"', cwd=str(repo))
+    assert hit is not None
+    assert per_file_calls, "expected multi-file p_diff truncation to trigger per-file fallback"
+    assert "z_leak.py:1 (vendor-prefixed-token)" in hit[0]
+    assert "upstream_fixture.py" not in hit[0]
+    assert _MERGE_VENDOR_TOK_2 not in hit[0]
+
+    # 2. Single-file p_diff truncation fail-safe: remove z_leak.py and inject a
+    #    secret into line 1 of a_big.txt (whose single-file p_diff > 4096 bytes).
+    _git(repo, "rm", "--cached", "-f", "z_leak.py")
+    (repo / "z_leak.py").unlink()
+    big_lines_leaky = [f'LEAK = "{_MERGE_VENDOR_TOK_2}"', *big_lines[1:]]
+    (repo / "a_big.txt").write_text("\n".join(big_lines_leaky) + "\n", encoding="utf-8")
+    _git(repo, "add", "a_big.txt")
+    with monkeypatch.context() as mp:
+        mp.setattr(git_secrets_mod, "MAX_DIFF_BYTES", 4096)
+        single_hit = check_git_secret_leak('git commit -m "merge"', cwd=str(repo))
+    assert single_hit is not None
+    assert "a_big.txt:1 (vendor-prefixed-token)" in single_hit[0]
+    assert "upstream_fixture.py" not in single_hit[0]
+
+    # 3. m2: chunk head_diff returning None must fail safe to full HEAD scan
+    #    rather than silently skipping the chunk.
+    _git(repo, "checkout", "HEAD", "--", "a_big.txt")
+    (repo / "z_leak.py").write_text(f'TOK = "{_MERGE_VENDOR_TOK_2}"\n', encoding="utf-8")
+    _git(repo, "add", "z_leak.py")
+
+    def _fail_chunk_head_diff(args: Any, **kwargs: Any) -> bytes | None:
+        if (
+            len(args) >= 7
+            and args[:6]
+            == ["diff", "--cached", "--unified=0", "--no-color", "--no-ext-diff", "--no-renames"]
+            and args[6] == "--"
+        ):
+            return None
+        return real_run_git(args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(git_secrets_mod, "_run_git", _fail_chunk_head_diff)
+        m2_hit = check_git_secret_leak('git commit -m "merge"', cwd=str(repo))
+    assert m2_hit is not None
+    assert "z_leak.py:1 (vendor-prefixed-token)" in m2_hit[0]
+
+    # 4. Truncated --name-status vs remote parent (> 120 bytes due to feat_padding
+    #    files) must return False and fall back cleanly to full HEAD filename scan.
+    _git(repo, "rm", "--cached", "-f", "z_leak.py")
+    (repo / "z_leak.py").unlink()
+    (repo / ".env").write_text("PLAIN=1\n", encoding="utf-8")
+    _git(repo, "add", ".env")
+    with monkeypatch.context() as mp:
+        mp.setattr(git_secrets_mod, "MAX_DIFF_BYTES", 120)
+        ns_hit = check_git_secret_leak('git commit -m "merge"', cwd=str(repo))
+    assert ns_hit is not None
+    assert "- .env (secret-file)" in ns_hit[0]
+
+
+def test_remote_merge_typechange_symlink_to_regular_file_blocks(tmp_path: Path) -> None:
+    """B2 regression: replacing a tracked symlink (``link.py`` or ``.env``) with a
+    regular file during a remote merge (status ``T``) must still block."""
+    _, repo = _init_repo_with_remote(tmp_path)
+
+    # Seed symlinks tracked in base commit (present in both HEAD and origin/main)
+    # so replacing them yields status ``T`` against both HEAD and remote parent.
+    (repo / "safe.py").write_text("SAFE = True\n", encoding="utf-8")
+    (repo / "env.example").write_text("EXAMPLE=1\n", encoding="utf-8")
+    os.symlink("safe.py", repo / "link.py")
+    os.symlink("env.example", repo / ".env")
+    _git(repo, "add", "safe.py", "env.example", "link.py", ".env")
+    _git(repo, "commit", "-m", "chore: seed tracked symlinks")
+    _git(repo, "push", "origin", "main")
+
+    _git(repo, "checkout", "-b", "feat")
+    (repo / "feat.py").write_text("ok = True\n", encoding="utf-8")
+    _git(repo, "add", "feat.py")
+    _git(repo, "commit", "-m", "feat: diverge")
+
+    _git(repo, "checkout", "main")
+    (repo / "upstream_fixture.py").write_text(f'UP = "{_MERGE_VENDOR_TOK_1}"\n', encoding="utf-8")
+    os.symlink("safe.py", repo / "upstream_link.py")
+    _git(repo, "add", "upstream_fixture.py", "upstream_link.py")
+    _git(repo, "commit", "-m", "main: upstream fixture and symlink")
+    _git(repo, "push", "origin", "main")
+
+    _git(repo, "checkout", "feat")
+    _git(repo, "merge", "--no-commit", "--no-ff", "origin/main")
+    assert check_git_secret_leak('git commit -m "merge"', cwd=str(repo)) is None
+
+    # 1. Replace tracked symlink link.py with a regular file containing a secret.
+    (repo / "link.py").unlink()
+    (repo / "link.py").write_text(f'TOK = "{_MERGE_VENDOR_TOK_2}"\n', encoding="utf-8")
+    _git(repo, "add", "link.py")
+    code_hit = check_git_secret_leak('git commit -m "merge"', cwd=str(repo))
+    assert code_hit is not None
+    assert "link.py:1 (vendor-prefixed-token)" in code_hit[0]
+    assert "upstream_fixture.py" not in code_hit[0]
+    assert _MERGE_VENDOR_TOK_2 not in code_hit[0]
+    _git(repo, "checkout", "HEAD", "--", "link.py")
+
+    # 2. Replace upstream-only tracked symlink upstream_link.py with regular leaky file.
+    (repo / "upstream_link.py").unlink()
+    (repo / "upstream_link.py").write_text(f'TOK = "{_MERGE_VENDOR_TOK_2}"\n', encoding="utf-8")
+    _git(repo, "add", "upstream_link.py")
+    up_link_hit = check_git_secret_leak('git commit -m "merge"', cwd=str(repo))
+    assert up_link_hit is not None
+    assert "upstream_link.py:1 (vendor-prefixed-token)" in up_link_hit[0]
+    assert "upstream_fixture.py" not in up_link_hit[0]
+    _git(repo, "checkout", "origin/main", "--", "upstream_link.py")
+
+    # 3. Replace tracked symlink .env with a regular file (secret-file typechange).
+    (repo / ".env").unlink()
+    (repo / ".env").write_text("PLAIN_KEY=1\n", encoding="utf-8")
+    _git(repo, "add", ".env")
+    env_hit = check_git_secret_leak('git commit -m "merge"', cwd=str(repo))
+    assert env_hit is not None
+    assert "- .env (secret-file)" in env_hit[0]
+
+
+def test_merge_head_non_commit_sha_is_rejected_fail_closed(tmp_path: Path) -> None:
+    """M2 regression: writing a non-commit object SHA (tree or blob) into
+    ``.git/MERGE_HEAD`` must fail closed and still block staged secrets."""
+    _, repo = _init_repo_with_remote(tmp_path)
+
+    (repo / "leak.py").write_text(f'TOK = "{_MERGE_VENDOR_TOK_1}"\n', encoding="utf-8")
+    _git(repo, "add", "leak.py")
+    tree_sha = _git(repo, "write-tree").stdout.strip()
+    blob_sha = _git(repo, "hash-object", "leak.py").stdout.strip()
+
+    actions = _extract_git_actions('git commit -m "merge"', str(repo), None)
+    assert len(actions) == 1
+    action = actions[0]
+
+    for non_commit_sha in (tree_sha, blob_sha):
+        (repo / ".git" / "MERGE_HEAD").write_text(f"{non_commit_sha}\n", encoding="utf-8")
+        assert _read_remote_merge_parents(action, str(repo), None) == []
+        hit = check_git_secret_leak('git commit -m "merge"', cwd=str(repo))
+        assert hit is not None
+        assert "leak.py:1 (vendor-prefixed-token)" in hit[0]
+        assert _MERGE_VENDOR_TOK_1 not in hit[0]
+
+
+def test_remote_merge_with_diff_noprefix_true_parses_paths(tmp_path: Path) -> None:
+    """m3 regression: ``diff.noprefix=true`` must not break path parsing in
+    remote-merge diffs or ordinary secret-leak scans."""
+    _, repo = _init_repo_with_remote(tmp_path)
+    _git(repo, "config", "diff.noprefix", "true")
+    _git(repo, "config", "diff.mnemonicPrefix", "true")
+    _git(repo, "config", "diff.relative", "true")
+
+    _git(repo, "checkout", "-b", "feat")
+    (repo / "feat.py").write_text("ok = True\n", encoding="utf-8")
+    _git(repo, "add", "feat.py")
+    _git(repo, "commit", "-m", "feat: clean")
+
+    _git(repo, "checkout", "main")
+    (repo / "upstream_fixture.py").write_text(f'UP = "{_MERGE_VENDOR_TOK_1}"\n', encoding="utf-8")
+    _git(repo, "add", "upstream_fixture.py")
+    _git(repo, "commit", "-m", "main: upstream fixture")
+    _git(repo, "push", "origin", "main")
+
+    _git(repo, "checkout", "feat")
+    _git(repo, "merge", "--no-commit", "--no-ff", "origin/main")
+    assert check_git_secret_leak('git commit -m "merge"', cwd=str(repo)) is None
+
+    (repo / "b").mkdir()
+    (repo / "b" / "leak.py").write_text(f'TOK = "{_MERGE_VENDOR_TOK_2}"\n', encoding="utf-8")
+    _git(repo, "add", "b/leak.py")
+    hit = check_git_secret_leak('git commit -m "merge"', cwd=str(repo))
+    assert hit is not None
+    assert "b/leak.py:1 (vendor-prefixed-token)" in hit[0]
+    assert "upstream_fixture.py" not in hit[0]
+
+
+def test_remote_reachability_tiers_origin_head_remote_tip_non_tip_and_local_reject(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify all three remote-reachability tiers (``origin/HEAD`` ancestor,
+    non-default remote branch tip, and non-tip ancestor of a non-default remote
+    branch) accept remote parents while rejecting unpushed local branches."""
+    _, repo = _init_repo_with_remote(tmp_path / "primary")
+
+    # Create a second remote ``upstream`` with branch ``other`` containing two
+    # commits (older non-tip + tip), neither reachable from ``origin/HEAD``.
+    upstream_bare = tmp_path / "upstream.git"
+    upstream_bare.mkdir(parents=True)
+    _git(upstream_bare, "init", "--bare", "-b", "main")
+    _git(repo, "remote", "add", "upstream", str(upstream_bare))
+
+    _git(repo, "checkout", "-b", "other")
+    (repo / "older_fixture.py").write_text(f'OLD = "{_MERGE_VENDOR_TOK_1}"\n', encoding="utf-8")
+    _git(repo, "add", "older_fixture.py")
+    _git(repo, "commit", "-m", "other: older fixture")
+    older_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    (repo / "tip_fixture.py").write_text(f'TIP = "{_MERGE_VENDOR_TOK_2}"\n', encoding="utf-8")
+    _git(repo, "add", "tip_fixture.py")
+    _git(repo, "commit", "-m", "other: tip fixture")
+    tip_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    _git(repo, "push", "upstream", "other")
+
+    # Advance origin/main for Tier 1 testing.
+    _git(repo, "checkout", "main")
+    (repo / "origin_fixture.py").write_text(f'ORIG = "{_MERGE_VENDOR_TOK_1}"\n', encoding="utf-8")
+    _git(repo, "add", "origin_fixture.py")
+    _git(repo, "commit", "-m", "main: origin fixture")
+    _git(repo, "push", "origin", "main")
+    origin_head_sha = _git(repo, "rev-parse", "origin/main").stdout.strip()
+    _git(repo, "remote", "set-head", "origin", "main")
+
+    # Unpushed local branch.
+    _git(repo, "checkout", "-b", "local-only", "HEAD~1")
+    (repo / "local_leak.py").write_text(f'LOC = "{_MERGE_VENDOR_TOK_2}"\n', encoding="utf-8")
+    _git(repo, "add", "local_leak.py")
+    _git(repo, "commit", "-m", "local: unpushed leak")
+
+    # Diverged feature branch.
+    _git(repo, "checkout", "-b", "feat", "main~1")
+    (repo / "feat.py").write_text("ok = True\n", encoding="utf-8")
+    _git(repo, "add", "feat.py")
+    _git(repo, "commit", "-m", "feat: diverge")
+
+    actions = _extract_git_actions('git commit -m "merge"', str(repo), None)
+    assert len(actions) == 1
+    action = actions[0]
+    real_run_git = git_secrets_mod._run_git
+
+    # Tier 1: origin/HEAD ancestor resolves without for-each-ref or rev-list.
+    _git(repo, "merge", "--no-commit", "--no-ff", "origin/main")
+    tier1_cmds: list[str] = []
+
+    def _spy_tier1(args: Any, **kwargs: Any) -> bytes | None:
+        if args:
+            tier1_cmds.append(str(args[0]))
+        return real_run_git(args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(git_secrets_mod, "_run_git", _spy_tier1)
+        assert _read_remote_merge_parents(action, str(repo), None) == [origin_head_sha]
+    assert "for-each-ref" not in tier1_cmds
+    assert "rev-list" not in tier1_cmds
+    assert check_git_secret_leak('git commit -m "merge"', cwd=str(repo)) is None
+    _git(repo, "merge", "--abort")
+
+    # Tier 2: non-default remote tip (upstream/other) resolves via for-each-ref
+    # without needing rev-list.
+    _git(repo, "merge", "--no-commit", "--no-ff", "upstream/other")
+    tier2_cmds: list[str] = []
+
+    def _spy_tier2(args: Any, **kwargs: Any) -> bytes | None:
+        if args:
+            tier2_cmds.append(str(args[0]))
+        return real_run_git(args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(git_secrets_mod, "_run_git", _spy_tier2)
+        assert _read_remote_merge_parents(action, str(repo), None) == [tip_sha]
+    assert "for-each-ref" in tier2_cmds
+    assert "rev-list" not in tier2_cmds
+    assert check_git_secret_leak('git commit -m "merge"', cwd=str(repo)) is None
+    _git(repo, "merge", "--abort")
+
+    # Tier 3: non-tip ancestor of non-default remote branch (upstream/other~1)
+    # resolves via rev-list fallback.
+    _git(repo, "merge", "--no-commit", "--no-ff", older_sha)
+    tier3_cmds: list[str] = []
+
+    def _spy_tier3(args: Any, **kwargs: Any) -> bytes | None:
+        if args:
+            tier3_cmds.append(str(args[0]))
+        return real_run_git(args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(git_secrets_mod, "_run_git", _spy_tier3)
+        assert _read_remote_merge_parents(action, str(repo), None) == [older_sha]
+    assert "rev-list" in tier3_cmds
+    assert check_git_secret_leak('git commit -m "merge"', cwd=str(repo)) is None
+    _git(repo, "merge", "--abort")
+
+    # Negative control: unpushed local branch is rejected across all three tiers.
+    _git(repo, "merge", "--no-commit", "--no-ff", "local-only")
+    assert _read_remote_merge_parents(action, str(repo), None) == []
+    local_hit = check_git_secret_leak('git commit -m "merge"', cwd=str(repo))
+    assert local_hit is not None
+    assert "local_leak.py:1 (vendor-prefixed-token)" in local_hit[0]

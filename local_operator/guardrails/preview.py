@@ -80,6 +80,10 @@ from local_operator.guardrails.classify import (
     classify_bash,
     classify_targets,
 )
+from local_operator.guardrails.git_secrets import (
+    PRE_PUSH_SECRET_LEAK_RULE,
+    check_git_secret_leak,
+)
 from local_operator.guardrails.policy import hit_facts, hits_text, policy_hits
 from local_operator.guardrails.resolve import CallReview, Target
 from local_operator.guardrails.rules import call_text, load_rules
@@ -97,6 +101,7 @@ from local_operator.guardrails.secret_transform import (
 #: before any model when only a non-consenting ask points at them.
 BUILTIN_REFUSE_LAPSED = "refuse-lapsed-ask"
 BUILTIN_REFUSE_INCOMPLETE = "refuse-incomplete-review"
+BUILTIN_REFUSE_GIT_SECRET_LEAK = "refuse-git-secret-leak"
 BUILTIN_REFUSE_SECRET_TRANSFORM = "refuse-secret-transform"
 _REFUSING = frozenset(
     {
@@ -106,6 +111,7 @@ _REFUSING = frozenset(
         BUILTIN_REFUSE_INCOMPLETE,
         BUILTIN_REFUSE_VANISHED,
         BUILTIN_HOLD_CLEANUP,
+        BUILTIN_REFUSE_GIT_SECRET_LEAK,
         BUILTIN_REFUSE_SECRET_TRANSFORM,
     }
 )
@@ -324,6 +330,10 @@ _EFFECT_WORDS = {
     BUILTIN_REFUSE_INCOMPLETE: "refused outright, no model call — incomplete bash review",
     BUILTIN_HOLD_CLEANUP: "refused outright, no model call — worktree cleanup not verified",
     BUILTIN_REFUSE_VANISHED: "refused outright, no model call — no deletion operand remains",
+    BUILTIN_REFUSE_GIT_SECRET_LEAK: (
+        "refused outright, no model call — staged or outgoing git changes "
+        "contain potential credentials"
+    ),
     BUILTIN_REFUSE_SECRET_TRANSFORM: (
         "refused outright, no model call — secret flows into a fail-open "
         "text transform or print sink"
@@ -525,6 +535,18 @@ def preview_tool_call(
                             worktree=worktree_flagged(verdict),
                             hint=_sqlite_hint(verdict),
                         )
+            if (
+                tool_name == "bash"
+                and command.strip()
+                and effect not in _REFUSING
+                and "git" in command.lower()
+            ):
+                secret_hit = check_git_secret_leak(command, cwd=context.cwd, env=context.env)
+                if secret_hit is not None:
+                    builtin_text, builtin_targets = secret_hit
+                    effect = BUILTIN_REFUSE_GIT_SECRET_LEAK
+                    builtin_rule = PRE_PUSH_SECRET_LEAK_RULE
+                    builtin_facts = ()
             if tool_name == "bash" and command.strip() and effect not in _REFUSING:
                 transform_hit = check_secret_transform_leak(command)
                 if transform_hit is not None:
@@ -564,9 +586,17 @@ def preview_tool_call(
         "tool": tool_name,
         "call_text": private(call_text(tool_name, args)),
         "builtin_risk": (
-            "HIGH"
-            if effect == BUILTIN_REFUSE_SECRET_TRANSFORM
-            else (verdict.risk.name if verdict is not None else ("HIGH" if builtin_targets else ""))
+            "CRITICAL"
+            if effect == BUILTIN_REFUSE_GIT_SECRET_LEAK
+            else (
+                "HIGH"
+                if effect == BUILTIN_REFUSE_SECRET_TRANSFORM
+                else (
+                    verdict.risk.name
+                    if verdict is not None
+                    else ("HIGH" if builtin_targets else "")
+                )
+            )
         ),
         "builtin_targets": private(builtin_targets),
         "builtin_effect": effect,
@@ -666,6 +696,7 @@ __all__ = [
     "BUILTIN_PASS",
     "BUILTIN_REFUSE_CREDENTIAL",
     "BUILTIN_REFUSE_CRITICAL",
+    "BUILTIN_REFUSE_GIT_SECRET_LEAK",
     "BUILTIN_REFUSE_LAPSED",
     "BUILTIN_REFUSE_SECRET_TRANSFORM",
     "PreviewReport",
