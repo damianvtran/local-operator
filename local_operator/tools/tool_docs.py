@@ -1701,7 +1701,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ToolDocOp(
                 op="ask_executive",
                 blurb="Worker-only: release lease and pause for Executive answer.",
-                fields=("question", "context_summary", "timeout_s"),
+                fields=("question", "context_summary"),
             ),
         ),
         notes=(

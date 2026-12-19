@@ -341,7 +341,7 @@ class ComputerParams(BaseModel):
         default=None,
         ge=RECORD_MIN_TIMEOUT_S,
         le=RECORD_MAX_TIMEOUT_S,
-        description="Ceiling s, default 300 (record_start/ask_executive).",
+        description="Auto-stop ceiling s, 1-600, default 300 (record_start).",
     )
     max_bytes: int | None = Field(
         default=None,
