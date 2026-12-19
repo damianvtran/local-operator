@@ -1868,6 +1868,8 @@ async def run_forever(
             if current is None:
                 # Unenrolled under us (or the store is unreadable, which
                 # ``active_owner`` reads as no authority): never touch the hub.
+                if managed_host is not None:
+                    await asyncio.to_thread(managed_host.close)
                 if idle_code != "no_owner":
                     logger.info("bridge connector idle: stage=idle code=no_owner")
                     idle_code = "no_owner"
@@ -1904,7 +1906,11 @@ async def run_forever(
                 active_transfer_host = (
                     transfer_host
                     if transfer_host is not None
-                    else (managed_host.current() if managed_host is not None else None)
+                    else (
+                        await asyncio.to_thread(managed_host.current)
+                        if managed_host is not None
+                        else None
+                    )
                 )
                 summary = await run_iteration(
                     owner,
@@ -1941,6 +1947,10 @@ async def run_forever(
                 # Every identity code is in the closed diagnostic set, so the
                 # logged code is the classification: one source of truth.
                 if code in _IDENTITY_REFUSAL_CODES:
+                    # Drop any active TransferHost registration before idling on
+                    # logout/sign-in refusal so broker sockets and threads close cleanly.
+                    if managed_host is not None:
+                        await asyncio.to_thread(managed_host.close)
                     # Identity refusal: same line format, but once per state
                     # change, then a watched idle instead of the ramp.
                     if idle_code != code:

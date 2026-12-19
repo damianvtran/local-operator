@@ -90,9 +90,20 @@ _MAX_EPOCH: Final[int] = (1 << 53) - 1
 _LOGIN_ID_RE: Final[re.Pattern[str]] = re.compile(r"^vil_[0-9a-f]{32}$")
 _DEPLOYMENT_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
+
+@dataclass(frozen=True, repr=False)
+class _LiveBinding:
+    """In-memory live devices pinned to the exact credential row, incarnation, and revision."""
+
+    credential_id: int
+    login_incarnation: str
+    device_revision: int
+    devices: tuple[Device, ...]
+
+
 _REGISTRY_LOCK = threading.RLock()
 _STATE_FILE_LOCK = threading.Lock()
-_LIVE_DEVICES: dict[Path, tuple[Device, ...]] = {}
+_LIVE_DEVICES: dict[Path, _LiveBinding] = {}
 _PUBLISH_LISTENERS: dict[Path, list[Callable[[tuple[Device, ...]], None]]] = {}
 
 
@@ -153,15 +164,22 @@ def active_transfer_devices(config_dir: Path) -> tuple[Device, ...]:
     """Return currently valid live in-process devices for ``config_dir``."""
     root = _canonical_root(config_dir)
     with _REGISTRY_LOCK:
-        devices = _LIVE_DEVICES.get(root)
-    if not devices:
+        entry = _LIVE_DEVICES.get(root)
+    if entry is None:
         return ()
     valid: list[Device] = []
-    for device in devices:
+    for device in entry.devices:
         try:
             device.check_current()
         except Exception:  # noqa: BLE001
-            clear_transfer_devices(root)
+            # Strictly compare-and-wipe the exact stale binding so a racing
+            # newer login in this process or another process is never clobbered.
+            _wipe_if_same_binding(
+                root,
+                entry.credential_id,
+                entry.login_incarnation,
+                expected_revision=entry.device_revision,
+            )
             return ()
         valid.append(device)
     return tuple(valid)
@@ -170,9 +188,10 @@ def active_transfer_devices(config_dir: Path) -> tuple[Device, ...]:
 def clear_transfer_devices(config_dir: Path) -> None:
     """Evict in-process devices and remove persisted transfer device metadata."""
     root = _canonical_root(config_dir)
-    with _REGISTRY_LOCK:
-        _LIVE_DEVICES.pop(root, None)
-    _wipe_transfer_devices_file(root)
+    with _STATE_FILE_LOCK:
+        _wipe_transfer_devices_file_unlocked(root)
+        with _REGISTRY_LOCK:
+            _LIVE_DEVICES.pop(root, None)
 
 
 # -- Canonical Gen2 binary transcript parsers --------------------------------
@@ -552,8 +571,14 @@ def _read_bridge_active_owner(config_dir: Path) -> tuple[bool, OwnerSnapshot | N
 # -- Atomic 0600 device metadata persistence ---------------------------------
 
 
-def _write_transfer_devices_file(config_dir: Path, payload: Mapping[str, Any]) -> None:
-    vdir = eligibility.vault_dir(config_dir)
+def _write_transfer_devices_file(
+    config_dir: Path,
+    payload: Mapping[str, Any],
+    *,
+    live_binding: _LiveBinding | None = None,
+) -> list[Callable[[tuple[Device, ...]], None]]:
+    root = _canonical_root(config_dir)
+    vdir = eligibility.vault_dir(root)
     target = vdir / TRANSFER_DEVICES_NAME
     encoded = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
@@ -599,47 +624,119 @@ def _write_transfer_devices_file(config_dir: Path, payload: Mapping[str, Any]) -
                 tmp.unlink(missing_ok=True)
             raise TransferError("transfer_unavailable") from exc
 
+        listeners: list[Callable[[tuple[Device, ...]], None]] = []
+        if live_binding is not None:
+            # Update the in-memory live table under the same _STATE_FILE_LOCK
+            # so a racing CAS wipe cannot interleave between disk replace and
+            # live-table publication (lock order: _STATE_FILE_LOCK -> _REGISTRY_LOCK).
+            with _REGISTRY_LOCK:
+                _LIVE_DEVICES[root] = live_binding
+                listeners.extend(_PUBLISH_LISTENERS.get(root, ()))
+        return listeners
 
-def _wipe_if_same_binding(config_dir: Path, credential_id: int, login_incarnation: str) -> None:
-    """Wipe persisted transfer metadata only if it still holds the stale binding."""
-    root = _canonical_root(config_dir)
+
+def _pop_live_binding_if_matches(
+    root: Path,
+    credential_id: int,
+    login_incarnation: str,
+    *,
+    expected_revision: int | None = None,
+) -> None:
+    """Evict ``_LIVE_DEVICES[root]`` only when it still holds the exact stale binding."""
     with _REGISTRY_LOCK:
-        _LIVE_DEVICES.pop(root, None)
+        live = _LIVE_DEVICES.get(root)
+        if (
+            live is not None
+            and live.credential_id == credential_id
+            and live.login_incarnation == login_incarnation
+            and (expected_revision is None or live.device_revision == expected_revision)
+        ):
+            _LIVE_DEVICES.pop(root, None)
+
+
+def _wipe_if_same_binding(
+    config_dir: Path,
+    credential_id: int,
+    login_incarnation: str,
+    *,
+    expected_revision: int | None = None,
+) -> None:
+    """Wipe persisted and live transfer metadata only if they still hold the stale binding."""
+    root = _canonical_root(config_dir)
     with _STATE_FILE_LOCK:
         target = transfer_devices_path(root)
+        st: os.stat_result | None
         try:
             st = target.lstat()
-        except FileNotFoundError:
-            return
         except OSError:
-            return
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            _wipe_transfer_devices_file_unlocked(target)
-            return
-        try:
-            raw = target.read_bytes()
-            data = _decode_json_object(raw)
-        except (OSError, TransferError, ValueError):
-            _wipe_transfer_devices_file_unlocked(target)
-            return
-        if (
-            data.get("credential_id") == credential_id
-            and data.get("login_incarnation") == login_incarnation
-        ):
-            _wipe_transfer_devices_file_unlocked(target)
+            st = None
+        if st is not None:
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                _wipe_transfer_devices_file_unlocked(root)
+            else:
+                try:
+                    raw = target.read_bytes()
+                    data = _decode_json_object(raw)
+                except (OSError, TransferError, ValueError):
+                    _wipe_transfer_devices_file_unlocked(root)
+                else:
+                    if (
+                        data.get("credential_id") == credential_id
+                        and data.get("login_incarnation") == login_incarnation
+                        and (
+                            expected_revision is None
+                            or data.get("device_revision") == expected_revision
+                        )
+                    ):
+                        _wipe_transfer_devices_file_unlocked(root)
+        # Verify the live binding matches BEFORE evicting so a stale caller
+        # can never drop a newer login's live devices.
+        _pop_live_binding_if_matches(
+            root,
+            credential_id,
+            login_incarnation,
+            expected_revision=expected_revision,
+        )
 
 
-def _wipe_transfer_devices_file(config_dir: Path) -> None:
-    target = transfer_devices_path(config_dir)
+def _wipe_if_same_bytes(
+    config_dir: Path,
+    expected_raw: bytes,
+    *,
+    binding: tuple[int, str, int] | None = None,
+) -> None:
+    """Wipe a malformed/tampered file only if disk still holds the exact bytes we read."""
+    root = _canonical_root(config_dir)
     with _STATE_FILE_LOCK:
+        target = transfer_devices_path(root)
+        st: os.stat_result | None
         try:
-            target.unlink(missing_ok=True)
+            st = target.lstat()
         except OSError:
-            pass
+            st = None
+        if st is not None:
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                _wipe_transfer_devices_file_unlocked(root)
+            else:
+                try:
+                    current_raw = target.read_bytes()
+                except OSError:
+                    current_raw = None
+                if current_raw == expected_raw:
+                    _wipe_transfer_devices_file_unlocked(root)
+        if binding is not None:
+            cred_id, incarnation, revision = binding
+            _pop_live_binding_if_matches(
+                root,
+                cred_id,
+                incarnation,
+                expected_revision=revision,
+            )
 
 
-def _read_transfer_devices_file(config_dir: Path) -> dict[str, Any] | None:
-    target = transfer_devices_path(config_dir)
+def _read_transfer_devices_snapshot(config_dir: Path) -> tuple[dict[str, Any], bytes] | None:
+    root = _canonical_root(config_dir)
+    target = transfer_devices_path(root)
     with _STATE_FILE_LOCK:
         try:
             st = target.lstat()
@@ -648,26 +745,26 @@ def _read_transfer_devices_file(config_dir: Path) -> dict[str, Any] | None:
         except OSError:
             return None
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            _wipe_transfer_devices_file_unlocked(target)
+            _wipe_transfer_devices_file_unlocked(root)
             return None
         if st.st_size <= 0 or st.st_size > 262_144:
-            _wipe_transfer_devices_file_unlocked(target)
+            _wipe_transfer_devices_file_unlocked(root)
             return None
         try:
             raw = target.read_bytes()
             parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
         except (OSError, UnicodeDecodeError, ValueError):
-            _wipe_transfer_devices_file_unlocked(target)
+            _wipe_transfer_devices_file_unlocked(root)
             return None
         if not isinstance(parsed, dict):
-            _wipe_transfer_devices_file_unlocked(target)
+            _wipe_transfer_devices_file_unlocked(root)
             return None
-        return parsed
+        return parsed, raw
 
 
-def _wipe_transfer_devices_file_unlocked(target: Path) -> None:
+def _wipe_transfer_devices_file_unlocked(root: Path) -> None:
     with contextlib.suppress(OSError):
-        target.unlink(missing_ok=True)
+        transfer_devices_path(root).unlink(missing_ok=True)
 
 
 # -- HTTP Backchannel & ActivationPort ---------------------------------------
@@ -771,24 +868,28 @@ class HttpTransferBackchannel:
         if type(signed_install) is not bytes or not signed_install:
             return None
         expected = digest(signed_install)
-        headers: dict[str, str] = {
+        base_headers: dict[str, str] = {
             "Content-Type": "application/json",
             "Accept": "application/json",
             "Cache-Control": "no-store",
         }
+        url = f"{self.api_base}/vaults/transfers/v1/device/register"
+        body = {"install_b64": crypto.b64url_encode(signed_install)}
         # Path 1 fast-path: attach existing active Radient bearer when present.
         existing_token = await asyncio.to_thread(
             _existing_radient_access_token, self.config_dir, self.api_base
         )
-        if existing_token:
-            headers["Authorization"] = f"Bearer {existing_token}"
         try:
-            resp = await self._request(
-                "POST",
-                f"{self.api_base}/vaults/transfers/v1/device/register",
-                headers=headers,
-                json_body={"install_b64": crypto.b64url_encode(signed_install)},
-            )
+            headers = dict(base_headers)
+            if existing_token:
+                headers["Authorization"] = f"Bearer {existing_token}"
+            resp = await self._request("POST", url, headers=headers, json_body=body)
+            # If the cached bearer was revoked server-side or came from an
+            # ineligible login method (e.g., email/password), agent-server fails
+            # closed 401/403 before staging. Retry ONCE anonymously (Path 2) so
+            # inbox_commitment is still staged for the fresh OAuth flow.
+            if existing_token and resp.status_code in (401, 403):
+                resp = await self._request("POST", url, headers=base_headers, json_body=body)
             if resp.status_code != 200:
                 return None
             data = _decode_json_object(resp.content)
@@ -1010,6 +1111,7 @@ class HttpActivationPort:
         self._on_publish = on_publish
         self._prepare_called = False
         self._activate_called = False
+        self._published = False
         self._prepared: tuple[bytes, ...] | None = None
         self._parsed_install: _ParsedInstall | None = None
 
@@ -1292,6 +1394,8 @@ class HttpActivationPort:
             return None
 
     def owners(self) -> tuple[OwnerSnapshot, ...] | None:
+        if eligibility.is_locally_stopped(self.config_dir):
+            return None
         account_id = self._continuation.pairing.children[0].account
         live_row = _lookup_live_native_row(self.config_dir, self.api_base, account_id)
         if live_row is None:
@@ -1300,6 +1404,37 @@ class HttpActivationPort:
         ok, active = _read_bridge_active_owner(self.config_dir)
         if not ok:
             return None
+        # On logout -> same-account re-login under a running asyncio loop,
+        # AuthStore._after_credential_write schedules heal_credential_pin
+        # asynchronously off-thread, while complete_radient_login synchronously
+        # invokes transfer_commit -> owners(). Synchronously re-point the dead
+        # or deleted pin here (before publish) when it matches the exact same
+        # account, team, endpoint, and canonical API base so we bind to the
+        # healed enrollment_generation instead of discarding the activation.
+        if (
+            not self._published
+            and active is not None
+            and active.credential_id != row_id
+            and active.account_id == account_id
+            and active.canonical_base_url.rstrip("/") == self.api_base
+            and any(
+                route.binding.team == active.tenant_id and route.binding.bep == active.endpoint_id
+                for route in self._routes
+            )
+        ):
+            from local_operator.team_bridge.heal import (
+                TRIGGER_LOGIN,
+                heal_credential_pin,
+            )
+
+            heal_credential_pin(
+                config_dir=self.config_dir,
+                trigger=TRIGGER_LOGIN,
+                fresh_id=row_id,
+            )
+            ok, active = _read_bridge_active_owner(self.config_dir)
+            if not ok:
+                return None
         out: list[OwnerSnapshot] = []
         for route in self._routes:
             c = route.binding
@@ -1308,7 +1443,7 @@ class HttpActivationPort:
                     active.credential_id != row_id
                     or active.account_id != c.account
                     or active.endpoint_id != c.bep
-                    or active.canonical_base_url != self.api_base
+                    or active.canonical_base_url.rstrip("/") != self.api_base
                 ):
                     return None
                 out.append(active)
@@ -1325,6 +1460,25 @@ class HttpActivationPort:
                 )
         return tuple(out)
 
+    def _prepared_records_unexpired(self) -> bool:
+        """Re-check pairing & prepared record expiry right before writing disk state."""
+        if self._prepared is None or len(self._prepared) != len(self._routes):
+            return False
+        now_s = int(time.time())
+        if self._continuation.pairing.expires_at_ms <= now_s * 1000:
+            return False
+        for raw_prepared in self._prepared:
+            try:
+                reader = _Reader(raw_prepared, "prepared")
+                row = reader.fields(_RECORDS["prepared"])
+                require(
+                    row["deployment"] == self.deployment
+                    and 0 < row["issued_at"] <= now_s < row["expires_at"]
+                )
+            except (TransferError, ValueError):
+                return False
+        return True
+
     def publish(self, devices: tuple[Device, ...]) -> bool:
         """Persist non-secret row-bound device metadata atomically (0600) and notify listeners.
 
@@ -1337,6 +1491,8 @@ class HttpActivationPort:
             or len(devices) != len(self._routes)
             or len(devices) != len(self._continuation.children)
         ):
+            return False
+        if not self._prepared_records_unexpired() or self.current() != self._routes:
             return False
         parsed_install = self._parsed_install
         if parsed_install is None:
@@ -1407,17 +1563,20 @@ class HttpActivationPort:
             "install_pk": crypto.b64url_encode(parsed_install.install_pk),
             "devices": entries,
         }
+        live_binding = _LiveBinding(
+            credential_id=row_id,
+            login_incarnation=incarnation,
+            device_revision=device_revision,
+            devices=devices,
+        )
         try:
-            _write_transfer_devices_file(self.config_dir, payload)
+            listeners = _write_transfer_devices_file(
+                self.config_dir, payload, live_binding=live_binding
+            )
         except TransferError:
-            clear_transfer_devices(self.config_dir)
             return False
 
-        root = self.config_dir
-        listeners: list[Callable[[tuple[Device, ...]], None]] = []
-        with _REGISTRY_LOCK:
-            _LIVE_DEVICES[root] = devices
-            listeners.extend(_PUBLISH_LISTENERS.get(root, ()))
+        self._published = True
         if self._on_publish is not None:
             listeners.append(self._on_publish)
         for listener in listeners:
@@ -1450,25 +1609,26 @@ def load_transfer_device(config_dir: Path, owner: OwnerSnapshot) -> Device | Non
 
     # Fast-path: check live in-process devices first.
     with _REGISTRY_LOCK:
-        live_set = _LIVE_DEVICES.get(root)
-    if live_set:
-        for live in live_set:
+        live_entry = _LIVE_DEVICES.get(root)
+    if live_entry is not None:
+        for live in live_entry.devices:
             if live.owner == owner:
                 try:
                     live.check_current()
                     return live
                 except Exception:  # noqa: BLE001
-                    # Evict only our in-memory cache; disk validation below decides
-                    # whether the persisted file is stale or was replaced by another
-                    # process's newer login.
+                    # Evict only our stale in-memory entry; disk validation below
+                    # decides whether the persisted file is stale or was replaced
+                    # by another process's newer login.
                     with _REGISTRY_LOCK:
-                        if _LIVE_DEVICES.get(root) is live_set:
+                        if _LIVE_DEVICES.get(root) is live_entry:
                             _LIVE_DEVICES.pop(root, None)
                     break
 
-    data = _read_transfer_devices_file(root)
-    if data is None:
+    snapshot = _read_transfer_devices_snapshot(root)
+    if snapshot is None:
         return None
+    data, raw_bytes = snapshot
 
     try:
         require(
@@ -1508,7 +1668,7 @@ def load_transfer_device(config_dir: Path, owner: OwnerSnapshot) -> Device | Non
         raw_devices = data["devices"]
         require(isinstance(raw_devices, list) and 0 < len(raw_devices) <= _MAX_CHILDREN)
     except (TransferError, ValueError):
-        clear_transfer_devices(root)
+        _wipe_if_same_bytes(root, raw_bytes)
         return None
 
     # Verify the persisted credential row & incarnation are still live in auth.db.
@@ -1521,7 +1681,12 @@ def load_transfer_device(config_dir: Path, owner: OwnerSnapshot) -> Device | Non
     )
     if live_row is None:
         # Logout, account switch, re-login incarnation change, or retired grant.
-        clear_transfer_devices(root)
+        _wipe_if_same_binding(
+            root,
+            stored_cred_id,
+            stored_incarnation,
+            expected_revision=stored_revision,
+        )
         return None
 
     # Verify local device lifecycle revision & non-stop state.
@@ -1530,7 +1695,12 @@ def load_transfer_device(config_dir: Path, owner: OwnerSnapshot) -> Device | Non
             eligibility.is_locally_stopped(root)
             or eligibility._read_device_revision(root) != stored_revision
         ):
-            clear_transfer_devices(root)
+            _wipe_if_same_binding(
+                root,
+                stored_cred_id,
+                stored_incarnation,
+                expected_revision=stored_revision,
+            )
             return None
 
     # If the requested owner is for a different credential/account, refuse.
@@ -1539,18 +1709,31 @@ def load_transfer_device(config_dir: Path, owner: OwnerSnapshot) -> Device | Non
         # the stored state for a previous account is stale and should be wiped.
         ok, active = _read_bridge_active_owner(root)
         if not ok or (active is not None and active.account_id != stored_account):
-            clear_transfer_devices(root)
+            _wipe_if_same_binding(
+                root,
+                stored_cred_id,
+                stored_incarnation,
+                expected_revision=stored_revision,
+            )
         return None
 
     # Locate the matching device record for this exact OwnerSnapshot.
     matched: Mapping[str, Any] | None = None
     for entry in raw_devices:
         if not isinstance(entry, Mapping):
-            clear_transfer_devices(root)
+            _wipe_if_same_bytes(
+                root,
+                raw_bytes,
+                binding=(stored_cred_id, stored_incarnation, stored_revision),
+            )
             return None
         eo = entry.get("owner")
         if not isinstance(eo, Mapping):
-            clear_transfer_devices(root)
+            _wipe_if_same_bytes(
+                root,
+                raw_bytes,
+                binding=(stored_cred_id, stored_incarnation, stored_revision),
+            )
             return None
         if (
             eo.get("tenant_id") == owner.tenant_id
@@ -1608,7 +1791,12 @@ def load_transfer_device(config_dir: Path, owner: OwnerSnapshot) -> Device | Non
                 and active == owner
                 and active.enrollment_generation != entry_owner.enrollment_generation
             ):
-                clear_transfer_devices(root)
+                _wipe_if_same_binding(
+                    root,
+                    stored_cred_id,
+                    stored_incarnation,
+                    expected_revision=stored_revision,
+                )
             return None
 
         principal = matched["principal"]
@@ -1643,7 +1831,11 @@ def load_transfer_device(config_dir: Path, owner: OwnerSnapshot) -> Device | Non
             route_epoch=route_epoch,
         )
     except (TransferError, TeamBridgeTypeError, ValueError):
-        clear_transfer_devices(root)
+        _wipe_if_same_bytes(
+            root,
+            raw_bytes,
+            binding=(stored_cred_id, stored_incarnation, stored_revision),
+        )
         return None
 
     team_key = _TeamKey(
@@ -1665,13 +1857,23 @@ def load_transfer_device(config_dir: Path, owner: OwnerSnapshot) -> Device | Non
             incarnation=stored_incarnation,
         )
         if row is None:
-            _wipe_if_same_binding(root, stored_cred_id, stored_incarnation)
+            _wipe_if_same_binding(
+                root,
+                stored_cred_id,
+                stored_incarnation,
+                expected_revision=stored_revision,
+            )
             raise TransferError("invalid_transfer")
         ok, active = _read_bridge_active_owner(root)
         if not ok:
             raise TransferError("invalid_transfer")
         if active is not None and active.tenant_id == owner.tenant_id and active != owner:
-            _wipe_if_same_binding(root, stored_cred_id, stored_incarnation)
+            _wipe_if_same_binding(
+                root,
+                stored_cred_id,
+                stored_incarnation,
+                expected_revision=stored_revision,
+            )
             raise TransferError("invalid_transfer")
 
     def check_current() -> None:
@@ -1679,7 +1881,12 @@ def load_transfer_device(config_dir: Path, owner: OwnerSnapshot) -> Device | Non
         try:
             team_key.check_and_sign(None)
         except TransferError:
-            _wipe_if_same_binding(root, stored_cred_id, stored_incarnation)
+            _wipe_if_same_binding(
+                root,
+                stored_cred_id,
+                stored_incarnation,
+                expected_revision=stored_revision,
+            )
             raise
 
     def sign(message: bytes) -> bytes:
@@ -1701,7 +1908,12 @@ def load_transfer_device(config_dir: Path, owner: OwnerSnapshot) -> Device | Non
     try:
         check_current()
     except TransferError:
-        clear_transfer_devices(root)
+        _wipe_if_same_binding(
+            root,
+            stored_cred_id,
+            stored_incarnation,
+            expected_revision=stored_revision,
+        )
         return None
 
     return Device(
@@ -1747,15 +1959,18 @@ def build_transfer_host(
     config_dir: Path,
     owner: OwnerSnapshot,
     designation: str | None,
+    *,
+    device: Device | None = None,
 ) -> TransferHost | None:
     """Construct a live ``TransferHost`` for the connector when a verified ``Device`` exists."""
     if not isinstance(owner, OwnerSnapshot) or not designation:
         return None
-    if not has_transfer_state(config_dir):
-        return None
-    device = load_transfer_device(config_dir, owner)
     if device is None:
-        return None
+        if not has_transfer_state(config_dir):
+            return None
+        device = load_transfer_device(config_dir, owner)
+        if device is None:
+            return None
     from local_operator.secrets.session import register_variable_store_session
     from local_operator.variables import VariableStore
     from local_operator.vault_agent.transfer_receiver import TransferHost
@@ -1778,44 +1993,91 @@ def build_transfer_host(
 class ManagedTransferHost:
     """Per-loop holder for an auto-built connector ``TransferHost`` with clean teardown."""
 
-    def __init__(self, config_dir: Path, owner: OwnerSnapshot) -> None:
+    def __init__(
+        self,
+        config_dir: Path,
+        owner: OwnerSnapshot,
+        *,
+        broker_retry_cooldown_s: float = 15.0,
+    ) -> None:
         self._config_dir = _canonical_root(config_dir)
         self._owner = owner
         self._host: TransferHost | None = None
+        self._lock = threading.Lock()
+        self._broker_retry_cooldown_s = max(0.0, broker_retry_cooldown_s)
+        self._broker_retry_key: tuple[str, bytes] | None = None
+        self._broker_retry_until: float = 0.0
 
-    def current(self) -> TransferHost | None:
-        if not isinstance(self._owner, OwnerSnapshot):
-            return None
-        if not has_transfer_state(self._config_dir):
-            self.close()
-            return None
-        from local_operator.team_bridge.store import Store, StoreRefused
-
-        try:
-            designation = Store(self._config_dir).designated_session_for_readonly(self._owner)
-        except (StoreRefused, sqlite3.Error):
-            self.close()
-            return None
-        if not designation:
-            self.close()
-            return None
-        if self._host is not None:
-            try:
-                if (
-                    self._host.device.owner == self._owner
-                    and self._host.registration._session_id == designation
-                    and self._host.registration._inbox_snapshot(self._config_dir) is not None
-                ):
-                    self._host.device.check_current()
-                    return self._host
-            except Exception:  # noqa: BLE001
-                pass
-            self.close()
-        self._host = build_transfer_host(self._config_dir, self._owner, designation)
-        return self._host
-
-    def close(self) -> None:
+    def _close_locked(self) -> None:
         if self._host is not None:
             with contextlib.suppress(Exception):
                 self._host.registration.close()
             self._host = None
+        self._broker_retry_key = None
+        self._broker_retry_until = 0.0
+
+    def current(self) -> TransferHost | None:
+        with self._lock:
+            if not isinstance(self._owner, OwnerSnapshot):
+                return None
+            if not has_transfer_state(self._config_dir):
+                self._close_locked()
+                return None
+            from local_operator.team_bridge.store import Store, StoreRefused
+
+            try:
+                designation = Store(self._config_dir).designated_session_for_readonly(self._owner)
+            except (StoreRefused, sqlite3.Error):
+                self._close_locked()
+                return None
+            if not designation:
+                self._close_locked()
+                return None
+            if self._host is not None:
+                try:
+                    if (
+                        self._host.device.owner == self._owner
+                        and self._host.registration._session_id == designation
+                        and self._host.registration._inbox_snapshot(self._config_dir) is not None
+                    ):
+                        self._host.device.check_current()
+                        return self._host
+                except Exception:  # noqa: BLE001
+                    pass
+                self._close_locked()
+            device = load_transfer_device(self._config_dir, self._owner)
+            if device is None:
+                self._broker_retry_key = None
+                self._broker_retry_until = 0.0
+                return None
+            retry_key = (designation, device.login_digest)
+            now = time.monotonic()
+            if (
+                self._broker_retry_cooldown_s > 0.0
+                and self._broker_retry_key == retry_key
+                and now < self._broker_retry_until
+            ):
+                return None
+            self._host = build_transfer_host(
+                self._config_dir,
+                self._owner,
+                designation,
+                device=device,
+            )
+            if self._host is None:
+                from local_operator.secrets.keys import store_path
+
+                # Only cool down when a secret store exists and ensure_broker/registration
+                # failed, avoiding tight broker-spawn retry loops while still retrying
+                # immediately if the session designation or device key changes.
+                if store_path(self._config_dir).is_file() and self._broker_retry_cooldown_s > 0.0:
+                    self._broker_retry_key = retry_key
+                    self._broker_retry_until = now + self._broker_retry_cooldown_s
+            else:
+                self._broker_retry_key = None
+                self._broker_retry_until = 0.0
+            return self._host
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked()

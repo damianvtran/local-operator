@@ -465,6 +465,13 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "device's monotone KRL epoch, Floor serial, generation, and per-endpoint "
         "revision pins against rollback, and the lock serializes local updates to it.",
     ),
+    "local_operator/vault_agent/transfer_runtime.py": (
+        1,
+        "``TRANSFER_DEVICES_NAME`` ('transfer_devices.json') lives in the per-MACHINE "
+        "<config>/vault/ directory, never inside a session directory -- and must NEVER "
+        "sync across mesh devices: it binds this device's Transfer Inbox keys, local "
+        "auth.db credential row, login incarnation, and device lifecycle revision.",
+    ),
     "local_operator/tools/secret_tool.py": (
         1,
         "``RADIENT_VAULT_CREDENTIAL_PREFIX`` ('RADIENT_VAULT_') is an environment-variable "

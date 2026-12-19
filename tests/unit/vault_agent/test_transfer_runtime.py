@@ -9,6 +9,7 @@ import json
 import secrets
 import stat
 import sys
+import threading
 import urllib.parse
 from argparse import Namespace
 from dataclasses import replace
@@ -102,6 +103,7 @@ class FakeWireServer:
         fault: str = "",
         member_inc: int = 1,
         route_epoch: int = 1,
+        include_status_epochs: bool = False,
     ) -> None:
         self.fa = fa
         self.now = now
@@ -110,6 +112,7 @@ class FakeWireServer:
         self.fault = fault
         self.member_inc = member_inc
         self.route_epoch = route_epoch
+        self.include_status_epochs = include_status_epochs
         self.endpoint_key = Ed25519PrivateKey.from_private_bytes(fa.endpoint_seed)
         self.trust_fields = (deployment, 2, 1, 1, now, "kid_endpoint_01")
 
@@ -121,6 +124,7 @@ class FakeWireServer:
         self.events: list[str] = []
         self.query: dict[str, str] = {}
         self.register_auth_header: str | None = None
+        self.register_auth_headers: list[str | None] = []
         self.signed_install: bytes = b""
         self.install_pk: bytes = b""
         self.commitment: bytes = b""
@@ -165,7 +169,13 @@ class FakeWireServer:
 
     def _handle_register(self, request: httpx.Request) -> httpx.Response:
         self.events.append("register")
-        self.register_auth_header = request.headers.get("Authorization")
+        auth_header = request.headers.get("Authorization")
+        self.register_auth_header = auth_header
+        self.register_auth_headers.append(auth_header)
+        if self.fault == "register-401-if-auth" and auth_header is not None:
+            return httpx.Response(401, json={"error": "invalid_session"})
+        if self.fault == "register-403-if-auth" and auth_header is not None:
+            return httpx.Response(403, json={"error": "ineligible_provider"})
         if self.fault == "register-404":
             return httpx.Response(404, json={"error": "not_found"})
         if self.fault == "register-503":
@@ -276,21 +286,23 @@ class FakeWireServer:
         if self.fault == "status-missing-team":
             tenants = []
         else:
-            tenants = [
-                {
+            tenants = []
+            for i, c in enumerate(self.children):
+                endpoint: dict[str, Any] = {
+                    "id": c.bep,
+                    "label": "Agent",
+                    "state": "paused" if self.fault == "status-paused" else "active",
+                }
+                tenant_row: dict[str, Any] = {
                     "tenant_id": c.team,
                     "tenant_name": f"Team {i}",
                     "eligible": self.fault != "status-ineligible",
-                    "endpoint": {
-                        "id": c.bep,
-                        "label": "Agent",
-                        "state": "paused" if self.fault == "status-paused" else "active",
-                        "route_epoch": self.route_epoch,
-                    },
-                    "member_inc": self.member_inc,
+                    "endpoint": endpoint,
                 }
-                for i, c in enumerate(self.children)
-            ]
+                if self.include_status_epochs:
+                    endpoint["route_epoch"] = self.route_epoch
+                    tenant_row["member_inc"] = self.member_inc
+                tenants.append(tenant_row)
         return httpx.Response(200, json={"msg": "ok", "result": {"tenants": tenants}})
 
     def _handle_bootstrap(self, request: httpx.Request) -> httpx.Response:
@@ -593,7 +605,8 @@ async def test_full_http_wire_contract_login_publish_and_cold_reload(
 ) -> None:
     fa = FixtureAuthority()
     _pin_prod_with_fixture(monkeypatch, fa, NOW)
-    server = FakeWireServer(fa, member_inc=2, route_epoch=3)
+    # Match real agent-server BridgeStatusResponse (no synthetic member_inc/route_epoch).
+    server = FakeWireServer(fa)
     published_events: list[tuple[Device, ...]] = []
     unsub = transfer_runtime.register_transfer_device_listener(config_dir, published_events.append)
     caplog.set_level("DEBUG")
@@ -994,7 +1007,9 @@ async def test_connector_wires_transfer_host_when_verified_device_exists(
         finally:
             managed.close()
 
-        # 2. Verify connector/__main__._main_async passes TransferHost to loop.run_forever.
+        # 2. Verify connector/__main__._main_async does NOT eagerly construct a
+        # static TransferHost — it passes transfer_host=None so loop.run_forever's
+        # ManagedTransferHost dynamically owns refresh & teardown.
         captured_hosts: list[TransferHost | None] = []
 
         async def fake_run_forever(cur_owner: Any, **kw: Any) -> Any:
@@ -1019,11 +1034,527 @@ async def test_connector_wires_transfer_host_when_verified_device_exists(
         )
         rc = await connector_main._main_async(args, stop=asyncio.Event())
         assert rc == 0
-        assert len(captured_hosts) == 1
-        assert isinstance(captured_hosts[0], TransferHost)
-        assert captured_hosts[0].device.owner == owner
-        assert captured_hosts[0].registration._session_id == "sess_cos_1"
-        # Managed registration must have been closed when _main_async exited.
-        assert captured_hosts[0].registration._stopping.is_set()
+        assert captured_hosts == [None]
     finally:
         broker.stop(timeout=5)
+
+
+@pytest.mark.allow_secret_broker
+@pytest.mark.skipif(sys.platform not in {"linux", "darwin"}, reason="Unix broker")
+@pytest.mark.asyncio
+async def test_connector_loop_rotates_transfer_host_on_designation_relogin_and_logout(
+    config_dir: Path,
+    auth_store: AuthStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """QA-5 regression: ManagedTransferHost runs off-loop and rotates without restart."""
+    from local_operator.team_bridge.connector import loop as loop_mod
+
+    fa = FixtureAuthority()
+    _pin_prod_with_fixture(monkeypatch, fa, NOW)
+
+    master = secrets.token_bytes(32)
+    sec_store = SecretStore(master, config_dir)
+    sec_store.initialize()
+    secret_keys.write_private_file(secret_keys.key_path(config_dir), master)
+    broker = SecretBroker(
+        config_dir,
+        key_provider=lambda: secret_keys.load_master_key(config_dir),
+        idle_shutdown_s=0,
+    )
+    broker.start()
+    try:
+        # Login #1 -> commit enrollment on sess_1.
+        server1 = FakeWireServer(fa, children=(_CHILD_A,))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(server1.handler)) as client:
+            res1 = await radient.login_radient(
+                LoginCallbacks(
+                    on_auth_url=server1.on_auth_url,
+                    on_manual_code_input=server1.on_manual_code,
+                ),
+                http_client=client,
+                manual_input_only=True,
+                config_dir=config_dir,
+            )
+        written1 = auth_store.complete_radient_login(res1)
+
+        bridge_store = BridgeStore(config_dir)
+        owner = OwnerSnapshot(
+            credential_id=written1.id,
+            account_id=_CHILD_A.account,
+            tenant_id=_CHILD_A.team,
+            endpoint_id=_CHILD_A.bep,
+            canonical_base_url=BASE,
+            enrollment_generation=1,
+        )
+        bridge_store.commit_enrollment(
+            owner,
+            OwnerReceipt(consent_version="bridge-consent-v3", consent_ref="ref-qa5"),
+            cos_session_id="sess_1",
+        )
+
+        # Track that ManagedTransferHost.current executes off the asyncio loop thread.
+        loop_thread = threading.current_thread()
+        current_threads: list[threading.Thread] = []
+        orig_current = transfer_runtime.ManagedTransferHost.current
+
+        def tracked_current(self_host: transfer_runtime.ManagedTransferHost) -> TransferHost | None:
+            current_threads.append(threading.current_thread())
+            return orig_current(self_host)
+
+        monkeypatch.setattr(transfer_runtime.ManagedTransferHost, "current", tracked_current)
+        monkeypatch.setattr(loop_mod, "MIN_ITERATION_S", 0.0)
+        monkeypatch.setattr(loop_mod, "REISSUE_DELAY_S", 0.0)
+
+        stop = asyncio.Event()
+        seen_hosts: list[TransferHost | None] = []
+        server2 = FakeWireServer(fa, children=(_CHILD_A,))
+        iteration_count = 0
+
+        async def fake_access_provider() -> Any:
+            return object()
+
+        async def fake_run_iteration(cur_owner: Any, **kw: Any) -> dict[str, Any]:
+            nonlocal iteration_count
+            iteration_count += 1
+            host = kw.get("transfer_host")
+            seen_hosts.append(host)
+            if iteration_count == 1:
+                assert isinstance(host, TransferHost)
+                assert host.registration._session_id == "sess_1"
+                host.device.check_current()
+                # Change designated session while connector keeps running.
+                bridge_store.update_designated_session(owner, "sess_2")
+            elif iteration_count == 2:
+                assert isinstance(host, TransferHost)
+                assert host.registration._session_id == "sess_2"
+                host.device.check_current()
+                # Same-account re-login (same credential_id, new login_incarnation & key).
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(server2.handler)
+                ) as client2:
+                    res2 = await radient.login_radient(
+                        LoginCallbacks(
+                            on_auth_url=server2.on_auth_url,
+                            on_manual_code_input=server2.on_manual_code,
+                        ),
+                        http_client=client2,
+                        manual_input_only=True,
+                        config_dir=config_dir,
+                    )
+                written2 = auth_store.complete_radient_login(res2)
+                assert written2.id == written1.id
+            elif iteration_count == 3:
+                assert isinstance(host, TransferHost)
+                assert host.registration._session_id == "sess_2"
+                host.device.check_current()
+                # Logout -> next iteration must tear down TransferHost cleanly.
+                auth_store.delete_credential(written1.id)
+            else:
+                assert host is None
+                stop.set()
+            return {"reissued": False}
+
+        monkeypatch.setattr(loop_mod, "run_iteration", fake_run_iteration)
+
+        rc = await loop_mod.run_forever(
+            owner,
+            config_dir=config_dir,
+            auth_store=auth_store,
+            access_provider=fake_access_provider,
+            owner_source=lambda: owner,
+            stop=stop,
+        )
+        assert rc is None
+        assert len(seen_hosts) == 4
+        h1, h2, h3, h4 = seen_hosts
+        assert isinstance(h1, TransferHost)
+        assert isinstance(h2, TransferHost)
+        assert isinstance(h3, TransferHost)
+        assert h4 is None
+        # Each rotation built a fresh TransferHost and closed the previous registration.
+        assert h1 is not h2 and h2 is not h3
+        assert h1.registration._stopping.is_set()
+        assert h2.registration._stopping.is_set()
+        assert h3.registration._stopping.is_set()
+        # Same-account re-login rotated to Login #2's distinct login_digest and invalidated h2.
+        assert h3.device.login_digest != h2.device.login_digest
+        assert h3.device.activated != h2.device.activated
+        with pytest.raises(transfer_wire.TransferError):
+            h2.device.check_current()
+        # Every ManagedTransferHost.current() ran off the asyncio event loop thread.
+        assert len(current_threads) == 4
+        assert all(t is not loop_thread for t in current_threads)
+    finally:
+        broker.stop(timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_stale_load_and_active_devices_never_clobber_newer_login_cas(
+    config_dir: Path,
+    auth_store: AuthStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """QA-2 (BLOCKER-2 + MINOR-2) regression: racing stale checks keep Login #2 intact."""
+    fa = FixtureAuthority()
+    _pin_prod_with_fixture(monkeypatch, fa, NOW)
+
+    # Complete Login #1.
+    server1 = FakeWireServer(fa, children=(_CHILD_A,))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(server1.handler)) as client1:
+        res1 = await radient.login_radient(
+            LoginCallbacks(
+                on_auth_url=server1.on_auth_url,
+                on_manual_code_input=server1.on_manual_code,
+            ),
+            http_client=client1,
+            manual_input_only=True,
+            config_dir=config_dir,
+        )
+    written1 = auth_store.complete_radient_login(res1)
+    owner = OwnerSnapshot(written1.id, _CHILD_A.account, _CHILD_A.team, _CHILD_A.bep, BASE, 1)
+    state_file = transfer_runtime.transfer_devices_path(config_dir)
+    login1_raw = state_file.read_bytes()
+    login1_data = json.loads(login1_raw.decode("utf-8"))
+    login1_inc = login1_data["login_incarnation"]
+    login1_rev = login1_data["device_revision"]
+    with transfer_runtime._REGISTRY_LOCK:
+        login1_live_entry = transfer_runtime._LIVE_DEVICES[config_dir.resolve()]
+
+    # Prepare Login #2 before simulating the TOCTOU race.
+    server2 = FakeWireServer(fa, children=(_CHILD_A,))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(server2.handler)) as client2:
+        res2 = await radient.login_radient(
+            LoginCallbacks(
+                on_auth_url=server2.on_auth_url,
+                on_manual_code_input=server2.on_manual_code,
+            ),
+            http_client=client2,
+            manual_input_only=True,
+            config_dir=config_dir,
+        )
+
+    # Evict live cache so stale Process A reads Login #1 from disk, then Login #2
+    # commits right before Process A reaches _lookup_live_native_row.
+    with transfer_runtime._REGISTRY_LOCK:
+        transfer_runtime._LIVE_DEVICES.clear()
+
+    orig_lookup = transfer_runtime._lookup_live_native_row
+    raced = False
+
+    def racing_lookup(*args: Any, **kwargs: Any) -> tuple[int, str] | None:
+        nonlocal raced
+        if not raced and kwargs.get("incarnation") == login1_inc:
+            raced = True
+            auth_store.complete_radient_login(res2)
+        return orig_lookup(*args, **kwargs)
+
+    monkeypatch.setattr(transfer_runtime, "_lookup_live_native_row", racing_lookup)
+
+    stale_result = transfer_runtime.load_transfer_device(config_dir, owner)
+    assert raced is True
+    assert stale_result is None
+
+    # Login #2's transfer_devices.json AND _LIVE_DEVICES entry MUST survive 100% intact.
+    assert state_file.exists()
+    login2_data = json.loads(state_file.read_text(encoding="utf-8"))
+    assert login2_data["login_incarnation"] != login1_inc
+    with transfer_runtime._REGISTRY_LOCK:
+        login2_live = transfer_runtime._LIVE_DEVICES.get(config_dir.resolve())
+    assert login2_live is not None
+    assert login2_live.login_incarnation == login2_data["login_incarnation"]
+
+    # MINOR-2 check: calling _wipe_if_same_binding with Login #1's binding MUST NOT
+    # pop Login #2's live entry or unlink Login #2's file.
+    transfer_runtime._wipe_if_same_binding(
+        config_dir,
+        written1.id,
+        login1_inc,
+        expected_revision=login1_rev,
+    )
+    assert state_file.exists()
+    with transfer_runtime._REGISTRY_LOCK:
+        assert transfer_runtime._LIVE_DEVICES.get(config_dir.resolve()) is login2_live
+
+    # Stale active_transfer_devices racing a newer Login #2 must also keep Login #2 intact.
+    with transfer_runtime._REGISTRY_LOCK:
+        transfer_runtime._LIVE_DEVICES[config_dir.resolve()] = login1_live_entry
+    assert transfer_runtime.active_transfer_devices(config_dir) == ()
+    assert state_file.exists()
+    assert json.loads(state_file.read_text(encoding="utf-8"))["login_incarnation"] == (
+        login2_data["login_incarnation"]
+    )
+
+    # Fresh cold reload with Login #2 succeeds and signs cleanly.
+    monkeypatch.setattr(transfer_runtime, "_lookup_live_native_row", orig_lookup)
+    reloaded = transfer_runtime.load_transfer_device(config_dir, owner)
+    assert reloaded is not None
+    reloaded.check_current()
+
+
+@pytest.mark.asyncio
+async def test_publish_refuses_when_prepared_record_expired_at_boundary(
+    config_dir: Path,
+    auth_store: AuthStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MINOR-2 (post-publish fence): publish() re-checks prepared expiry before writing disk."""
+    fa = FixtureAuthority()
+    _pin_prod_with_fixture(monkeypatch, fa, NOW)
+    server = FakeWireServer(fa, children=(_CHILD_A,))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(server.handler)) as client:
+        result = await radient.login_radient(
+            LoginCallbacks(
+                on_auth_url=server.on_auth_url,
+                on_manual_code_input=server.on_manual_code,
+            ),
+            http_client=client,
+            manual_input_only=True,
+            config_dir=config_dir,
+        )
+    # Advance clock past the prepared record's 60s expiry right before commit/publish.
+    expired_now = NOW + 61
+    monkeypatch.setattr(transfer_runtime.time, "time", lambda: expired_now)
+    monkeypatch.setattr(transfer_wire.time, "time", lambda: expired_now)
+
+    auth_store.complete_radient_login(result)
+    assert not transfer_runtime.transfer_devices_path(config_dir).exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["register-401-if-auth", "register-403-if-auth"])
+async def test_register_falls_back_to_anonymous_path2_on_401_or_403(
+    config_dir: Path,
+    auth_store: AuthStore,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+) -> None:
+    """QA-3 (MAJOR-2) regression: 401/403 on Path 1 retries once anonymously (Path 2)."""
+    fa = FixtureAuthority()
+    _pin_prod_with_fixture(monkeypatch, fa, NOW)
+    auth_store.upsert_credential(
+        "radient",
+        {
+            "type": "oauth",
+            "account_id": _CHILD_A.account,
+            "api_endpoint": BASE,
+            "access": "stale-or-password-jwt",
+            "refresh": "stale-refresh",
+            "expires": (NOW + 3600) * 1000,
+        },
+    )
+    server = FakeWireServer(fa, children=(_CHILD_A,), fault=fault)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(server.handler)) as client:
+        result = await radient.login_radient(
+            LoginCallbacks(
+                on_auth_url=server.on_auth_url,
+                on_manual_code_input=server.on_manual_code,
+            ),
+            http_client=client,
+            manual_input_only=True,
+            config_dir=config_dir,
+        )
+    assert server.register_auth_headers == ["Bearer stale-or-password-jwt", None]
+    assert server.query["inbox_commitment"] == _b64(server.commitment)
+    written = auth_store.complete_radient_login(result)
+    owner = OwnerSnapshot(written.id, _CHILD_A.account, _CHILD_A.team, _CHILD_A.bep, BASE, 1)
+    device = transfer_runtime.load_transfer_device(config_dir, owner)
+    assert device is not None
+    device.check_current()
+
+
+@pytest.mark.asyncio
+async def test_logout_relogin_under_running_loop_heals_pin_and_publishes_transfer_device(
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """QA-6 (MAJOR-3) regression: logout -> same-account re-login heals pin before commit."""
+    fa = FixtureAuthority()
+    _pin_prod_with_fixture(monkeypatch, fa, NOW)
+
+    # Point default_db_path to config_dir so complete_radient_login takes the real
+    # verified_login=True + async run_in_executor(_rearm_off_thread) path.
+    monkeypatch.setattr(
+        "local_operator.providers.auth_store.default_db_path",
+        lambda: config_dir / "auth.db",
+    )
+    monkeypatch.setattr(AuthStore, "_org_hub_boundary", lambda *a, **kw: None)
+
+    # Hold the background executor's _rearm_off_thread until AFTER complete_radient_login
+    # returns so the race (transfer_commit running BEFORE async heal completes) is deterministic.
+    release_bg_heal = threading.Event()
+    bg_heal_done = threading.Event()
+    orig_rearm = AuthStore._rearm_off_thread
+
+    def delayed_rearm(*args: Any, **kwargs: Any) -> None:
+        try:
+            release_bg_heal.wait(timeout=5.0)
+            orig_rearm(*args, **kwargs)
+        finally:
+            bg_heal_done.set()
+
+    monkeypatch.setattr(AuthStore, "_rearm_off_thread", staticmethod(delayed_rearm))
+
+    store = AuthStore(db_path=config_dir / "auth.db", config_dir=config_dir)
+    try:
+        # 1. Seed initial login (row 1) and Team Bridge enrollment pinned to row 1.
+        row1 = store.upsert_credential(
+            "radient",
+            {
+                "type": "oauth",
+                "account_id": _CHILD_A.account,
+                "api_endpoint": BASE,
+                "access": "row1-jwt",
+                "refresh": "row1-refresh",
+                "expires": (NOW + 3600) * 1000,
+            },
+        )
+        bridge_store = BridgeStore(config_dir)
+        owner1 = OwnerSnapshot(
+            credential_id=row1.id,
+            account_id=_CHILD_A.account,
+            tenant_id=_CHILD_A.team,
+            endpoint_id=_CHILD_A.bep,
+            canonical_base_url=BASE,
+            enrollment_generation=1,
+        )
+        bridge_store.commit_enrollment(
+            owner1,
+            OwnerReceipt(consent_version="bridge-consent-v3", consent_ref="ref-qa6"),
+            cos_session_id="sess_qa6",
+        )
+
+        # 2. User logs out (deletes row 1), then signs back into the SAME account under
+        #    this active asyncio event loop.
+        store.delete_credential(row1.id)
+        server = FakeWireServer(fa, children=(_CHILD_A,))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(server.handler)) as client:
+            result = await radient.login_radient(
+                LoginCallbacks(
+                    on_auth_url=server.on_auth_url,
+                    on_manual_code_input=server.on_manual_code,
+                ),
+                http_client=client,
+                manual_input_only=True,
+                config_dir=config_dir,
+            )
+
+        written2 = store.complete_radient_login(result)
+        assert written2.id != row1.id
+
+        # Synchronously healed to (written2.id, gen=2) and published immediately.
+        healed = bridge_store.active_owner_readonly()
+        assert healed is not None
+        assert healed.credential_id == written2.id
+        assert healed.enrollment_generation == 2
+        assert transfer_runtime.transfer_devices_path(config_dir).exists()
+
+        # Let the delayed background executor heal run -> must be an idempotent no-op.
+        release_bg_heal.set()
+        assert await asyncio.to_thread(bg_heal_done.wait, 5.0)
+        assert bridge_store.active_owner_readonly() == healed
+
+        # Cold reload with the healed OwnerSnapshot succeeds and signs cleanly.
+        with transfer_runtime._REGISTRY_LOCK:
+            transfer_runtime._LIVE_DEVICES.clear()
+        device = transfer_runtime.load_transfer_device(config_dir, healed)
+        assert device is not None
+        device.check_current()
+    finally:
+        release_bg_heal.set()
+        transfer_runtime.clear_transfer_devices(config_dir)
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mismatch", ["different-account", "different-base", "local-stop"])
+async def test_owners_refuses_heal_for_different_account_base_or_local_stop(
+    config_dir: Path,
+    auth_store: AuthStore,
+    monkeypatch: pytest.MonkeyPatch,
+    mismatch: str,
+) -> None:
+    """MAJOR-3 negative controls: never heal across accounts, bases, or local stop."""
+    fa = FixtureAuthority()
+    _pin_prod_with_fixture(monkeypatch, fa, NOW)
+
+    enrolled_account = "acct_other_99" if mismatch == "different-account" else _CHILD_A.account
+    enrolled_base = "https://other-hub.invalid/v1" if mismatch == "different-base" else BASE
+
+    row1 = auth_store.upsert_credential(
+        "radient",
+        {
+            "type": "oauth",
+            "account_id": enrolled_account,
+            "api_endpoint": enrolled_base,
+            "access": "old-jwt",
+            "refresh": "old-refresh",
+            "expires": (NOW + 3600) * 1000,
+        },
+    )
+    bridge_store = BridgeStore(config_dir)
+    owner1 = OwnerSnapshot(
+        credential_id=row1.id,
+        account_id=enrolled_account,
+        tenant_id=_CHILD_A.team,
+        endpoint_id=_CHILD_A.bep,
+        canonical_base_url=enrolled_base,
+        enrollment_generation=1,
+    )
+    bridge_store.commit_enrollment(
+        owner1,
+        OwnerReceipt(consent_version="bridge-consent-v3", consent_ref="ref-neg"),
+        cos_session_id="sess_neg",
+    )
+    auth_store.delete_credential(row1.id)
+
+    server = FakeWireServer(fa, children=(_CHILD_A,))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(server.handler)) as client:
+        result = await radient.login_radient(
+            LoginCallbacks(
+                on_auth_url=server.on_auth_url,
+                on_manual_code_input=server.on_manual_code,
+            ),
+            http_client=client,
+            manual_input_only=True,
+            config_dir=config_dir,
+        )
+    if mismatch == "local-stop":
+        eligibility.set_local_stop(config_dir, True)
+    auth_store.complete_radient_login(result)
+
+    # Pin MUST remain untouched and transfer_devices.json MUST NOT be published.
+    assert bridge_store.active_owner_readonly() == owner1
+    assert not transfer_runtime.transfer_devices_path(config_dir).exists()
+
+
+@pytest.mark.asyncio
+async def test_real_messaging_status_schema_omits_epochs_and_fails_closed_on_rejoined_member(
+    config_dir: Path,
+    auth_store: AuthStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MINOR-1 (QA-4): real BridgeStatusResponse omits epochs; member_inc=2 fails closed."""
+    fa = FixtureAuthority()
+    _pin_prod_with_fixture(monkeypatch, fa, NOW)
+    # Real agent-server /messaging/status omits member_inc/route_epoch, while Authority
+    # signs member_inc=2 for a rejoined Team member -> _Activated.verify() must fail closed.
+    server = FakeWireServer(
+        fa,
+        children=(_CHILD_A,),
+        member_inc=2,
+        include_status_epochs=False,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(server.handler)) as client:
+        result = await radient.login_radient(
+            LoginCallbacks(
+                on_auth_url=server.on_auth_url,
+                on_manual_code_input=server.on_manual_code,
+            ),
+            http_client=client,
+            manual_input_only=True,
+            config_dir=config_dir,
+        )
+    written = auth_store.complete_radient_login(result)
+    assert written.data["account_id"] == _CHILD_A.account
+    assert not transfer_runtime.transfer_devices_path(config_dir).exists()
