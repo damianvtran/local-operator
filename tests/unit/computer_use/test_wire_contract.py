@@ -777,3 +777,72 @@ async def test_client_act_and_batch_use_host_action_serialization() -> None:
     assert "cancel" not in batch_actions[1]
     assert batch_actions[2]["simultaneous"] is False
     assert batch_actions[3]["cancel"] is True
+
+
+@pytest.mark.asyncio
+async def test_observe_params_and_client_display_scoped_wire_contract() -> None:
+    """Display-scoped ObserveParams omits target cleanly for screenshot and display OCR."""
+    # Valid display-scoped ObserveParams without target
+    ss_primary = ObserveParams.model_validate({"mode": "screenshot"})
+    assert ss_primary.target is None
+    assert ss_primary.model_dump(mode="json", exclude_none=True) == {"mode": "screenshot"}
+
+    ss_display = ObserveParams.model_validate({"mode": "screenshot", "display_id": "display-2"})
+    assert ss_display.target is None
+    assert ss_display.display_id == "display-2"
+
+    ocr_display = ObserveParams.model_validate({"mode": "ocr", "display_id": "display-2"})
+    assert ocr_display.target is None
+    assert ocr_display.display_id == "display-2"
+
+    # Modes requiring target MUST reject target=None (including ocr without display_id)
+    for invalid_payload in (
+        {"mode": "ax"},
+        {"mode": "ax_diff"},
+        {"mode": "window_screenshot"},
+        {"mode": "stream_frames"},
+        {"mode": "ocr"},
+        {"mode": "ocr", "display_id": "   "},
+    ):
+        with pytest.raises(ValidationError):
+            ObserveParams.model_validate(invalid_payload)
+
+    # ComputerHostClient.observe(target=None, mode="screenshot") omits "target" on the wire
+    captured: list[tuple[str, dict[str, Any]]] = []
+    client = ComputerHostClient(verify_codesign=False)
+
+    async def _fake_call(endpoint: str, params: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+        captured.append((endpoint, dict(params)))
+        return {
+            "observation_id": "obs-disp-1",
+            "target": None,
+            "captured_at": 1797350030.0,
+            "mode": params["mode"],
+            "frame": {
+                "frame_id": "frm-disp-1",
+                "mime_type": "image/jpeg",
+                "data_b64": "AAAA",
+                "geometry": _swift_geometry(with_capture_bounds=True),
+            },
+        }
+
+    client.call = _fake_call  # type: ignore[method-assign]
+    try:
+        obs1 = await client.observe(target=None, mode="screenshot", session_id="sess-wire")
+        obs2 = await client.observe(
+            target=None,
+            mode="screenshot",
+            display_id="display-2",
+            session_id="sess-wire",
+        )
+        with pytest.raises(ValidationError):
+            await client.observe(target=None, mode="ax", session_id="sess-wire")
+    finally:
+        await client.aclose()
+
+    assert obs1.target is None and obs1.mode == "screenshot"
+    assert obs2.target is None and obs2.mode == "screenshot"
+    assert captured == [
+        ("/observe", {"mode": "screenshot"}),
+        ("/observe", {"mode": "screenshot", "display_id": "display-2"}),
+    ]

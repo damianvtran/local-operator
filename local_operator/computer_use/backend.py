@@ -63,6 +63,7 @@ from local_operator.computer_use.protocol import (
     Observation,
     ObserveFormat,
     ObserveMode,
+    ObserveParams,
     PermissionName,
     Receipt,
     RecordScope,
@@ -1031,7 +1032,7 @@ class ComputerHostClient:
     async def observe(
         self,
         *,
-        target: Target,
+        target: Target | None = None,
         mode: ObserveMode,
         session_id: str,
         cursor_intent: str | None = None,
@@ -1057,45 +1058,34 @@ class ComputerHostClient:
         auto_start: bool = False,
         timeout_s: float = DEFAULT_CALL_TIMEOUT_S,
     ) -> Observation:
-        params: dict[str, Any] = {
-            "target": target.model_dump(mode="json", exclude_none=True),
-            "mode": mode,
-        }
-        if base_observation_id is not None:
-            params["base_observation_id"] = base_observation_id
-        if max_depth is not None:
-            params["max_depth"] = max_depth
-        if line_budget is not None:
-            params["line_budget"] = line_budget
-        if scale is not None:
-            params["scale"] = scale
-        if display_id is not None:
-            params["display_id"] = display_id
-        if crop is not None:
-            crop_obj = crop if isinstance(crop, Rect) else Rect.model_validate(crop)
-            params["crop"] = crop_obj.model_dump(mode="json")
-        if format is not None:
-            params["format"] = format
-        if jpeg_quality is not None:
-            params["jpeg_quality"] = float(jpeg_quality)
-        if max_edge is not None:
-            params["max_edge"] = int(max_edge)
-        if count is not None:
-            params["count"] = int(count)
-            if max_frames is None:
-                # Native Swift ObserveParams decodes ``max_frames`` while older
-                # hosts read ``count``; mirror cleanly so burst caps take effect.
-                params["max_frames"] = int(count)
-        if max_frames is not None:
-            params["max_frames"] = int(max_frames)
-        if after_seq is not None:
-            params["after_seq"] = int(after_seq)
-        if window_ms is not None:
-            params["window_ms"] = int(window_ms)
-        if wait_ms is not None:
-            params["wait_ms"] = int(wait_ms)
-        if include_ocr is not None:
-            params["include_ocr"] = bool(include_ocr)
+        crop_obj = crop if (crop is None or isinstance(crop, Rect)) else Rect.model_validate(crop)
+        # Native Swift ObserveParams decodes ``max_frames`` while older hosts
+        # read ``count``; mirror cleanly so burst caps take effect.
+        effective_max_frames = (
+            int(max_frames)
+            if max_frames is not None
+            else (int(count) if count is not None else None)
+        )
+        validated = ObserveParams(
+            target=target,
+            mode=mode,
+            base_observation_id=base_observation_id,
+            max_depth=max_depth,
+            line_budget=line_budget,
+            scale=scale,
+            display_id=display_id,
+            crop=crop_obj,
+            format=format,
+            jpeg_quality=float(jpeg_quality) if jpeg_quality is not None else None,
+            max_edge=int(max_edge) if max_edge is not None else None,
+            count=int(count) if count is not None else None,
+            max_frames=effective_max_frames,
+            after_seq=int(after_seq) if after_seq is not None else None,
+            window_ms=int(window_ms) if window_ms is not None else None,
+            wait_ms=int(wait_ms) if wait_ms is not None else None,
+            include_ocr=bool(include_ocr) if include_ocr is not None else None,
+        )
+        params: dict[str, Any] = validated.model_dump(mode="json", exclude_none=True)
         raw = await self.call(
             "/observe",
             params,

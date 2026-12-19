@@ -238,7 +238,12 @@ async def test_expiry_requires_deliberate_reacquisition(rig, mode, op):
     assert controller.direct_lease_id == host.active_lease["lease_id"]
     host.expire()
     before = len(host.requests)
-    await _call(tool, op, **WINDOW, error="lease_expired")
+    if op == "lease_release":
+        released = await _call(tool, op, **WINDOW)
+        assert released["released"] is True and released["already_expired"] is True
+        assert released["lease_id"] == host.expired_id
+    else:
+        await _call(tool, op, **WINDOW, error="lease_expired")
     assert len(host.requests) == before + 1 and controller.direct_lease is None
     await _call(tool, "observe", **WINDOW)
     assert host.scopes[-1] == ("/observe", None)
@@ -296,7 +301,8 @@ async def test_late_expiry_does_not_clear_replacement_lease(rig, monkeypatch, wo
         except ComputerHostError:
             # A second call learns the same expiry and explicitly reacquires
             # before the first call's reply reaches the tool.
-            await _call(tool, "lease_release", error="lease_expired")
+            released = await _call(tool, "lease_release")
+            assert released["released"] is True and released["already_expired"] is True
             await _call(tool, "lease_acquire", **WINDOW)
             raise
 
