@@ -437,17 +437,41 @@ async def _main_async(
             async def access_provider(client: TeamBridgeClient = client) -> Any:
                 return await client.current_access()
 
-            owner = await _loop.run_forever(
-                owner,
-                config_dir=config_dir,
-                auth_store=auth_store,
-                access_provider=access_provider,
-                owner_source=owner_source,
-                transfer_host=transfer_host,
-                # Set by a stop signal: no NEW iteration starts, and every
-                # pause/idle wakes at once. Returns ``None``, ending this loop.
-                stop=stop,
+            managed_transfer_host: TransferHost | None = None
+            if transfer_host is None:
+                from local_operator.team_bridge.types import OwnerSnapshot
+                from local_operator.vault_agent.transfer_runtime import (
+                    build_transfer_host,
+                )
+
+                if isinstance(owner, OwnerSnapshot) and callable(
+                    getattr(store, "designated_session_for", None)
+                ):
+                    try:
+                        designation = store.designated_session_for(owner)
+                    except Exception:  # noqa: BLE001
+                        designation = None
+                    managed_transfer_host = build_transfer_host(config_dir, owner, designation)
+
+            effective_transfer_host = (
+                transfer_host if transfer_host is not None else managed_transfer_host
             )
+            try:
+                owner = await _loop.run_forever(
+                    owner,
+                    config_dir=config_dir,
+                    auth_store=auth_store,
+                    access_provider=access_provider,
+                    owner_source=owner_source,
+                    transfer_host=effective_transfer_host,
+                    # Set by a stop signal: no NEW iteration starts, and every
+                    # pause/idle wakes at once. Returns ``None``, ending this loop.
+                    stop=stop,
+                )
+            finally:
+                if managed_transfer_host is not None:
+                    with suppress(Exception):
+                        managed_transfer_host.registration.close()
     finally:
         identity_task.cancel()
         try:

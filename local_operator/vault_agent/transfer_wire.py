@@ -19,7 +19,7 @@ from . import crypto, trust, wire
 
 # Separate release pins: a runtime-provided key, even in an authenticated Bridge
 # response, would allow a delivery service to invent evidence for its own posts.
-# Unavailable until reviewed deployment audience, KID and public key ship together.
+# Reviewed production pin for radient-prod (bridge-delivery-verifier-2026-12-v1).
 @dataclass(frozen=True, repr=False)
 class BridgePin:
     deployment: str
@@ -30,7 +30,14 @@ class BridgePin:
     valid_until: int
 
 
-BRIDGE_PIN: Final[BridgePin | None] = None
+BRIDGE_PIN: Final[BridgePin | None] = BridgePin(
+    deployment="radient-prod",
+    api_base="https://api.radienthq.com/v1",
+    kid="bridge-delivery-verifier-2026-12-v1",
+    pk=crypto.b64url_decode_strict("UOOKkl0fuKlxk5iwIQCO9_ZxOSs3Mf4ywobelLhRiRQ"),
+    not_before=1797696000,
+    valid_until=1804291200,
+)
 
 
 class TransferError(Exception):

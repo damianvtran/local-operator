@@ -1850,113 +1850,129 @@ async def run_forever(
     # Consecutive identical persistence refusals (the 2026-11-17 jam): see
     # ``connector.jam``. Per loop, so a re-arm starts from a clean count.
     from local_operator.team_bridge.connector.jam import JamTracker
+    from local_operator.team_bridge.types import OwnerSnapshot
+    from local_operator.vault_agent.transfer_runtime import ManagedTransferHost
 
     jam = JamTracker(config_dir)
-    while stop is None or not stop.is_set():
-        current = owner_source()
-        if current is not None and current != owner:
-            logger.info("bridge connector rearm: stage=rearm code=owner_changed")
-            return current
-        if current is None:
-            # Unenrolled under us (or the store is unreadable, which
-            # ``active_owner`` reads as no authority): never touch the hub.
-            if idle_code != "no_owner":
-                logger.info("bridge connector idle: stage=idle code=no_owner")
-                idle_code = "no_owner"
-            await idle_until_owner_changes(
-                None, config_dir=config_dir, owner_source=owner_source, stop=stop
-            )
-            continue
-        # Outside ``_run_iteration_inner`` on purpose: that is skipped while the hub
-        # is down, which is when holds age. Its own guard, closed code only — the
-        # alert is chrome and must never stop the receiver.
-        try:
-            from local_operator.team_bridge import hold_alert
-
-            await hold_alert.tick(owner, config_dir)
-        except asyncio.CancelledError:
-            raise
-        except Exception:  # noqa: BLE001
-            logger.info("bridge connector: long-hold alert skipped code=hold_alert_failed")
-        # Retire the per-message review-hold inbox rows #3714 wrote, once per
-        # process per endpoint, so an inbox flooded before the upgrade clears
-        # without waiting for a new hold (operator report 2026-11-10). Here, not
-        # in the iteration, for the same reason as the alert: it needs no hub.
-        try:
-            from local_operator.team_bridge import hold_release
-
-            await asyncio.to_thread(hold_release.retire_review_notices_once, owner, config_dir)
-        except asyncio.CancelledError:
-            raise
-        except Exception:  # noqa: BLE001 — chrome; never stops the receiver
-            logger.info("bridge connector: review notice retire skipped code=failed")
-        started = _time.monotonic()
-        try:
-            access = await access_provider()
-            summary = await run_iteration(
-                owner,
-                config_dir=config_dir,
-                access=access,
-                auth_store=auth_store,
-                settings=settings,
-                transfer_host=transfer_host,
-            )
-            backoff = BACKOFF_BASE_S
-            idle_code = None
-            jam.note_success()
-            # F1 (live E2E): an answer used to re-poll IMMEDIATELY. Against a
-            # real hub that answered at once (resync arms, a caught-up cursor
-            # without ``wait``) it never yielded — 124 reads in under 2 s, then
-            # 429s. The long poll paces the ordinary case; this floor paces a
-            # hub that answers without parking, and it applies to a 204 as
-            # well as a 200 (review R1-1): a proxy that strips ``wait`` turns
-            # every caught-up poll into an INSTANT 204, which at the bare
-            # reissue delay was ~300 polls/min against the hub's 120/min.
-            floor = MIN_ITERATION_S - (_time.monotonic() - started)
-            if summary.get("reissued"):
-                floor = max(REISSUE_DELAY_S, floor)
-            await _pause(stop, floor)
-        except asyncio.CancelledError:
-            raise
-        except Exception as failure:
-            # No content in the backoff path (privacy): the failure is
-            # operational, and the next iteration re-tries the ordinary way.
-            # It used to be swallowed with no record at all, which is how a
-            # connector that could no longer open a file looped silently for
-            # hours. One structural line per failed iteration: stage + code.
-            code = _iteration_failure_code(failure)
-            # Every identity code is in the closed diagnostic set, so the
-            # logged code is the classification: one source of truth.
-            if code in _IDENTITY_REFUSAL_CODES:
-                # Identity refusal: same line format, but once per state
-                # change, then a watched idle instead of the ramp.
-                if idle_code != code:
-                    logger.warning("bridge connector failure: stage=iteration code=%s", code)
-                    idle_code = code
-                if code == "bridge_sign_in_required" and await _heal_pin(config_dir):
-                    # The enrollment now names the live row: the next pass
-                    # reads a different owner and RETURNS it, and the caller
-                    # re-arms with a client pinned to it — no restart needed.
-                    continue
+    managed_host = (
+        ManagedTransferHost(config_dir, owner)
+        if transfer_host is None and isinstance(owner, OwnerSnapshot)
+        else None
+    )
+    try:
+        while stop is None or not stop.is_set():
+            current = owner_source()
+            if current is not None and current != owner:
+                logger.info("bridge connector rearm: stage=rearm code=owner_changed")
+                return current
+            if current is None:
+                # Unenrolled under us (or the store is unreadable, which
+                # ``active_owner`` reads as no authority): never touch the hub.
+                if idle_code != "no_owner":
+                    logger.info("bridge connector idle: stage=idle code=no_owner")
+                    idle_code = "no_owner"
                 await idle_until_owner_changes(
-                    owner,
-                    config_dir=config_dir,
-                    owner_source=owner_source,
-                    stop=stop,
-                    budget=_failure_delay(failure, OWNER_RECHECK_S, rand=_NO_JITTER),
+                    None, config_dir=config_dir, owner_source=owner_source, stop=stop
                 )
                 continue
-            # A store refusal outside the closed set names only its class
-            # above; its closed-shape code rides as ``store_code=`` so the
-            # refusal is diagnosable without ever logging the message. A
-            # code already in the closed set is the classification itself;
-            # repeating it as ``store_code=`` would only restate the line.
-            suffix = "" if code in _DIAGNOSTIC_FAILURE_CODES else _store_code_suffix(failure)
-            logger.warning("bridge connector failure: stage=iteration code=%s%s", code, suffix)
-            jam.note_failure(failure)
-            await _pause(stop, _failure_delay(failure, backoff))
-            backoff = min(backoff * 2.0, BACKOFF_MAX_S)
-    return None
+            # Outside ``_run_iteration_inner`` on purpose: that is skipped while the hub
+            # is down, which is when holds age. Its own guard, closed code only — the
+            # alert is chrome and must never stop the receiver.
+            try:
+                from local_operator.team_bridge import hold_alert
+
+                await hold_alert.tick(owner, config_dir)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                logger.info("bridge connector: long-hold alert skipped code=hold_alert_failed")
+            # Retire the per-message review-hold inbox rows #3714 wrote, once per
+            # process per endpoint, so an inbox flooded before the upgrade clears
+            # without waiting for a new hold (operator report 2026-11-10). Here, not
+            # in the iteration, for the same reason as the alert: it needs no hub.
+            try:
+                from local_operator.team_bridge import hold_release
+
+                await asyncio.to_thread(hold_release.retire_review_notices_once, owner, config_dir)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 — chrome; never stops the receiver
+                logger.info("bridge connector: review notice retire skipped code=failed")
+            started = _time.monotonic()
+            try:
+                access = await access_provider()
+                active_transfer_host = (
+                    transfer_host
+                    if transfer_host is not None
+                    else (managed_host.current() if managed_host is not None else None)
+                )
+                summary = await run_iteration(
+                    owner,
+                    config_dir=config_dir,
+                    access=access,
+                    auth_store=auth_store,
+                    settings=settings,
+                    transfer_host=active_transfer_host,
+                )
+                backoff = BACKOFF_BASE_S
+                idle_code = None
+                jam.note_success()
+                # F1 (live E2E): an answer used to re-poll IMMEDIATELY. Against a
+                # real hub that answered at once (resync arms, a caught-up cursor
+                # without ``wait``) it never yielded — 124 reads in under 2 s, then
+                # 429s. The long poll paces the ordinary case; this floor paces a
+                # hub that answers without parking, and it applies to a 204 as
+                # well as a 200 (review R1-1): a proxy that strips ``wait`` turns
+                # every caught-up poll into an INSTANT 204, which at the bare
+                # reissue delay was ~300 polls/min against the hub's 120/min.
+                floor = MIN_ITERATION_S - (_time.monotonic() - started)
+                if summary.get("reissued"):
+                    floor = max(REISSUE_DELAY_S, floor)
+                await _pause(stop, floor)
+            except asyncio.CancelledError:
+                raise
+            except Exception as failure:
+                # No content in the backoff path (privacy): the failure is
+                # operational, and the next iteration re-tries the ordinary way.
+                # It used to be swallowed with no record at all, which is how a
+                # connector that could no longer open a file looped silently for
+                # hours. One structural line per failed iteration: stage + code.
+                code = _iteration_failure_code(failure)
+                # Every identity code is in the closed diagnostic set, so the
+                # logged code is the classification: one source of truth.
+                if code in _IDENTITY_REFUSAL_CODES:
+                    # Identity refusal: same line format, but once per state
+                    # change, then a watched idle instead of the ramp.
+                    if idle_code != code:
+                        logger.warning("bridge connector failure: stage=iteration code=%s", code)
+                        idle_code = code
+                    if code == "bridge_sign_in_required" and await _heal_pin(config_dir):
+                        # The enrollment now names the live row: the next pass
+                        # reads a different owner and RETURNS it, and the caller
+                        # re-arms with a client pinned to it — no restart needed.
+                        continue
+                    await idle_until_owner_changes(
+                        owner,
+                        config_dir=config_dir,
+                        owner_source=owner_source,
+                        stop=stop,
+                        budget=_failure_delay(failure, OWNER_RECHECK_S, rand=_NO_JITTER),
+                    )
+                    continue
+                # A store refusal outside the closed set names only its class
+                # above; its closed-shape code rides as ``store_code=`` so the
+                # refusal is diagnosable without ever logging the message. A
+                # code already in the closed set is the classification itself;
+                # repeating it as ``store_code=`` would only restate the line.
+                suffix = "" if code in _DIAGNOSTIC_FAILURE_CODES else _store_code_suffix(failure)
+                logger.warning("bridge connector failure: stage=iteration code=%s%s", code, suffix)
+                jam.note_failure(failure)
+                await _pause(stop, _failure_delay(failure, backoff))
+                backoff = min(backoff * 2.0, BACKOFF_MAX_S)
+        return None
+    finally:
+        if managed_host is not None:
+            managed_host.close()
 
 
 async def _heal_pin(config_dir: Path) -> bool:
