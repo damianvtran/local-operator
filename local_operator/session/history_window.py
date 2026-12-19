@@ -933,6 +933,7 @@ def _attach_page_inline_ui(
     from local_operator.session.runtime.inline_ui_egress import (
         _attach,
         fit_provider_carrier,
+        strip_null_inline_ui_rows,
     )
 
     # Fit optional metadata after selection and peer-cycle records. A rich
@@ -986,7 +987,10 @@ def _attach_page_inline_ui(
             _attach(trial, row.id, projection, include_text=True)
             if len(json.dumps(trial).encode()) <= budget:
                 extras = trial
-        return {**base, "inline_ui": extras.get("inline_ui")}
+        base_out = {key: value for key, value in base.items() if key != "inline_ui"}
+        if "inline_ui" in extras:
+            base_out["inline_ui"] = extras["inline_ui"]
+        return base_out
 
     restored = fit_provider_carrier(
         original,
@@ -995,7 +999,7 @@ def _attach_page_inline_ui(
         fits=lambda candidate: len(json.dumps({"inline_ui": candidate.get("inline_ui")}).encode())
         <= budget,
     )
-    page.inline_ui = restored.get("inline_ui")
+    page.inline_ui = strip_null_inline_ui_rows(restored.get("inline_ui"))
 
 
 def _message_wire_bytes(message: AgentMessage) -> int:

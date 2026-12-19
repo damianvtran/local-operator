@@ -1775,3 +1775,52 @@ async def test_wire_payload_honours_the_entry_time_negotiation(tmp_path: Path) -
     # The default matters: a caller that has not been taught the new argument
     # (an out-of-tree caller, a stale test helper) must produce the SAFE bytes.
     assert "entry_times" not in wire_payload(page, audit_capable=True)
+
+
+@pytest.mark.asyncio
+async def test_provider_only_display_window_restores_within_budget_and_omits_when_over_budget(
+    tmp_path: Path,
+) -> None:
+    """Provider-only pages restore cards for capable viewers and omit empty null envelopes."""
+    transcript = Transcript(tmp_path / "provider-only")
+    card = '```lop-ui\n{"type":"provider-login","target":{"kind":"mcp_plugin","id":"notion"}}\n```'
+    msg = Message.assistant(f"Sign in to Notion.\n\n{card}\nThen retry.")
+    msg._inline_ui_source_version = 1
+    await transcript.append_messages([Message.user("Check Notion"), msg])
+
+    capable_page = window(
+        transcript,
+        inline_ui_sidecars=True,
+        inline_ui_provider_login=True,
+    )
+    base_page = window(
+        transcript,
+        inline_ui_sidecars=True,
+        inline_ui_provider_login=False,
+    )
+    assert base_page.inline_ui is None
+    assert "inline_ui" not in base_page.model_dump(mode="json")
+    assert capable_page.inline_ui is not None
+    widgets = capable_page.inline_ui["messages"][msg.id]["widgets"]
+    assert [widget["payload"]["type"] for widget in widgets] == ["provider-login"]
+
+    # Over-budget: set max_wire_bytes so the page itself fits with headroom, but
+    # the provider-only sidecar does not. Neither viewer may observe a bogus
+    # null-retraction envelope.
+    plain_bytes = len(json.dumps(base_page.model_dump(mode="json")).encode())
+    tight_wire = plain_bytes + 8192 + 32
+    over_capable = window(
+        transcript,
+        inline_ui_sidecars=True,
+        inline_ui_provider_login=True,
+        max_wire_bytes=tight_wire,
+    )
+    over_base = window(
+        transcript,
+        inline_ui_sidecars=True,
+        inline_ui_provider_login=False,
+        max_wire_bytes=tight_wire,
+    )
+    assert over_capable.inline_ui is None
+    assert over_base.inline_ui is None
+    assert "inline_ui" not in over_capable.model_dump(mode="json")

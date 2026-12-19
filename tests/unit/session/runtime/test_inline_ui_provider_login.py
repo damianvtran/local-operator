@@ -501,3 +501,130 @@ def test_restoring_cards_does_not_depend_on_object_identity() -> None:
     out = restored(aliased_carriers)
     assert out == aliased_carriers
     assert cards(out["snapshot"]) == cards(out["live_events"]) == 1
+
+
+def test_restore_provider_handles_absent_and_none_without_resurrecting_mixed() -> None:
+    """Provider-only rows restore from absent/None inline_ui; dropped mixed rows never resurrect."""
+    from local_operator.session.runtime.inline_ui_egress import restore_provider_carrier
+
+    provider_only_original: dict[str, Any] = {
+        "messages": [{"id": "p1", "role": "assistant"}],
+        "inline_ui": {
+            "version": 1,
+            "messages": {
+                "p1": {"version": 1, "text": "guidance", "widgets": [copy.deepcopy(_PROVIDER)]}
+            },
+        },
+    }
+    for base_variant in (
+        {"messages": [{"id": "p1", "role": "assistant"}]},
+        {"messages": [{"id": "p1", "role": "assistant"}], "inline_ui": None},
+    ):
+        restored = restore_provider_carrier(
+            base_variant,
+            provider_only_original,
+            capable=True,
+            fits=lambda _candidate: True,
+        )
+        assert restored["inline_ui"]["messages"]["p1"]["widgets"] == [_PROVIDER]
+
+        over_budget = restore_provider_carrier(
+            base_variant,
+            provider_only_original,
+            capable=True,
+            fits=lambda _candidate: False,
+        )
+        assert over_budget == base_variant
+
+    mixed_original: dict[str, Any] = {
+        "messages": [{"id": "m1", "role": "assistant"}],
+        "inline_ui": {
+            "version": 1,
+            "messages": {
+                "m1": {
+                    "version": 1,
+                    "text": "guidance",
+                    "widgets": [copy.deepcopy(_PROVIDER), copy.deepcopy(_SIBLING)],
+                }
+            },
+        },
+    }
+    for retracted_base in (
+        {"messages": [{"id": "m1", "role": "assistant"}]},
+        {"messages": [{"id": "m1", "role": "assistant"}], "inline_ui": None},
+        {
+            "messages": [{"id": "m1", "role": "assistant"}],
+            "inline_ui": {"version": 1, "messages": {"m1": None}},
+        },
+    ):
+        unchanged = restore_provider_carrier(
+            retracted_base,
+            mixed_original,
+            capable=True,
+            fits=lambda _candidate: True,
+        )
+        assert unchanged == retracted_base
+
+
+def test_attach_and_restore_avoid_quadratic_serialization_dos() -> None:
+    """Large provider counts must stay linear/logarithmic in wall time (well under 500 ms)."""
+    import time
+
+    from local_operator.session.runtime.inline_ui_egress import (
+        _MAX_SIDECAR_BYTES,
+        _attach,
+        restore_provider_carrier,
+    )
+
+    provider_fences = [{"offset": index, "payload": _PROVIDER["payload"]} for index in range(3_200)]
+    sibling = {**_SIBLING, "offset": 3_201}
+    projection: Any = {
+        "text": "guidance",
+        "inline_ui": {"version": 1, "widgets": [*provider_fences, sibling]},
+    }
+    data: dict[str, Any] = {}
+    t0 = time.perf_counter()
+    assert _attach(data, "row", projection, include_text=True, provider_login=True) is True
+    attach_ms = (time.perf_counter() - t0) * 1000.0
+    assert attach_ms < 500.0, f"_attach took {attach_ms:.1f} ms for 3,200 provider fences"
+    encoded = json.dumps(data["inline_ui"], separators=(",", ":"))
+    assert len(encoded) <= _MAX_SIDECAR_BYTES
+    widgets = data["inline_ui"]["messages"]["row"]["widgets"]
+    assert sibling in widgets
+    assert len(widgets) > 1
+
+    # Restore 3,600 provider cards across a page-shaped carrier under a tight budget.
+    cards_per_row = 360
+    original_messages: dict[str, Any] = {
+        f"row-{row_idx}": {
+            "version": 1,
+            "text": "guidance " * 20,
+            "widgets": [
+                {"offset": offset, "payload": _PROVIDER["payload"]}
+                for offset in range(cards_per_row)
+            ]
+            + [{**_SIBLING, "offset": cards_per_row + 1}],
+        }
+        for row_idx in range(10)
+    }
+    original_page = {
+        "messages": [{"id": f"row-{row_idx}", "role": "assistant"} for row_idx in range(10)],
+        "inline_ui": {"version": 1, "messages": original_messages},
+    }
+    base_page = filter_provider_carrier(original_page, capable=False)
+    base_bytes = len(json.dumps(base_page, separators=(",", ":")))
+    t1 = time.perf_counter()
+    restored = restore_provider_carrier(
+        base_page,
+        original_page,
+        capable=True,
+        fits=lambda candidate: len(json.dumps(candidate, separators=(",", ":")))
+        <= base_bytes + 1024,
+    )
+    restore_ms = (time.perf_counter() - t1) * 1000.0
+    assert restore_ms < 500.0, f"restore_provider_carrier took {restore_ms:.1f} ms for 3,600 cards"
+    assert len(json.dumps(restored, separators=(",", ":"))) <= base_bytes + 1024
+    assert filter_provider_carrier(restored, capable=False) == base_page
+    restored_cards = json.dumps(restored).count('"provider-login"')
+    assert 0 < restored_cards < 3_600
+    print(f"DoS bounds: _attach(3200)={attach_ms:.1f}ms restore(3600)={restore_ms:.1f}ms")

@@ -1703,6 +1703,31 @@ async def test_b2_opening_cut_splice_serves_provider_cards_only_to_capable_viewe
                 mp.setattr(utils_mod, "_MAX_INLINE_UI_SIDECAR_BYTES", base_size - 1)
                 assert splice(inline_ui=True, provider_login=True) is None
                 assert splice(inline_ui=True, provider_login=False) is None
+
+            # Provider-only entry over budget never emits a synthetic durable None tombstone.
+            provider_only_entry = TranscriptEntry(
+                id="a-provider-only",
+                ts=5.0,
+                type="message",
+                payload={"role": "assistant", "content": [{"type": "text", "text": "sign in"}]},
+                inline_ui_source_version=1,
+                inline_ui_source_blocks=((0, f"Sign in first.\n\n{card}\nEnd."),),
+            )
+            with monkeypatch.context() as mp:
+                mp.setattr(utils_mod, "_MAX_INLINE_UI_SIDECAR_BYTES", 32)
+                over_only = bridge._splice_appended_snapshot_entries(
+                    base_history,
+                    [provider_only_entry],
+                    open_frame=True,
+                    condensed=False,
+                    hide_cross_session=False,
+                    supplements=False,
+                    diff_bindings=False,
+                    inline_ui=True,
+                    inline_ui_provider_login=True,
+                )
+                assert over_only is not None
+                assert "inline_ui" not in over_only
     finally:
         await pool.close()
 

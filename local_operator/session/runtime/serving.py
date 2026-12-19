@@ -4577,6 +4577,7 @@ class ServingSessionHandle(SessionHandle):
         on_event: Callable[[dict[str, Any]], None],
         *,
         inline_ui_sidecars: bool = False,
+        inline_ui_provider_login: bool = False,
     ) -> Callable[[], None]:
         """Feed serialized AgentEvents to the runtime's v4 relay.
 
@@ -4591,7 +4592,8 @@ class ServingSessionHandle(SessionHandle):
         """
 
         # Only the socket owner requests sidecars; it filters per connection.
-        inline_ui = InlineUiEvents(sidecars=inline_ui_sidecars)
+        provider_login = inline_ui_sidecars and inline_ui_provider_login
+        inline_ui = InlineUiEvents(sidecars=inline_ui_sidecars, provider_login=provider_login)
 
         def handler(event: AgentEvent) -> None:
             try:
@@ -4605,6 +4607,7 @@ class ServingSessionHandle(SessionHandle):
                 payload = bound_event_with_inline_ui(
                     _notice_text_for_viewer(inline_ui.dump(event)),
                     session_id=getattr(self._session, "session_id", None),
+                    provider_login=provider_login,
                 )
                 on_event(payload)
             except Exception:  # noqa: BLE001 — the relay is additive, never a gate

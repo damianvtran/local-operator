@@ -355,3 +355,189 @@ async def test_replay_serves_each_viewer_its_own_variant(
             # offset the shared source carried.
             assert '"bar"' in replayed.encoded_json
             await stream.aclose()
+
+
+@pytest.mark.asyncio
+async def test_bridge_history_delta_projects_provider_login_only_for_capable_owner_and_subscribers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bridge-local HistoryDeltaEvent obeys both owner and per-subscriber capability."""
+    from types import SimpleNamespace
+    from typing import cast
+
+    from local_operator.harness.types import HistoryDeltaEvent, Message
+
+    _forbid_auth_store(monkeypatch)
+    card = '```lop-ui\n{"type":"provider-login","target":{"kind":"mcp_plugin","id":"notion"}}\n```'
+    bar = '```lop-ui\n{"type":"bar","title":"Counts","data":[["A",1]]}\n```'
+    source = f"Sign in first.\n\n{card}\nThen continue.\n\n{bar}\nDone."
+
+    bridge = DesktopSessionBridge(tmp_path, "b" * 12, str(tmp_path))
+    try:
+        capable = bridge.subscribe(
+            inline_ui=True,
+            inline_ui_provider_login=False,
+            inline_ui_provider_login_requested=True,
+        )
+        base = bridge.subscribe(
+            inline_ui=True,
+            inline_ui_provider_login=False,
+            inline_ui_provider_login_requested=False,
+        )
+        legacy = bridge.subscribe(
+            inline_ui=False,
+            inline_ui_provider_login=False,
+            inline_ui_provider_login_requested=False,
+        )
+
+        # Capable owner: capable subscriber receives provider-login + bar; base gets bar only;
+        # legacy gets no inline_ui.
+        bridge.remote = cast(Any, SimpleNamespace(inline_ui_provider_login_capable=True))
+        msg_capable = Message.assistant(source)
+        msg_capable._inline_ui_source_version = 1
+        bridge._event(HistoryDeltaEvent(messages=[msg_capable]))
+
+        cap_frame, _ = capable.queue.get_nowait() or (None, 0)
+        base_frame, _ = base.queue.get_nowait() or (None, 0)
+        leg_frame, _ = legacy.queue.get_nowait() or (None, 0)
+        assert isinstance(cap_frame, PreEncodedFrame)
+        assert isinstance(base_frame, PreEncodedFrame)
+        assert isinstance(leg_frame, PreEncodedFrame)
+        assert "provider-login" in cap_frame.encoded_json and '"bar"' in cap_frame.encoded_json
+        assert (
+            "provider-login" not in base_frame.encoded_json and '"bar"' in base_frame.encoded_json
+        )
+        assert "inline_ui" not in leg_frame.encoded_json
+
+        # Uncapable owner: even a requesting subscriber receives NO provider-login card.
+        bridge.remote = cast(Any, SimpleNamespace(inline_ui_provider_login_capable=False))
+        msg_uncapable = Message.assistant(source)
+        msg_uncapable._inline_ui_source_version = 1
+        bridge._event(HistoryDeltaEvent(messages=[msg_uncapable]))
+
+        cap_down, _ = capable.queue.get_nowait() or (None, 0)
+        base_down, _ = base.queue.get_nowait() or (None, 0)
+        assert isinstance(cap_down, PreEncodedFrame)
+        assert isinstance(base_down, PreEncodedFrame)
+        assert "provider-login" not in cap_down.encoded_json and '"bar"' in cap_down.encoded_json
+        assert "provider-login" not in base_down.encoded_json and '"bar"' in base_down.encoded_json
+    finally:
+        bridge.remote = None
+        await bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_sse_subscription_upgrades_cold_to_warm_and_downgrades_on_owner_loss(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fresh_snapshot_pool: None,
+    _quiescent_attention: None,
+) -> None:
+    """An open SSE subscription upgrades on cold->warm attach and revokes on owner downgrade."""
+    from types import SimpleNamespace
+    from typing import cast
+
+    pool = DesktopSessions(tmp_path)
+    sid = await pool.create(str(tmp_path))
+    async with pool.session(sid) as bridge:
+        _forbid_auth_store(monkeypatch)
+        # Start cold/uncapable (route-style subscription: requested=True, initial flag=False).
+        original_remote = bridge.remote
+        bridge.remote = None
+        sub_req = bridge.subscribe(
+            inline_ui=True,
+            inline_ui_provider_login=False,
+            inline_ui_provider_login_requested=True,
+        )
+        sub_base = bridge.subscribe(
+            inline_ui=True,
+            inline_ui_provider_login=False,
+            inline_ui_provider_login_requested=False,
+        )
+        try:
+            # 1. Cold state: neither publish nor publish_to_subscription emits provider-login.
+            assert bridge._sub_provider_login_capable(sub_req) is False
+            bridge.publish("event", {**_provider_event_payload(), "type": "cold_event"})
+            bridge.publish_to_subscription(
+                "event",
+                {**_provider_event_payload(), "type": "cold_private"},
+                subscription_id=sub_req.id,
+            )
+            cold_pub = sub_req.queue.get_nowait()
+            cold_priv = sub_req.queue.get_nowait()
+            assert cold_pub is not None and cold_priv is not None
+            assert "provider-login" not in cast(PreEncodedFrame, cold_pub[0]).encoded_json
+            assert "provider-login" not in cast(PreEncodedFrame, cold_priv[0]).encoded_json
+            sub_base.queue.get_nowait()
+
+            # 2. Cold-to-warm upgrade on the SAME subscription (no re-subscribe).
+            bridge.remote = cast(Any, SimpleNamespace(inline_ui_provider_login_capable=True))
+            assert bridge._sub_provider_login_capable(sub_req) is True
+            assert bridge._sub_provider_login_capable(sub_base) is False
+            bridge.publish("event", {**_provider_event_payload(), "type": "warm_event"})
+            bridge.publish_to_subscription(
+                "event",
+                {**_provider_event_payload(), "type": "warm_private"},
+                subscription_id=sub_req.id,
+            )
+            warm_pub = sub_req.queue.get_nowait()
+            warm_priv = sub_req.queue.get_nowait()
+            warm_base = sub_base.queue.get_nowait()
+            assert warm_pub is not None and warm_priv is not None and warm_base is not None
+            assert "provider-login" in cast(PreEncodedFrame, warm_pub[0]).encoded_json
+            assert "provider-login" in cast(PreEncodedFrame, warm_priv[0]).encoded_json
+            assert "provider-login" not in cast(PreEncodedFrame, warm_base[0]).encoded_json
+
+            # 3. Capable-to-uncapable downgrade on an ALREADY-OPEN events() stream, including
+            # a frame already queued right before downgrade AND a frame published after downgrade.
+            bridge.remote = original_remote
+            monkeypatch.setattr(
+                bridge_module.DesktopSessionBridge,
+                "inline_ui_provider_login_capable",
+                property(lambda _self: True),
+            )
+            stream = bridge.events(
+                sub_req, epoch=bridge.epoch, after_seq=bridge.sequence, inline_ui=True
+            )
+            assert (await asyncio.wait_for(anext(stream), timeout=5))["type"] == "open"
+            assert (await asyncio.wait_for(anext(stream), timeout=5))["type"] == "snapshot"
+
+            # Publish while capable -> live stream delivers provider-login.
+            bridge.publish("event", {**_provider_event_payload(), "type": "live_capable"})
+            cap_live = await asyncio.wait_for(anext(stream), timeout=5)
+            assert isinstance(cap_live, PreEncodedFrame)
+            assert "provider-login" in cap_live.encoded_json
+
+            # Queue one frame while capable, then downgrade owner BEFORE draining,
+            # then publish another.
+            bridge.publish(
+                "event", {**_provider_event_payload(), "type": "queued_before_downgrade"}
+            )
+            monkeypatch.setattr(
+                bridge_module.DesktopSessionBridge,
+                "inline_ui_provider_login_capable",
+                property(lambda _self: False),
+            )
+            assert bridge._sub_provider_login_capable(sub_req) is False
+            bridge.publish(
+                "event", {**_provider_event_payload(), "type": "published_after_downgrade"}
+            )
+            bridge.publish_to_subscription(
+                "event",
+                {**_provider_event_payload(), "type": "private_after_downgrade"},
+                subscription_id=sub_req.id,
+            )
+
+            for expected_type in (
+                "queued_before_downgrade",
+                "published_after_downgrade",
+                "private_after_downgrade",
+            ):
+                ev = await asyncio.wait_for(anext(stream), timeout=5)
+                assert isinstance(ev, PreEncodedFrame)
+                assert ev["payload"]["type"] == expected_type
+                assert "provider-login" not in ev.encoded_json
+                assert '"bar"' in ev.encoded_json
+            await stream.aclose()
+        finally:
+            bridge.remote = original_remote

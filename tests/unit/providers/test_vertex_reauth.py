@@ -288,25 +288,27 @@ def test_dead_grant_reason_preserves_custom_store_adapters_and_fallback() -> Non
 def test_dead_grant_reason_ultra_selection_still_ignores_siblings() -> None:
     from types import SimpleNamespace
 
+    # Put the UNSELECTED sibling first so explicit ``selected: True`` on row 2
+    # must actually override the first-row fallback (not pass by position).
     rows = [
         SimpleNamespace(
             id=1,
             provider="google-ai-ultra",
             credential_type="oauth",
-            data={"google_ai_ultra_selected": True},
+            data={},
             disabled_cause=None,
         ),
         SimpleNamespace(
             id=2,
             provider="google-ai-ultra",
             credential_type="oauth",
-            data={},
+            data={"selected": True},
             disabled_cause=None,
         ),
     ]
 
     class CustomStore:
-        dead_ids = {1}
+        dead_ids = {2}
 
         def list_credentials(self, provider: str | None = None) -> list[Any]:
             return rows
@@ -318,11 +320,13 @@ def test_dead_grant_reason_ultra_selection_still_ignores_siblings() -> None:
             return "session"
 
     custom = CustomStore()
+    # Healthy row first + explicitly selected dead row second -> dead (True).
     assert dead_grant_reason(custom, "google-ai-ultra") == (True, "session")
-    custom.dead_ids = {2}
+    # Dead row first + explicitly selected healthy row second -> healthy (False).
+    custom.dead_ids = {1}
     assert dead_grant_reason(custom, "google-ai-ultra") == (False, None)
-    rows[0].disabled_cause = "logged-out"
-    custom.dead_ids = {1, 2}
+    # Disabling the selected row falls back to the first enabled row (id=1, dead).
+    rows[1].disabled_cause = "logged-out"
     assert dead_grant_reason(custom, "google-ai-ultra") == (True, "session")
 
 

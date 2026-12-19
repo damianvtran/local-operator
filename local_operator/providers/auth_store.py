@@ -2950,7 +2950,7 @@ class AuthStore:
                 or row.disabled_cause
             ):
                 continue
-            if row.data.get("selected") is True:
+            if isinstance(row.data, dict) and row.data.get("selected") is True:
                 return row
             if first is None:
                 first = row

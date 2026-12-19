@@ -5756,17 +5756,20 @@ class TestProviderView:
             "resolve_env_key",
             lambda provider: "synthetic-env" if provider == "google-ai-ultra" else None,
         )
+        # Healthy sibling FIRST, explicitly selected dead account SECOND so the
+        # test exercises ``AuthStore.google_ai_ultra_account``'s ``selected: True``
+        # rule rather than passing accidentally via first-row fallback.
+        store.upsert_credential(
+            "google-ai-ultra", {"type": "oauth", "account_id": "healthy-sibling"}
+        )
         selected = store.upsert_credential(
             "google-ai-ultra",
             {
                 "type": "oauth",
                 "account_id": "selected-dead",
-                "google_ai_ultra_selected": True,
+                "selected": True,
                 "grant_dead_at": 1,
             },
-        )
-        store.upsert_credential(
-            "google-ai-ultra", {"type": "oauth", "account_id": "healthy-sibling"}
         )
         store.upsert_credential("google-ai-ultra", {"type": "api_key", "key": "alternative"})
         # Even every generic alternative cannot hide the selected dead account.
@@ -5780,17 +5783,18 @@ class TestProviderView:
         import local_operator.providers.controller as controller_module
 
         monkeypatch.setattr(controller_module, "resolve_env_key", lambda _provider: None)
+        # Dead sibling FIRST, explicitly selected healthy account SECOND.
+        store.upsert_credential(
+            "google-ai-ultra",
+            {"type": "oauth", "account_id": "dead-sibling", "grant_dead_at": 1},
+        )
         selected = store.upsert_credential(
             "google-ai-ultra",
             {
                 "type": "oauth",
                 "account_id": "selected",
-                "google_ai_ultra_selected": True,
+                "selected": True,
             },
-        )
-        store.upsert_credential(
-            "google-ai-ultra",
-            {"type": "oauth", "account_id": "dead-sibling", "grant_dead_at": 1},
         )
         assert self._row(controller, "google-ai-ultra").sign_in_required is False
 
@@ -5804,7 +5808,7 @@ class TestProviderView:
             {
                 "type": "oauth",
                 "account_id": "disabled-selected",
-                "google_ai_ultra_selected": True,
+                "selected": True,
                 "grant_dead_at": 1,
             },
         )

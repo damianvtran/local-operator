@@ -190,6 +190,7 @@ from local_operator.session.row_clip import (
 from local_operator.session.runtime.inline_ui_egress import (
     filter_desktop_provider_login,
     filter_provider_login,
+    strip_durable_inline_ui_nulls,
     without_desktop_inline_ui,
 )
 from local_operator.session.runtime.presence import PRESENCE_TTL_S
@@ -4255,7 +4256,9 @@ async def history(
             inline_ui, inline_ui_provider_login, bridge
         )
         if inline_ui:
-            answer = filter_provider_login(answer, capable=provider_login_capable)
+            answer = strip_durable_inline_ui_nulls(
+                filter_provider_login(answer, capable=provider_login_capable)
+            )
         return reply(answer)
 
 
@@ -4310,7 +4313,9 @@ async def history_span(
             inline_ui, inline_ui_provider_login, bridge
         )
         if inline_ui:
-            answer = filter_provider_login(answer, capable=provider_login_capable)
+            answer = strip_durable_inline_ui_nulls(
+                filter_provider_login(answer, capable=provider_login_capable)
+            )
         return reply(answer)
 
 
@@ -8469,11 +8474,15 @@ async def events(
                             else:
                                 frame = without_desktop_inline_ui(frame)
                         else:
-                            # Admission already selected this subscriber's encoded
-                            # variant; this defensive filter is idempotent on it.
-                            frame = filter_desktop_provider_login(
-                                frame, capable=sub.inline_ui_provider_login
-                            )
+                            # Re-resolve live capability on every yielded frame so
+                            # cold-to-warm attaches upgrade and owner downgrades
+                            # revoke provider cards immediately while preserving
+                            # single-serialize caching on PreEncodedFrame.
+                            capable = bridge._sub_provider_login_capable(sub)
+                            if isinstance(frame, PreEncodedFrame):
+                                frame = frame.with_provider_login(capable)
+                            else:
+                                frame = filter_desktop_provider_login(frame, capable=capable)
                         ser_at = time.monotonic() if open_trace.enabled() else 0.0
                         kind = frame.get("type") if isinstance(frame, dict) else ""
                         is_snapshot = kind == "snapshot"

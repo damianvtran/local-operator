@@ -203,6 +203,7 @@ from local_operator.session.runtime.inline_ui_egress import (
     fit_provider_carrier,
     journal_inline_ui,
     restore_provider_carrier,
+    strip_durable_inline_ui_nulls,
     without_desktop_inline_ui,
 )
 from local_operator.session.runtime.types import JOURNAL_ORDER_EVENT
@@ -2116,12 +2117,18 @@ class DesktopSubscription:
 
 
 def _inline_ui_frame_for_subscription(
-    frame: dict[str, Any], sub: DesktopSubscription
+    frame: dict[str, Any],
+    sub: DesktopSubscription,
+    *,
+    provider_login_capable: bool | None = None,
 ) -> PreEncodedFrame:
     encoded = frame if isinstance(frame, PreEncodedFrame) else PreEncodedFrame(frame)
     if not sub.inline_ui:
         return encoded.without_inline_ui()
-    return encoded.with_provider_login(sub.inline_ui_provider_login)
+    capable = (
+        sub.inline_ui_provider_login if provider_login_capable is None else provider_login_capable
+    )
+    return encoded.with_provider_login(capable)
 
 
 def _json_copy(value: Any) -> Any:
@@ -3586,6 +3593,22 @@ class DesktopSessionBridge:
         remote = self.remote
         return bool(remote and getattr(remote, "inline_ui_provider_login_capable", False))
 
+    def _sub_provider_login_capable(self, sub: DesktopSubscription) -> bool:
+        """Resolve a subscriber's effective provider-login capability live.
+
+        Route-created subscriptions retain ``inline_ui_provider_login_requested``
+        so cold-to-warm runtime attaches upgrade live delivery and capable-to-
+        uncapable owner transitions revoke it immediately. Direct unit callers
+        leave ``requested`` as ``None`` and keep their explicit flag.
+        """
+        if sub.inline_ui_provider_login_requested is not None:
+            return bool(
+                sub.inline_ui
+                and sub.inline_ui_provider_login_requested
+                and self.inline_ui_provider_login_capable
+            )
+        return bool(sub.inline_ui and sub.inline_ui_provider_login)
+
     @property
     def dwelling(self) -> bool:
         """Whether any subscription is holding this bridge across a lost transport.
@@ -3861,7 +3884,11 @@ class DesktopSessionBridge:
                 if stripped_frame is None:
                     stripped_frame = PreEncodedFrame(strip_history_delta_family(frame))
                 wire_frame = stripped_frame
-            wire_frame = _inline_ui_frame_for_subscription(wire_frame, sub)
+            wire_frame = _inline_ui_frame_for_subscription(
+                wire_frame,
+                sub,
+                provider_login_capable=self._sub_provider_login_capable(sub),
+            )
             wire_size = wire_frame.byte_len
             if wire_size > REPLAY_BYTES:
                 # No queue can ever hold this frame, so it is never queued and
@@ -3994,7 +4021,11 @@ class DesktopSessionBridge:
                 "payload": payload,
             }
         )
-        frame = _inline_ui_frame_for_subscription(frame, sub)
+        frame = _inline_ui_frame_for_subscription(
+            frame,
+            sub,
+            provider_login_capable=self._sub_provider_login_capable(sub),
+        )
         size = frame.byte_len
         if sub.queue.full() or sub.queued_bytes + size > REPLAY_BYTES:
             # The SAME relief valve every other publication in this file uses,
@@ -4054,7 +4085,11 @@ class DesktopSessionBridge:
         if isinstance(event, HistoryDeltaEvent):
             # The facade can synthesize a catch-up delta from the journal in
             # this process, bypassing the owner's already projected event relay.
-            payload = InlineUiEvents(sidecars=True).dump(event)
+            # Gate provider-login projection on the authenticated owner here;
+            # ``publish`` still filters per subscriber before queue admission.
+            payload = InlineUiEvents(
+                sidecars=True, provider_login=self.inline_ui_provider_login_capable
+            ).dump(event)
             raw_msgs = payload.get("messages")
             if isinstance(raw_msgs, list):
                 # Catch-up can come from an older owner. Filter only the human
@@ -5653,20 +5688,28 @@ class DesktopSessionBridge:
         if inline_ui:
             # Fit the merged base sidecar first. A reread is required only when
             # the base itself is too large, never just because a provider is big.
-            base_updated = filter_provider_carrier(updated, capable=False)
+            # Strip synthetic null rows so durable history never emits tombstones.
+            base_updated = strip_durable_inline_ui_nulls(
+                filter_provider_carrier(updated, capable=False)
+            )
+            base_sidecar = base_updated.get("inline_ui")
             if (
-                len(json.dumps(base_updated.get("inline_ui"), separators=(",", ":")))
+                base_sidecar is not None
+                and len(json.dumps(base_sidecar, separators=(",", ":")))
                 > _MAX_INLINE_UI_SIDECAR_BYTES
             ):
                 return None
-            return restore_provider_carrier(
-                base_updated,
-                updated,
-                capable=inline_ui_provider_login,
-                fits=lambda candidate: len(
-                    json.dumps(candidate.get("inline_ui"), separators=(",", ":"))
+            return strip_durable_inline_ui_nulls(
+                restore_provider_carrier(
+                    base_updated,
+                    updated,
+                    capable=inline_ui_provider_login,
+                    fits=lambda candidate: (
+                        candidate.get("inline_ui") is None
+                        or len(json.dumps(candidate.get("inline_ui"), separators=(",", ":")))
+                        <= _MAX_INLINE_UI_SIDECAR_BYTES
+                    ),
                 )
-                <= _MAX_INLINE_UI_SIDECAR_BYTES,
             )
         return updated
 
@@ -6424,12 +6467,14 @@ class DesktopSessionBridge:
                 attach_journal_inline_ui(
                     answer, page.entries, provider_login=inline_ui_provider_login
                 )
-                answer = fit_provider_carrier(
-                    answer,
-                    capable=inline_ui_provider_login,
-                    fit_base=lambda base: base,
-                    fits=lambda candidate: len(json.dumps(candidate, separators=(",", ":")))
-                    <= OPEN_FRAME_MAX_BYTES,
+                answer = strip_durable_inline_ui_nulls(
+                    fit_provider_carrier(
+                        answer,
+                        capable=inline_ui_provider_login,
+                        fit_base=strip_durable_inline_ui_nulls,
+                        fits=lambda candidate: len(json.dumps(candidate, separators=(",", ":")))
+                        <= OPEN_FRAME_MAX_BYTES,
+                    )
                 )
             # ONLY the older side (review round 3, F15): a cut on the newer side
             # leaves older rows untouched, so folding it here made ``has_more``
@@ -6686,12 +6731,14 @@ class DesktopSessionBridge:
                 (entry for page in order_pages for entry in page.entries),
                 provider_login=inline_ui_provider_login,
             )
-            answer = fit_provider_carrier(
-                answer,
-                capable=inline_ui_provider_login,
-                fit_base=lambda base: base,
-                fits=lambda candidate: len(json.dumps(candidate, separators=(",", ":")))
-                <= OPEN_FRAME_MAX_BYTES,
+            answer = strip_durable_inline_ui_nulls(
+                fit_provider_carrier(
+                    answer,
+                    capable=inline_ui_provider_login,
+                    fit_base=strip_durable_inline_ui_nulls,
+                    fits=lambda candidate: len(json.dumps(candidate, separators=(",", ":")))
+                    <= OPEN_FRAME_MAX_BYTES,
+                )
             )
         # A cut that DROPPED rows the read had already fetched still owes the
         # client a "there is more above this page": ``has_more`` describes the
@@ -9133,14 +9180,6 @@ class DesktopSessionBridge:
         delta_resume: bool = False,
         trace_open_id: str | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
-        if sub.inline_ui_provider_login_requested is not None:
-            # Revalidate the authenticated owner after cold/attach acquisition
-            # and before replay selection or any snapshot/live queue admission.
-            sub.inline_ui_provider_login = bool(
-                sub.inline_ui
-                and sub.inline_ui_provider_login_requested
-                and self.inline_ui_provider_login_capable
-            )
         gen_at = time.monotonic()
         trace_fields = {} if trace_open_id is None else {"open_id": trace_open_id}
         try:
@@ -9170,7 +9209,11 @@ class DesktopSessionBridge:
                         if not sub.peer_journal_source and history_delta_family_frame(retained)
                         else retained
                     )
-                    variant = _inline_ui_frame_for_subscription(candidate, sub)
+                    variant = _inline_ui_frame_for_subscription(
+                        candidate,
+                        sub,
+                        provider_login_capable=self._sub_provider_login_capable(sub),
+                    )
                     if variant.byte_len > REPLAY_BYTES:
                         # Only this subscriber resyncs. The base-form replay
                         # retention above remains valid for every other viewer.
@@ -9246,7 +9289,7 @@ class DesktopSessionBridge:
                     peer_journal_source=peer_journal_source,
                     **supplement_read_options(sub.supplements),
                     **inline_ui_opt_in(inline_ui),
-                    **inline_ui_provider_login_opt_in(sub.inline_ui_provider_login),
+                    **inline_ui_provider_login_opt_in(self._sub_provider_login_capable(sub)),
                     **cast(
                         "DiffBindingReadOptions",
                         {"diff_bindings": True} if sub.diff_bindings else {},
@@ -9374,7 +9417,11 @@ class DesktopSessionBridge:
                 while outbox:
                     frame = outbox.popleft()
                     if frame.get("type") != RESYNC_MARKER:
-                        yield frame
+                        yield _inline_ui_frame_for_subscription(
+                            frame,
+                            sub,
+                            provider_login_capable=self._sub_provider_login_capable(sub),
+                        )
                         continue
                     # IN-BAND RESYNC (see ``RESYNC_MARKER``): a frame no queue
                     # could carry was published here. Mark the break, then cut a

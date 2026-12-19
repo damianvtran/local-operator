@@ -84,9 +84,10 @@ from local_operator.session.open_frame import (
 from local_operator.session.row_clip import HISTORY_MAX_BYTES, wire_size
 from local_operator.session.runtime.inline_ui_egress import (
     attach_journal_inline_ui,
-    filter_provider_carrier,
     fit_provider_carrier,
     restore_provider_carrier,
+    strip_durable_inline_ui_nulls,
+    strip_null_inline_ui_rows,
 )
 from local_operator.session.transcript import (
     TranscriptEntry,
@@ -680,10 +681,11 @@ def _bound_condensed_page(
         sidecar: dict[str, Any] | None = None
         if inline_ui and kept_e and kept_r:
             tmp_answer: dict[str, Any] = {"entries": kept_e}
-            attach_journal_inline_ui(tmp_answer, kept_r, provider_login=inline_ui_provider_login)
-            # Page trimming below sees only the base sidecar. Optional provider
-            # metadata is rebuilt after the final base slice has been selected.
-            raw_ui = filter_provider_carrier(tmp_answer, capable=False).get("inline_ui")
+            # Page trimming must be byte-identical between base and capable
+            # viewers, so build strictly the base sidecar here and restore
+            # optional provider metadata only after the final entry slice settles.
+            attach_journal_inline_ui(tmp_answer, kept_r, provider_login=False)
+            raw_ui = tmp_answer.get("inline_ui")
             if isinstance(raw_ui, dict):
                 sidecar = raw_ui
         return kept_e, kept_s, sidecar
@@ -732,7 +734,7 @@ def _bound_condensed_page(
             fits=lambda candidate: total + wire_size({"inline_ui": candidate.get("inline_ui")}) - 1
             <= max_wire_bytes,
         )
-        inline_ui_sidecar = restored.get("inline_ui")
+        inline_ui_sidecar = strip_null_inline_ui_rows(restored.get("inline_ui"))
 
     ordinals_out: dict[str, int] | None = None
     if include_ordinals:
@@ -4036,12 +4038,10 @@ def read_history_span(
         fitted = fit_provider_carrier(
             candidate,
             capable=inline_ui_provider_login,
-            fit_base=lambda base: base,
+            fit_base=strip_durable_inline_ui_nulls,
             fits=lambda value: wire_size(value) <= max_bytes_clamped,
         )
-        raw_sidecar = fitted.get("inline_ui")
-        if isinstance(raw_sidecar, dict):
-            inline_ui_sidecar = raw_sidecar
+        inline_ui_sidecar = strip_null_inline_ui_rows(fitted.get("inline_ui"))
     return HistorySpanResult(
         entries=emitted_rows,
         has_more_in_span=has_more_in_span,
