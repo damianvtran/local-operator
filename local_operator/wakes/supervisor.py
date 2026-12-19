@@ -294,9 +294,12 @@ WAKE_DEADLINE_S = 180.0
 #: semaphore remains a backstop rather than a queue of pending waiter tasks.
 #: Excess durable rows stay due for the next slice.  Fresh and aged owed lanes
 #: alternate so continuous new work cannot starve retries, while young retries
-#: only fill otherwise unused capacity.  This is fairness, not a latency
-#: guarantee under infinite overload; raising the slot count would trade that
-#: fairness for cold-start storms on an already loaded host.
+#: only fill otherwise unused capacity.  A row that was tried and did NOT advance
+#: (a live-owned session, a failing poison monitor) rotates behind every untried
+#: row instead of re-taking a slot on each sweep, see :func:`_fair_due_order`.
+#: This is fairness, not a latency guarantee under infinite overload; raising
+#: the slot count would trade that fairness for cold-start storms on an already
+#: loaded host.
 _MAX_CONCURRENT_ENGAGES = 2
 
 #: How many times one (session, reason) skip is logged at full volume before
@@ -688,12 +691,37 @@ def _fair_due_order(
     lanes: Mapping[tuple[str, int], str],
     eligibility: Mapping[tuple[str, int], int],
     dispatch_sequence: int,
+    attempted: Mapping[tuple[str, int], int] | None = None,
 ) -> list[tuple[str, str, int]]:
-    """Alternate fresh/aged owed work; young retries only fill spare slots."""
+    """Alternate fresh/aged owed work; young retries only fill spare slots.
+
+    ``attempted`` maps ``(session_id, due_ms)`` to the sweeper's attempt stamp
+    for rows it already launched that are STILL due, i.e. attempts that did not
+    advance the row.  Those go LAST, least-recently-attempted first, behind
+    every row that has not been tried in this round.
+
+    WHY (2026-12-19 incident, regression of the bounded dispatch from #5445):
+    ordering was only ever oldest-first, and a live-owned session or a failing
+    poison monitor never leaves the due set, so it stayed the OLDEST row and
+    was re-picked into both slots on every 10 s sweep.  Every younger row
+    behind it was starved: ``started a runtime`` per 30 min went from 10-19 to
+    0 for 5 h, then 28 sessions (25 of them > 1 h late) were dispatched in a
+    single burst once it cleared.  A row that was tried and did not advance is
+    therefore re-attempted only after every untried row has had its turn, and
+    then in rotation, so the whole due set is visited within ceil(N / slots)
+    sweeps and a live row whose runtime exits is still engaged within that
+    bound.  The ``attempted`` tier ignores lanes on purpose: a ``live-stalled``
+    row is always in the aged lane, and keeping it there would again hand it
+    a slot on every sweep.
+    """
     groups: dict[str, list[tuple[str, str, int]]] = {"fresh": [], "aged": [], "young": []}
+    tried: list[tuple[str, str, int]] = []
     for row in rows:
         key = (row[0], row[2])
-        groups[lanes.get(key, "fresh")].append(row)
+        if attempted is not None and key in attempted:
+            tried.append(row)
+        else:
+            groups[lanes.get(key, "fresh")].append(row)
 
     def oldest(row: tuple[str, str, int]) -> tuple[int, int, str]:
         key = (row[0], row[2])
@@ -711,6 +739,11 @@ def _fair_due_order(
     # A young retry is eligible work, but never displaces a fresh first attempt
     # or an aged owed retry.  With otherwise idle capacity it still fills it.
     ordered.extend(groups["young"])
+    if attempted is not None:
+        # Stamps are unique per launch, so this is a strict rotation; the age
+        # tail only keeps the order total if a caller passes duplicate stamps.
+        tried.sort(key=lambda row: (attempted[(row[0], row[2])], *oldest(row)))
+        ordered.extend(tried)
     return ordered
 
 
@@ -727,6 +760,7 @@ def _due_sessions(
     _exclude: set[tuple[str, int]] | None = None,
     _exclude_monitor_sessions: set[str] | None = None,
     _dispatch_sequence: int = 0,
+    _attempted: Mapping[tuple[str, int], int] | None = None,
 ) -> list[tuple[str, str, int]]:
     """``(session_id, cwd, due_ms)`` for every session with a wake due now.
 
@@ -969,7 +1003,7 @@ def _due_sessions(
         eligibility[(session_id, trigger_due)] = trigger_due
     if _exclude:
         due = [row for row in due if (row[0], row[2]) not in _exclude]
-    return _fair_due_order(due, lanes, eligibility, _dispatch_sequence)
+    return _fair_due_order(due, lanes, eligibility, _dispatch_sequence, _attempted)
 
 
 def _session_exists(config_dir: Path, session_id: str) -> bool:
@@ -2426,6 +2460,16 @@ class _Sweeper:
         self._in_flight: dict[tuple[str, int], asyncio.Task[bool]] = {}
         self._monitor_sessions: set[str] = set()
         self._dispatch_sequence = 0
+        #: ``(session_id, due_ms)`` -> launch stamp of a row this sweeper has
+        #: already launched and that is STILL due.  A row only stays due after
+        #: an attempt when the attempt did not advance it (live-owned session,
+        #: failing poison monitor, wedged lease), and such a row would
+        #: otherwise remain the oldest due row and re-take a slot on every
+        #: sweep.  See :func:`_fair_due_order`.  In memory on purpose: a
+        #: restart just starts a new rotation, which still visits every row
+        #: within ceil(N / slots) sweeps.
+        self._attempted: dict[tuple[str, int], int] = {}
+        self._attempt_stamp = 0
         self._last_sweep_deferred = False
         #: Diagnostic drains remember settled occurrence keys so a stale index
         #: read cannot fire the same occurrence again while later batches drain.
@@ -2703,7 +2747,17 @@ class _Sweeper:
             _exclude=excluded,
             _exclude_monitor_sessions=self._diagnostic_monitor_sessions,
             _dispatch_sequence=self._dispatch_sequence,
+            _attempted=self._attempted,
         )
+        # Forget rows that left the due set (their schedule advanced, or they
+        # went into backoff) so the table is bounded by the CURRENT due set.
+        # In-flight keys are not in ``rows`` (they are excluded above) but must
+        # keep their stamp: when that attempt ends without advancing the row it
+        # has to rejoin the queue as already-tried, not as brand new.
+        owed = {(session_id, due_ms) for session_id, _cwd, due_ms in rows}
+        owed.update(self._in_flight)
+        for stale in [key for key in self._attempted if key not in owed]:
+            del self._attempted[stale]
         for session_id, cwd, due_ms in rows:
             if len(self._in_flight) >= _MAX_CONCURRENT_ENGAGES:
                 self._last_sweep_deferred = True
@@ -2731,9 +2785,15 @@ class _Sweeper:
             )
             if engaged:
                 launched += 1
+                self._attempt_stamp += 1
+                self._attempted[(session_id, due_ms)] = self._attempt_stamp
         # Only actual wake/spool/trigger/monitor dispatches advance the fair-lane
         # sequence.  Direct goal/rescue engagements do not perturb wake fairness.
-        self._dispatch_sequence += launched
+        # One step per dispatching sweep, NOT per task: ``+= launched`` moved it
+        # by 2 whenever both slots launched, so the fresh-first parity never
+        # flipped on a loaded machine and the aged lane never led.
+        if launched:
+            self._dispatch_sequence += 1
         return launched
 
 
