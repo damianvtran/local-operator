@@ -474,16 +474,22 @@ REFRESH_DRAIN_TIMEOUT_S = 2.5
 #: until the rotations still in flight have landed.
 _DETACHED_REFRESH_EXCHANGES: set["asyncio.Task[RefreshOutcome]"] = set()
 
-#: For each detached exchange: the server it is rotating and the loop time by
-#: which it has persisted or given up (its lock-retention bound,
+#: For each in-flight refresh exchange (still attached OR already detached):
+#: the server it is rotating and the loop time by which it has persisted or
+#: given up (its lock-retention bound,
 #: ``REFRESH_HTTP_TIMEOUT_S + REFRESH_LATE_RESPONSE_GRACE_S`` from the start).
-#: Read by the 401 recovery (see :func:`_await_detached_persist`), whose own
-#: ``LOCK_ACQUIRE_TIMEOUT_S`` is SHORTER than that bound: against an issuer that
-#: revokes the old access token at rotation, a request sent with the old token
-#: after the early budget gets its 401 while this exchange still holds the lock,
-#: and the ordinary lock wait expiring first turned a healthy, still-landing
-#: rotation into an authorization prompt (#3337). Weak keys, so the registry
-#: set above stays the one place an entry's lifetime is managed.
+#: Registered when the exchange task is created in
+#: :func:`_refresh_oauth_token_locked` (and removed by its own done callback,
+#: plus scrubbed on lookup for done/closed-loop tasks) so that 401 recovery
+#: (:func:`_await_detached_persist`) waits for BOTH attached and detached
+#: exchanges on this loop: against an issuer that revokes the old access token
+#: at rotation, a request sent with the old token gets its 401 while the
+#: exchange still holds the lock, and ``LOCK_ACQUIRE_TIMEOUT_S`` expiring first
+#: turned a healthy, still-landing rotation into an authorization prompt (#3337,
+#: #3425 R1-1). Kept separate from ``_DETACHED_REFRESH_EXCHANGES`` so attached
+#: exchanges never join the teardown drain set unless they actually detach.
+#: Weak keys stay as defence-in-depth so an abandoned task without strong refs
+#: can never leak.
 _DETACHED_REFRESH_PERSIST: (
     "weakref.WeakKeyDictionary[asyncio.Task[RefreshOutcome], tuple[str, float]]"
 ) = weakref.WeakKeyDictionary()
@@ -4891,8 +4897,12 @@ async def _refresh_oauth_token_locked(
     send_state = RefreshSendState()
     # The exchange's own lock-retention bound, fixed at its START: a 401 that
     # waits for this exchange waits no longer than the exchange itself may run.
-    persist_deadline = (
+    # Contended calls (``lock is not None and not lock``) hold no lock and never
+    # send a POST, so they must not advertise a persist deadline.
+    persist_deadline: float | None = (
         asyncio.get_running_loop().time() + REFRESH_HTTP_TIMEOUT_S + REFRESH_LATE_RESPONSE_GRACE_S
+        if lock is None or lock
+        else None
     )
     exchange: asyncio.Task[RefreshOutcome] = asyncio.ensure_future(
         _perform_refresh_exchange(
@@ -4912,6 +4922,11 @@ async def _refresh_oauth_token_locked(
         transfer = getattr(lock, "transfer", None)
         if transfer is not None:
             transfer()
+    if persist_deadline is not None:
+        # BEFORE the first await: make BOTH attached and detached exchanges
+        # visible to 401 persistence waits (#3425 R1-1), without adding an
+        # attached exchange to ``_DETACHED_REFRESH_EXCHANGES``.
+        _register_refresh_persist(exchange, server_url, persist_deadline)
     try:
         async with asyncio.timeout(REFRESH_HTTP_TIMEOUT_S):
             return await asyncio.shield(exchange)
@@ -4944,6 +4959,31 @@ async def _refresh_oauth_token_locked(
             exchange, server_url, send_state, persist_deadline=persist_deadline
         )
         raise
+
+
+def _discard_refresh_persist(finished: "asyncio.Task[RefreshOutcome]") -> None:
+    _DETACHED_REFRESH_PERSIST.pop(finished, None)
+
+
+def _register_refresh_persist(
+    exchange: "asyncio.Task[RefreshOutcome]",
+    server_url: str,
+    persist_deadline: float,
+) -> None:
+    """Record an in-flight exchange (attached or detached) for 401 persist waits.
+
+    Attached exchanges are registered here when created in
+    :func:`_refresh_oauth_token_locked` and removed by their done callback on
+    completion, without entering ``_DETACHED_REFRESH_EXCHANGES`` unless their
+    starter actually detaches. Idempotent when ``_detach_refresh_exchange`` is
+    later called for an already-registered exchange.
+    """
+    if exchange.done():
+        return
+    already_registered = exchange in _DETACHED_REFRESH_PERSIST
+    _DETACHED_REFRESH_PERSIST[exchange] = (server_url, persist_deadline)
+    if not already_registered:
+        exchange.add_done_callback(_discard_refresh_persist)
 
 
 def _detach_refresh_exchange(
@@ -4981,10 +5021,11 @@ def _detach_refresh_exchange(
 
     _DETACHED_REFRESH_EXCHANGES.add(exchange)
     if persist_deadline is not None:
-        _DETACHED_REFRESH_PERSIST[exchange] = (server_url, persist_deadline)
+        _register_refresh_persist(exchange, server_url, persist_deadline)
 
     def _settle(finished: "asyncio.Task[RefreshOutcome]") -> None:
         _DETACHED_REFRESH_EXCHANGES.discard(finished)
+        _DETACHED_REFRESH_PERSIST.pop(finished, None)
         if finished.cancelled():
             # The loop is going down and cancelled the task mid-flight (a
             # runtime exit reaches here through ``asyncio.run``'s own
@@ -5065,10 +5106,12 @@ def _waitable_detached_exchanges(
     for task in list(_DETACHED_REFRESH_EXCHANGES):
         if task.done():
             _DETACHED_REFRESH_EXCHANGES.discard(task)
+            _DETACHED_REFRESH_PERSIST.pop(task, None)
             continue
         owner = task.get_loop()
         if owner.is_closed():
             _DETACHED_REFRESH_EXCHANGES.discard(task)
+            _DETACHED_REFRESH_PERSIST.pop(task, None)
             logger.info(
                 "dropped a detached MCP token refresh exchange abandoned by a closed "
                 "event loop; it can never complete, so it is not waitable and any "
@@ -5082,16 +5125,50 @@ def _waitable_detached_exchanges(
     return waitable
 
 
-async def _await_detached_persist(server_url: str) -> None:
-    """Wait for THIS server's detached exchanges, within their persist deadline.
+def _waitable_persist_exchanges(
+    loop: asyncio.AbstractEventLoop,
+    server_url: str,
+) -> tuple[list["asyncio.Task[RefreshOutcome]"], float]:
+    """In-flight refresh exchanges (attached or detached) THIS loop can wait for.
 
-    The 401 recovery calls this before it takes the refresh lock. A detached
-    exchange owns that lock until it has persisted, for up to its own bound
+    Mirrors :func:`_waitable_detached_exchanges`'s loop-safety rules directly on
+    ``_DETACHED_REFRESH_PERSIST`` so attached exchanges (deliberately absent
+    from ``_DETACHED_REFRESH_EXCHANGES``) are scrubbed with the same discipline:
+    done tasks and tasks abandoned by a closed loop are discarded immediately,
+    while tasks owned by another still-open loop are ignored without disturbing
+    their owner's entry.
+    """
+    pending: list["asyncio.Task[RefreshOutcome]"] = []
+    deadline = 0.0
+    for task, (entry_server_url, entry_deadline) in list(_DETACHED_REFRESH_PERSIST.items()):
+        if task.done():
+            _DETACHED_REFRESH_PERSIST.pop(task, None)
+            continue
+        owner = task.get_loop()
+        if owner.is_closed():
+            _DETACHED_REFRESH_PERSIST.pop(task, None)
+            continue
+        if owner is not loop:
+            continue
+        if entry_server_url != server_url:
+            continue
+        pending.append(task)
+        deadline = max(deadline, entry_deadline)
+    return pending, deadline
+
+
+async def _await_detached_persist(server_url: str) -> None:
+    """Wait for THIS server's in-flight exchanges, within their persist deadline.
+
+    The 401 recovery calls this before it takes the refresh lock. An in-flight
+    exchange — whether still attached to the connect that started it or already
+    detached — owns that lock until it has persisted, for up to its own bound
     (``REFRESH_HTTP_TIMEOUT_S + REFRESH_LATE_RESPONSE_GRACE_S``), and the
-    recovery's lock wait (``LOCK_ACQUIRE_TIMEOUT_S``) is shorter: against an
-    issuer that revokes the old access token at rotation, the lock wait expired
-    while the rotation was still landing and the 401 reached the SDK's
-    authorization branch on a healthy grant (#3337).
+    recovery's lock wait (``LOCK_ACQUIRE_TIMEOUT_S``) can be shorter than the
+    remaining exchange time: against an issuer that revokes the old access token
+    at rotation, the lock wait expired while the rotation was still landing and
+    the 401 reached the SDK's authorization branch on a healthy grant (#3337,
+    #3425 R1-1).
 
     The wait stops ``LOCK_ACQUIRE_TIMEOUT_S`` short of the exchange's deadline,
     and the caller's ordinary lock acquire covers the rest. That keeps the
@@ -5107,27 +5184,23 @@ async def _await_detached_persist(server_url: str) -> None:
     this waiter is cancelled, and the exchange keeps its lock until it persists.
     """
     loop = asyncio.get_running_loop()
-    pending: list["asyncio.Task[RefreshOutcome]"] = []
-    deadline = 0.0
-    for task in _waitable_detached_exchanges(loop):
-        entry = _DETACHED_REFRESH_PERSIST.get(task)
-        if entry is None or entry[0] != server_url:
-            continue
-        pending.append(task)
-        deadline = max(deadline, entry[1])
+    pending, deadline = _waitable_persist_exchanges(loop, server_url)
     if not pending:
         return
     wait_s = deadline - LOCK_ACQUIRE_TIMEOUT_S - loop.time()
+    if wait_s <= 0:
+        # The ordinary lock wait already covers the remainder of this exchange's
+        # persist deadline, so there is nothing extra to wait or log (#3425 R1-4).
+        return
     logger.info(
-        "MCP 401 for %s: waiting up to %.1fs for its detached token refresh to "
+        "MCP 401 for %s: waiting up to %.1fs for its in-flight token refresh to "
         "persist, then up to %.0fs for the refresh lock, before re-reading the "
         "store [writer: 401 recovery]",
         server_url,
-        max(wait_s, 0.0),
+        wait_s,
         LOCK_ACQUIRE_TIMEOUT_S,
     )
-    if wait_s > 0:
-        await asyncio.wait(pending, timeout=wait_s)
+    await asyncio.wait(pending, timeout=wait_s)
 
 
 async def drain_refresh_exchanges(timeout_s: float | None = None) -> bool:
@@ -6869,12 +6942,14 @@ def _make_refresh_coordinating_provider(
 
             outcome: RefreshOutcome | None = None
             try:
-                # A 401 for a request sent with the old token after the early
-                # budget detached its exchange (an issuer that revokes old access
-                # at rotation): that exchange still owns the lock below, possibly
-                # longer than the lock wait. Await IT first, so the re-read
-                # adopts its rotation instead of the 401 reaching the SDK's
-                # authorization branch on a healthy grant (#3337).
+                # A 401 for a request sent with the old token while a refresh
+                # exchange is in flight — whether still attached to the connect
+                # that started it or already detached (an issuer that revokes
+                # old access at rotation): that exchange still owns the lock
+                # below, possibly longer than the lock wait. Await IT first, so
+                # the re-read adopts its rotation instead of the 401 reaching
+                # the SDK's authorization branch on a healthy grant (#3337,
+                # #3425 R1-1).
                 await _await_detached_persist(self._refresh_coord_server_url)
                 if self._is_leaving():
                     # That wait can outlast a teardown that began meanwhile; the
