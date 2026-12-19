@@ -51,6 +51,14 @@ PREAUTH_FIELDS = {"first_byte_timeout_s", "max_handshakes_per_source"}
 #: the audited parent catalogue and its golden stay byte-identical to main.
 HEAVY_SCOPE = "wire.settings.heavy_jobs_scope"
 HEAVY_SCOPE_KEY = "bash.heavy_jobs.scope"
+#: Failover recovery-probe controls live in their own child namespace so the
+#: audited parent catalogue and its golden stay byte-identical to base.
+RECOVERY_PROBE = "wire.settings.recovery_probe"
+RECOVERY_PROBE_KEYS = {
+    "retry.recoveryProbeEnabled",
+    "retry.recoveryProbeInitialDelayMs",
+    "retry.recoveryProbeIntervalMs",
+}
 
 
 def _snake(text: object) -> str:
@@ -79,6 +87,21 @@ def _live_slots() -> dict[str, str]:
                 record(
                     f"{HEAVY_SCOPE}.choice.{_snake(choice.value)}.description", choice.description
                 )
+            continue
+        if setting.key in RECOVERY_PROBE_KEYS:
+            prefix = f"{RECOVERY_PROBE}.{_snake(setting.key)}"
+            for kind, value in (("label", setting.label), ("help", setting.help)):
+                slot = f"{prefix}.{kind}"
+                message = getattr(value, "message", None)
+                assert message is not None and message.code == slot
+                record(slot, value)
+            for choice in setting.choices:
+                record(f"{prefix}.choice.{_snake(choice.value)}.label", choice.label)
+                if choice.description:
+                    desc_slot = f"{prefix}.choice.{_snake(choice.value)}.description"
+                    desc_message = getattr(choice.description, "message", None)
+                    assert desc_message is not None and desc_message.code == desc_slot
+                    record(desc_slot, choice.description)
             continue
         if parent == "network" and field in PREAUTH_FIELDS:
             # These additions are pinned under their own catalogue IDs so the
@@ -122,6 +145,9 @@ def test_registry_copy_is_byte_identical_to_the_extraction_time_golden() -> None
     heavy = json.loads(
         (FIXTURES / "wire_settings_heavy_jobs_scope_en_golden.json").read_text(encoding="utf-8")
     )
+    recovery_probe = json.loads(
+        (FIXTURES / "wire_settings_recovery_probe_en_golden.json").read_text(encoding="utf-8")
+    )
     guard_work_safety = json.loads(
         (FIXTURES / "wire_settings_guard_work_safety_en_golden.json").read_text(encoding="utf-8")
     )
@@ -130,10 +156,12 @@ def test_registry_copy_is_byte_identical_to_the_extraction_time_golden() -> None
     )
     assert not (golden.keys() & child.keys())
     assert not (golden.keys() & heavy.keys())
+    assert not (golden.keys() & recovery_probe.keys())
     assert not (golden.keys() & guard_work_safety.keys())
     assert not (golden.keys() & voice_lock.keys())
     golden.update(child)
     golden.update(heavy)
+    golden.update(recovery_probe)
     golden.update(guard_work_safety)
     golden.update(voice_lock)
     current = _live_slots()

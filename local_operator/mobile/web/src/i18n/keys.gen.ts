@@ -676,6 +676,7 @@ export type MessageParams = {
   "relay.transcript.message.show_less_label": undefined;
   "relay.transcript.message.show_more": undefined;
   "relay.transcript.message.show_more_label": undefined;
+  "relay.transcript.notice.switch_model": undefined;
   "relay.transcript.older.failed": undefined;
   "relay.transcript.older.load": undefined;
   "relay.transcript.older.loading": undefined;
@@ -2557,6 +2558,14 @@ export type MessageParams = {
   "wire.settings.network_preauth.first_byte_timeout_s.label": undefined;
   "wire.settings.network_preauth.max_handshakes_per_source.help": undefined;
   "wire.settings.network_preauth.max_handshakes_per_source.label": undefined;
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.false.description": undefined;
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.true.description": undefined;
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.help": undefined;
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.label": undefined;
+  "wire.settings.recovery_probe.retry_recoveryprobeinitialdelayms.help": undefined;
+  "wire.settings.recovery_probe.retry_recoveryprobeinitialdelayms.label": undefined;
+  "wire.settings.recovery_probe.retry_recoveryprobeintervalms.help": undefined;
+  "wire.settings.recovery_probe.retry_recoveryprobeintervalms.label": undefined;
   "wire.settings.transcript_display.choice.by_response.description": undefined;
   "wire.settings.transcript_display.choice.by_response.label": undefined;
   "wire.settings.transcript_display.choice.by_turn.description": undefined;

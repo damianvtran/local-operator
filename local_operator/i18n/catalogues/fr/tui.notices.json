@@ -43,5 +43,6 @@
   "tui.notices.temporary_refused": "cette conversation ne peut pas devenir temporaire : {reason}",
   "tui.notices.plugin_oauth_waiting_desktop": "{provider} : Finalisez la connexion dans votre navigateur. Pour annuler, cliquez ici sur « Arrêter ».",
   "tui.notices.plugin_oauth_waiting_tui": "{provider} : Finalisez la connexion dans votre navigateur. Appuyez ici sur Ctrl+C pour annuler.",
-  "tui.notices.plugin_oauth_not_completed": "La connexion n’a pas abouti. Fermez cet onglet et revenez dans Local Operator."
+  "tui.notices.plugin_oauth_not_completed": "La connexion n’a pas abouti. Fermez cet onglet et revenez dans Local Operator.",
+  "tui.notices.provider_switch_hint": "Changez de modèle avec /model."
 }

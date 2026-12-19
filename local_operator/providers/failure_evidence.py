@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import socket
 import ssl
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -208,6 +209,9 @@ def provider_failure_record(error: Any) -> "ProviderFailure | None":
         return None
     observed = bool(getattr(source, "attempt_observed", False))
     request_sent = source.request_sent if observed or source.request_sent is False else None
+    failover_state = (
+        getattr(error, "failover_state", None) or getattr(source, "failover_state", None) or ""
+    )
     return ProviderFailure(
         provider=source.provider,
         model_id=source.model,
@@ -222,4 +226,270 @@ def provider_failure_record(error: Any) -> "ProviderFailure | None":
         transport_phase=getattr(source, "transport_phase", "") or "",
         retry_after_ms=source.retry_after_ms,
         failover_from=source.failover_from or "",
+        failover_state=failover_state if isinstance(failover_state, str) else "",
     )
+
+
+#: Provider/incident kinds where switching to another model is an actionable
+#: remedy. Shared by session incident journaling, TUI recovery hints, and
+#: Mobile Relay projection so all surfaces agree on when to offer Switch Model.
+SWITCHABLE_FAILURE_KINDS: frozenset[str] = frozenset(
+    {
+        "quota",
+        "rate-limit",
+        "billing",
+        "auth",
+        "transient",
+        "timeout",
+        "provider",
+        "network",
+    }
+)
+
+#: Failure kinds that are about the request bytes, user cancel, context size,
+#: or an MCP server — switching models is NOT the right remedy.
+NON_SWITCHABLE_FAILURE_KINDS: frozenset[str] = frozenset(
+    {
+        "request",
+        "aborted",
+        "context-length",
+        "content-filter",
+        "reasoning-echo",
+        "mcp",
+    }
+)
+
+#: Failover exhaustion states that make even an ``unknown`` provider-attributed
+#: failure actionable via switching models.
+FAILOVER_STATES_ALLOWING_UNKNOWN_SWITCH: frozenset[str] = frozenset(
+    {
+        "none_configured",
+        "disabled",
+        "exhausted",
+    }
+)
+
+
+def _strip_provenance_prefix(text: str) -> str:
+    from local_operator.providers.failover import _PROVENANCE_PREFIX_RE
+
+    return _PROVENANCE_PREFIX_RE.sub("", text.strip(), count=1).strip()
+
+
+def is_excluded_switch_error_text(raw: str) -> bool:
+    """True when ``raw`` names a non-switchable failure class.
+
+    Excludes user aborts, invalid requests, context-length/413 overflows,
+    content-filter/input refusals, DeepSeek reasoning-echo refusals, and MCP
+    authentication errors so none of those ever gain a Switch Model CTA.
+    """
+    if not raw or not raw.strip():
+        return False
+    head = _strip_provenance_prefix(raw)
+    lowered = head.lower()
+    if (
+        lowered == "aborted"
+        or lowered.startswith("aborted:")
+        or lowered.startswith("aborted (")
+        or lowered == "interrupted"
+        or lowered.startswith("invalid request")
+        or lowered.startswith("mcp server ")
+        or "mcp server '" in lowered
+        or 'mcp server "' in lowered
+    ):
+        return True
+    try:
+        from local_operator.incidents import classify_incident
+
+        incident = classify_incident(raw)
+        if incident.category in ("context-length", "reasoning-echo", "mcp"):
+            return True
+    except Exception:  # noqa: BLE001 — classification must never break rendering
+        pass
+    try:
+        from local_operator.providers.failover import (
+            is_context_overflow,
+            is_input_refusal,
+            is_request_too_large,
+            names_content_verdict,
+        )
+
+        if (
+            is_context_overflow(raw)
+            or is_request_too_large(raw)
+            or is_input_refusal(raw)
+            or names_content_verdict(raw)
+        ):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from local_operator.mcp.manager import mcp_auth_recovery_hint
+
+        if mcp_auth_recovery_hint(raw):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def switch_model_suggested_for_failure(
+    *,
+    kind: str,
+    failover_state: str = "",
+    provider: str = "",
+    raw: str = "",
+) -> bool:
+    """Whether structured failure metadata warrants a Switch Model CTA."""
+    norm_kind = (kind or "").strip().lower()
+    norm_state = (failover_state or "").strip().lower()
+    norm_provider = (provider or "").strip()
+    if norm_kind in NON_SWITCHABLE_FAILURE_KINDS:
+        return False
+    if raw and is_excluded_switch_error_text(raw):
+        return False
+    if norm_kind in SWITCHABLE_FAILURE_KINDS:
+        return True
+    if (
+        norm_kind == "unknown"
+        and norm_provider
+        and norm_state in FAILOVER_STATES_ALLOWING_UNKNOWN_SWITCH
+    ):
+        return True
+    return False
+
+
+def incident_provider_failure_payload(
+    provider_failure: Any,
+    *,
+    raw: str = "",
+) -> dict[str, Any] | None:
+    """Build the additive ``details["provider_failure"]`` record for ``session_incident``."""
+    if provider_failure is None:
+        return None
+    if isinstance(provider_failure, Mapping):
+        provider = str(provider_failure.get("provider") or "").strip()
+        model_id = str(provider_failure.get("model_id") or "").strip()
+        kind = str(provider_failure.get("kind") or "unknown").strip().lower() or "unknown"
+        failover_state = str(provider_failure.get("failover_state") or "").strip()
+        raw_status = provider_failure.get("status")
+    else:
+        provider = str(getattr(provider_failure, "provider", "") or "").strip()
+        model_id = str(getattr(provider_failure, "model_id", "") or "").strip()
+        kind = str(getattr(provider_failure, "kind", "unknown") or "unknown").strip().lower()
+        failover_state = str(getattr(provider_failure, "failover_state", "") or "").strip()
+        raw_status = getattr(provider_failure, "status", None)
+    if not provider and not model_id and not kind:
+        return None
+    payload: dict[str, Any] = {
+        "version": 1,
+        "provider": provider,
+        "model_id": model_id,
+        "kind": kind,
+        "failover_state": failover_state,
+        "switch_model_suggested": switch_model_suggested_for_failure(
+            kind=kind,
+            failover_state=failover_state,
+            provider=provider,
+            raw=raw,
+        ),
+    }
+    if (
+        isinstance(raw_status, int)
+        and not isinstance(raw_status, bool)
+        and 100 <= raw_status <= 599
+    ):
+        payload["status"] = raw_status
+    return payload
+
+
+def classify_switch_model_error(
+    rendered_error: str,
+    *,
+    provider_failure: Any | None = None,
+    cut_off: bool = False,
+    aborted: bool = False,
+    allow_incident_fallback: bool = False,
+) -> tuple[bool, str, str]:
+    """Decide ``(switch_model, kind, provider)`` for a turn error or incident.
+
+    Prefers typed ``provider_failure`` metadata when present; falls back to
+    strict rendered-error prefix matching for pre-metadata events/rows so
+    non-provider errors never gain a Switch Model CTA. When
+    ``allow_incident_fallback`` is True (for legacy durable ``session_incident``
+    rows that carry no structured ``provider_failure``), also consults
+    ``incidents.classify_incident`` for switchable categories.
+    """
+    if cut_off or aborted:
+        return False, "", ""
+    if provider_failure is not None:
+        if isinstance(provider_failure, Mapping):
+            pf_provider = str(provider_failure.get("provider") or "").strip()
+            pf_kind = str(provider_failure.get("kind") or "").strip().lower()
+            pf_state = str(provider_failure.get("failover_state") or "").strip()
+            if "switch_model_suggested" in provider_failure:
+                suggested = bool(provider_failure.get("switch_model_suggested"))
+                if suggested and rendered_error and is_excluded_switch_error_text(rendered_error):
+                    return False, pf_kind, pf_provider
+                return suggested, pf_kind, pf_provider
+        else:
+            pf_provider = str(getattr(provider_failure, "provider", "") or "").strip()
+            pf_kind = str(getattr(provider_failure, "kind", "") or "").strip().lower()
+            pf_state = str(getattr(provider_failure, "failover_state", "") or "").strip()
+        suggested = switch_model_suggested_for_failure(
+            kind=pf_kind,
+            failover_state=pf_state,
+            provider=pf_provider,
+            raw=rendered_error,
+        )
+        return suggested, pf_kind, pf_provider
+
+    text = (rendered_error or "").strip()
+    if not text or is_excluded_switch_error_text(text):
+        return False, "", ""
+
+    head = _strip_provenance_prefix(text)
+    lowered = head.lower()
+    if lowered.startswith("rate limit or quota exceeded"):
+        return True, "quota", ""
+    if lowered.startswith("out of credits"):
+        return True, "billing", ""
+    if lowered.startswith("authentication failed"):
+        return True, "auth", ""
+    if lowered.startswith("provider timeout"):
+        return True, "timeout", ""
+    if lowered.startswith("transient provider error"):
+        return True, "transient", ""
+    if lowered.startswith("provider error (http "):
+        return True, "provider", ""
+    if lowered.startswith("failover exhausted for '"):
+        return True, "provider", ""
+    if lowered.startswith("no api key configured for provider '"):
+        return True, "auth", ""
+    if lowered.startswith("pin ") and " failed;" in lowered:
+        return True, "provider", ""
+
+    try:
+        from local_operator.providers.failover import (
+            is_radient_promo_error,
+            is_rendered_billing_error,
+        )
+
+        if is_rendered_billing_error(text):
+            return True, "billing", "radient"
+        if is_radient_promo_error(text):
+            return True, "quota", "radient"
+    except Exception:  # noqa: BLE001
+        pass
+
+    if allow_incident_fallback:
+        try:
+            from local_operator.incidents import classify_incident
+
+            incident = classify_incident(text)
+            if incident.category in SWITCHABLE_FAILURE_KINDS:
+                return True, incident.category, ""
+        except Exception:  # noqa: BLE001
+            pass
+
+    return False, "", ""

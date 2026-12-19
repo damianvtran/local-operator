@@ -1,0 +1,10 @@
+{
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.false.description": "پیغام کی حد تک فال بیک پر رہیں",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.true.description": "بنیادی ماڈل کی وقفے وقفے سے جانچ کریں",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.help": "عارضی فیل اوور کے بعد وقفے وقفے سے جانچیں کہ بنیادی ماڈل بحال ہوا یا نہیں۔",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.label": "بحالی کی جانچ",
+  "wire.settings.recovery_probe.retry_recoveryprobeinitialdelayms.help": "فیل اوور کے بعد بحالی کی پہلی جانچ سے پہلے انتظار (60000–86400000؛ ڈیفالٹ 900000)۔",
+  "wire.settings.recovery_probe.retry_recoveryprobeinitialdelayms.label": "بحالی جانچ کی تاخیر (ms)",
+  "wire.settings.recovery_probe.retry_recoveryprobeintervalms.help": "بنیادی ماڈل غیر دستیاب رہنے کے دوران بحالی کی جانچوں کے درمیان انتظار (60000–86400000؛ ڈیفالٹ 1800000)۔",
+  "wire.settings.recovery_probe.retry_recoveryprobeintervalms.label": "بحالی جانچ کا وقفہ (ms)"
+}

@@ -223,5 +223,10 @@
     "role": "Native account sign-in failure detail on the browser callback page",
     "tone": "neutral and actionable",
     "note": "Shown for OAuth denial or an invalid callback without echoing provider details. Local Operator is the app name; return to the chat for its actual outcome."
+  },
+  "tui.notices.provider_switch_hint": {
+    "role": "TUI error notice call to action",
+    "tone": "terse, actionable, operator-facing",
+    "note": "Appended to unhandled provider or model error notices so the operator knows how to switch to another model. Keep /model verbatim as the slash command."
   }
 }

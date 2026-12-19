@@ -8973,13 +8973,21 @@ class TestPrimaryProbeBeforeSettle:
         assert state.active == fallback
         assert settles == []
 
-        # Re-confirming the active fallback cancels a stale probe without firing
-        # callbacks or sliding primary_retry_at_ms.
+        # Re-confirming the ALREADY-ACTIVE fallback preserves a pending probe
+        # (so an in-flight call confirming a sticky fallback never races with
+        # and cancels a background recovery probe that just succeeded) while
+        # still firing zero callbacks and never sliding primary_retry_at_ms.
         await state.activate(fallback, "still pinned", cooldown_ms=999_999, quota=False)
-        assert state.primary_probe_pending is False
+        assert state.primary_probe_pending is True
         assert state.primary_retry_at_ms == initial_deadline
         assert changes == []
         assert settles == []
+
+        # Switching to a DIFFERENT fallback target cancels any stale probe.
+        other_fallback = FallbackTarget("google/gemini-3-pro")
+        await state.activate(other_fallback, "fallback failed", cooldown_ms=120_000, quota=False)
+        assert state.primary_probe_pending is False
+        assert state.active == other_fallback
 
         # rearm_primary_cooldown extends via max() and never shrinks a longer wait,
         # while replacing quota_pinned with the probe failure's actual origin.
@@ -9562,3 +9570,194 @@ async def test_bedrock_service_quota_on_a_400_walks_the_pool_at_the_usage_cap() 
     assert caught.value.kind == "quota"
     assert is_usage_limit_error(caught.value) is True
     assert report_kind_for(caught.value) == "quota"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["primary_400_request", "primary_midstream_503", "primary_403_billing"],
+)
+async def test_early_exit_primary_errors_do_not_stamp_failover_state_exhausted(
+    case: str,
+) -> None:
+    """Wave 1 Major #2: early-abort primary errors never tried a fallback hop,
+    so they must NOT stamp ``failover_state="exhausted"`` even when a fallback
+    chain is configured.
+    """
+    from local_operator.providers.failure_evidence import provider_failure_record
+
+    auth = FakeAuth({"anthropic": ["sk-ant"], "openai": ["sk-oai"]})
+    seen: list[str] = []
+
+    class _EarlyAbortClient:
+        async def stream(
+            self, request: ChatRequest, api_key: str | None, oauth_access: Any = None
+        ) -> AsyncIterator[Any]:
+            seen.append(f"{request.model.provider}/{request.model.model_id}")
+            if case == "primary_400_request":
+                raise ProviderError(400, "invalid schema", retryable=False, kind="request")
+            if case == "primary_midstream_503":
+                yield StreamTextDelta(delta="partial")
+                raise ProviderError(503, "dropped mid-stream", retryable=False, kind="transient")
+            raise ProviderError(
+                403,
+                "verify email before using promotional credits",
+                retryable=False,
+                kind="billing",
+            )
+
+    async def client_for(_model: ModelSpec) -> _EarlyAbortClient:
+        return _EarlyAbortClient()
+
+    settings = {
+        "retry": {
+            "enabled": True,
+            "maxRetries": 0,
+            "modelFallback": True,
+            "fallbackChains": {"default": ["openai/gpt-5.4"]},
+        }
+    }
+
+    with pytest.raises(ProviderError) as caught:
+        async for _event in stream_with_failover(
+            _request("anthropic", "claude-opus-4-6"),
+            auth,
+            settings,
+            client_for,
+        ):
+            pass
+
+    assert seen == ["anthropic/claude-opus-4-6"]
+    assert caught.value.failover_state is None
+    record = provider_failure_record(caught.value)
+    assert record is not None
+    assert record.failover_state == ""
+    assert "failover_state" not in record.model_dump()
+
+
+async def test_fallback_to_fallback_hop_preserves_primary_quota_pinned_and_probe_schedule() -> None:
+    """Wave 1 Major #5: hopping ``fallback1 -> fallback2`` with
+    ``preserve_probe_schedule=True`` must preserve the primary's ``quota_pinned``
+    origin and probe schedule in BOTH directions.
+    """
+    settings = {
+        "retry": {
+            "enabled": True,
+            "maxRetries": 0,
+            "modelFallback": True,
+            "usageAwareFallback": True,
+            "fallbackChains": {"default": ["openai/gpt-5.4", "google/gemini-3-pro"]},
+            "recoveryProbeEnabled": True,
+            "recoveryProbeInitialDelayMs": 900_000,
+            "recoveryProbeIntervalMs": 1_800_000,
+        }
+    }
+
+    # Direction (a): primary 503 (transient) -> fb1 429 (quota) -> fb2 keeps
+    # quota_pinned=False, probe_eligible=True, and primary's probe schedule.
+    auth_a = FakeAuth({"anthropic": ["sk-ant"], "openai": ["sk-oai"], "google": ["sk-goo"]})
+    turn_a = 0
+
+    class _ClientA:
+        async def stream(
+            self, request: ChatRequest, api_key: str | None, oauth_access: Any = None
+        ) -> AsyncIterator[Any]:
+            if request.model.provider == "anthropic":
+                raise ProviderError(503, "primary overloaded", retryable=False, kind="transient")
+            if request.model.provider == "openai":
+                if turn_a == 1:
+                    yield StreamTextDelta(delta="fb1 ok")
+                    yield StreamEndEvent(stop_reason="stop")
+                    return
+                raise ProviderError(
+                    429,
+                    "fb1 rate limited",
+                    retryable=False,
+                    kind="quota",
+                    retry_after_ms=3_600_000,
+                )
+            yield StreamTextDelta(delta="fb2 ok")
+            yield StreamEndEvent(stop_reason="stop")
+
+    route_a = FailoverRouteState()
+    turn_a = 1
+    _ = [
+        ev
+        async for ev in stream_with_failover(
+            _request("anthropic", "claude-opus-4-6"),
+            auth_a,
+            settings,
+            lambda _m: _ClientA(),
+            route_state=route_a,
+        )
+    ]
+    assert route_a.active == FallbackTarget("openai/gpt-5.4")
+    assert route_a.quota_pinned is False
+    assert route_a.probe_eligible is True
+    saved_next_probe = route_a.next_probe_at_ms
+    saved_primary_retry = route_a.primary_retry_at_ms
+
+    turn_a = 2
+    _ = [
+        ev
+        async for ev in stream_with_failover(
+            _request("anthropic", "claude-opus-4-6"),
+            auth_a,
+            settings,
+            lambda _m: _ClientA(),
+            route_state=route_a,
+        )
+    ]
+    assert route_a.active == FallbackTarget("google/gemini-3-pro")
+    assert route_a.quota_pinned is False
+    assert route_a.probe_eligible is True
+    assert route_a.next_probe_at_ms == saved_next_probe
+    assert route_a.primary_retry_at_ms == saved_primary_retry
+
+    # Direction (b): primary 429 (quota) -> fb1 503 (transient) -> fb2 keeps
+    # quota_pinned=True.
+    auth_b = FakeAuth({"anthropic": ["sk-ant"], "openai": ["sk-oai"], "google": ["sk-goo"]})
+    turn_b = 0
+
+    class _ClientB:
+        async def stream(
+            self, request: ChatRequest, api_key: str | None, oauth_access: Any = None
+        ) -> AsyncIterator[Any]:
+            if request.model.provider == "anthropic":
+                raise ProviderError(429, "primary quota hit", retryable=False, kind="quota")
+            if request.model.provider == "openai":
+                if turn_b == 1:
+                    yield StreamTextDelta(delta="fb1 ok")
+                    yield StreamEndEvent(stop_reason="stop")
+                    return
+                raise ProviderError(503, "fb1 transient", retryable=False, kind="transient")
+            yield StreamTextDelta(delta="fb2 ok")
+            yield StreamEndEvent(stop_reason="stop")
+
+    route_b = FailoverRouteState()
+    turn_b = 1
+    _ = [
+        ev
+        async for ev in stream_with_failover(
+            _request("anthropic", "claude-opus-4-6"),
+            auth_b,
+            settings,
+            lambda _m: _ClientB(),
+            route_state=route_b,
+        )
+    ]
+    assert route_b.active == FallbackTarget("openai/gpt-5.4")
+    assert route_b.quota_pinned is True
+
+    turn_b = 2
+    _ = [
+        ev
+        async for ev in stream_with_failover(
+            _request("anthropic", "claude-opus-4-6"),
+            auth_b,
+            settings,
+            lambda _m: _ClientB(),
+            route_state=route_b,
+        )
+    ]
+    assert route_b.active == FallbackTarget("google/gemini-3-pro")
+    assert route_b.quota_pinned is True

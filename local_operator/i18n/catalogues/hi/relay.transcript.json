@@ -62,5 +62,6 @@
   "relay.transcript.todos.pending": "लंबित",
   "relay.transcript.todos.done": "पूरा हुआ",
   "relay.transcript.todos.blocked": "अटका",
-  "relay.transcript.todos.dropped": "छोड़ा गया"
+  "relay.transcript.todos.dropped": "छोड़ा गया",
+  "relay.transcript.notice.switch_model": "मॉडल बदलें"
 }

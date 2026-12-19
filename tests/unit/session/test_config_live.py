@@ -17,9 +17,11 @@ Nothing here waits on the clock: ``poll_now()`` is the tick.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import re
+import time
 from typing import Any, cast
 from unittest.mock import MagicMock
 from weakref import WeakKeyDictionary
@@ -957,6 +959,24 @@ LIVE_KEY_PROBES: dict[str, tuple[Any, Any]] = {
         {"default": ["zai/glm-5.3"]},
         lambda s, w: dict(RetrySettings.from_settings(s.routing_settings).fallback_chains),
     ),
+    # Periodic async recovery probe knobs: read per call via
+    # ``RetrySettings.from_settings`` on failover activation/restore and pushed
+    # live to any active probe controller in ``SessionStreamFn.apply_settings``
+    # (see ``test_the_real_stream_fn_live_reloads_recovery_probe_settings``).
+    "retry.recoveryProbeEnabled": (
+        False,
+        lambda s, w: RetrySettings.from_settings(s.routing_settings).recovery_probe_enabled,
+    ),
+    "retry.recoveryProbeInitialDelayMs": (
+        120_000,
+        lambda s, w: RetrySettings.from_settings(
+            s.routing_settings
+        ).recovery_probe_initial_delay_ms,
+    ),
+    "retry.recoveryProbeIntervalMs": (
+        300_000,
+        lambda s, w: RetrySettings.from_settings(s.routing_settings).recovery_probe_interval_ms,
+    ),
     # Read per call by both pin-policy entry points (the walk and the quota
     # preflight), so the rebound mapping is the whole contract — the same
     # shape as `modelFallback` above. Probed with the STRICT opt-in because
@@ -1804,6 +1824,89 @@ async def test_the_real_stream_fn_rebinds_and_keeps_its_route_state(tmp_path) ->
         assert RetrySettings.from_settings(stream.routing_settings).max_retries == 2
         assert stream._route_state is route_state
     finally:
+        await stream.close()
+
+
+@pytest.mark.asyncio
+async def test_the_real_stream_fn_live_reloads_recovery_probe_settings(
+    tmp_path, monkeypatch
+) -> None:
+    """Cross-process edits to all three ``retry.recoveryProbe*`` keys take
+    effect live on a running ``Session`` + ``SessionStreamFn`` without a
+    session restart, including cancelling/restarting an active probe loop and
+    updating its interval/initial-delay schedule while keeping the fallback
+    route pinned."""
+
+    class FakeAuth:
+        async def get_oauth_access(self, *args, **kwargs):
+            return None
+
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config_dir))
+    ConfigManager(config_dir).set_config_value("hosting", MODEL.provider)
+
+    stream = SessionStreamFn(
+        cast(Any, FakeAuth()),
+        dict(ConfigManager(config_dir).get_config().values),
+        "session-recovery-live",
+    )
+    session = make_session(tmp_path, stream, compaction_settings=CompactionSettings())
+    watcher = process_watcher(config_dir)
+    subscribe(session, watcher)
+    try:
+        stream.restore_fallback("openai/gpt-5.4", None, "anthropic/claude-opus-4-6")
+        stream._primary_spec = ModelSpec(
+            provider="anthropic", model_id="claude-opus-4-6", context_window=200_000
+        )
+        stream._ensure_recovery_probe()
+        initial_probe = stream._recovery_probe
+        assert initial_probe is not None and initial_probe.is_running
+        assert stream._route_state.probe_interval_ms == 1_800_000
+
+        # 1. Interval change updates the live route state and RetrySettings.
+        write_from_another_process(config_dir, "retry.recoveryProbeIntervalMs", 300_000)
+        change = watcher.poll_now()
+        assert change is not None and "retry.recoveryProbeIntervalMs" in change.changed_keys
+        assert RetrySettings.from_settings(session.routing_settings).recovery_probe_interval_ms == (
+            300_000
+        )
+        assert stream._route_state.probe_interval_ms == 300_000
+        assert stream._route_state.active is not None
+        assert stream._recovery_probe is not None and stream._recovery_probe.is_running
+
+        # 2. Disabling stops the running probe controller while keeping the pin.
+        running_probe = stream._recovery_probe
+        write_from_another_process(config_dir, "retry.recoveryProbeEnabled", False)
+        change = watcher.poll_now()
+        assert change is not None and "retry.recoveryProbeEnabled" in change.changed_keys
+        await asyncio.sleep(0)
+        assert RetrySettings.from_settings(session.routing_settings).recovery_probe_enabled is False
+        assert stream._recovery_probe is None
+        assert not running_probe.is_running
+        assert stream._route_state.active is not None
+
+        # Re-enabling restarts the probe controller on the still-pinned route.
+        write_from_another_process(config_dir, "retry.recoveryProbeEnabled", True)
+        change = watcher.poll_now()
+        assert change is not None and "retry.recoveryProbeEnabled" in change.changed_keys
+        assert RetrySettings.from_settings(session.routing_settings).recovery_probe_enabled is True
+        assert stream._recovery_probe is not None and stream._recovery_probe.is_running
+
+        # 3. Initial delay change applies live to the next probe schedule.
+        write_from_another_process(config_dir, "retry.recoveryProbeInitialDelayMs", 120_000)
+        change = watcher.poll_now()
+        assert change is not None and "retry.recoveryProbeInitialDelayMs" in change.changed_keys
+        assert (
+            RetrySettings.from_settings(session.routing_settings).recovery_probe_initial_delay_ms
+            == 120_000
+        )
+        before_ms = int(time.time() * 1000)
+        stream.restore_fallback("openai/gpt-5.4", None, "anthropic/claude-opus-4-6")
+        after_ms = int(time.time() * 1000)
+        assert before_ms + 120_000 <= stream._route_state.next_probe_at_ms <= after_ms + 120_000
+    finally:
+        await session.dispose()
         await stream.close()
 
 

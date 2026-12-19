@@ -948,6 +948,14 @@ export function SessionScreen({
 						   row lands on the bottom edge, so a top-stacked skeleton here would
 						   swap top → bottom at the first row, the same jump D1 removed. */
 						emptyContent={projection.streaming ? <TranscriptSkeleton /> : undefined}
+						onSwitchModel={
+							!jobId && connected && !ended
+								? () => {
+										setModelQuery("");
+										setModelsOpen(true);
+									}
+								: undefined
+						}
 						/* The transcript presents inline intent; the composer owns the fixed Stop. */
 					/>
 				</AskChipHostProvider>

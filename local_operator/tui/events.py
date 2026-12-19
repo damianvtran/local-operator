@@ -118,11 +118,13 @@ class TurnEnded(SessionEvent):
         cut_off_cause: str = "",
         notify: bool = True,
         quiet_accepted: bool = False,
+        provider_failure: Any = None,
     ) -> None:
         super().__init__()
         self.quiet_accepted = quiet_accepted
         self.aborted = aborted
         self.error = error
+        self.provider_failure = provider_failure
         #: True when the session CLASSIFIED this end as an involuntary cut-off
         #: (``AgentEndEvent.cut_off_cause``). A distinct fact from ``aborted``,
         #: and the only one that can tell a runtime death apart from the user's
@@ -1121,6 +1123,7 @@ class EventController:
                 # `_finalize_turn` gates the completion/error toasts on it.
                 notify=bool(getattr(event, "notify", True)),
                 quiet_accepted=bool(getattr(event, "quiet_accepted", False)),
+                provider_failure=getattr(event, "provider_failure", None),
             )
         )
 

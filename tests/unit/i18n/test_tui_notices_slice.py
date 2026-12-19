@@ -180,6 +180,8 @@ REPLACED_LITERALS = {
     "plugin_oauth_not_completed": (
         "Sign-in could not be completed. Close this tab and return to Local Operator."
     ),
+    # NEW copy: recovery CTA appended to unhandled provider/model errors in the TUI.
+    "provider_switch_hint": "Switch models with /model.",
 }
 
 
@@ -200,10 +202,10 @@ def test_every_key_carries_context() -> None:
     assert all(
         all(entry.get(field) for field in ("role", "tone", "note")) for entry in sidecar.values()
     )
-    # Historical notes keep their EN-only sidecar convention. The localized
-    # sign-in notices instead tell translators which product names, controls
-    # and failure details must keep their meaning on each surface.
-    oauth_notes = {
+    # Historical notes keep their EN-only sidecar convention. Localized notices
+    # instead tell translators which product names, controls, commands and
+    # failure details must keep their meaning on each surface.
+    localized_notes = {
         f"{NAMESPACE}.plugin_oauth_waiting_desktop": (
             "{provider} is the unchanged product name Gmail or Outlook",
             "Stop is the current-turn interrupt control",
@@ -217,13 +219,14 @@ def test_every_key_carries_context() -> None:
             "without echoing provider details",
             "Local Operator is the app name",
         ),
+        f"{NAMESPACE}.provider_switch_hint": ("/model verbatim",),
     }
-    assert oauth_notes.keys() <= sidecar.keys()
+    assert localized_notes.keys() <= sidecar.keys()
     for key, entry in sidecar.items():
         note = entry["note"]
-        if key in oauth_notes:
+        if key in localized_notes:
             assert "EN-only" not in note, key
-            assert all(fragment in note for fragment in oauth_notes[key]), key
+            assert all(fragment in note for fragment in localized_notes[key]), key
         else:
             assert "EN-only" in note, key
 

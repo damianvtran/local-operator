@@ -62,6 +62,12 @@ export type SubagentStatus =
 	    child spends nothing, and the roster header counts the running lane. */
 	| "queued";
 
+export interface ProviderRecoveryDetails {
+	switch_model: boolean;
+	kind?: string;
+	provider?: string;
+}
+
 export interface TranscriptEntryDetails {
 	/** Older non-peer receipts carried this positive custom-type marker here. */
 	custom_kind?: string;
@@ -124,6 +130,8 @@ export interface TranscriptEntryDetails {
 	   to read, and tinting those would spend the loudest ink in the palette
 	   on routine chrome. */
 	severity?: "info" | "warning" | "error";
+	/** Structured recovery metadata for provider/model failure notices. */
+	provider_recovery?: ProviderRecoveryDetails;
 	/** Nonterminal handoff notice requiring operator action while a tool runs. */
 	attention?: "user_action";
 	/** Linked running tool call id for a transient `attention: "user_action"` notice. */
