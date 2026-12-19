@@ -571,7 +571,14 @@ async def test_a_steer_interrupts_a_parked_wait_and_is_consumed(
     stream.turns.insert(
         0,
         tool_call_turn(
-            text="waiting on the build",
+            # A person opened this turn: a long blocking wait needs a real status
+            # beside it (session/owed_reply.py refuses a bare one since #5474).
+            text=(
+                "The long-running build job is started and actively running now. "
+                "Nothing has failed and no extra setup is pending; I am parking "
+                "on that build job and will report the final outcome as soon as "
+                "it finishes or as soon as you steer this turn with new instructions."
+            ),
             tool_name="wait",
             tool_call_id="wait-1",
             arguments={"job_id": job_id, "wait_ms": 600_000},
