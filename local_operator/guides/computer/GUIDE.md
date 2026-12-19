@@ -196,7 +196,7 @@ automation.
     paths are refused.
   - **Bounds & defaults:** `fps` (5–60, default 30), `max_width` (even integer
     480–3840, default 1920), `show_cursor` (default `true`), `timeout_s`
-    (1–600, default 120), `max_bytes` (1–256 MiB, default 64 MiB). Zero capture
+    (1–600, default 300), `max_bytes` (1–256 MiB, default 64 MiB). Zero capture
     resources are allocated until `record_start`.
 - **Inspect (`op="record_status"`):** Read-only check returning active capture
   stats (`elapsed_s`, `frame_count`, `bytes`) or the most recent completed

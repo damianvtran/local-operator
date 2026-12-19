@@ -28,6 +28,8 @@ import json
 import logging
 import os
 import plistlib
+import re
+import signal
 import subprocess
 import sys
 import time
@@ -89,6 +91,8 @@ from local_operator.computer_use.recording import (
     clean_optional_id,
 )
 from local_operator.computer_use.state import BUNDLE_ID, ComputerHostState, Liveness
+from local_operator.paths import DEFAULT_CONFIG_DIRNAME
+from local_operator.paths import config_dir as default_config_dir
 
 logger = logging.getLogger(__name__)
 
@@ -331,6 +335,244 @@ def verify_staged_companion(
         version=str(probe_json.get("version", "")),
         cdhash=cdhash,
     )
+
+
+def _unredirected_default_config_dir() -> Path:
+    """Return the real login user's unredirected ``~/.local-operator`` root.
+
+    Uses ``pwd.getpwuid(os.getuid()).pw_dir`` on POSIX so isolated tests that
+    redirect ``HOME`` and/or ``LOCAL_OPERATOR_CONFIG_DIR`` never mistake their
+    temporary root for the operator's live default companion daemon.
+    """
+    if os.name == "posix":
+        try:
+            import pwd
+
+            return (Path(pwd.getpwuid(os.getuid()).pw_dir) / DEFAULT_CONFIG_DIRNAME).resolve()
+        except (ImportError, KeyError, OSError):
+            pass
+    return (Path.home() / DEFAULT_CONFIG_DIRNAME).resolve()
+
+
+_COMPANION_EXE_NAME = "LocalOperatorComputer"
+_COMPANION_EXE_SUFFIX = f"/{_COMPANION_EXE_NAME}"
+_COMPANION_BUNDLE_REL_PREFIX = "Local Operator Computer.app/"
+_REAL_SUBPROCESS_POPEN = subprocess.Popen
+_REAL_SUBPROCESS_RUN = subprocess.run
+
+
+def _list_posix_processes() -> str | None:
+    """Return stdout from ``ps -axo pid=,command=`` without colliding with Popen patches."""
+    try:
+        if subprocess.run is not _REAL_SUBPROCESS_RUN:
+            proc = subprocess.run(
+                ["ps", "-axo", "pid=,command="],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            return proc.stdout if proc.returncode == 0 else None
+        with _REAL_SUBPROCESS_POPEN(
+            ["ps", "-axo", "pid=,command="],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ) as proc:
+            try:
+                stdout, _ = proc.communicate(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                return None
+            return stdout if proc.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _extract_companion_args(command: str) -> str | None:
+    """Return trailing args if ``command`` invokes ``LocalOperatorComputer``, else ``None``.
+
+    Handles macOS ``.app`` paths containing spaces (such as
+    ``/Users/.../Local Operator Computer.app/Contents/MacOS/LocalOperatorComputer``)
+    while rejecting wrapper/search commands (``grep``, ``sh -c``, ``python``)
+    and unrelated executables sharing a prefix (``LocalOperatorComputerHelper``).
+    """
+    cmd = command.strip()
+    if not cmd:
+        return None
+
+    first_tok = cmd.split(None, 1)[0]
+    if Path(first_tok).name == _COMPANION_EXE_NAME:
+        return cmd[len(first_tok) :].strip()
+
+    idx = cmd.find(_COMPANION_EXE_SUFFIX)
+    if idx == -1:
+        return None
+    prefix = cmd[:idx]
+    after = cmd[idx + len(_COMPANION_EXE_SUFFIX) :]
+    if after and not after[0].isspace():
+        return None
+    # Verify argv[0] is actually a path to the executable rather than a path
+    # passed as an argument to another binary (e.g. ``grep`` or ``/bin/sh -c``).
+    if not (
+        prefix.startswith(("/", "./", "../", "~/", _COMPANION_BUNDLE_REL_PREFIX))
+        or prefix == "Local Operator Computer.app/Contents/MacOS"
+    ):
+        return None
+    if " -" in prefix or " /" in prefix or "'" in prefix or '"' in prefix:
+        return None
+    return after.strip()
+
+
+def _extract_config_dir_arg(args_str: str) -> tuple[bool, Path | None]:
+    """Extract an explicit ``--config-dir`` flag from ``ps`` argument text.
+
+    Returns ``(has_flag, path_or_none)``. A malformed/dangling ``--config-dir``
+    returns ``(True, None)`` so callers fail closed instead of falling back to
+    the default root.
+    """
+    match = re.search(r"(?:^|\s)--config-dir(?:=|\s+)(.*)$", args_str)
+    if match is None:
+        if re.search(r"(?:^|\s)--config-dir(?:\s|$)", args_str):
+            return True, None
+        return False, None
+    tail = match.group(1).strip()
+    if not tail or tail.startswith("-"):
+        return True, None
+    if tail[0] in ("'", '"'):
+        quote = tail[0]
+        end_q = tail.find(quote, 1)
+        raw_val = tail[1:end_q] if end_q != -1 else tail[1:]
+    else:
+        next_opt = re.search(r"\s+--?[A-Za-z]", tail)
+        raw_val = tail[: next_opt.start()] if next_opt is not None else tail
+    raw_val = raw_val.strip()
+    if not raw_val:
+        return True, None
+    return True, Path(raw_val)
+
+
+def _parse_companion_pids(
+    ps_output: str,
+    *,
+    target_root: Path,
+    default_root: Path,
+    self_pid: int,
+) -> list[int]:
+    """Parse ``ps -axo pid=,command=`` output into companion PIDs scoped to ``target_root``."""
+    resolved_target = target_root.expanduser().resolve()
+    resolved_default = default_root.expanduser().resolve()
+    matched: list[int] = []
+    seen: set[int] = set()
+    for raw_line in ps_output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        if pid <= 0 or pid == self_pid or pid in seen:
+            continue
+        args_str = _extract_companion_args(parts[1])
+        if args_str is None:
+            continue
+        # Never treat transient --lo-computer-probe checks as daemon orphans.
+        if re.search(r"(?:^|\s)--lo-computer-probe(?:\s|$)", args_str):
+            continue
+        has_flag, explicit_dir = _extract_config_dir_arg(args_str)
+        if has_flag:
+            if explicit_dir is None:
+                continue
+            try:
+                if explicit_dir.expanduser().resolve() != resolved_target:
+                    continue
+            except OSError:
+                continue
+        else:
+            if resolved_target != resolved_default:
+                continue
+        seen.add(pid)
+        matched.append(pid)
+    return matched
+
+
+def find_companion_pids_for_root(root: Path | None = None) -> list[int]:
+    """Return running ``LocalOperatorComputer`` PIDs scoped strictly to ``root``.
+
+    Inspects POSIX processes via ``ps -axo pid=,command=`` (never ``pkill``).
+    Processes carrying an explicit ``--config-dir`` match ONLY when that path
+    resolves to ``target_root``; processes without ``--config-dir`` match ONLY
+    when ``target_root`` equals the unredirected default ``~/.local-operator``
+    root, protecting isolated test/QA daemons and live operator daemons alike.
+    """
+    if os.name != "posix":
+        return []
+    ps_stdout = _list_posix_processes()
+    if not ps_stdout:
+        return []
+    target_root = (root if root is not None else default_config_dir()).expanduser().resolve()
+    default_root = _unredirected_default_config_dir()
+    return _parse_companion_pids(
+        ps_stdout,
+        target_root=target_root,
+        default_root=default_root,
+        self_pid=os.getpid(),
+    )
+
+
+def stop_companion_pids(
+    pids: Sequence[int],
+    *,
+    timeout_s: float = 5.0,
+) -> tuple[list[int], list[int]]:
+    """Gracefully ``SIGTERM`` companion PIDs and poll up to ``timeout_s``.
+
+    Returns ``(stopped_pids, still_alive_pids)``. Never signals ``os.getpid()``.
+    """
+    self_pid = os.getpid()
+    unique_pids: list[int] = []
+    seen: set[int] = set()
+    for raw_pid in pids:
+        pid = int(raw_pid)
+        if pid <= 0 or pid == self_pid or pid in seen:
+            continue
+        seen.add(pid)
+        if state_store.pid_alive(pid):
+            unique_pids.append(pid)
+
+    if not unique_pids:
+        return [], []
+
+    signaled: list[int] = []
+    unsignaled_alive: list[int] = []
+    for pid in unique_pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            signaled.append(pid)
+        except ProcessLookupError:
+            continue
+        except OSError:
+            if state_store.pid_alive(pid):
+                unsignaled_alive.append(pid)
+
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    pending = list(signaled)
+    while pending:
+        pending = [pid for pid in pending if state_store.pid_alive(pid)]
+        if not pending or time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+
+    still_alive_set = set(unsignaled_alive) | {pid for pid in pending if state_store.pid_alive(pid)}
+    stopped = [pid for pid in signaled if pid not in still_alive_set]
+    still_alive = [pid for pid in unique_pids if pid in still_alive_set]
+    return stopped, still_alive
 
 
 def _record_identity(record: ComputerHostState) -> tuple[int, int, str, str]:
@@ -628,6 +870,55 @@ class ComputerHostClient:
         )
         if not probe.ok:
             raise ComputerHostUnreachable(f"Cannot launch Local Operator Computer: {probe.error}")
+
+        live, current = state_store.liveness(self._root)
+        matching_pids = await asyncio.to_thread(find_companion_pids_for_root, self._root)
+        version_drifted = bool(
+            current is not None
+            and probe.version
+            and current.app_version
+            and current.app_version != probe.version
+        )
+        stop_timeout = min(5.0, max(0.1, float(timeout_s)))
+
+        if live is Liveness.FRESH and current is not None and not version_drifted:
+            orphan_pids = [pid for pid in matching_pids if pid != current.pid]
+            if orphan_pids:
+                await asyncio.to_thread(stop_companion_pids, orphan_pids, timeout_s=stop_timeout)
+            try:
+                probe_deadline = asyncio.get_running_loop().time() + min(timeout_s, 3.0)
+                await self.probe_health(current, deadline=probe_deadline)
+                return current
+            except ComputerHostUnreachable:
+                # Fresh record failed live /health; stop it and launch cleanly below.
+                pass
+
+        stale_pids: list[int] = []
+        if current is not None and state_store.pid_alive(current.pid):
+            stale_pids.append(current.pid)
+        for pid in matching_pids:
+            if pid not in stale_pids:
+                stale_pids.append(pid)
+
+        replaced_pid: int | None = (
+            current.pid if (current is not None and current.pid in stale_pids) else None
+        )
+        replaced_instance_id: str | None = current.instance_id if current is not None else None
+
+        if stale_pids:
+            _, still_alive = await asyncio.to_thread(
+                stop_companion_pids, stale_pids, timeout_s=stop_timeout
+            )
+            if still_alive:
+                logger.warning(
+                    "stale LocalOperatorComputer pid(s) %s did not exit before relaunch",
+                    still_alive,
+                )
+        if current is not None or state_store.state_path(self._root).exists():
+            state_store.remove(self._root)
+        self._invalidate_health_cache()
+        await self._reset_pooled_client()
+
         executable = companion_executable_for(probe.path)
         env = dict(os.environ)
         if self._root is not None:
@@ -663,11 +954,27 @@ class ComputerHostClient:
 
         deadline = asyncio.get_running_loop().time() + timeout_s
         while asyncio.get_running_loop().time() < deadline:
-            live, current = state_store.liveness(self._root)
-            if live is Liveness.FRESH and current is not None:
+            live, candidate = state_store.liveness(self._root)
+            if live is Liveness.FRESH and candidate is not None:
+                if replaced_pid is not None and candidate.pid == replaced_pid:
+                    await asyncio.sleep(0.15)
+                    continue
+                if (
+                    replaced_instance_id is not None
+                    and candidate.instance_id == replaced_instance_id
+                ):
+                    await asyncio.sleep(0.15)
+                    continue
+                if (
+                    probe.version
+                    and candidate.app_version
+                    and candidate.app_version != probe.version
+                ):
+                    await asyncio.sleep(0.15)
+                    continue
                 try:
-                    await self.probe_health(current, deadline=deadline)
-                    return current
+                    await self.probe_health(candidate, deadline=deadline)
+                    return candidate
                 except ComputerHostUnreachable:
                     pass
             await asyncio.sleep(0.15)
@@ -1713,6 +2020,8 @@ __all__ = [
     "ComputerPreDeliveryFailure",
     "companion_executable_for",
     "default_staged_companion_path",
+    "find_companion_pids_for_root",
     "release_session_lease_best_effort",
+    "stop_companion_pids",
     "verify_staged_companion",
 ]

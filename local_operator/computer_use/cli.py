@@ -22,10 +22,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import signal
 import subprocess
 import sys
-import time
 from pathlib import Path
 from typing import Any
 
@@ -164,37 +162,58 @@ def _cmd_start(args: argparse.Namespace) -> int:
 
 def _cmd_stop(args: argparse.Namespace) -> int:
     from local_operator.computer_use import state as state_store
+    from local_operator.computer_use.backend import (
+        find_companion_pids_for_root,
+        stop_companion_pids,
+    )
 
     record = state_store.read()
-    if record is None or not state_store.pid_alive(record.pid):
+    target_pids: list[int] = []
+    if record is not None and state_store.pid_alive(record.pid):
+        target_pids.append(record.pid)
+    for orphan_pid in find_companion_pids_for_root():
+        if orphan_pid not in target_pids:
+            target_pids.append(orphan_pid)
+
+    if not target_pids:
         state_store.remove()
         if getattr(args, "json", False):
-            _print_json({"ok": True, "stopped": False, "reason": "not_running"})
+            _print_json(
+                {
+                    "ok": True,
+                    "stopped": False,
+                    "reason": "not_running",
+                    "stopped_pids": [],
+                }
+            )
         else:
             print("Local Operator Computer is not running.")
         return 0
 
-    try:
-        os.kill(record.pid, signal.SIGTERM)
-    except OSError as exc:
-        print(f"Could not signal pid {record.pid}: {exc}", file=sys.stderr)
-        return 1
-
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline and state_store.pid_alive(record.pid):
-        time.sleep(0.1)
-
-    still_alive = state_store.pid_alive(record.pid)
-    if not still_alive:
+    stopped_pids, remaining_pids = stop_companion_pids(target_pids, timeout_s=5.0)
+    all_stopped = not remaining_pids
+    if all_stopped:
         state_store.remove()
+
     if getattr(args, "json", False):
-        _print_json({"ok": not still_alive, "stopped": not still_alive, "pid": record.pid})
+        payload: dict[str, Any] = {
+            "ok": all_stopped,
+            "stopped": all_stopped,
+            "stopped_pids": stopped_pids,
+        }
+        if record is not None:
+            payload["pid"] = record.pid
+        if remaining_pids:
+            payload["remaining_pids"] = remaining_pids
+        _print_json(payload)
     else:
-        if still_alive:
-            print(f"Sent SIGTERM to pid {record.pid}, but process is still exiting.")
+        if remaining_pids:
+            rem_str = ", ".join(str(p) for p in remaining_pids)
+            print(f"Sent SIGTERM to pid(s) {rem_str}, but process(es) are still exiting.")
         else:
-            print(f"Stopped Local Operator Computer (pid={record.pid}).")
-    return 0 if not still_alive else 1
+            pid_str = ", ".join(str(p) for p in stopped_pids)
+            print(f"Stopped Local Operator Computer (pid={pid_str}).")
+    return 0 if all_stopped else 1
 
 
 def launch_permissions_wizard(companion_path: Path | None = None) -> tuple[bool, str]:

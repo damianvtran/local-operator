@@ -398,3 +398,231 @@ async def test_launch_verified_companion_skips_open_when_config_dir_env_set(
     assert len(spawned_cmds) == 1
     assert spawned_cmds[0][0] == str(exe)
     assert "/usr/bin/open" not in spawned_cmds[0]
+
+
+def test_find_companion_pids_for_root_scoping_and_parsing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """find_companion_pids_for_root parses paths with spaces and strictly scopes by config dir."""
+    import subprocess
+
+    import local_operator.computer_use.backend as backend_mod
+
+    default_root = (tmp_path / "real-home" / ".local-operator").resolve()
+    iso_a = (tmp_path / "iso-a").resolve()
+    iso_b = (tmp_path / "iso with spaces" / "cfg").resolve()
+    iso_a.mkdir(parents=True)
+    iso_b.mkdir(parents=True)
+    default_root.mkdir(parents=True)
+
+    staged_bin = (
+        "/Users/tester/.local/share/lop/computer/"
+        "Local Operator Computer.app/Contents/MacOS/LocalOperatorComputer"
+    )
+    app_bin = "/Users/tester/Local Operator Computer.app/Contents/MacOS/LocalOperatorComputer"
+    ps_stdout = "\n".join(
+        [
+            f"  1001 {staged_bin} --daemon",
+            f"  1002 {staged_bin} --daemon --config-dir {iso_a}",
+            f"  1003 /opt/bin/LocalOperatorComputer --config-dir={iso_a} --daemon",
+            f"  1004 {app_bin} --config-dir {iso_b} --daemon",
+            f"  1005 {app_bin}Helper --daemon",
+            f"  1006 /usr/bin/grep {app_bin}",
+            f"  1007 /bin/sh -c {app_bin} --daemon",
+            "  1008 /usr/bin/python3 -m pytest -k LocalOperatorComputer",
+            f"  1009 {app_bin} --lo-computer-probe",
+            f"  1010 {app_bin} --daemon --config-dir",
+            f"  {os.getpid()} {app_bin} --daemon",
+        ]
+    )
+
+    monkeypatch.setattr(backend_mod, "_unredirected_default_config_dir", lambda: default_root)
+    monkeypatch.setattr(
+        backend_mod.subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout=ps_stdout, stderr=""),
+    )
+
+    # Default root matches ONLY the unflagged companion daemon (never iso_a/iso_b/self/wrappers).
+    assert backend_mod.find_companion_pids_for_root(default_root) == [1001]
+    # Isolated roots match ONLY their own explicit --config-dir daemons (never default 1001).
+    assert backend_mod.find_companion_pids_for_root(iso_a) == [1002, 1003]
+    assert backend_mod.find_companion_pids_for_root(iso_b) == [1004]
+    assert backend_mod.find_companion_pids_for_root(tmp_path / "unused") == []
+
+    # ps failure returns [] cleanly.
+    monkeypatch.setattr(
+        backend_mod.subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 1, stdout="", stderr="err"),
+    )
+    assert backend_mod.find_companion_pids_for_root(default_root) == []
+
+    # Non-POSIX returns [] cleanly without invoking ps.
+    monkeypatch.setattr(backend_mod.os, "name", "nt")
+    assert backend_mod.find_companion_pids_for_root(default_root) == []
+
+
+def test_stop_companion_pids_signals_and_reports_remaining(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """stop_companion_pids sends SIGTERM, skips self/dead PIDs, and separates stopped vs stuck."""
+    import signal
+
+    import local_operator.computer_use.backend as backend_mod
+
+    alive: set[int] = {2001, 2002, 2003}
+    killed: list[tuple[int, int]] = []
+
+    def fake_alive(pid: int) -> bool:
+        return pid in alive
+
+    def fake_kill(pid: int, sig: int) -> None:
+        killed.append((pid, sig))
+        if pid == 2001:
+            alive.discard(2001)
+        elif pid == 2003:
+            raise PermissionError("operation not permitted")
+
+    monkeypatch.setattr(backend_mod.state_store, "pid_alive", fake_alive)
+    monkeypatch.setattr(backend_mod.os, "kill", fake_kill)
+
+    stopped, still_alive = backend_mod.stop_companion_pids(
+        [os.getpid(), 2001, 2001, 2002, 2003, 99999],
+        timeout_s=0.15,
+    )
+    assert stopped == [2001]
+    assert still_alive == [2002, 2003]
+    assert (os.getpid(), signal.SIGTERM) not in killed
+    assert (99999, signal.SIGTERM) not in killed
+    assert (2001, signal.SIGTERM) in killed
+    assert (2002, signal.SIGTERM) in killed
+
+
+@pytest.mark.asyncio
+async def test_launch_verified_companion_restarts_on_version_drift_and_cleans_orphans(
+    isolated_config_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """launch_verified_companion stops version-drifted/orphan daemons and skips dying host.json."""
+    import local_operator.computer_use.backend as backend_mod
+
+    app_bundle = tmp_path / "Local Operator Computer.app"
+    macos_dir = app_bundle / "Contents" / "MacOS"
+    macos_dir.mkdir(parents=True)
+    exe = macos_dir / "LocalOperatorComputer"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o755)
+
+    monkeypatch.setattr(
+        backend_mod,
+        "verify_staged_companion",
+        lambda path, **kw: CompanionProbeResult(
+            ok=True,
+            path=app_bundle,
+            proto=1,
+            platform="darwin",
+            arch="arm64",
+            bundle_id="com.local-operator.computer",
+            version="0.79.28",
+        ),
+    )
+
+    alive_pids: set[int] = {41001, 41002, 42000}
+    stopped_calls: list[list[int]] = []
+    spawned_cmds: list[list[str]] = []
+
+    monkeypatch.setattr(backend_mod.state_store, "pid_alive", lambda pid: pid in alive_pids)
+    monkeypatch.setattr(
+        backend_mod,
+        "find_companion_pids_for_root",
+        lambda root=None: [41001, 41002] if 41001 in alive_pids else [],
+    )
+
+    def fake_stop(pids: list[int], *, timeout_s: float = 5.0) -> tuple[list[int], list[int]]:
+        del timeout_s
+        stopped_calls.append(list(pids))
+        for p in pids:
+            alive_pids.discard(p)
+        return list(pids), []
+
+    monkeypatch.setattr(backend_mod, "stop_companion_pids", fake_stop)
+
+    # Seed a FRESH pre-upgrade host.json (v0.79.27 vs staged v0.79.28).
+    old_rec = state_store.ComputerHostState(
+        instance_id="inst-old-27",
+        pid=41001,
+        port=54320,
+        session_key=secrets.token_hex(32),
+        platform="darwin",
+        arch="arm64",
+        app_version="0.79.27",
+    )
+    state_store.publish(old_rec, isolated_config_root)
+
+    # Simulate dying pre-upgrade record briefly re-publishing on first poll, then new 0.79.28.
+    poll_reads = 0
+    real_liveness = state_store.liveness
+    new_rec = state_store.ComputerHostState(
+        instance_id="inst-new-28",
+        pid=42000,
+        port=54328,
+        session_key=secrets.token_hex(32),
+        platform="darwin",
+        arch="arm64",
+        app_version="0.79.28",
+    )
+
+    def fake_popen(cmd: list[str], **kwargs: Any) -> object:
+        del kwargs
+        spawned_cmds.append(list(cmd))
+        # First write a dying record with the old version (must be skipped by poll loop!).
+        state_store.publish(
+            new_rec.model_copy(update={"instance_id": "inst-dying", "app_version": "0.79.27"}),
+            isolated_config_root,
+        )
+        return object()
+
+    def stepping_liveness(root: Path | None = None, **kw: Any) -> Any:
+        nonlocal poll_reads
+        if spawned_cmds:
+            poll_reads += 1
+            if poll_reads == 2:
+                state_store.publish(new_rec, isolated_config_root)
+        return real_liveness(root, **kw)
+
+    monkeypatch.setattr(backend_mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(backend_mod.state_store, "liveness", stepping_liveness)
+
+    async def fake_health(self: ComputerHostClient, current: Any, **kw: Any) -> Any:
+        del self, kw
+        return {"ok": True, "ready": True, "instance_id": current.instance_id}
+
+    monkeypatch.setattr(ComputerHostClient, "probe_health", fake_health)
+
+    # 1) Version drift triggers full stop of old PID + orphan, clears host.json, spawns 0.79.28.
+    async with ComputerHostClient(root=isolated_config_root, staged_path=app_bundle) as client:
+        rec = await client.launch_verified_companion(timeout_s=2.0)
+        assert rec.instance_id == "inst-new-28"
+        assert rec.app_version == "0.79.28"
+        assert rec.pid == 42000
+    assert stopped_calls == [[41001, 41002]]
+    assert len(spawned_cmds) == 1
+
+    # 2) Fresh matching version (0.79.28) stops extra orphan sibling and reuses
+    #    healthy instance (no spawn).
+    alive_pids.add(43001)
+    monkeypatch.setattr(
+        backend_mod,
+        "find_companion_pids_for_root",
+        lambda root=None: [42000, 43001],
+    )
+    stopped_calls.clear()
+    spawned_cmds.clear()
+    async with ComputerHostClient(root=isolated_config_root, staged_path=app_bundle) as client:
+        reused = await client.launch_verified_companion(timeout_s=2.0)
+        assert reused.instance_id == "inst-new-28"
+    assert stopped_calls == [[43001]]
+    assert spawned_cmds == []

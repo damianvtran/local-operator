@@ -508,6 +508,13 @@ def test_resolve_recording_path_rejects_credential_paths(
 
 
 def test_validate_record_start_args_defaults_and_bounds(tmp_path: Path) -> None:
+    from local_operator.computer_use.recording import validate_record_start_options
+    from local_operator.computer_use.tool import ComputerParams
+
+    assert RECORD_DEFAULT_TIMEOUT_S == 300
+    assert validate_record_start_options()["timeout_s"] == 300
+    assert "default 300" in (ComputerParams.model_fields["timeout_s"].description or "")
+
     out = tmp_path / "demo.mp4"
 
     # Default display scope when neither app_id nor window_id provided

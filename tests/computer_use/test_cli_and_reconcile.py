@@ -224,6 +224,95 @@ def test_lop_computer_start_uses_staged_path_and_launch_verified_companion(
     assert seen_staged == [fake_bundle]
 
 
+def test_lop_computer_stop_cleans_record_and_orphan_pids(
+    isolated_config_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """lop computer stop stops both host.json pid and orphan companion daemons."""
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="subcommand")
+    computer_cli.register(sub, None)
+
+    alive_pids: set[int] = {51001, 51002}
+    stopped_calls: list[list[int]] = []
+
+    monkeypatch.setattr(computer_state, "pid_alive", lambda pid: pid in alive_pids)
+    monkeypatch.setattr(
+        computer_backend,
+        "find_companion_pids_for_root",
+        lambda root=None: [pid for pid in (51001, 51002) if pid in alive_pids],
+    )
+
+    def fake_stop(pids: list[int], *, timeout_s: float = 5.0) -> tuple[list[int], list[int]]:
+        del timeout_s
+        stopped_calls.append(list(pids))
+        stopped: list[int] = []
+        remaining: list[int] = []
+        for pid in pids:
+            if pid == 51999:
+                remaining.append(pid)
+            else:
+                alive_pids.discard(pid)
+                stopped.append(pid)
+        return stopped, remaining
+
+    monkeypatch.setattr(computer_backend, "stop_companion_pids", fake_stop)
+
+    # 1) Active host.json + extra orphan PID -> both stopped, host.json removed,
+    #    json keys preserved.
+    rec = computer_state.ComputerHostState(
+        instance_id="inst-stop-1",
+        pid=51001,
+        port=54321,
+        session_key=secrets.token_hex(32),
+        platform="darwin",
+        arch="arm64",
+    )
+    computer_state.publish(rec, isolated_config_root)
+    args_stop = parser.parse_args(["computer", "stop", "--json"])
+    assert computer_cli.main(args_stop) == 0
+    out1 = json.loads(capsys.readouterr().out)
+    assert out1 == {
+        "ok": True,
+        "stopped": True,
+        "pid": 51001,
+        "stopped_pids": [51001, 51002],
+    }
+    assert stopped_calls == [[51001, 51002]]
+    assert computer_state.read(isolated_config_root) is None
+
+    # 2) No host.json, but an orphan daemon is still alive -> orphan still stopped!
+    alive_pids.add(51003)
+    monkeypatch.setattr(
+        computer_backend,
+        "find_companion_pids_for_root",
+        lambda root=None: [51003] if 51003 in alive_pids else [],
+    )
+    assert computer_cli.main(args_stop) == 0
+    out2 = json.loads(capsys.readouterr().out)
+    assert out2 == {
+        "ok": True,
+        "stopped": True,
+        "stopped_pids": [51003],
+    }
+
+    # 3) Stuck PID -> returns exit 1, keeps host.json, and reports remaining_pids.
+    alive_pids.add(51999)
+    computer_state.publish(rec.model_copy(update={"pid": 51999}), isolated_config_root)
+    monkeypatch.setattr(computer_backend, "find_companion_pids_for_root", lambda root=None: [])
+    assert computer_cli.main(args_stop) == 1
+    out3 = json.loads(capsys.readouterr().out)
+    assert out3 == {
+        "ok": False,
+        "stopped": False,
+        "pid": 51999,
+        "stopped_pids": [],
+        "remaining_pids": [51999],
+    }
+    assert computer_state.read(isolated_config_root) is not None
+
+
 def test_cli_status_zero_fd_leak(
     mock_computer_host: MockComputerHostServer,
     capsys: pytest.CaptureFixture[str],
