@@ -190,11 +190,13 @@ def sweep_open_traces(
 ) -> dict[str, int]:
     """Bound ``<config_dir>/open-trace/*.jsonl`` files and prune old ``.1`` backups.
 
-    Rotates any regular ``*.jsonl`` file larger than ``max_bytes`` (default
-    16 MiB) — including legacy unrotated files such as ``desktop.jsonl`` — onto
-    ``<name>.1`` via ``os.replace``. Removes regular ``*.jsonl.1`` backups
-    older than ``backup_max_age_days`` (default 7 days). ``S_ISREG``-guarded
-    via ``os.lstat``; never removes directories or symlinks.
+    Unlinks any regular ``*.jsonl`` file that is BOTH larger than ``max_bytes``
+    (default 16 MiB) AND older than ``backup_max_age_days`` (default 7 days)
+    directly instead of rotating it to ``.1`` for another sweep cycle. Rotates
+    recent regular ``*.jsonl`` files larger than ``max_bytes`` onto ``<name>.1``
+    via ``os.replace``. Removes regular ``*.jsonl.1`` backups older than
+    ``backup_max_age_days``. ``S_ISREG``-guarded via ``os.lstat``; never removes
+    directories or symlinks.
     """
     trace_dir = Path(config_dir) / OPEN_TRACE_DIRNAME
     moment = time.time() if now is None else now
@@ -213,17 +215,19 @@ def sweep_open_traces(
             continue
         if not stat.S_ISREG(st.st_mode):
             continue
-        if entry.name.endswith(".jsonl") and st.st_size > max_bytes:
+        if (entry.name.endswith(".jsonl.1") and st.st_mtime < cutoff) or (
+            entry.name.endswith(".jsonl") and st.st_size > max_bytes and st.st_mtime < cutoff
+        ):
+            try:
+                os.unlink(path)
+                removed += 1
+            except OSError:
+                continue
+        elif entry.name.endswith(".jsonl") and st.st_size > max_bytes:
             backup = path.with_name(f"{entry.name}.1")
             try:
                 os.replace(path, backup)
                 rotated += 1
-            except OSError:
-                continue
-        elif entry.name.endswith(".jsonl.1") and st.st_mtime < cutoff:
-            try:
-                os.unlink(path)
-                removed += 1
             except OSError:
                 continue
     return {"rotated": rotated, "removed": removed}

@@ -98,30 +98,44 @@ def test_copytruncate_launchd_logs_skips_symlinks(tmp_path: Path) -> None:
 def test_open_trace_sweep_rotates_oversized_legacy_jsonl_and_prunes_old_backups(
     tmp_path: Path,
 ) -> None:
-    """sweep_open_traces rotates desktop.jsonl > 16 MiB and drops .1 backups > 7d."""
+    """sweep_open_traces rotates recent oversized *.jsonl, directly unlinks stale
+    (>7d) oversized *.jsonl, drops .1 backups >7d, and never touches symlinks."""
     now = 1_800_000_000.0
     trace_dir = tmp_path / open_trace.OPEN_TRACE_DIRNAME
     trace_dir.mkdir(parents=True)
 
     big = trace_dir / "desktop.jsonl"
+    stale_big = trace_dir / "stale-desktop.jsonl"
     small = trace_dir / "relay.jsonl"
     old_bak = trace_dir / "old.jsonl.1"
     fresh_bak = trace_dir / "fresh.jsonl.1"
+    outside_target = tmp_path / "outside.jsonl"
+    outside_target.write_bytes(b"z" * 2048)
+    os.utime(outside_target, (now - 20 * 86400.0, now - 20 * 86400.0))
+    symlink_trace = trace_dir / "linked.jsonl"
+    symlink_trace.symlink_to(outside_target)
 
     big.write_bytes(b"x" * 2048)
+    stale_big.write_bytes(b"s" * 2048)
     small.write_bytes(b"y" * 256)
     old_bak.write_bytes(b"old")
     fresh_bak.write_bytes(b"fresh")
+    os.utime(big, (now - 3600.0, now - 3600.0))
+    os.utime(stale_big, (now - 18 * 86400.0, now - 18 * 86400.0))
+    os.utime(small, (now - 30 * 86400.0, now - 30 * 86400.0))
     os.utime(old_bak, (now - 10 * 86400.0, now - 10 * 86400.0))
     os.utime(fresh_bak, (now - 2 * 86400.0, now - 2 * 86400.0))
 
     res = open_trace.sweep_open_traces(tmp_path, now=now, max_bytes=1024, backup_max_age_days=7)
-    assert res == {"rotated": 1, "removed": 1}
+    assert res == {"rotated": 1, "removed": 2}
     assert not big.exists()
     assert (trace_dir / "desktop.jsonl.1").read_bytes() == b"x" * 2048
+    assert not stale_big.exists()
+    assert not (trace_dir / "stale-desktop.jsonl.1").exists()
     assert small.exists()
     assert not old_bak.exists()
     assert fresh_bak.exists()
+    assert symlink_trace.is_symlink() and outside_target.exists()
 
 
 def test_sweep_exec_logs_respects_14d_ttl_24h_grace_and_live_pids(tmp_path: Path) -> None:

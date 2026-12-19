@@ -732,82 +732,127 @@ def sweep(
             )
     except OSError:
         return 0
-    if not hosts:
-        return 0
-    start = cursor_snapshot % len(hosts)
-    next_cursor = (start + len(hosts)) % len(hosts)
-    cursor_updates: dict[str, str | None] = {}
-    for offset, host_name in enumerate(hosts[start:] + hosts[:start]):
-        host_dir = root / host_name
-        host_key = str(host_dir)
-        resume_after = host_cursors.get(host_key, "")
-        remaining = limit - seen
-        try:
-            with os.scandir(host_dir) as it:
-                if remaining <= 0:
-                    # Mirror the exact limit-hit semantics when entering a non-empty host.
-                    if any(entry.name > resume_after for entry in it):
-                        next_cursor = (start + offset + 1) % len(hosts)
-                        break
-                    if resume_after:
-                        cursor_updates[host_key] = None
-                    continue
-                selected = heapq.nsmallest(
-                    remaining + 1,
-                    (entry for entry in it if entry.name > resume_after),
-                    key=lambda entry: entry.name,
-                )
-        except OSError:
-            continue
-        has_more = len(selected) > remaining
-        batch = selected[:remaining]
-        for entry in batch:
-            seen += 1
+    if hosts:
+        start = cursor_snapshot % len(hosts)
+        next_cursor = (start + len(hosts)) % len(hosts)
+        cursor_updates: dict[str, str | None] = {}
+        for offset, host_name in enumerate(hosts[start:] + hosts[:start]):
+            host_dir = root / host_name
+            host_key = str(host_dir)
+            resume_after = host_cursors.get(host_key, "")
+            remaining = limit - seen
             try:
-                st = entry.stat(follow_symlinks=False)
+                with os.scandir(host_dir) as it:
+                    if remaining <= 0:
+                        # Mirror the exact limit-hit semantics when entering a non-empty host.
+                        if any(entry.name > resume_after for entry in it):
+                            next_cursor = (start + offset + 1) % len(hosts)
+                            break
+                        if resume_after:
+                            cursor_updates[host_key] = None
+                        continue
+                    selected = heapq.nsmallest(
+                        remaining + 1,
+                        (entry for entry in it if entry.name > resume_after),
+                        key=lambda entry: entry.name,
+                    )
             except OSError:
                 continue
-            if not stat.S_ISREG(st.st_mode):
-                continue
-            if moment - st.st_mtime > SWEEP_AGE_S:
+            has_more = len(selected) > remaining
+            batch = selected[:remaining]
+            for entry in batch:
+                seen += 1
                 try:
-                    Path(entry.path).unlink()
-                    removed += 1
+                    st = entry.stat(follow_symlinks=False)
                 except OSError:
                     continue
-        if has_more:
-            if batch:
-                cursor_updates[host_key] = batch[-1].name
-            # Resume PAST the host the limit fired in so other hosts still get a
-            # turn; when rotation returns here, ``cursor_updates`` resumes past
-            # ``batch[-1].name``.
-            next_cursor = (start + offset + 1) % len(hosts)
-            break
-        if resume_after:
-            cursor_updates[host_key] = None
-    with _LOCK:
-        _SWEEP_CURSOR = next_cursor
-        for host_key, marker in cursor_updates.items():
-            if marker is None:
-                _SWEEP_HOST_CURSORS.pop(host_key, None)
-            else:
-                _SWEEP_HOST_CURSORS[host_key] = marker
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                if moment - st.st_mtime > SWEEP_AGE_S:
+                    try:
+                        Path(entry.path).unlink()
+                        removed += 1
+                    except OSError:
+                        continue
+            if has_more:
+                if batch:
+                    cursor_updates[host_key] = batch[-1].name
+                # Resume PAST the host the limit fired in so other hosts still get a
+                # turn; when rotation returns here, ``cursor_updates`` resumes past
+                # ``batch[-1].name``.
+                next_cursor = (start + offset + 1) % len(hosts)
+                break
+            if resume_after:
+                cursor_updates[host_key] = None
+        with _LOCK:
+            _SWEEP_CURSOR = next_cursor
+            for host_key, marker in cursor_updates.items():
+                if marker is None:
+                    _SWEEP_HOST_CURSORS.pop(host_key, None)
+                else:
+                    _SWEEP_HOST_CURSORS[host_key] = marker
 
-    removed += _enforce_byte_cap(root, hosts, moment=moment, max_bytes=max_bytes)
+    removed += _enforce_byte_cap(config_dir, root, hosts, moment=moment, max_bytes=max_bytes)
     return removed
 
 
 def _enforce_byte_cap(
+    config_dir: str | Path,
     root: Path,
     hosts: list[str],
     *,
     moment: float,
     max_bytes: int,
 ) -> int:
-    """Evict regular cache files over ``max_bytes`` (>7d oldest first, then oldest)."""
+    """Evict regular cache files over ``max_bytes`` across hosts and top-level scan caches.
+
+    Eviction order:
+      0. Orphaned top-level ``<sid>.json`` scan-cache files whose session
+         directory ``<config_dir>/sessions/<sid>`` no longer exists (oldest first).
+      1. Remaining regular files (host ref caches and live ``<sid>.json`` scan
+         caches) older than :data:`LRU_PREFER_AGE_S` (7 days), oldest first.
+      2. Remaining regular files (``<= 7d``), oldest first, until ``<= max_bytes``.
+    """
     cap = max(0, max_bytes)
     files: list[tuple[int, int, int, Path]] = []
     total = 0
+    sessions_dir = Path(config_dir) / "sessions"
+
+    # Top-level ``<sid>.json`` scan-cache files directly under ``cache/code_requests/``.
+    try:
+        with os.scandir(root) as it:
+            for entry in it:
+                if entry.name.startswith(".") or not entry.name.endswith(".json"):
+                    continue
+                path = Path(entry.path)
+                try:
+                    st = os.lstat(path)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                total += st.st_size
+                sid = entry.name[:-5]
+                orphaned = False
+                if sid and sid not in (".", ".."):
+                    try:
+                        sst = os.stat(sessions_dir / sid)
+                        orphaned = not stat.S_ISDIR(sst.st_mode)
+                    except (FileNotFoundError, NotADirectoryError):
+                        orphaned = True
+                    except OSError:
+                        # Fail closed on unreadable sessions/: treat as non-orphaned.
+                        orphaned = False
+                if orphaned:
+                    prefer_bucket = 0
+                elif (moment - st.st_mtime) > LRU_PREFER_AGE_S:
+                    prefer_bucket = 1
+                else:
+                    prefer_bucket = 2
+                files.append((prefer_bucket, st.st_mtime_ns, st.st_size, path))
+    except OSError:
+        pass
+
     for host_name in hosts:
         host_dir = root / host_name
         try:
@@ -821,7 +866,7 @@ def _enforce_byte_cap(
                     if not stat.S_ISREG(st.st_mode):
                         continue
                     total += st.st_size
-                    prefer_bucket = 0 if (moment - st.st_mtime) > LRU_PREFER_AGE_S else 1
+                    prefer_bucket = 1 if (moment - st.st_mtime) > LRU_PREFER_AGE_S else 2
                     files.append((prefer_bucket, st.st_mtime_ns, st.st_size, path))
         except OSError:
             continue
