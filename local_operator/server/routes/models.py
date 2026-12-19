@@ -41,6 +41,7 @@ from local_operator.model.registry import (
 from local_operator.providers.auth_store import AuthStore
 from local_operator.providers.controller import (
     PICKER_TTL_S,
+    PRICE_REFRESH_LISTING_STATUSES,
     ProviderController,
     _enrich_prices,
     _refresh_price_catalogue_for_rows,
@@ -437,7 +438,7 @@ async def list_models(
                     api_key, is_oauth, project_id = await _vertex_listing_credential(
                         provider_auth_store
                     )
-                    rows, _ = await run_interactive(
+                    rows, status = await run_interactive(
                         request.app,
                         available_models,
                         "google-vertex",
@@ -449,7 +450,7 @@ async def list_models(
                     default_desc = "Model listed by Google Vertex AI"
                 else:
                     api_key = await _google_listing_credential(provider_auth_store)
-                    rows, _ = await run_interactive(
+                    rows, status = await run_interactive(
                         request.app,
                         available_models,
                         "google",
@@ -459,10 +460,18 @@ async def list_models(
                     default_desc = "Model listed by Google AI Studio"
                 provider_def = get_provider_definition(provider_id)
                 if provider_def is not None:
-                    refreshed = await run_interactive(
-                        request.app,
-                        _refresh_price_catalogue_for_rows,
-                        [(provider_def, rows)],
+                    # Only refresh models.dev over HTTP when discovery returned
+                    # real listing rows; static/unauthenticated/empty fallbacks
+                    # must stay zero-network while disk-only enrichment still
+                    # fills metadata from any cached projection.
+                    refreshed = (
+                        await run_interactive(
+                            request.app,
+                            _refresh_price_catalogue_for_rows,
+                            [(provider_def, rows)],
+                        )
+                        if status in PRICE_REFRESH_LISTING_STATUSES
+                        else False
                     )
                     if refreshed:
                         invalidate_model_info_cache()

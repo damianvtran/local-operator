@@ -4400,6 +4400,98 @@ async def test_live_catalogue_refreshes_stale_models_dev_for_vertex_and_ai_studi
     assert studio.supports_audio_input is True
 
 
+@pytest.mark.asyncio
+async def test_live_catalogue_skips_models_dev_refresh_for_non_live_listing_statuses(
+    controller, store, monkeypatch
+) -> None:
+    """``live_catalogue`` must NOT trigger ``prices.refresh_models_dev_providers``
+    (zero HTTP to ``models.dev``) when providers only return ``static``,
+    ``unauthenticated``, ``reauth_required``, ``empty``, or
+    ``owner_unavailable``, while still applying disk-only ``_enrich_prices``."""
+    from local_operator.model import prices
+    from local_operator.providers.controller import REAUTH_REQUIRED_STATUS
+
+    # Dead Vertex OAuth grant converts discovery's ``unauthenticated`` into
+    # ``REAUTH_REQUIRED_STATUS`` without touching the network.
+    store.upsert_credential(
+        "google-vertex",
+        {"type": "oauth", "access": "synthetic", "refresh": "synthetic"},
+    )
+    monkeypatch.setattr(store, "grant_is_dead", lambda _cid: True, raising=False)
+
+    per_provider_result: dict[str, tuple[list[DiscoveredModel], str]] = {
+        "google-vertex": (
+            [DiscoveredModel(id="gemini-helium", name="gemini-helium")],
+            "unauthenticated",
+        ),
+        "google": (
+            [DiscoveredModel(id="gemini-helium", name="gemini-helium")],
+            "static",
+        ),
+        "anthropic": (
+            [DiscoveredModel(id="claude-fable-5-1", name="claude-fable-5-1")],
+            "unauthenticated",
+        ),
+        "openai": (
+            [DiscoveredModel(id="gpt-5.4", name="gpt-5.4")],
+            "empty",
+        ),
+        "deepseek": (
+            [DiscoveredModel(id="deepseek-chat", name="deepseek-chat")],
+            "owner_unavailable",
+        ),
+    }
+
+    def fake_available_models(provider_id: str, **_kwargs: Any):
+        return per_provider_result[provider_id]
+
+    monkeypatch.setattr(
+        "local_operator.providers.controller.available_models", fake_available_models
+    )
+    # Disk-only projection must still enrich rows even though refresh is skipped.
+    monkeypatch.setattr(
+        prices,
+        "models_dev_providers",
+        lambda **_kwargs: {
+            "google": {
+                "gemini-helium": {
+                    "name": "Gemini Helium",
+                    "cost": {"input": 1.5, "output": 7.5},
+                    "limit": {"context": 1_048_576, "output": 65_536},
+                }
+            }
+        },
+    )
+
+    refresh_calls: list[list[tuple[str, str]]] = []
+
+    def spy_refresh(missing, **_kwargs: Any):
+        refresh_calls.append(list(missing))
+        raise AssertionError("refresh_models_dev_providers must not run for non-live statuses")
+
+    def no_network(*_args: Any, **_kwargs: Any):
+        raise AssertionError("models.dev HTTP must not fire for non-live statuses")
+
+    monkeypatch.setattr(prices, "refresh_models_dev_providers", spy_refresh)
+    monkeypatch.setattr("httpx.get", no_network)
+    monkeypatch.setattr("httpx.Client.send", no_network)
+
+    entries, statuses = await controller.live_catalogue(providers=set(per_provider_result))
+
+    assert statuses == {
+        "google-vertex": REAUTH_REQUIRED_STATUS,
+        "google": "static",
+        "anthropic": "unauthenticated",
+        "openai": "empty",
+        "deepseek": "owner_unavailable",
+    }
+    assert refresh_calls == []
+    studio = _by_selector(entries)["google/gemini-helium"]
+    assert studio.label == "Gemini Helium"
+    assert (studio.input_price, studio.output_price) == (1.5, 7.5)
+    assert studio.context_window == 1_048_576
+
+
 def test_enrich_prices_replaces_echo_names_fills_free_and_unpriced_and_blocks_openrouter_effort(
     tmp_path, monkeypatch
 ) -> None:

@@ -167,6 +167,14 @@ REAUTH_REQUIRED_STATUS = "reauth_required"
 #: field already says. ``stale``/``empty`` stay with ``catalogue_failures``.
 NOTICE_STATUSES = frozenset({REAUTH_REQUIRED_STATUS})
 
+#: Discovery statuses whose rows came from an actual upstream or cached
+#: listing rather than a static fallback, missing/dead auth, or empty answer.
+#: Only these statuses may trigger a live ``models.dev`` refresh: offline,
+#: static, and dead-grant catalogue reads (for example mobile's dead Vertex
+#: sign-in check) must perform zero network I/O while still allowing disk-only
+#: ``_enrich_prices`` over every row.
+PRICE_REFRESH_LISTING_STATUSES = frozenset({"ok", "cached", "stale"})
+
 #: Notes for the QwenCloud console-ticket states the user can ACT ON. All are
 #: painted by ``usage_panel.py``'s body builder, which prefixes a two-cell
 #: indent and then truncates to ``_body_content_width()``.
@@ -3957,7 +3965,16 @@ class ProviderController:
             listed.append((definition, connected, models))
 
         provider_rows = [(definition, models) for definition, _connected, models in listed]
-        refreshed_prices = await asyncio.to_thread(_refresh_price_catalogue_for_rows, provider_rows)
+        refresh_rows = [
+            (definition, models)
+            for definition, _connected, models, status in results
+            if status in PRICE_REFRESH_LISTING_STATUSES
+        ]
+        refreshed_prices = (
+            await asyncio.to_thread(_refresh_price_catalogue_for_rows, refresh_rows)
+            if refresh_rows
+            else False
+        )
         # A successful provider or models.dev refresh can change limits, display
         # names, prices and effort ladders as well as picker membership. Drop
         # derived model-info/ladder memos before publishing the new rows so a

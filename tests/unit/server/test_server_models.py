@@ -964,3 +964,36 @@ def test_vertex_http_catalogue_refreshes_stale_models_dev_for_gemini_helium(
     assert rows[0]["info"]["context_window"] == 1_048_576
     assert rows[0]["info"]["input_price"] == 1.5
     assert rows[0]["info"]["output_price"] == 7.5
+
+
+@pytest.mark.parametrize("provider", ["google", "google-vertex"])
+@pytest.mark.parametrize("status", ["static", "unauthenticated", "empty", "owner_unavailable"])
+def test_google_and_vertex_http_catalogue_skips_models_dev_refresh_on_non_live_status(
+    client, mock_credential_manager, monkeypatch, provider, status
+):
+    """``GET /v1/models`` must not fire ``models.dev`` HTTP refresh when
+    discovery fell back to a non-live status (``static``, ``unauthenticated``,
+    ``empty``, ``owner_unavailable``)."""
+    refresh_calls: list[Any] = []
+
+    def spy_refresh(listed, **_kwargs: Any):
+        refresh_calls.append(listed)
+        raise AssertionError("_refresh_price_catalogue_for_rows must not run for non-live status")
+
+    monkeypatch.setattr(
+        "local_operator.server.routes.models.available_models",
+        lambda _provider, **_kw: (
+            [DiscoveredModel(id="gemini-helium", name="gemini-helium")],
+            status,
+        ),
+    )
+    monkeypatch.setattr(
+        "local_operator.server.routes.models._refresh_price_catalogue_for_rows",
+        spy_refresh,
+    )
+
+    response = client.get(f"/v1/models?provider={provider}")
+    assert response.status_code == 200, response.text
+    assert refresh_calls == []
+    rows = response.json()["result"]["models"]
+    assert [row["id"] for row in rows] == ["gemini-helium"]
