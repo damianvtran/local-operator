@@ -151,6 +151,7 @@ GOOGLE_SCOPE_BUNDLES: dict[str, tuple[str, ...]] = {
         "https://www.googleapis.com/auth/gmail.send",
         "https://www.googleapis.com/auth/gmail.modify",
     ),
+    "calendar_readonly": ("https://www.googleapis.com/auth/calendar.readonly",),
     "calendar": (
         "https://www.googleapis.com/auth/calendar.readonly",
         "https://www.googleapis.com/auth/calendar.events",
@@ -225,9 +226,16 @@ def _human_google_bundle_label(bundles: Sequence[str]) -> str:
     chosen = _dedupe_preserve_order(list(bundles)) if bundles else list(GOOGLE_DEFAULT_BUNDLES)
     has_read_draft = "gmail_read_draft" in chosen
     has_send = "gmail_send" in chosen
-    has_calendar = "calendar" in chosen
+    has_calendar = "calendar" in chosen or "calendar_readonly" in chosen
     has_drive = "drive" in chosen or "drive_full" in chosen
-    known = {"gmail_read_draft", "gmail_send", "calendar", "drive", "drive_full"}
+    known = {
+        "gmail_read_draft",
+        "gmail_send",
+        "calendar_readonly",
+        "calendar",
+        "drive",
+        "drive_full",
+    }
     extras = [bundle.replace("_", " ") for bundle in chosen if bundle not in known]
 
     if chosen == ["gmail_read_draft"]:
@@ -268,11 +276,20 @@ def _in_app_google_access_summary(chosen: Sequence[str]) -> str:
         parts.append("send & organize Gmail")
     if "calendar" in chosen:
         parts.append("read & manage Calendar")
+    elif "calendar_readonly" in chosen:
+        parts.append("read Google Calendar events")
     if "drive_full" in chosen:
         parts.append("full Google Drive access")
     elif "drive" in chosen:
         parts.append("read Drive & edit app files")
-    known = {"gmail_read_draft", "gmail_send", "calendar", "drive", "drive_full"}
+    known = {
+        "gmail_read_draft",
+        "gmail_send",
+        "calendar_readonly",
+        "calendar",
+        "drive",
+        "drive_full",
+    }
     for extra in chosen:
         if extra not in known:
             parts.append(extra.replace("_", " "))
@@ -917,13 +934,19 @@ def infer_bundles_from_scopes(provider: str, scopes: Sequence[str]) -> list[str]
     for bundle_name, required_scopes in bundle_map.items():
         if all(normalize_scope_token(req) in granted for req in required_scopes):
             matched.append(bundle_name)
-    # Full Google Drive scope supersedes the narrower drive bundle.
-    if (
-        canonical == GOOGLE_WORKSPACE_AUTH_PROVIDER
-        and "drive_full" in matched
-        and "drive" not in matched
-    ):
-        matched.append("drive")
+    if canonical == GOOGLE_WORKSPACE_AUTH_PROVIDER:
+        # Full Google Calendar scope covers read + manage, and the broader
+        # ``calendar`` bundle supersedes ``calendar_readonly`` without duplicating.
+        if (
+            normalize_scope_token("https://www.googleapis.com/auth/calendar") in granted
+            and "calendar" not in matched
+        ):
+            matched.append("calendar")
+        if "calendar" in matched and "calendar_readonly" in matched:
+            matched.remove("calendar_readonly")
+        # Full Google Drive scope supersedes the narrower drive bundle.
+        if "drive_full" in matched and "drive" not in matched:
+            matched.append("drive")
     return matched
 
 

@@ -51,12 +51,18 @@ _OPTION_TERMS = {
     ),
     "gmail_send": re.compile(rf"(?:gmail_send|{_SEND_WORDS})", re.I),
     "mail_send": re.compile(rf"(?:mail_send|{_SEND_WORDS})", re.I),
+    "calendar_readonly": re.compile(
+        r"(?:calendar_readonly|"
+        r"read[- ]?only (?:google )?calendar|"
+        r"(?:google )?calendar read[- ]?only)(?: access)?",
+        re.I,
+    ),
     "calendar": re.compile(r"calendar(?: access)?", re.I),
     "drive": re.compile(r"(?:google )?drive(?: access)?", re.I),
     "onedrive": re.compile(r"onedrive(?: access)?", re.I),
     "sharepoint": re.compile(r"sharepoint(?: access)?", re.I),
 }
-_GOOGLE_OPTIONS = ("gmail_send", "calendar", "drive")
+_GOOGLE_OPTIONS = ("gmail_send", "calendar_readonly", "calendar", "drive")
 _MICROSOFT_OPTIONS = ("mail_send", "calendar", "onedrive", "sharepoint")
 
 
