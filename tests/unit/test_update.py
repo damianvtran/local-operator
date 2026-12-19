@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import time
+import types
 from contextlib import ExitStack, contextmanager
 from importlib.metadata import PackageNotFoundError
 from pathlib import Path
@@ -1278,14 +1279,24 @@ def test_update_command_upgrades(capsys: pytest.CaptureFixture[str]) -> None:
     assert captured.err == ""
 
 
+def _serve_record(version: str, source_ref: str = "") -> Any:
+    """The two fields ``services._serves_current_build`` reads from a serve record."""
+    return types.SimpleNamespace(version=version, source_ref=source_ref)
+
+
 @pytest.mark.parametrize(
     ("kind", "serve", "plists", "advised"),
     [
-        (InstallKind.PIPX, {1: object()}, [], True),
+        (InstallKind.PIPX, {1: _serve_record("0.27.0")}, [], True),
         (InstallKind.PIP, {}, [Path("/x/com.local-operator.mobile.plist")], True),
         # Negative controls: nothing running, or an install that has a pointer.
         (InstallKind.PIPX, {}, [], False),
-        (InstallKind.UV_TOOL, {1: object()}, [Path("/x/com.local-operator.mobile.plist")], False),
+        (
+            InstallKind.UV_TOOL,
+            {1: _serve_record("0.27.0")},
+            [Path("/x/com.local-operator.mobile.plist")],
+            False,
+        ),
     ],
 )
 def test_update_command_advises_how_daemons_follow_an_in_place_upgrade(
@@ -1306,15 +1317,168 @@ def test_update_command_advises_how_daemons_follow_an_in_place_upgrade(
         patch.object(update_mod, "install_kind", return_value=kind),
         patch.object(update_mod, "is_git_snapshot", return_value=False),
         patch.object(update_mod, "perform_upgrade", return_value="0.28.0"),
-        patch.object(update_mod, "_run_services_tail", return_value=update_mod.StageReport()),
+        patch.object(update_mod, "disk_build", return_value=update_mod.BuildStamp("0.28.0", "")),
+        patch.object(update_mod, "_roll_after_update", return_value=None),
+        patch.object(update_mod, "refresh_daemons_after_upgrade", return_value=[]),
+        # The suite stubs the refusal out; this cell is about what it SAYS.
+        patch.object(update_mod, "_services_refusal", _REAL_SERVICES_REFUSAL),
     ):
         assert update_command(check=False) == 0
     err = capsys.readouterr().err
     if advised:
+        # The REAL services stage runs here: its refusal is replaced by the advice (M1),
+        # so the circular sentence must be gone and the advice said exactly once.
         assert err.count("`lop install migrate`") == 1
         assert "`lop services restart`" in err
+        assert "run the update from the install that owns them" not in err
     else:
         assert "lop install migrate" not in err
+    if kind is InstallKind.UV_TOOL:
+        # Negative control: a non-owning uv tool keeps the refusal's own sentence.
+        assert "run the update from the install that owns them" in err
+    else:
+        assert "run the update from the install that owns them" not in err
+
+
+_ADVICE_MARK = "`lop install migrate`"
+_PLIST = Path("/x/com.local-operator.mobile.plist")
+
+
+def _update_stderr(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    latest: str,
+    serve: dict[int, object],
+    plists: list[Path],
+    installs: bool,
+    services: bool = True,
+) -> str:
+    """Run the real ``update_command`` and the REAL services stage; return stderr.
+
+    The tree on disk (``tests.unit.pipx_disk``) is read by the real ``disk_build``, so
+    the "is this daemon behind" verdict is the one a pipx machine reaches, not a stub.
+    """
+    monkeypatch.setattr(update_mod, "_live_serve_records", lambda: serve)
+    monkeypatch.setattr(update_mod, "_installed_daemon_plists", lambda: plists)
+    monkeypatch.setattr(update_mod, "_services_refusal", _REAL_SERVICES_REFUSAL)
+    with (
+        patch.object(
+            update_mod,
+            "check_latest",
+            return_value=_check("0.127.14", latest, latest != "0.127.14"),
+        ),
+        patch.object(update_mod, "is_git_snapshot", return_value=False),
+        patch.object(update_mod, "perform_upgrade", return_value=latest) as upgrade,
+        patch.object(update_mod, "_roll_after_update", return_value=None),
+        patch.object(update_mod, "refresh_daemons_after_upgrade", return_value=[]),
+    ):
+        assert update_command(check=False, services=services) == 0
+        assert upgrade.called is installs
+    return capsys.readouterr().err
+
+
+class TestInPlaceAdviceNeedsABehindDaemon:
+    """M-1: the advice says daemons "are still on the previous build", so it may only print
+    when one is. An update that installed nothing used to say it over a current fleet."""
+
+    def test_nothing_installed_and_the_serve_is_current_says_nothing(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        run_as_pipx(monkeypatch, tmp_path, make_pipx_tree(tmp_path / "venv", "0.127.14"))
+        err = _update_stderr(
+            capsys,
+            monkeypatch,
+            latest="0.127.14",
+            serve={7: _serve_record("0.127.14")},
+            # A plist names no build, and nothing was installed to leave it behind.
+            plists=[_PLIST],
+            installs=False,
+        )
+        assert _ADVICE_MARK not in err
+        assert "run the update from the install that owns them" not in err
+
+    def test_a_serve_behind_the_stamp_is_advised_exactly_once(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        run_as_pipx(monkeypatch, tmp_path, make_pipx_tree(tmp_path / "venv", "0.127.14"))
+        err = _update_stderr(
+            capsys,
+            monkeypatch,
+            latest="0.127.14",
+            serve={7: _serve_record("0.127.13")},
+            plists=[],
+            installs=False,
+        )
+        assert err.count(_ADVICE_MARK) == 1
+        assert "run the update from the install that owns them" not in err
+
+    def test_an_install_in_this_run_advises_for_a_plist_only_machine(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        run_as_pipx(monkeypatch, tmp_path, make_pipx_tree(tmp_path / "venv", "0.127.15"))
+        err = _update_stderr(
+            capsys,
+            monkeypatch,
+            latest="0.127.15",
+            serve={},
+            plists=[_PLIST],
+            installs=True,
+        )
+        assert err.count(_ADVICE_MARK) == 1
+
+    def test_no_services_says_it_once_for_an_install_and_never_for_a_no_op(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        run_as_pipx(monkeypatch, tmp_path, make_pipx_tree(tmp_path / "venv", "0.127.15"))
+        err = _update_stderr(
+            capsys,
+            monkeypatch,
+            latest="0.127.15",
+            serve={},
+            plists=[_PLIST],
+            installs=True,
+            services=False,
+        )
+        assert err.count(_ADVICE_MARK) == 1
+
+    def test_an_editable_install_keeps_its_own_refusal_and_gets_no_advice(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # Negative control: the advice is the pipx/pip sentence, never an editable's.
+        monkeypatch.setattr(update_mod, "install_kind", lambda **_k: InstallKind.EDITABLE)
+        err = _update_stderr(
+            capsys,
+            monkeypatch,
+            latest="0.127.14",
+            serve={7: _serve_record("0.127.13")},
+            plists=[_PLIST],
+            installs=False,
+        )
+        assert _ADVICE_MARK not in err
+        assert "run the update from the install that owns them" in err
 
 
 def test_main_dispatches_update_check(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3932,7 +4096,7 @@ def test_a_failed_services_tail_fails_the_run_and_names_serve(
     monkeypatch.setattr(update_mod, "perform_upgrade", lambda **_kwargs: "0.28.0")
     monkeypatch.setattr(update_mod, "_print_current_generation", lambda: None)
 
-    def no_fleet(*, services: bool) -> update_mod.StageReport:
+    def no_fleet(*, services: bool, installed: bool = False) -> update_mod.StageReport:
         raise update_mod.UpdateError("the serve daemon did not move")
 
     monkeypatch.setattr(update_mod, "_run_services_tail", no_fleet)
@@ -6920,3 +7084,133 @@ def _bounce_group(unit: subprocess.Popen[bytes]) -> None:
         os.killpg(os.getpgid(unit.pid), signal.SIGTERM)
     with contextlib.suppress(Exception):
         unit.wait(timeout=10)
+
+
+# -- disk_build on an install that upgrades IN PLACE ---------------------------------
+
+
+class TestDiskBuildInPlace:
+    """No pointer means the tree this process imports from IS the tree a fresh ``lop`` loads.
+
+    ``disk_build`` answered ``None`` there, so the build watch could never see a pipx
+    upgrade and idle runtimes on the old build were never retired (six runtimes sat on
+    0.123.13 over a 0.127.14 tree). The reader is real in every cell below; only the
+    tree it reads is synthetic.
+    """
+
+    def test_a_pipx_tree_without_a_pointer_answers_with_its_own_dist_info(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        tree = make_pipx_tree(tmp_path / "pipx" / "venvs" / "local-operator", "0.127.14")
+        run_as_pipx(monkeypatch, tmp_path, tree)
+        assert not update_mod.pointer_path().is_symlink()
+        assert update_mod.disk_build() == update_mod.BuildStamp(version="0.127.14", source_ref="")
+
+    def test_the_marker_in_that_tree_supplies_the_ref(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        tree = make_pipx_tree(tmp_path / "venv", "0.127.14")
+        (tree / ".lop-source").write_text("c" * 40 + " main\n", encoding="utf-8")
+        run_as_pipx(monkeypatch, tmp_path, tree)
+        assert update_mod.disk_build() == update_mod.BuildStamp(
+            version="0.127.14", source_ref="c" * 40
+        )
+
+    def test_the_read_is_fresh_after_an_in_place_rewrite(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The runtime's own metadata is cached at import; the disk read must not be."""
+        from tests.unit.pipx_disk import make_pipx_tree, rewrite_pipx_tree, run_as_pipx
+
+        tree = make_pipx_tree(tmp_path / "venv", "0.123.13")
+        run_as_pipx(monkeypatch, tmp_path, tree)
+        assert update_mod.disk_build() == update_mod.BuildStamp(version="0.123.13")
+        rewrite_pipx_tree(tree, "0.127.14")
+        assert update_mod.disk_build() == update_mod.BuildStamp(version="0.127.14")
+
+    @pytest.mark.parametrize("kind", [InstallKind.PIP, InstallKind.UV_TOOL])
+    def test_pip_and_a_non_generation_uv_tool_read_the_same_way(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: InstallKind
+    ) -> None:
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        tree = make_pipx_tree(tmp_path / "venv", "0.127.14")
+        run_as_pipx(monkeypatch, tmp_path, tree)
+        monkeypatch.setattr(update_mod, "install_kind", lambda **_k: kind)
+        assert update_mod.disk_build() == update_mod.BuildStamp(version="0.127.14")
+
+    @pytest.mark.parametrize("kind", [InstallKind.EDITABLE, InstallKind.UNKNOWN])
+    def test_an_editable_or_unknown_install_still_has_no_disk_build(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: InstallKind
+    ) -> None:
+        """Negative control: a worktree's tree is its own, and must never read as a move."""
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        tree = make_pipx_tree(tmp_path / "venv", "0.127.14")
+        run_as_pipx(monkeypatch, tmp_path, tree)
+        monkeypatch.setattr(update_mod, "install_kind", lambda **_k: kind)
+        assert update_mod.disk_build() is None
+
+    def test_a_missing_dist_info_is_no_answer(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        tree = make_pipx_tree(tmp_path / "venv", "0.127.14")
+        for child in next(tree.glob("lib/*/site-packages/*.dist-info")).iterdir():
+            child.unlink()
+        next(tree.glob("lib/*/site-packages/*.dist-info")).rmdir()
+        run_as_pipx(monkeypatch, tmp_path, tree)
+        assert update_mod.disk_build() is None
+
+    def test_an_unreadable_dist_info_is_no_answer(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A dist-info that names no distribution is mid-rewrite, not a build."""
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        tree = make_pipx_tree(tmp_path / "venv", "0.127.14")
+        dist = next(tree.glob("lib/*/site-packages/*.dist-info"))
+        (dist / "METADATA").write_bytes(b"\xff\xfe not metadata")
+        run_as_pipx(monkeypatch, tmp_path, tree)
+        assert update_mod.disk_build() is None
+
+    def test_a_pointer_wins_over_sys_prefix(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Negative control: with a pointer the generation answers, never the running tree."""
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        tree = make_pipx_tree(tmp_path / "venv", "0.123.13")
+        run_as_pipx(monkeypatch, tmp_path, tree)
+        generation = _fake_generation(update_mod.stable_root(), version="0.127.14")
+        update_mod.pointer_path().symlink_to(generation)
+        monkeypatch.setattr(update_mod, "install_kind", lambda **_k: InstallKind.UV_TOOL)
+        assert update_mod.disk_build() == update_mod.BuildStamp(version="0.127.14")
+
+    def test_a_pointer_that_does_not_resolve_stays_no_answer(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A generation layout whose target is gone must not fall back to the running tree."""
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        tree = make_pipx_tree(tmp_path / "venv", "0.123.13")
+        run_as_pipx(monkeypatch, tmp_path, tree)
+        update_mod.pointer_path().parent.mkdir(parents=True, exist_ok=True)
+        update_mod.pointer_path().symlink_to(tmp_path / "pruned-away")
+        monkeypatch.setattr(update_mod, "install_kind", lambda **_k: InstallKind.UV_TOOL)
+        assert update_mod.disk_build() is None
+
+    def test_the_explicit_root_seam_is_unchanged(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        tree = make_pipx_tree(tmp_path / "venv", "0.123.13")
+        run_as_pipx(monkeypatch, tmp_path, tree)
+        other = make_pipx_tree(tmp_path / "other", "0.99.0")
+        assert update_mod.disk_build(other) == update_mod.BuildStamp(version="0.99.0")

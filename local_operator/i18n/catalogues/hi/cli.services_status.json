@@ -13,7 +13,9 @@
   "cli.services_status.supervision_unknown": "निगरानी अज्ञात: कोई systemd यूनिट निर्धारित नहीं हो सकी",
   "cli.services_status.unsupervised_scope": "निगरानी से बाहर: {scope}; systemd इसे पुनः प्रारंभ नहीं कर सकता",
   "cli.services_status.unsupervised_unknown": "निगरानी से बाहर: कोई systemd यूनिट नहीं मिली; systemd इसे पुनः प्रारंभ नहीं कर सकता",
-  "cli.services_status.restart_inplace_no_pointer": "चेतावनी: यह बिना जेनरेशन पॉइंटर वाला {kind} इंस्टॉल है, इसलिए कोई भी सेवा नए बिल्ड पर नहीं लाई जा सकती और किसी को भी सिग्नल नहीं भेजा गया। `lop install migrate` और फिर `lop services restart` चलाएँ, या ऐप और उसके डेमन फिर से शुरू करें।",
-  "cli.services_status.install_inplace_no_pointer": "install: बिना जेनरेशन पॉइंटर वाला {kind} इंस्टॉल, इसलिए इसके आधार पर सेवाओं की तुलना करना या उन्हें आगे लाना संभव नहीं",
-  "cli.services_status.serve_inplace_no_pointer": "कोई जेनरेशन पॉइंटर नहीं, इसलिए कोई भी serve डेमन अपने-आप नए बिल्ड पर नहीं लाया जा सकता; `lop install migrate` और फिर `lop services restart` चलाएँ, या ऐप और उसके डेमन फिर से शुरू करें"
+  "cli.services_status.restart_inplace_no_build": "चेतावनी: यह बिना जेनरेशन पॉइंटर वाला {kind} इंस्टॉल है और इसका बिल्ड पढ़ा नहीं जा सका, इसलिए कोई भी serve डेमन नए बिल्ड पर नहीं लाया जा सकता और किसी भी serve डेमन को सिग्नल नहीं भेजा गया। `lop services restart` फिर भी सुपरवाइज़्ड डेमन को फिर से शुरू करता है। `lop install migrate` और फिर `lop services restart` चलाएँ, या ऐप और उसके डेमन फिर से शुरू करें।",
+  "cli.services_status.install_inplace_no_build": "install: बिना जेनरेशन पॉइंटर वाला {kind} इंस्टॉल, जिसका बिल्ड पढ़ा नहीं जा सका, इसलिए इससे serve डेमन की तुलना नहीं की जा सकती",
+  "cli.services_status.serve_inplace_no_build": "कोई जेनरेशन पॉइंटर नहीं और बिल्ड पढ़ा नहीं जा सका, इसलिए कोई भी serve डेमन अपने-आप नए बिल्ड पर नहीं लाया जा सकता; `lop install migrate` और फिर `lop services restart` चलाएँ, या ऐप और उसके डेमन फिर से शुरू करें",
+  "cli.services_status.serve_inplace_drift": "चेतावनी: {name} अभी {serving} पर है, लेकिन इंस्टॉल {installed} है; उसे कोई भी सिग्नल नहीं भेजा गया",
+  "cli.services_status.serve_inplace_advice": "इस इंस्टॉल में जेनरेशन पॉइंटर नहीं है, इसलिए `lop services restart` किसी serve डेमन को नए बिल्ड पर नहीं ला सकता। ऐप या `lop serve` फिर से शुरू करें, या `lop install migrate` और फिर `lop services restart` चलाएँ।"
 }
