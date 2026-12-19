@@ -1747,3 +1747,67 @@ def test_round6_tz_controlled_and_last_arg_rows_rank_high(home: Path, command: s
 )
 def test_round6_offset_and_literal_z_stay_low(home: Path, command: str) -> None:
     assert _classify(home, command).risk is Risk.LOW
+
+
+# -- POSIX ``$$`` (current shell PID) containment ----------------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'rm -rf "${LOCAL_OPERATOR_SCRATCHPAD}/wave2-qa-$$"',
+        'rm -rf "${LOCAL_OPERATOR_SCRATCHPAD}/wave2-qa-${$}"',
+        'exec > "${LOCAL_OPERATOR_SCRATCHPAD}/run-$$.log"',
+    ],
+)
+def test_inline_shell_pid_in_own_scratchpad_is_low(home: Path, command: str) -> None:
+    verdict = _classify(home, command)
+    assert verdict.risk is Risk.LOW
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'rm -rf "/$$"',
+        'rm -rf "/etc/foo-$$"',
+        'rm -rf "$HOME/$$"',
+        'rm -rf "$HOME/.ssh/key-$$"',
+        'rm -rf "${LOCAL_OPERATOR_SCRATCHPAD}/qa-$$/../../.."',
+        'rm -rf "${LOCAL_OPERATOR_SCRATCHPAD}/../qa-$$"',
+        'rm -rf "$HOME/.local-operator/sessions/other/scratchpad/qa-$$"',
+        'ln -s "$HOME" "${LOCAL_OPERATOR_SCRATCHPAD}/qa-$$"; '
+        'rm -rf "${LOCAL_OPERATOR_SCRATCHPAD}/qa-$$/"',
+        'rm -rf "${LOCAL_OPERATOR_SCRATCHPAD}/$(cat /tmp/evil)-$$"',
+        'rm -rf "${LOCAL_OPERATOR_SCRATCHPAD}/$$-$(cat /tmp/evil)"',
+        'rm -rf "${LOCAL_OPERATOR_SCRATCHPAD}/${$:-/}"',
+        'rm -rf "$UNSET_PREFIX/qa-$$"',
+    ],
+)
+def test_inline_shell_pid_protected_or_escaped_stays_high_or_critical(
+    home: Path, command: str
+) -> None:
+    assert _classify(home, command).risk >= Risk.HIGH
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'rm -rf "$HOME/$$"',
+        'rm -rf "${LOCAL_OPERATOR_SCRATCHPAD}/qa-$$/../../.."',
+        'rm -rf "${LOCAL_OPERATOR_SCRATCHPAD}/../qa-$$"',
+    ],
+)
+def test_inline_shell_pid_home_and_climbs_stay_critical(home: Path, command: str) -> None:
+    assert _classify(home, command).risk is Risk.CRITICAL
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Consistent with PR #4147: variable-carried opaque paths stay >= HIGH.
+        'SCRATCH="${LOCAL_OPERATOR_SCRATCHPAD}/wave2-qa-$$"; rm -rf "$SCRATCH"',
+        'PID=$$; rm -rf "${LOCAL_OPERATOR_SCRATCHPAD}/wave2-qa-$PID"',
+    ],
+)
+def test_shell_pid_carried_through_variable_stays_high(home: Path, command: str) -> None:
+    assert _classify(home, command).risk >= Risk.HIGH
