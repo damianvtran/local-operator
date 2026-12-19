@@ -306,15 +306,14 @@ def test_an_over_budget_push_and_a_refused_suffix_are_refused_at_begin(
     monkeypatch.setattr(scratchpad, "scratchpad_budget_bytes", lambda: 1024)
     rc, refused = _push(capsys, _src(tmp_path, "big.txt", b"b" * 4096))
     assert rc == 1 and refused["code"] == "pad_refused", refused
-    assert "ceiling for a pad" in refused["message"], refused
-    # And the per-write ceiling.
+    assert "can hold in total (1.0 KiB)" in refused["message"], refused
+    # And the per-write ceiling: the SENDER now says it before dialling (an advisory
+    # check; the receiver's own refusal of the same file is pinned in the guards file).
     monkeypatch.setattr(scratchpad, "scratchpad_budget_bytes", lambda: 10 * 1024 * 1024)
     monkeypatch.setattr(scratchpad, "SCRATCHPAD_MAX_WRITE_BYTES", 2048)
     rc, refused = _push(capsys, _src(tmp_path, "big.txt", b"b" * 4096))
-    assert rc == 1 and refused["code"] == "pad_refused", refused
-    assert "single write" in refused["message"], refused
-    # The transport cap, enforced by the RECEIVER too (the sender's CLI check is skipped
-    # by patching only the receiver-visible constant after staging).
+    assert rc == 1 and refused["code"] == "too_large", refused
+    assert "takes files up to 2.0 KiB" in refused["message"], refused
     assert _staged(server_a) == [] and _store_blobs(server_a) == []
     assert not _received(server_a).exists(), "a refused begin created the landing folder"
     assert _outgoing(server_b) == []

@@ -250,7 +250,8 @@ def test_the_pads_per_write_ceiling_applies_to_a_push(
     server_a, _server_b, _host, _port = mesh
     monkeypatch.setattr(scratchpad, "SCRATCHPAD_MAX_WRITE_BYTES", 1000)
     refused = _begin(mesh, os.urandom(2000))
-    assert refused.get("code") == "pad_refused" and "single write" in str(refused["message"])
+    assert refused.get("code") == "pad_refused", refused
+    assert "takes files up to 1000 bytes" in str(refused["message"]), refused
     assert _staged(server_a) == []
     monkeypatch.setattr(files, "FILE_MAX_BYTES", 1500)
     refused = _begin(mesh, os.urandom(2000))

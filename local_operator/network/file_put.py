@@ -138,6 +138,12 @@ COLLISION_LIMIT = 999
 _URL_SAFE = " ()[]!,;=@+$&-_.~"
 _CLONE = re.compile(r"[0-9a-f]{32}\.out")
 _TRANSFER = re.compile(r"[0-9a-f]{32}")
+#: The hidden name ``sync.open_stage`` gives a landing's pad stage:
+#: ``.<token>.<pid>.<rand>.put`` (``_land``'s random token, the pid, four random bytes, the
+#: ``put`` suffix). The crash sweep matches ONLY this shape, never a looser dotfile
+#: pattern, so it cannot reach anything the session's own agent wrote.
+_LANDING_STAGE = re.compile(r"\.[0-9a-f]{16}\.[0-9]+\.[0-9a-f]{8}\.put")
+_SEPARATORS = re.compile(r"[/\\]")
 _O_BINARY = getattr(os, "O_BINARY", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
@@ -148,6 +154,77 @@ def _refuse(code: str, message: str) -> MeshRefusal:
 
 def outgoing_root(root: Path) -> Path:
     return Path(root).joinpath(*OUTGOING_PARTS)
+
+
+# ---------------------------------------------------------------------------
+# Sentences a PERSON reads (the pusher is typing on a terminal, not driving an agent)
+# ---------------------------------------------------------------------------
+
+
+def size_text(count: int) -> str:
+    """``files.human_bytes`` with the one case it gets wrong in a sentence: ``1 byte``.
+
+    ``files.human_bytes`` is the pull's helper and its output is pinned, so the push
+    does its own singular here rather than change the pull.
+    """
+    return "1 byte" if count == 1 else files.human_bytes(count)
+
+
+def size_with_bytes(count: int) -> str:
+    """``3.0 MiB (3145728 bytes)``; below 1 KiB the figure IS the byte count, said once."""
+    if count < 1024:
+        return size_text(count)
+    return f"{files.human_bytes(count)} ({count} bytes)"
+
+
+def _quoted(text: str) -> str:
+    """``'text'`` for a sentence, with control characters escaped exactly ONCE.
+
+    ``files._printable`` already escapes a control character (a tab becomes the two
+    characters backslash and ``t``); ``!r`` on top of that doubled the backslash.
+    """
+    return f"'{files._printable(text)}'"  # noqa: SLF001 — the family's one escaper
+
+
+def pad_ceiling_bytes() -> int:
+    """The most one file may be in a session's scratchpad: the PAD's own per-write ceiling.
+
+    ONE definition, read from ``scratchpad`` at call time and never copied, because it is
+    the pad that refuses an oversized file, so it is the pad's number a person must be
+    told. ``files.FILE_MAX_BYTES`` (256 MiB) is only the transport's internal bound and
+    is not a limit anyone should be shown.
+    """
+    from local_operator import scratchpad
+
+    return int(scratchpad.SCRATCHPAD_MAX_WRITE_BYTES)
+
+
+def _too_big(subject: str, size: int) -> str:
+    """The one sentence for a file over what a push can land, the same on both ends."""
+    ceiling = pad_ceiling_bytes()
+    if size > ceiling:
+        return (
+            f"{subject} is {size_text(size)}; a session's scratchpad takes files up to "
+            f"{size_text(ceiling)}. Make it smaller or split it, then push again"
+        )
+    # Only the transport's own bound can be the reason here, and it is not a number a
+    # person should be taught as "the limit".
+    return (
+        f"{subject} is {size_text(size)}, which is more than one push can carry. "
+        "Make it smaller or split it, then push again"
+    )
+
+
+def pad_reference(name: str) -> str:
+    """``scratchpad://received/<name>``, spelled readably where the pad parses it the same.
+
+    ``_land`` percent-encodes every name so ``?``, ``#`` and ``%`` round-trip, which also
+    turns ``café`` into ``caf%C3%A9`` in a sentence. A name with none of those characters
+    parses identically unencoded, so the person is shown the readable spelling.
+    """
+    if any(char in name for char in "?#%/\\"):
+        return f"scratchpad://{RECEIVED_DIRNAME}/{quote(name, safe=_URL_SAFE)}"
+    return f"scratchpad://{RECEIVED_DIRNAME}/{name}"
 
 
 # ---------------------------------------------------------------------------
@@ -167,27 +244,29 @@ def validate_name(name: object) -> str:
     if "\x00" in name:
         raise _refuse("bad_name", "a file name cannot contain a NUL character")
     if "/" in name or "\\" in name:
+        # What a person can type next: the part after the last separator, when there is
+        # one worth naming (``a/b`` -> ``b``; ``a/`` and ``x/..`` have none).
+        last = _SEPARATORS.split(name)[-1]
+        example = f" such as {_quoted(last)}" if last and not last.startswith(".") else ""
         raise _refuse(
             "bad_name",
-            f"{files._printable(name)!r} is not a file name: a pushed file is named by "
-            "its basename only (no '/' or '\\'); it is filed under received/ in the session",
+            f"{_quoted(name)} has a folder in it. Give --name a plain file name{example}; "
+            f"pushed files are always filed under {RECEIVED_DIRNAME}/",
         )
     if name in (".", "..") or name.startswith("."):
         raise _refuse(
             "bad_name",
-            f"{files._printable(name)!r} starts with '.', and a session's scratchpad does not "
+            f"{_quoted(name)} starts with '.', and a session's scratchpad does not "
             "list or read dotfiles; pass --name to give it another name",
         )
     if name != name.strip() or name.endswith("."):
-        raise _refuse(
-            "bad_name", f"{files._printable(name)!r} starts or ends with a space or a dot"
-        )
+        raise _refuse("bad_name", f"{_quoted(name)} starts or ends with a space or a dot")
     if any(
         unicodedata.category(char) in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp") for char in name
     ):
         raise _refuse(
             "bad_name",
-            f"{files._printable(name)!r} contains a control or invisible character",
+            f"{_quoted(name)} contains a control or invisible character",
         )
     if len(name.encode("utf-8", "surrogatepass")) > NAME_MAX_BYTES:
         raise _refuse(
@@ -204,6 +283,32 @@ def _candidate(name: str, index: int) -> str:
     suffix = "".join(path.suffixes[-1:])
     stem = name[: len(name) - len(suffix)] if suffix else name
     return f"{stem} ({index}){suffix}"
+
+
+def collision_note(requested: str, landed: str) -> str:
+    """The sentence for a file filed under another name than the one pushed.
+
+    ``_candidate`` spells a collision ``stem (N).ext``, so the landed name's N says how
+    many names were already taken: ``report.txt`` alone for N=1, ``report.txt`` and
+    ``report (1).txt`` for N=2. A flat "kept both" was wrong from the second collision on.
+    """
+    taken = next(
+        (
+            index
+            for index in range(1, COLLISION_LIMIT + 1)
+            if _candidate(requested, index) == landed
+        ),
+        None,
+    )
+    if taken == 1:
+        reason = f"{requested} was already there"
+    elif taken == 2:
+        reason = f"{requested} and {_candidate(requested, 1)} were already there"
+    elif taken:
+        reason = f"{requested} and {taken - 1} numbered copies of it were already there"
+    else:
+        reason = f"a file named {requested} was already there"
+    return f"saved as '{landed}' because {reason}; nothing was replaced"
 
 
 # ---------------------------------------------------------------------------
@@ -256,7 +361,7 @@ class _PutService:
             raise _refuse("bad_request", "a file push carries no nested frame")
         session_id = str(frame.get("session_id") or "")
         if not session_id:
-            raise _refuse("bad_request", "a file push names the session it writes into")
+            raise _refuse("bad_request", "a push needs the id of the session to write into")
         if os.name == "nt":
             raise _refuse(
                 "unsupported_platform",
@@ -314,7 +419,12 @@ class _PutService:
         Suffix refusals (``.zip`` and the other archive/build shapes), the per-write
         ceiling and the pad's total budget are one definition in ``scratchpad``; a push
         is another write into that pad, so it obeys the same one. Returns the soft
-        "pad is N% full" warning, if any.
+        "pad is N% full" note, if any.
+
+        The pad's own sentences are written for an AGENT that wrote the file itself (they
+        send it to a git worktree or ``mktemp``), which is advice a person pushing a file
+        cannot use, so the POLICY is the pad's and the WORDS are this module's:
+        :meth:`_pad_refusal` re-derives which rule fired and says it once, plainly.
         """
         from local_operator.scratchpad import (
             ScratchpadContentError,
@@ -323,12 +433,71 @@ class _PutService:
 
         url = f"scratchpad://{RECEIVED_DIRNAME}/{quote(name, safe=' ()')}"
         try:
-            return check_scratchpad_write(pad / RECEIVED_DIRNAME / name, pad, url, size)
-        except ScratchpadContentError as error:
-            raise _refuse(
-                "pad_refused",
-                f"{self._owner()} would not file it in that session's " f"scratchpad: {error}",
-            ) from None
+            warning = check_scratchpad_write(pad / RECEIVED_DIRNAME / name, pad, url, size)
+        except ScratchpadContentError:
+            raise _refuse("pad_refused", self._pad_refusal(pad, name, size)) from None
+        return self._pad_note(warning) if warning else None
+
+    @staticmethod
+    def _pad_note(warning: str) -> str:
+        """The pad's "75% full" advisory for a person: the figure, none of the agent advice.
+
+        The pad's line tells an agent to delete its biggest file or use a worktree. The
+        person who pushed cannot remove anything from that pad, so they get the fact
+        only. The percentage is read from the pad's own sentence so the two cannot
+        disagree; a sentence this build cannot read still yields a plain note.
+        """
+        found = re.search(r"(\d{1,3})% full", warning)
+        if found:
+            return f"note: that session's scratchpad is now {found.group(1)}% full"
+        return "note: that session's scratchpad is getting full"
+
+    def _pad_refusal(self, pad: Path, name: str, size: int) -> str:
+        """One plain sentence for the rule that turned a push away.
+
+        The asker puts ``<device> refused:`` in front of this, so it never repeats the
+        device name. The rules are tried in the order the pad tries them (suffix, size,
+        entry count, total) from the same inputs, so the sentence names the rule that
+        actually fired; anything this build cannot place gets a generic plain sentence,
+        never the pad's agent-facing text.
+        """
+        from local_operator import scratchpad
+
+        suffix = scratchpad._refused_suffix(name)  # noqa: SLF001 — the pad's one suffix rule
+        if suffix is not None:
+            return (
+                f"a session's scratchpad does not take {suffix} files (archives, programs and "
+                "model files are turned away). If it is an archive, unpack it and push the "
+                "files inside, one at a time"
+            )
+        if size > pad_ceiling_bytes():
+            return _too_big("the file", size)
+        budget = scratchpad.scratchpad_budget_bytes()
+        held, _over, truncated = scratchpad.scratchpad_footprint(pad, budget)
+        remedy = "Ask the session to delete files it no longer needs, then push again"
+        if truncated:
+            entries = scratchpad.SCRATCHPAD_BUDGET_SCAN_ENTRIES
+            return (
+                f"that session's scratchpad already holds more than {entries:,} files, so "
+                f"nothing was saved. {remedy}"
+            )
+        if size > budget:
+            # Not "too full": the file alone is bigger than the whole pad may ever hold
+            # (the configurable cap can sit below the per-write ceiling), so deleting
+            # files would not help; only a smaller file will.
+            return (
+                f"the file is {size_text(size)}, more than a session's scratchpad can hold in "
+                f"total ({size_text(budget)}). Make it smaller or split it, then push again"
+            )
+        if held + size > budget:
+            # ``held`` is a lower bound once the walk crossed the budget; say no more than
+            # the budget itself in that case.
+            return (
+                "that session's scratchpad is too full to take this file "
+                f"({size_text(min(held, budget))} of {size_text(budget)} used), so nothing "
+                f"was saved. {remedy}"
+            )
+        return "that session's scratchpad would not take this file, so nothing was saved"
 
     def _probe_received(self, scope: sync.WriteScope, pad: Path) -> None:
         """Refuse a ``received`` that is a link or a file, BEFORE any byte is staged.
@@ -361,6 +530,61 @@ class _PutService:
                     f"{RECEIVED_DIRNAME}/ in that session's scratchpad is not a plain folder "
                     f"on {self._owner()}, so nothing was saved",
                 ) from None
+
+    def _sweep_stale_stages(
+        self, scope: sync.WriteScope, pad: Path, *, now: float | None = None
+    ) -> None:
+        """Remove hidden landing stages a CRASH left in this session's ``received/``.
+
+        ``_land`` stages ``received/.<token>.<pid>.<rand>.put`` and removes it in a
+        ``finally``; SIGKILL or power loss between the two leaves it. Nothing else would
+        ever sweep it, and it travels with the session (the pad is in the copy set) and
+        counts against the pad's budget, up to one file's worth per crash.
+
+        THE SMALLEST SWEEP THAT IS SAFE, and its invariants: it runs at ``begin`` for the
+        one session being pushed into (no walk of every session); it opens ``received/``
+        through the contained no-follow primitive (a link or file there is skipped); it
+        acts only on a REGULAR file whose name is exactly the stage shape (never a
+        directory, a link, or any other dotfile, which the session's own agent may have
+        written); it unlinks through ``sync.unlink_at`` (contained and no-follow, the same
+        primitive ``_unlink_stage`` uses, so a directory swapped in meanwhile is refused
+        rather than removed); and only a file untouched for ``files.PART_MAX_AGE_S`` (the
+        age every other staged leftover here uses) goes, because a LIVE landing is
+        rewritten for seconds and is never that old. Best effort: any error leaves the
+        file for the next begin.
+        """
+        try:
+            directory = sync.open_directory(
+                scope, Path(RECEIVED_DIRNAME), RECEIVED_DIRNAME, create=False
+            )
+        except sync.SyncRefused:
+            return  # no received/ yet, or one that is not a plain folder (the probe says so)
+        cutoff = (time.time() if now is None else now) - files.PART_MAX_AGE_S
+        stale: list[str] = []
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if not _LANDING_STAGE.fullmatch(entry.name):
+                        continue
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff:
+                        stale.append(entry.name)
+        except OSError:
+            return
+        finally:
+            os.close(directory)
+        removed = 0
+        for name in stale:
+            try:
+                sync.unlink_at(pad / RECEIVED_DIRNAME, name, scope)
+                removed += 1
+            except (OSError, sync.SyncRefused):
+                continue
+        if removed:
+            logger.info("file push: removed %d stale landing stage(s) from a session pad", removed)
 
     # -- staging ------------------------------------------------------------
 
@@ -457,19 +681,19 @@ class _PutService:
         sha = str(frame.get("sha256") or "")
         if not files._SHA256.fullmatch(sha):  # noqa: SLF001 — the family's one digest shape
             raise _refuse("bad_request", "a file push announces the whole file's sha256 first")
+        announced = frame.get("bytes")
+        if isinstance(announced, bool):
+            # ``int(True)`` is 1: a boolean would open a one-byte transfer that can never
+            # commit and hold a cap slot until the idle reap.
+            raise _refuse("bad_request", "a file push announces the file's size in bytes")
         try:
-            size = int(frame.get("bytes") or 0)
+            size = int(announced or 0)
         except (TypeError, ValueError):
             size = 0
         if size <= 0:
             raise _refuse("empty_file", "there is nothing to push: the file is empty")
         if size > files.FILE_MAX_BYTES:
-            raise _refuse(
-                "too_large",
-                f"the file is {files.human_bytes(size)}; one push carries at most "
-                f"{files.human_bytes(files.FILE_MAX_BYTES)}. Split or compress it, then push "
-                "the parts",
-            )
+            raise _refuse("too_large", _too_big("the file", size))
         mime = files._filed_mime(str(frame.get("mime") or ""))  # noqa: SLF001
         restart = frame.get("restart") is True
         # EVERYTHING THAT CAN REFUSE RUNS BEFORE ANYTHING IS CREATED: a refused begin
@@ -477,6 +701,8 @@ class _PutService:
         # refused suffix and an over-budget file all leave staging empty).
         _directory, pad = self._session_pad(session_id)
         scope = self._pad_scope(pad)
+        # BEFORE the pad's budget is judged: a stage a crash left behind counts against it.
+        self._sweep_stale_stages(scope, pad)
         warning = self._check_pad(pad, name, size)
         self._probe_received(scope, pad)
         staging = self._staging_scope()
@@ -689,6 +915,18 @@ class _PutService:
             landed = self._link_no_replace(scope, received, staged.name, transfer.name)
         finally:
             self._unlink_stage(scope, received, staged.name)
+        # WHO PUT WHAT IN THIS PAD: the pushing device, the name it landed under, a digest
+        # prefix, the size and the session. The owner cannot otherwise answer "where did
+        # this file come from". Ids and names only: no path, and no content. (The audit
+        # vocabulary is closed, so this is a log line, not an audit row.)
+        logger.info(
+            "file push: device %s filed %s in session %s (%d bytes, %s)",
+            transfer.peer[1],
+            files._printable(landed),  # noqa: SLF001
+            transfer.session_id,
+            transfer.size,
+            transfer.sha256[:19],
+        )
         receipt: dict[str, Any] = {
             "name": landed,
             "scratchpad": f"scratchpad://{RECEIVED_DIRNAME}/{quote(landed, safe=_URL_SAFE)}",
@@ -760,7 +998,7 @@ class _PutService:
             os.close(parent)
         raise _refuse(
             "name_taken",
-            f"{COLLISION_LIMIT} files named like {files._printable(name)!r} are already in "
+            f"{COLLISION_LIMIT} files named like {_quoted(name)} are already in "
             "that session's received/ folder; pass --name to use another name",
         )
 
@@ -859,6 +1097,12 @@ def stage_source(source: str, *, name: str | None = None, root: Path | None = No
         # a swap to a link between the check and the open is refused rather than followed.
         fd = os.open(resolved, os.O_RDONLY | _O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | _O_BINARY)
     except OSError as error:
+        if error.errno == errno.ENOENT:
+            # A link whose target is gone: ``lexists`` saw the link, the open found nothing.
+            # To the person it is a missing path, not a failed open.
+            raise _refuse(
+                "source_missing", f"{shown} does not exist (it is a link to a file that is gone)"
+            ) from None
         raise _refuse(
             "source_unreadable", f"{shown} could not be opened ({error.strerror or error})"
         ) from None
@@ -869,8 +1113,8 @@ def stage_source(source: str, *, name: str | None = None, root: Path | None = No
         if not stat.S_ISREG(info.st_mode):
             raise _refuse(
                 "not_a_file",
-                f"{shown} is not a plain file (a folder, pipe or device); push one file at a "
-                "time, and zip a folder first",
+                f"{shown} is a folder or a special file, not a plain file; push the files "
+                "inside it one at a time",
             )
         if info.st_nlink > 1:
             raise _refuse(
@@ -880,13 +1124,14 @@ def stage_source(source: str, *, name: str | None = None, root: Path | None = No
             )
         if info.st_size == 0:
             raise _refuse("empty_file", f"{shown} is empty; there is nothing to push")
-        if info.st_size > files.FILE_MAX_BYTES:
-            raise _refuse(
-                "too_large",
-                f"{shown} is {files.human_bytes(info.st_size)}; one push carries at most "
-                f"{files.human_bytes(files.FILE_MAX_BYTES)}. Split or compress it, then push "
-                "the parts",
-            )
+        # AN ADVISORY CHECK, BEFORE the clone, the hash and the dial: the size the pad
+        # will take (its per-write ceiling) is the real limit, so a file over it is
+        # refused here in plain words rather than after the whole transfer machinery has
+        # run. The RECEIVER stays the authority (it applies the same pad policy at begin
+        # and commit); this only saves the person the wait and tells them the number.
+        # ``FILE_MAX_BYTES`` is the transport's internal bound and takes the same sentence.
+        if info.st_size > min(pad_ceiling_bytes(), files.FILE_MAX_BYTES):
+            raise _refuse("too_large", _too_big(shown, info.st_size))
         # Named as the person typed it (a link called latest.png keeps that name), not as
         # whatever it resolves to.
         chosen = validate_name(name if name else Path(expanded).name)
@@ -912,8 +1157,9 @@ def stage_source(source: str, *, name: str | None = None, root: Path | None = No
                 if copied > files.FILE_MAX_BYTES:
                     raise _refuse(
                         "too_large",
-                        f"{shown} grew past {files.human_bytes(files.FILE_MAX_BYTES)} while it "
-                        "was being copied; one push carries at most that much",
+                        f"{shown} kept growing while it was being copied, past what one push "
+                        "can carry; wait until it stops changing, or make it smaller, then "
+                        "push again",
                     )
                 out.write(block)
             out.flush()
@@ -984,11 +1230,14 @@ def push_file(
     """
     root = Path(server.root)
     try:
-        if not session_id:
-            raise _refuse("bad_request", "a file push names the session it writes into")
         name = validate_name(name)
         device_id = server._resolve_peer(peer)  # noqa: SLF001 — the family's one name resolver
         label = files._printable(server._peer_label(peer))  # noqa: SLF001
+        if not session_id:
+            raise _refuse(
+                "bad_request",
+                f"name the session to push into (see `lop network sessions --peer {label}`)",
+            )
         fd, size = _open_clone(root, clone)
     except BaseException:
         discard_clone(clone, root=root)
@@ -1039,9 +1288,9 @@ def push_file(
                     continue
                 raise _refuse(
                     "integrity_failed",
-                    f"the bytes {label} received did not match the digest sent ({sha}); "
-                    "nothing was saved there. Push again; if it repeats, the file is "
-                    "changing or the link is damaging data",
+                    f"the copy {label} received did not match the file you sent, so nothing "
+                    "was saved there. Push again; if it keeps happening, the file may be "
+                    "changing while it is sent, or the connection is damaging data",
                 ) from None
             resumed = receipt.pop("resumed_bytes")
             break
