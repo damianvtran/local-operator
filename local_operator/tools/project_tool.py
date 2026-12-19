@@ -559,7 +559,53 @@ def _page_note(registry: ProjectRegistry) -> str:
     )
 
 
-async def _op_list(context: ToolContext | None, tool_call_id: str) -> ToolResult:
+#: Canonical status ordering for unfiltered ``op='list'``: live workstreams
+#: first so active work is never buried under historical done/archived rows.
+_LIST_STATUS_RANK: dict[str, int] = {
+    "planning": 0,
+    "active": 1,
+    "qa": 2,
+    "validation": 3,
+    "paused": 4,
+    "done": 5,
+    "archived": 6,
+}
+
+
+def _list_sort_key(project: Project) -> tuple[int, str]:
+    return (_LIST_STATUS_RANK.get(project.status, 7), project.name.casefold())
+
+
+def _list_counts_header(projects: list[Project]) -> str:
+    """Compact status-count summary line for unfiltered ``op='list'``."""
+    by_status: dict[str, int] = {}
+    for project in projects:
+        by_status[project.status] = by_status.get(project.status, 0) + 1
+    live_parts = [
+        f"{by_status[s]} {s}"
+        for s in ("planning", "active", "qa", "validation")
+        if by_status.get(s, 0)
+    ]
+    live_total = sum(by_status.get(s, 0) for s in PROJECT_LIVE_STATUSES)
+    live_clause = f"{live_total} live ({', '.join(live_parts)})" if live_parts else "0 live"
+    parts = [live_clause]
+    for status in ("paused", "done", "archived"):
+        count = by_status.get(status, 0)
+        if count:
+            parts.append(f"{count} {status}")
+    known = set(_LIST_STATUS_RANK)
+    for status, count in sorted(by_status.items()):
+        if status not in known and count:
+            parts.append(f"{count} {status}")
+    return (
+        f"projects ({len(projects)} total: {' · '.join(parts)} — "
+        "pass status='<status>' to filter; call overview() for cross-session status):"
+    )
+
+
+async def _op_list(
+    context: ToolContext | None, tool_call_id: str, params: ProjectParams
+) -> ToolResult:
     registry = _registry(context)
     if registry is None:
         return _error(tool_call_id, "project", "no project registry attached to this session.")
@@ -575,13 +621,44 @@ async def _op_list(context: ToolContext | None, tool_call_id: str) -> ToolResult
             "guide://projects first."
         )
         return _text(tool_call_id, "project", body)
-    # Identifier fields: every project's key and display title are marked
-    # inside the row renderer, so redaction leaves them readable.
-    body = "projects:\n" + "\n".join(
-        _row(project, window=stale_after_s(registry.config_dir), context=context)
-        for project in projects
-    )
+
+    window = stale_after_s(registry.config_dir)
     note = _page_note(registry)
+
+    if params.status is not None:
+        matched = sorted(
+            (project for project in projects if project.status == params.status),
+            key=lambda project: project.name.casefold(),
+        )
+        if not matched:
+            other_counts: dict[str, int] = {}
+            for project in projects:
+                other_counts[project.status] = other_counts.get(project.status, 0) + 1
+            summary = " · ".join(
+                f"{other_counts[s]} {s}"
+                for s in sorted(other_counts, key=lambda st: (_LIST_STATUS_RANK.get(st, 7), st))
+            )
+            body = f"no projects with status='{params.status}' ({len(projects)} total: {summary})."
+            if note:
+                body += f"\n\n{note}"
+            return _text(tool_call_id, "project", body)
+        header = f"projects [status={params.status}] ({len(matched)} of {len(projects)}):"
+        body = (
+            header
+            + "\n"
+            + "\n".join(_row(project, window=window, context=context) for project in matched)
+        )
+    else:
+        ordered = sorted(projects, key=_list_sort_key)
+        header = _list_counts_header(projects)
+        # Identifier fields: every project's key and display title are marked
+        # inside the row renderer, so redaction leaves them readable.
+        body = (
+            header
+            + "\n"
+            + "\n".join(_row(project, window=window, context=context) for project in ordered)
+        )
+
     if note:
         # Before the hint: the reader must learn the set is partial while
         # reading the rows, not after the sentence that ends the receipt.
@@ -1173,7 +1250,7 @@ async def execute_project(
             "does not exist.",
         )
     if params.op == "list":
-        return await _op_list(context, tool_call_id)
+        return await _op_list(context, tool_call_id, params)
     if params.op == "show":
         tail = HISTORY_DEFAULT_TAIL if params.history is None else params.history
         return await _op_show(context, tool_call_id, str(params.name), history_tail=tail)

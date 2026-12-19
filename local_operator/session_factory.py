@@ -3354,6 +3354,7 @@ _TOOL_ROSTER_NAMES: tuple[str, ...] = (
     "modify_music",
     "music_status",
     "upload_music_reference",
+    "overview",
 )
 
 #: One tool row's description bound — the same scannable-row precedent the
@@ -4043,6 +4044,71 @@ def _ambiguous_vocab_fires(query: str) -> bool:
         if _AMBIGUOUS_ANCHOR.search(window):
             return True
     return False
+
+
+_OVERVIEW_INTENT = re.compile(
+    r"(?i)(?:"
+    r"\blay\s+of\s+the\s+land\b"
+    r"|\bstate\s+of\s+(?:things|play|the\s+world|our\s+work|all\s+work)\b"
+    r"|\bcatch\s+(?:me|us)\s+up\b"
+    r"|\bwhere\s+do\s+(?:things|we)\s+stand\b"
+    r"|\b(?:status|summary|overview|roll-?up|rundown|briefing|digest|snapshot)\b"
+    r"(?:\s+(?:update|report|check))?\s+(?:"
+    r"(?:of|on|across)\s+(?:everything\b"
+    r"|all(?:\s+of)?(?:\s+(?:my|our|the|active|live|open|in[- ]flight))?"
+    r"(?:\s+(?:work|projects?|sessions?|tasks?|things?|streams?|prs?|mrs?|items?))?\b"
+    r"|(?:my|our|the)?\s*(?:work|things|in[- ]flight(?:\s+work)?|"
+    r"active\s+(?:work|projects?|sessions?)|projects?\s+and\s+sessions?|"
+    r"sessions?\s+and\s+projects?)\b)"
+    r"|across\s+(?:sessions?|projects?|workstreams?)\b)"
+    r"|\b(?:everything|all\s+(?:my|our|the)?\s*(?:work|projects?|sessions?|tasks?|things?))"
+    r"\s+(?:status|summary|overview|roll-?up)\b"
+    r"|\b(?:full|complete|high[- ]level|cross[- ]session)\s+(?:status\s+)?"
+    r"(?:overview|roll-?up|rundown|summary)\b"
+    r"|\b(?:what(?:'s|\s+is|\s+are)|anything(?:\s+that(?:'s|\s+is))?)\s+"
+    r"(?:currently\s+)?(?:going\s+on|in[- ]flight|blocked|stalled|stuck|pending)\b"
+    r"(?!\s+(?:in|on|at|with)\s+(?:"
+    r"(?:this|that|the)\s+(?:file|line|function|method|class|test|branch|commit|"
+    r"diff|pr|mr|pull\s+request|merge\s+request|request|response|service|pod|"
+    r"container|bug|issue|queue)\b"
+    r"|(?:pr\s*#?\d+|mr\s*!?\d+|(?:bug|issue)\s*#\d+)\b))"
+    r"|\b(?:what(?:'s|\s+is)?|anything(?:\s+that)?|is\s+anything)\s+"
+    r"(?:needs?\s+(?:me|us|my\s+attention|our\s+attention|attention)"
+    r"|waiting\s+on\s+(?:me|us|my\s+(?:input|reply|approval|attention)))\b"
+    r"|\b(?:are\s+(?:all|the|my|our)(?:\s+of)?\s+(?:the\s+)?"
+    r"(?:things|projects?|tasks?|sessions?|items?|prs?|mrs?|work)\s+"
+    r"(?:done|shipped|finished|merged|closed|sent\s+out)"
+    r"|(?:did|is)\s+everything\s+(?:get\s+)?"
+    r"(?:done|shipped|finished|merged|settled|clear|sent\s+out))\b"
+    r")"
+)
+
+_OVERVIEW_RULE = (
+    "Cross-session status survey: call overview() first to inspect asks, live "
+    "projects, running/stalled/wake sessions, todos, and cached PRs; verify "
+    "cached PRs live before claiming shipped."
+)
+
+
+def _overview_recommendation(query: str, hooks: _KnowledgeHooks) -> _ClassificationCandidate | None:
+    """Deterministic ``tool://overview`` trigger for cross-session status queries.
+
+    Zero always-on prompt cost: fires only when the user asks for a whole-work
+    status survey ("lay of the land", "what needs my attention", "status of
+    everything", "catch me up", etc.) and this session actually holds the
+    deferred ``overview`` tool. Compound phrasing keeps technical status terms
+    ("git status", "HTTP status", "status bar", "check PR #123 status") quiet.
+    """
+    if hooks.tool_names is not None and "overview" not in hooks.tool_names:
+        return None
+    if _OVERVIEW_INTENT.search(query[:2048]) is None:
+        return None
+    return _ClassificationCandidate(
+        "tool",
+        "overview",
+        _OVERVIEW_RULE,
+        "tool://overview",
+    )
 
 
 def _code_requests_recommendation(
@@ -5084,6 +5150,17 @@ async def _select_knowledge_block(
         answers.append(_DeterministicRecommendation(resources=(deterministic_memory,)))
     if deterministic_code_requests is not None:
         answers.append(_DeterministicRecommendation(resources=(deterministic_code_requests,)))
+    deterministic_overview = (
+        _overview_recommendation(active_routing_query, hooks)
+        if active_routing_query and peer_query is None
+        else None
+    )
+    if deterministic_overview is not None:
+        answers.append(
+            _DeterministicRecommendation(
+                resources=(deterministic_overview,), inline_description=True
+            )
+        )
     deterministic_org_hub = (
         _org_hub_recommendation(active_routing_query, hooks) if active_routing_query else None
     )

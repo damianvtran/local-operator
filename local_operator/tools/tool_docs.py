@@ -1124,7 +1124,11 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "close and its dated key results + evidence land in one call.\n"
             "- ``attach``: local file paths (screenshots/evidence) stored on "
             "the history entry the NEW progress line appends; <= 10 files, "
-            "<= 5 MB each."
+            "<= 5 MB each.\n"
+            "- ``op='list'`` honors ``status`` as an exact status filter; when "
+            "unfiltered it sorts live statuses first (planning, active, qa, "
+            "validation, then paused, done, archived) and prints a compact "
+            "status counts header."
         ),
     ),
     # -- task ---------------------------------------------------------------
@@ -1746,6 +1750,47 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "applies except user blocklist (`Settings -> Computer` / `lop computer blocklist`) "
             "and hard deny-list (SecurityAgent, LocalAuthentication, Keychain, System Settings, "
             "Passwords, password managers, TCC/UAC/polkit, secure fields). `app_ids` only narrows."
+        ),
+    ),
+    # -- overview -----------------------------------------------------------
+    # Deferred cross-session local status aggregator. Reference vocabulary
+    # lives here so the always-on tool surface pays zero schema tokens.
+    "overview": ToolDocNotes(
+        notes=(
+            "Focus modes:\n"
+            "- ``all`` (default): compact single-call survey sized under 8 KiB "
+            "(Needs you now, In-flight projects, Sessions & recent requests, "
+            "Automation, Next drill-downs).\n"
+            "- ``needs``: full list of open asks, pending approvals/gates, "
+            "wedged/errored-stalled runs and unread actionable notices.\n"
+            "- ``projects``: live projects (or filtered by ``status`` / "
+            "``include_paused=true``) with drift flags.\n"
+            "- ``sessions``: live, stalled/drift and recently ended sessions "
+            "within ``since_hours``.\n"
+            "- ``asks``: open asks with question excerpts, ages and deadlines.\n"
+            "- ``automation``: visible wakes (excluding internal timers) and "
+            "monitors with health counts.\n"
+            "- ``code_requests``: cached PRs/MRs across sessions.\n"
+            "- ``session='<id>'``: single-session verification card (cannot be "
+            "combined with non-default focus, status, or include_paused).\n"
+            "\n"
+            "Session dispositions (ordered): ``needs_attention`` (open ask, "
+            "pending gate, or wedged), ``running``, ``errored_stalled`` (failed "
+            "with no armed wake/monitor), ``waiting_wake`` (armed wake and/or "
+            "monitor), ``wake_dormant``, ``stalled_idle`` (cold with open/blocked "
+            "todos), ``drift`` (cold with 0 open todos on a live project), "
+            "``idle_live``, ``idle_clean``.\n"
+            "\n"
+            "Project flags: wake-armed projects are NEVER flagged ``STALE``. "
+            "``STALE`` = stale progress with 0 live and 0 wake-armed sessions; "
+            "``CLOSE?`` = all milestones complete or all working sessions cold "
+            "with 0 open/blocked todos.\n"
+            "\n"
+            "Scope & claim check: strictly local, read-only, cache-only. Remote "
+            "mesh peers require ``sessions(op='list', scope='remote')``; Team "
+            "Bridge, Slack and email are not scanned. PR/MR states are cached — "
+            "verify live with ``code_requests(op='show', ref=...)`` before "
+            "claiming merged, shipped or sent."
         ),
     ),
 }

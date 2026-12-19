@@ -1155,3 +1155,64 @@ async def test_todo_done_appends_linked_project_hint_only_when_work_linked(
         assert res_linked.details == {"op": "done", "resolved": ["finish m2"]}
     finally:
         builtin.TODO_STORE.pop(sid, None)
+
+
+@pytest.mark.asyncio
+async def test_list_sorts_live_statuses_first_and_prints_counts_header(
+    context: ToolContext,
+) -> None:
+    """Unfiltered op='list' groups live statuses ahead of paused/done/archived."""
+    await call(context, op="create", name="z-archived", status="archived")
+    await call(context, op="create", name="a-done", status="done")
+    await call(context, op="create", name="b-paused", status="paused")
+    await call(context, op="create", name="d-validation", status="validation")
+    await call(context, op="create", name="c-qa", status="qa")
+    await call(context, op="create", name="m-active", status="active")
+    await call(context, op="create", name="e-active", status="active")
+    await call(context, op="create", name="p-planning", status="planning")
+
+    body = await call(context, op="list")
+    first_line = body.splitlines()[0]
+    assert "8 total:" in first_line
+    assert "5 live (1 planning, 2 active, 1 qa, 1 validation)" in first_line
+    assert "1 paused" in first_line
+    assert "1 done" in first_line
+    assert "1 archived" in first_line
+    assert "status='<status>'" in first_line
+    assert "overview()" in first_line
+
+    # Order check: planning -> active (alpha) -> qa -> validation -> paused -> done -> archived
+    rows = [line for line in body.splitlines() if line.startswith("- ")]
+    names = [line.split(" [", 1)[0].removeprefix("- ") for line in rows]
+    assert names == [
+        "p-planning",
+        "e-active",
+        "m-active",
+        "c-qa",
+        "d-validation",
+        "b-paused",
+        "a-done",
+        "z-archived",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_list_honors_status_filter_and_reports_empty_match_counts(
+    context: ToolContext,
+) -> None:
+    await call(context, op="create", name="alpha", status="active")
+    await call(context, op="create", name="beta", status="qa")
+    await call(context, op="create", name="gamma", status="done")
+
+    only_active = await call(context, op="list", status="active")
+    assert "projects [status=active] (1 of 3):" in only_active
+    assert "- alpha [active]" in only_active
+    assert "beta" not in only_active
+    assert "gamma" not in only_active
+
+    empty_match = await call(context, op="list", status="paused")
+    assert "no projects with status='paused'" in empty_match
+    assert "3 total:" in empty_match
+    assert "1 active" in empty_match
+    assert "1 qa" in empty_match
+    assert "1 done" in empty_match

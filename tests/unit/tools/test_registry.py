@@ -388,6 +388,7 @@ def test_the_newest_appends_stay_last_in_both_tables() -> None:
         "plugins",
         "upload_music_reference",
         "computer",
+        "overview",
     ]
     assert list(TOOL_BUILDERS)[-len(tail) :] == tail
     assert DEFAULT_TOOL_NAMES[-len(tail) :] == tail

@@ -675,6 +675,7 @@ async def test_the_tool_roster_follows_the_sessions_final_inventory(
             # the classification block may advertise them once the inventory holds them.
             "code_requests",
             "secret",
+            "overview",
         ]
         cached = session_factory._classification_roster(hooks)
         assert [row.name for row in cached if row.kind == "tool"] == [
@@ -686,6 +687,7 @@ async def test_the_tool_roster_follows_the_sessions_final_inventory(
             "jobs",
             "code_requests",
             "secret",
+            "overview",
         ]
         # A later inventory write rebuilds both the roster and its cache: the
         # cache key carries the tool term, so the change is visible on the
