@@ -370,6 +370,23 @@ def _cursor_intent_header(
     return base64.b64encode(intent.encode("utf-8")).decode("ascii")
 
 
+def _serialize_action_for_host(action: ComputerAction) -> dict[str, Any]:
+    """Serialize a ``ComputerAction`` for ``/act`` and ``/batch`` wire delivery.
+
+    The Swift macOS companion validates every incoming action with strict
+    ``checkAllowedKeys`` allowlists and rejects unknown fields with
+    ``400 invalid_params``. Omitting default ``KeyAction.simultaneous=True``
+    and ``DragAction.cancel=False`` preserves wire compatibility with strict
+    hosts while keeping explicit non-default overrides intact.
+    """
+    payload = action.model_dump(mode="json", exclude_none=True)
+    if isinstance(action, KeyAction) and payload.get("simultaneous") is True:
+        payload.pop("simultaneous", None)
+    if isinstance(action, DragAction) and payload.get("cancel") is False:
+        payload.pop("cancel", None)
+    return payload
+
+
 class ComputerHostClient:
     """Authenticated ``proto: 1`` loopback HTTP/1.1 client for agent tool calls."""
 
@@ -1111,7 +1128,7 @@ class ComputerHostClient:
     ) -> Receipt:
         self._validate_actions_for_host([action])
         params: dict[str, Any] = {
-            "action": action.model_dump(mode="json", exclude_none=True),
+            "action": _serialize_action_for_host(action),
             "settle": settle,
         }
         if target is not None:
@@ -1150,7 +1167,7 @@ class ComputerHostClient:
     ) -> dict[str, Any]:
         self._validate_actions_for_host(actions)
         params: dict[str, Any] = {
-            "actions": [a.model_dump(mode="json", exclude_none=True) for a in actions],
+            "actions": [_serialize_action_for_host(a) for a in actions],
             "settle": settle,
         }
         if target is not None:

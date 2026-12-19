@@ -13,19 +13,30 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from local_operator.computer_use.backend import (
+    ComputerHostClient,
+    _serialize_action_for_host,
+)
 from local_operator.computer_use.protocol import (
     PROTO_VERSION,
     App,
+    AxAction,
     BatchResult,
     ClickAction,
+    ComputerAction,
     CoordinateSpace,
+    DoubleClickAction,
+    DragAction,
     ErrorCode,
     FrameGeometry,
     HostStatusResult,
+    KeyAction,
     LeaseInfo,
     Observation,
     ObserveParams,
     OcrBlock,
+    PasteTextAction,
+    Point,
     Receipt,
     RecordStartResult,
     RecordStatusResult,
@@ -33,8 +44,12 @@ from local_operator.computer_use.protocol import (
     Rect,
     RpcErrorResponse,
     RpcSuccessResponse,
+    ScrollAction,
     StreamFrameItem,
     StreamTelemetry,
+    TypeAction,
+    WaitAction,
+    WaitUntilAction,
     Window,
     parse_response_bytes,
     validate_action_for_observation,
@@ -595,3 +610,170 @@ def test_wire_models_keep_extra_forbid_strictness() -> None:
                 "normalized_bounds": {"x": 0, "y": 0, "width": 0.1, "height": 0.1},
             }
         )
+
+
+#: Exact ``checkAllowedKeys`` allowlists from Swift ``ComputerCore/Protocol.swift``.
+_SWIFT_ACTION_ALLOWED_KEYS: dict[str, frozenset[str]] = {
+    "click": frozenset({"kind", "observation_id", "frame_id", "x", "y", "button", "modifiers"}),
+    "double_click": frozenset(
+        {"kind", "observation_id", "frame_id", "x", "y", "button", "modifiers"}
+    ),
+    "drag": frozenset(
+        {
+            "kind",
+            "observation_id",
+            "frame_id",
+            "start_x",
+            "start_y",
+            "end_x",
+            "end_y",
+            "button",
+            "duration_ms",
+            "modifiers",
+            "waypoints",
+        }
+    ),
+    "scroll": frozenset(
+        {"kind", "observation_id", "frame_id", "x", "y", "delta_x", "delta_y", "modifiers"}
+    ),
+    "type": frozenset({"kind", "observation_id", "text"}),
+    "key": frozenset({"kind", "observation_id", "keys", "phase"}),
+    "paste_text": frozenset({"kind", "observation_id", "text", "keys", "clipboard_policy"}),
+    "wait": frozenset({"kind", "observation_id", "duration_ms"}),
+    "ax_action": frozenset({"kind", "observation_id", "ref", "ax_op", "value"}),
+    "wait_until": frozenset(
+        {"kind", "observation_id", "until", "match", "timeout_ms", "region", "threshold"}
+    ),
+}
+
+
+def test_serialize_action_for_host_matches_swift_check_allowed_keys() -> None:
+    """All 10 default actions emit only Swift-allowed keys; non-default overrides stay intact."""
+    default_actions: list[ComputerAction] = [
+        ClickAction(observation_id="obs-1", frame_id="frm-1", x=10, y=20),
+        DoubleClickAction(observation_id="obs-1", frame_id="frm-1", x=10, y=20),
+        DragAction(
+            observation_id="obs-1",
+            frame_id="frm-1",
+            start_x=10,
+            start_y=20,
+            end_x=100,
+            end_y=120,
+        ),
+        ScrollAction(observation_id="obs-1", frame_id="frm-1", x=10, y=20, delta_y=-120),
+        TypeAction(observation_id="obs-1", text="hello"),
+        KeyAction(observation_id="obs-1", keys=("return",)),
+        PasteTextAction(
+            observation_id="obs-1",
+            text="hello",
+            keys=("meta", "v"),
+            clipboard_policy="overwrite",
+        ),
+        WaitAction(observation_id="obs-1", duration_ms=250),
+        AxAction(observation_id="obs-1", ref="e1", ax_op="press"),
+        WaitUntilAction(observation_id="obs-1", until="ax_change"),
+    ]
+    assert {a.kind for a in default_actions} == set(_SWIFT_ACTION_ALLOWED_KEYS)
+
+    for action in default_actions:
+        payload = _serialize_action_for_host(action)
+        unexpected = set(payload) - _SWIFT_ACTION_ALLOWED_KEYS[action.kind]
+        assert unexpected == set(), f"{action.kind} emitted keys rejected by Swift: {unexpected}"
+
+    # Default KeyAction omits simultaneous=True while keeping Swift-accepted phase="press".
+    key_default = _serialize_action_for_host(KeyAction(observation_id="obs-1", keys=("return",)))
+    assert "simultaneous" not in key_default
+    assert key_default["phase"] == "press"
+
+    # Default DragAction omits cancel=False, and optional Swift-supported fields still serialize.
+    drag_with_waypoints = _serialize_action_for_host(
+        DragAction(
+            observation_id="obs-1",
+            frame_id="frm-1",
+            start_x=10,
+            start_y=20,
+            end_x=100,
+            end_y=120,
+            modifiers=("shift",),
+            waypoints=[Point(x=50, y=60)],
+        )
+    )
+    assert "cancel" not in drag_with_waypoints
+    assert set(drag_with_waypoints) <= _SWIFT_ACTION_ALLOWED_KEYS["drag"]
+
+    # Explicit non-default overrides remain preserved on the wire for capable hosts.
+    key_ordered = _serialize_action_for_host(
+        KeyAction(observation_id="obs-1", keys=("shift", "a"), phase="down", simultaneous=False)
+    )
+    assert key_ordered["simultaneous"] is False
+    assert key_ordered["phase"] == "down"
+
+    drag_cancel = _serialize_action_for_host(
+        DragAction(
+            observation_id="obs-1",
+            frame_id="frm-1",
+            start_x=10,
+            start_y=20,
+            end_x=100,
+            end_y=120,
+            cancel=True,
+        )
+    )
+    assert drag_cancel["cancel"] is True
+
+
+@pytest.mark.asyncio
+async def test_client_act_and_batch_use_host_action_serialization() -> None:
+    """Both ComputerHostClient.act and .batch strip default simultaneous/cancel on wire."""
+    captured: list[tuple[str, dict[str, Any]]] = []
+    client = ComputerHostClient(verify_codesign=False)
+
+    async def _fake_call(endpoint: str, params: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+        captured.append((endpoint, dict(params)))
+        if endpoint == "/act":
+            return {"action_kind": "key", "observation_id": "obs-1", "ok": True, "elapsed_ms": 1.0}
+        return {"receipts": [], "completed": 2, "failed_index": None, "remaining": 0}
+
+    client.call = _fake_call  # type: ignore[method-assign]
+    client._validate_actions_for_host = lambda _actions: None  # type: ignore[method-assign]
+    try:
+        key_action = KeyAction(observation_id="obs-1", keys=("return",))
+        drag_action = DragAction(
+            observation_id="obs-1",
+            frame_id="frm-1",
+            start_x=10,
+            start_y=20,
+            end_x=100,
+            end_y=120,
+        )
+        await client.act(action=key_action, session_id="sess-wire")
+        await client.batch(
+            actions=[
+                key_action,
+                drag_action,
+                KeyAction(observation_id="obs-1", keys=("shift",), simultaneous=False),
+                DragAction(
+                    observation_id="obs-1",
+                    frame_id="frm-1",
+                    start_x=10,
+                    start_y=20,
+                    end_x=100,
+                    end_y=120,
+                    cancel=True,
+                ),
+            ],
+            session_id="sess-wire",
+        )
+    finally:
+        await client.aclose()
+
+    assert captured[0][0] == "/act"
+    assert "simultaneous" not in captured[0][1]["action"]
+    assert set(captured[0][1]["action"]) <= _SWIFT_ACTION_ALLOWED_KEYS["key"]
+
+    assert captured[1][0] == "/batch"
+    batch_actions = captured[1][1]["actions"]
+    assert "simultaneous" not in batch_actions[0]
+    assert "cancel" not in batch_actions[1]
+    assert batch_actions[2]["simultaneous"] is False
+    assert batch_actions[3]["cancel"] is True
