@@ -58,6 +58,7 @@ from local_operator.computer_use.backend import (
 from local_operator.computer_use.ocr_grounding import (
     format_ocr_blocks,
     match_ocr_target,
+    rescale_ocr_blocks,
 )
 from local_operator.computer_use.policy import (
     ComputerPolicyStore,
@@ -975,7 +976,6 @@ class _OpContext:
     lease: ComputerLease | None
     effective_allowed_apps: list[str] | None
     record_event: Callable[..., None]
-    caller_allowed_apps: list[str] | None = None
 
     @property
     def effective_lease_id(self) -> str | None:
@@ -1012,7 +1012,7 @@ class _OpContext:
             return False
         if self.background or params.lease_mode in ("background", "stream"):
             return False
-        if self.cursor_scope != "desktop":
+        if lease.cursor_scope != "desktop" or self.cursor_scope != "desktop":
             return False
         is_foreground_op = params.op in ("act", "batch") or (
             params.op == "apps" and (params.operation or "list") in ("focus", "launch")
@@ -1067,6 +1067,7 @@ class _OpContext:
             else:
                 self.controller.direct_lease = None
                 self.controller.direct_interrupted = True
+                self.controller.pending_direct_cursor_scope = None
 
     def bind_lease(self) -> ToolResult | None:
         """Resolve omitted fields without allowing an action to redefine its authority."""
@@ -1202,7 +1203,9 @@ async def _ensure_direct_input_lease(oc: _OpContext, target: Target) -> ToolResu
 
     lease = oc.lease
     if lease is None:
-        scope = oc.cursor_scope
+        scope: CursorScope = (
+            params.cursor_scope or oc.controller.pending_direct_cursor_scope or oc.cursor_scope
+        )
         result = await oc.client.lease_acquire(
             mode="input",
             cursor_scope=scope,
@@ -1218,6 +1221,7 @@ async def _ensure_direct_input_lease(oc: _OpContext, target: Target) -> ToolResu
         new_lease = ComputerLease(lease_id, "input", target, scope, oc.turn_id)
         oc.lease = new_lease
         oc.controller.direct_lease = new_lease
+        oc.controller.pending_direct_cursor_scope = None
         oc.record_event(
             "lease_acquired",
             target_app=target.app_id,
@@ -1226,7 +1230,7 @@ async def _ensure_direct_input_lease(oc: _OpContext, target: Target) -> ToolResu
         )
         return None
 
-    if lease.mode != "input" or oc.cursor_scope != "desktop":
+    if lease.mode != "input" or lease.cursor_scope != "desktop" or oc.cursor_scope != "desktop":
         return None
 
     target_differs = normalize_app_id(target.app_id) != normalize_app_id(lease.target.app_id) or (
@@ -1240,6 +1244,8 @@ async def _ensure_direct_input_lease(oc: _OpContext, target: Target) -> ToolResu
     # Release the previous desktop-scoped input lease before acquiring the new
     # target so the companion never sees overlapping exclusive leases.
     old_lease_id = lease.lease_id
+    old_target = lease.target
+    old_turn_id = lease.turn_id
     try:
         await oc.client.lease_release(
             lease_id=old_lease_id,
@@ -1253,21 +1259,60 @@ async def _ensure_direct_input_lease(oc: _OpContext, target: Target) -> ToolResu
     oc.clear_bound_lease()
     oc.lease = None
 
-    result = await oc.client.lease_acquire(
-        mode="input",
-        cursor_scope="desktop",
-        target=target,
-        ttl_s=params.ttl_s,
-        session_id=oc.session_id,
-        turn_id=oc.turn_id,
-        worker_id=None,
-    )
+    async def _recover_desktop_scope(*, attempt_reacquire: bool) -> None:
+        """Restore the previous desktop lease or preserve desktop scope on failed switch."""
+        if attempt_reacquire:
+            try:
+                rollback = await oc.client.lease_acquire(
+                    mode="input",
+                    cursor_scope="desktop",
+                    target=old_target,
+                    ttl_s=params.ttl_s,
+                    session_id=oc.session_id,
+                    turn_id=oc.turn_id,
+                    worker_id=None,
+                )
+                restored_id = rollback.get("lease_id")
+                if isinstance(restored_id, str) and restored_id.strip():
+                    restored = ComputerLease(
+                        restored_id, "input", old_target, "desktop", old_turn_id
+                    )
+                    oc.lease = restored
+                    oc.controller.direct_lease = restored
+                    oc.controller.pending_direct_cursor_scope = None
+                    return
+            except (ComputerHostError, ComputerHostUnreachable):
+                logger.debug("desktop lease switch rollback re-acquire failed", exc_info=True)
+        oc.controller.pending_direct_cursor_scope = "desktop"
+
+    try:
+        result = await oc.client.lease_acquire(
+            mode="input",
+            cursor_scope="desktop",
+            target=target,
+            ttl_s=params.ttl_s,
+            session_id=oc.session_id,
+            turn_id=oc.turn_id,
+            worker_id=None,
+        )
+    except ComputerHostError as exc:
+        if exc.code == ErrorCode.USER_INTERRUPTED.value:
+            oc.controller.pending_direct_cursor_scope = None
+        else:
+            await _recover_desktop_scope(attempt_reacquire=True)
+        raise
+    except ComputerHostUnreachable:
+        await _recover_desktop_scope(attempt_reacquire=False)
+        raise
+
     lease_id = result.get("lease_id")
     if not isinstance(lease_id, str) or not lease_id.strip():
+        await _recover_desktop_scope(attempt_reacquire=True)
         return _error_result(ErrorCode.LEASE_REQUIRED.value, "Host did not return a lease id.")
     switched = ComputerLease(lease_id, "input", target, "desktop", oc.turn_id)
     oc.lease = switched
     oc.controller.direct_lease = switched
+    oc.controller.pending_direct_cursor_scope = None
     oc.record_event(
         "lease_acquired",
         target_app=target.app_id,
@@ -1376,11 +1421,13 @@ def _find_latest_cached_obs_id(
     app_id: str | None,
     window_id: str | None = None,
     frame_id: str | None = None,
+    require_unique: bool = False,
 ) -> str | None:
     """Find the most recent cached observation_id matching target and optional frame_id."""
     recent = getattr(oc.controller, "_recent_observations", None)
     if not isinstance(recent, Mapping):
         return None
+    matches: list[str] = []
     for obs_id, raw_obs in reversed(list(recent.items())):
         if not isinstance(obs_id, str) or not isinstance(raw_obs, Mapping):
             continue
@@ -1388,22 +1435,34 @@ def _find_latest_cached_obs_id(
             continue
         if frame_id is not None and frame_id not in _extract_obs_frame_ids(raw_obs):
             continue
-        return obs_id
-    return None
+        if not require_unique:
+            return obs_id
+        matches.append(obs_id)
+        if len(matches) > 1:
+            return None
+    return matches[0] if len(matches) == 1 else None
 
 
 def _split_key_chord_string(raw: str) -> list[str]:
-    """Split a chord string like ``'meta+k'`` or ``'enter'`` into key tokens."""
+    """Split a chord string like ``'meta+k'`` or ``'enter'`` into key tokens.
+
+    Preserves empty tokens for malformed leading/trailing/repeated separators
+    (e.g. ``'a+'``, ``'+a'``, ``'ctrl++a'``, ``'++'``) so strict ``KeyAction``
+    validation rejects them cleanly, while still supporting ``'+'`` alone and
+    trailing-plus chords like ``'ctrl++'`` or ``'meta+shift++'``.
+    """
     stripped = raw.strip()
     if not stripped:
         return []
     if stripped == "+":
         return ["+"]
     if stripped.endswith("++"):
-        prefix = [tok.strip() for tok in stripped[:-2].split("+") if tok.strip()]
-        return [*prefix, "+"]
+        prefix_raw = stripped[:-2]
+        if not prefix_raw:
+            return ["", "+"]
+        return [*(tok.strip() for tok in prefix_raw.split("+")), "+"]
     if "+" in stripped:
-        return [tok.strip() for tok in stripped.split("+") if tok.strip()]
+        return [tok.strip() for tok in stripped.split("+")]
     return [stripped]
 
 
@@ -1471,17 +1530,32 @@ def _normalize_action_input(raw_action: Any, oc: _OpContext) -> Any:
             else None
         )
     )
-    target_win = oc.params.window_id or (
-        oc.lease.target.window_id if oc.lease is not None else None
-    )
+    # Only inherit a lease/worker window_id when targeting the SAME app so
+    # desktop multi-app switches never leak the old app's window_id.
+    target_win = oc.params.window_id
+    if target_win is None and target_app is not None:
+        norm_target_app = normalize_app_id(target_app)
+        if oc.lease is not None and normalize_app_id(oc.lease.target.app_id) == norm_target_app:
+            target_win = oc.lease.target.window_id
+        elif (
+            oc.worker_record is not None
+            and oc.worker_record.target is not None
+            and normalize_app_id(oc.worker_record.target.app_id) == norm_target_app
+        ):
+            target_win = oc.worker_record.target.window_id
 
     obs_id_val = data.get("observation_id")
     missing_obs = not isinstance(obs_id_val, str) or not obs_id_val.strip()
     if missing_obs:
         if kind in _AUTO_OBS_ID_KINDS:
-            inferred_obs = _find_latest_cached_obs_id(oc, app_id=target_app, window_id=target_win)
-            if inferred_obs is not None:
-                data["observation_id"] = inferred_obs
+            # Never auto-fill from an arbitrary global "latest observation of
+            # any app" when neither app_id nor an active lease narrows target.
+            if target_app is not None:
+                inferred_obs = _find_latest_cached_obs_id(
+                    oc, app_id=target_app, window_id=target_win
+                )
+                if inferred_obs is not None:
+                    data["observation_id"] = inferred_obs
         elif kind in _POINTER_ACTION_KINDS:
             frame_id_val = data.get("frame_id")
             if isinstance(frame_id_val, str) and frame_id_val.strip():
@@ -1490,19 +1564,23 @@ def _normalize_action_input(raw_action: Any, oc: _OpContext) -> Any:
                     app_id=target_app,
                     window_id=target_win,
                     frame_id=frame_id_val.strip(),
+                    require_unique=(target_app is None),
                 )
                 if inferred_obs is not None:
                     data["observation_id"] = inferred_obs
 
     # Auto-fill omitted frame_id on pointer actions when observation_id resolves
-    # unambiguously to a single cached frame.
+    # unambiguously to a single cached frame matching the target.
     if kind in _POINTER_ACTION_KINDS:
         resolved_obs_id = data.get("observation_id")
         frame_id_val = data.get("frame_id")
         missing_frame = not isinstance(frame_id_val, str) or not frame_id_val.strip()
         if missing_frame and isinstance(resolved_obs_id, str) and resolved_obs_id.strip():
             cached = oc.controller.get_cached_observation(resolved_obs_id.strip())
-            if isinstance(cached, Mapping):
+            if isinstance(cached, Mapping) and (
+                target_app is None
+                or _obs_matches_target(cached, app_id=target_app, window_id=target_win)
+            ):
                 fids = _extract_obs_frame_ids(cached)
                 if len(fids) == 1:
                     data["frame_id"] = fids[0]
@@ -1913,9 +1991,78 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
 
     artifact_refs: list[str] = []
     image_blocks: list[ImageContent] = []
+    orig_primary_geo: FrameGeometry | None = None
+    synced_primary_geo: FrameGeometry | None = None
 
-    if observation.frame is not None:
+    # Prefer ``observation.frames`` before ``observation.frame`` because native
+    # Swift ``handleObserve(.streamFrames)`` populates BOTH ``frames`` (full
+    # burst) and ``frame`` (alias of the last burst frame).
+    if observation.frames:
+        synced_frames: list[Frame | StreamFrameItem] = []
+        synced_by_id: dict[str, Frame] = {}
+        orig_by_id: dict[str, FrameGeometry] = {}
+        for item in observation.frames:
+            is_wrapped = isinstance(item, StreamFrameItem)
+            sframe = item.frame if is_wrapped else item
+            seq_val = item.seq if is_wrapped else sframe.seq
+            pts_val = item.pts_ns if is_wrapped else sframe.pts_ns
+            raw_bytes = await asyncio.to_thread(_decode_frame_raw_bytes, sframe)
+            img_block, caption, synced_geo, artifact_ref = await asyncio.to_thread(
+                _decode_frame_to_image_content,
+                sframe,
+                worker_record=oc.worker_record,
+                observation_id=observation.observation_id,
+                raw_bytes=raw_bytes,
+            )
+            eff_frame = (
+                sframe.model_copy(update={"geometry": synced_geo})
+                if synced_geo is not None and synced_geo != sframe.geometry
+                else sframe
+            )
+            orig_by_id[sframe.frame_id] = sframe.geometry
+            synced_by_id[eff_frame.frame_id] = eff_frame
+            synced_frames.append(
+                item.model_copy(update={"frame": eff_frame}) if is_wrapped else eff_frame
+            )
+            if raw_bytes:
+                oc.controller.remember_frame(
+                    observation_id=observation.observation_id,
+                    frame_id=eff_frame.frame_id,
+                    image_bytes=raw_bytes,
+                    mime_type=eff_frame.mime_type or "image/jpeg",
+                    geometry=eff_frame.geometry,
+                    app_id=obs_app_id,
+                    window_id=obs_window_id,
+                )
+            if artifact_ref:
+                artifact_refs.append(artifact_ref)
+            seq_tag = f" seq={seq_val} pts_ns={pts_val}" if seq_val is not None else ""
+            if caption:
+                text_lines.append(f"{caption}{seq_tag}")
+            elif eff_frame.data_b64 is None:
+                mv = eff_frame.geometry.model_visible
+                nat = eff_frame.geometry.native
+                text_lines.append(
+                    f"[frame frame_id={eff_frame.frame_id} "
+                    f"model_visible={mv.width}x{mv.height} "
+                    f"native={nat.width}x{nat.height}]{seq_tag}"
+                )
+            if img_block is not None:
+                image_blocks.append(img_block)
+        last_synced = unwrap_stream_frame(synced_frames[-1])
+        obs_updates: dict[str, Any] = {"frames": tuple(synced_frames)}
+        if observation.frame is not None:
+            matched_frame = synced_by_id.get(observation.frame.frame_id, last_synced)
+            orig_primary_geo = observation.frame.geometry
+            synced_primary_geo = matched_frame.geometry
+            obs_updates["frame"] = matched_frame
+        else:
+            orig_primary_geo = orig_by_id.get(last_synced.frame_id, last_synced.geometry)
+            synced_primary_geo = last_synced.geometry
+        observation = observation.model_copy(update=obs_updates)
+    elif observation.frame is not None:
         obs_frame = observation.frame
+        orig_primary_geo = obs_frame.geometry
         raw_frame_bytes = await asyncio.to_thread(_decode_frame_raw_bytes, obs_frame)
         img_block, caption, synced_geo, artifact_ref = await asyncio.to_thread(
             _decode_frame_to_image_content,
@@ -1927,6 +2074,7 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
         if synced_geo is not None and synced_geo != obs_frame.geometry:
             obs_frame = obs_frame.model_copy(update={"geometry": synced_geo})
             observation = observation.model_copy(update={"frame": obs_frame})
+        synced_primary_geo = obs_frame.geometry
         if raw_frame_bytes:
             oc.controller.remember_frame(
                 observation_id=observation.observation_id,
@@ -1950,47 +2098,21 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
             )
         if img_block is not None:
             image_blocks.append(img_block)
-    elif observation.frames:
-        synced_frames: list[Frame | StreamFrameItem] = []
-        for item in observation.frames:
-            is_wrapped = isinstance(item, StreamFrameItem)
-            sframe = item.frame if is_wrapped else item
-            seq_val = item.seq if is_wrapped else sframe.seq
-            pts_val = item.pts_ns if is_wrapped else sframe.pts_ns
-            raw_bytes = await asyncio.to_thread(_decode_frame_raw_bytes, sframe)
-            img_block, caption, synced_geo, artifact_ref = await asyncio.to_thread(
-                _decode_frame_to_image_content,
-                sframe,
-                worker_record=oc.worker_record,
-                observation_id=observation.observation_id,
-                raw_bytes=raw_bytes,
-            )
-            eff_frame = (
-                sframe.model_copy(update={"geometry": synced_geo})
-                if synced_geo is not None and synced_geo != sframe.geometry
-                else sframe
-            )
-            synced_frames.append(
-                item.model_copy(update={"frame": eff_frame}) if is_wrapped else eff_frame
-            )
-            if raw_bytes:
-                oc.controller.remember_frame(
-                    observation_id=observation.observation_id,
-                    frame_id=eff_frame.frame_id,
-                    image_bytes=raw_bytes,
-                    mime_type=eff_frame.mime_type or "image/jpeg",
-                    geometry=eff_frame.geometry,
-                    app_id=obs_app_id,
-                    window_id=obs_window_id,
-                )
-            if artifact_ref:
-                artifact_refs.append(artifact_ref)
-            seq_tag = f" seq={seq_val} pts_ns={pts_val}" if seq_val is not None else ""
-            if caption:
-                text_lines.append(f"{caption}{seq_tag}")
-            if img_block is not None:
-                image_blocks.append(img_block)
-        observation = observation.model_copy(update={"frames": tuple(synced_frames)})
+
+    # Keep OCR pixel bounds synchronized with the decoded/downscaled
+    # ``model_visible`` space before formatting, caching, or returning details.
+    if (
+        observation.ocr_blocks
+        and synced_primary_geo is not None
+        and orig_primary_geo is not None
+        and synced_primary_geo.model_visible != orig_primary_geo.model_visible
+    ):
+        rescaled_blocks = rescale_ocr_blocks(
+            observation.ocr_blocks,
+            target_geometry=synced_primary_geo,
+            source_geometry=orig_primary_geo,
+        )
+        observation = observation.model_copy(update={"ocr_blocks": rescaled_blocks})
 
     if observation.ocr_blocks is not None:
         text_lines.append(
@@ -2206,33 +2328,44 @@ def _extract_cached_ocr(
     return blocks, parsed.ocr_latency_ms, frame
 
 
-def _latest_cached_ocr_observation(
-    controller: ComputerUseWorkerController,
+def _has_ocr_blocks(raw_obs: Mapping[str, Any] | None) -> bool:
+    """Return True when a cached observation carries an OCR block list (even if empty)."""
+    return isinstance(raw_obs, Mapping) and isinstance(raw_obs.get("ocr_blocks"), (list, tuple))
+
+
+def _resolve_latest_grounding_cache(
+    oc: _OpContext,
     *,
-    app_id: str | None = None,
+    app_id: str | None,
     window_id: str | None = None,
-) -> dict[str, Any] | None:
-    """Return the most recent cached observation carrying Vision OCR blocks."""
-    norm_app = normalize_app_id(app_id) if app_id else None
-    recent = getattr(controller, "_recent_observations", None)
-    if not isinstance(recent, Mapping):
-        return None
-    for obs in reversed(list(recent.values())):
-        if not isinstance(obs, Mapping):
-            continue
-        if not obs.get("ocr_blocks"):
-            continue
-        target = obs.get("target")
-        obs_app = target.get("app_id") if isinstance(target, Mapping) else None
-        obs_win = target.get("window_id") if isinstance(target, Mapping) else None
-        if norm_app is not None and (
-            not isinstance(obs_app, str) or normalize_app_id(obs_app) != norm_app
-        ):
-            continue
-        if window_id and obs_win and obs_win != window_id:
-            continue
-        return dict(obs)
-    return None
+) -> tuple[CachedFrame | None, dict[str, Any] | None]:
+    """Select the newest matching cached observation/frame for omitted ``observation_id``.
+
+    Scans ``_recent_observations`` in reverse chronological order so a newer
+    ``mode="ocr"`` observation is never shadowed by an older screenshot, and
+    requires strict ``(app_id, window_id)`` matching to avoid cross-window stale
+    frame reuse. Falls back to ``get_latest_cached_frame`` only if no matching
+    entry exists in ``_recent_observations``.
+    """
+    recent = getattr(oc.controller, "_recent_observations", None)
+    if isinstance(recent, Mapping):
+        for obs_id, raw_obs in reversed(list(recent.items())):
+            if not isinstance(obs_id, str) or not isinstance(raw_obs, Mapping):
+                continue
+            if not _obs_matches_target(raw_obs, app_id=app_id, window_id=window_id):
+                continue
+            frame = oc.controller.get_cached_frame(obs_id)
+            has_ocr = _has_ocr_blocks(raw_obs)
+            if frame is not None or has_ocr:
+                return frame, (dict(raw_obs) if has_ocr else None)
+
+    fallback_frame = oc.controller.get_latest_cached_frame(app_id=app_id, window_id=window_id)
+    if fallback_frame is not None:
+        maybe_obs = oc.controller.get_cached_observation(fallback_frame.observation_id)
+        return fallback_frame, (
+            dict(maybe_obs) if (maybe_obs is not None and _has_ocr_blocks(maybe_obs)) else None
+        )
+    return None, None
 
 
 async def _op_ground(oc: _OpContext) -> ToolResult:
@@ -2255,7 +2388,8 @@ async def _op_ground(oc: _OpContext) -> ToolResult:
                 _load_frame_from_cached_artifact, oc, params.observation_id
             )
         raw_explicit_obs = oc.controller.get_cached_observation(params.observation_id)
-        if isinstance(raw_explicit_obs, Mapping) and raw_explicit_obs.get("ocr_blocks"):
+        if _has_ocr_blocks(raw_explicit_obs):
+            assert isinstance(raw_explicit_obs, Mapping)
             cached_ocr_obs = dict(raw_explicit_obs)
         if cached_frame is None and cached_ocr_obs is None:
             return _error_result(
@@ -2264,17 +2398,20 @@ async def _op_ground(oc: _OpContext) -> ToolResult:
                 f"observation_id={params.observation_id!r}.",
             )
     else:
-        cached_frame = oc.controller.get_latest_cached_frame(app_id=params.app_id)
-        if cached_frame is not None:
-            maybe_obs = oc.controller.get_cached_observation(cached_frame.observation_id)
-            if isinstance(maybe_obs, Mapping) and maybe_obs.get("ocr_blocks"):
-                cached_ocr_obs = dict(maybe_obs)
-        else:
-            cached_ocr_obs = _latest_cached_ocr_observation(
-                oc.controller,
-                app_id=params.app_id,
-                window_id=params.window_id,
+        effective_ground_app = (
+            params.app_id
+            or (oc.lease.target.app_id if oc.lease is not None else None)
+            or (
+                oc.worker_record.target.app_id
+                if (oc.worker_record is not None and oc.worker_record.target is not None)
+                else None
             )
+        )
+        cached_frame, cached_ocr_obs = _resolve_latest_grounding_cache(
+            oc,
+            app_id=effective_ground_app,
+            window_id=params.window_id,
+        )
 
     grounding: VisualGroundingResult | None = None
     ground_obs_id: str = ""
@@ -3029,6 +3166,7 @@ async def _op_lease_acquire(oc: _OpContext) -> ToolResult:
             worker.target = target
     else:
         oc.controller.direct_lease = lease
+        oc.controller.pending_direct_cursor_scope = None
     oc.record_event(
         "lease_acquired",
         target_app=target.app_id,
@@ -3082,6 +3220,8 @@ async def _op_lease_release(oc: _OpContext) -> ToolResult:
         worker_id=oc.worker_id,
     )
     oc.clear_bound_lease()
+    if oc.worker_record is None:
+        oc.controller.pending_direct_cursor_scope = None
     oc.record_event(
         "lease_released",
         summary=f"Released lease {oc.effective_lease_id or 'active'}",
@@ -3574,7 +3714,6 @@ def build_computer_tool(
             lease=lease,
             effective_allowed_apps=effective_allowed,
             record_event=_record_worker_event,
-            caller_allowed_apps=effective_allowed,
         )
 
         try:

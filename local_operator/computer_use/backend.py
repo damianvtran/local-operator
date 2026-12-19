@@ -1029,6 +1029,7 @@ class ComputerHostClient:
         jpeg_quality: float | None = None,
         max_edge: int | None = None,
         count: int | None = None,
+        max_frames: int | None = None,
         after_seq: int | None = None,
         window_ms: int | None = None,
         wait_ms: int | None = None,
@@ -1064,6 +1065,12 @@ class ComputerHostClient:
             params["max_edge"] = int(max_edge)
         if count is not None:
             params["count"] = int(count)
+            if max_frames is None:
+                # Native Swift ObserveParams decodes ``max_frames`` while older
+                # hosts read ``count``; mirror cleanly so burst caps take effect.
+                params["max_frames"] = int(count)
+        if max_frames is not None:
+            params["max_frames"] = int(max_frames)
         if after_seq is not None:
             params["after_seq"] = int(after_seq)
         if window_ms is not None:

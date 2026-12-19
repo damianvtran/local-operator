@@ -6,9 +6,11 @@ Computer companion (``mode="ocr"`` or ``include_ocr=True``).
 
 Safety & correctness invariants:
 1. **Never hallucinate coordinates:** Every match is gated by
-   ``match_score * vision_confidence >= min_confidence``. Absent, ambiguous, or
-   low-confidence targets return ``None`` so ``op="ground"`` falls back cleanly
-   to the System 1 multimodal / fast-vision adapter.
+   ``match_score * vision_confidence >= min_confidence``. Absent, non-textual /
+   spatial, or low-confidence targets return ``None`` so ``op="ground"`` falls
+   back cleanly to the System 1 multimodal / fast-vision adapter; equal-score
+   candidates tie-break deterministically by match tier, raw query preference,
+   vision confidence, and tighter bounding box.
 2. **Never hijack relational or visual-only queries:** Optional UI wrapper
    words (``button``, ``link``, ``tab``, ``menu item``, quotes) are stripped
    only when non-wrapper text remains and never when surrounding tokens carry
@@ -401,6 +403,77 @@ def _score_single_block(
     return None
 
 
+def _has_valid_normalized_bounds(nb: Rect) -> bool:
+    return (
+        nb.width > 0.0
+        and nb.height > 0.0
+        and all(math.isfinite(v) for v in (nb.x, nb.y, nb.width, nb.height))
+    )
+
+
+def _clamp_normalized_box(nb: Rect) -> tuple[float, float, float, float]:
+    left = min(1.0, max(0.0, nb.x))
+    top = min(1.0, max(0.0, nb.y))
+    right = min(1.0, max(left, nb.x + nb.width))
+    bottom = min(1.0, max(top, nb.y + nb.height))
+    return left, top, right, bottom
+
+
+def rescale_ocr_blocks(
+    ocr_blocks: Sequence[OcrBlock],
+    *,
+    target_geometry: FrameGeometry,
+    source_geometry: FrameGeometry | None = None,
+) -> tuple[OcrBlock, ...]:
+    """Project each OCR block's pixel ``bounds`` into ``target_geometry.model_visible``.
+
+    Prefers deriving pixel coordinates from top-left ``normalized_bounds`` so
+    OCR boxes stay truthful whenever Python downscales a screenshot frame or
+    reuses a cached frame at a different ``model_visible`` size. Falls back to
+    proportional ``source_geometry -> target_geometry`` scaling if
+    ``normalized_bounds`` is degenerate/zero. Always preserves
+    ``normalized_bounds`` and ``desktop_bounds`` intact.
+    """
+    mv_w = target_geometry.model_visible.width
+    mv_h = target_geometry.model_visible.height
+    if mv_w < 1 or mv_h < 1 or not ocr_blocks:
+        return tuple(ocr_blocks)
+
+    src_w = source_geometry.model_visible.width if source_geometry is not None else 0
+    src_h = source_geometry.model_visible.height if source_geometry is not None else 0
+    can_scale_fallback = src_w > 0 and src_h > 0 and (src_w != mv_w or src_h != mv_h)
+
+    projected: list[OcrBlock] = []
+    for block in ocr_blocks:
+        nb = block.normalized_bounds
+        if _has_valid_normalized_bounds(nb):
+            left, top, right, bottom = _clamp_normalized_box(nb)
+            new_bounds = Rect(
+                x=left * float(mv_w),
+                y=top * float(mv_h),
+                width=(right - left) * float(mv_w),
+                height=(bottom - top) * float(mv_h),
+            )
+        elif can_scale_fallback:
+            sx = float(mv_w) / float(src_w)
+            sy = float(mv_h) / float(src_h)
+            b = block.bounds
+            new_bounds = Rect(
+                x=b.x * sx,
+                y=b.y * sy,
+                width=b.width * sx,
+                height=b.height * sy,
+            )
+        else:
+            new_bounds = block.bounds
+
+        if new_bounds != block.bounds:
+            projected.append(block.model_copy(update={"bounds": new_bounds}))
+        else:
+            projected.append(block)
+    return tuple(projected)
+
+
 def match_ocr_target(
     target_description: str,
     ocr_blocks: Sequence[OcrBlock],
@@ -430,6 +503,11 @@ def match_ocr_target(
     if mv_w < 1 or mv_h < 1:
         return None
 
+    # Project OCR block bounds into ``frame_geometry.model_visible`` via
+    # ``normalized_bounds`` up front so row-grouping, tie-breaking, and final
+    # ``frame_point`` stay resolution-independent even after frame downscaling.
+    projected_blocks = rescale_ocr_blocks(ocr_blocks, target_geometry=frame_geometry)
+
     best: _OcrCandidateMatch | None = None
 
     def _consider(match: _OcrCandidateMatch | None) -> None:
@@ -442,12 +520,12 @@ def match_ocr_target(
     # Score single-block matches across all query candidates.
     for query, is_raw in candidates:
         q_tokens = _tokenize(query)
-        for block in ocr_blocks:
+        for block in projected_blocks:
             _consider(_score_single_block(query, q_tokens, is_raw=is_raw, block=block))
 
     # Tier 2: Exact phrase spanning adjacent same-row blocks (e.g. "Select" + "all").
     if best is None or best.tier_rank < 4:
-        phrases = _build_same_row_phrases(ocr_blocks, mv_width=mv_w)
+        phrases = _build_same_row_phrases(projected_blocks, mv_width=mv_w)
         if phrases:
             for query, is_raw in candidates:
                 for (
@@ -482,31 +560,29 @@ def match_ocr_target(
     if present_confidence < threshold:
         return None
 
-    # Compute clamped frame-local ClickAction center in model_visible space.
-    cx = best.bounds.x + best.bounds.width / 2.0
-    cy = best.bounds.y + best.bounds.height / 2.0
+    nb = best.normalized_bounds
+    if _has_valid_normalized_bounds(nb):
+        left, top, right, bottom = _clamp_normalized_box(nb)
+        # Derive frame-local ClickAction center directly from normalized_bounds *
+        # model_visible so coordinates stay exact regardless of source resolution.
+        cx = ((left + right) / 2.0) * float(mv_w)
+        cy = ((top + bottom) / 2.0) * float(mv_h)
+    else:
+        cx = best.bounds.x + best.bounds.width / 2.0
+        cy = best.bounds.y + best.bounds.height / 2.0
+        if not (math.isfinite(cx) and math.isfinite(cy)):
+            return None
+        left = min(1.0, max(0.0, best.bounds.x / float(mv_w)))
+        top = min(1.0, max(0.0, best.bounds.y / float(mv_h)))
+        right = min(1.0, max(left, (best.bounds.x + best.bounds.width) / float(mv_w)))
+        bottom = min(1.0, max(top, (best.bounds.y + best.bounds.height) / float(mv_h)))
+
     if not (math.isfinite(cx) and math.isfinite(cy)):
         return None
     frame_point = (
         min(mv_w - 1, max(0, int(round(cx)))),
         min(mv_h - 1, max(0, int(round(cy)))),
     )
-
-    nb = best.normalized_bounds
-    if (
-        nb.width > 0.0
-        and nb.height > 0.0
-        and all(math.isfinite(v) for v in (nb.x, nb.y, nb.width, nb.height))
-    ):
-        left = min(1.0, max(0.0, nb.x))
-        top = min(1.0, max(0.0, nb.y))
-        right = min(1.0, max(left, nb.x + nb.width))
-        bottom = min(1.0, max(top, nb.y + nb.height))
-    else:
-        left = min(1.0, max(0.0, best.bounds.x / float(mv_w)))
-        top = min(1.0, max(0.0, best.bounds.y / float(mv_h)))
-        right = min(1.0, max(left, (best.bounds.x + best.bounds.width) / float(mv_w)))
-        bottom = min(1.0, max(top, (best.bounds.y + best.bounds.height) / float(mv_h)))
     normalized_box = NormalizedBox(top=top, bottom=bottom, left=left, right=right)
 
     screen_point: tuple[int, int] | None
@@ -556,9 +632,15 @@ def format_ocr_blocks(
     *,
     max_blocks: int = 80,
     latency_ms: float | None = None,
+    frame_geometry: FrameGeometry | None = None,
 ) -> str:
     """Format Vision OCR blocks into a compact, LLM-readable coordinate listing."""
-    total = len(ocr_blocks)
+    blocks = (
+        rescale_ocr_blocks(ocr_blocks, target_geometry=frame_geometry)
+        if frame_geometry is not None
+        else ocr_blocks
+    )
+    total = len(blocks)
     latency_suffix = (
         f", {latency_ms:.1f}ms" if (latency_ms is not None and math.isfinite(latency_ms)) else ""
     )
@@ -567,7 +649,7 @@ def format_ocr_blocks(
         return header
     limit = max(1, int(max_blocks))
     lines = [header]
-    for block in ocr_blocks[:limit]:
+    for block in blocks[:limit]:
         safe_text = _WHITESPACE_RE.sub(" ", block.text).strip().replace('"', '\\"')
         b = block.bounds
         cx = int(round(b.x + b.width / 2.0))
@@ -581,4 +663,4 @@ def format_ocr_blocks(
     return "\n".join(lines)
 
 
-__all__ = ["format_ocr_blocks", "match_ocr_target"]
+__all__ = ["format_ocr_blocks", "match_ocr_target", "rescale_ocr_blocks"]
