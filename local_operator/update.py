@@ -8046,7 +8046,7 @@ def install_repair_command(*, force: bool = False, services: bool = True) -> int
     print(_field("install root:", str(root)))
     print(_field("version:", report.version or installed_version() or "(unknown)"))
     if services:
-        _run_services_tail(services=True)
+        _run_services_tail(services=True, installed=True)
     return 0
 
 
@@ -11485,7 +11485,9 @@ def _collect_daemon_statuses(refreshes: Sequence[Any]) -> tuple[DaemonStatus, ..
     return tuple(status for refresh in refreshes for status in refresh.statuses)
 
 
-def _services_stage(*, wait_s: float | None = None, supervised: bool = True) -> StageReport:
+def _services_stage(
+    *, wait_s: float | None = None, supervised: bool = True, installed: bool = False
+) -> StageReport:
     """Bring the non-runtime fleet onto the build the pointer now names.
 
     THE STEP THAT MAKES AN UPDATE ACTUALLY AN UPDATE. Replacing the install used
@@ -11507,6 +11509,9 @@ def _services_stage(*, wait_s: float | None = None, supervised: bool = True) -> 
     ``ServiceRefresh`` pass-through. A refusal or a failed stage returns an
     EMPTY report — the warning already carries what happened, and the report
     must not claim moves nobody made.
+
+    ``installed`` is whether THIS run replaced the install; only the pipx/pip advice
+    reads it (see :func:`_advise_inplace_daemons`).
 
     ``supervised=False`` is :func:`move_serve_after_upgrade`'s arm (the mesh
     member pass): the same refusal, the same rolling contract and the same
@@ -11548,7 +11553,7 @@ def _services_stage(*, wait_s: float | None = None, supervised: bool = True) -> 
         except Exception:  # noqa: BLE001 — an unreadable kind keeps the plain refusal
             kind = InstallKind.UNKNOWN
         if kind in (InstallKind.PIPX, InstallKind.PIP):
-            _advise_inplace_daemons(kind)
+            _advise_inplace_daemons(kind, installed=installed)
             return StageReport()
         print(
             f"warning: {refusal}, so it does not own this machine's services and none "
@@ -11675,7 +11680,7 @@ def move_serve_after_upgrade(*, wait_s: float | None = None) -> StageReport:
     return report if report is not None else StageReport()
 
 
-def _run_services_tail(*, services: bool) -> StageReport:
+def _run_services_tail(*, services: bool, installed: bool = False) -> StageReport:
     """The successful exits' shared tail half: move the fleet, collect the report.
 
     One owner for the ``services``/``--no-services`` choice, so the three exits
@@ -11685,7 +11690,9 @@ def _run_services_tail(*, services: bool) -> StageReport:
     ``None`` in tests — an empty report is the honest fallback.
     """
     if services:
-        report = _services_stage()
+        # Only forwarded when true, so the exits that cannot install keep the
+        # one-argument call their tests stub.
+        report = _services_stage(installed=True) if installed else _services_stage()
         return report if report is not None else StageReport()
     refreshes = refresh_daemons_after_upgrade()
     _print_daemon_refreshes(refreshes)
@@ -12019,25 +12026,44 @@ def _incomplete_daemons(report: StageReport) -> list[dict[str, str]]:
     return rows
 
 
-def _advise_inplace_daemons(kind: InstallKind) -> None:
+def _advise_inplace_daemons(kind: InstallKind, *, installed: bool = False) -> None:
     """After a pipx or pip upgrade, say how running daemons reach the new build.
 
     Those installs have no generation pointer, so the services stage refuses (see
     :func:`_services_refusal`) and its own sentence — "run the update from the
     install that owns them" — points back at the command that was just run. This
-    is the sentence that is true instead. Silent unless something is actually
-    running or supervised: a machine with no daemons has nothing to move, and a
-    line on every update would train its reader to skip it. On STDERR with the
-    other "the install is in, but…" warnings.
+    is the sentence that is true instead. Silent unless a daemon is actually left
+    behind: a line on every update, including the one that installed nothing and
+    left every daemon current, would train its reader to skip it. On STDERR with
+    the other "the install is in, but…" warnings.
+
+    WHAT "BEHIND" MEANS, per kind of daemon (the advice says the daemons are on the
+    previous build, so it may only print when one is):
+
+    * a SERVE daemon records its own build, and the install's stamp
+      (``disk_build``, readable on pipx/pip) is what a fresh ``lop`` would load —
+      the same comparison ``services._serves_current_build`` makes for ``lop services
+      status``. An unreadable stamp counts as behind, as it does there: no answer is
+      not a verdict of "current".
+    * a SUPERVISED daemon's plist names an interpreter, not a build, so nothing on
+      disk says whether it is current. The one fact that does is whether this run
+      replaced the install (``installed``); a run that installed nothing cannot have
+      left a plist-only daemon behind.
     """
     if kind not in (InstallKind.PIPX, InstallKind.PIP):
         return
     try:
-        running = bool(_live_serve_records()) or bool(_installed_daemon_plists())
+        from local_operator.services import _serves_current_build
+
+        stamp = disk_build()
+        serve_behind = any(
+            not _serves_current_build(record, stamp) for record in _live_serve_records().values()
+        )
+        supervised_behind = installed and bool(_installed_daemon_plists())
     except Exception:  # noqa: BLE001 — advice must not fail an update that succeeded
         logger.debug("daemon census for the in-place advice failed", exc_info=True)
         return
-    if not running:
+    if not (serve_behind or supervised_behind):
         return
     from local_operator.i18n.keys import cli_update_daemons as _k
     from local_operator.i18n.text import tr
@@ -12771,11 +12797,11 @@ def _update_command_body(
     for line in pruned:
         print(line)
     _reach("services")
-    stage = _run_services_tail(services=services)
+    stage = _run_services_tail(services=services, installed=True)
     if not services:
         # With the services stage on, a pipx/pip refusal has already given this advice
         # in place of its own sentence; saying it again would print it twice.
-        _advise_inplace_daemons(kind)
+        _advise_inplace_daemons(kind, installed=True)
     _roll_after_update(before=result.installed, after=installed, via="update", roll=roll)
     _reach("report")
     _emit_update_report(

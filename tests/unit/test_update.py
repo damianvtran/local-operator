@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import time
+import types
 from contextlib import ExitStack, contextmanager
 from importlib.metadata import PackageNotFoundError
 from pathlib import Path
@@ -1278,14 +1279,24 @@ def test_update_command_upgrades(capsys: pytest.CaptureFixture[str]) -> None:
     assert captured.err == ""
 
 
+def _serve_record(version: str, source_ref: str = "") -> Any:
+    """The two fields ``services._serves_current_build`` reads from a serve record."""
+    return types.SimpleNamespace(version=version, source_ref=source_ref)
+
+
 @pytest.mark.parametrize(
     ("kind", "serve", "plists", "advised"),
     [
-        (InstallKind.PIPX, {1: object()}, [], True),
+        (InstallKind.PIPX, {1: _serve_record("0.27.0")}, [], True),
         (InstallKind.PIP, {}, [Path("/x/com.local-operator.mobile.plist")], True),
         # Negative controls: nothing running, or an install that has a pointer.
         (InstallKind.PIPX, {}, [], False),
-        (InstallKind.UV_TOOL, {1: object()}, [Path("/x/com.local-operator.mobile.plist")], False),
+        (
+            InstallKind.UV_TOOL,
+            {1: _serve_record("0.27.0")},
+            [Path("/x/com.local-operator.mobile.plist")],
+            False,
+        ),
     ],
 )
 def test_update_command_advises_how_daemons_follow_an_in_place_upgrade(
@@ -1306,6 +1317,7 @@ def test_update_command_advises_how_daemons_follow_an_in_place_upgrade(
         patch.object(update_mod, "install_kind", return_value=kind),
         patch.object(update_mod, "is_git_snapshot", return_value=False),
         patch.object(update_mod, "perform_upgrade", return_value="0.28.0"),
+        patch.object(update_mod, "disk_build", return_value=update_mod.BuildStamp("0.28.0", "")),
         patch.object(update_mod, "_roll_after_update", return_value=None),
         patch.object(update_mod, "refresh_daemons_after_upgrade", return_value=[]),
         # The suite stubs the refusal out; this cell is about what it SAYS.
@@ -1326,6 +1338,147 @@ def test_update_command_advises_how_daemons_follow_an_in_place_upgrade(
         assert "run the update from the install that owns them" in err
     else:
         assert "run the update from the install that owns them" not in err
+
+
+_ADVICE_MARK = "`lop install migrate`"
+_PLIST = Path("/x/com.local-operator.mobile.plist")
+
+
+def _update_stderr(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    latest: str,
+    serve: dict[int, object],
+    plists: list[Path],
+    installs: bool,
+    services: bool = True,
+) -> str:
+    """Run the real ``update_command`` and the REAL services stage; return stderr.
+
+    The tree on disk (``tests.unit.pipx_disk``) is read by the real ``disk_build``, so
+    the "is this daemon behind" verdict is the one a pipx machine reaches, not a stub.
+    """
+    monkeypatch.setattr(update_mod, "_live_serve_records", lambda: serve)
+    monkeypatch.setattr(update_mod, "_installed_daemon_plists", lambda: plists)
+    monkeypatch.setattr(update_mod, "_services_refusal", _REAL_SERVICES_REFUSAL)
+    with (
+        patch.object(
+            update_mod,
+            "check_latest",
+            return_value=_check("0.127.14", latest, latest != "0.127.14"),
+        ),
+        patch.object(update_mod, "is_git_snapshot", return_value=False),
+        patch.object(update_mod, "perform_upgrade", return_value=latest) as upgrade,
+        patch.object(update_mod, "_roll_after_update", return_value=None),
+        patch.object(update_mod, "refresh_daemons_after_upgrade", return_value=[]),
+    ):
+        assert update_command(check=False, services=services) == 0
+        assert upgrade.called is installs
+    return capsys.readouterr().err
+
+
+class TestInPlaceAdviceNeedsABehindDaemon:
+    """M-1: the advice says daemons "are still on the previous build", so it may only print
+    when one is. An update that installed nothing used to say it over a current fleet."""
+
+    def test_nothing_installed_and_the_serve_is_current_says_nothing(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        run_as_pipx(monkeypatch, tmp_path, make_pipx_tree(tmp_path / "venv", "0.127.14"))
+        err = _update_stderr(
+            capsys,
+            monkeypatch,
+            latest="0.127.14",
+            serve={7: _serve_record("0.127.14")},
+            # A plist names no build, and nothing was installed to leave it behind.
+            plists=[_PLIST],
+            installs=False,
+        )
+        assert _ADVICE_MARK not in err
+        assert "run the update from the install that owns them" not in err
+
+    def test_a_serve_behind_the_stamp_is_advised_exactly_once(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        run_as_pipx(monkeypatch, tmp_path, make_pipx_tree(tmp_path / "venv", "0.127.14"))
+        err = _update_stderr(
+            capsys,
+            monkeypatch,
+            latest="0.127.14",
+            serve={7: _serve_record("0.127.13")},
+            plists=[],
+            installs=False,
+        )
+        assert err.count(_ADVICE_MARK) == 1
+        assert "run the update from the install that owns them" not in err
+
+    def test_an_install_in_this_run_advises_for_a_plist_only_machine(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        run_as_pipx(monkeypatch, tmp_path, make_pipx_tree(tmp_path / "venv", "0.127.15"))
+        err = _update_stderr(
+            capsys,
+            monkeypatch,
+            latest="0.127.15",
+            serve={},
+            plists=[_PLIST],
+            installs=True,
+        )
+        assert err.count(_ADVICE_MARK) == 1
+
+    def test_no_services_says_it_once_for_an_install_and_never_for_a_no_op(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from tests.unit.pipx_disk import make_pipx_tree, run_as_pipx
+
+        run_as_pipx(monkeypatch, tmp_path, make_pipx_tree(tmp_path / "venv", "0.127.15"))
+        err = _update_stderr(
+            capsys,
+            monkeypatch,
+            latest="0.127.15",
+            serve={},
+            plists=[_PLIST],
+            installs=True,
+            services=False,
+        )
+        assert err.count(_ADVICE_MARK) == 1
+
+    def test_an_editable_install_keeps_its_own_refusal_and_gets_no_advice(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # Negative control: the advice is the pipx/pip sentence, never an editable's.
+        monkeypatch.setattr(update_mod, "install_kind", lambda **_k: InstallKind.EDITABLE)
+        err = _update_stderr(
+            capsys,
+            monkeypatch,
+            latest="0.127.14",
+            serve={7: _serve_record("0.127.13")},
+            plists=[_PLIST],
+            installs=False,
+        )
+        assert _ADVICE_MARK not in err
+        assert "run the update from the install that owns them" in err
 
 
 def test_main_dispatches_update_check(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3943,7 +4096,7 @@ def test_a_failed_services_tail_fails_the_run_and_names_serve(
     monkeypatch.setattr(update_mod, "perform_upgrade", lambda **_kwargs: "0.28.0")
     monkeypatch.setattr(update_mod, "_print_current_generation", lambda: None)
 
-    def no_fleet(*, services: bool) -> update_mod.StageReport:
+    def no_fleet(*, services: bool, installed: bool = False) -> update_mod.StageReport:
         raise update_mod.UpdateError("the serve daemon did not move")
 
     monkeypatch.setattr(update_mod, "_run_services_tail", no_fleet)
