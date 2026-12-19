@@ -1413,6 +1413,10 @@ class ChildSurface:
     #: terminal host tool (such as Critic v5's ``submit_verdict``) can end the
     #: child turn cleanly without spending an extra follow-up model request.
     stop_when: Callable[[], bool] | None = None
+    #: Share the parent's provider cache lineage (sticky OAuth credential &
+    #: warm host affinity) when a non-pinned child stays on the parent's provider
+    #: (e.g. a ``ComputerUseWorker`` running the same provider's ``mid`` tier).
+    share_provider_lineage: bool = False
 
     @property
     def host_tool_names(self) -> frozenset[str]:
@@ -6073,21 +6077,38 @@ async def _construct_child_session(
     # model) receive a snapshot copy of parent's sticky failover route state so
     # spawned workers never cold-hit a dead primary or benched intermediate hop.
     effective_child_model = model_spec if model_spec is not None else parent_session.model
+    same_provider = effective_child_model.provider == parent_session.model.provider
     inherit_route = not pin_model and (
-        effective_child_model.provider == parent_session.model.provider
-        and effective_child_model.model_id == parent_session.model.model_id
+        same_provider and effective_child_model.model_id == parent_session.model.model_id
     )
+    child_cache_lineage: str | None = None
+    if not pin_model and same_provider and surface is not None and surface.share_provider_lineage:
+        lineage = getattr(parent_stream, "_cache_lineage_id", None)
+        if isinstance(lineage, str) and lineage:
+            child_cache_lineage = lineage
     child_primary_selector = f"{effective_child_model.provider}/{effective_child_model.model_id}"
     child_stream: Any
     if callable(fork_stream):
         try:
+            fork_kwargs: dict[str, Any] = {
+                "inherit_route_state": inherit_route,
+                "primary_selector": child_primary_selector,
+            }
+            if child_cache_lineage is not None:
+                fork_kwargs["cache_lineage_id"] = child_cache_lineage
             child_stream = fork_stream(
                 transcript.directory.name,
-                inherit_route_state=inherit_route,
-                primary_selector=child_primary_selector,
+                **fork_kwargs,
             )
         except TypeError:
-            child_stream = fork_stream(transcript.directory.name)
+            try:
+                child_stream = fork_stream(
+                    transcript.directory.name,
+                    inherit_route_state=inherit_route,
+                    primary_selector=child_primary_selector,
+                )
+            except TypeError:
+                child_stream = fork_stream(transcript.directory.name)
     else:
         child_stream = parent_stream
     subagent_budget: Any | None = None

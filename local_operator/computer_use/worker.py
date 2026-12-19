@@ -64,6 +64,7 @@ from local_operator.computer_use.trajectory import (
 if TYPE_CHECKING:
     from local_operator.computer_use.system1 import System1VisualAdapter
     from local_operator.harness.types import AgentTool
+    from local_operator.providers.model_tiers import TierTarget
     from local_operator.session.session import Session
 
 logger = logging.getLogger(__name__)
@@ -610,6 +611,7 @@ class ComputerUseWorkerController:
         lease_mode: LeaseMode | None = None,
         cursor_scope: CursorScope = "app",
         max_steps: int = DEFAULT_WORKER_MAX_STEPS,
+        tier_target: "TierTarget | None" = None,
     ) -> ComputerUseWorkerRecord:
         """Start a fast, steerable background ComputerUseWorker."""
         clean_goal = goal.strip()
@@ -779,7 +781,40 @@ class ComputerUseWorkerController:
             tool_gate=self._make_worker_tool_gate(record),
             send_name_only=True,
             minimal_system_prompt=True,
+            share_provider_lineage=True,
         )
+
+        # Resolve optional mid-tier worker model from explicit caller override or
+        # ComputerSession's tier resolver; fall back cleanly to parent's model.
+        resolved_tier: Any = tier_target
+        if resolved_tier is None:
+            resolver_fn = getattr(parent, "resolve_worker_mid_tier", None)
+            if callable(resolver_fn):
+                try:
+                    resolved_tier = resolver_fn()
+                except Exception:  # noqa: BLE001 — degrade cleanly to parent large
+                    resolved_tier = None
+
+        worker_model_spec: Any = None
+        if resolved_tier is not None:
+            from local_operator.harness.types import ModelSpec
+
+            tier_provider = getattr(resolved_tier, "provider", None)
+            tier_model_id = getattr(resolved_tier, "model_id", None)
+            tier_effort = getattr(resolved_tier, "reasoning_effort", None)
+            if isinstance(tier_provider, str) and isinstance(tier_model_id, str):
+                parent_model = getattr(parent, "model", None)
+                if (
+                    parent_model is None
+                    or tier_provider != getattr(parent_model, "provider", None)
+                    or tier_model_id != getattr(parent_model, "model_id", None)
+                    or tier_effort != getattr(parent_model, "reasoning_effort", None)
+                ):
+                    worker_model_spec = ModelSpec(
+                        provider=tier_provider,
+                        model_id=tier_model_id,
+                        reasoning_effort=tier_effort if isinstance(tier_effort, str) else None,
+                    )
 
         prompt_lines = [f"Task: {clean_goal}"]
         if target is not None:
@@ -800,6 +835,8 @@ class ComputerUseWorkerController:
             "\n".join(prompt_lines),
             parent_session=parent,
             jobs_manager=jobs_manager,
+            model_spec=worker_model_spec,
+            pin_model=False,
             agent="computer_worker",
             profile_override=self._build_worker_profile(),
             surface=surface,
