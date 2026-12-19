@@ -40,9 +40,7 @@ class _SessionUpstream:
                 parent.requests.append(rec)
                 status, payload, extra_headers = handler_fn(rec)
                 data = (
-                    payload
-                    if isinstance(payload, bytes)
-                    else json.dumps(payload).encode("utf-8")
+                    payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
                 )
                 self.send_response(status)
                 if "Content-Type" not in extra_headers:

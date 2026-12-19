@@ -96,12 +96,12 @@ from local_operator.server.utils.voice_spend import (
 )
 from local_operator.stt import AudioPath, AudioPathResolution
 from local_operator.stt import audio as stt_audio
+from local_operator.stt import sessions as stt_sessions
 from local_operator.stt.cascade import (
     SttUnavailable,
     resolve_audio_path,
     transcribe_audio,
 )
-from local_operator.stt import sessions as stt_sessions
 from local_operator.stt.cleanup import InvalidCleanupMode, configured_cleanup
 from local_operator.stt.voice_lock import (
     CODE_CONSENT_REQUIRED,
@@ -1137,13 +1137,8 @@ def _emit_single_chunk_voice_spend(
         or fallback_model
     )
     usage_record_id = (
-        (
-            parsed_cost.usage_record_id.strip()
-            if parsed_cost and parsed_cost.usage_record_id
-            else ""
-        )
-        or str(payload.get("usage_record_id") or "").strip()
-    )
+        parsed_cost.usage_record_id.strip() if parsed_cost and parsed_cost.usage_record_id else ""
+    ) or str(payload.get("usage_record_id") or "").strip()
 
     cost_obj = parsed_cost
     if cost_obj is None:
@@ -1430,10 +1425,9 @@ async def append_stt_session_chunk_endpoint(
         )
     chunk_index = int(raw_index)
 
-    idempotency_key = (
-        (request.headers.get("idempotency-key") or "").strip()
-        or (fields.get("idempotency_key") or "").strip()
-    )
+    idempotency_key = (request.headers.get("idempotency-key") or "").strip() or (
+        fields.get("idempotency_key") or ""
+    ).strip()
     if not idempotency_key:
         raise HTTPException(
             status_code=HTTP_422_UNPROCESSABLE_CONTENT,
@@ -1443,8 +1437,8 @@ async def append_stt_session_chunk_endpoint(
         )
 
     chat_session_id = (
-        (fields.get("chat_session_id") or fields.get("session_id") or "").strip() or None
-    )
+        fields.get("chat_session_id") or fields.get("session_id") or ""
+    ).strip() or None
     try:
         client = await stt_sessions.resolve_radient_session_client(
             config_manager.config_dir,

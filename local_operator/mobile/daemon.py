@@ -14590,9 +14590,7 @@ def build_app(daemon: MobileDaemon):
         header_idem = (request.headers.get("idempotency-key") or "").strip() or None
         body_idem = payload.get("idempotency_key")
         idempotency_key = (
-            body_idem.strip()
-            if isinstance(body_idem, str) and body_idem.strip()
-            else header_idem
+            body_idem.strip() if isinstance(body_idem, str) and body_idem.strip() else header_idem
         )
         chat_session_id = _validated_chat_session_ref(
             payload.get("session_id") or payload.get("chat_session_id")

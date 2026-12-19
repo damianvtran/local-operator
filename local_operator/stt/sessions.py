@@ -24,7 +24,10 @@ from pydantic import SecretStr
 
 from local_operator.clients._http import APIError, scrub_secrets
 from local_operator.clients.radient import RadientClient
-from local_operator.env import DEFAULT_RADIENT_API_BASE_URL, resolve_radient_api_base_url
+from local_operator.env import (
+    DEFAULT_RADIENT_API_BASE_URL,
+    resolve_radient_api_base_url,
+)
 from local_operator.providers.auth_store import AuthStore
 from local_operator.providers.radient_credentials import (
     org_destination_refused_sentence,
@@ -125,9 +128,7 @@ async def resolve_radient_session_client(
         raise TranscriptionSessionUnavailableError(
             status_code=400,
             code="radient_destination_refused",
-            message=org_destination_refused_sentence(
-                resolved_base, DEFAULT_RADIENT_API_BASE_URL
-            ),
+            message=org_destination_refused_sentence(resolved_base, DEFAULT_RADIENT_API_BASE_URL),
         )
 
     raise TranscriptionSessionUnavailableError(

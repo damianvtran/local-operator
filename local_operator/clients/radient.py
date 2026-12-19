@@ -3823,9 +3823,7 @@ class RadientClient:
             or "\r" in transcription_session_id
             or not cls._TRANSCRIPTION_SESSION_ID_RE.fullmatch(transcription_session_id)
         ):
-            raise ValueError(
-                "transcription_session_id must match ^tsess_[0-9a-fA-F-]+$."
-            )
+            raise ValueError("transcription_session_id must match ^tsess_[0-9a-fA-F-]+$.")
         return quote(transcription_session_id, safe="")
 
     def _transcription_session_error(
