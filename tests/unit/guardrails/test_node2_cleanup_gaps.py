@@ -613,7 +613,10 @@ async def test_ignored_cleanup_approval_at_real_checkpoint(
     from local_operator.guardrails.check import (
         CallContext,
         GuardSettings,
+        apply_cleanup_consent,
         check_tool_call,
+        cleanup_consent_fresh,
+        escalate_asked_targets,
     )
     from local_operator.guardrails.preview import preview_tool_call
 
@@ -906,9 +909,8 @@ async def test_ignored_cleanup_approval_at_real_checkpoint(
             ]
         )
     path = home / ".local-operator" / "sessions" / S / "asks.jsonl"
-    path.write_text(
-        "" if mode == "owned-no-ask" else "".join(json.dumps(row) + "\n" for row in rows)
-    )
+    initial_asks = "" if mode == "owned-no-ask" else "".join(json.dumps(row) + "\n" for row in rows)
+    path.write_text(initial_asks)
     command = f"git -C {repo} worktree remove -- {wt}"
     if mode == "pending-with-vanished-operand":
         # Both checks refuse outright, but the concrete worktree hold must win.
@@ -925,10 +927,19 @@ async def test_ignored_cleanup_approval_at_real_checkpoint(
     ctx = CallContext(cwd=str(home), env=_env(home), scratchpad=None, session_id=S)
     settings = GuardSettings()
     calls = []
+    before_consent: Any = None
+    consented_verdict: Any = None
     if mode.startswith("late-"):
         from local_operator.guardrails.check import DeleteCase
 
         monkeypatch.setattr(DeleteCase, "evidence_basis", lambda self, *args: "")
+        raw_verdict = _classify_with_hold(
+            command, cwd=str(home), env=_env(home), scratchpad=None, session_id=S
+        )
+        before_consent = escalate_asked_targets(raw_verdict, ctx)
+        consented_verdict = apply_cleanup_consent(before_consent, ctx)
+        assert any(r.cleanup_consent for r in consented_verdict.targets)
+        assert cleanup_consent_fresh(before_consent, consented_verdict, ctx)
 
     async def judge(system: str, prompt: str) -> str:
         calls.append(prompt)
@@ -972,7 +983,9 @@ async def test_ignored_cleanup_approval_at_real_checkpoint(
                     )
                     + "\n"
                 )
-        return "ALLOW ask=a-cafe"
+        if mode.startswith(("early-", "late-")):
+            return "BLOCK: stale consent"
+        return "BLOCK: invalid cleanup consent"
 
     if mode.startswith("early-"):
         from local_operator.guardrails import check as check_module
@@ -1002,12 +1015,24 @@ async def test_ignored_cleanup_approval_at_real_checkpoint(
 
         monkeypatch.setattr(check_module, "build_delete_case", build_then_mutate)
     preview = preview_tool_call("bash", {"command": command}, ctx, settings=settings)
-    result = await check_tool_call(
-        "bash", {"command": command}, ctx, settings=settings, judge=judge
-    )
     if mode.startswith("early-"):
+        # Mid-flight invalidation during ``build_delete_case`` must prevent
+        # fast-allow: fail closed with no reviewer and route stale-consent
+        # facts to the reviewer when one is present.
         assert preview.builtin_effect == "pass", preview.render()
-        assert result is not None and result.blocked and not calls
+        no_judge = await check_tool_call(
+            "bash", {"command": command}, ctx, settings=settings, judge=None
+        )
+        assert no_judge is not None and no_judge.blocked
+        if mode == "early-holder":
+            monkeypatch.setattr(prov, "_live_cwd_inside", lambda *a, **kw: False)
+        else:
+            path.write_text(initial_asks)
+        result = await check_tool_call(
+            "bash", {"command": command}, ctx, settings=settings, judge=judge
+        )
+        assert result is not None and result.blocked and calls
+        assert "no longer fresh" in calls[0], calls[0]
     elif mode in (
         "exact",
         "brace",
@@ -1023,18 +1048,44 @@ async def test_ignored_cleanup_approval_at_real_checkpoint(
         "field-brace",
         "reworded",
     ):
+        result = await check_tool_call(
+            "bash", {"command": command}, ctx, settings=settings, judge=judge
+        )
         assert preview.builtin_effect == "pass", preview.render()
         assert result is not None and not result.blocked, result and result.text
         assert not calls
     elif mode.startswith("late-"):
+        result = await check_tool_call(
+            "bash", {"command": command}, ctx, settings=settings, judge=judge
+        )
         assert preview.builtin_effect == "judge", preview.render()
         assert result is not None and result.blocked and calls
+        assert before_consent is not None and consented_verdict is not None
+        assert not cleanup_consent_fresh(before_consent, consented_verdict, ctx)
+        no_judge = await check_tool_call(
+            "bash", {"command": command}, ctx, settings=settings, judge=None
+        )
+        assert no_judge is not None and no_judge.blocked
     elif mode.endswith("-vanished-operand"):
+        no_judge = await check_tool_call(
+            "bash", {"command": command}, ctx, settings=settings, judge=None
+        )
+        result = await check_tool_call(
+            "bash", {"command": command}, ctx, settings=settings, judge=judge
+        )
         assert preview.builtin_effect == "judge", preview.render()
+        assert no_judge is not None and no_judge.blocked
         assert result is not None and result.blocked and calls
         assert any("cleanup hold" in f.lower() for f in preview.builtin_facts)
     else:
+        no_judge = await check_tool_call(
+            "bash", {"command": command}, ctx, settings=settings, judge=None
+        )
+        result = await check_tool_call(
+            "bash", {"command": command}, ctx, settings=settings, judge=judge
+        )
         assert preview.builtin_effect == "judge", preview.render()
+        assert no_judge is not None and no_judge.blocked
         assert result is not None and result.blocked and calls
     assert (wt / "local-data" / "payload").read_text() == "preserve"
 
