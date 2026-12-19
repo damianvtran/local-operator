@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "cli.update_daemons",
-  "history_sha256": "12b80c14d9693ef842a2e22dae03bf1943256c6e0723294b36ef57e9c3c3551e",
+  "history_sha256": "30cacf9908b60c705412a4350f070236100dd3e233ee5e417697ebeedd5e2cfb",
   "entries": [
     {
       "locale": "zh-CN",
@@ -96,6 +96,27 @@
       "status": "passed",
       "keys_audited": 4,
       "note": "Independent consolidated i18n-auditor pass, PR #5470 (fix/pipx-migrate-uv-tool) at head bac2145b26 for the translator bytes; en source_sha256 7c41bcc744ac…, context e78e6f4d6824…. Scope: 4 new keys (migrate_needs_uv, migrate_next_update, migrate_next_services, inplace_daemons_advice); the other 3 keys are unchanged since the last passed row. Read each value against i18n/glossary.md, i18n/style-guides/zh-CN.md, the en context sidecar, the call sites in update.py/services.py and neighbouring catalogue keys. Mechanical, by script over all 7 new keys: placeholders ({kind}, {installer}) and every backticked span byte-identical to en; PATH, uv, lop, serve verbatim; no bidi control characters; final full stop matches en (or the locale's own stop). Keys outside the new ones are byte-identical to origin/main, and the last passed row on base was at the base en hash. Rulings on translator notes: (1) both translator rows are superseded by this row; the first row's source hash is the pre-PR origin/main en hash, not this checkout's, the second's source matches the current en bytes; this row binds to the current en and target bytes. (3) Capitalising the sentence after a full stop where English is lowercase is accepted: i18n/style-guides/en.md says the lowercase lean is adapted, not copied, in locales that capitalise sentences; each value still opens lowercase as the context sidecar asks. (5) 'onto it' rendered as 'this generation' is accepted: in update.py the line prints right after 'copied … into <generation>' and 'pointer … -> <generation>', so 'it' is that generation. 请 heads the first directive clause of each body per the zh-CN guide, once per clause; 代次布局 / 构建 / 受监督的守护进程 / 空闲会话 match cli.install_help, cli.services_help and wire.settings; full-width punctuation outside code spans; no final 。 where English has no full stop. The translator (session e7c964fcddd4) and the auditor (this session) are separate agent sessions on the same model id; no fallback observed. No rendered, pseudo-loc, RTL-visual or native-speaker check is claimed."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "cli.update_daemons",
+      "source_sha256": "d2fb67485192ad7e32753f43b72f83ea26a1d9c130ea852a9e96c58dfec1e317",
+      "context_sha256": "f64efcf7b61058958c675cb2fc97c90ed77272daf152350a1571116f4a1b6edf",
+      "target_sha256": "68d491c42f451937c0a62d11cde8b7ad37e63138edd489513546fc4a6047d6f0",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5478 translator-only pass; independent of the English author)",
+        "session": "401941cd57cd",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-19"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only re-confirmation receipt, PR #5478 (fix/pipx-disk-build) at English head ce9282819. English changed only by capitalising the sentence after the full stop in migrate_needs_uv and inplace_daemons_advice; this locale's bytes are UNCHANGED (target_sha256 equals the last passed row's target) because the script has no letter case and the meaning is unchanged. The other 5 keys unchanged in en. Independent audit NOT completed: zh-CN must not be treated as carrying an audited cli.update_daemons until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and i18n/style-guides/zh-CN.md; terminology follows the audited PR #5470 rows in cli.services_status and cli.update_daemons. Hashes are of this checkout's committed-file bytes (worktree fix/pipx-disk-build), not the installed pipx runtime. No rendered, pseudo, RTL-visual or native-speaker audit claimed."
     }
   ]
 }
