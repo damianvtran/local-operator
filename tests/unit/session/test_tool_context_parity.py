@@ -117,6 +117,10 @@ SENTINELS: dict[str, Any] = {
     # caller confined would run its UNCONFINED default -- shell on the host,
     # paths anywhere -- which is the boundary silently off.
     "confinement_root": "/tmp/sentinel-confinement",
+    # Session-scoped System 1 pre-execution guardrail reviewer. Dropped on the
+    # way to the executor, per-action guardrail checks (e.g. computer tool)
+    # would silently lose System 1 triage.
+    "guard_system1": object(),
     # The scout's write-confined shell root. Dropped on the way to the
     # executor, a scout's bash would run UNWRAPPED on the host -- reads, writes
     # and network all open -- while its approval tier still said "read".

@@ -168,7 +168,7 @@ def test_preview_of_field_command_allows(home: Path) -> None:
     # and its refusal names the read-only form an agent can use instead.
     write = f'sqlite3 {LEDGER} "DELETE FROM created"'
     report = preview_tool_call("bash", {"command": write}, ctx, settings=settings)
-    assert report.action == "refuse"  # a CRITICAL built-in is a refusal
+    assert report.action == "review" and report.builtin_risk == "CRITICAL"
     assert SQLITE_READ_HINT in report.builtin_text
     assert "sqlite3 -readonly" in SQLITE_READ_HINT and "mode=ro" in SQLITE_READ_HINT
 
@@ -183,7 +183,7 @@ def test_hint_only_on_sqlite_refusals(home: Path) -> None:
         ctx,
         settings=GuardSettings(rules_dirs=(rules,)),
     )
-    assert report.action == "refuse"  # a CRITICAL built-in is a refusal
+    assert report.action == "review" and report.builtin_risk == "CRITICAL"
     assert SQLITE_READ_HINT not in report.builtin_text and report.builtin_text
 
 
@@ -196,7 +196,7 @@ def test_hint_skipped_when_sqlite_is_not_the_only_target(home: Path) -> None:
     settings = GuardSettings(rules_dirs=(rules,))
     mixed = f'rm -f {BRIDGE}; sqlite3 {LEDGER} "DELETE FROM created"'
     report = preview_tool_call("bash", {"command": mixed}, ctx, settings=settings)
-    assert report.action == "refuse"
+    assert report.action == "review" and report.builtin_risk == "CRITICAL"
     assert SQLITE_READ_HINT not in report.builtin_text and report.builtin_text
     # Control: sqlite3 alone still carries it.
     solo = f'sqlite3 {LEDGER} "DELETE FROM created"'

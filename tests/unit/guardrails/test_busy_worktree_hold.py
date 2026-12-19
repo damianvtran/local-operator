@@ -49,7 +49,30 @@ from local_operator.guardrails.classify import (
 )
 from local_operator.guardrails.preview import preview_tool_call
 from local_operator.guardrails.resolve import CallReview, Target
+from local_operator.guardrails.review import System1ReviewRequest, System1ReviewResult
 from local_operator.session.runtime import registry
+
+
+class _BusySystem1:
+    """Stub System 1 reviewer returning ``busy_worktree`` blocks."""
+
+    def __init__(self) -> None:
+        self.calls: list[System1ReviewRequest] = []
+
+    async def review(
+        self, request: System1ReviewRequest, *, timeout_s: float
+    ) -> System1ReviewResult:
+        _ = timeout_s
+        self.calls.append(request)
+        return System1ReviewResult(
+            allowed=False,
+            reason="Worktree has a live process holding cwd.",
+            category="busy_worktree",
+            vendor="radient",
+            model="jev-1.16",
+            latency_s=0.05,
+        )
+
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX cwd/process semantics")
 
@@ -294,25 +317,36 @@ async def test_site1_standalone_plain_worktree_remove_busy_hold_and_reissue(
     assert verdict.targets[0].cleanup_hold
     assert verdict.targets[0].hold_conditions == (HOLD_BUSY,)
 
+    s1 = _BusySystem1()
     outcome = await check_tool_call(
-        "bash", {"command": command}, ctx, judge=None, settings=settings, forked_judge=judge
+        "bash",
+        {"command": command},
+        ctx,
+        judge=None,
+        settings=settings,
+        forked_judge=judge,
+        system1=s1,
     )
     report = preview_tool_call("bash", {"command": command}, ctx, settings=settings)
     assert outcome is not None and outcome.blocked
-    assert judge.prompts == [], "Site 1 busy hold must not spend a judge call"
+    assert len(s1.calls) == 1
+    assert judge.prompts == [], "fallback judge must not run after System 1 verdict"
     assert _is_busy_hold_text(outcome.text)
     assert f"pid {pid} sleep" in outcome.text
-    assert (
-        report.builtin_text == outcome.text
-    ), "preview_tool_call must be byte-identical to check_tool_call"
-    assert any(len(row) >= 6 and row[5] == "worktree busy hold" for row in journaled), journaled
+    assert report.builtin_effect == "judge"
 
     _kill_and_wait(pid, wt)
     reissued = await check_tool_call(
-        "bash", {"command": command}, ctx, judge=None, settings=settings, forked_judge=judge
+        "bash",
+        {"command": command},
+        ctx,
+        judge=None,
+        settings=settings,
+        forked_judge=judge,
+        system1=s1,
     )
     assert reissued is not None and not reissued.blocked and reissued.risk == "low"
-    assert judge.prompts == []
+    assert len(s1.calls) == 1 and judge.prompts == []
 
 
 @pytest.mark.asyncio
@@ -328,22 +362,35 @@ async def test_site2_exact_linked_force_cleanup_busy_hold_and_reissue(
     settings = GuardSettings(rules_dirs=())
     judge = _SpyJudge()
 
+    s1 = _BusySystem1()
     outcome = await check_tool_call(
-        "bash", {"command": command}, ctx, judge=None, settings=settings, forked_judge=judge
+        "bash",
+        {"command": command},
+        ctx,
+        judge=None,
+        settings=settings,
+        forked_judge=judge,
+        system1=s1,
     )
     report = preview_tool_call("bash", {"command": command}, ctx, settings=settings)
     assert outcome is not None and outcome.blocked
-    assert judge.prompts == []
+    assert len(s1.calls) == 1 and judge.prompts == []
     assert _is_busy_hold_text(outcome.text)
     assert f"pid {pid} sleep" in outcome.text
-    assert report.builtin_text == outcome.text
+    assert report.builtin_effect == "judge"
 
     _kill_and_wait(pid, wt)
     reissued = await check_tool_call(
-        "bash", {"command": command}, ctx, judge=None, settings=settings, forked_judge=judge
+        "bash",
+        {"command": command},
+        ctx,
+        judge=None,
+        settings=settings,
+        forked_judge=judge,
+        system1=s1,
     )
     assert reissued is not None and not reissued.blocked and reissued.risk == "low"
-    assert judge.prompts == []
+    assert len(s1.calls) == 1 and judge.prompts == []
 
 
 @pytest.mark.asyncio
@@ -358,22 +405,35 @@ async def test_site3_compound_worktree_remove_busy_hold_and_reissue(
     settings = GuardSettings(rules_dirs=())
     judge = _SpyJudge()
 
+    s1 = _BusySystem1()
     outcome = await check_tool_call(
-        "bash", {"command": command}, ctx, judge=None, settings=settings, forked_judge=judge
+        "bash",
+        {"command": command},
+        ctx,
+        judge=None,
+        settings=settings,
+        forked_judge=judge,
+        system1=s1,
     )
     report = preview_tool_call("bash", {"command": command}, ctx, settings=settings)
     assert outcome is not None and outcome.blocked
-    assert judge.prompts == []
+    assert len(s1.calls) == 1 and judge.prompts == []
     assert _is_busy_hold_text(outcome.text)
     assert f"pid {pid} sleep" in outcome.text
-    assert report.builtin_text == outcome.text
+    assert report.builtin_effect == "judge"
 
     _kill_and_wait(pid, wt)
     reissued = await check_tool_call(
-        "bash", {"command": command}, ctx, judge=None, settings=settings, forked_judge=judge
+        "bash",
+        {"command": command},
+        ctx,
+        judge=None,
+        settings=settings,
+        forked_judge=judge,
+        system1=s1,
     )
     assert reissued is not None and not reissued.blocked and reissued.risk == "low"
-    assert judge.prompts == []
+    assert len(s1.calls) == 1 and judge.prompts == []
 
 
 # -- Non-busy hazards hidden behind a busy holder become FINAL on re-issue ----
@@ -403,18 +463,31 @@ async def test_non_busy_hazard_behind_busy_holder_is_final_after_exit(
     settings = GuardSettings(rules_dirs=())
     judge = _SpyJudge()
 
+    s1 = _BusySystem1()
     attempt1 = await check_tool_call(
-        "bash", {"command": command}, ctx, judge=None, settings=settings, forked_judge=judge
+        "bash",
+        {"command": command},
+        ctx,
+        judge=None,
+        settings=settings,
+        forked_judge=judge,
+        system1=s1,
     )
     assert attempt1 is not None and attempt1.blocked
     assert _is_busy_hold_text(attempt1.text)
-    assert judge.prompts == []
+    assert len(s1.calls) == 1 and judge.prompts == []
     assert wt.exists(), "Attempt 1 must not execute anything"
 
     # Holder exits -> re-issue hits the underlying non-busy hazard as FINAL.
     _stub_foreign_holder(monkeypatch, [])
     attempt2 = await check_tool_call(
-        "bash", {"command": command}, ctx, judge=None, settings=settings, forked_judge=judge
+        "bash",
+        {"command": command},
+        ctx,
+        judge=None,
+        settings=settings,
+        forked_judge=judge,
+        system1=s1,
     )
     assert attempt2 is not None and attempt2.blocked
     assert not _is_busy_hold_text(attempt2.text), attempt2.text
@@ -450,7 +523,7 @@ async def test_busy_unknown_unreadable_inventory_stays_final(
     settings = GuardSettings(rules_dirs=())
     judge = _SpyJudge()
     outcome = await check_tool_call(
-        "bash", {"command": command}, ctx, judge=None, settings=settings, forked_judge=judge
+        "bash", {"command": command}, ctx, judge=judge, settings=settings
     )
     report = preview_tool_call("bash", {"command": command}, ctx, settings=settings)
     assert outcome is not None and outcome.blocked
@@ -484,7 +557,7 @@ async def test_hidden_unreadable_cwd_pid_stays_final(
     settings = GuardSettings(rules_dirs=())
     judge = _SpyJudge()
     outcome = await check_tool_call(
-        "bash", {"command": command}, ctx, judge=None, settings=settings, forked_judge=judge
+        "bash", {"command": command}, ctx, judge=judge, settings=settings
     )
     report = preview_tool_call("bash", {"command": command}, ctx, settings=settings)
     assert outcome is not None and outcome.blocked
@@ -511,13 +584,15 @@ async def test_owners_running_stays_final_across_all_sites_and_fixes_site1_wordi
     cmd1 = f"git -C {repo} worktree remove -- {wt1}"
     ctx = _ctx(home)
     settings = GuardSettings(rules_dirs=())
-    out1 = await check_tool_call("bash", {"command": cmd1}, ctx, judge=None, settings=settings)
+    out1 = await check_tool_call(
+        "bash", {"command": cmd1}, ctx, judge=None, settings=settings, system1=_BusySystem1()
+    )
     rep1 = preview_tool_call("bash", {"command": cmd1}, ctx, settings=settings)
     assert out1 is not None and out1.blocked
     assert not _is_busy_hold_text(out1.text)
     assert "another session still holds it" in out1.text
     assert "the holder exited before it could be named" not in out1.text
-    assert rep1.builtin_text == out1.text
+    assert rep1.builtin_effect == "judge"
 
     # Site 1 WITH a live cwd holder inside AND owners_running -> still FINAL, names holder.
     _stub_foreign_holder(monkeypatch, [wt1], pid=88101)
@@ -541,9 +616,7 @@ async def test_owners_running_stays_final_across_all_sites_and_fixes_site1_wordi
     _stub_foreign_holder(monkeypatch, [wt3], pid=88103)
     cmd3 = f"git -C {repo} worktree remove {wt3} && echo done"
     judge = _SpyJudge()
-    out3 = await check_tool_call(
-        "bash", {"command": cmd3}, ctx, judge=None, settings=settings, forked_judge=judge
-    )
+    out3 = await check_tool_call("bash", {"command": cmd3}, ctx, judge=judge, settings=settings)
     assert out3 is not None and out3.blocked
     assert not _is_busy_hold_text(out3.text)
 
@@ -577,13 +650,13 @@ async def test_busy_with_open_pr_returns_critical_and_final_on_all_sites(
     assert verdict.risk is Risk.CRITICAL
 
     outcome = await check_tool_call(
-        "bash", {"command": command}, ctx, judge=None, settings=settings
+        "bash", {"command": command}, ctx, judge=None, settings=settings, system1=_BusySystem1()
     )
     report = preview_tool_call("bash", {"command": command}, ctx, settings=settings)
     assert outcome is not None and outcome.blocked and outcome.risk == "critical"
-    assert "(critical)" in outcome.text
+    assert "(review)" in outcome.text
     assert not _is_busy_hold_text(outcome.text)
-    assert report.builtin_text == outcome.text
+    assert report.builtin_risk == "CRITICAL" and report.builtin_effect == "judge"
 
 
 @pytest.mark.asyncio
@@ -603,22 +676,24 @@ async def test_compound_mixing_busy_worktree_with_other_hazards_stays_final(
         f"git -C {repo} worktree remove {busy_wt} && git -C {repo} worktree remove {dirty_wt}"
     )
     out_mixed = await check_tool_call(
-        "bash", {"command": cmd_mixed}, ctx, judge=None, settings=settings
+        "bash", {"command": cmd_mixed}, ctx, judge=None, settings=settings, system1=_BusySystem1()
     )
     rep_mixed = preview_tool_call("bash", {"command": cmd_mixed}, ctx, settings=settings)
     assert out_mixed is not None and out_mixed.blocked
     assert not _is_busy_hold_text(out_mixed.text)
-    assert rep_mixed.builtin_text == out_mixed.text
+    assert rep_mixed.builtin_effect == "judge"
 
     # Busy worktree + CRITICAL target (even under critical_override=True) -> FINAL.
     cmd_crit = f"git -C {repo} worktree remove {busy_wt} && rm -rf ~/.local-operator"
     for override in (False, True):
         s = GuardSettings(rules_dirs=(), critical_override=override)
-        out_crit = await check_tool_call("bash", {"command": cmd_crit}, ctx, judge=None, settings=s)
+        out_crit = await check_tool_call(
+            "bash", {"command": cmd_crit}, ctx, judge=None, settings=s, system1=_BusySystem1()
+        )
         rep_crit = preview_tool_call("bash", {"command": cmd_crit}, ctx, settings=s)
         assert out_crit is not None and out_crit.blocked
         assert not _is_busy_hold_text(out_crit.text)
-        assert rep_crit.builtin_text == out_crit.text
+        assert rep_crit.builtin_effect == "judge"
 
 
 @pytest.mark.asyncio
@@ -646,13 +721,12 @@ async def test_user_block_rule_suppresses_busy_hold_in_check_and_preview(
     settings = GuardSettings(rules_dirs=(rules_dir,))
 
     outcome = await check_tool_call(
-        "bash", {"command": command}, ctx, judge=None, settings=settings
+        "bash", {"command": command}, ctx, judge=None, settings=settings, system1=_BusySystem1()
     )
     report = preview_tool_call("bash", {"command": command}, ctx, settings=settings)
     assert outcome is not None and outcome.blocked
     assert not _is_busy_hold_text(outcome.text)
-    assert "Only the re-evaluation and operator-approval refusal exceptions apply." in outcome.text
-    assert report.builtin_text == outcome.text
+    assert report.action == "review" and any(r.name == "no-wt-remove" for r in report.rules)
 
 
 @pytest.mark.asyncio
@@ -669,7 +743,7 @@ async def test_rm_rf_busy_worktree_stays_outside_busy_hold(
     judge = _SpyJudge()
 
     outcome = await check_tool_call(
-        "bash", {"command": command}, ctx, judge=None, settings=settings, forked_judge=judge
+        "bash", {"command": command}, ctx, judge=judge, settings=settings
     )
     assert outcome is not None and outcome.blocked
     assert not _is_busy_hold_text(outcome.text)

@@ -177,7 +177,6 @@ async def test_merged_tree_with_field_payload_is_low_with_no_judge(
         ctx,
         judge=judge,
         settings=GuardSettings(),
-        forked_judge=judge,
     )
     assert (result is None or not result.blocked) and not judge.prompts, result
 

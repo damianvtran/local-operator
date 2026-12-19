@@ -264,7 +264,8 @@ async def test_verb_guard_blocks_terminate_and_allows_stop_in_real_loop_under_au
     assert executed == ["aws ec2 stop-instances --instance-ids i-999"]
     tool_msgs = [m for m in end.messages if isinstance(m, Message) and m.role == "tool"]
     assert len(tool_msgs) == 2
-    assert f"{BLOCK_MARKER} [{IRREVERSIBLE_VERB_MISMATCH_RULE}]" in tool_msgs[0].text
+    assert BLOCK_MARKER in tool_msgs[0].text
+    assert IRREVERSIBLE_VERB_MISMATCH_RULE in tool_msgs[0].text
     assert "ok: aws ec2 stop-instances --instance-ids i-999" in tool_msgs[1].text
 
 
@@ -787,7 +788,8 @@ async def test_gen10_agent_loop_enforces_multiturn_eval_browser_and_desktop_clic
     ]
     assert len(tool_results) == 4
     for idx in (0, 1, 2):
-        assert f"{BLOCK_MARKER} [{IRREVERSIBLE_VERB_MISMATCH_RULE}]" in tool_results[idx].text
+        assert BLOCK_MARKER in tool_results[idx].text
+        assert IRREVERSIBLE_VERB_MISMATCH_RULE in tool_results[idx].text
     assert tool_results[3].text == "desktop ok"
 
 

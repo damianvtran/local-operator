@@ -489,7 +489,7 @@ async def test_parent_reader_emits_no_partial_data_on_bad_input(
     [
         ("printf changed > {artifact}", "dangerous-delete (review)"),
         ("rm -rf -- {folder}", "dangerous-delete (review)"),
-        ("rm -rf -- {home}/.local-operator", "dangerous-delete (critical)"),
+        ("rm -rf -- {home}/.local-operator", "dangerous-delete (review)"),
         ("shasum -a 256 -- {home}/.local-operator/guard/install.key", "guard-credential (block)"),
     ],
     ids=["foreign-write", "real-delete", "protected-root", "credential-hash"],

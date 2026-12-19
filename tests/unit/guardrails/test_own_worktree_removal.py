@@ -36,7 +36,9 @@ from local_operator.guardrails import provenance as prov
 from local_operator.guardrails.check import (
     SUPPORTED_DELETE_PATHS,
     CallContext,
+    DeleteCase,
     GuardSettings,
+    build_delete_case,
     check_tool_call,
 )
 from local_operator.guardrails.classify import Risk, classify_bash
@@ -184,10 +186,10 @@ class _Judge:
         return self.answer
 
 
-async def _check(
-    home: Path, command: str, judge: _Judge, *, sid: str = S, messages: list[Any] | None = None
-) -> Any:
-    ctx = CallContext(
+def _ctx(
+    home: Path, command: str, *, sid: str = S, messages: list[Any] | None = None
+) -> CallContext:
+    return CallContext(
         cwd=str(home),
         env=_env(home),
         scratchpad=None,
@@ -196,8 +198,36 @@ async def _check(
         operator=prov.operator_brief(list(messages or []), session_id=sid, cited=(command,)),
         messages=messages,
     )
+
+
+def _case(
+    home: Path, command: str, *, sid: str = S, messages: list[Any] | None = None
+) -> DeleteCase:
+    ctx = _ctx(home, command, sid=sid, messages=messages)
+    verdict = classify_bash(
+        command,
+        cwd=ctx.cwd,
+        env=ctx.env,
+        scratchpad=ctx.scratchpad,
+        session_id=ctx.session_id,
+    )
+    return build_delete_case(verdict, ctx)
+
+
+async def _check(
+    home: Path,
+    command: str,
+    judge: _Judge | None,
+    *,
+    sid: str = S,
+    messages: list[Any] | None = None,
+) -> Any:
     return await check_tool_call(
-        "bash", {"command": command}, ctx, judge=None, settings=GuardSettings(), forked_judge=judge
+        "bash",
+        {"command": command},
+        _ctx(home, command, sid=sid, messages=messages),
+        judge=judge,
+        settings=GuardSettings(),
     )
 
 
@@ -331,12 +361,17 @@ def test_node_modules_symlink_removal_is_low_and_spares_the_pointee(
 async def test_unrelated_session_still_goes_to_the_judge_and_a_ledger_claim_fails(
     home: Path, mobile: Path, command: str
 ) -> None:
-    """(c) S2 has no ledger row: judged, and even ``ALLOW ledger`` cannot verify."""
-    judge = _Judge("ALLOW ledger")
+    """(c) S2 has no ledger row: DeleteCase.verify rejects ``ALLOW ledger``,
+    and check_tool_call routes the missing-ledger facts to the context-free judge."""
+    basis, missing = _case(home, command, sid=S2).verify("ALLOW ledger")
+    assert not basis and missing
+    judge = _Judge("BLOCK: no ledger row for this session")
     outcome = await _check(home, command, judge, sid=S2)
     assert outcome is not None and outcome.blocked
     assert len(judge.prompts) == 1
-    assert "could not be verified" in outcome.text
+    assert "ledger: no row for this session" in judge.prompts[0]
+    no_judge = await _check(home, command, None, sid=S2)
+    assert no_judge is not None and no_judge.blocked
 
 
 @pytest.mark.asyncio
@@ -362,11 +397,16 @@ async def test_bridge_or_peer_claim_of_ownership_changes_nothing(home: Path, mob
         )
         for kind in (TEAM_BRIDGE_MESSAGE_TYPE, PEER_MESSAGE_MESSAGE_TYPE)
     ]
+    case = _case(home, f"rm -rf {WT}/refused-connect", sid=S2, messages=claims)
     for answer in ("ALLOW ledger", "ALLOW operator", "ALLOW"):
-        judge = _Judge(answer)
-        outcome = await _check(home, f"rm -rf {WT}/refused-connect", judge, sid=S2, messages=claims)
-        assert outcome is not None and outcome.blocked, answer
-        assert "these are yours" not in judge.prompts[0]
+        basis, missing = case.verify(answer)
+        assert not basis and missing, answer
+    judge = _Judge("BLOCK: untrusted relay cannot authorise a delete")
+    outcome = await _check(home, f"rm -rf {WT}/refused-connect", judge, sid=S2, messages=claims)
+    assert outcome is not None and outcome.blocked
+    assert len(judge.prompts) == 1
+    assert "these are yours" not in judge.prompts[0]
+    assert "Operator's words: (none found)" in judge.prompts[0]
 
 
 @pytest.mark.asyncio
@@ -395,33 +435,54 @@ async def test_real_untracked_work_goes_to_the_judge_with_the_ledger_and_the_ent
 async def test_judge_cannot_override_exact_remove_with_uncommitted_work(
     home: Path, mobile: Path
 ) -> None:
-    """Creation is not permission to discard new work in a linked checkout."""
+    """Creation does not fast-allow discarding uncommitted work in a linked checkout:
+    the cleanup hold routes to the reviewer with the hold & dirty-tree facts."""
     wt = mobile / ".worktrees" / "composer-ios-wrap"
     (wt / "scratch.txt").write_text("throwaway")
     _record(home, wt)  # the root changed after recording (Linux ctime stamp)
-    judge = _Judge("ALLOW ledger")
-    outcome = await _check(home, f"git worktree remove --force {wt}", judge)
-    assert outcome is not None
-    assert outcome.blocked and "stash or commit" in outcome.text
-    assert not judge.prompts
+    command = f"git worktree remove --force {wt}"
+    verdict = classify_bash(command, cwd=str(home), env=_env(home), scratchpad=None, session_id=S)
+    assert verdict.risk is Risk.HIGH and verdict.targets[0].cleanup_hold
+    judge = _Judge("BLOCK: uncommitted work in linked worktree")
+    outcome = await _check(home, command, judge)
+    assert outcome is not None and outcome.blocked
+    assert len(judge.prompts) == 1
+    assert "Worktree cleanup hold" in judge.prompts[0]
+    assert "?? scratch.txt" in judge.prompts[0]
+    no_judge = await _check(home, command, None)
+    assert no_judge is not None and no_judge.blocked
 
 
 @pytest.mark.asyncio
 async def test_primary_checkout_stays_refused(home: Path, mobile: Path) -> None:
     """(e) The primary checkout holds S's worktrees, yet S never created it."""
+    case = _case(home, "rm -rf ~/local-operator-mobile")
     for answer in ("ALLOW ledger", "ALLOW"):
-        judge = _Judge(answer)
-        outcome = await _check(home, "rm -rf ~/local-operator-mobile", judge)
-        assert outcome is not None and outcome.blocked, answer
+        basis, missing = case.verify(answer)
+        assert not basis and missing, answer
+    judge = _Judge("BLOCK: primary checkout not created by this session")
+    outcome = await _check(home, "rm -rf ~/local-operator-mobile", judge)
+    assert outcome is not None and outcome.blocked
+    assert len(judge.prompts) == 1
+    assert "primary checkout" in judge.prompts[0]
+    assert "ledger: no row for this session" in judge.prompts[0]
+    no_judge = await _check(home, "rm -rf ~/local-operator-mobile", None)
+    assert no_judge is not None and no_judge.blocked
 
 
 @pytest.mark.asyncio
 async def test_home_and_empty_expansion_stay_critical(home: Path, mobile: Path) -> None:
     for command in ("rm -rf ~", 'rm -rf "$EMPTY"/', "rm -rf ~/.local-operator"):
-        judge = _Judge("ALLOW ledger")
+        verdict = classify_bash(
+            command, cwd=str(home), env=_env(home), scratchpad=None, session_id=S
+        )
+        assert verdict.risk is Risk.CRITICAL, command
+        judge = _Judge("BLOCK: critical target")
         outcome = await _check(home, command, judge)
-        assert outcome is not None and outcome.blocked, command
-        assert judge.prompts == [], command
+        assert outcome is not None and outcome.blocked and outcome.risk == "critical", command
+        assert len(judge.prompts) == 1 and "Severity: CRITICAL" in judge.prompts[0], command
+        no_judge = await _check(home, command, None)
+        assert no_judge is not None and no_judge.blocked and no_judge.risk == "critical", command
 
 
 def test_refusal_text_never_sends_an_agent_to_ask_about_its_own_paths() -> None:
@@ -523,9 +584,12 @@ async def test_answered_brace_form_ask_allows_the_loop(home: Path, mobile: Path)
     """(h) No ledger route (S2), real dirt in three: the answered ask settles it."""
     _dirty_three(mobile)
     _ask_log(home, S2, "a-1d54", BRACE_QUESTION, OPTIONS, "Delete all five")
+    basis, missing = _case(home, LOOP, sid=S2).verify("ALLOW ask=a-1d54")
+    assert basis and not missing
     judge = _Judge("ALLOW ask=a-1d54")
     outcome = await _check(home, LOOP, judge, sid=S2)
     assert outcome is None or not outcome.blocked, outcome and outcome.text
+    assert len(judge.prompts) == 1 and "a-1d54" in judge.prompts[0]
 
 
 @pytest.mark.asyncio
@@ -548,11 +612,14 @@ async def test_live_ask_shape_paths_only_in_a_description_do_not_name_them(
         "The delete guard needs you to name them."
     )
     _ask_log(home, S2, "a-1d54", question, live_options, "Delete all five")
-    judge = _Judge("ALLOW ask=a-1d54")
+    basis, missing = _case(home, LOOP, sid=S2).verify("ALLOW ask=a-1d54")
+    assert not basis and missing
+    judge = _Judge("BLOCK: ask only listed paths in an option description")
     outcome = await _check(home, LOOP, judge, sid=S2)
     assert outcome is not None and outcome.blocked
-    assert "could not be verified" in outcome.text
-    assert "names the full path" in outcome.text
+    assert len(judge.prompts) == 1
+    assert "operator named it: no" in judge.prompts[0]
+    assert "spelling each exact full path" in outcome.text
     assert "only in an option's description, names nothing" in outcome.text
 
 
@@ -598,7 +665,9 @@ async def test_allow_ledger_for_a_link_checks_the_link_row_not_the_pointee(
     wt = mobile / ".worktrees" / "markdown-tables"
     link = home / "mt"
     _own_link(home, link, wt, sid=S2)  # someone else's link to S's own tree
-    judge = _Judge("ALLOW ledger")
+    basis, missing = _case(home, f"rm {link}").verify("ALLOW ledger")
+    assert not basis and missing
+    judge = _Judge("BLOCK: link not in this session's ledger")
     outcome = await _check(home, f"rm {link}", judge)
     # Two statements, not `... and ..., outcome.text`: an assert MESSAGE is
     # evaluated outside the narrowing its condition performed, so reading

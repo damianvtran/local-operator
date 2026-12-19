@@ -618,11 +618,14 @@ async def test_force_hold_hints_at_an_unrecorded_add(
     assert (UNRECORDED_ADD_HINT in held.reason) is not recorded, held.reason
     ctx = CallContext(cwd=str(home), env=_env(home), scratchpad=None, session_id=ME)
     report = preview_tool_call("bash", {"command": command}, ctx, settings=GuardSettings())
-    judge = _Judge("ALLOW: must not be asked")
+    assert report.builtin_effect != BUILTIN_PASS, report.render()
+    no_judge = await _check(home, command, None)
+    assert no_judge is not None and no_judge.blocked
+    judge = _Judge("BLOCK: preservation check failed")
     outcome = await _check(home, command, judge)
-    assert outcome is not None and outcome.blocked and judge.prompts == []
-    assert report.builtin_text == outcome.text
+    assert outcome is not None and outcome.blocked and len(judge.prompts) == 1
     assert ("is on record for this tree" in outcome.text) is not recorded
+    assert ("is on record for this tree" in judge.prompts[0]) is not recorded
     assert wt.is_dir()
 
 

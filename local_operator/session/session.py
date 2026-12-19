@@ -5766,6 +5766,11 @@ class Session:
         #: and rebuilt when the layer is toggled. ``None`` (a session built without one)
         #: means the decision has no vendor and the files half degrades to its heuristic.
         supplement_seam: Callable[[], Any] | None = None,
+        #: Pre-execution System 1 guardrail reviewer (Jev 1.16 decision model).
+        #: Attached by the session factory as a zero-import-cost
+        #: :class:`~local_operator.guardrails.review.LazyGuardrailReviewer` and
+        #: inherited by subagent children.
+        guard_system1: Any | None = None,
         # Called each turn with the session's live ``model_label`` so the env
         # block names the running model; accepts it positionally (``...``) and
         # may return sync or async. A provider that ignores the argument is
@@ -8236,6 +8241,7 @@ class Session:
         #: Read by ``ServingSessionHandle`` (the supplement runner's seam). Public like
         #: ``title_fit_check`` because the runtime handle holds the session, not the hooks.
         self.supplement_seam = supplement_seam
+        self._guard_system1 = guard_system1
         #: Set by ``ServingSessionHandle`` to its ``SupplementRunner.on_music_settled``:
         #: the turn highlights must learn when a background music job settles, and the
         #: runner lives on the handle, not here. ``None`` (exec, children, tests) = no-op.
@@ -31093,6 +31099,7 @@ class Session:
                 # ships the live conversation the judge must not be primed by.
                 guard_judge=self._guard_judge,
                 guard_judge_forked=self._guard_judge_forked,
+                guard_system1=self._guard_system1,
                 guard_override_authorised=lambda: frozenset(self._guard_authorised_loosenings),
                 guard_ephemeral_sandbox_deletes=bool(self._ephemeral_sandbox_deletes),
                 # The request render, not the bare one: the stored-location
@@ -33015,6 +33022,7 @@ class Session:
             # prompt block itself (children inherit the parent's).
             injected_guidance=getattr(self._system_blocks_provider, "injected_guidance", ()),
             session_id=self._session_id,
+            guard_system1=self._guard_system1,
             ancestor_session_ids=ancestry,
             bridge_taint=self._bridge_taint,
             inherited_bridge_taint=self._bridge_taint.inherited,

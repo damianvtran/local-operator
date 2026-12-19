@@ -114,20 +114,11 @@ async def _checkpoint_agrees(ctx: CallContext, command: str, expected: Risk) -> 
     assert report.builtin_risk == expected.name, (command, report.builtin_targets)
     deny = _SpyJudge("BLOCK: not asked for")
     denied = await check_tool_call("bash", args, ctx, judge=deny, settings=settings)
-    if expected == Risk.CRITICAL:
-        # Refused before any judge answer, with the preview's exact text.
-        assert denied is not None and denied.blocked, command
-        assert denied.rule == "dangerous-delete"
-        assert deny.calls == 0
-        assert report.action == "refuse"
-        assert report.builtin_text == denied.text
-        allow = _SpyJudge("ALLOW")
-        allowed = await check_tool_call("bash", args, ctx, judge=allow, settings=settings)
-        assert allowed is not None and allowed.blocked and allow.calls == 0
-        assert allowed.text == denied.text
-    elif expected == Risk.HIGH:
-        # The judge decides: a denial blocks, an allowance passes.
+    if expected in (Risk.CRITICAL, Risk.HIGH):
+        # Flagged calls (both CRITICAL and HIGH) route to System 1 / fallback
+        # judge with their exact risk severity; denial blocks, allowance passes.
         assert report.builtin_effect == BUILTIN_JUDGE
+        assert report.action == "review"
         assert denied is not None and denied.blocked, command
         assert denied.rule == "dangerous-delete"
         assert deny.calls == 1
@@ -249,13 +240,14 @@ async def test_pwd_in_a_credential_directory_is_refused_like_a_relative_word(
         relative.builtin_effect,
     )
     assert report.builtin_risk == Risk.HIGH.name
+    assert report.builtin_effect == BUILTIN_JUDGE
     assert "synthetic-not-a-token" not in report.builtin_targets + report.builtin_text
-    judge = _SpyJudge("ALLOW")
+    judge = _SpyJudge("BLOCK: credential-derived path")
     outcome = await check_tool_call(
         "bash", {"command": command}, ctx, judge=judge, settings=settings
     )
-    assert outcome is not None and outcome.blocked and judge.calls == 0
-    assert report.builtin_text == outcome.text
+    assert outcome is not None and outcome.blocked and judge.calls == 1
+    assert "synthetic-not-a-token" not in outcome.text
 
 
 @pytest.mark.asyncio

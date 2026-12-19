@@ -51,25 +51,21 @@ from local_operator.guardrails.check import (
     POLICY_WRITE_RULE,
     CallContext,
     GuardSettings,
+    _build_delete_review_facts,
     _critical_text,
     _output_redactor,
     _safe_text,
+    _sqlite_hint,
     _targets_text,
-    _vanished_delete_text,
     apply_cleanup_consent,
     build_delete_case,
     builtin_branch,
     cleanup_consent_fresh,
-    cleanup_hold_text,
-    credential_refusal_text,
     escalate_asked_targets,
-    eval_cwd_refusal,
     eval_delete_ranking,
     eval_delete_verdict,
     evidence_write_verdict,
     guard_version,
-    incomplete_delete_review,
-    lapsed_refusal_reason,
     read_settings,
     review_text,
     rule_block_text,
@@ -77,8 +73,15 @@ from local_operator.guardrails.check import (
     stamp_guard_version,
     worktree_flagged,
 )
-from local_operator.guardrails.classify import Verdict, classify_bash
+from local_operator.guardrails.classify import (
+    RankedTarget,
+    Risk,
+    Verdict,
+    classify_bash,
+    classify_targets,
+)
 from local_operator.guardrails.policy import hit_facts, hits_text, policy_hits
+from local_operator.guardrails.resolve import CallReview, Target
 from local_operator.guardrails.rules import call_text, load_rules
 from local_operator.guardrails.secret_transform import (
     SECRET_TRANSFORM_RULE,
@@ -308,7 +311,8 @@ class PreviewReport:
 _EFFECT_WORDS = {
     BUILTIN_PASS: "runs; your rules are consulted next",
     BUILTIN_JUDGE: (
-        "goes to the judge BEFORE your rules; if it is allowed, your rules are consulted next"
+        "goes to System 1 / fallback judge BEFORE your rules; if it is allowed, "
+        "your rules are consulted next"
     ),
     BUILTIN_REFUSE_CRITICAL: "refused outright, no model call, before your rules are read",
     BUILTIN_REFUSE_CREDENTIAL: (
@@ -369,10 +373,6 @@ def preview_tool_call(
     private = _output_redactor(context.env)
     live = settings if settings is not None else read_settings(authorised=authorised)
     rules = load_rules(*live.rules_dirs) if live.enabled else load_rules(None)
-    # Match ``check._check_tool_call`` byte-for-byte: a matching user ``block``
-    # rule suppresses ``(busy hold)`` so preview never advertises a retry that
-    # a user block rule forbids.
-    user_block_matches = any(r.action == "block" and r.matches(tool_name, args) for r in rules.user)
 
     verdict: Verdict | None = None
     effect = ""
@@ -402,91 +402,128 @@ def preview_tool_call(
             from local_operator.guardrails.removals import python_literals
 
             paths = python_literals(code)
-            if any(not os.path.isabs(path) for path in paths):
-                # Static preview has no idle worker/epoch witness. It cannot
-                # promise that a relative literal would pass live execution.
-                effect = BUILTIN_HOLD_CLEANUP
-                builtin_text = eval_cwd_refusal().text
-            flagged = (
-                eval_delete_ranking(
-                    [path for path in paths if os.path.isabs(path)], context.session_id
+            abs_paths = [path for path in paths if os.path.isabs(path)]
+            has_relative = any(not os.path.isabs(path) for path in paths)
+            flagged = eval_delete_ranking(abs_paths, context.session_id) if abs_paths else ()
+            if has_relative:
+                # Relative shutil.rmtree literal routes to System 1 triage with
+                # unknown-cwd context, while still surfacing any absolute
+                # CRITICAL / HIGH literal paths alongside the unverified-cwd note.
+                rel_reason = (
+                    "shutil.rmtree called with a relative path while the Python "
+                    "worker's current directory could not be verified"
                 )
-                if paths
-                else ()
-            )
-            if flagged and not effect:
+                extra_targets: list[RankedTarget] = []
+                extra_reasons: list[str] = []
+                seen_paths: set[str] = set()
+                if flagged:
+                    context = replace(context, eval_delete_paths=flagged)
+                    eval_v = eval_delete_verdict(flagged)
+                    extra_targets.extend(eval_v.targets)
+                    for rt in eval_v.targets:
+                        if rt.path:
+                            seen_paths.add(rt.path)
+                        if rt.reason:
+                            extra_reasons.append(rt.reason)
+                if abs_paths:
+                    abs_verdict = classify_targets(
+                        [
+                            Target(path=p, raw_path=p, op="delete", program="shutil.rmtree")
+                            for p in abs_paths
+                        ],
+                        (),
+                        env=context.env,
+                        scratchpad=context.scratchpad,
+                        session_id=context.session_id,
+                    )
+                    for rt in abs_verdict.flagged_targets:
+                        if rt.path and rt.path in seen_paths and rt.risk is not Risk.CRITICAL:
+                            continue
+                        if rt.path:
+                            seen_paths.add(rt.path)
+                        extra_targets.append(rt)
+                        if rt.reason:
+                            extra_reasons.append(rt.reason)
+                rel_target = RankedTarget(
+                    Target(
+                        path=None,
+                        op="delete",
+                        program="shutil.rmtree",
+                        unknown_cwd=True,
+                    ),
+                    Risk.HIGH,
+                    rel_reason,
+                )
+                all_targets = [*extra_targets, rel_target]
+                max_risk = max((t.risk for t in all_targets), default=Risk.HIGH)
+                verdict = Verdict(
+                    risk=max_risk,
+                    targets=all_targets,
+                    reasons=list(dict.fromkeys([*extra_reasons, rel_reason])),
+                )
+            elif flagged:
                 context = replace(context, eval_delete_paths=flagged)
                 verdict = eval_delete_verdict(flagged)
         if verdict is not None:
             if tool_name in ("bash", "eval"):
-                # Same ranking the checkpoint applies (unanswered asks lift LOW).
+                # Same ranking the checkpoint applies (unanswered asks lift LOW
+                # deletes while preserving resolved non-clobbering moves at LOW).
                 verdict = escalate_asked_targets(verdict, context)
                 before_consent = verdict
                 verdict = apply_cleanup_consent(verdict, context)
-                builtin_targets = _targets_text(verdict, redact=private)
+                builtin_targets = _targets_text(verdict, redact=private, command=command)
                 effect = builtin_branch(verdict, critical_override=live.critical_override)
-                if effect == BUILTIN_REFUSE_CRITICAL:
-                    builtin_text = _critical_text(verdict)
-                elif effect == BUILTIN_REFUSE_CREDENTIAL:
-                    builtin_text = credential_refusal_text(command)
-                elif effect == BUILTIN_HOLD_CLEANUP:
-                    builtin_text = cleanup_hold_text(
-                        verdict, allow_busy_hold=not user_block_matches
-                    )
-                elif effect == BUILTIN_REFUSE_VANISHED:
-                    builtin_text = _vanished_delete_text()
-                elif effect == BUILTIN_JUDGE and not cleanup_consent_fresh(
-                    before_consent, verdict, context
-                ):
-                    effect = BUILTIN_HOLD_CLEANUP
-                    builtin_text = cleanup_hold_text(verdict, allow_busy_hold=False)
-                elif effect == BUILTIN_JUDGE:
+                if effect == BUILTIN_JUDGE:
                     case = build_delete_case(verdict, context)
-                    builtin_facts = (*case.facts, *case.evidence.describe())
+                    review_cmd = (
+                        command if tool_name == "bash" else str(args.get("code") or "shutil.rmtree")
+                    )
+                    builtin_facts = _build_delete_review_facts(
+                        review_cmd, verdict, case, builtin_targets
+                    )
                     if case.excluded:
                         builtin_facts += (f"excluded as untrusted: {case.excluded}",)
+                    has_special_flag = (
+                        verdict.risk is Risk.CRITICAL
+                        or verdict.vanished_delete_operands
+                        or any(
+                            t.cleanup_hold or t.target.credential_derived for t in verdict.targets
+                        )
+                        or any(r is CallReview.FORWARDED_HELPER for r in verdict.reasons)
+                    )
                     consent_paths = frozenset(
                         r.target.path
                         for r in verdict.targets
                         if r.cleanup_consent and r.target.path
                     )
-                    proven = (
-                        case.evidence_basis(consent_paths)
-                        if consent_paths
-                        else case.evidence_basis()
-                    )
-                    if proven and not cleanup_consent_fresh(before_consent, verdict, context):
-                        effect = BUILTIN_HOLD_CLEANUP
-                        builtin_text = cleanup_hold_text(verdict, allow_busy_hold=False)
-                    elif proven:
-                        # The checkpoint allows this without the judge
-                        # (``DeleteCase.evidence_basis``); report that branch.
+                    if consent_paths and not cleanup_consent_fresh(
+                        before_consent, verdict, context
+                    ):
+                        proven = ""
+                        builtin_facts += (
+                            "Note: prior cleanup consent is no longer fresh or safe on recheck; "
+                            "requires review.",
+                        )
+                    else:
+                        proven = (
+                            ""
+                            if has_special_flag
+                            else (
+                                case.evidence_basis(consent_paths)
+                                if consent_paths
+                                else case.evidence_basis()
+                            )
+                        )
+                    if proven:
                         effect = BUILTIN_PASS
                         builtin_facts += (f"allowed without the judge: {proven}",)
-                    elif case.lapsed_only:
-                        # The checkpoint refuses a path only a non-consenting ask
-                        # points at before any judge runs (QA R1-Q1): say so,
-                        # rather than naming a judge that never runs.
-                        effect = BUILTIN_REFUSE_LAPSED
-                        builtin_text = review_text(
-                            DANGEROUS_DELETE_RULE,
-                            lapsed_refusal_reason(case),
-                            builtin_targets,
-                            worktree=worktree_flagged(verdict),
-                        )
-                    elif tool_name == "bash" and (
-                        refusal := incomplete_delete_review(
-                            command, builtin_targets, redact=private
-                        )
-                    ):
-                        effect = BUILTIN_REFUSE_INCOMPLETE
-                        builtin_text = refusal
                     else:
                         builtin_text = review_text(
                             DANGEROUS_DELETE_RULE,
                             "<judge reason>",
                             builtin_targets,
                             worktree=worktree_flagged(verdict),
+                            hint=_sqlite_hint(verdict),
                         )
             if tool_name == "bash" and command.strip() and effect not in _REFUSING:
                 transform_hit = check_secret_transform_leak(command)
@@ -518,12 +555,7 @@ def preview_tool_call(
                     effect = BUILTIN_JUDGE
                     builtin_rule = POLICY_WRITE_RULE
                     builtin_targets = hits_text(hits)
-                    builtin_facts = (
-                        *hit_facts(tool_name, args, hits),
-                        "refused without the judge when the session has no trusted operator "
-                        "words (a subagent or an agent-opened session): the operator's typed "
-                        "request or an approved `ask` answer settles it",
-                    )
+                    builtin_facts = hit_facts(tool_name, args, hits)
                     builtin_text = review_text(POLICY_WRITE_RULE, "<judge reason>", builtin_targets)
     finally:
         prov.FORGE_AUTH.reset(forge_token)
@@ -591,13 +623,17 @@ def preview_tool_call(
         blocked = entry
 
     first_review = next((entry for entry in matched if entry.action == "review"), None)
-    if tool_name == "eval" and effect == BUILTIN_JUDGE and verdict is not None:
-        # The concrete eval guard is the first decision the cell meets. Do
-        # not present a top-level allow while that gate still needs review.
+    if effect == BUILTIN_JUDGE:
+        # The built-in System 1 / fallback-judge review is the FIRST decision
+        # the call meets (before user rules). Never present a top-level ALLOW
+        # or WARN while that gate still needs review — otherwise re-evaluation
+        # checks (``report.action in ("allow", "warn")``) would treat a flagged
+        # call as cleared.
         return PreviewReport(
             **base,
             action="review",
-            rule=DANGEROUS_DELETE_RULE,
+            rule=builtin_rule,
+            warnings=() if blocked is not None else tuple(collected),
             rules=tuple(matched),
             not_evaluated=tuple(unreachable),
         )
