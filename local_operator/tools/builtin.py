@@ -35700,7 +35700,32 @@ async def _browser_network(
                     "Request bodies are in private mode-0600 session scratch files; "
                     "inspect locally without printing secrets."
                 )
-        return _text(tool_call_id, "browser", json.dumps(safe, indent=2, default=str))
+        rendered = json.dumps(safe, indent=2, default=str)
+        # Every other browser read is held to BROWSER_TEXT_LIMIT_CHARS; this one
+        # was the lone exception, and a capture's ring buffer (hundreds of
+        # near-identical image GETs) put 20-95 KB of repetitive JSON into the
+        # transcript per call. It rides the harness's bounded-inline + spill
+        # path instead of a plain cut so nothing is lost: the inline body stays
+        # valid JSON with `_elided` markers and the FULL text is one
+        # `read spill://...` away.
+        #
+        # What gets spilled is `rendered` and nothing else, so the privacy
+        # invariants hold by construction. It is built from `safe`, i.e. strictly
+        # AFTER the metadata allowlist, URL redaction and the body-file facts
+        # (paths only, never body bytes) were applied; `raw` is never in scope of
+        # this call, so a spill file cannot hold anything the inline result could
+        # not. `request_body_files` / `security` stay top-level keys of the inline
+        # JSON (the compaction trims containers, not the handful of summary keys),
+        # but past ~8 bodies the inline `request_body_files` list is cut with an
+        # `_elided` count; the spilled copy always carries every path.
+        #
+        # `_spill` never raises: a store that cannot be written degrades to
+        # structured inline truncation (details stay None) rather than failing the
+        # read, which would run the rollback below and discard body files the
+        # model has not yet been told about. A result at or under the limit comes
+        # back unchanged with `details=None`, byte-and-shape identical to before.
+        text, spill = spill_truncate(rendered, "browser", context, BROWSER_TEXT_LIMIT_CHARS)
+        return _text(tool_call_id, "browser", text, details=spill)
     except Exception as exc:
         # Never include the host payload in an error: it may contain body bytes.
         # A read that failed part-way leaves no artefact behind, so "nothing was

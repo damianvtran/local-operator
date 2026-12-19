@@ -6,10 +6,12 @@ import asyncio
 import base64
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 import local_operator.tools.builtin as builtin
+import local_operator.tools.spill as spill_store
 from local_operator.browser_bridge.protocol import (
     CAPABILITY_GATED_METHODS,
     COMMAND_TIMEOUTS,
@@ -499,3 +501,355 @@ def test_a_body_without_an_entry_id_rolls_back_and_persists_nothing(monkeypatch,
     assert result.is_error
     scratch = tmp_path / "scratch"
     assert not scratch.exists() or not list(scratch.glob("network-request-*.body"))
+
+
+# --- oversized reads spill instead of dumping inline --------------------------
+#
+# Fleet evidence (session 9bfa62cfa675): seven `network_read` results of 10,556 to
+# 94,345 chars -- 42-200 near-identical image GETs each -- went into the
+# transcript whole, the only browser read with no ceiling. They now ride the
+# harness's bounded-inline + `spill://` path. These tests pin that the inline
+# result is bounded, that NOTHING is lost (the full text is in the spill), and
+# that the spill can never hold more than the inline result was allowed to.
+
+
+@pytest.fixture(autouse=True)
+def isolated_spill_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Point the spill store at tmp so an oversized read never touches ~/.local-operator."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.delenv(spill_store.SPILL_MAX_BYTES_ENV, raising=False)
+    return tmp_path / "cfg"
+
+
+_LIMIT = builtin.BROWSER_TEXT_LIMIT_CHARS
+# Footer + the marker's span annotation on top of the inline budget. The measured
+# worst case across the fleet-calibrated payloads is ~100 chars over the limit.
+_BOUND = _LIMIT + 1_200
+
+
+def _image_entry(index: int, *, safe: bool = False, pad: int = 0) -> dict[str, Any]:
+    """One synthetic example.test image GET carrying only allowlisted keys.
+
+    `safe=True` is the expected post-redaction form, written out by hand (query
+    VALUES replaced, keys kept) so the assertions do not lean on the function
+    under test to compute their own expectation.
+    """
+    query = "w=<redacted>&sig=<redacted>" if safe else f"w=640&sig=secret{index}"
+    return {
+        "id": index,
+        "request_id": f"1000.{index:05d}",
+        "method": "GET",
+        "url": f"https://cdn.example.test/img/{index}/photo{'p' * pad}.jpg?{query}",
+        "status": 200,
+        "duration_ms": 41.5,
+        "resource_type": "Image",
+        "loader_id": "LOADER-0001",
+        "frame_id": "FRAME-0001",
+        "wall_time": 1766000000.25,
+        "encoded_data_length": 20480 + index,
+        "from_cache": False,
+        "finished": True,
+    }
+
+
+def _summary(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    # The host's ring buffer reports 500 captured and the overflow it evicted.
+    return {"active": True, "count": 500, "dropped": 345, "entries": entries}
+
+
+def _bridge(monkeypatch, payload: dict[str, Any], wires: list[dict[str, Any]] | None = None):
+    async def fake_bridge(tool_call_id, action, wire, *, surface="", client=None):
+        if wires is not None:
+            wires.append(wire)
+        # A fresh copy per call: `_browser_network` pops body keys off the entries.
+        return json.loads(json.dumps(payload)), None
+
+    monkeypatch.setattr(builtin, "_bridge_call", fake_bridge)
+
+
+def _read(ctx: ToolContext, **params):
+    return asyncio.run(
+        builtin._browser_network("call", _surface(), "network_read", _params(**params), ctx)
+    )
+
+
+def _spilled_text(handle: str) -> str:
+    """The stored full text, exactly as `read spill://...` would page it."""
+    lines, _total = spill_store.get_store().read_lines(handle, 1, None) or ([], 0)
+    return "\n".join(lines)
+
+
+def _inline_json(text: str) -> dict[str, Any]:
+    """The JSON body of a spilled result, i.e. everything before the footer."""
+    head, footer, _rest = text.partition("\n[Output was")
+    assert footer, "an elided result carries the spill footer"
+    return json.loads(head)
+
+
+def _every_stored_byte(root: Path) -> bytes:
+    return b"".join(p.read_bytes() for p in root.rglob("*") if p.is_file())
+
+
+def test_small_read_is_byte_identical_and_never_spills(monkeypatch, tmp_path):
+    entries = [_image_entry(i, safe=True) for i in range(1, 4)]
+    expected = json.dumps(_summary(entries), indent=2, default=str)
+    assert len(expected) < _LIMIT
+    # The host sees the RAW url; the model sees the redacted one, byte for byte.
+    _bridge(monkeypatch, _summary([_image_entry(i) for i in range(1, 4)]))
+    result = _read(_ctx(tmp_path))
+    assert result.text == expected
+    # `details` stays None (not {}), the same shape every small result had.
+    assert result.details is None
+    assert "spill://" not in result.text
+    assert not (tmp_path / "cfg").exists()
+
+
+def test_the_limit_is_inclusive_a_read_exactly_at_it_is_not_spilled(monkeypatch, tmp_path):
+    def rendered(pad: int) -> str:
+        entries = [_image_entry(i, safe=True) for i in range(1, 11)]
+        entries[0] = _image_entry(1, safe=True, pad=pad)
+        return json.dumps(_summary(entries), indent=2, default=str)
+
+    # Pad one path until the rendering is exactly the limit, then one char over.
+    pad = _LIMIT - len(rendered(0))
+    assert pad > 0 and len(rendered(pad)) == _LIMIT
+    for size, spilled in ((pad, False), (pad + 1, True)):
+        entries = [_image_entry(i) for i in range(1, 11)]
+        entries[0] = _image_entry(1, pad=size)
+        _bridge(monkeypatch, _summary(entries))
+        result = _read(_ctx(tmp_path))
+        assert (result.details is not None) is spilled
+        if not spilled:
+            assert result.text == rendered(pad)
+
+
+def test_oversized_read_is_bounded_and_the_full_text_is_recoverable(monkeypatch, tmp_path):
+    # Shape of the 94,345-char fleet case: resource_type + limit=200, 200 image GETs.
+    wires: list[dict[str, Any]] = []
+    _bridge(monkeypatch, _summary([_image_entry(i) for i in range(1, 201)]), wires)
+    expected = json.dumps(
+        _summary([_image_entry(i, safe=True) for i in range(1, 201)]), indent=2, default=str
+    )
+    assert len(expected) > 70_000
+
+    result = _read(_ctx(tmp_path), resource_type="Image", limit=200)
+
+    # The wire request is untouched by the spill.
+    assert wires[0]["resource_type"] == "Image" and wires[0]["limit"] == 200
+    assert not result.is_error
+    assert len(result.text) < _BOUND
+    assert len(result.text) < len(expected) / 8
+
+    # A handle the model can follow, and the same handle in `details`.
+    assert result.details is not None
+    handle = result.details["spill"]["handle"]
+    assert handle.startswith("spill://") and handle in result.text
+    assert "SAVED" in result.text
+
+    # The inline body is still JSON, says what it left out, and keeps the summary.
+    inline = _inline_json(result.text)
+    assert (inline["active"], inline["count"], inline["dropped"]) == (True, 500, 345)
+    marker = inline["entries"][-1]["_elided"]
+    assert marker == {"omitted_items": 200 - (len(inline["entries"]) - 1), "total_items": 200}
+    assert inline["entries"][0]["id"] == 1
+
+    # Nothing was dropped: the stored copy IS the pre-change rendering, byte for byte.
+    assert _spilled_text(handle) == expected
+
+
+def test_the_spill_is_recoverable_through_the_real_read_path(monkeypatch, tmp_path):
+    import re
+
+    _bridge(monkeypatch, _summary([_image_entry(i) for i in range(1, 201)]))
+    expected = json.dumps(
+        _summary([_image_entry(i, safe=True) for i in range(1, 201)]), indent=2, default=str
+    )
+    result = _read(_ctx(tmp_path), resource_type="Image", limit=200)
+    assert result.details is not None
+    handle = result.details["spill"]["handle"]
+    total_lines = result.details["spill"]["lines"]
+    assert total_lines == len(expected.splitlines())
+
+    # Page the handle exactly as the model would: `read(path=handle, range="a-b")`.
+    recovered: list[str] = []
+    for start in range(1, total_lines + 1, 120):
+        page = builtin._read_spill("read", handle, f"{start}-{start + 119}")
+        assert not page.is_error
+        header, _newline, body = page.text.partition("\n")
+        assert header.startswith(handle)
+        for row in body.splitlines():
+            match = re.match(r"\s*\d+\| ", row)
+            assert match, row
+            recovered.append(row[match.end() :])
+    assert "\n".join(recovered) == expected
+
+    # And the search route the footer advertises finds a late entry the inline view elided.
+    search = builtin._read_spill("read", f"{handle}?q=/img/200/", None)
+    assert not search.is_error and "/img/200/" in search.text
+
+
+def test_an_oversized_read_never_leaks_what_the_allowlist_removes(monkeypatch, tmp_path):
+    body = b"do-not-render-body-bytes"
+    hostile = []
+    for i in range(1, 61):
+        entry = _image_entry(i)
+        entry["url"] = f"https://cdn.example.test/acs/{i}?SAMLResponse=private&RelayState=private"
+        entry["request_body_base64"] = base64.b64encode(body).decode()
+        entry["headers"] = {"Authorization": "private"}
+        entry["unknown_extra_field"] = "private"
+        hostile.append(entry)
+    payload = _summary(hostile)
+    payload["host_secret_summary"] = "private"
+    _bridge(monkeypatch, payload)
+
+    result = _read(_ctx(tmp_path))  # metadata-only read: bodies are opt-in
+
+    assert result.details is not None
+    full = _spilled_text(result.details["spill"]["handle"])
+    assert len(full) > _LIMIT and len(result.text) < _BOUND
+    stored = _every_stored_byte(tmp_path / "cfg")
+    for surface in (result.text.encode(), full.encode(), stored):
+        for forbidden in (
+            b"private",
+            body,
+            base64.b64encode(body),
+            b"headers",
+            b"Authorization",
+            b"unknown_extra_field",
+            b"host_secret_summary",
+            b"request_body_base64",
+        ):
+            assert forbidden not in surface, forbidden
+    # Redaction is applied, not merely "no secret": the query keys remain, values are gone.
+    assert "SAMLResponse=<redacted>&RelayState=<redacted>" in full
+    assert "SAMLResponse=<redacted>" in result.text
+    # Metadata-only: no body file was written.
+    assert not (tmp_path / "scratch").exists()
+
+
+def _body_entries(bodies: list[bytes], filler: int) -> list[dict[str, Any]]:
+    entries = [
+        {**_image_entry(i), "request_body_base64": base64.b64encode(data).decode()}
+        for i, data in enumerate(bodies, start=1)
+    ]
+    entries += [_image_entry(i) for i in range(len(bodies) + 1, len(bodies) + 1 + filler)]
+    return entries
+
+
+def test_an_oversized_body_read_keeps_the_body_contract(monkeypatch, tmp_path):
+    bodies = [
+        b"SAMLResponse=synthetic-body-one",
+        b"RelayState=synthetic-body-two",
+        b"token=synthetic-body-three",
+    ]
+    _bridge(monkeypatch, _summary(_body_entries(bodies, filler=60)))
+    ctx = _ctx(tmp_path)
+
+    result = _body_read(ctx)
+
+    assert not result.is_error
+    assert result.details is not None and len(result.text) < _BOUND
+    full = _spilled_text(result.details["spill"]["handle"])
+    assert len(full) > 3 * _LIMIT
+    payload = json.loads(full)
+
+    # Bodies are on disk, private, and exactly what the host sent -- attributed by id.
+    files = sorted((tmp_path / "scratch").glob("network-request-*.body"))
+    assert len(files) == 3
+    for path in files:
+        assert path.stat().st_mode & 0o777 == 0o600
+    by_id = {e["id"]: e for e in payload["entries"] if "request_body_file" in e}
+    assert sorted(by_id) == [1, 2, 3]
+    for index, data in enumerate(bodies, start=1):
+        assert Path(by_id[index]["request_body_file"]).read_bytes() == data
+        assert by_id[index]["request_body_bytes"] == len(data)
+
+    # `request_body_files` and `security` are in the FULL (spilled) JSON...
+    assert payload["request_body_files"] == [by_id[i]["request_body_file"] for i in (1, 2, 3)]
+    assert "mode-0600" in payload["security"]
+    # ...and survive the inline compaction too: they are top-level keys, which the
+    # compaction trims last, so the model is told where the bodies are and how to
+    # treat them without a second call.
+    inline = _inline_json(result.text)
+    assert inline["request_body_files"] == payload["request_body_files"]
+    assert inline["security"] == payload["security"]
+
+    # Paths only, never bytes -- in the inline text, the spill, or anything stored.
+    stored = _every_stored_byte(tmp_path / "cfg")
+    for surface in (result.text.encode(), full.encode(), stored):
+        for data in bodies:
+            assert data not in surface
+            assert base64.b64encode(data) not in surface
+
+
+def test_many_bodies_are_all_listed_in_the_spill_and_counted_inline(monkeypatch, tmp_path):
+    """Past ~8 bodies the inline path list is cut, with a count; nothing is lost."""
+    bodies = [f"token=synthetic-{i}".encode() for i in range(30)]
+    _bridge(monkeypatch, _summary(_body_entries(bodies, filler=100)))
+
+    result = _body_read(_ctx(tmp_path))
+
+    assert not result.is_error and result.details is not None
+    full = json.loads(_spilled_text(result.details["spill"]["handle"]))
+    assert len(full["request_body_files"]) == 30
+    assert all(Path(p).stat().st_mode & 0o777 == 0o600 for p in full["request_body_files"])
+    inline = _inline_json(result.text)
+    # The keys survive; the list says how many paths it left out.
+    assert "security" in inline and "request_body_files" in inline
+    paths = [p for p in inline["request_body_files"] if isinstance(p, str)]
+    marker = inline["request_body_files"][-1]["_elided"]
+    assert marker["total_items"] == 30 and marker["omitted_items"] == 30 - len(paths) > 0
+    assert paths == full["request_body_files"][: len(paths)]
+
+
+def test_a_store_that_cannot_write_degrades_to_bounded_text_and_keeps_the_bodies(
+    monkeypatch, tmp_path
+):
+    bodies = [b"SAMLResponse=synthetic-body-one", b"RelayState=synthetic-body-two"]
+    _bridge(monkeypatch, _summary(_body_entries(bodies, filler=60)))
+    # A config "directory" that is a regular file: the REAL store write fails.
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x")
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(blocker))
+    assert spill_store.get_store().write("probe", tool_name="browser", session_id="s") is None
+
+    result = _body_read(_ctx(tmp_path))
+
+    # Not an error: failing here would run the rollback and unlink bodies the read
+    # was about to report. The result is bounded, has no route it cannot honour, and
+    # the body files are still on disk.
+    assert not result.is_error
+    assert result.details is None
+    assert len(result.text) <= _LIMIT
+    assert "spill://" not in result.text
+    assert builtin.BASH_TRUNCATION_MARKER in result.text
+    json.loads(result.text.removesuffix(builtin.BASH_TRUNCATION_MARKER))
+    files = list((tmp_path / "scratch").glob("network-request-*.body"))
+    assert len(files) == 2 and all(p.stat().st_mode & 0o777 == 0o600 for p in files)
+
+
+def test_a_spill_that_returns_none_never_reaches_the_body_rollback(monkeypatch, tmp_path):
+    """`_spill` returning None is its whole failure contract; the tool must not depend on more."""
+    bodies = [b"SAMLResponse=synthetic-body-one"]
+    _bridge(monkeypatch, _summary(_body_entries(bodies, filler=60)))
+    monkeypatch.setattr(builtin, "_spill", lambda *args, **kwargs: None)
+
+    result = _body_read(_ctx(tmp_path))
+
+    assert not result.is_error and result.details is None
+    assert len(result.text) <= _LIMIT
+    assert len(list((tmp_path / "scratch").glob("network-request-*.body"))) == 1
+
+
+def test_a_session_that_cannot_read_spills_gets_no_dead_handle(monkeypatch, tmp_path):
+    _bridge(monkeypatch, _summary([_image_entry(i) for i in range(1, 201)]))
+    ctx = _ctx(tmp_path)
+    ctx.spill_readable = False
+
+    result = _read(ctx)
+
+    # Stored (the harness reads it back) but never advertised: a footer naming a
+    # `read` this session cannot make teaches a call that fails.
+    assert result.details is not None and "spill" in result.details
+    assert "spill://" not in result.text
+    assert len(result.text) <= _LIMIT
