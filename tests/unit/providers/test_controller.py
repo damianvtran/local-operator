@@ -4531,6 +4531,132 @@ def test_enrich_prices_replaces_echo_names_fills_free_and_unpriced_and_blocks_op
     assert or_anth.reasoning_efforts is None, "non-catalogue provider must not gain effort ladder"
 
 
+def test_enrich_prices_and_refresh_preserve_curated_title_case_names(tmp_path, monkeypatch) -> None:
+    """Curated title-case names (``GPT-4o``, ``Grok-3``, ``GLM-5``,
+    ``GLM-4.7-Flash``) are real human names, so ``_enrich_prices`` must not
+    overwrite them with OpenRouter strings and ``_refresh_price_catalogue_for_rows``
+    must not treat them as missing."""
+    from local_operator.model import prices
+    from local_operator.providers.controller import (
+        _enrich_prices,
+        _refresh_price_catalogue_for_rows,
+    )
+
+    _projection(monkeypatch, {})
+    refresh_calls: list[list[tuple[str, str]]] = []
+
+    def spy_refresh(missing, **_kwargs):
+        refresh_calls.append(list(missing))
+        return {}, False
+
+    monkeypatch.setattr(prices, "refresh_models_dev_providers", spy_refresh)
+
+    openai_def = get_provider_definition("openai")
+    xai_def = get_provider_definition("xai")
+    zai_def = get_provider_definition("zai")
+    openrouter_def = get_provider_definition("openrouter")
+    assert (
+        openai_def is not None
+        and xai_def is not None
+        and zai_def is not None
+        and openrouter_def is not None
+    )
+
+    listed = [
+        (
+            openai_def,
+            [
+                DiscoveredModel(
+                    id="gpt-4o",
+                    name="GPT-4o",
+                    context_window=128_000,
+                    max_tokens=16_384,
+                    input_price=2.5,
+                    output_price=10.0,
+                    supports_audio_input=False,
+                )
+            ],
+        ),
+        (
+            xai_def,
+            [
+                DiscoveredModel(
+                    id="grok-3",
+                    name="Grok-3",
+                    context_window=131_072,
+                    max_tokens=16_384,
+                    input_price=3.0,
+                    output_price=15.0,
+                    supports_audio_input=False,
+                )
+            ],
+        ),
+        (
+            zai_def,
+            [
+                DiscoveredModel(
+                    id="glm-5",
+                    name="GLM-5",
+                    context_window=200_000,
+                    max_tokens=16_384,
+                    input_price=1.0,
+                    output_price=3.0,
+                    supports_audio_input=False,
+                ),
+                DiscoveredModel(
+                    id="glm-4.7-flash",
+                    name="GLM-4.7-Flash",
+                    context_window=200_000,
+                    max_tokens=16_384,
+                    free=True,
+                    supports_audio_input=False,
+                ),
+            ],
+        ),
+        (
+            openrouter_def,
+            [
+                DiscoveredModel(
+                    id="openai/gpt-4o",
+                    name="OpenAI: GPT-4o",
+                    context_window=128_000,
+                    input_price=2.5,
+                    output_price=10.0,
+                ),
+                DiscoveredModel(
+                    id="x-ai/grok-3",
+                    name="xAI: Grok 3",
+                    context_window=131_072,
+                    input_price=3.0,
+                    output_price=15.0,
+                ),
+                DiscoveredModel(
+                    id="z-ai/glm-5",
+                    name="Z.AI: GLM 5",
+                    context_window=200_000,
+                    input_price=1.0,
+                    output_price=3.0,
+                ),
+                DiscoveredModel(
+                    id="z-ai/glm-4.7-flash",
+                    name="Z.AI: GLM 4.7 Flash",
+                    context_window=200_000,
+                    input_price=0.5,
+                    output_price=1.5,
+                ),
+            ],
+        ),
+    ]
+
+    assert _refresh_price_catalogue_for_rows(listed, cache_dir=tmp_path) is False
+    assert refresh_calls == []
+
+    enriched = _enrich_prices(listed, cache_dir=tmp_path)
+    assert enriched["openai"][0].name == "GPT-4o"
+    assert enriched["xai"][0].name == "Grok-3"
+    assert [row.name for row in enriched["zai"]] == ["GLM-5", "GLM-4.7-Flash"]
+
+
 # ---------------------------------------------------------------------------
 # Credential-change invalidation (ported from bbqben's #535)
 # ---------------------------------------------------------------------------

@@ -176,7 +176,8 @@ def test_vertex_http_catalogue_uses_live_inventory_with_enriched_prices(
     rows = response.json()["result"]["models"]
     assert [row["id"] for row in rows] == ["gemini-4-neon"]
     assert rows[0]["provider"] == "google-vertex"
-    assert rows[0]["name"] == "Gemini 4 Neon"
+    assert rows[0]["name"] == "Vertex Gemini 4 Neon"
+    assert rows[0]["info"]["name"] == "Vertex Gemini 4 Neon"
     assert rows[0]["info"]["context_window"] == 1_048_576
     assert rows[0]["info"]["input_price"] == 3.0
     assert rows[0]["info"]["output_price"] == 15.0
@@ -885,6 +886,7 @@ def test_google_http_catalogue_uses_live_discovery_and_models_dev_enrichment(
     assert [row["id"] for row in rows] == ["gemini-helium"]
     assert rows[0]["provider"] == "google"
     assert rows[0]["name"] == "Gemini Helium"
+    assert rows[0]["info"]["name"] == "Gemini Helium"
     assert rows[0]["info"]["context_window"] == 1_048_576
     assert rows[0]["info"]["max_tokens"] == 65_536
     assert rows[0]["info"]["input_price"] == 1.5
@@ -957,7 +959,8 @@ def test_vertex_http_catalogue_refreshes_stale_models_dev_for_gemini_helium(
     rows = response.json()["result"]["models"]
     assert [row["id"] for row in rows] == ["gemini-helium"]
     assert rows[0]["provider"] == "google-vertex"
-    assert rows[0]["name"] == "Gemini Helium"
+    assert rows[0]["name"] == "Vertex Gemini Helium"
+    assert rows[0]["info"]["name"] == "Vertex Gemini Helium"
     assert rows[0]["info"]["context_window"] == 1_048_576
     assert rows[0]["info"]["input_price"] == 1.5
     assert rows[0]["info"]["output_price"] == 7.5

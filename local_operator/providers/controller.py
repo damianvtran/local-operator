@@ -48,8 +48,7 @@ from local_operator.model.discovery import (
     invalidate_listing,
     is_meta_route_id,
 )
-from local_operator.model.ids import normalised_id
-from local_operator.model.naming import model_label
+from local_operator.model.naming import is_missing_or_echo_name, model_label
 from local_operator.model.registry import static_models
 from local_operator.providers.qwencloud_console import (
     QWENCLOUD_CONSOLE_PROVIDER,
@@ -4331,14 +4330,7 @@ def _invalidate_cached_listing(storage_id: str) -> None:
 def _has_human_name(row: DiscoveredModel) -> bool:
     """Whether ``row.name`` is a real human display name rather than blank,
     ``"unknown"``, or a raw echo of ``row.id``."""
-    name = (row.name or "").strip()
-    if not name or name.casefold() == "unknown":
-        return False
-    folded = name.casefold()
-    bare_id = (row.id.rpartition("/")[2] or row.id).casefold()
-    if folded == row.id.casefold() or folded == bare_id:
-        return False
-    return normalised_id(name) != normalised_id(row.id)
+    return not is_missing_or_echo_name(row.name, row.id)
 
 
 def _refresh_price_catalogue_for_rows(

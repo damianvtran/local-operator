@@ -285,9 +285,7 @@ def canonical_display_name(provider: str, model_id: str, candidate: str) -> str:
     trimmed = candidate.strip()
     if (
         provider != "google-vertex"
-        or not trimmed
-        or trimmed.casefold() == "unknown"
-        or _echoes_id(trimmed, model_id)
+        or is_missing_or_echo_name(trimmed, model_id)
         or trimmed.casefold().startswith("vertex ")
     ):
         return trimmed
@@ -316,12 +314,10 @@ def _unambiguous_name(provider: str, model_id: str, selector: str, name: str) ->
         return ""
     curated = static_models(provider).get(model_id)
     for candidate in (name, (curated.name if curated else "").strip()):
-        if not candidate or _echoes_id(candidate, model_id):
-            continue
-        # "Unknown" is the shipped placeholder's identity, not a model. A
-        # listing that leaves the name blank used to keep that word and paint
-        # it on the band for every unshipped id.
-        if candidate.casefold() == "unknown":
+        # Blank, ``"Unknown"`` (the shipped placeholder's identity), and raw id
+        # echoes are treated as absent so a nameless listing falls through to
+        # the curated name or the unambiguous selector.
+        if is_missing_or_echo_name(candidate, model_id):
             continue
         canonical = canonical_display_name(provider, model_id, candidate)
         if _names_one(_full_index(), canonical, selector):
@@ -352,8 +348,34 @@ def _echoes_id(name: str, model_id: str) -> bool:
     honesty budget to render the string it started from.
     """
     bare = model_id.rpartition("/")[2] or model_id
-    stripped = name[len("models/") :] if name.casefold().startswith("models/") else name
-    return name == model_id or name == bare or stripped == model_id or stripped == bare
+    if name == model_id or name == bare:
+        return True
+    # Resource-path echo (`models/gemini-helium`, `MODELS/Gemini-Helium`):
+    # a `models/` prefix is always Google's wire resource syntax, never prose.
+    if name.casefold().startswith("models/"):
+        stripped = name[len("models/") :]
+        if stripped.casefold() in {model_id.casefold(), bare.casefold()}:
+            return True
+    # All-lowercase echo against a mixed-case caller id (`gemini-helium` vs
+    # `Gemini-Helium`), while preserving title-case curated names like
+    # `GPT-4o`, `Grok-3`, `GLM-5`, `GLM-4.7-Flash` where `name != name.casefold()`.
+    if name == name.casefold() and name in {model_id.casefold(), bare.casefold()}:
+        return True
+    return False
+
+
+def is_missing_or_echo_name(name: str | None, model_id: str) -> bool:
+    """Whether ``name`` is absent, ``"Unknown"``, or an echo of ``model_id``.
+
+    Shared across display naming, discovery enrichment, and stale-ok
+    completeness gating so title-case curated names (``GPT-4o``, ``Grok-3``,
+    ``GLM-5``, ``GLM-4.7-Flash``) are preserved while blank, ``"Unknown"``,
+    ``models/...`` resource paths, and lowercase id echoes count as missing.
+    """
+    trimmed = (name or "").strip()
+    if not trimmed or trimmed.casefold() == "unknown":
+        return True
+    return _echoes_id(trimmed, model_id)
 
 
 def _drop_qualifier(name: str) -> str:
@@ -426,4 +448,10 @@ def _index(key: Callable[[str], str]) -> Mapping[str, frozenset[str]]:
     return {name: frozenset(owners) for name, owners in buckets.items()}
 
 
-__all__ = ["ModelLabel", "canonical_display_name", "model_label", "resolved_a_name"]
+__all__ = [
+    "ModelLabel",
+    "canonical_display_name",
+    "is_missing_or_echo_name",
+    "model_label",
+    "resolved_a_name",
+]

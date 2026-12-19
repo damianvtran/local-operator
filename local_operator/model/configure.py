@@ -2372,6 +2372,10 @@ def info_from_discovered_model(
     info = fallback.model_copy(deep=True)
     info.id = row.id
     info.name = row.name or info.name or row.id
+    if provider == "google-vertex" and info.name:
+        from local_operator.model.naming import canonical_display_name
+
+        info.name = canonical_display_name(provider, info.id, info.name)
     if row.context_window > 0:
         info.context_window = row.context_window
         info.default_context_window = row.default_context_window
@@ -2508,7 +2512,7 @@ def _remaining_budget(started: float) -> float:
     return max(0.01, DEFAULT_TIMEOUT_S - (time.monotonic() - started))
 
 
-def _fill_from_row(info: ModelInfo, row: "DiscoveredModel") -> ModelInfo:
+def _fill_from_row(info: ModelInfo, row: "DiscoveredModel", *, provider: str = "") -> ModelInfo:
     """``info`` with its HOLES filled from a second-hand catalogue row.
 
     .. note::
@@ -2559,12 +2563,15 @@ def _fill_from_row(info: ModelInfo, row: "DiscoveredModel") -> ModelInfo:
             info.long_context_cache_reads_price = row.long_context_cache_read_price
         if row.long_context_cache_write_price > 0:
             info.long_context_cache_writes_price = row.long_context_cache_write_price
-    if (
-        not info.name
-        or info.name.casefold() == "unknown"
-        or _normalised_id(info.name) == _normalised_id(info.id)
-    ) and row.name:
+    from local_operator.model.naming import (
+        canonical_display_name,
+        is_missing_or_echo_name,
+    )
+
+    if is_missing_or_echo_name(info.name, info.id) and row.name:
         info.name = row.name
+    if provider == "google-vertex" and info.name:
+        info.name = canonical_display_name(provider, info.id, info.name)
     if info.supports_audio_input is None and row.supports_audio_input is not None:
         # Three-state contract (prices.py OQ-2): only silence defers; an
         # explicit False/True from the provider's own listing or static row
@@ -2643,7 +2650,7 @@ def _from_price_catalogue(
         # A key with no cost and no limit answers neither question this leg is
         # here for; models.dev carries such stubs for plan catalogues.
         return info
-    return _fill_from_row(info, row)
+    return _fill_from_row(info, row, provider=provider)
 
 
 def _from_aggregator_catalogue(
@@ -3416,6 +3423,10 @@ def cached_model_info_stale_ok(
                 if mp == canonical and mm == name and mb > best_bucket:
                     if any(dk[:3] == (canonical, name, mb) for dk in degraded_keys):
                         continue
+                    # Never let a windowless prior-bucket memo row bypass
+                    # Step 3 disk enrichment and completeness gating.
+                    if not _has_real_window(minfo):
+                        continue
                     best_bucket = mb
                     best_info = minfo
             if best_info is not None:
@@ -3450,14 +3461,13 @@ def cached_model_info_stale_ok(
             ):
                 row = _match_row(rows)
                 if row is not None:
+                    from local_operator.model.naming import is_missing_or_echo_name
+
                     info = info_from_discovered_model(
                         canonical, name, row, _registry_fallback(canonical, name)
                     )
-                    needs_name = (
-                        not info.name
-                        or info.name.casefold() == "unknown"
-                        or _normalised_id(info.name) == _normalised_id(info.id)
-                    )
+                    found: Any | None = None
+                    needs_name = is_missing_or_echo_name(info.name, info.id)
                     if (
                         not is_mesh_openai
                         and canonical not in LOCAL_PROVIDER_IDS
@@ -3469,9 +3479,12 @@ def cached_model_info_stale_ok(
                         # Strictly disk-only enrichment (zero HTTP): fills
                         # context_window, canonical display name, prices and
                         # audio modality from cached models.dev / OpenRouter.
+                        # Key on matched ``row.id`` (not raw caller ``name``) so
+                        # ``models/...`` or mixed-case caller ids still match
+                        # models.dev and OpenRouter's vendor namespace.
                         models_dev = prices.models_dev_providers()
                         found = prices.price_row(
-                            canonical, name, models_dev=models_dev, openrouter=None
+                            canonical, row.id, models_dev=models_dev, openrouter=None
                         )
                         if (
                             found is None
@@ -3482,7 +3495,7 @@ def cached_model_info_stale_ok(
                             )
                             if or_status == "cached" and or_rows:
                                 found = prices.price_row(
-                                    canonical, name, models_dev=models_dev, openrouter=or_rows
+                                    canonical, row.id, models_dev=models_dev, openrouter=or_rows
                                 )
                         if found is not None and (
                             found.input_price > 0
@@ -3501,7 +3514,7 @@ def cached_model_info_stale_ok(
                                 if is_openai_oauth
                                 else None
                             )
-                            info = _fill_from_row(info, found)
+                            info = _fill_from_row(info, found, provider=canonical)
                             if oauth_ctx is not None:
                                 (
                                     info.context_window,
@@ -3521,14 +3534,17 @@ def cached_model_info_stale_ok(
                             return None
                         from local_operator.model import prices
 
-                        still_nameless = (
-                            not info.name
-                            or info.name.casefold() == "unknown"
-                            or _normalised_id(info.name) == _normalised_id(info.id)
+                        still_nameless = is_missing_or_echo_name(info.name, info.id)
+                        priced_or_free = bool(
+                            info.input_price
+                            or info.output_price
+                            or row.free
+                            or (found is not None and found.free)
                         )
                         if (
-                            canonical in prices._PRICE_CATALOGUE_KEYS
-                            and not (info.input_price or info.output_price)
+                            canonical != "deepseek"
+                            and canonical in prices._PRICE_CATALOGUE_KEYS
+                            and not priced_or_free
                             and still_nameless
                         ):
                             return None
