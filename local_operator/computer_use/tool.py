@@ -165,6 +165,13 @@ READ_ONLY_OPS: frozenset[str] = frozenset(
     }
 )
 
+#: Default TTL (seconds) for auto-acquired / auto-switched direct foreground
+#: ``input`` leases when ``params.ttl_s`` is omitted. Swift's 30s default
+#: expires during ordinary LLM turns or browser loads; 120s stays well inside
+#: Swift's [5, 300] bounds while physical user input still revokes immediately
+#: and ``cleanup_turn()`` still releases at turn end.
+DEFAULT_AUTO_DIRECT_INPUT_TTL_S = 120
+
 
 class ComputerParams(BaseModel):
     """Flat, op-discriminated parameters for the ``computer`` tool."""
@@ -309,7 +316,7 @@ class ComputerParams(BaseModel):
         default=None,
         ge=RECORD_MIN_TIMEOUT_S,
         le=RECORD_MAX_TIMEOUT_S,
-        description="record_start: auto-stop ceiling seconds (1-600, default 120).",
+        description="record_start: auto-stop ceiling seconds (1-600, default 300).",
     )
     max_bytes: int | None = Field(
         default=None,
@@ -1037,6 +1044,29 @@ class _OpContext:
             return True
         return False
 
+    def _is_desktop_cross_target_read(self) -> bool:
+        """True when read-only ``observe``/``ground`` may inspect any allowed target.
+
+        Applies ONLY to direct foreground sessions holding a ``cursor_scope="desktop"``
+        ``input`` lease without an explicit ``lease_id``. Preserves strict narrowing
+        for workers, ``background``/``stream`` leases, ``app``-scoped leases,
+        explicit ``app_ids``, tool ``allowed_app_ids``, and ``ComputerPolicyStore``
+        denials.
+        """
+        params = self.params
+        lease = self.lease
+        if self.worker_record is not None or self.controller.direct_interrupted:
+            return False
+        if params.lease_id is not None:
+            return False
+        if lease is None or lease.mode != "input":
+            return False
+        if self.background or params.lease_mode in ("background", "stream"):
+            return False
+        if lease.cursor_scope != "desktop" or self.cursor_scope != "desktop":
+            return False
+        return params.op in ("observe", "ground")
+
     def clear_bound_lease(self) -> None:
         # An in-flight read can outlive a release and reacquisition. Only retire
         # its original binding, never the replacement or the worker assignment.
@@ -1159,6 +1189,7 @@ class _OpContext:
         # app_ids, tool allowed_app_ids, worker, background, and app-scoped
         # narrowing.
         multiswitch = self._is_desktop_multiswitch_candidate()
+        is_desktop_cross_target_read = self._is_desktop_cross_target_read()
         is_direct_foreground_list = (
             worker is None
             and not self.background
@@ -1181,7 +1212,20 @@ class _OpContext:
             )
         )
         target = lease.target if lease else worker.target if worker else None
-        if not multiswitch and not is_direct_foreground_list and not is_desktop_display_observe:
+        if is_desktop_cross_target_read:
+            # Bare ground(target_description="...") without app_id or pinned
+            # observation_id still targets the current leased window, while
+            # explicit cross-app/cross-window observe & ground stay unblocked.
+            if (
+                params.op == "ground"
+                and params.app_id is None
+                and params.observation_id is None
+                and target is not None
+            ):
+                params.app_id = target.app_id
+                if params.window_id is None and target.window_id is not None:
+                    params.window_id = target.window_id
+        elif not multiswitch and not is_direct_foreground_list and not is_desktop_display_observe:
             if target and (lease or (worker and worker.app_ids and len(worker.app_ids) == 1)):
                 self.effective_allowed_apps = _effective_allowed_app_ids(
                     self.effective_allowed_apps, [target.app_id]
@@ -1241,6 +1285,7 @@ async def _ensure_direct_input_lease(oc: _OpContext, target: Target) -> ToolResu
     if not _is_auto_direct_input_eligible(oc):
         return None
 
+    auto_ttl_s = params.ttl_s if params.ttl_s is not None else DEFAULT_AUTO_DIRECT_INPUT_TTL_S
     lease = oc.lease
     if lease is None:
         scope: CursorScope = (
@@ -1250,7 +1295,7 @@ async def _ensure_direct_input_lease(oc: _OpContext, target: Target) -> ToolResu
             mode="input",
             cursor_scope=scope,
             target=target,
-            ttl_s=params.ttl_s,
+            ttl_s=auto_ttl_s,
             session_id=oc.session_id,
             turn_id=oc.turn_id,
             worker_id=None,
@@ -1307,7 +1352,7 @@ async def _ensure_direct_input_lease(oc: _OpContext, target: Target) -> ToolResu
                     mode="input",
                     cursor_scope="desktop",
                     target=old_target,
-                    ttl_s=params.ttl_s,
+                    ttl_s=auto_ttl_s,
                     session_id=oc.session_id,
                     turn_id=oc.turn_id,
                     worker_id=None,
@@ -1330,7 +1375,7 @@ async def _ensure_direct_input_lease(oc: _OpContext, target: Target) -> ToolResu
             mode="input",
             cursor_scope="desktop",
             target=target,
-            ttl_s=params.ttl_s,
+            ttl_s=auto_ttl_s,
             session_id=oc.session_id,
             turn_id=oc.turn_id,
             worker_id=None,
@@ -1403,6 +1448,79 @@ async def _call_with_direct_input_lease_retry(
         if lease_err := await _ensure_direct_input_lease(oc, target):
             return None, lease_err
         return await rpc_fn(), None
+
+
+def _observe_lease_id_for_target(oc: _OpContext, target: Target | None) -> str | None:
+    """Compute the ``lease_id`` to attach to a read-only ``/observe`` RPC.
+
+    Display-scoped direct reads and cross-target reads under a direct foreground
+    ``cursor_scope="desktop"`` ``input`` lease omit ``lease_id`` so native Swift
+    ``/observe`` does not return ``409 stale_observation`` for another app or
+    window and concurrent ``apps(focus)`` switches cannot race.
+    """
+    params = oc.params
+    if target is None and oc.worker_record is None and not oc.background:
+        return params.lease_id
+    lease = oc.lease
+    if (
+        oc.worker_record is None
+        and not oc.background
+        and params.lease_id is None
+        and lease is not None
+        and lease.mode == "input"
+        and lease.cursor_scope == "desktop"
+        and oc.cursor_scope == "desktop"
+    ):
+        target_differs = (
+            target is None
+            or normalize_app_id(target.app_id) != normalize_app_id(lease.target.app_id)
+            or (lease.target.window_id is not None and target.window_id != lease.target.window_id)
+        )
+        if target_differs:
+            return None
+    return oc.effective_lease_id
+
+
+async def _observe_with_expired_direct_lease_fallback(
+    oc: _OpContext,
+    *,
+    initial_lease_id: str | None,
+    rpc_fn: Callable[[str | None], Awaitable[Observation]],
+) -> Observation:
+    """Run read-only ``/observe`` with ONE unleased retry on expired direct input lease.
+
+    Read-only ``observe`` and ``ground`` auto-observe do not require an input
+    lease. If a direct foreground ``input`` lease expired silently on the
+    companion, drop that exact stale binding, preserve its ``cursor_scope`` for
+    the next foreground action, and retry ``/observe`` once with ``lease_id=None``
+    (never re-acquiring a lease).
+
+    Never retries on ``user_interrupted``, ``desktop_busy``, ``policy_denied``,
+    ``permission_denied``, ``stale_observation``, ``background``/``stream``
+    leases, worker leases, explicit ``params.lease_id``, or a raced replacement
+    lease.
+    """
+    try:
+        return await rpc_fn(initial_lease_id)
+    except ComputerHostError as exc:
+        if not (
+            exc.code in _EXPIRED_LEASE_CODES
+            and oc.worker_record is None
+            and not oc.background
+            and not oc.controller.direct_interrupted
+            and oc.params.lease_id is None
+            and oc.lease is not None
+            and oc.lease.mode == "input"
+            and initial_lease_id is not None
+            and initial_lease_id == oc.lease.lease_id
+            and oc.controller.direct_lease is oc.lease
+        ):
+            raise
+        prev_scope = oc.lease.cursor_scope
+        oc.clear_bound_lease()
+        oc.lease = None
+        oc.controller.pending_direct_cursor_scope = oc.params.cursor_scope or prev_scope
+        return await rpc_fn(None)
 
 
 _ACTION_SCHEMA_HINTS: dict[str, str] = {
@@ -2124,34 +2242,34 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
 
     base_id = params.base_observation_id
     base_obs = oc.controller.get_cached_observation(base_id) if base_id else None
-    observe_lease_id = (
-        params.lease_id
-        if (target is None and oc.worker_record is None and not oc.background)
-        else oc.effective_lease_id
-    )
-    observation: Observation = await oc.client.observe(
-        target=target,
-        cursor_intent=_cursor_intent(oc, target, cached_obs=base_obs),
-        mode=obs_mode,  # type: ignore[arg-type]
-        session_id=oc.session_id,
-        base_observation_id=params.base_observation_id,
-        max_depth=params.max_depth,
-        line_budget=params.line_budget,
-        scale=params.scale,
-        display_id=params.display_id,
-        crop=crop_rect,
-        format=effective_format,
-        jpeg_quality=params.jpeg_quality,
-        max_edge=effective_max_edge,
-        count=params.count,
-        after_seq=params.after_seq,
-        window_ms=params.window_ms,
-        wait_ms=params.wait_ms,
-        include_ocr=params.include_ocr,
-        turn_id=oc.turn_id,
-        worker_id=oc.worker_id,
-        lease_id=observe_lease_id,
-        cursor_scope=oc.cursor_scope,
+    observe_lease_id = _observe_lease_id_for_target(oc, target)
+    observation: Observation = await _observe_with_expired_direct_lease_fallback(
+        oc,
+        initial_lease_id=observe_lease_id,
+        rpc_fn=lambda lid: oc.client.observe(
+            target=target,
+            cursor_intent=_cursor_intent(oc, target, cached_obs=base_obs),
+            mode=obs_mode,  # type: ignore[arg-type]
+            session_id=oc.session_id,
+            base_observation_id=params.base_observation_id,
+            max_depth=params.max_depth,
+            line_budget=params.line_budget,
+            scale=params.scale,
+            display_id=params.display_id,
+            crop=crop_rect,
+            format=effective_format,
+            jpeg_quality=params.jpeg_quality,
+            max_edge=effective_max_edge,
+            count=params.count,
+            after_seq=params.after_seq,
+            window_ms=params.window_ms,
+            wait_ms=params.wait_ms,
+            include_ocr=params.include_ocr,
+            turn_id=oc.turn_id,
+            worker_id=oc.worker_id,
+            lease_id=lid,
+            cursor_scope=oc.cursor_scope,
+        ),
     )
     # Re-check returned observation target, window_title, and Secure Input before
     # caching or emitting any content.
@@ -2771,17 +2889,22 @@ async def _op_ground(oc: _OpContext) -> ToolResult:
                 return _policy_denied_result(decision, session_id=oc.session_id)
 
             supports_ocr = _host_supports_capability(oc.client, "vision_ocr")
-            observation: Observation = await oc.client.observe(
-                target=target,
-                cursor_intent=_cursor_intent(oc, target),
-                mode="window_screenshot",
-                session_id=oc.session_id,
-                scale=params.scale,
-                include_ocr=True if supports_ocr else None,
-                turn_id=oc.turn_id,
-                worker_id=oc.worker_id,
-                lease_id=oc.effective_lease_id,
-                cursor_scope=oc.cursor_scope,
+            observe_lease_id = _observe_lease_id_for_target(oc, target)
+            observation: Observation = await _observe_with_expired_direct_lease_fallback(
+                oc,
+                initial_lease_id=observe_lease_id,
+                rpc_fn=lambda lid: oc.client.observe(
+                    target=target,
+                    cursor_intent=_cursor_intent(oc, target),
+                    mode="window_screenshot",
+                    session_id=oc.session_id,
+                    scale=params.scale,
+                    include_ocr=True if supports_ocr else None,
+                    turn_id=oc.turn_id,
+                    worker_id=oc.worker_id,
+                    lease_id=lid,
+                    cursor_scope=oc.cursor_scope,
+                ),
             )
             post_err = _check_returned_observation_policy(
                 oc, observation, requested_app_id=target_app
@@ -3420,6 +3543,16 @@ async def _op_lease_update(oc: _OpContext) -> ToolResult:
 
 
 async def _op_lease_release(oc: _OpContext) -> ToolResult:
+    if oc.worker_record is None and oc.lease is None and oc.params.lease_id is None:
+        oc.controller.pending_direct_cursor_scope = None
+        return _ok_result(
+            content=[TextContent(text="No active desktop lease to release.")],
+            details={
+                "released": True,
+                "already_released": True,
+                "lease_id": None,
+            },
+        )
     released_id = oc.effective_lease_id
     try:
         result = await oc.client.lease_release(
@@ -4027,6 +4160,7 @@ def build_computer_tool(
 
 
 __all__ = [
+    "DEFAULT_AUTO_DIRECT_INPUT_TTL_S",
     "READ_ONLY_OPS",
     "ComputerOp",
     "ComputerParams",

@@ -5586,6 +5586,13 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
     ),
     # -- Local Operator Computer companion state, policy store, and trajectory artifacts --
     (
+        "local_operator/computer_use/backend.py::ComputerHostClient.launch_verified_companion",
+        "<path>.remove",
+        "Calls state_store.remove(self._root) before relaunching a stale or "
+        "version-drifted companion, unlinking only the machine-local "
+        "<config_dir>/run/computer-use/host.json FILE; never touches sessions/.",
+    ),
+    (
         "local_operator/computer_use/cli.py::_cmd_stop",
         "<path>.remove",
         "Calls state_store.remove(), unlinking only the machine-local "

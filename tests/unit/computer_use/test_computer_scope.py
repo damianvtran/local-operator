@@ -107,7 +107,17 @@ async def test_explicit_desktop_only_follows_its_lease_and_automatic_observation
     await _call(tool, "observe", app_id=APP, cursor_scope="app")
     host.next_observe_error = (403, "permission_denied", "fixture denial", {})
     await _call(tool, "ground", target_description="tab", error="permission_denied")
-    await _call(tool, "observe", app_id=OTHER, app_ids=[OTHER], error="policy_denied")
+    await _call(
+        tool,
+        "observe",
+        app_id=OTHER,
+        app_ids=[OTHER],
+        cursor_scope="app",
+        error="policy_denied",
+    )
+    await _call(tool, "observe", app_id=OTHER, app_ids=[APP], error="policy_denied")
+    await _call(tool, "observe", app_id=OTHER, app_ids=[OTHER])
+    assert host.requests[-1]["envelope"]["lease_id"] is None
     await _call(tool, "act", action=PRESS, app_ids=[OTHER], error="policy_denied")
     await _call(tool, "lease_release")
     await _call(tool, "observe", app_id=OTHER)
@@ -124,6 +134,7 @@ async def test_explicit_desktop_only_follows_its_lease_and_automatic_observation
         ("/observe", "desktop"),
         ("/observe", None),
         ("/observe", "desktop"),
+        ("/observe", "desktop"),
         ("/lease", None),
         ("/observe", None),
     ]
@@ -134,6 +145,7 @@ async def test_explicit_desktop_only_follows_its_lease_and_automatic_observation
     }
     assert all("cursor_scope" not in json.dumps(r["envelope"]) for r in host.requests)
     await _call(tool, "lease_acquire", mode="stream", app_id=APP, cursor_scope="desktop")
+    await _call(tool, "observe", app_id=OTHER, app_ids=[OTHER], error="policy_denied")
     await controller.cleanup_turn()
     await _call(tool, "observe", app_id=OTHER)
     assert host.scopes[-3:] == [("/lease", "desktop"), ("/lease", None), ("/observe", None)]
@@ -242,9 +254,18 @@ async def test_expiry_requires_deliberate_reacquisition(rig, mode, op):
         released = await _call(tool, op, **WINDOW)
         assert released["released"] is True and released["already_expired"] is True
         assert released["lease_id"] == host.expired_id
+        assert len(host.requests) == before + 1
+    elif mode == "input":
+        await _call(tool, op, **WINDOW)
+        delta = host.requests[before:]
+        assert [r["path"] for r in delta] == ["/observe", "/observe"]
+        assert delta[1]["envelope"]["lease_id"] is None
+        assert host.scopes[-1] == ("/observe", None)
+        assert controller.pending_direct_cursor_scope == "desktop"
     else:
         await _call(tool, op, **WINDOW, error="lease_expired")
-    assert len(host.requests) == before + 1 and controller.direct_lease is None
+        assert len(host.requests) == before + 1
+    assert controller.direct_lease is None
     await _call(tool, "observe", **WINDOW)
     assert host.scopes[-1] == ("/observe", None)
     await _call(tool, "lease_acquire", **WINDOW, lease_mode=mode)

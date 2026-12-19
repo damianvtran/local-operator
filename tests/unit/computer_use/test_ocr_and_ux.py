@@ -170,6 +170,7 @@ class _DogfoodHost(MockComputerHostServer):
         self.expired_lease_codes: dict[str, str] = {}
         self.ocr_blocks_for_observe: list[dict[str, Any]] | None = None
         self.custom_apps_list: list[dict[str, Any]] | None = None
+        self.enforce_lease_observe_target: bool = False
 
     def expire_active_lease(self, *, code: str = "lease_expired") -> str:
         assert self.active_lease is not None
@@ -194,6 +195,26 @@ class _DogfoodHost(MockComputerHostServer):
                 self.expired_lease_codes[sent_lease_id],
                 "lease expired on host",
             )
+        if (
+            self.enforce_lease_observe_target
+            and path == "/observe"
+            and isinstance(sent_lease_id, str)
+            and self.active_lease is not None
+            and self.active_lease.get("lease_id") == sent_lease_id
+        ):
+            lease_target = self.active_lease.get("target") or {}
+            req_target = params.get("target") or {}
+            lease_app = str(lease_target.get("app_id") or "").lower()
+            req_app = str(req_target.get("app_id") or "").lower()
+            lease_win = lease_target.get("window_id")
+            req_win = req_target.get("window_id")
+            if req_app != lease_app or (lease_win is not None and req_win != lease_win):
+                return self._err(
+                    409,
+                    req_id,
+                    "stale_observation",
+                    "Observation must stay within the leased target.",
+                )
         if path == "/apps" and params.get("operation", "list") == "list" and self.custom_apps_list:
             return self._ok(req_id, {"apps": self.custom_apps_list, "focused_window_id": "w-main"})
         if path == "/act" and self.next_act_error is not None:
@@ -2274,4 +2295,809 @@ async def test_observe_display_screenshot_without_app_id_and_fail_closed_policy(
     )
     assert res_corrupt.is_error is True and res_corrupt.details is not None
     assert res_corrupt.details["code"] == ErrorCode.POLICY_DENIED.value
+    assert len(host.requests) == before
+
+
+# ---------------------------------------------------------------------------
+# 4. Multi-app desktop observe/ground, expired direct-lease observe/ground
+#    fallback, unleased idempotent lease_release, and auto-acquired input TTL
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_auto_acquired_direct_input_lease_default_ttl_and_override(env) -> None:
+    """Auto-acquired/switched/rollback direct input leases default to ttl_s=120."""
+    from local_operator.computer_use.tool import DEFAULT_AUTO_DIRECT_INPUT_TTL_S
+
+    host, controller, tool, ctx = env
+    assert DEFAULT_AUTO_DIRECT_INPUT_TTL_S == 120
+
+    # 1) Auto-acquire without ttl_s sends ttl_s=120.
+    focus_a = await tool.execute(
+        "c-ttl-auto",
+        {"op": "apps", "operation": "focus", "app_id": APP_A, "cursor_scope": "desktop"},
+        None,
+        None,
+        ctx,
+    )
+    assert focus_a.is_error is False, focus_a.text
+    acq_reqs = [
+        r["envelope"]["params"]
+        for r in host.requests
+        if r["path"] == "/lease" and r["envelope"]["params"].get("operation") == "acquire"
+    ]
+    assert acq_reqs[-1]["ttl_s"] == 120
+
+    # 2) Auto-switch without ttl_s also sends ttl_s=120.
+    focus_b = await tool.execute(
+        "c-ttl-switch",
+        {"op": "apps", "operation": "focus", "app_id": APP_B},
+        None,
+        None,
+        ctx,
+    )
+    assert focus_b.is_error is False, focus_b.text
+    acq_reqs = [
+        r["envelope"]["params"]
+        for r in host.requests
+        if r["path"] == "/lease" and r["envelope"]["params"].get("operation") == "acquire"
+    ]
+    assert acq_reqs[-1]["ttl_s"] == 120
+
+    # 3) Rollback-reacquire on failed switch also sends ttl_s=120.
+    host.next_lease_acquire_errors.append((404, "app_not_found", "Notes not running", {}))
+    failed_switch = await tool.execute(
+        "c-ttl-rollback",
+        {"op": "apps", "operation": "focus", "app_id": APP_A},
+        None,
+        None,
+        ctx,
+    )
+    assert failed_switch.is_error is True
+    acq_reqs = [
+        r["envelope"]["params"]
+        for r in host.requests
+        if r["path"] == "/lease" and r["envelope"]["params"].get("operation") == "acquire"
+    ]
+    assert acq_reqs[-1]["target"]["app_id"] == APP_B
+    assert acq_reqs[-1]["ttl_s"] == 120
+
+    # 4) Explicit ttl_s override on auto-acquired/switched op is honored verbatim.
+    focus_override = await tool.execute(
+        "c-ttl-override",
+        {"op": "apps", "operation": "focus", "app_id": APP_A, "ttl_s": 240},
+        None,
+        None,
+        ctx,
+    )
+    assert focus_override.is_error is False, focus_override.text
+    acq_reqs = [
+        r["envelope"]["params"]
+        for r in host.requests
+        if r["path"] == "/lease" and r["envelope"]["params"].get("operation") == "acquire"
+    ]
+    assert acq_reqs[-1]["ttl_s"] == 240
+
+    # 5) Explicit op='lease_acquire' preserves omitted ttl_s (does not force 120).
+    await tool.execute("c-ttl-rel", {"op": "lease_release"}, None, None, ctx)
+    explicit_acq = await tool.execute(
+        "c-ttl-explicit",
+        {"op": "lease_acquire", "app_id": APP_A},
+        None,
+        None,
+        ctx,
+    )
+    assert explicit_acq.is_error is False, explicit_acq.text
+    acq_reqs = [
+        r["envelope"]["params"]
+        for r in host.requests
+        if r["path"] == "/lease" and r["envelope"]["params"].get("operation") == "acquire"
+    ]
+    assert "ttl_s" not in acq_reqs[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expiry_code", ["lease_expired", "lease_invalid"])
+async def test_observe_and_ground_expired_direct_input_lease_recovery_and_negatives(
+    env, monkeypatch: pytest.MonkeyPatch, expiry_code: str
+) -> None:
+    """Expired direct foreground input leases recover unleased on observe & ground auto-observe."""
+    host, controller, tool, ctx = env
+    host.ocr_blocks_for_observe = [
+        {
+            "text": "Submit",
+            "confidence": 0.98,
+            "bounds": {"x": 100.0, "y": 80.0, "width": 70.0, "height": 28.0},
+            "normalized_bounds": {"x": 0.125, "y": 0.16, "width": 0.0875, "height": 0.056},
+        }
+    ]
+
+    # 1) observe recovers across ax, ocr, and window_screenshot modes without re-acquiring a lease.
+    for obs_mode in ("ax", "ocr", "window_screenshot"):
+        acq = await tool.execute(
+            f"c-acq-{obs_mode}",
+            {"op": "lease_acquire", "app_id": APP_A, "window_id": "w1", "cursor_scope": "desktop"},
+            None,
+            None,
+            ctx,
+        )
+        assert acq.is_error is False, acq.text
+        expired_id = host.expire_active_lease(code=expiry_code)
+
+        before = len(host.requests)
+        res = await tool.execute(
+            f"c-obs-{obs_mode}",
+            {"op": "observe", "app_id": APP_A, "window_id": "w1", "mode": obs_mode},
+            None,
+            None,
+            ctx,
+        )
+        assert res.is_error is False, res.text
+        delta = host.requests[before:]
+        assert [r["path"] for r in delta] == ["/observe", "/observe"]
+        assert delta[0]["envelope"]["lease_id"] == expired_id
+        assert delta[1]["envelope"]["lease_id"] is None
+        assert controller.direct_lease is None
+        assert controller.pending_direct_cursor_scope == "desktop"
+
+        # Subsequent foreground action auto-reacquires keeping cursor_scope="desktop".
+        focus = await tool.execute(
+            f"c-focus-after-{obs_mode}",
+            {"op": "apps", "operation": "focus", "app_id": APP_A, "window_id": "w1"},
+            None,
+            None,
+            ctx,
+        )
+        assert focus.is_error is False, focus.text
+        assert controller.direct_lease is not None
+        assert controller.direct_lease.cursor_scope == "desktop"
+        assert controller.pending_direct_cursor_scope is None
+        await tool.execute(f"c-rel-{obs_mode}", {"op": "lease_release"}, None, None, ctx)
+
+    # 2) ground auto-observe recovers unleased and preserves cursor_scope="desktop".
+    acq_g = await tool.execute(
+        "c-acq-ground",
+        {"op": "lease_acquire", "app_id": APP_B, "window_id": "wb1", "cursor_scope": "desktop"},
+        None,
+        None,
+        ctx,
+    )
+    assert acq_g.is_error is False, acq_g.text
+    expired_g = host.expire_active_lease(code=expiry_code)
+    before = len(host.requests)
+    g_res = await tool.execute(
+        "c-ground-exp",
+        {"op": "ground", "app_id": APP_B, "window_id": "wb1", "target_description": "Submit"},
+        None,
+        None,
+        ctx,
+    )
+    assert g_res.is_error is False, g_res.text
+    assert g_res.details is not None and g_res.details["found"] is True
+    delta_g = host.requests[before:]
+    assert [r["path"] for r in delta_g] == ["/observe", "/observe"]
+    assert delta_g[0]["envelope"]["lease_id"] == expired_g
+    assert delta_g[1]["envelope"]["lease_id"] is None
+    assert controller.direct_lease is None
+    assert controller.pending_direct_cursor_scope == "desktop"
+
+    # Next foreground action preserves "desktop" scope!
+    next_act = await tool.execute(
+        "c-focus-after-ground",
+        {"op": "apps", "operation": "focus", "app_id": APP_B, "window_id": "wb1"},
+        None,
+        None,
+        ctx,
+    )
+    assert next_act.is_error is False, next_act.text
+    assert controller.direct_lease is not None
+    assert controller.direct_lease.cursor_scope == "desktop"
+    await tool.execute("c-rel-after-ground", {"op": "lease_release"}, None, None, ctx)
+
+    # 3) Negative controls: non-expiry errors NEVER retry.
+    acq_neg = await tool.execute(
+        "c-acq-neg",
+        {"op": "lease_acquire", "app_id": APP_A, "window_id": "w1", "cursor_scope": "desktop"},
+        None,
+        None,
+        ctx,
+    )
+    assert acq_neg.is_error is False
+    for err_code in (
+        "desktop_busy",
+        "policy_denied",
+        "permission_denied",
+        "stale_observation",
+    ):
+        host.next_observe_error = (409, err_code, f"simulated {err_code}", {})
+        before = len(host.requests)
+        neg = await tool.execute(
+            f"c-obs-neg-{err_code}",
+            {"op": "observe", "app_id": APP_A, "window_id": "w1", "mode": "ax"},
+            None,
+            None,
+            ctx,
+        )
+        assert neg.is_error is True
+        assert neg.details is not None and neg.details["code"] == err_code
+        assert [r["path"] for r in host.requests[before:]] == ["/observe"]
+        assert controller.direct_lease is not None
+
+    # user_interrupted NEVER retries and marks session interrupted.
+    host.next_observe_error = (409, "user_interrupted", "human moved cursor", {})
+    before = len(host.requests)
+    neg_int = await tool.execute(
+        "c-obs-neg-int",
+        {"op": "observe", "app_id": APP_A, "window_id": "w1", "mode": "ax"},
+        None,
+        None,
+        ctx,
+    )
+    assert neg_int.is_error is True
+    assert neg_int.details is not None and neg_int.details["code"] == "user_interrupted"
+    assert [r["path"] for r in host.requests[before:]] == ["/observe"]
+    assert controller.direct_interrupted is True
+    assert controller.direct_lease is None
+    await controller.cleanup_turn()
+
+    # 4) Explicit params.lease_id NEVER retries on expiry.
+    acq_exp_id = await tool.execute(
+        "c-acq-exp-id",
+        {"op": "lease_acquire", "app_id": APP_A, "window_id": "w1"},
+        None,
+        None,
+        ctx,
+    )
+    assert acq_exp_id.is_error is False
+    exp_explicit = host.expire_active_lease(code=expiry_code)
+    before = len(host.requests)
+    res_exp_id = await tool.execute(
+        "c-obs-exp-id",
+        {"op": "observe", "app_id": APP_A, "window_id": "w1", "lease_id": exp_explicit},
+        None,
+        None,
+        ctx,
+    )
+    assert res_exp_id.is_error is True
+    assert res_exp_id.details is not None and res_exp_id.details["code"] == expiry_code
+    assert [r["path"] for r in host.requests[before:]] == ["/observe"]
+
+    # 5) background & stream leases NEVER retry on expiry.
+    for lease_mode in ("background", "stream"):
+        acq_m = await tool.execute(
+            f"c-acq-{lease_mode}",
+            {"op": "lease_acquire", "app_id": APP_A, "window_id": "w1", "lease_mode": lease_mode},
+            None,
+            None,
+            ctx,
+        )
+        assert acq_m.is_error is False, acq_m.text
+        host.expire_active_lease(code=expiry_code)
+        before = len(host.requests)
+        res_m = await tool.execute(
+            f"c-obs-{lease_mode}",
+            {"op": "observe", "app_id": APP_A, "window_id": "w1", "mode": "ax"},
+            None,
+            None,
+            ctx,
+        )
+        assert res_m.is_error is True
+        assert res_m.details is not None and res_m.details["code"] == expiry_code
+        assert [r["path"] for r in host.requests[before:]] == ["/observe"]
+        assert controller.direct_lease is None
+
+    # 6) Worker input lease NEVER retries on expiry.
+    worker_record = ComputerUseWorkerRecord(
+        worker_id=f"wrk-obs-exp-{expiry_code}",
+        session_id=controller.session_id,
+        goal="Worker observe expiry test",
+        trajectory=TrajectoryStore(
+            host.config_root / "traj", f"wrk-obs-exp-{expiry_code}", controller.session_id
+        ),
+        target=Target(app_id=APP_A, window_id="w1"),
+        app_ids=(APP_A.lower(),),
+        required_mode="input",
+        cursor_scope="desktop",
+        state="running",
+    )
+    worker_tool = build_computer_tool(
+        ctx,
+        worker_mode=True,
+        worker_record=worker_record,
+        controller_override=controller,
+    )
+    assert worker_tool is not None
+    w_acq = await worker_tool.execute(
+        "c-w-acq-obs",
+        {"op": "lease_acquire", "app_id": APP_A, "window_id": "w1"},
+        None,
+        None,
+        ctx,
+    )
+    assert w_acq.is_error is False
+    host.expire_active_lease(code=expiry_code)
+    before = len(host.requests)
+    w_obs = await worker_tool.execute(
+        "c-w-obs-exp",
+        {"op": "observe", "app_id": APP_A, "window_id": "w1"},
+        None,
+        None,
+        ctx,
+    )
+    assert w_obs.is_error is True
+    assert w_obs.details is not None and w_obs.details["code"] == expiry_code
+    assert [r["path"] for r in host.requests[before:]] == ["/observe"]
+    assert worker_record.lease is None
+
+    # 7) Raced replacement lease MUST NEVER be cleared or retried by a late expiry!
+    from local_operator.computer_use.backend import ComputerHostError
+
+    acq_race = await tool.execute(
+        "c-acq-race",
+        {"op": "lease_acquire", "app_id": APP_A, "window_id": "w1", "cursor_scope": "desktop"},
+        None,
+        None,
+        ctx,
+    )
+    assert acq_race.is_error is False and controller.direct_lease is not None
+    old_lease_id = controller.direct_lease.lease_id
+    host.expire_active_lease(code=expiry_code)
+    real_observe = controller.client.observe
+
+    async def raced_observe(**kwargs: Any) -> Any:
+        try:
+            return await real_observe(**kwargs)
+        except ComputerHostError:
+            await tool.execute("c-race-rel", {"op": "lease_release"}, None, None, ctx)
+            await tool.execute(
+                "c-race-acq",
+                {"op": "lease_acquire", "app_id": APP_A, "window_id": "w1"},
+                None,
+                None,
+                ctx,
+            )
+            raise
+
+    monkeypatch.setattr(controller.client, "observe", raced_observe)
+    race_res = await tool.execute(
+        "c-obs-race",
+        {"op": "observe", "app_id": APP_A, "window_id": "w1"},
+        None,
+        None,
+        ctx,
+    )
+    assert race_res.is_error is True
+    assert race_res.details is not None and race_res.details["code"] == expiry_code
+    assert controller.direct_lease is not None
+    assert controller.direct_lease.lease_id != old_lease_id
+
+
+@pytest.mark.asyncio
+async def test_direct_lease_release_idempotent_when_unleased_preserving_strict_negatives(
+    env,
+) -> None:
+    """Direct unleased lease_release is idempotent; worker & explicit lease_id stay strict."""
+    host, controller, tool, ctx = env
+
+    # 1) Direct unleased lease_release succeeds idempotently (0 RPCs, clears pending scope).
+    controller.pending_direct_cursor_scope = "desktop"
+    before = len(host.requests)
+    res = await tool.execute("c-rel-unleased", {"op": "lease_release"}, None, None, ctx)
+    assert res.is_error is False, res.text
+    assert res.details == {
+        "released": True,
+        "already_released": True,
+        "lease_id": None,
+    }
+    assert len(host.requests) == before
+    assert controller.pending_direct_cursor_scope is None
+
+    # Repeated release after active lease was already released is also idempotent.
+    acq = await tool.execute(
+        "c-acq-twice", {"op": "lease_acquire", "app_id": APP_A}, None, None, ctx
+    )
+    assert acq.is_error is False
+    rel_1 = await tool.execute("c-rel-1", {"op": "lease_release"}, None, None, ctx)
+    assert rel_1.is_error is False
+    before = len(host.requests)
+    rel_2 = await tool.execute("c-rel-2", {"op": "lease_release"}, None, None, ctx)
+    assert rel_2.is_error is False
+    assert rel_2.details == {
+        "released": True,
+        "already_released": True,
+        "lease_id": None,
+    }
+    assert len(host.requests) == before
+
+    # 2) Worker lease_release with no active lease MUST STILL fail with lease_required.
+    worker_record = ComputerUseWorkerRecord(
+        worker_id="wrk-rel-none",
+        session_id=controller.session_id,
+        goal="Worker release strictness",
+        trajectory=TrajectoryStore(
+            host.config_root / "traj", "wrk-rel-none", controller.session_id
+        ),
+        target=Target(app_id=APP_A, window_id="w1"),
+        app_ids=(APP_A.lower(),),
+        required_mode="background",
+        state="running",
+    )
+    worker_tool = build_computer_tool(
+        ctx,
+        worker_mode=True,
+        worker_record=worker_record,
+        controller_override=controller,
+    )
+    assert worker_tool is not None
+    w_rel = await worker_tool.execute("c-w-rel", {"op": "lease_release"}, None, None, ctx)
+    assert w_rel.is_error is True
+    assert w_rel.details is not None
+    assert w_rel.details["code"] == ErrorCode.LEASE_REQUIRED.value
+
+    # 3) Explicit params.lease_id MUST STILL hit host and surface host errors!
+    host.next_lease_release_error = (409, "lease_owner_mismatch", "foreign lease", {})
+    before = len(host.requests)
+    exp_rel = await tool.execute(
+        "c-exp-rel",
+        {"op": "lease_release", "lease_id": "foreign-lease-123"},
+        None,
+        None,
+        ctx,
+    )
+    assert exp_rel.is_error is True
+    assert exp_rel.details is not None and exp_rel.details["code"] == "lease_owner_mismatch"
+    assert len(host.requests) == before + 1
+
+
+@pytest.mark.asyncio
+async def test_desktop_scoped_cross_app_and_cross_window_observe_and_ground_with_negatives(
+    env,
+) -> None:
+    """Desktop-scoped input leases allow unleased cross-app/window reads with strict isolation."""
+    host, controller, tool, ctx = env
+    host.enforce_lease_observe_target = True
+    host.ocr_blocks_for_observe = [
+        {
+            "text": "Continue",
+            "confidence": 0.97,
+            "bounds": {"x": 120.0, "y": 90.0, "width": 80.0, "height": 28.0},
+            "normalized_bounds": {"x": 0.15, "y": 0.18, "width": 0.10, "height": 0.056},
+        }
+    ]
+    policy = ComputerPolicyStore(host.config_root)
+    policy.block_app("com.example.Blocked", authority="operator_ui")
+
+    # 1) Acquire desktop-scoped direct input lease on (APP_A, w1) via apps(focus).
+    f_a = await tool.execute(
+        "c-ma-focus-a",
+        {
+            "op": "apps",
+            "operation": "focus",
+            "app_id": APP_A,
+            "window_id": "w1",
+            "cursor_scope": "desktop",
+        },
+        None,
+        None,
+        ctx,
+    )
+    assert f_a.is_error is False, f_a.text
+    assert controller.direct_lease is not None
+    lease_a_id = controller.direct_lease.lease_id
+
+    # 2) Cross-app observe(APP_B) succeeds BOTH with explicit cursor_scope="desktop" AND inherited!
+    for call_id, extra in (
+        ("c-ma-obs-b-explicit", {"cursor_scope": "desktop"}),
+        ("c-ma-obs-b-inherited", {}),
+    ):
+        obs_b = await tool.execute(
+            call_id,
+            {
+                "op": "observe",
+                "app_id": APP_B,
+                "window_id": "wb2",
+                "mode": "window_screenshot",
+                **extra,
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert obs_b.is_error is False, obs_b.text
+        last_obs = host.requests[-1]
+        assert last_obs["path"] == "/observe"
+        assert last_obs["envelope"]["lease_id"] is None
+        assert last_obs["envelope"]["params"]["target"] == {"app_id": APP_B, "window_id": "wb2"}
+        assert last_obs["headers"].get("X-Lop-Cursor-Scope") == "desktop"
+        assert (
+            controller.direct_lease is not None and controller.direct_lease.lease_id == lease_a_id
+        )
+
+    # 3) Cross-window observe on same app (APP_A, w2 != w1) also succeeds unleased!
+    obs_a_w2 = await tool.execute(
+        "c-ma-obs-a-w2",
+        {"op": "observe", "app_id": APP_A, "window_id": "w2", "mode": "ax"},
+        None,
+        None,
+        ctx,
+    )
+    assert obs_a_w2.is_error is False, obs_a_w2.text
+    assert host.requests[-1]["envelope"]["lease_id"] is None
+    assert host.requests[-1]["envelope"]["params"]["target"] == {"app_id": APP_A, "window_id": "w2"}
+
+    # Same-target observe (APP_A, w1) still sends the active lease_id.
+    obs_a_w1 = await tool.execute(
+        "c-ma-obs-a-w1",
+        {"op": "observe", "app_id": APP_A, "window_id": "w1", "mode": "ax"},
+        None,
+        None,
+        ctx,
+    )
+    assert obs_a_w1.is_error is False, obs_a_w1.text
+    assert host.requests[-1]["envelope"]["lease_id"] == lease_a_id
+
+    # 4) Cross-app ground(APP_B, wb3) auto-observes unleased without 409 stale_observation!
+    g_b = await tool.execute(
+        "c-ma-ground-b",
+        {"op": "ground", "app_id": APP_B, "window_id": "wb3", "target_description": "Continue"},
+        None,
+        None,
+        ctx,
+    )
+    assert g_b.is_error is False, g_b.text
+    assert g_b.details is not None and g_b.details["found"] is True
+    assert host.requests[-1]["path"] == "/observe"
+    assert host.requests[-1]["envelope"]["lease_id"] is None
+    assert host.requests[-1]["envelope"]["params"]["target"] == {
+        "app_id": APP_B,
+        "window_id": "wb3",
+    }
+    g_b_obs_id = g_b.details["observation_id"]
+
+    # Pinned observation_id from APP_B works with omitted app_id under desktop lease on APP_A!
+    g_b_pinned = await tool.execute(
+        "c-ma-ground-b-pinned",
+        {"op": "ground", "observation_id": g_b_obs_id, "target_description": "Continue"},
+        None,
+        None,
+        ctx,
+    )
+    assert g_b_pinned.is_error is False, g_b_pinned.text
+    assert g_b_pinned.details is not None and g_b_pinned.details["found"] is True
+
+    # Bare ground(target_description=...) without app_id still targets leased (APP_A, w1)!
+    g_bare = await tool.execute(
+        "c-ma-ground-bare",
+        {"op": "ground", "target_description": "Continue"},
+        None,
+        None,
+        ctx,
+    )
+    assert g_bare.is_error is False, g_bare.text
+    assert host.requests[-1]["path"] == "/observe"
+    assert host.requests[-1]["envelope"]["lease_id"] == lease_a_id
+    assert host.requests[-1]["envelope"]["params"]["target"] == {"app_id": APP_A, "window_id": "w1"}
+
+    # 5) Switch lease to APP_B via apps(focus) -> observe(APP_A) succeeds unleased!
+    f_b = await tool.execute(
+        "c-ma-focus-b",
+        {"op": "apps", "operation": "focus", "app_id": APP_B, "window_id": "wb2"},
+        None,
+        None,
+        ctx,
+    )
+    assert f_b.is_error is False, f_b.text
+    assert controller.direct_lease is not None
+    assert controller.direct_lease.target.app_id == APP_B
+
+    obs_a_after = await tool.execute(
+        "c-ma-obs-a-after",
+        {"op": "observe", "app_id": APP_A, "window_id": "w1", "mode": "ax"},
+        None,
+        None,
+        ctx,
+    )
+    assert obs_a_after.is_error is False, obs_a_after.text
+    assert host.requests[-1]["envelope"]["lease_id"] is None
+
+    # 6) Negative controls STILL strictly enforce all policy & narrowing boundaries!
+    before = len(host.requests)
+    # 6a. User blocklist & hard-denied apps still denied (0 RPCs).
+    for denied_app, expected_code in (
+        ("com.example.Blocked", ErrorCode.POLICY_DENIED.value),
+        ("com.1password.1password", ErrorCode.HARD_DENIED_SURFACE.value),
+    ):
+        res_d = await tool.execute(
+            f"c-ma-deny-{denied_app}",
+            {"op": "observe", "app_id": denied_app, "cursor_scope": "desktop"},
+            None,
+            None,
+            ctx,
+        )
+        assert res_d.is_error is True and res_d.details is not None
+        assert res_d.details["code"] == expected_code
+
+    # 6b. Explicit params.app_ids still narrows.
+    res_app_ids = await tool.execute(
+        "c-ma-narrow-param",
+        {"op": "observe", "app_id": APP_A, "app_ids": [APP_B], "cursor_scope": "desktop"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_app_ids.is_error is True and res_app_ids.details is not None
+    assert res_app_ids.details["code"] == ErrorCode.POLICY_DENIED.value
+
+    # 6c. Tool allowed_app_ids still narrows.
+    narrow_tool = build_computer_tool(ctx, allowed_app_ids=[APP_B], controller_override=controller)
+    assert narrow_tool is not None
+    res_tool_narrow = await narrow_tool.execute(
+        "c-ma-narrow-tool",
+        {"op": "observe", "app_id": APP_A, "cursor_scope": "desktop"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_tool_narrow.is_error is True and res_tool_narrow.details is not None
+    assert res_tool_narrow.details["code"] == ErrorCode.POLICY_DENIED.value
+
+    # 6d. Explicit cursor_scope="app" downgrade still denies cross-app read.
+    res_downgrade = await tool.execute(
+        "c-ma-downgrade",
+        {"op": "observe", "app_id": APP_A, "cursor_scope": "app"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_downgrade.is_error is True and res_downgrade.details is not None
+    assert res_downgrade.details["code"] == ErrorCode.POLICY_DENIED.value
+    assert len(host.requests) == before
+
+    # 6e. Returned sensitive title & Secure Input still fail closed on cross-app observe.
+    host.next_observe_overrides.append({"secure_input": True})
+    res_sec = await tool.execute(
+        "c-ma-sec",
+        {"op": "observe", "app_id": APP_A, "mode": "window_screenshot"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_sec.is_error is True and res_sec.details is not None
+    assert res_sec.details["code"] == ErrorCode.SECURE_INPUT_ACTIVE.value
+
+    host.next_observe_overrides.append({"window_title": "Keychain Access wants to sign"})
+    res_title = await tool.execute(
+        "c-ma-title",
+        {"op": "observe", "app_id": APP_A, "mode": "ax"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_title.is_error is True and res_title.details is not None
+    assert res_title.details["code"] == ErrorCode.HARD_DENIED_SURFACE.value
+
+    # 6f. app-scoped lease MUST STILL deny cross-app/window observe/ground even with desktop scope!
+    await tool.execute("c-ma-rel-b", {"op": "lease_release"}, None, None, ctx)
+    acq_app = await tool.execute(
+        "c-ma-acq-app",
+        {"op": "lease_acquire", "app_id": APP_A, "window_id": "w1", "cursor_scope": "app"},
+        None,
+        None,
+        ctx,
+    )
+    assert acq_app.is_error is False
+    before = len(host.requests)
+    for call_id, args in (
+        ("c-app-obs-b", {"op": "observe", "app_id": APP_B, "cursor_scope": "desktop"}),
+        (
+            "c-app-obs-w2",
+            {"op": "observe", "app_id": APP_A, "window_id": "w2", "cursor_scope": "desktop"},
+        ),
+        (
+            "c-app-g-b",
+            {
+                "op": "ground",
+                "app_id": APP_B,
+                "target_description": "Continue",
+                "cursor_scope": "desktop",
+            },
+        ),
+        (
+            "c-app-g-w2",
+            {
+                "op": "ground",
+                "app_id": APP_A,
+                "window_id": "w2",
+                "target_description": "Continue",
+                "cursor_scope": "desktop",
+            },
+        ),
+    ):
+        denied = await tool.execute(call_id, args, None, None, ctx)
+        assert denied.is_error is True and denied.details is not None
+        assert denied.details["code"] == ErrorCode.POLICY_DENIED.value
+    assert len(host.requests) == before
+    await tool.execute("c-ma-rel-app", {"op": "lease_release"}, None, None, ctx)
+
+    # 6g. background & stream leases (even desktop-scoped) STILL deny cross-app observe/ground!
+    for lmode in ("background", "stream"):
+        acq_lm = await tool.execute(
+            f"c-ma-acq-{lmode}",
+            {
+                "op": "lease_acquire",
+                "app_id": APP_A,
+                "window_id": "w1",
+                "lease_mode": lmode,
+                "cursor_scope": "desktop",
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert acq_lm.is_error is False, acq_lm.text
+        before = len(host.requests)
+        denied_obs = await tool.execute(
+            f"c-ma-deny-obs-{lmode}",
+            {"op": "observe", "app_id": APP_B, "window_id": "w2", "cursor_scope": "desktop"},
+            None,
+            None,
+            ctx,
+        )
+        denied_g = await tool.execute(
+            f"c-ma-deny-g-{lmode}",
+            {
+                "op": "ground",
+                "app_id": APP_B,
+                "window_id": "w2",
+                "target_description": "Continue",
+                "cursor_scope": "desktop",
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert denied_obs.is_error is True and denied_obs.details is not None
+        assert denied_obs.details["code"] == ErrorCode.POLICY_DENIED.value
+        assert denied_g.is_error is True and denied_g.details is not None
+        assert denied_g.details["code"] == ErrorCode.POLICY_DENIED.value
+        assert len(host.requests) == before
+        await tool.execute(f"c-ma-rel-{lmode}", {"op": "lease_release"}, None, None, ctx)
+
+    # 6h. Worker (even desktop-scoped input lease) STILL denies cross-app observe outside target!
+    worker_record = ComputerUseWorkerRecord(
+        worker_id="wrk-ma-iso",
+        session_id=controller.session_id,
+        goal="Worker isolation",
+        trajectory=TrajectoryStore(host.config_root / "traj", "wrk-ma-iso", controller.session_id),
+        target=Target(app_id=APP_A, window_id="w1"),
+        app_ids=(APP_A.lower(), APP_B.lower()),
+        required_mode="input",
+        cursor_scope="desktop",
+        state="running",
+    )
+    worker_tool = build_computer_tool(
+        ctx,
+        worker_mode=True,
+        worker_record=worker_record,
+        controller_override=controller,
+    )
+    assert worker_tool is not None
+    w_acq = await worker_tool.execute(
+        "c-w-ma-acq",
+        {"op": "lease_acquire", "app_id": APP_A, "window_id": "w1", "cursor_scope": "desktop"},
+        None,
+        None,
+        ctx,
+    )
+    assert w_acq.is_error is False
+    before = len(host.requests)
+    w_denied = await worker_tool.execute(
+        "c-w-ma-obs-b",
+        {"op": "observe", "app_id": APP_B, "cursor_scope": "desktop"},
+        None,
+        None,
+        ctx,
+    )
+    assert w_denied.is_error is True and w_denied.details is not None
+    assert w_denied.details["code"] == ErrorCode.POLICY_DENIED.value
     assert len(host.requests) == before
