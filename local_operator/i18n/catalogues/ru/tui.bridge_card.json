@@ -21,5 +21,8 @@
   "tui.bridge_card.context.dm": "Личное сообщение",
   "tui.bridge_card.context.channel": "Канал",
   "tui.bridge_card.context.group": "Групповой разговор",
-  "tui.bridge_card.context.thread_reply": "Ответ в ветке"
+  "tui.bridge_card.context.thread_reply": "Ответ в ветке",
+  "tui.bridge_card.transfer.received": "Учётные данные получены",
+  "tui.bridge_card.transfer.saved_as": "сохранены как {name}",
+  "tui.bridge_card.vault.item": "Элемент Vault"
 }

@@ -21,5 +21,8 @@
   "tui.bridge_card.context.dm": "सीधा संदेश",
   "tui.bridge_card.context.channel": "चैनल",
   "tui.bridge_card.context.group": "समूह वार्तालाप",
-  "tui.bridge_card.context.thread_reply": "थ्रेड में जवाब"
+  "tui.bridge_card.context.thread_reply": "थ्रेड में जवाब",
+  "tui.bridge_card.transfer.received": "क्रेडेंशियल प्राप्त हुआ",
+  "tui.bridge_card.transfer.saved_as": "{name} नाम से सहेजा गया",
+  "tui.bridge_card.vault.item": "Vault आइटम"
 }

@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "tui.bridge_card",
-  "history_sha256": "b022d70fe96c4d89d1e2806edbfd8c3a2f80f615b24b4142e5624f2a795f88a9",
+  "history_sha256": "91be03aa46d810c16f3786d23e15f1fe9bac05787cf71a9ad7b991a03258ce50",
   "entries": [
     {
       "locale": "ur",
@@ -115,6 +115,27 @@
       },
       "status": "passed",
       "note": "Scoped bridge-card delta independently passed; untouched values retain prior audits. Evidence: i18n/receipts/bridge-card-copy-audit-9af46213ad99.json"
+    },
+    {
+      "locale": "ur",
+      "namespace": "tui.bridge_card",
+      "source_sha256": "8b05f45991c279fd670fddf49fa13773e2224780f6470d933fdfa9d2f4c50ff3",
+      "context_sha256": "75c6272b41b2b6b1b8553c1448e8866df2d952abe3bf8b57a05eac403abbb7f5",
+      "target_sha256": "a1b676c64a1bef7ccc4406f0198109ef44e616189430d7c46f96169c41c78a9b",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5533 translator-only pass; independent of the English author)",
+        "session": "8f28f27db12a",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-19"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt (direct LLM reasoning, no MT service), PR #5533 (feat/transfer-receiver-notice) at English head 626907db304. New keys translated: transfer.received, transfer.saved_as, vault.item; the other 23 keys are byte-identical to the last passed row's target (base en ce30b56df340…). Placeholder {name} preserved byte-for-byte and values NFC (checked by script). Credential = کریڈینشل (60 catalogue uses, masculine as in wire.credential_delete 'دکھایا گیا کریڈینشل'; glossary cell '—' not invented). 'موصول ہوا' matches tui.bridge_card.body.other_account; '{name} کے نام سے محفوظ' matches wire.team_integrations '{secret_name} کے نام سے محفوظ', kept verbless-terse for a row label. No manual bidi controls (render layer isolates). 'Vault آئٹم' follows cli.vault ('Vault کلید') and item = آئٹم. Independent audit NOT completed: ur must not be treated as carrying an audited tui.bridge_card until an independent i18n-auditor appends a passed receipt against this source hash. context_sha256 is the en tui.bridge_card.context.json file bytes. Hashes are of this worktree's file bytes. Rendered-row preview only (TransferNoticeBlock/_vault_pill_lines under a patched shipped set at 60/80/160 cells); no native-speaker, RTL-visual or design audit claimed. The ur preview found a CODE defect, not a copy one: TransferNoticeBlock raises ValueError('invalid or overlapping technical status span') under ur because the technical {name} value from short_saved_name ends in U+2026 and isolated_status_text admits ASCII-only spans (any ur wording containing {name} hits it); reported to the PR manager for a code fix."
     }
   ]
 }

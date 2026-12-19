@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "tui.bridge_card",
-  "history_sha256": "e9dd8c5459c8fbb343d9db5688274413ee7d75f384f13d0281c13637e5f6a33f",
+  "history_sha256": "54a99332e338d52886d589024f99881e23ccb4f63a75114dc93221ab479feabc",
   "entries": [
     {
       "locale": "zh-CN",
@@ -115,6 +115,27 @@
       },
       "status": "passed",
       "note": "Scoped bridge-card delta independently passed; untouched values retain prior audits. Evidence: i18n/receipts/bridge-card-copy-audit-9af46213ad99.json"
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "tui.bridge_card",
+      "source_sha256": "8b05f45991c279fd670fddf49fa13773e2224780f6470d933fdfa9d2f4c50ff3",
+      "context_sha256": "75c6272b41b2b6b1b8553c1448e8866df2d952abe3bf8b57a05eac403abbb7f5",
+      "target_sha256": "bab58e46964a0ac8dd1dea189b2e93c20107120249c5e857ec1da2011094d1db",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5533 translator-only pass; independent of the English author)",
+        "session": "8f28f27db12a",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-19"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt (direct LLM reasoning, no MT service), PR #5533 (feat/transfer-receiver-notice) at English head 626907db304. New keys translated: transfer.received, transfer.saved_as, vault.item; the other 23 keys are byte-identical to the last passed row's target (base en ce30b56df340…). Placeholder {name} preserved byte-for-byte and values NFC (checked by script). Credential = 凭据 (81 catalogue uses; glossary cell '—' not invented, existing rendering reused). No space between CJK and the Latin {name}/Vault runs per zh-CN guide width rules; no 。 on labels. Item = 条目 (wire.hub_pull, hub_org); 项目 avoided because it is the glossary rendering of project. Independent audit NOT completed: zh-CN must not be treated as carrying an audited tui.bridge_card until an independent i18n-auditor appends a passed receipt against this source hash. context_sha256 is the en tui.bridge_card.context.json file bytes. Hashes are of this worktree's file bytes. Rendered-row preview only (TransferNoticeBlock/_vault_pill_lines under a patched shipped set at 60/80/160 cells); no native-speaker, RTL-visual or design audit claimed."
     }
   ]
 }

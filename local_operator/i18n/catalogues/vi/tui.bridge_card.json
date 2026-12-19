@@ -21,5 +21,8 @@
   "tui.bridge_card.context.dm": "Tin nhắn trực tiếp",
   "tui.bridge_card.context.channel": "Kênh",
   "tui.bridge_card.context.group": "Cuộc trò chuyện nhóm",
-  "tui.bridge_card.context.thread_reply": "Trả lời trong luồng"
+  "tui.bridge_card.context.thread_reply": "Trả lời trong luồng",
+  "tui.bridge_card.transfer.received": "Đã nhận thông tin xác thực",
+  "tui.bridge_card.transfer.saved_as": "đã lưu với tên {name}",
+  "tui.bridge_card.vault.item": "Mục Vault"
 }
