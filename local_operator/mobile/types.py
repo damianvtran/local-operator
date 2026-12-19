@@ -1371,7 +1371,20 @@ class PendingRequest:
     bridge_notice: str = ""
 
     def to_json(self) -> dict[str, Any]:
-        return asdict(self)
+        # Emit the four additive gate-descriptor / bridge-notice keys sparsely
+        # (omit default-false booleans and empty strings) so ask cards and
+        # ordinary tool approvals preserve their historical projection wire
+        # shape without paying dead bytes on every frame.
+        data = asdict(self)
+        if not self.person_only:
+            data.pop("person_only", None)
+        if not self.plain_text_detail:
+            data.pop("plain_text_detail", None)
+        if not self.detail_review_required:
+            data.pop("detail_review_required", None)
+        if not self.bridge_notice:
+            data.pop("bridge_notice", None)
+        return data
 
 
 def approval_pending_request(
@@ -1436,6 +1449,14 @@ def stamp_gate_payload(
         payload["detail_review_required"] = (
             bool(payload.get("detail_review_required")) or spec.detail_review
         )
+    else:
+        # Keep the four PendingGateState fields present with their canonical
+        # defaults so FrontendStateStore.mutate compares dicts cleanly against
+        # PendingGateState.model_dump(mode="json") on no-op refreshes.
+        payload.setdefault("person_only", False)
+        payload.setdefault("plain_text_detail", False)
+        payload.setdefault("detail_review_required", False)
+    payload.setdefault("bridge_notice", "")
     if approval_mode is not None:
         payload["approval_mode"] = approval_mode
     if approval_provenance is not None:

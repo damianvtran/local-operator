@@ -344,6 +344,57 @@ def test_pending_request_json_roundtrip_and_old_payload_defaults() -> None:
     assert old_rebuilt.pending.bridge_notice == ""
 
 
+def test_pending_request_to_json_emits_descriptors_sparsely() -> None:
+    descriptor_keys = (
+        "person_only",
+        "plain_text_detail",
+        "detail_review_required",
+        "bridge_notice",
+    )
+
+    # Ask cards and ordinary tool approvals omit all four default-false/empty keys.
+    ask_payload = PendingRequest(request_id="ask-1", kind="ask", title="Choose?").to_json()
+    bash_payload = approval_pending_request("bash-1", "bash", "ls").to_json()
+    for payload in (ask_payload, bash_payload):
+        for key in descriptor_keys:
+            assert key not in payload
+
+    # Gate-specific truthy descriptors are emitted while falsy siblings stay omitted.
+    profile_payload = approval_pending_request(
+        "prof-1", ACCOUNT_PROFILE_GATE, "agent: coder"
+    ).to_json()
+    assert profile_payload["person_only"] is True
+    assert "plain_text_detail" not in profile_payload
+    assert "detail_review_required" not in profile_payload
+    assert "bridge_notice" not in profile_payload
+
+    music_payload = approval_pending_request("mus-1", MUSIC_UPLOAD_GATE, "upload clip").to_json()
+    assert "person_only" not in music_payload
+    assert music_payload["plain_text_detail"] is True
+    assert music_payload["detail_review_required"] is True
+    assert "bridge_notice" not in music_payload
+
+    # All four keys are emitted when truthy/non-empty.
+    community_payload = approval_pending_request(
+        "comm-1",
+        COMMUNITY_POST_GATE,
+        "Post body",
+        bridge_latched=True,
+        bridge_notice="Bridge notice",
+    ).to_json()
+    assert community_payload["person_only"] is True
+    assert community_payload["plain_text_detail"] is True
+    assert community_payload["detail_review_required"] is True
+    assert community_payload["bridge_notice"] == "Bridge notice"
+
+    # stamp_gate_payload still populates PendingGateState defaults so repeat
+    # mutations of an unchanged gate deduplicate cleanly.
+    store = FrontendStateStore(FrontendSessionState(session_id="s-sparse", epoch="e1"))
+    gate_row = _gate_dict("g-sparse", title="bash", detail="ls")
+    assert store.mutate(pending_gate=gate_row, pending_gates=[gate_row]) is not None
+    assert store.mutate(pending_gate=gate_row, pending_gates=[gate_row]) is None
+
+
 # ---------------------------------------------------------------------------
 # 3. FrontendStateStore serialization, bounds, yield, and checkpoint
 # ---------------------------------------------------------------------------
