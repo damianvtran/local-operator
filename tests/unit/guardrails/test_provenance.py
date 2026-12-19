@@ -701,7 +701,8 @@ async def test_ask_route_covers_named_dirs_but_not_qa_r7(home: Path) -> None:
     assert not missing and "named by ask a-fe48" in basis
     ok_judge = _Judge("ALLOW ask=a-fe48")
     ok = await _check(home, f"rm -rf {covered}", ok_judge, [peer])
-    assert ok is not None and not ok.blocked and "a-fe48" in ok_judge.prompts[0]
+    assert ok is not None and not ok.blocked
+    assert ok_judge.prompts == [] and "named by ask a-fe48" in ok.warnings[0]
     r7_basis, r7_missing = _case(home, "rm -rf ~/proj-r7", [peer]).verify("ALLOW ask=a-fe48")
     assert not r7_basis and r7_missing
     r7_judge = _Judge("BLOCK: ~/proj-r7 was not named in ask a-fe48")
@@ -1993,7 +1994,7 @@ async def test_other_scratchpad_delete_allowed_by_a_verified_ask(home: Path) -> 
     judge = _Judge("ALLOW ask=a-0344")
     ok = await _check(home, f"rm -f {PAD_FILE}", judge, [answer])
     assert ok is not None and not ok.blocked, ok
-    assert len(judge.prompts) == 1 and "a-0344" in judge.prompts[0]
+    assert judge.prompts == [] and "named by ask a-0344" in ok.warnings[0]
 
 
 @pytest.mark.asyncio

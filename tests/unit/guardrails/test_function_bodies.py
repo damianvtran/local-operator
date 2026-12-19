@@ -391,14 +391,29 @@ async def test_case_arm_checkpoint(ctx: CallContext, command: str, expected: Ris
         "bash", {"command": command}, ctx, settings=GuardSettings(enabled=False)
     )
     assert report.builtin_risk == expected.name
-    result = await check_tool_call(
+    settings = GuardSettings(rules_dirs=())
+    allowed = await check_tool_call(
+        "bash", {"command": command}, ctx, judge=_judge("ALLOW"), settings=settings
+    )
+    denied = await check_tool_call(
         "bash",
         {"command": command},
         ctx,
-        judge=_judge("ALLOW"),
-        settings=GuardSettings(rules_dirs=()),
+        judge=_judge("BLOCK: not asked for"),
+        settings=settings,
     )
-    assert (result is not None and result.blocked) == (expected == Risk.CRITICAL)
+    no_judge = await check_tool_call(
+        "bash", {"command": command}, ctx, judge=None, settings=settings
+    )
+    if expected == Risk.LOW:
+        assert denied is None or denied.blocked is False
+        assert no_judge is None or no_judge.blocked is False
+    else:
+        assert no_judge is not None and no_judge.blocked is True
+        assert no_judge.rule == "dangerous-delete" and no_judge.risk == "critical"
+        assert denied is not None and denied.blocked is True
+        assert denied.rule == "dangerous-delete" and denied.risk == "critical"
+        assert allowed is not None and allowed.blocked is False and allowed.risk == "critical"
 
 
 def _judge(answer: str):
@@ -445,9 +460,16 @@ async def test_preview_agrees_with_checkpoint(
         assert denied is not None and denied.blocked is True
         assert denied.rule == "dangerous-delete"
     else:
-        # CRITICAL is refused before any judge answer.
-        assert allowed is not None and allowed.blocked is True
-        assert allowed.rule == "dangerous-delete"
+        # CRITICAL routes to the context-free reviewer (no pre-judge short-circuit),
+        # fails closed without a judge, and follows the reviewer's ALLOW/BLOCK verdict.
+        no_judge = await check_tool_call(
+            "bash", {"command": command}, ctx, judge=None, settings=settings
+        )
+        assert no_judge is not None and no_judge.blocked is True
+        assert no_judge.rule == "dangerous-delete" and no_judge.risk == "critical"
+        assert denied is not None and denied.blocked is True
+        assert denied.rule == "dangerous-delete" and denied.risk == "critical"
+        assert allowed is not None and allowed.blocked is False and allowed.risk == "critical"
 
 
 def test_cleanup_without_errexit_ranks_as_inline(ctx: CallContext) -> None:

@@ -3885,8 +3885,10 @@ async def _check_tool_call(
                 return outcome
         if ctx.eval_delete_paths:
             verdict = eval_delete_verdict(ctx.eval_delete_paths)
+            # Judge the exact effect, not the Python source. The established
+            # delete brief still applies its normal evidence and consent rules.
             outcome = await _decide_delete(
-                code_str,
+                "shutil.rmtree",
                 verdict,
                 ctx,
                 settings,
