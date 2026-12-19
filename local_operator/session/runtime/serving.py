@@ -6941,8 +6941,14 @@ class ServingSessionHandle(SessionHandle):
                 fields["inline_ui"] = inline_ui
             self._session.steer(text, blocks, **fields)
             # Preempt an obsolete non-tool LLM stream immediately for dictated
-            # voice or desktop mid-turn steers (non-error, zero failover penalty).
-            if input_mode == "dictated" or input_surface == "desktop":
+            # voice steers (any session) or desktop steers on a Computer copilot
+            # session (non-error, zero failover penalty), while keeping standard
+            # queued-steer semantics for ordinary desktop chat steers.
+            goal_state = getattr(self._session, "_goal_state", None)
+            is_computer_session = getattr(
+                goal_state, "run_brief_tag", None
+            ) == "computer-copilot" or bool(getattr(self._session, "is_computer_session", False))
+            if input_mode == "dictated" or (input_surface == "desktop" and is_computer_session):
                 preempt = getattr(self._session, "interrupt_stream_for_steer", None)
                 if callable(preempt):
                     preempt("voice_steer_superseded")

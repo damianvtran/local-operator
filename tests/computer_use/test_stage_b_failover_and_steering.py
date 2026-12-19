@@ -1079,3 +1079,96 @@ async def test_r2_m3_voice_admit_live_retry_reconciles_mode_across_idle_to_strea
         bridge.users = 0
         await pool.close()
         receipts_store.close()
+
+
+@pytest.mark.asyncio
+async def test_steer_stream_preemption_scoped_to_dictated_voice_and_computer_copilot(
+    tmp_path: Path,
+) -> None:
+    """Only dictated voice steers (any session) and desktop steers on computer-copilot
+    sessions call interrupt_stream_for_steer; ordinary desktop chat steers stay queued."""
+    from local_operator.session.runtime.serving import ServingSessionHandle
+    from local_operator.session.session import Session
+    from local_operator.session.transcript import Transcript
+
+    async def _noop_stream(_req: ChatRequest, _sig: AbortSignal | None):
+        yield StreamEndEvent(stop_reason="stop")
+
+    async def _run_case(
+        *,
+        run_brief_tag: str | None,
+        input_mode: str | None,
+        input_surface: str | None,
+        command_id: str,
+    ) -> tuple[list[str], int]:
+        session = Session(
+            model=ModelSpec(provider="openai", model_id="gpt-5.4", context_window=8192),
+            stream_fn=_noop_stream,
+            tools=[],
+            transcript=Transcript(tmp_path / f"sess-{command_id}"),
+            system_blocks_provider=lambda: [],
+            cwd=str(tmp_path),
+        )
+        if run_brief_tag is not None:
+            session._goal_state.run_brief_tag = run_brief_tag
+        preempt_reasons: list[str] = []
+
+        def _spy_preempt(reason: str = "") -> bool:
+            preempt_reasons.append(reason)
+            return True
+
+        session.interrupt_stream_for_steer = cast(Any, _spy_preempt)
+        handle = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(tmp_path))
+
+        async def _noop_spool(*_a: Any, **_kw: Any) -> None:
+            return None
+
+        handle._spool_for_successor = cast(Any, _noop_spool)
+        try:
+            detail, _ = await handle._admit_steer(
+                f"steer {command_id}",
+                [],
+                command_id=command_id,
+                input_mode=input_mode,
+                input_path=None,
+                audio_blocks=[],
+                document_blocks=[],
+                carries_attachments=False,
+                harness_injected=False,
+                input_surface=input_surface,
+            )
+            assert detail == "steering queued"
+            queued_count = len(session.queued_steering())
+        finally:
+            await handle.dispose()
+        return preempt_reasons, queued_count
+
+    # 1) Dictated voice steer preempts on ANY session (including ordinary chat).
+    dictated_reasons, dictated_queued = await _run_case(
+        run_brief_tag=None,
+        input_mode="dictated",
+        input_surface="desktop",
+        command_id="cmd-dictated",
+    )
+    assert dictated_queued == 1
+    assert dictated_reasons == ["voice_steer_superseded"]
+
+    # 2) Desktop typed steer on a computer-copilot session preempts immediately.
+    computer_reasons, computer_queued = await _run_case(
+        run_brief_tag="computer-copilot",
+        input_mode=None,
+        input_surface="desktop",
+        command_id="cmd-computer",
+    )
+    assert computer_queued == 1
+    assert computer_reasons == ["voice_steer_superseded"]
+
+    # 3) Ordinary desktop chat steer does NOT preempt — stays queued for turn drain.
+    ordinary_reasons, ordinary_queued = await _run_case(
+        run_brief_tag=None,
+        input_mode=None,
+        input_surface="desktop",
+        command_id="cmd-ordinary",
+    )
+    assert ordinary_queued == 1
+    assert ordinary_reasons == []
