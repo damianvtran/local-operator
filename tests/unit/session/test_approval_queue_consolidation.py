@@ -35,7 +35,10 @@ from local_operator.mobile.types import (
     stamp_gate_payload,
 )
 from local_operator.session.attached import AttachedSession, _pending_request
-from local_operator.session.errors import ApprovalDetailReviewRequired, OperatorAuthorityRequired
+from local_operator.session.errors import (
+    ApprovalDetailReviewRequired,
+    OperatorAuthorityRequired,
+)
 from local_operator.session.frontend_state import (
     _MODEL_CATALOGUE_LINE_LIMIT,
     _SHAREABLE_STATE_FIELDS,
@@ -223,11 +226,57 @@ def test_projection_fold_pending_requests_fifo_out_of_order_pop_and_latch() -> N
     assert latched_r4.detail == f"{notice}\n/tmp/a.txt"
     assert latched_r4.bridge_notice == notice
 
+    # Already-latched older caller missing bridge_notice (with and without S-46
+    # detail prefix, and with exact notice detail) gets backfilled cleanly.
+    r5 = PendingRequest(
+        request_id="r5",
+        kind="approval",
+        title="bash",
+        detail="run: echo hi",
+        bridge_latched=True,
+        bridge_notice="",
+    )
+    r6 = PendingRequest(
+        request_id="r6",
+        kind="approval",
+        title="bash",
+        detail=f"{notice}\nrun: echo already",
+        bridge_latched=True,
+        bridge_notice="",
+    )
+    r7 = PendingRequest(
+        request_id="r7",
+        kind="approval",
+        title="bash",
+        detail=notice,
+        bridge_latched=True,
+        bridge_notice="",
+    )
+    fold.push_pending(r5)
+    fold.push_pending(r6)
+    fold.push_pending(r7)
+    assert fold.latch_pending(notice) is True
+    by_id = {req.request_id: req for req in fold.pending_requests()}
+    assert by_id["r5"].bridge_notice == notice
+    assert by_id["r5"].detail == f"{notice}\nrun: echo hi"
+    assert by_id["r6"].bridge_notice == notice
+    assert by_id["r6"].detail == f"{notice}\nrun: echo already"
+    assert by_id["r7"].bridge_notice == notice
+    assert by_id["r7"].detail == notice
+    assert fold.latch_pending(notice) is False
+
     # Out-of-order pop removes middle card without disturbing head or tail order.
     assert fold.pop_pending("r2") is True
-    assert [req.request_id for req in fold.pending_requests()] == ["r1", "r3", "r4"]
+    assert [req.request_id for req in fold.pending_requests()] == [
+        "r1",
+        "r3",
+        "r4",
+        "r5",
+        "r6",
+        "r7",
+    ]
     assert fold.projection.pending is not None and fold.projection.pending.request_id == "r1"
-    assert fold.projection.pending_count == 3
+    assert fold.projection.pending_count == 6
 
 
 def test_projection_fold_pending_requests_excludes_queued_ask_mirror() -> None:
@@ -394,6 +443,145 @@ def test_pending_gates_wire_bounds_count_and_tail_budget_on_delta_and_snapshot()
     assert follower.pending_gates is not None and len(follower.pending_gates) == 15
     assert follower.state.pending_gates_total == 15
     assert follower.state.pending_gates_truncated is None
+
+
+def test_follower_reserialization_and_mutate_preserve_pending_gates_truncated() -> None:
+    from local_operator.server.utils.desktop_sessions import (
+        _wire_state_of,
+        _WireCapture,
+    )
+
+    # Case 1: 25 queued gates (count-capped to 20) re-serialized from a follower
+    # store via sync_wire_payload(..., desktop=True) and DesktopSessions._wire_state_of.
+    owner = FrontendStateStore(FrontendSessionState(session_id="s-count", epoch="e1"))
+    follower = FrontendStateStore(FrontendSessionState(session_id="s-count", epoch="e1"))
+    twenty_five = [_gate_dict(f"g-{i:02d}", detail=f"cmd {i}") for i in range(25)]
+
+    update = owner.mutate(
+        pending_gate=twenty_five[0],
+        pending_gates=twenty_five,
+        pending_gates_total=25,
+        pending_gates_truncated=None,
+    )
+    assert update is not None
+    follower.apply_update(update)
+    assert follower.pending_gates is not None and len(follower.pending_gates) == 20
+    assert follower.state.pending_gates_total == 25
+    assert follower.state.pending_gates_truncated is True
+
+    sync_payload = sync_wire_payload(
+        FrontendSync(epoch="e1", sequence=follower.state.sequence, snapshot=follower.state),
+        desktop=True,
+    )
+    assert len(sync_payload["snapshot"]["pending_gates"]) == PENDING_GATES_WIRE_CAP
+    assert sync_payload["snapshot"]["pending_gates_total"] == 25
+    assert sync_payload["snapshot"]["pending_gates_truncated"] is True
+
+    desktop_payload = _wire_state_of(_WireCapture(reference=follower.state, attention={}))
+    assert len(desktop_payload["snapshot"]["pending_gates"]) == PENDING_GATES_WIRE_CAP
+    assert desktop_payload["snapshot"]["pending_gates_total"] == 25
+    assert desktop_payload["snapshot"]["pending_gates_truncated"] is True
+
+    # Case 2: 3 queued gates with 4,000-char tails (text-budget truncated to 2)
+    # re-serialized from a follower store preserves pending_gates_truncated=True.
+    owner_text = FrontendStateStore(FrontendSessionState(session_id="s-text", epoch="e2"))
+    follower_text = FrontendStateStore(FrontendSessionState(session_id="s-text", epoch="e2"))
+    three_large = [
+        _gate_dict("gt-0", detail="A" * 4_000),
+        _gate_dict("gt-1", detail="B" * 4_000),
+        _gate_dict("gt-2", detail="C" * 4_000),
+    ]
+    text_update = owner_text.mutate(
+        pending_gate=three_large[0],
+        pending_gates=three_large,
+        pending_gates_total=3,
+        pending_gates_truncated=None,
+    )
+    assert text_update is not None
+    assert len(text_update.changes["pending_gates"]) == 2
+    assert text_update.changes["pending_gates_total"] == 3
+    assert text_update.changes["pending_gates_truncated"] is True
+
+    follower_text.apply_update(text_update)
+    assert follower_text.pending_gates is not None and len(follower_text.pending_gates) == 2
+    assert follower_text.state.pending_gates_total == 3
+    assert follower_text.state.pending_gates_truncated is True
+
+    text_sync_payload = sync_wire_payload(
+        FrontendSync(
+            epoch="e2", sequence=follower_text.state.sequence, snapshot=follower_text.state
+        ),
+        desktop=True,
+    )
+    assert len(text_sync_payload["snapshot"]["pending_gates"]) == 2
+    assert text_sync_payload["snapshot"]["pending_gates_total"] == 3
+    assert text_sync_payload["snapshot"]["pending_gates_truncated"] is True
+
+    text_desktop_payload = _wire_state_of(_WireCapture(reference=follower_text.state, attention={}))
+    assert len(text_desktop_payload["snapshot"]["pending_gates"]) == 2
+    assert text_desktop_payload["snapshot"]["pending_gates_total"] == 3
+    assert text_desktop_payload["snapshot"]["pending_gates_truncated"] is True
+
+    # Case 3: follower/relay mutate() with a pre-bounded list alongside
+    # pending_gates_total > len(kept) or pending_gates_truncated=True preserves
+    # pending_gates_truncated=True on initial and subsequent updates, and clears
+    # it once the queue is no longer truncated.
+    relay = FrontendStateStore(FrontendSessionState(session_id="s-relay", epoch="e3"))
+    prebounded_two = three_large[:2]
+    relay_u1 = relay.mutate(
+        pending_gate=prebounded_two[0],
+        pending_gates=prebounded_two,
+        pending_gates_total=3,
+        pending_gates_truncated=True,
+    )
+    assert relay_u1 is not None
+    assert len(relay_u1.changes["pending_gates"]) == 2
+    assert relay_u1.changes["pending_gates_total"] == 3
+    assert relay_u1.changes["pending_gates_truncated"] is True
+
+    # Updating rows while total/truncated stay unchanged must not drop the flag.
+    updated_two = [_gate_dict("gt-0", detail="A2" * 2_000), prebounded_two[1]]
+    relay_u2 = relay.mutate(
+        pending_gate=updated_two[0],
+        pending_gates=updated_two,
+        pending_gates_total=3,
+        pending_gates_truncated=True,
+    )
+    assert relay_u2 is not None
+    assert len(relay_u2.changes["pending_gates"]) == 2
+    assert relay_u2.changes["pending_gates_truncated"] is True
+
+    # Pre-bounded list with total > len(kept) even without explicit flag sets True.
+    relay_total_only = FrontendStateStore(FrontendSessionState(session_id="s-total", epoch="e4"))
+    relay_u3 = relay_total_only.mutate(
+        pending_gate=prebounded_two[0],
+        pending_gates=prebounded_two,
+        pending_gates_total=3,
+    )
+    assert relay_u3 is not None
+    assert relay_u3.changes["pending_gates_truncated"] is True
+    snap_total_only = sync_wire_payload(
+        FrontendSync(
+            epoch="e4", sequence=relay_total_only.state.sequence, snapshot=relay_total_only.state
+        ),
+        desktop=True,
+    )
+    assert snap_total_only["snapshot"]["pending_gates_truncated"] is True
+
+    # Clearing back to untruncated emits None on delta and omits on snapshot.
+    relay_u4 = relay.mutate(
+        pending_gate=updated_two[0],
+        pending_gates=updated_two,
+        pending_gates_total=2,
+        pending_gates_truncated=None,
+    )
+    assert relay_u4 is not None
+    assert relay_u4.changes["pending_gates_truncated"] is None
+    snap_cleared = sync_wire_payload(
+        FrontendSync(epoch="e3", sequence=relay.state.sequence, snapshot=relay.state),
+        desktop=True,
+    )
+    assert "pending_gates_truncated" not in snap_cleared["snapshot"]
 
 
 def test_sync_wire_payload_yields_pending_gates_before_asks_and_keeps_pending_gate_head() -> None:

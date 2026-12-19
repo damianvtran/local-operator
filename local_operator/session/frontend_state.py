@@ -5926,18 +5926,40 @@ def bound_pending_gate_rows(
     return kept, dropped
 
 
+def _pending_gates_is_truncated(
+    *,
+    kept_count: int,
+    dropped: bool,
+    total: Any,
+    already_truncated: Any,
+) -> bool:
+    """Whether ``pending_gates`` is a prefix of the live blocking queue."""
+    return (
+        dropped
+        or already_truncated is True
+        or (isinstance(total, int) and not isinstance(total, bool) and kept_count < total)
+    )
+
+
 def _bound_pending_gates_in_place(snapshot: dict[str, Any]) -> None:
     """Clip ``pending_gates`` to its wire bound on the attach snapshot route.
 
     Unlike ``asks``, an empty list ``[]`` is kept in place because presence of
     ``pending_gates`` (even ``[]``) is the capability proxy for queued gates.
+    Preserves ``pending_gates_truncated: True`` when re-serializing a follower
+    snapshot whose rows were already bounded by the owner.
     """
     rows = snapshot.get("pending_gates")
     if not isinstance(rows, list):
         return
     kept, dropped = bound_pending_gate_rows(rows)
     snapshot["pending_gates"] = kept
-    if dropped:
+    if _pending_gates_is_truncated(
+        kept_count=len(kept),
+        dropped=dropped,
+        total=snapshot.get("pending_gates_total"),
+        already_truncated=snapshot.get("pending_gates_truncated"),
+    ):
         snapshot["pending_gates_truncated"] = True
     else:
         snapshot.pop("pending_gates_truncated", None)
@@ -9202,9 +9224,28 @@ class FrontendStateStore:
         if "pending_gates" in wire_changes and isinstance(wire_changes["pending_gates"], list):
             # Apply the same count + tail text bound on live deltas as on attach
             # snapshots, while keeping the full validated list in ``normalized``.
+            # Preserve truncation when a follower or relay re-publishes a
+            # pre-bounded slice alongside ``pending_gates_total > len(kept)`` or
+            # ``pending_gates_truncated=True``.
             kept_gates, dropped_gates = bound_pending_gate_rows(wire_changes["pending_gates"])
+            total_gates = (
+                normalized["pending_gates_total"]
+                if "pending_gates_total" in normalized
+                else self._state.pending_gates_total
+            )
+            state_truncated = (
+                normalized["pending_gates_truncated"]
+                if "pending_gates_truncated" in normalized
+                else self._state.pending_gates_truncated
+            )
+            truncated_gates = _pending_gates_is_truncated(
+                kept_count=len(kept_gates),
+                dropped=dropped_gates,
+                total=total_gates,
+                already_truncated=state_truncated,
+            )
             wire_changes["pending_gates"] = kept_gates
-            wire_changes["pending_gates_truncated"] = True if dropped_gates else None
+            wire_changes["pending_gates_truncated"] = True if truncated_gates else None
         if not normalized:
             return None
         # Unchanged fields are immutable snapshot components and can be shared.

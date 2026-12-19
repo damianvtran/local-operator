@@ -5960,7 +5960,7 @@ class ProjectionFold:
             if req.kind == "approval" and not req.bridge_latched:
                 # Preserve S-46 prefix on ``detail`` for older clients without
                 # double-prefixing if the notice line is already present.
-                if notice and not req.detail.startswith(f"{notice}\n"):
+                if notice and req.detail != notice and not req.detail.startswith(f"{notice}\n"):
                     detail = f"{notice}\n{req.detail}"
                 else:
                     detail = req.detail
@@ -5972,7 +5972,13 @@ class ProjectionFold:
                 )
                 changed = True
             elif req.kind == "approval" and req.bridge_latched and notice and not req.bridge_notice:
-                req = replace(req, bridge_notice=notice)
+                # Backfill structured ``bridge_notice`` and keep the S-46 prefix
+                # consistent if an already-latched older caller omitted it.
+                if req.detail != notice and not req.detail.startswith(f"{notice}\n"):
+                    detail = f"{notice}\n{req.detail}"
+                else:
+                    detail = req.detail
+                req = replace(req, bridge_notice=notice, detail=detail)
                 changed = True
             queue.append(req)
         if changed:

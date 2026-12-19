@@ -13331,7 +13331,10 @@ class RuntimeServer:
                 # raised from one of them must be as triageable as any other.
                 namer = getattr(self._handle, "_notifiable_session_name", None)
                 session_name = str(namer() or "") if callable(namer) else ""
-                from local_operator.mobile.types import PendingRequest, stamp_gate_payload
+                from local_operator.mobile.types import (
+                    PendingRequest,
+                    stamp_gate_payload,
+                )
 
                 if isinstance(pending, PendingRequest):
                     payload = stamp_gate_payload(pending, session_name=session_name)
@@ -13340,7 +13343,9 @@ class RuntimeServer:
                     if isinstance(raw, dict):
                         stamped: dict[str, Any] = dict(raw)
                         if stamped.get("kind") == "approval":
-                            from local_operator.harness.approval import approval_gate_spec
+                            from local_operator.harness.approval import (
+                                approval_gate_spec,
+                            )
 
                             spec = approval_gate_spec(str(stamped.get("title") or ""))
                             stamped["person_only"] = (
