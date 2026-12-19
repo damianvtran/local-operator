@@ -8,12 +8,15 @@ clock latency assertions so the cells remain stable under host load.
 from __future__ import annotations
 
 import asyncio
+import math
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from local_operator.wakes import spooled
 from local_operator.wakes import supervisor as sup
 from local_operator.wakes.store import write_entry
 from local_operator.wakes.supervisor import _due_sessions, fire_due_wakes, serve
@@ -490,3 +493,400 @@ async def test_shutdown_cancels_active_tasks_only_and_never_deferred_rows(
     assert set(cancelled) == active
     assert len(started) == 2
     assert sweeper.in_flight == 0
+
+
+# --------------------------------------------------------------------------
+# Rows that never advance must not pin the dispatch slots (2026-12-19).
+#
+# #5445 bounded dispatch to ``_MAX_CONCURRENT_ENGAGES`` ACTIVE tasks but kept
+# oldest-first ordering.  A live-owned session or a failing poison monitor
+# leaves its due time untouched, so it stayed the OLDEST due row and took both
+# slots on every 10 s sweep: on the operator's machine "started a runtime" fell
+# from 10-19 per 30 min to 0 for 5 h, then 28 sessions (25 of them > 1 h late)
+# were dispatched in one burst when the heads cleared.  Existing cells only
+# used failing rows that eventually settle or back off, never rows that NEVER
+# advance, which is why none of them noticed.
+# --------------------------------------------------------------------------
+
+SLICE_MS = int(sup.SLICE_S * 1000)
+HOUR_MS = 3_600_000
+
+
+async def _inline_spool_write(function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Run the engage task's spool write inline instead of on a worker thread.
+
+    Production's ``await_spool_write`` ships the write to an OS thread and joins
+    it so a cancelled engagement cannot orphan a submitted write.  That join
+    makes how long an engagement holds its slot depend on thread latency, while
+    the cells below count slot occupancy in zero-length loop turns
+    (``_turns_until`` and the ``sweep(settle=False)`` loops).  A fast box
+    usually wins that race and a loaded CI runner does not (merge gate run
+    50464613669, ``test (3.13, 0)``: two cells saw slots still pinned after
+    their turn budget).  Dispatch order is the only thing under test and it does
+    not depend on the thread, so this runs the same function synchronously and
+    returns its result: the turn counts are then fixed by the loop alone, with no
+    OS scheduler in them.  The join/cancellation contract itself is covered where
+    ``await_spool_write`` lives.
+    """
+    return function(*args, **kwargs)
+
+
+class _Fleet:
+    """Drive the REAL ``_Sweeper.sweep`` once per slice over synthetic rows.
+
+    Only the launch boundary (``_engage_one``) is replaced.  ``stuck`` wake rows
+    model every row that never advances (a live-owned session): the engage
+    reports ``live`` and leaves the schedule alone, so the row is due again on
+    the next sweep.  ``poison`` adds a monitor row whose engage always fails
+    and never advances its counters.  Every other row "settles": engaging it
+    advances its schedule, so it leaves the index like a started runtime would.
+    """
+
+    def __init__(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        stuck: dict[str, int] | None = None,
+        fresh: dict[str, int] | None = None,
+        aged: dict[str, int] | None = None,
+        poison: bool = False,
+        engage_turns: int = 1,
+    ) -> None:
+        self.config_dir = tmp_path
+        self.stuck = set(stuck or {})
+        self.fresh = set(fresh or {})
+        due_by_id = {**(stuck or {}), **(fresh or {}), **(aged or {})}
+        self.index = {sid: _entry(due) for sid, due in due_by_id.items()}
+        self.monitors = {"poison": _monitor(NOW - 5 * 24 * HOUR_MS)} if poison else {}
+        # An ``aged`` row is an owed retry whose backoff expired long ago.
+        self.deliveries = {sid: _retry(due, eligible_ms=due) for sid, due in (aged or {}).items()}
+        self.engage_turns = engage_turns
+        self.release = asyncio.Event()
+        self.calls: list[tuple[int, str]] = []
+        self.running: set[tuple[str, int]] = set()
+        self.duplicates: list[tuple[str, int]] = []
+        self.peak = 0
+        self.sweep_no = 0
+        monkeypatch.setattr(sup, "_engage_one", self._engage)
+        # ``engage()`` imports this at call time, so patching the module
+        # attribute is what its engage task sees.
+        monkeypatch.setattr(spooled, "await_spool_write", _inline_spool_write)
+        monkeypatch.setattr(sup, "_session_exists", lambda *_args: True)
+        monkeypatch.setattr(sup, "_monitor_backoff", sup._MonitorBackoff())
+        self.sweeper = sup._Sweeper(now_ms=NOW)
+
+    @property
+    def due_rows(self) -> int:
+        return len(self.index) + len(self.monitors)
+
+    async def _engage(
+        self,
+        config_dir: Path,
+        session_id: str,
+        cwd: str,
+        due_ms: int,
+        now_ms: int | None,
+        semaphore: asyncio.Semaphore,
+        **kwargs: Any,
+    ) -> bool:
+        key = (session_id, due_ms)
+        # An assert here would be swallowed by the engage belt as a "raised"
+        # outcome, so record and let the test assert.
+        if key in self.running:
+            self.duplicates.append(key)
+        self.running.add(key)
+        self.peak = max(self.peak, len(self.running))
+        self.calls.append((self.sweep_no, session_id))
+        try:
+            if session_id.startswith("blocker"):
+                await self.release.wait()
+                return True
+            for _ in range(self.engage_turns):
+                await asyncio.sleep(0)
+            outcome = kwargs["on_outcome"]
+            if session_id == "poison":
+                outcome("failed")
+                return False
+            if session_id in self.stuck:
+                outcome("live")
+                return False
+            self.index.pop(session_id, None)
+            outcome("started")
+            return True
+        finally:
+            self.running.discard(key)
+
+    async def sweep(self, *, settle: bool = True) -> int:
+        moment = NOW + self.sweep_no * SLICE_MS
+        self.sweeper._now_ms = moment
+        free = sup._MAX_CONCURRENT_ENGAGES - self.sweeper.in_flight
+        launched = self.sweeper.sweep(
+            self.config_dir,
+            self.index,
+            moment,
+            deliveries=self.deliveries,
+            monitors=self.monitors,
+        )
+        # Active dispatch: a sweep creates tasks only for FREE slots, never a
+        # waiter queue behind the semaphore (what #5445 removed).
+        assert launched <= free
+        assert self.sweeper.in_flight <= sup._MAX_CONCURRENT_ENGAGES
+        if settle:
+            # Held slots (goal engagements parked on ``release``) stay occupied.
+            await _turns_until(lambda: self.sweeper.in_flight == self.held(), turns=500)
+        else:
+            await asyncio.sleep(0)
+        self.sweep_no += 1
+        return launched
+
+    def held(self) -> int:
+        return sum(1 for session_id, _due in self.running if session_id.startswith("blocker"))
+
+    def sweeps_of(self, session_id: str) -> list[int]:
+        return [sweep for sweep, sid in self.calls if sid == session_id]
+
+    def served_within(self, ids: set[str]) -> int | None:
+        """Sweeps used until every id has been engaged, or ``None`` if some never were."""
+        firsts = [min(self.sweeps_of(sid), default=None) for sid in ids]
+        if any(first is None for first in firsts):
+            return None
+        return max(first for first in firsts if first is not None) + 1
+
+    async def close(self) -> None:
+        self.release.set()
+        await self.sweeper.drain()
+        await self.sweeper.shutdown()
+
+
+def _aged_ids(count: int, *, first_hours: float, step_hours: float, prefix: str) -> dict[str, int]:
+    return {
+        f"{prefix}-{i:02d}": NOW - int((first_hours - i * step_hours) * HOUR_MS)
+        for i in range(count)
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stuck_count", "poison"),
+    [(0, True), (2, False), (2, True), (1, True)],
+    ids=["S1-poison", "S2-two-live", "S3-poison-two-live", "S4-poison-one-live"],
+)
+async def test_never_advancing_rows_do_not_starve_fresh_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stuck_count: int, poison: bool
+) -> None:
+    fleet = _Fleet(
+        tmp_path,
+        monkeypatch,
+        stuck=_aged_ids(stuck_count, first_hours=6.0, step_hours=0.5, prefix="live"),
+        fresh=_aged_ids(8, first_hours=4.0, step_hours=0.4, prefix="fresh"),
+        poison=poison,
+    )
+    # Every due row, the never-advancing heads and the poison included, gets a
+    # turn once per ceil(N / slots) sweeps; the fresh rows are among them.
+    bound = math.ceil(fleet.due_rows / sup._MAX_CONCURRENT_ENGAGES)
+    try:
+        for _ in range(bound):
+            await fleet.sweep()
+        assert fleet.served_within(fleet.fresh) is not None, (
+            f"fresh rows still starved after {bound} sweeps: "
+            f"{sorted(fleet.fresh - {sid for _, sid in fleet.calls})}"
+        )
+        assert fleet.served_within(fleet.fresh) <= bound  # type: ignore[operator]
+        assert not fleet.index.keys() & fleet.fresh
+        assert fleet.duplicates == []
+        assert fleet.peak <= sup._MAX_CONCURRENT_ENGAGES
+    finally:
+        await fleet.close()
+
+
+@pytest.mark.asyncio
+async def test_never_advancing_rows_are_reattempted_and_engage_once_they_can_settle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    heads = _aged_ids(3, first_hours=6.0, step_hours=0.5, prefix="live")
+    fleet = _Fleet(
+        tmp_path,
+        monkeypatch,
+        stuck=heads,
+        fresh=_aged_ids(4, first_hours=2.0, step_hours=0.4, prefix="fresh"),
+    )
+    try:
+        # 7 due rows over 2 slots: every fresh row and every head has had a
+        # turn by the fourth sweep.
+        for _ in range(4):
+            await fleet.sweep()
+        assert fleet.served_within(fleet.fresh) == 4
+        assert all(fleet.sweeps_of(head) for head in heads)
+
+        # Only the three heads remain.  They are neither dropped nor silenced:
+        # each is re-attempted at least once every ceil(3 / 2) sweeps.
+        tail_start = fleet.sweep_no
+        for _ in range(8):
+            await fleet.sweep()
+        bound = math.ceil(len(heads) / sup._MAX_CONCURRENT_ENGAGES)
+        for head in heads:
+            attempts = [sweep for sweep in fleet.sweeps_of(head) if sweep >= tail_start - 1]
+            gaps = [later - earlier for earlier, later in zip(attempts, attempts[1:])]
+            assert len(attempts) >= 4 and max(gaps) <= bound, (head, attempts)
+
+        # The live runtime that owned "live-01" exits: the next re-attempt
+        # settles it, within the same bound, and it leaves the due set.
+        fleet.stuck.discard("live-01")
+        released_at = fleet.sweep_no
+        for _ in range(bound):
+            await fleet.sweep()
+        assert "live-01" not in fleet.index
+        assert min(sweep for sweep in fleet.sweeps_of("live-01") if sweep >= released_at) < (
+            released_at + bound
+        )
+        assert fleet.duplicates == []
+    finally:
+        await fleet.close()
+
+
+@pytest.mark.asyncio
+async def test_brand_new_row_is_attempted_before_a_row_already_tried_without_advancing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet = _Fleet(
+        tmp_path,
+        monkeypatch,
+        stuck={"old-live": NOW - 6 * HOUR_MS},
+    )
+    try:
+        await fleet.sweep()  # old-live is tried; it does not advance
+        assert fleet.sweeps_of("old-live") == [0]
+        fleet.index["new-fresh"] = _entry(NOW - 2_000)
+        # One occupied slot leaves exactly one launch.  Oldest-first would pick
+        # "old-live" again; the untried "new-fresh" must win it.
+        assert fleet.sweeper.engage(tmp_path, "blocker", "", NOW, NOW, schedule_id="goal")
+        await _turns_until(lambda: fleet.held() == 1)
+        assert await fleet.sweep() == 1
+        assert fleet.sweeps_of("new-fresh") == [1]
+        assert fleet.sweeps_of("old-live") == [0]
+        # Nothing left untried: the tried row is attempted again, not dropped.
+        fleet.release.set()
+        await fleet.sweeper.drain()
+        await fleet.sweep()
+        assert fleet.sweeps_of("old-live") == [0, 2]
+    finally:
+        await fleet.close()
+
+
+@pytest.mark.asyncio
+async def test_an_attempt_still_in_flight_keeps_its_place_in_the_rotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet = _Fleet(tmp_path, monkeypatch, stuck={"old-live": NOW - 6 * HOUR_MS}, engage_turns=3)
+    try:
+        assert await fleet.sweep(settle=False) == 1  # outlives the sweep that started it
+        fleet.index["fresh-a"] = _entry(NOW - 3 * HOUR_MS)
+        # "old-live" is excluded while in flight, so a sweep that forgot rows
+        # absent from its candidates would drop its mark here.
+        assert await fleet.sweep(settle=False) == 1
+        await _turns_until(lambda: fleet.sweeper.in_flight == 0)
+
+        # Its attempt ended without advancing it: a newer untried row still wins
+        # the single free slot over the older row that was already tried.
+        fleet.index["fresh-b"] = _entry(NOW - 2 * HOUR_MS)
+        assert fleet.sweeper.engage(tmp_path, "blocker", "", NOW, NOW, schedule_id="goal")
+        await _turns_until(lambda: fleet.held() == 1)
+        assert await fleet.sweep() == 1
+        assert fleet.sweeps_of("fresh-b") == [2]
+        assert fleet.sweeps_of("old-live") == [0]
+    finally:
+        await fleet.close()
+
+
+@pytest.mark.asyncio
+async def test_two_launches_per_sweep_still_alternate_the_leading_lane(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fresh = {f"fresh-{i}": NOW - 1_000 - i for i in range(4)}
+    aged = {f"aged-{i}": NOW - 400_000 - i for i in range(4)}
+    fleet = _Fleet(tmp_path, monkeypatch, fresh=fresh, aged=aged)
+    try:
+        for _ in range(4):
+            assert await fleet.sweep() == 2
+        lanes_by_sweep: dict[int, list[str]] = {}
+        for sweep, sid in fleet.calls:
+            lanes_by_sweep.setdefault(sweep, []).append(sid.split("-")[0])
+        # Both slots launch every sweep, so the old ``+= launched`` advanced
+        # the parity by 2 and "fresh" led forever; each lane gets a slot every
+        # sweep either way, but the lead must alternate.
+        assert lanes_by_sweep == {
+            0: ["fresh", "aged"],
+            1: ["aged", "fresh"],
+            2: ["fresh", "aged"],
+            3: ["aged", "fresh"],
+        }
+    finally:
+        await fleet.close()
+
+
+@pytest.mark.asyncio
+async def test_slow_engagements_stay_bounded_and_never_double_up_while_rotating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet = _Fleet(
+        tmp_path,
+        monkeypatch,
+        stuck=_aged_ids(3, first_hours=6.0, step_hours=0.5, prefix="live"),
+        fresh=_aged_ids(10, first_hours=3.0, step_hours=0.2, prefix="fresh"),
+        poison=True,
+        engage_turns=3,
+    )
+    try:
+        # Engagements outlive a sweep here, so slots are genuinely contended and
+        # a sweep sees 0, 1 or 2 free.  Termination, not latency, is asserted:
+        # the bound above covers latency with instant engages.
+        for _ in range(200):
+            await fleet.sweep(settle=False)
+            if not fleet.index.keys() & fleet.fresh:
+                break
+        assert not fleet.index.keys() & fleet.fresh
+        assert fleet.peak <= sup._MAX_CONCURRENT_ENGAGES
+        assert fleet.duplicates == []
+        for sid in fleet.fresh:
+            assert len(fleet.sweeps_of(sid)) == 1
+    finally:
+        await fleet.close()
+
+
+@pytest.mark.asyncio
+async def test_replay_of_the_incident_shape_serves_every_due_row_within_the_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 28 due rows as seen at the 23:42Z unblock: three live-owned sessions and
+    # one poison monitor older than everything else, 24 fresh rows aged 7 s .. 6.7 h.
+    fresh_ages_ms = [7_000 + i * (int(6.7 * HOUR_MS) - 7_000) // 23 for i in range(24)]
+    fleet = _Fleet(
+        tmp_path,
+        monkeypatch,
+        stuck={f"live-{i}": NOW - int((6.9 - 0.05 * i) * HOUR_MS) for i in range(3)},
+        fresh={f"fresh-{i:02d}": NOW - age for i, age in enumerate(fresh_ages_ms)},
+        poison=True,
+    )
+    assert fleet.due_rows == 28
+    bound = math.ceil(28 / sup._MAX_CONCURRENT_ENGAGES) + 1
+    try:
+        for _ in range(bound):
+            await fleet.sweep()
+        assert fleet.served_within(fleet.fresh) is not None
+        assert fleet.served_within(fleet.fresh) <= bound  # type: ignore[operator]
+        assert not fleet.index.keys() & fleet.fresh
+        assert all(len(fleet.sweeps_of(sid)) == 1 for sid in fleet.fresh)
+        assert fleet.duplicates == []
+        assert fleet.peak <= sup._MAX_CONCURRENT_ENGAGES
+        # Settled rows leave the attempt table; only rows that never advance
+        # remain (the poison monitor too, unless its backoff holds it out of the
+        # due set at this instant), so it is bounded by the CURRENT due set.
+        await fleet.sweep()
+        assert {sid for sid, _due in fleet.sweeper._attempted} - {"poison"} == {
+            "live-0",
+            "live-1",
+            "live-2",
+        }
+    finally:
+        await fleet.close()
