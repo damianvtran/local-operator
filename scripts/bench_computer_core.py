@@ -12,6 +12,10 @@ Measures Core computer-use hot paths with ``time.perf_counter_ns()``:
    click, double_click, drag (straight/box/waypoints), scroll, key (single/chord/down/up),
    type, paste_text, ax_action, batch, observe (ax/ax_diff/window_screenshot/display/crop/
    JPEG/stream_frames), and wait_until (visual_change).
+8. Dual-process resident ComputerSession hot paths:
+   8a. resident_pin_zero_spinup_prompt (resident pin attach/renew vs cold)
+   8b. dual_process_reflex_hud_ack (<250 ms Lane 1 HUD emission + System-2 parallel launch)
+   8c. dual_process_steer_preempt_both_lanes (<300 ms simultaneous Lane 1 + Lane 2 + worker steer)
 
 Saves JSON + Markdown summary table with ``n, p50_ms, p95_ms, max_ms, rss_delta_mb, fd_delta``.
 """
@@ -1034,6 +1038,205 @@ async def _bench_hardware_actions(root: Path, warmup: int, n: int) -> list[dict[
     return results
 
 
+async def _bench_dual_process_and_resident(root: Path, warmup: int, n: int) -> list[dict[str, Any]]:
+    """Measure 8a (resident pin renew/warm), 8b (Lane 1 HUD ack), and 8c (dual-lane steer)."""
+    from fastapi import FastAPI
+
+    from local_operator.computer_use.session import ComputerSession
+    from local_operator.computer_use.trajectory import TrajectoryStore
+    from local_operator.computer_use.worker import (
+        ComputerUseWorkerController,
+        ComputerUseWorkerRecord,
+    )
+    from local_operator.harness.types import (
+        AbortSignal,
+        ComputerHudDisplayEvent,
+        ModelSpec,
+        StreamEndEvent,
+        StreamStartEvent,
+        StreamTextDelta,
+    )
+    from local_operator.providers.model_tiers import ResolvedModelTiers, TierTarget
+    from local_operator.server.desktop import require_desktop
+    from local_operator.server.routes import desktop_computer
+    from local_operator.session.transcript import Transcript
+
+    results: list[dict[str, Any]] = []
+
+    # --- 8a. resident_pin_zero_spinup_prompt --------------------------------
+    from local_operator.config import ConfigManager
+
+    res_root = root / "bench_resident_root"
+    res_root.mkdir(parents=True, exist_ok=True)
+    app = FastAPI()
+    app.dependency_overrides[require_desktop] = lambda: None
+    app.include_router(desktop_computer.router)
+    app.state.config_dir = res_root
+    app.state.config_manager = ConfigManager(res_root)
+    transport = httpx.ASGITransport(app=app)
+    rss0, fd0 = _rss_mb(), _open_fd_count()
+    samples_8a: list[float] = []
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # First ensure + pin resident (sets up warm resident bridge).
+            seed = await client.post(
+                "/v1/desktop/computer/session/resident",
+                json={"binding": "bench-res", "cwd": str(res_root), "lease_ttl_s": 90},
+            )
+            assert seed.status_code == 200, seed.text
+            for i in range(warmup + n):
+                t0 = time.perf_counter_ns()
+                resp = await client.post(
+                    "/v1/desktop/computer/session/resident",
+                    json={"binding": "bench-res", "cwd": str(res_root), "lease_ttl_s": 90},
+                )
+                dt_ms = (time.perf_counter_ns() - t0) / 1e6
+                assert resp.status_code == 200 and resp.json()["result"]["resident"] is True
+                if i >= warmup:
+                    samples_8a.append(dt_ms)
+            await client.delete("/v1/desktop/computer/session/resident?binding=bench-res")
+    finally:
+        pool = getattr(app.state, "desktop_sessions", None)
+        if pool is not None:
+            await pool.close()
+        receipts = getattr(app.state, "desktop_receipts", None)
+        if receipts is not None:
+            receipts.close()
+    results.append(_summarize("8a. resident_pin_zero_spinup_prompt", samples_8a, rss0, fd0))
+
+    # --- 8b. dual_process_reflex_hud_ack ------------------------------------
+    sess_dir = root / "sessions" / "benchdual001"
+    sess_dir.mkdir(parents=True, exist_ok=True)
+    transcript = Transcript(sess_dir)
+
+    async def _dual_stream(request: Any, signal: Any = None):
+        del signal
+        if getattr(request, "purpose", "") == "computer_reflex":
+            payload = json.dumps(
+                {
+                    "intent_class": "delegate_or_plan",
+                    "action_kind": "hud_answer",
+                    "confidence": 0.95,
+                    "needs_system2": True,
+                    "hud_step": "Checking calendar",
+                    "hud_text": "Looking at your calendar…",
+                }
+            )
+            yield StreamStartEvent()
+            yield StreamTextDelta(delta=payload)
+            yield StreamEndEvent(stop_reason="stop")
+            return
+        yield StreamStartEvent()
+        yield StreamTextDelta(delta="Done checking your calendar.")
+        yield StreamEndEvent(stop_reason="stop")
+
+    model = ModelSpec(provider="anthropic", model_id="claude-opus-5-5")
+    session = ComputerSession(
+        transcript=transcript,
+        model=model,
+        stream_fn=_dual_stream,
+        tools=[],
+        system_blocks_provider=lambda _m=None: ["System"],
+        cwd=str(root),
+    )
+    fixed_tiers = ResolvedModelTiers(
+        large=TierTarget("anthropic", "claude-opus-5-5", source="session_default"),
+        mid=TierTarget("anthropic", "claude-sonnet-5-5", source="same_provider"),
+        mini=TierTarget("anthropic", "claude-haiku-5-5", source="same_provider"),
+    )
+    session._tier_resolver.resolve = lambda *a, **kw: fixed_tiers  # type: ignore[method-assign]
+
+    hud_hit: asyncio.Event = asyncio.Event()
+    hud_ts_ns: list[int] = []
+
+    def _on_evt(ev: Any) -> None:
+        if isinstance(ev, ComputerHudDisplayEvent) and ev.source == "system1":
+            hud_ts_ns.append(time.perf_counter_ns())
+            hud_hit.set()
+
+    unsub = session.subscribe(_on_evt)
+    rss0, fd0 = _rss_mb(), _open_fd_count()
+    samples_8b: list[float] = []
+    try:
+        for i in range(warmup + n):
+            hud_hit.clear()
+            hud_ts_ns.clear()
+            t0 = time.perf_counter_ns()
+            await session.prompt("Compare my meetings today and summarize any conflicts with Aida")
+            await asyncio.wait_for(hud_hit.wait(), timeout=1.0)
+            dt_ms = (hud_ts_ns[0] - t0) / 1e6
+            if i >= warmup:
+                samples_8b.append(dt_ms)
+    finally:
+        unsub()
+        await session.dispose()
+    results.append(_summarize("8b. dual_process_reflex_hud_ack", samples_8b, rss0, fd0))
+
+    # --- 8c. dual_process_steer_preempt_both_lanes --------------------------
+    sess_dir2 = root / "sessions" / "benchdual002"
+    sess_dir2.mkdir(parents=True, exist_ok=True)
+    transcript2 = Transcript(sess_dir2)
+
+    async def _noop_stream(request: Any, signal: Any = None):
+        del request, signal
+        yield StreamStartEvent()
+        yield StreamTextDelta(delta="ok")
+        yield StreamEndEvent(stop_reason="stop")
+
+    session2 = ComputerSession(
+        transcript=transcript2,
+        model=model,
+        stream_fn=_noop_stream,
+        tools=[],
+        system_blocks_provider=lambda _m=None: ["System"],
+        cwd=str(root),
+    )
+    ctrl = ComputerUseWorkerController(
+        session_id="benchdual002",
+        config_dir=root,
+        session_dir=sess_dir2,
+        parent_session=session2,
+    )
+    session2._computer_worker = ctrl
+    rec = ComputerUseWorkerRecord(
+        worker_id="cw-bench-steer",
+        session_id="benchdual002",
+        goal="Open Slack",
+        trajectory=TrajectoryStore(sess_dir2, "cw-bench-steer", "benchdual002"),
+        state="running",
+    )
+    ctrl._workers[rec.worker_id] = rec
+
+    rss0, fd0 = _rss_mb(), _open_fd_count()
+    samples_8c: list[float] = []
+    try:
+        for i in range(warmup + n):
+            lane1_abort = AbortSignal()
+            lane2_preempt = AbortSignal()
+            session2._reflex_abort = lane1_abort
+            session2._reflex_task = asyncio.create_task(asyncio.sleep(10.0))
+            session2._set_active_stream_preempt(lane2_preempt)
+            gen_before = rec.generation
+            t0 = time.perf_counter_ns()
+            session2.steer("actually send that to Maya instead")
+            # Let scheduled worker steer coroutine settle.
+            for _ in range(20):
+                if rec.generation > gen_before:
+                    break
+                await asyncio.sleep(0)
+            dt_ms = (time.perf_counter_ns() - t0) / 1e6
+            assert lane1_abort.aborted and lane2_preempt.aborted and rec.generation > gen_before
+            # Drain steering queue cleanly between iterations.
+            while not session2._steering_queue.empty():
+                session2._steering_queue.get_nowait()
+            if i >= warmup:
+                samples_8c.append(dt_ms)
+    finally:
+        await session2.dispose()
+    results.append(_summarize("8c. dual_process_steer_preempt_both_lanes", samples_8c, rss0, fd0))
+    return results
+
+
 def _render_markdown(rows: list[dict[str, Any]]) -> str:
     lines = [
         "# Local Operator Computer Core Benchmark Results",
@@ -1067,6 +1270,7 @@ async def _run(args: argparse.Namespace) -> None:
             rows.extend(await _bench_voice_admission_and_steering(root, args.warmup, args.n))
             rows.extend(await _bench_failover_and_system1(root, min(20, args.n)))
             rows.extend(await _bench_hardware_actions(root, args.warmup, args.n))
+            rows.extend(await _bench_dual_process_and_resident(root, args.warmup, min(20, args.n)))
         finally:
             if companion is not None:
                 companion.stop()

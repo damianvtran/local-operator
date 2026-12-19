@@ -4391,6 +4391,33 @@ class SupplementProgressEvent(AgentEvent[Literal["supplement_progress"]]):
         return value
 
 
+ComputerHudState = Literal["ack", "acting", "thinking", "answering", "delegated", "done", "error"]
+ComputerHudMode = Literal["replace", "append", "clear"]
+ComputerHudSource = Literal["system1", "system2"]
+
+
+class ComputerHudDisplayEvent(AgentEvent[Literal["computer_hud_display"]]):
+    """Ephemeral live HUD display update emitted by ``ComputerSession``.
+
+    Carried over the normal runtime event relay and Desktop SSE stream with
+    ``replay=False`` so reconnecting clients never paint stale HUD chrome.
+    Host code stamps ``source``, ``turn_id``, ``generation``, and ``hud_seq``;
+    models invoking ``computer_hud`` cannot forge ``system1`` or backtrack
+    monotonic sequence numbers.
+    """
+
+    type: Literal["computer_hud_display"] = "computer_hud_display"
+    text: str = ""
+    state: ComputerHudState = "answering"
+    step: str | None = None
+    speak: bool = False
+    mode: ComputerHudMode = "replace"
+    turn_id: str = ""
+    generation: int = 0
+    hud_seq: int = 0
+    source: ComputerHudSource = "system2"
+
+
 EventHandler = Callable[[AgentEvent], Awaitable[None] | None]
 
 
