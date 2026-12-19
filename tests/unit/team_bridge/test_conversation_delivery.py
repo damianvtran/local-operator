@@ -539,8 +539,65 @@ def test_admission_records_exactly_one_contentless_reservation(tmp_path, monkeyp
     assert row["message_id"] == MESSAGE_ID
     assert row["state"] == "pending"
     assert row["designated_session"] == "sess_a"
+    assert row["thread_root_id"] is None
     assert len(row["body_sha256"]) == 64
     assert len(row["screening_fingerprint"]) == 64
+
+
+def test_thread_reply_admission_persists_thread_root_id_for_pending_turn(
+    tmp_path, monkeypatch
+) -> None:
+    """Connector delivery persists ``ref.thread_root_id`` onto ``body_reservations``."""
+
+    from local_operator.team_bridge.pending_turn import FetchedBody, PendingTurn
+    from local_operator.team_bridge.request_body import BodyBudget
+
+    a = _owner("a", 1)
+    config_dir = tmp_path / "a"
+    config_dir.mkdir()
+    store = _enroll(config_dir, a, "sess_a")
+    store.publish_screening_policy(
+        a,
+        version="v1",
+        template_sha256="ab" * 32,
+        default_model="qa-default",
+        revision="rev-1",
+    )
+
+    root_id = "bcmsg_alert001"
+    server = FakeServer(
+        notify={"bep_a": "mute"},
+        active={"bep_a": True},
+        mentioned={"bep_a"},
+        thread_root=root_id,
+    )
+    _transcripts, _modes = _wire_rig(monkeypatch, server, {"a": (a, config_dir)})
+    out = _run(a, config_dir)
+
+    assert out["handled"][0]["action"] == "delivered"
+    rows = _reservation_rows(config_dir)
+    assert len(rows) == 1
+    assert rows[0]["message_id"] == MESSAGE_ID
+    assert rows[0]["thread_root_id"] == root_id
+
+    async def fetch_reply(conversation_id: str, message_id: str) -> FetchedBody | None:
+        return FetchedBody(
+            body=BODY,
+            body_sha256=hashlib.sha256(BODY.encode("utf-8")).hexdigest(),
+            conversation_label="#qa-coordination",
+            sender_label="Ada",
+            sender_kind="human",
+            conversation_kind="channel",
+        )
+
+    turn = PendingTurn(a, "sess_a", config_dir=config_dir)
+    budget = BodyBudget(available_bytes=100_000, measured_from="test")
+    assert asyncio.run(turn.open(budget=budget, fetch=fetch_reply)) is True
+    frame = turn.for_call()
+    assert frame is not None
+    trusted = frame.partition("UNTRUSTED DATA OBJECT")[0]
+    assert f"thread_root_id: {root_id}\n" in trusted
+    assert f"cite: bridge://{CONVERSATION_ID}/{root_id}/{MESSAGE_ID}\n" in trusted
 
 
 def test_a_re_delivered_admit_does_not_create_a_second_reservation(tmp_path, monkeypatch) -> None:

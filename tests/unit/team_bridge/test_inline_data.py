@@ -275,8 +275,13 @@ async def test_channel_history_withholds_and_leaves_details_and_the_wire_alone()
     assert "inline base64 data withheld:" in visible
     assert _RUN.findall(visible) == []
     assert _BIG_PAYLOAD[:64] not in visible
-    # The page the model receives is still valid JSON.
-    json.loads(visible[len(BRIDGE_BODY_READ_HEAD) + 2 :])
+    from local_operator.team_bridge.tool import _CITE_NOTE_MARKER
+
+    # The page the model receives is still valid JSON after the first blank line.
+    head, blank, page_tail = visible.partition("\n\n")
+    assert blank and head.startswith(f"{BRIDGE_BODY_READ_HEAD}\n")
+    assert _CITE_NOTE_MARKER in head
+    json.loads(page_tail)
 
     # ``details`` is never serialized to providers: the raw row a human's
     # renderer reads is byte-for-byte unchanged by this filter.

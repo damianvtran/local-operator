@@ -889,3 +889,161 @@ def test_routing_does_not_bump_the_schema_version(tmp_path) -> None:
             "SELECT value FROM schema_meta WHERE key = 'schema_version'"
         ).fetchone()[0]
     assert stamped == str(SCHEMA_VERSION) == "8"
+
+
+# -- thread_root_id persistence & backward-compatible migration --------------
+
+
+def test_thread_root_id_persists_validates_and_normalizes_self_reference(tmp_path) -> None:
+    store = _store(tmp_path)
+    now = time.time()
+
+    # Root message stores NULL thread_root_id.
+    assert store.record_body_reservation(
+        _owner(),
+        conversation_id=CONVERSATION_ID,
+        message_id="bcmsg_root0001",
+        conversation_seq=1,
+        mention=True,
+        body_sha256=DIGEST,
+        screening_fingerprint=FINGERPRINT,
+        policy_epoch=3,
+        consent_version="bridge_consent_v1",
+        designated_session="sess_cos",
+        now=now,
+    )
+    # Thread reply persists its validated parent root.
+    assert store.record_body_reservation(
+        _owner(),
+        conversation_id=CONVERSATION_ID,
+        message_id="bcmsg_reply099",
+        conversation_seq=2,
+        mention=True,
+        body_sha256=DIGEST,
+        screening_fingerprint=FINGERPRINT,
+        policy_epoch=3,
+        consent_version="bridge_consent_v1",
+        designated_session="sess_cos",
+        now=now + 1,
+        thread_root_id="bcmsg_root0001",
+    )
+    # Self-referential thread_root_id == message_id normalizes to NULL.
+    assert store.record_body_reservation(
+        _owner(),
+        conversation_id=CONVERSATION_ID,
+        message_id="bcmsg_self0001",
+        conversation_seq=3,
+        mention=True,
+        body_sha256=DIGEST,
+        screening_fingerprint=FINGERPRINT,
+        policy_epoch=3,
+        consent_version="bridge_consent_v1",
+        designated_session="sess_cos",
+        now=now + 2,
+        thread_root_id="bcmsg_self0001",
+    )
+    # Deferred ambient reply also preserves thread_root_id for digest reads.
+    assert store.record_body_reservation(
+        _owner(),
+        conversation_id=CONVERSATION_ID,
+        message_id="bcmsg_amb00001",
+        conversation_seq=4,
+        mention=False,
+        body_sha256=DIGEST,
+        screening_fingerprint=FINGERPRINT,
+        policy_epoch=3,
+        consent_version="bridge_consent_v1",
+        designated_session="sess_cos",
+        now=now + 3,
+        wake_class="ambient",
+        thread_root_id="bcmsg_root0001",
+    )
+
+    pending = store.pending_body_reservations_for(_owner(), "sess_cos", limit=10)
+    by_id = {row["message_id"]: row for row in pending}
+    assert by_id["bcmsg_root0001"]["thread_root_id"] is None
+    assert by_id["bcmsg_reply099"]["thread_root_id"] == "bcmsg_root0001"
+    assert by_id["bcmsg_self0001"]["thread_root_id"] is None
+
+    deferred = store.deferred_body_reservations_for(_owner(), "sess_cos", limit=10)
+    assert len(deferred) == 1
+    assert deferred[0]["message_id"] == "bcmsg_amb00001"
+    assert deferred[0]["thread_root_id"] == "bcmsg_root0001"
+
+    # Untrusted / malformed thread_root_id strings are refused, never persisted.
+    for bad_root in ("bcmsg_x/body=SECRET", "not-a-msg", "", "bmsg_pair01", "bcmsg_ROOT"):
+        with pytest.raises(StoreRefused) as refused:
+            store.record_body_reservation(
+                _owner(),
+                conversation_id=CONVERSATION_ID,
+                message_id="bcmsg_bad00001",
+                conversation_seq=5,
+                mention=True,
+                body_sha256=DIGEST,
+                screening_fingerprint=FINGERPRINT,
+                policy_epoch=3,
+                consent_version="bridge_consent_v1",
+                designated_session="sess_cos",
+                now=now + 4,
+                thread_root_id=bad_root,
+            )
+        assert refused.value.code == "invalid_body_reservation"
+    assert store.body_reservation(_owner(), CONVERSATION_ID, "bcmsg_bad00001") is None
+
+
+def test_old_shape_store_without_thread_root_id_migrates_cleanly(tmp_path) -> None:
+    """An existing v8 table lacking ``thread_root_id`` opens and migrates with zero data loss."""
+
+    from contextlib import closing
+
+    store = _store(tmp_path)
+    now = time.time()
+    assert _reserve(store, now=now, seq=3)
+
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as conn, conn:
+        conn.execute("ALTER TABLE body_reservations DROP COLUMN thread_root_id")
+        before = [r[1] for r in conn.execute("PRAGMA table_info(body_reservations)")]
+    assert "thread_root_id" not in before
+
+    # Store init validates cleanly (not schema_damaged) and schema version stays 8.
+    _open(store)
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as conn:
+        stamped = conn.execute(
+            "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+        ).fetchone()[0]
+    assert stamped == str(SCHEMA_VERSION) == "8"
+
+    # Read-only readers work on the old row without mutating the file.
+    pre_rows = store.pending_body_reservations_for(_owner(), "sess_cos", limit=10)
+    assert len(pre_rows) == 1
+    assert pre_rows[0]["message_id"] == MESSAGE_ID
+    assert pre_rows[0].get("thread_root_id") is None
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as conn:
+        assert "thread_root_id" not in [
+            r[1] for r in conn.execute("PRAGMA table_info(body_reservations)")
+        ]
+
+    # Recording a new reply migrates the table additively, keeping the old row intact.
+    assert store.record_body_reservation(
+        _owner(),
+        conversation_id=CONVERSATION_ID,
+        message_id="bcmsg_reply099",
+        conversation_seq=4,
+        mention=True,
+        body_sha256=DIGEST,
+        screening_fingerprint=FINGERPRINT,
+        policy_epoch=3,
+        consent_version="bridge_consent_v1",
+        designated_session="sess_cos",
+        now=now + 1,
+        thread_root_id="bcmsg_alert001",
+    )
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as conn:
+        assert "thread_root_id" in [
+            r[1] for r in conn.execute("PRAGMA table_info(body_reservations)")
+        ]
+
+    rows = store.pending_body_reservations_for(_owner(), "sess_cos", limit=10)
+    by_id = {row["message_id"]: row for row in rows}
+    assert by_id[MESSAGE_ID]["thread_root_id"] is None
+    assert by_id["bcmsg_reply099"]["thread_root_id"] == "bcmsg_alert001"

@@ -64,20 +64,24 @@ sessions, not people on the team.
 
 ## Citing Bridge in a report
 
-Use a human label and exact IDs from Bridge, never a bare ID. For example:
+Link Team Bridge alerts, threads, messages, channels, and DMs inline in chat
+replies, project updates, and `notify` alerts using a human label and exact IDs
+from Bridge — never bare `#channel`, `seq 485`, or raw IDs:
 
-- Channel or agent DM: `[#ops](bridge://bcv_12345678)` or
-  `[Alex’s agent](bridge://bcv_87654321)` (the conversation, not the endpoint).
 - Message, thread or alert: `[Checkout latency](bridge://bcv_12345678/bcmsg_a)`.
   Link the root post, not an incident ID. Leave status out of the label and URL:
   the alert preview shows the current state.
 - Specific reply: `[Alex’s update](bridge://bcv_12345678/bcmsg_a/bcmsg_b)`.
   Put `thread_root_id` before the reply’s own ID.
+- Channel or agent DM: `[#ops](bridge://bcv_12345678)` or
+  `[Alex’s agent](bridge://bcv_87654321)` (the conversation, not the endpoint).
 
-Use the conversation and message IDs from `dm` or `channel_post` receipts,
-`channels` and `channel_history` rows (`id`), or `channel_thread` (root and
-reply IDs). Never guess from a name, tracking ref or `bmsg_` pair-inbox ID.
-If an ID is missing, cite only the known parent or use plain text.
+Inbound frames, historical card markers, and `dm`/`channel_post` receipts
+already carry ready-to-copy `cite:` URIs (`bridge://…`), and read ops
+(`channels`, `channel_history`, `channel_thread`, `shared_conversations`,
+`shared_history`) include the exact URI pattern for the rows they return. Never
+guess from a name, tracking ref or `bmsg_` pair-inbox ID. If an ID is missing,
+cite only the known parent or use plain text.
 
 ## Which surface is this: Team Bridge vs the other three
 

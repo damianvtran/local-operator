@@ -338,6 +338,7 @@ def assemble_injection(
             mention=source.mention,
             conversation_seq=source.conversation_seq,
             conversation_kind=source.conversation_kind,
+            thread_root_id=source.thread_root_id,
             edit_of=source.edit_of,
             revision=source.revision,
         ).validated()

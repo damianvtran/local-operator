@@ -156,6 +156,11 @@ class ConversationBodyFrame:
     #: row, which is contentless). Decides only whether the channel
     #: participation line rides the frame; ``None`` = the hub did not say.
     conversation_kind: str | None = None
+    #: Optional thread root when ``message_id`` is a reply in a one-level thread.
+    #: Validated as a closed ``bcmsg_`` ID distinct from ``message_id`` so the
+    #: trusted ``VERIFIED SOURCE`` header can emit both ``thread_root_id:`` and
+    #: the 3-segment ``cite: bridge://<cid>/<root>/<mid>`` URI.
+    thread_root_id: str | None = None
     #: HUMAN MESSAGE EDIT: ``message_id`` is a REVISION of ``edit_of`` (number
     #: ``revision``, >= 2), from the endpoint-addressed body read. Both or
     #: neither; rendered as two trusted header lines so the agent knows this is a
@@ -203,6 +208,11 @@ class ConversationBodyFrame:
             # Closed like ``sender_kind``: it selects trusted-head text, so a
             # value outside the hub's enum is refused rather than guessed at.
             raise BodyFrameRefused("source_conversation_kind_invalid")
+        if self.thread_root_id is not None and (
+            not is_conversation_message_id(self.thread_root_id)
+            or self.thread_root_id == self.message_id
+        ):
+            raise BodyFrameRefused("thread_root_id_invalid")
         if (self.edit_of is None) != (self.revision is None):
             raise BodyFrameRefused("source_edit_invalid")
         if self.edit_of is not None and (
@@ -327,7 +337,20 @@ def build_body_frame(
     §R4: bounds and omission must never strand or complete an accepted row).
     """
 
+    from .types import format_bridge_cite
+
     source.validated()
+    # On a human edit event, ``source.message_id`` is the hub-minted revision id
+    # (which the hub refuses as a reply/thread target, §11.2), whereas
+    # ``source.edit_of`` is the original addressable message id.
+    cite_target = source.edit_of or source.message_id
+    cite_uri = format_bridge_cite(
+        source.conversation_id,
+        cite_target,
+        thread_root_id=source.thread_root_id,
+    )
+    if cite_uri is None:  # pragma: no cover - guarded by source.validated()
+        raise BodyFrameRefused("source_cite_invalid")
     if not isinstance(body, str):
         raise BodyFrameRefused("body_not_text")
     try:
@@ -387,6 +410,12 @@ def build_body_frame(
         f"tenant_id: {source.tenant_id}",
         f"conversation_id: {source.conversation_id}",
         f"message_id: {source.message_id}",
+        *(
+            [f"thread_root_id: {source.thread_root_id}"]
+            if source.thread_root_id is not None and source.thread_root_id != cite_target
+            else []
+        ),
+        f"cite: {cite_uri}",
         *(
             [f"edit_of: {source.edit_of}", f"revision: {source.revision}"]
             if source.edit_of is not None

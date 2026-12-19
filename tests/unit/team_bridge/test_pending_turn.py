@@ -898,3 +898,206 @@ def test_hostile_label_and_body_cannot_upgrade_non_app_pending_turn(
     assert f"sender_kind: {expected_kind}\n" in trusted
     assert BRIDGE_APP_UNTRUSTED_CLAUSE not in trusted
     assert BRIDGE_APP_TRIAGE_RULE not in trusted
+
+
+def test_real_store_pending_turn_emits_root_and_thread_reply_cites(tmp_path: Path) -> None:
+    """Real Store -> pending_body_reservations_for -> PendingTurn -> build_body_frame."""
+
+    store, epoch = _store(tmp_path)
+    now = time.time()
+
+    # 1. Root message / alert: thread_root_id=None -> 2-segment cite, no thread_root_id header.
+    assert store.record_body_reservation(
+        _owner(),
+        conversation_id=CONVERSATION_ID,
+        message_id="bcmsg_alert01",
+        conversation_seq=1,
+        mention=True,
+        body_sha256=DIGEST,
+        screening_fingerprint=FINGERPRINT,
+        policy_epoch=epoch,
+        consent_version="bridge_consent_v1",
+        designated_session=SESSION,
+        now=now,
+    )
+    # 2. Thread reply: thread_root_id persisted -> thread_root_id header + 3-segment cite.
+    assert store.record_body_reservation(
+        _owner(),
+        conversation_id=CONVERSATION_ID,
+        message_id="bcmsg_reply99",
+        conversation_seq=2,
+        mention=True,
+        body_sha256=DIGEST,
+        screening_fingerprint=FINGERPRINT,
+        policy_epoch=epoch,
+        consent_version="bridge_consent_v1",
+        designated_session=SESSION,
+        now=now + 1,
+        thread_root_id="bcmsg_alert01",
+    )
+
+    async def fetch_channel(conversation_id: str, message_id: str) -> FetchedBody | None:
+        return FetchedBody(
+            body=BODY_TEXT,
+            body_sha256=DIGEST,
+            conversation_label="#alerts",
+            sender_label="Ada",
+            sender_kind="human",
+            conversation_kind="channel",
+        )
+
+    root_turn = _turn(tmp_path)
+    assert asyncio.run(root_turn.open(budget=_budget(), fetch=fetch_channel)) is True
+    root_text = root_turn.for_call()
+    assert root_text is not None
+    root_trusted = root_text.partition("UNTRUSTED DATA OBJECT")[0]
+    assert f"cite: bridge://{CONVERSATION_ID}/bcmsg_alert01\n" in root_trusted
+    assert "thread_root_id:" not in root_trusted
+    assert root_turn._presentation_ref.thread_root_id is None
+    assert root_turn.settle(entry_id="entry_root", error=None, stop_reason="stop", aborted=False)
+
+    reply_turn = _turn(tmp_path)
+    assert asyncio.run(reply_turn.open(budget=_budget(), fetch=fetch_channel)) is True
+    reply_text = reply_turn.for_call()
+    assert reply_text is not None
+    reply_trusted = reply_text.partition("UNTRUSTED DATA OBJECT")[0]
+    assert "thread_root_id: bcmsg_alert01\n" in reply_trusted
+    assert f"cite: bridge://{CONVERSATION_ID}/bcmsg_alert01/bcmsg_reply99\n" in reply_trusted
+    assert reply_turn._presentation_ref.thread_root_id == "bcmsg_alert01"
+
+
+def test_real_store_pending_turn_cites_edit_of_for_root_and_reply_edits(tmp_path: Path) -> None:
+    """Real Store -> PendingTurn edit frames cite ``edit_of`` (not the revision id)."""
+
+    store, epoch = _store(tmp_path)
+    now = time.time()
+
+    # Root edit reservation.
+    assert store.record_body_reservation(
+        _owner(),
+        conversation_id=CONVERSATION_ID,
+        message_id="bcmsg_rev0002",
+        conversation_seq=10,
+        mention=True,
+        body_sha256=DIGEST,
+        screening_fingerprint=FINGERPRINT,
+        policy_epoch=epoch,
+        consent_version="bridge_consent_v1",
+        designated_session=SESSION,
+        now=now,
+    )
+    # Thread-reply edit reservation.
+    assert store.record_body_reservation(
+        _owner(),
+        conversation_id=CONVERSATION_ID,
+        message_id="bcmsg_rev0003",
+        conversation_seq=11,
+        mention=True,
+        body_sha256=DIGEST,
+        screening_fingerprint=FINGERPRINT,
+        policy_epoch=epoch,
+        consent_version="bridge_consent_v1",
+        designated_session=SESSION,
+        now=now + 1,
+        thread_root_id="bcmsg_root001",
+    )
+
+    edits = {
+        "bcmsg_rev0002": ("bcmsg_orig001", 2),
+        "bcmsg_rev0003": ("bcmsg_orig002", 2),
+    }
+
+    async def fetch_edit(conversation_id: str, message_id: str) -> FetchedBody | None:
+        edit_of, revision = edits[message_id]
+        return FetchedBody(
+            body=BODY_TEXT,
+            body_sha256=DIGEST,
+            conversation_label="#alerts",
+            sender_label="Ada",
+            sender_kind="human",
+            conversation_kind="channel",
+            edit_of=edit_of,
+            revision=revision,
+        )
+
+    root_edit_turn = _turn(tmp_path)
+    assert asyncio.run(root_edit_turn.open(budget=_budget(), fetch=fetch_edit)) is True
+    root_text = root_edit_turn.for_call()
+    assert root_text is not None
+    root_trusted = root_text.partition("UNTRUSTED DATA OBJECT")[0]
+    assert "message_id: bcmsg_rev0002\n" in root_trusted
+    assert f"cite: bridge://{CONVERSATION_ID}/bcmsg_orig001\n" in root_trusted
+    assert "edit_of: bcmsg_orig001\n" in root_trusted
+    assert "revision: 2\n" in root_trusted
+    assert "thread_root_id:" not in root_trusted
+    root_edit_turn.settle(entry_id="entry_re", error=None, stop_reason="stop", aborted=False)
+
+    reply_edit_turn = _turn(tmp_path)
+    assert asyncio.run(reply_edit_turn.open(budget=_budget(), fetch=fetch_edit)) is True
+    reply_text = reply_edit_turn.for_call()
+    assert reply_text is not None
+    reply_trusted = reply_text.partition("UNTRUSTED DATA OBJECT")[0]
+    assert "message_id: bcmsg_rev0003\n" in reply_trusted
+    assert "thread_root_id: bcmsg_root001\n" in reply_trusted
+    assert f"cite: bridge://{CONVERSATION_ID}/bcmsg_root001/bcmsg_orig002\n" in reply_trusted
+    assert "edit_of: bcmsg_orig002\n" in reply_trusted
+    assert "revision: 2\n" in reply_trusted
+
+
+def test_real_store_migrated_without_thread_root_id_serves_old_and_new_rows(
+    tmp_path: Path,
+) -> None:
+    """Pre-migration table without ``thread_root_id`` serves old rows and new replies."""
+
+    store, epoch = _store(tmp_path)
+    now = time.time()
+    assert store.record_body_reservation(
+        _owner(),
+        conversation_id=CONVERSATION_ID,
+        message_id="bcmsg_legacy1",
+        conversation_seq=1,
+        mention=True,
+        body_sha256=DIGEST,
+        screening_fingerprint=FINGERPRINT,
+        policy_epoch=epoch,
+        consent_version="bridge_consent_v1",
+        designated_session=SESSION,
+        now=now,
+    )
+    from contextlib import closing
+
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as conn, conn:
+        conn.execute("ALTER TABLE body_reservations DROP COLUMN thread_root_id")
+
+    # Old row serves cleanly even before migration writes the column.
+    legacy_turn = _turn(tmp_path)
+    assert asyncio.run(legacy_turn.open(budget=_budget(), fetch=_fetch)) is True
+    legacy_text = legacy_turn.for_call()
+    assert legacy_text is not None
+    legacy_trusted = legacy_text.partition("UNTRUSTED DATA OBJECT")[0]
+    assert f"cite: bridge://{CONVERSATION_ID}/bcmsg_legacy1\n" in legacy_trusted
+    assert "thread_root_id:" not in legacy_trusted
+    legacy_turn.settle(entry_id="entry_legacy", error=None, stop_reason="stop", aborted=False)
+
+    # Recording a thread reply migrates the table and emits the 3-segment reply cite.
+    assert store.record_body_reservation(
+        _owner(),
+        conversation_id=CONVERSATION_ID,
+        message_id="bcmsg_reply02",
+        conversation_seq=2,
+        mention=True,
+        body_sha256=DIGEST,
+        screening_fingerprint=FINGERPRINT,
+        policy_epoch=epoch,
+        consent_version="bridge_consent_v1",
+        designated_session=SESSION,
+        now=now + 1,
+        thread_root_id="bcmsg_legacy1",
+    )
+    reply_turn = _turn(tmp_path)
+    assert asyncio.run(reply_turn.open(budget=_budget(), fetch=_fetch)) is True
+    reply_text = reply_turn.for_call()
+    assert reply_text is not None
+    reply_trusted = reply_text.partition("UNTRUSTED DATA OBJECT")[0]
+    assert "thread_root_id: bcmsg_legacy1\n" in reply_trusted
+    assert f"cite: bridge://{CONVERSATION_ID}/bcmsg_legacy1/bcmsg_reply02\n" in reply_trusted

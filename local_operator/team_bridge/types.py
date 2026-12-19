@@ -80,6 +80,7 @@ __all__ = [
     "ScreeningReceipt",
     "TeamBridgeTypeError",
     "feed_seq",
+    "format_bridge_cite",
     "inbox_cursor",
     "is_conversation_message_id",
     "parse_conversation_ref_value",
@@ -144,6 +145,7 @@ __all__ = [
 #: second copy is a drift risk, not a style choice. Kept here (not in the
 #: route module) because this module has no httpx/server imports.
 CONVERSATION_ID_PATTERN = r"^bcv_[0-9a-z]{8,64}$"
+_CONVERSATION_ID_RE = re.compile(CONVERSATION_ID_PATTERN)
 
 #: The hub-minted image attachment id (``batt_`` + a UUID). Shared by the
 #: client, the desktop routes and the agent tool for the same reason as the
@@ -1527,6 +1529,37 @@ def is_conversation_message_id(value: str) -> bool:
     """
 
     return isinstance(value, str) and _CONVERSATION_MESSAGE_ID.fullmatch(value) is not None
+
+
+def format_bridge_cite(
+    conversation_id: str,
+    message_id: str | None = None,
+    *,
+    thread_root_id: str | None = None,
+) -> str | None:
+    """Build a canonical closed-grammar ``bridge://`` citation URI, or ``None``.
+
+    Validates every supplied identifier against the exact conversation and
+    message ID patterns shared across core and UI so malformed, partial, or
+    untrusted text can never leak into a model-facing ``cite:`` line.
+    """
+
+    if (
+        not isinstance(conversation_id, str)
+        or _CONVERSATION_ID_RE.fullmatch(conversation_id) is None
+    ):
+        return None
+    if message_id is not None and not is_conversation_message_id(message_id):
+        return None
+    if thread_root_id is not None and not is_conversation_message_id(thread_root_id):
+        return None
+    if message_id is None:
+        if thread_root_id is not None:
+            return f"bridge://{conversation_id}/{thread_root_id}"
+        return f"bridge://{conversation_id}"
+    if thread_root_id is not None and thread_root_id != message_id:
+        return f"bridge://{conversation_id}/{thread_root_id}/{message_id}"
+    return f"bridge://{conversation_id}/{message_id}"
 
 
 @dataclass(frozen=True)
