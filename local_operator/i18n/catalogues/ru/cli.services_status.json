@@ -12,5 +12,10 @@
   "cli.services_status.supervised_by": "под управлением: {unit}",
   "cli.services_status.supervision_unknown": "управление неизвестно: не удалось определить юнит systemd",
   "cli.services_status.unsupervised_scope": "без управления: {scope}; systemd не может его перезапустить",
-  "cli.services_status.unsupervised_unknown": "без управления: юнит systemd не найден; systemd не может его перезапустить"
+  "cli.services_status.unsupervised_unknown": "без управления: юнит systemd не найден; systemd не может его перезапустить",
+  "cli.services_status.restart_inplace_no_build": "предупреждение: это установка {kind} без указателя поколения, и её сборку не удалось прочитать, поэтому ни один демон serve нельзя перевести на новую сборку, и НИ ОДНОМУ из них не отправлен сигнал. При этом `lop services restart` по-прежнему перезапускает демоны под управлением. Выполните `lop install migrate`, затем `lop services restart` или перезапустите приложение и его демоны.",
+  "cli.services_status.install_inplace_no_build": "install: установка {kind} без указателя поколения, и её сборку не удалось прочитать, поэтому демоны serve нельзя с ней сравнить",
+  "cli.services_status.serve_inplace_no_build": "нет указателя поколения, а сборку не удалось прочитать, поэтому ни один демон serve нельзя перевести автоматически; выполните `lop install migrate`, затем `lop services restart` или перезапустите приложение и его демоны",
+  "cli.services_status.serve_inplace_drift": "предупреждение: {name} работает на {serving}, но установлена сборка {installed}; сигнал ему НЕ отправлен",
+  "cli.services_status.serve_inplace_advice": "У этой установки нет указателя поколения, поэтому `lop services restart` не может перевести демон serve на новую сборку. Перезапустите приложение или `lop serve` либо выполните `lop install migrate`, затем `lop services restart`."
 }
