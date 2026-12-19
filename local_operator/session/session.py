@@ -222,6 +222,7 @@ from local_operator.harness.types import (
     MonitorDeltaEvent,
     NoticeEvent,
     PeerMessageDeliveredEvent,
+    ProviderFailure,
     ReasoningDeltaEvent,
     RetryEndEvent,
     RetryStartEvent,
@@ -8043,7 +8044,12 @@ class Session:
         #: was reached by failover. Carried for the incident's own sentence; see
         #: ``incidents.Incident.failover_from``.
         self._pending_incident_failover_from: str = ""
-        self._pending_incident_failure: Any | None = None
+        #: Typed evidence about the failed request, carried beside the raw error
+        #: so the journal need not invent a second billing/quota classifier.
+        self._pending_incident_failure: ProviderFailure | None = None
+        #: Failure-observed epoch ms captured at the AgentEndEvent boundary.
+        #: Delayed persistence must not admit evidence newer than this instant.
+        self._pending_incident_observed_at_ms: int | None = None
         #: Journal notices (model switch / session incident) whose LIVE append
         #: arrived while a turn owned the message list. They are already on
         #: disk; only the live splice is parked, because appending one between
@@ -8159,6 +8165,9 @@ class Session:
         from local_operator.paths import config_dir as _resolve_session_root
 
         self._config_dir = _resolve_session_root()
+        #: The composition root attaches its owned store after construction.
+        #: Incident evidence reads it but never closes it; dispose owns that.
+        self._auth_store: Any | None = None
         #: Memory-capture bookkeeping (local_operator.memory_capture): the last compaction
         #: marker a recovery pass claimed, and its (marker, 'ok'|'failed'|'declined')
         #: terminal state. Instance state, not durable: the durable truth is the capture
@@ -31426,6 +31435,9 @@ class Session:
                         self._held_context_tokens = None
                     continue
                 if isinstance(event, AgentEndEvent):
+                    # Capture BEFORE snapshot work or recovery awaits: cache
+                    # commits after this instant cannot explain the failure.
+                    end_observed_at_ms = int(time.time() * 1000)
                     new_messages = list(event.messages)
                     # Turn supplements: accumulate EVERY run's messages (see
                     # ``_turn_items``). Snapshotted now because compaction prunes tool
@@ -31499,6 +31511,7 @@ class Session:
                             self._pending_incident_failure = getattr(
                                 event, "provider_failure", None
                             )
+                            self._pending_incident_observed_at_ms = end_observed_at_ms
                         self._abort_requested = True
                         self._continuation_queue.clear()
                         self._held_end = None
@@ -31758,10 +31771,12 @@ class Session:
             pending_incident_model = self._pending_incident_model
             pending_incident_from = self._pending_incident_failover_from
             pending_incident_failure = self._pending_incident_failure
+            pending_incident_observed_at_ms = self._pending_incident_observed_at_ms
             self._pending_incident = None
             self._pending_incident_model = ""
             self._pending_incident_failover_from = ""
             self._pending_incident_failure = None
+            self._pending_incident_observed_at_ms = None
             if pending_incident:
                 # Split here rather than pass the pair down: ``journal_incident``
                 # speaks ``provider``/``model`` because that is what
@@ -31774,6 +31789,7 @@ class Session:
                     model=failing_model_id,
                     failover_from=pending_incident_from,
                     provider_failure=pending_incident_failure,
+                    observed_at_ms=pending_incident_observed_at_ms,
                 )
 
             await self._refresh_context_metadata()
@@ -35475,7 +35491,8 @@ class Session:
         provider: str = "",
         model: str = "",
         failover_from: str = "",
-        provider_failure: Any | None = None,
+        provider_failure: ProviderFailure | None = None,
+        observed_at_ms: int | None = None,
     ) -> bool:
         """Persist and surface WHY the session last failed.
 
@@ -35548,7 +35565,12 @@ class Session:
         Only the file's mtime is put back — see
         :meth:`Transcript._write_entries` for the bound on that restore.
         """
-        from local_operator.incidents import format_incident_message
+        if observed_at_ms is None:
+            # Direct callers sample ONCE at method entry, before any remedy or
+            # evidence await. Pending flushes instead supply the earlier
+            # AgentEndEvent boundary captured above.
+            observed_at_ms = int(time.time() * 1000)
+        from local_operator.incidents import classify_incident
 
         if self._disposed or not raw:
             return False
@@ -35562,12 +35584,18 @@ class Session:
         # agree — head and sentence would then say the same model twice.
         selected = f"{self._model.provider}/{self._model.model_id}"
         failing = f"{failing_provider}/{failing_model_id}"
-        text = rendered or format_incident_message(
-            raw,
-            failing_provider,
-            failing_model_id,
-            failover_from or (selected if selected != failing else ""),
-        )
+        incident_category = ""
+        if rendered:
+            text = rendered
+        else:
+            incident = classify_incident(
+                raw,
+                failing_provider,
+                failing_model_id,
+                failover_from or (selected if selected != failing else ""),
+            )
+            text = incident.render()
+            incident_category = incident.category
         if not rendered:
             # THE DESKTOP/SSE COPY of the Radient usage-limit remedy. The
             # incident text is what the desktop renders as its
@@ -35598,6 +35626,31 @@ class Session:
         details: dict[str, Any] = {"text": text, "raw": raw[:1000]}
         if token:
             details["token"] = token
+        if incident_category and provider and model:
+            # Explicit attribution is required: the legacy selected-model
+            # fallback is right for the sentence, but is not proof of which
+            # account produced this failure. Rendered harness notices likewise
+            # keep their old shape. Evidence is local-only and off-loop; any
+            # failure leaves the incident write itself untouched.
+            try:
+                from local_operator.providers.quota_evidence import (
+                    build_provider_limit_metadata,
+                )
+
+                metadata = await asyncio.to_thread(
+                    build_provider_limit_metadata,
+                    raw=raw,
+                    incident_category=incident_category,
+                    provider=failing_provider,
+                    model_id=failing_model_id,
+                    auth_store=self._auth_store,
+                    observed_at_ms=observed_at_ms,
+                    provider_failure=provider_failure,
+                )
+                if metadata is not None:
+                    details["provider_limit"] = metadata
+            except Exception:  # noqa: BLE001 — metadata must never replace the incident
+                logger.debug("provider-limit incident metadata could not be derived", exc_info=True)
         if provider_failure is not None and not rendered:
             # Additive typed failure metadata for downstream UI surfaces (Mobile
             # Relay, Desktop) so they never have to regex-parse English prose to
@@ -54289,6 +54342,16 @@ class Session:
             self._web_tools_dirty = False
         except Exception:  # noqa: BLE001 — the inventory is never worth a broken turn
             logger.warning("web tool inventory could not be reconciled", exc_info=True)
+
+    def attach_auth_store(self, auth_store: Any) -> None:
+        """Attach the composition-root store for local incident evidence reads.
+
+        The active store supplies runtime credential overrides and the exact
+        database root, so the cache key and WAL reader describe this session's
+        account rather than an ambient one. Its lifetime remains with the
+        composition root's dispose hook; this method never closes it.
+        """
+        self._auth_store = auth_store
 
     def add_dispose_hook(
         self, hook: Callable[[], Awaitable[None] | None], *, last: bool = False
