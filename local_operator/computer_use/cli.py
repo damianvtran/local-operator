@@ -164,12 +164,22 @@ def _cmd_stop(args: argparse.Namespace) -> int:
     from local_operator.computer_use import state as state_store
     from local_operator.computer_use.backend import (
         find_companion_pids_for_root,
+        is_companion_process,
         stop_companion_pids,
     )
 
     record = state_store.read()
+    had_record = record is not None
+    record_pid_verified = False
     target_pids: list[int] = []
-    if record is not None and state_store.pid_alive(record.pid):
+    # Verify record.pid is actually a LocalOperatorComputer process before
+    # signaling so a stale/recycled host.json PID never kills an unrelated app.
+    if (
+        record is not None
+        and state_store.pid_alive(record.pid)
+        and is_companion_process(record.pid)
+    ):
+        record_pid_verified = True
         target_pids.append(record.pid)
     for orphan_pid in find_companion_pids_for_root():
         if orphan_pid not in target_pids:
@@ -177,17 +187,21 @@ def _cmd_stop(args: argparse.Namespace) -> int:
 
     if not target_pids:
         state_store.remove()
+        reason = "stale_record_cleared" if had_record else "not_running"
         if getattr(args, "json", False):
             _print_json(
                 {
                     "ok": True,
                     "stopped": False,
-                    "reason": "not_running",
+                    "reason": reason,
                     "stopped_pids": [],
                 }
             )
         else:
-            print("Local Operator Computer is not running.")
+            if had_record:
+                print("Local Operator Computer is not running (cleared stale host record).")
+            else:
+                print("Local Operator Computer is not running.")
         return 0
 
     stopped_pids, remaining_pids = stop_companion_pids(target_pids, timeout_s=5.0)
@@ -201,7 +215,7 @@ def _cmd_stop(args: argparse.Namespace) -> int:
             "stopped": all_stopped,
             "stopped_pids": stopped_pids,
         }
-        if record is not None:
+        if record is not None and record_pid_verified:
             payload["pid"] = record.pid
         if remaining_pids:
             payload["remaining_pids"] = remaining_pids

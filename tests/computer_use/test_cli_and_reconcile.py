@@ -238,6 +238,7 @@ def test_lop_computer_stop_cleans_record_and_orphan_pids(
     stopped_calls: list[list[int]] = []
 
     monkeypatch.setattr(computer_state, "pid_alive", lambda pid: pid in alive_pids)
+    monkeypatch.setattr(computer_backend, "is_companion_process", lambda pid: pid in alive_pids)
     monkeypatch.setattr(
         computer_backend,
         "find_companion_pids_for_root",
@@ -311,6 +312,91 @@ def test_lop_computer_stop_cleans_record_and_orphan_pids(
         "remaining_pids": [51999],
     }
     assert computer_state.read(isolated_config_root) is not None
+
+    # 4) Recycled non-companion PID in host.json -> never signaled, record cleared cleanly.
+    alive_pids.add(52001)
+    computer_state.publish(rec.model_copy(update={"pid": 52001}), isolated_config_root)
+    monkeypatch.setattr(computer_backend, "is_companion_process", lambda pid: False)
+    stopped_calls.clear()
+    assert computer_cli.main(args_stop) == 0
+    out4 = json.loads(capsys.readouterr().out)
+    assert out4 == {
+        "ok": True,
+        "stopped": False,
+        "reason": "stale_record_cleared",
+        "stopped_pids": [],
+    }
+    assert stopped_calls == []
+    assert computer_state.read(isolated_config_root) is None
+
+
+def test_lop_computer_stop_never_signals_recycled_unrelated_pid(
+    isolated_config_root: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Real unrelated subprocess in a STALE host.json is never killed by `lop computer stop`."""
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    if not (sys.platform == "darwin" or sys.platform.startswith("linux")):
+        pytest.skip("POSIX process inspection test runs on macOS and Linux")
+
+    unrelated = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        stale_rec = computer_state.ComputerHostState(
+            instance_id="inst-stop-recycled",
+            pid=unrelated.pid,
+            port=54325,
+            session_key=secrets.token_hex(32),
+            platform="darwin",
+            arch="arm64",
+            heartbeat_at=time.time() - 3600.0,
+        )
+        host_path = computer_state.publish(stale_rec, isolated_config_root)
+        stale_payload = stale_rec.model_dump(mode="json")
+        stale_payload["heartbeat_at"] = time.time() - 3600.0
+        host_path.write_text(json.dumps(stale_payload), encoding="utf-8")
+        computer_state.invalidate_state_cache(isolated_config_root)
+        liv, _ = computer_state.liveness(isolated_config_root)
+        assert liv is computer_state.Liveness.STALE
+
+        parser = argparse.ArgumentParser()
+        sub = parser.add_subparsers(dest="subcommand")
+        computer_cli.register(sub, None)
+        args_stop = parser.parse_args(["computer", "stop", "--json"])
+        assert computer_cli.main(args_stop) == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out == {
+            "ok": True,
+            "stopped": False,
+            "reason": "stale_record_cleared",
+            "stopped_pids": [],
+        }
+        assert computer_state.read(isolated_config_root) is None
+        # Unrelated process MUST still be alive!
+        assert unrelated.poll() is None
+    finally:
+        if unrelated.poll() is None:
+            try:
+                os.killpg(unrelated.pid, signal.SIGTERM)
+            except OSError:
+                unrelated.terminate()
+            try:
+                unrelated.wait(timeout=5.0)
+            except Exception:  # noqa: BLE001
+                try:
+                    os.killpg(unrelated.pid, signal.SIGKILL)
+                except OSError:
+                    unrelated.kill()
+                unrelated.wait(timeout=5.0)
 
 
 def test_cli_status_zero_fd_leak(

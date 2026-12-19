@@ -34,7 +34,7 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -91,7 +91,7 @@ from local_operator.computer_use.recording import (
     clean_optional_id,
 )
 from local_operator.computer_use.state import BUNDLE_ID, ComputerHostState, Liveness
-from local_operator.paths import DEFAULT_CONFIG_DIRNAME
+from local_operator.paths import CONFIG_DIR_ENV, DEFAULT_CONFIG_DIRNAME
 from local_operator.paths import config_dir as default_config_dir
 
 logger = logging.getLogger(__name__)
@@ -357,16 +357,17 @@ def _unredirected_default_config_dir() -> Path:
 _COMPANION_EXE_NAME = "LocalOperatorComputer"
 _COMPANION_EXE_SUFFIX = f"/{_COMPANION_EXE_NAME}"
 _COMPANION_BUNDLE_REL_PREFIX = "Local Operator Computer.app/"
+_DARWIN_ENV_KEY_RE = re.compile(r"(?:^| )([A-Za-z_][A-Za-z0-9_%.-]*)=")
 _REAL_SUBPROCESS_POPEN = subprocess.Popen
 _REAL_SUBPROCESS_RUN = subprocess.run
 
 
-def _list_posix_processes() -> str | None:
-    """Return stdout from ``ps -axo pid=,command=`` without colliding with Popen patches."""
+def _run_ps_command(args: Sequence[str]) -> str | None:
+    """Run a read-only ``ps`` command without colliding with ``subprocess.Popen`` patches."""
     try:
         if subprocess.run is not _REAL_SUBPROCESS_RUN:
             proc = subprocess.run(
-                ["ps", "-axo", "pid=,command="],
+                list(args),
                 capture_output=True,
                 text=True,
                 timeout=5.0,
@@ -374,7 +375,7 @@ def _list_posix_processes() -> str | None:
             )
             return proc.stdout if proc.returncode == 0 else None
         with _REAL_SUBPROCESS_POPEN(
-            ["ps", "-axo", "pid=,command="],
+            list(args),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -389,6 +390,11 @@ def _list_posix_processes() -> str | None:
             return stdout if proc.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         return None
+
+
+def _list_posix_processes() -> str | None:
+    """Return stdout from ``ps -ww -axo pid=,command=`` without colliding with Popen patches."""
+    return _run_ps_command(["ps", "-ww", "-axo", "pid=,command="])
 
 
 def _extract_companion_args(command: str) -> str | None:
@@ -454,16 +460,149 @@ def _extract_config_dir_arg(args_str: str) -> tuple[bool, Path | None]:
     return True, Path(raw_val)
 
 
+def _parse_darwin_ps_env(ps_e_output: str, command: str) -> dict[str, str] | None:
+    """Extract ``KEY=VAL`` env pairs from macOS ``ps -ww -E -p <pid> -o command=``.
+
+    Fails closed (returns ``None``) if the process command prefix no longer
+    matches (PID reuse race) or if macOS omitted environment entries (e.g.
+    permission/SIP restriction).
+    """
+    full = ps_e_output.strip()
+    cmd = command.strip()
+    if not full or not cmd or not full.startswith(cmd):
+        return None
+    remainder = full[len(cmd) :]
+    if not remainder or not remainder[0].isspace():
+        return None
+    env_tail = remainder.lstrip()
+    if not env_tail:
+        return None
+    matches = list(_DARWIN_ENV_KEY_RE.finditer(env_tail))
+    if not matches:
+        return None
+    env: dict[str, str] = {}
+    for idx, match in enumerate(matches):
+        key = match.group(1)
+        val_start = match.end()
+        val_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(env_tail)
+        env[key] = env_tail[val_start:val_end]
+    return env
+
+
+def _parse_proc_environ(raw: bytes) -> dict[str, str] | None:
+    """Parse NUL-delimited ``/proc/<pid>/environ`` bytes into a mapping."""
+    if not raw:
+        return None
+    env: dict[str, str] = {}
+    for entry in raw.split(b"\x00"):
+        if not entry or b"=" not in entry:
+            continue
+        key_b, val_b = entry.split(b"=", 1)
+        key = os.fsdecode(key_b)
+        val = os.fsdecode(val_b)
+        if key:
+            env[key] = val
+    return env if env else None
+
+
+def _read_process_env(pid: int, command: str) -> Mapping[str, str] | None:
+    """Inspect a candidate companion PID's environment, failing closed on error."""
+    if sys.platform == "darwin":
+        ps_e = _run_ps_command(["ps", "-ww", "-E", "-p", str(pid), "-o", "command="])
+        if not ps_e:
+            return None
+        return _parse_darwin_ps_env(ps_e, command)
+    if sys.platform.startswith("linux"):
+        try:
+            raw = Path(f"/proc/{pid}/environ").read_bytes()
+        except OSError:
+            return None
+        return _parse_proc_environ(raw)
+    return None
+
+
+def _expand_path_with_home(raw_path: str, home: str) -> Path | None:
+    """Expand ``~`` against the candidate process's own ``HOME`` rather than caller's."""
+    if raw_path == "~" or raw_path.startswith("~/"):
+        if not home or home.startswith("~"):
+            return None
+        rel = raw_path[2:] if raw_path.startswith("~/") else ""
+        return Path(home) / rel if rel else Path(home)
+    try:
+        return Path(raw_path).expanduser()
+    except RuntimeError:
+        return None
+
+
+def _resolve_config_root_from_env(env: Mapping[str, str]) -> Path | None:
+    """Resolve a process's effective config root from its environment, or ``None``.
+
+    Matches :func:`local_operator.paths.config_dir` precedence:
+    1. Non-empty ``LOCAL_OPERATOR_CONFIG_DIR``
+    2. Non-empty ``HOME`` joined with ``.local-operator``
+    3. Otherwise ``None`` (fail closed — never guess the caller's default root).
+    """
+    raw_cfg = env.get(CONFIG_DIR_ENV, "").strip()
+    raw_home = env.get("HOME", "").strip()
+    if raw_cfg:
+        expanded = _expand_path_with_home(raw_cfg, raw_home)
+        if expanded is None:
+            return None
+        try:
+            return expanded.resolve()
+        except OSError:
+            return None
+    if raw_home:
+        expanded_home = _expand_path_with_home(raw_home, raw_home)
+        if expanded_home is None:
+            return None
+        try:
+            return (expanded_home / DEFAULT_CONFIG_DIRNAME).resolve()
+        except OSError:
+            return None
+    return None
+
+
+def is_companion_process(pid: int) -> bool:
+    """Return ``True`` iff ``pid`` is a live ``LocalOperatorComputer`` daemon process.
+
+    Verifies the process command via ``ps -ww -p <pid> -o command=`` on POSIX
+    and fails closed (``False``) on non-POSIX platforms, ``pid == os.getpid()``,
+    transient ``--lo-computer-probe`` processes, unrelated binaries, or ``ps``
+    failures so a stale or recycled ``host.json`` PID is never signaled.
+    """
+    try:
+        target_pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if target_pid <= 0 or target_pid == os.getpid():
+        return False
+    if sys.platform == "win32" or os.name != "posix":
+        return False
+    ps_stdout = _run_ps_command(["ps", "-ww", "-p", str(target_pid), "-o", "command="])
+    if not ps_stdout:
+        return False
+    lines = [line.strip() for line in ps_stdout.splitlines() if line.strip()]
+    if len(lines) != 1:
+        return False
+    args_str = _extract_companion_args(lines[0])
+    if args_str is None:
+        return False
+    if re.search(r"(?:^|\s)--lo-computer-probe(?:\s|$)", args_str):
+        return False
+    return True
+
+
 def _parse_companion_pids(
     ps_output: str,
     *,
     target_root: Path,
-    default_root: Path,
     self_pid: int,
+    read_env: Callable[[int, str], Mapping[str, str] | None] | None = None,
 ) -> list[int]:
-    """Parse ``ps -axo pid=,command=`` output into companion PIDs scoped to ``target_root``."""
+    """Parse ``ps -ww -axo pid=,command=`` output into companion PIDs scoped to ``target_root``."""
     resolved_target = target_root.expanduser().resolve()
-    resolved_default = default_root.expanduser().resolve()
+    env_reader = read_env if read_env is not None else _read_process_env
     matched: list[int] = []
     seen: set[int] = set()
     for raw_line in ps_output.splitlines():
@@ -479,7 +618,8 @@ def _parse_companion_pids(
             continue
         if pid <= 0 or pid == self_pid or pid in seen:
             continue
-        args_str = _extract_companion_args(parts[1])
+        command = parts[1]
+        args_str = _extract_companion_args(command)
         if args_str is None:
             continue
         # Never treat transient --lo-computer-probe checks as daemon orphans.
@@ -495,7 +635,14 @@ def _parse_companion_pids(
             except OSError:
                 continue
         else:
-            if resolved_target != resolved_default:
+            # Redirected daemons are launched as `[exe, "--daemon"]` with config
+            # root in env (`LOCAL_OPERATOR_CONFIG_DIR` or `HOME`), so inspect
+            # ONLY candidate companion PIDs' env and fail closed if unreadable.
+            proc_env = env_reader(pid, command)
+            if proc_env is None:
+                continue
+            effective_root = _resolve_config_root_from_env(proc_env)
+            if effective_root is None or effective_root != resolved_target:
                 continue
         seen.add(pid)
         matched.append(pid)
@@ -505,23 +652,22 @@ def _parse_companion_pids(
 def find_companion_pids_for_root(root: Path | None = None) -> list[int]:
     """Return running ``LocalOperatorComputer`` PIDs scoped strictly to ``root``.
 
-    Inspects POSIX processes via ``ps -axo pid=,command=`` (never ``pkill``).
+    Inspects POSIX processes via ``ps -ww -axo pid=,command=`` (never ``pkill``).
     Processes carrying an explicit ``--config-dir`` match ONLY when that path
-    resolves to ``target_root``; processes without ``--config-dir`` match ONLY
-    when ``target_root`` equals the unredirected default ``~/.local-operator``
-    root, protecting isolated test/QA daemons and live operator daemons alike.
+    resolves to ``target_root``; processes without ``--config-dir`` have their
+    process environment inspected (``ps -ww -E`` on macOS, ``/proc/<pid>/environ``
+    on Linux) to resolve ``LOCAL_OPERATOR_CONFIG_DIR`` or ``HOME/.local-operator``
+    and fail closed when environment inspection fails or is ambiguous.
     """
-    if os.name != "posix":
+    if sys.platform == "win32" or os.name != "posix":
         return []
     ps_stdout = _list_posix_processes()
     if not ps_stdout:
         return []
     target_root = (root if root is not None else default_config_dir()).expanduser().resolve()
-    default_root = _unredirected_default_config_dir()
     return _parse_companion_pids(
         ps_stdout,
         target_root=target_root,
-        default_root=default_root,
         self_pid=os.getpid(),
     )
 
@@ -894,7 +1040,14 @@ class ComputerHostClient:
                 pass
 
         stale_pids: list[int] = []
-        if current is not None and state_store.pid_alive(current.pid):
+        # Verify record.pid actually belongs to a LocalOperatorComputer binary
+        # before signaling so a stale or recycled host.json PID never kills an
+        # unrelated process.
+        if (
+            current is not None
+            and state_store.pid_alive(current.pid)
+            and await asyncio.to_thread(is_companion_process, current.pid)
+        ):
             stale_pids.append(current.pid)
         for pid in matching_pids:
             if pid not in stale_pids:
@@ -2021,6 +2174,7 @@ __all__ = [
     "companion_executable_for",
     "default_staged_companion_path",
     "find_companion_pids_for_root",
+    "is_companion_process",
     "release_session_lease_best_effort",
     "stop_companion_pids",
     "verify_staged_companion",

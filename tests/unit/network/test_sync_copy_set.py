@@ -1744,6 +1744,12 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "directory (``<config_dir>/computer-recordings/``) for desktop MP4 recordings, "
         "never an entry inside a session directory",
     ),
+    "local_operator/computer_use/backend.py": (
+        1,
+        "``_COMPANION_EXE_NAME`` ('LocalOperatorComputer') is the native companion "
+        "process binary name matched against ``ps`` output for PID scoping and "
+        "ownership checks; it names no file in a session directory",
+    ),
     "local_operator/ui_browser/backend.py": (
         1,
         "``HEALTH_FAILURE_LOG_NAME`` ('browser-health.log') is the per-DEVICE record of "
