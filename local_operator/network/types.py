@@ -491,6 +491,10 @@ NET_OPS: tuple[str, ...] = (
     # One file out of one session this device owns, by digest-framed chunks
     # (network/files.py; docs/design/mesh-file-transfer.md S1).
     "net_file_get",
+    # One file INTO one session this device owns: begin / chunk / commit, landing in the
+    # device's attachment store and the session's ``scratchpad/received/``
+    # (network/file_put.py; docs/design/mesh-file-transfer.md S2).
+    "net_file_put",
     # A peer session's Files index, answered by the owner (network/file_index.py;
     # docs/design/remote-files-parity.md §2).
     "net_session_files",
@@ -681,6 +685,9 @@ LOCAL_OPS: tuple[str, ...] = (
     # ``lop network files pull``: ask THIS device's relay to pull one file from a
     # peer's session. Local for the family's reason: the link lives in the relay.
     "session_file_pull",
+    # ``lop network files push``: ask THIS device's relay to push one staged local file
+    # into a peer's session. Local for the same reason: the link lives in the relay.
+    "session_file_push",
     # The desktop's ask for a peer session's Files index (remote-files-parity.md §2).
     "peer_session_files",
     "session_lifecycle",
@@ -874,6 +881,11 @@ OP_CAPABILITY: dict[str, str | None] = {
     # file out of that same set is a narrower read of bytes the role already reads
     # (mesh-file-transfer.md, Decision 2). A drive-only pull is a one-row narrowing.
     "net_file_get": "view",
+    # ``prompt`` (a drive member): a push WRITES into a session the owner is running,
+    # and a drive member can already put content into one (a prompt with images). A
+    # ``view``/``list`` member is refused by the chokepoint before the handler runs, so
+    # a read-role push stages nothing (mesh-file-transfer.md, Decision 2).
+    "net_file_put": "prompt",
     # ``view`` WIDENS NOTHING either: the listing is metadata of the journal ``net_sync``
     # already serves a view member, and every byte still goes through ``net_file_get``.
     "net_session_files": "view",

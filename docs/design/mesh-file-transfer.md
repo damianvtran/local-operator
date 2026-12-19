@@ -224,6 +224,38 @@ Acceptance:
 - resume via `have_bytes`;
 - a local source path in `~/.ssh` is refused by the sender's sensitivity check.
 
+S2 as built (`network/file_put.py`; where it differs from, or fixes a point the text above
+left open):
+- **Own module**, registered through `SLICE_MODULES` after `files`, so `files.install` still
+  registers exactly its own ops. It reuses `files._Asker` (now parameterised by op,
+  capability and verb), `_open_part` (now takes a suffix) and `_sweep_stale_parts` (now takes
+  a directory and suffix), and the public `sync` containment primitives (`open_stage` is the
+  one new public alias).
+- **Capability string `mesh-file-put-v1`**, separate from `mesh-file-v1`: a build with the
+  pull and without the push must not look pushable, and the pusher checks it before its
+  first request (the update refusal reuses the code `predates_file_transfer`).
+- **Staging** is `<root>/network/staging/files/<sha256>.put.part`: the same folder and the
+  same 24 h `.part` sweep as a pull, but a different file, so a push and a pull of one digest
+  on one device never share bytes. `begin` returns `have_bytes` and `have_sha256` (the
+  prefix's digest); the pusher compares it with its own prefix and restarts from zero on a
+  mismatch, the push-side mirror of the pull's `verify`.
+- **Caps** (receiver, at `begin`): 2 unfinished pushes per pushing device, 512 MiB of staged
+  pushes in total, a transfer idle for 5 op deadlines stops counting. A digest failure on a
+  chunk, or on the whole file at `commit`, deletes the part (as a pull does).
+- **The pad's own policy decides what a push may be**: `check_scratchpad_write` runs at
+  `begin` and again at `commit`, so a push is also bound by the pad's 32 MiB per-write
+  ceiling (`SCRATCHPAD_MAX_WRITE_BYTES`) and its total budget, not only by the 256 MiB
+  transfer cap. A larger file is refused at `begin`.
+- **Landing** is stage (random name) -> store `adopt_file` -> no-replace `link(2)` into
+  `received/`. The only failure after the store adopts leaves a content-addressed blob with
+  no pad copy. Per `AttachmentStore.adopt_file`'s own comment a landed blob gets a 24 h
+  orphan-grace window, so a blob no transcript references is the store GC's to reclaim: the
+  pad copy is the durable one, and the receipt's `scratchpad://received/<name>` is what a
+  session should be told to read. (Source: that comment; the GC itself was not exercised.)
+- **Not in this slice**: a Windows device cannot push or receive (it answers
+  `unsupported_platform`); no audit row for a landed push (the pull's audit covers bytes
+  that leave a device).
+
 **S4 — viewer fetch-on-miss (fix, <2 h; backend + design round, since it is visible).**
 Changes: `server/utils/desktop_sessions.py:8355-8362`, `:8410`, `:8464` → replica store,
 then `session_file_pull`.

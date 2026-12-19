@@ -800,9 +800,22 @@ def staging_root(root: Path) -> Path:
     return Path(root).joinpath(*STAGING_PARTS)
 
 
-def _sweep_stale_parts(root: Path, scope: sync.WriteScope, *, now: float | None = None) -> None:
-    """Delete staged parts nobody resumed within ``PART_MAX_AGE_S``. Best effort."""
-    directory = staging_root(root)
+def _sweep_stale_parts(
+    root: Path,
+    scope: sync.WriteScope,
+    *,
+    now: float | None = None,
+    directory: Path | None = None,
+    suffix: str = ".part",
+) -> None:
+    """Delete staged parts nobody resumed within ``PART_MAX_AGE_S``. Best effort.
+
+    ``directory``/``suffix`` let ``file_put`` sweep its outgoing clones
+    (``staging/files-out/*.out``) by the same age rule rather than a second sweeper;
+    the default is this module's own pull staging, so a pull's behaviour is unchanged.
+    A push's ``.put.part`` files already match the default ``.part`` suffix.
+    """
+    directory = staging_root(root) if directory is None else directory
     cutoff = (time.time() if now is None else now) - PART_MAX_AGE_S
     try:
         if os.name == "nt":
@@ -813,16 +826,23 @@ def _sweep_stale_parts(root: Path, scope: sync.WriteScope, *, now: float | None 
         return
     for entry in entries:
         try:
-            if entry.name.endswith(".part") and entry.stat(follow_symlinks=False).st_mtime < cutoff:
+            if entry.name.endswith(suffix) and entry.stat(follow_symlinks=False).st_mtime < cutoff:
                 sync.unlink_at(directory, entry.name, scope)
         except (OSError, sync.SyncRefused):
             continue
 
 
-def _open_part(root: Path, scope: sync.WriteScope, sha: str) -> tuple[int, Path]:
-    """Open (creating) ``<staging>/<sha256>.part`` no-follow, under the relay's root."""
+def _open_part(
+    root: Path, scope: sync.WriteScope, sha: str, *, suffix: str = ".part"
+) -> tuple[int, Path]:
+    """Open (creating) ``<staging>/<sha256><suffix>`` no-follow, under the relay's root.
+
+    ``suffix`` is ``.part`` for a pull. A PUSH stages ``<sha256>.put.part`` (``file_put``):
+    still swept by the same ``.part`` rule, but never the file a concurrent pull of the
+    same digest on this device is writing under its own lock.
+    """
     directory = staging_root(root)
-    name = f"{sha[len('sha256:') :]}.part"
+    name = f"{sha[len('sha256:') :]}{suffix}"
     try:
         if os.name == "nt":
             part = scope.physical(directory) / name
@@ -878,36 +898,54 @@ class _Asker:
         label: str,
         session_id: str,
         source: dict[str, str],
+        *,
+        op: str = "net_file_get",
+        capability: str = "view",
+        verb: str = "pull",
     ) -> None:
         self.server = server
         self.link = link
         self.label = label
         self.session_id = session_id
         self.source = source
+        #: The peer op this asker speaks, the capability it needs on the owner, and the
+        #: word its sentences use. A push (``file_put``) is this same asker with
+        #: ``net_file_put`` / ``prompt`` / ``push``: ONE copy of "a refusal crosses the
+        #: link, is re-voiced for the device the person is typing on, and a lost link
+        #: says what survives" rather than a second that would drift from it.
+        self.op = op
+        self.capability = capability
+        self.verb = verb
         #: How many bytes are staged right now, so a lost link says what survives.
         self.staged = 0
 
     def ask(self, **fields: Any) -> dict[str, Any]:
         reply = self.link.request(
             {
-                "op": "net_file_get",
+                "op": self.op,
                 "req": self.server._next_relay_req(),  # noqa: SLF001 — the relay's req counter
                 "locality": "remote",
                 "session_id": self.session_id,
                 **self.source,
                 **fields,
             },
-            timeout=self.server.slow_request_timeout("net_file_get"),
+            timeout=self.server.slow_request_timeout(self.op),
         )
         if reply is None:
-            kept = (
-                f"; {human_bytes(self.staged)} arrived intact and is kept — run the same "
-                "command again to resume"
-                if self.staged
-                else "; check it with `lop network peers` or `lop network doctor`"
-            )
+            if not self.staged:
+                kept = "; check it with `lop network peers` or `lop network doctor`"
+            elif self.verb == "push":
+                kept = (
+                    f"; {human_bytes(self.staged)} reached {self.label} intact and is kept "
+                    "there — run the same command again to resume"
+                )
+            else:
+                kept = (
+                    f"; {human_bytes(self.staged)} arrived intact and is kept — run the same "
+                    "command again to resume"
+                )
             raise _refuse(
-                "peer_unreachable", f"{self.label} stopped answering during the pull{kept}"
+                "peer_unreachable", f"{self.label} stopped answering during the {self.verb}{kept}"
             )
         if reply.get("op") == "error":
             raise self._owner_refusal(reply)
@@ -926,17 +964,17 @@ class _Asker:
         sentence is the only evidence, and it is matched here to give an agent the
         code the owner's audit log already recorded and a person the next step.
         """
-        message = _printable(str(reply.get("message") or "it refused the pull"))
+        message = _printable(str(reply.get("message") or f"it refused the {self.verb}"))
         code = str(reply.get("code") or "")
         own = _printable(self.server._own_label())  # noqa: SLF001 — this device's name
-        if not code and "does not hold the 'view' capability" in message:
+        if not code and f"does not hold the '{self.capability}' capability" in message:
             record = self.server.store_view.network(self.link.network_id)
             network = _printable(str(getattr(record, "name", "") or "<network>"))
             return _refuse(
                 "not_authorised",
-                f"{self.label} refused: {own} lacks the 'view' capability there. An admin "
-                f"on {self.label} can grant it: lop network member grant {network} {own} "
-                "view",
+                f"{self.label} refused: {own} lacks the '{self.capability}' capability there. "
+                f"An admin on {self.label} can grant it: lop network member grant {network} "
+                f"{own} {self.capability}",
             )
         if not code and "does not live on this device" in message:
             return _refuse(

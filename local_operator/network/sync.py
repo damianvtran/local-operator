@@ -3505,6 +3505,9 @@ open_for_read = _open_for_read
 replace_at = _replace_at
 unlink_at = _unlink_at
 stream_digest = _stream_digest
+#: ``network/file_put.py`` stages a pushed file's session-pad copy through the same
+#: no-follow, contained stage the sync fetch writes through, rather than a second one.
+open_stage = _open_stage
 
 
 def _copy_contained(source: Path, destination: Path, scope: _WriteScope) -> None:

@@ -499,7 +499,8 @@ def add_parser(
         "path or attachment:<id> is what that session reports when it saves a file;\n"
         "read its replies with `lop network sessions --peer PEER --peek SESSION`.\n\n"
         "  lop network files pull laptop 9f3ac1e0b7d2 scratchpad://shots/frame.png "
-        "--out frame.png"
+        "--out frame.png\n"
+        "  lop network files push laptop 9f3ac1e0b7d2 ./design.png"
     )
     files_parser = actions.add_parser(
         "files",
@@ -507,7 +508,8 @@ def add_parser(
         description=(
             "Copy a file a session on another device saved (its scratchpad, or an image "
             "or file in its conversation) to this device, byte for byte, checked against "
-            "its sha256 before anything is written."
+            "its sha256 before anything is written; or push a file of yours into that "
+            "session the same way."
         ),
         epilog=files_epilog,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -544,6 +546,37 @@ def add_parser(
         "--force", action="store_true", help="Let --out replace an existing file"
     )
     file_pull.add_argument("--json", action="store_true")
+    # `lop network files push`: the other direction (mesh-file-transfer.md, S2). The
+    # description names who may do it and where the file lands, because both are decided
+    # by the RECEIVING device and the person pushing cannot see either from here.
+    file_push = file_actions.add_parser(
+        "push",
+        help="Push one local file into a session on a peer",
+        description=(
+            "Push one file of yours into a session on another device. It is verified end "
+            "to end (sha256) before anything is filed, then saved in that session's "
+            "scratchpad under received/ and in that device's attachment store; an "
+            "existing file of the same name is never replaced (the new one becomes "
+            "'name (1)'). Needs the 'prompt' capability on that device (a drive "
+            "member); credential-looking files (~/.ssh, .env, this device's config "
+            "folder) are refused here before anything is sent. A push cut off "
+            "part-way resumes when the same command is run again."
+        ),
+        epilog=files_epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    file_push.add_argument("peer", help="The device that holds the session (name or id)")
+    file_push.add_argument(
+        "session", help="The session id, from `lop network sessions --peer PEER`"
+    )
+    file_push.add_argument("file", help="The local file to push")
+    file_push.add_argument(
+        "--name",
+        metavar="NAME",
+        help="File it under this name (a plain file name, no folders) instead of the "
+        "local file's own",
+    )
+    file_push.add_argument("--json", action="store_true")
 
     peers = actions.add_parser("peers", help="Reachable peers right now")
     peers.add_argument("--json", action="store_true")
@@ -14487,12 +14520,15 @@ def _guard_approvals_subcommand(args: argparse.Namespace) -> int:
 
 
 def _guard_files_subcommand(args: argparse.Namespace) -> int:
-    """``lop network files`` with no verb is a usage error: S1 ships ``pull`` only."""
+    """``lop network files`` with no verb is a usage error: the verbs are ``pull``, ``push``."""
     if getattr(args, "files_command", None) == "pull":
         return _cmd_files_pull(args)
+    if getattr(args, "files_command", None) == "push":
+        return _cmd_files_push(args)
     print(
         "usage: lop network files pull <peer> <session> <scratchpad://path|digest> "
-        "[--out PATH] [--force] [--json]",
+        "[--out PATH] [--force] [--json]\n"
+        "       lop network files push <peer> <session> <file> [--name NAME] [--json]",
         file=sys.stderr,
     )
     return 2
@@ -14698,6 +14734,51 @@ def _cmd_files_pull(args: argparse.Namespace) -> int:
     if resumed > 0:
         lines.append(f"resumed: {files.human_bytes(resumed)} was already here")
     return _emit(args, receipt, lines)
+
+
+def _cmd_files_push(args: argparse.Namespace) -> int:
+    """``lop network files push``: check and clone the file, then ask THIS relay to push it.
+
+    Every refusal that needs only this device (a credential-looking source, a missing
+    file, a bad ``--name``) is answered HERE, before the relay is asked and so before any
+    dial. The relay receives a clone TOKEN, never a path and never bytes: it reads only
+    inside its own root. The receiving device re-checks everything that matters to it.
+    """
+    from local_operator.network import file_put, files
+
+    staged = file_put.stage_source(str(args.file), name=getattr(args, "name", None))
+    try:
+        detail = _relay_answer(
+            "session_file_push",
+            timeout=file_put.PUSH_CLIENT_TIMEOUT_S,
+            peer=str(args.peer),
+            session_id=str(args.session),
+            clone=staged.clone,
+            name=staged.name,
+        )
+    finally:
+        # The relay removes it when it is done; this covers a relay that never ran it.
+        file_put.discard_clone(staged.clone)
+    size = int(detail.get("bytes") or 0)
+    name = files._printable(str(detail.get("name") or ""))  # noqa: SLF001 — one escaper
+    peer = files._printable(str(detail.get("peer") or ""))  # noqa: SLF001
+    raw_landed = detail.get("landed")
+    landed: dict[str, Any] = raw_landed if isinstance(raw_landed, dict) else {}
+    where = files._printable(str(landed.get("scratchpad") or ""))  # noqa: SLF001
+    lines = [
+        f"pushed {name} to {peer}: {files.human_bytes(size)} ({size} bytes), "
+        f"{detail.get('sha256')}, verified",
+        f"filed in that session as {where} and in {peer}'s attachment store as "
+        f"{files._printable(str(landed.get('store') or ''))}",  # noqa: SLF001
+    ]
+    if name and detail.get("requested_name") and name != detail.get("requested_name"):
+        lines.append(f"a file named {detail.get('requested_name')} was already there; kept both")
+    resumed = int(detail.get("resumed_bytes") or 0)
+    if resumed > 0:
+        lines.append(f"resumed: {files.human_bytes(resumed)} was already there")
+    if detail.get("warning"):
+        lines.append(files._printable(str(detail["warning"])))  # noqa: SLF001
+    return _emit(args, detail, lines)
 
 
 def _guard_member_subcommand(args: argparse.Namespace) -> int:

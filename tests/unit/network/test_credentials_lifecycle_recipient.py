@@ -463,6 +463,8 @@ def test_every_advertised_op_capability_has_a_registered_handler(rig):
         wire.MESH_RESTART_V1: "net_restart",
         # The single-file pull (network/files.py; mesh-file-transfer.md S1).
         wire.MESH_FILE_V1: "net_file_get",
+        # The single-file push (network/file_put.py; mesh-file-transfer.md S2).
+        wire.MESH_FILE_PUT_V1: "net_file_put",
         # A peer session's Files index (network/file_index.py; remote-files-parity §2).
         wire.MESH_FILE_INDEX_V1: "net_session_files",
         "peer-journal-source-v1": "net_session_history",
