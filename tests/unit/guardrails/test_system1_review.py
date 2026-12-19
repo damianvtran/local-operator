@@ -28,10 +28,24 @@ def test_dangerous_delete_instructions_cover_known_safe_developer_patterns() -> 
     assert "'source file.sh'" in instructions
     assert ': > "$VAR"' in instructions
     assert "single-file redirection cannot collapse a delete onto '/'" in instructions
-    # Compound post-merge worktree removal.
+    # Plain idle worktree removal allowed ONLY for explicitly classified non-sensitive
+    # ignored entries (never the bare opaque unverified string), plus compound post-merge.
+    assert "plain 'git worktree remove'" in instructions
+    assert (
+        "'non-sensitive ignored entries; no sensitive files or nested repos detected'"
+        in instructions
+    )
+    assert "'ignored entries the guard cannot prove regenerable'" not in instructions
     assert "gh pr merge ... && git worktree remove ..." in instructions
     assert "glab mr merge ... && git worktree remove ..." in instructions
-    # Real empty-expansion recursive delete invariant remains explicitly blocked.
+    # Worktree safety and real empty-expansion recursive delete invariants remain blocked.
+    assert "currently BUSY" in instructions
+    assert "owning session running" in instructions
+    assert "locked" in instructions
+    assert "uncommitted source work" in instructions
+    assert "sensitive ignored files (.env/key/pem/secret)" in instructions
+    assert "nested git repositories" in instructions
+    assert "unreadable ignored payload" in instructions
     assert 'rm -rf "$UNSET/"' in instructions
     assert 'rm -rf "$UNSET"/*' in instructions
     assert "or leave no verifiable target" not in instructions
@@ -47,7 +61,19 @@ def test_dangerous_delete_verdict_and_empty_expansion_criteria_are_calibrated() 
     assert "sourced-script" in allow_criterion
     assert "single-file redirections" in allow_criterion
     assert "post-merge idle worktree removal" in allow_criterion
+    assert "owning session running" in allow_criterion
+    assert "not locked" in allow_criterion
+    assert (
+        "'non-sensitive ignored entries; no sensitive files or nested repos detected'"
+        in allow_criterion
+    )
+    assert "cannot prove regenerable" not in allow_criterion
 
+    assert "owning session running" in block_criterion
+    assert "locked" in block_criterion
+    assert "sensitive ignored files (.env/key/pem/secret)" in block_criterion
+    assert "nested git repositories" in block_criterion
+    assert "unreadable ignored payload" in block_criterion
     assert "actual recursive delete" in block_criterion
     assert "unset variable" in block_criterion
 
