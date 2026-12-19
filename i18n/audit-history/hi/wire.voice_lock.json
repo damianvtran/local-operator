@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "wire.voice_lock",
-  "history_sha256": "b88c3fc92f1f399936924f207c0506af5c49bcbee05f1da519598b0e3e23b143",
+  "history_sha256": "6777e2be6ba405e69a924c72950f33198c0ed51c43f95cd20cdd827dae28ea2a",
   "entries": [
     {
       "locale": "hi",
@@ -29,6 +29,32 @@
       },
       "status": "passed",
       "note": "R1 audit passed (PR #5347 #7761568405, 36c4d2f95d): 26/26 keys, आप register, danda/nukta clean, maxCells<=29, NFC, check.py clean; 1 deferred nit (profile_id.help). Target hi/wire.voice_lock.json sha256 5293ab78611633e8883d963ebde6d6f748e7b6c40309b22d00450e1484347620."
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.voice_lock",
+      "source_sha256": "780dc0fbbea5f66f327f7460cd17c92d74c2e93f0e33452a19bd2169d2bfcb3a",
+      "target_sha256": "ceed5e2aa0d47bd44241035dc5918799c87ae9768a4f5b894eb16cd0f80022ed",
+      "translator": {
+        "agent": "coder (job bd03d12ca283)",
+        "model": "google-vertex/gemini-4-neon",
+        "fallback": "none",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": "copy-reviewer (independent read-only audit, job 0e760601a887)",
+        "session": "0e760601a887",
+        "model": "google-vertex/gemini-4-neon",
+        "fallback": "none",
+        "date": "2026-12-18",
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 1
+      },
+      "status": "passed",
+      "note": "R1 audit passed (copy-reviewer job 0e760601a887): 26/26 keys, आप register, danda/nukta hygiene, NFC, check.py --catalogues-only clean; 1 deferred nit. Target hi/wire.voice_lock.json sha256 ceed5e2aa0d47bd44241035dc5918799c87ae9768a4f5b894eb16cd0f80022ed."
     }
   ]
 }

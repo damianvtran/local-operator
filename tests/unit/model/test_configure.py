@@ -6906,6 +6906,46 @@ async def test_target_has_auth_supports_narrow_auth_double() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "active, usage_aware, quota_pinned, retry_at_ms, checked_at, expected",
+    [
+        (False, True, False, 0, 0.0, False),
+        (True, True, True, 2_000_000, 99.0, False),
+        (True, True, True, 2_000_000, 0.0, True),
+        (True, True, True, 2_000_000, 40.0, True),
+        (True, False, True, 1_000_001, 0.0, False),
+        (True, False, True, 1_000_000, 0.0, True),
+        (True, True, False, 1_000_001, 0.0, False),
+        (True, True, False, 1_000_000, 0.0, True),
+        (True, False, False, 0, 99.0, False),
+    ],
+)
+async def test_route_reprobe_due_honors_memo_live_quota_and_cooldown_branches(
+    active: bool,
+    usage_aware: bool,
+    quota_pinned: bool,
+    retry_at_ms: int,
+    checked_at: float,
+    expected: bool,
+) -> None:
+    stream = create_stream_fn(
+        MagicMock(),
+        {"retry": {"usageAwareFallback": usage_aware}},
+        session_id="route-due-branches",
+    )
+    try:
+        if active:
+            stream._route_state.active = FallbackTarget("b/fallback")
+        stream._route_state.quota_pinned = quota_pinned
+        stream._route_state.primary_retry_at_ms = retry_at_ms
+        stream._usage_checked_at = checked_at
+
+        assert stream.route_reprobe_due(now_ms=1_000_000, monotonic_s=100.0) is expected
+    finally:
+        await stream.close()
+
+
+@pytest.mark.asyncio
 async def test_quota_pinned_honors_ttl_and_cooldown_when_usage_aware_disabled(tmp_path) -> None:
     """With ``usageAwareFallback: false``, ``quota_pinned`` must NOT bypass
     ``USAGE_CHECK_TTL_S`` or ``primary_retry_at_ms`` (e.g. a 1h 429 Retry-After)."""

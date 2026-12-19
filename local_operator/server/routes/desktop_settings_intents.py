@@ -108,9 +108,16 @@ async def _admit_peer_session(applier: SettingsApplier, session_id: str, kind: s
     target is a path on the OWNER's disk while ``_validate_cwd`` resolves it on
     this one, and moving a peer's conversation is the mobility verbs' job.
     """
+    from local_operator.server.routes.desktop_sessions import peer_session_ambiguity
     from local_operator.server.utils import desktop_mesh
+    from local_operator.session.remote_open import PeerSessionAmbiguous
 
-    owner = await asyncio.to_thread(desktop_mesh.remote_owner, applier.store.config_dir, session_id)
+    try:
+        owner = await asyncio.to_thread(
+            desktop_mesh.remote_owner, applier.store.config_dir, session_id
+        )
+    except PeerSessionAmbiguous as error:
+        raise peer_session_ambiguity(error) from None
     if owner is None:
         raise _unknown_session()
     if kind == "cwd":

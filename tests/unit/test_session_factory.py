@@ -2539,12 +2539,15 @@ def test_marking_a_session_never_takes_the_run_down(tmp_path: Path, monkeypatch)
     take down a delegated task for a directory a retention sweep just removed
     or a volume that went read-only.
     """
+    from local_operator import atomic_files
+
     target = tmp_path / "sessions" / "child"
 
     def denied(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
         raise PermissionError("read-only volume")
 
     monkeypatch.setattr(Path, "write_text", denied)
+    monkeypatch.setattr(atomic_files.os, "open", denied)
     resume_mod.mark_session_origin(target, resume_mod.ORIGIN_SUBAGENT)
     monkeypatch.undo()
     assert resume_mod.is_user_session(target)
@@ -8075,6 +8078,100 @@ async def test_the_runtime_child_of_a_run_boots_declared(
         assert session._goal_state.run_brief == AGENTS_CONFIG_PREAMBLE
     finally:
         await handle._session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_create_session_applies_only_the_computer_copilot_preamble(
+    run_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.agents import AgentRegistry
+    from local_operator.analytics.recorder import reset_recorder_for_test
+    from local_operator.analytics.store import AnalyticsStore
+    from local_operator.computer_use.session import ComputerSession
+    from local_operator.config import ConfigManager
+    from local_operator.server.utils.desktop_sessions import write_desktop_marker
+    from local_operator.session_factory import COMPUTER_COPILOT_PREAMBLE
+
+    ordinary_id = "abcdef123456"
+    computer_id = "fedcba654321"
+    ordinary_dir = run_root / "sessions" / ordinary_id
+    computer_dir = run_root / "sessions" / computer_id
+    ordinary_dir.mkdir(parents=True)
+    computer_dir.mkdir(parents=True)
+    write_desktop_marker(ordinary_dir, run_root)
+    write_desktop_marker(computer_dir, run_root, shape="computer")
+    monkeypatch.setenv("LOP_RUNTIME_ADOPT_SESSION", "1")
+
+    reset_recorder_for_test(AnalyticsStore(run_root / "analytics.db"))
+    ordinary: Any = None
+    computer: Any = None
+    try:
+        ordinary = await create_session(
+            _args(hosting="test", model="test", yolo=True, resume=ordinary_id),
+            ConfigManager(run_root),
+            AgentRegistry(run_root),
+        )
+        computer = await create_session(
+            _args(hosting="test", model="test", yolo=True, resume=computer_id),
+            ConfigManager(run_root),
+            AgentRegistry(run_root),
+        )
+        assert isinstance(ordinary, Session) and not isinstance(ordinary, ComputerSession)
+        assert isinstance(computer, ComputerSession)
+        assert ordinary._goal_state.run_brief == ""
+        assert computer._goal_state.run_brief.startswith(COMPUTER_COPILOT_PREAMBLE)
+        assert "computer_hud" in computer._goal_state.run_brief
+        assert computer._goal_state.run_brief_tag == "computer-copilot"
+        ordinary_names = [tool.name for tool in ordinary._tools]
+        computer_names = [tool.name for tool in computer._tools]
+        assert "computer_hud" not in ordinary_names
+        assert "computer_hud" in computer_names
+        assert [name for name in computer_names if name != "computer_hud"] == ordinary_names
+        assert computer.model.model_dump() == ordinary.model.model_dump()
+        for fragment in (
+            "Answer simple questions directly.",
+            "immediately call computer(op='worker_start')",
+            "Use AX observations first",
+            "System 1 grounding only when AX is missing, ambiguous, or visual-only",
+            "ambiguous or multi-step work normally in this session",
+            "concise public progress and final text",
+            "send(target='...', message='...')",
+            "Never expose private reasoning, raw trajectories, or private tool arguments",
+        ):
+            assert fragment in COMPUTER_COPILOT_PREAMBLE
+    finally:
+        if computer is not None:
+            await computer.dispose()
+        if ordinary is not None:
+            await ordinary.dispose()
+        reset_recorder_for_test()
+
+
+def test_computer_preamble_rides_the_volatile_tail_with_its_own_section() -> None:
+    from local_operator.prompts_api import (
+        STATE_SECTION_HEADINGS,
+        assemble_system_block_sections,
+        build_system_blocks,
+        split_tail_sections,
+    )
+
+    blocks = build_system_blocks(
+        [],
+        "",
+        "env",
+        "2026-12-18",
+        run_brief="Computer copilot brief.",
+        run_brief_tag="computer-copilot",
+    )
+    tail = blocks[3]
+    assert "<computer-copilot>\nComputer copilot brief.\n</computer-copilot>" in tail
+    assert "<configuration-run>" not in tail
+    sections = split_tail_sections(tail)
+    assert sections["computer_run"] == (
+        "<computer-copilot>\nComputer copilot brief.\n</computer-copilot>"
+    )
+    assert STATE_SECTION_HEADINGS["computer_run"] == "Computer copilot"
+    assert assemble_system_block_sections(3, sections) == tail
 
 
 def _result_text(result: Any) -> str:

@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 import secrets
+import threading
 import time
 import zipfile
 from typing import Any
@@ -376,6 +377,9 @@ async def test_auto_sync_delivers_new_skills_and_agents_on_fast_pass(
     (root / "config.yml").write_text("version: 0.0.0\nvalues: {hub: {org: {auto_enrol: false}}}\n")
     loop = asyncio.get_running_loop()
     completed: asyncio.Queue[None] = asyncio.Queue()
+    published: dict[str, asyncio.Queue[None]] = {
+        hub_id: asyncio.Queue() for hub_id in (SKILL_ONE, ROLE_ONE, SKILL_TWO)
+    }
     run = enrol.sync_new_teams
 
     def observed(config_dir):
@@ -383,8 +387,60 @@ async def test_auto_sync_delivers_new_skills_and_agents_on_fast_pass(
             return run(config_dir)
         finally:
             loop.call_soon_threadsafe(completed.put_nowait, None)
+            if threading.current_thread().name == "hub-org-enrol-daemon-start":
+                boot_sync_finished.set()
 
     monkeypatch.setattr(enrol, "sync_new_teams", observed)
+
+    # Force the daemon-start pass to hold the eligibility lock while the enabled
+    # wake loses it. Events make assertion-before-delivery deterministic.
+    boot_release = threading.Event()
+    boot_sync_finished = threading.Event()
+    delivery_started = threading.Event()
+    release_delivery = threading.Event()
+    pause_delivery = threading.Event()
+    race_armed = False
+    real_boundary = enrol.run_boundary
+    real_enrol_kind = enrol._enrol_kind
+    real_set_selection = TeamSubscription.set_selection
+
+    def controlled_boundary(config_dir, boundary, **kwargs):
+        if boundary == "daemon-start" and not boot_release.wait(5):
+            raise RuntimeError("timed out waiting to start the daemon boundary")
+        return real_boundary(config_dir, boundary, **kwargs)
+
+    def controlled_enrol_kind(config_dir, ref, client, kind, summary, choices):
+        def seen() -> set[str]:
+            record = el.read_record(config_dir) or {}
+            return set(((record.get("seen") or {}).get(ref.tenant_id) or {}).get(kind) or ())
+
+        before = seen()
+        if pause_delivery.is_set() and kind == "skill":
+            pause_delivery.clear()
+            delivery_started.set()
+            if not release_delivery.wait(5):
+                raise RuntimeError("timed out waiting to release skill delivery")
+        result = real_enrol_kind(config_dir, ref, client, kind, summary, choices)
+        # _enrol_kind returns only after its atomic seen-record publication. Wait
+        # on that delivery, not on an unrelated single-flight loser returning.
+        for hub_id in seen() - before:
+            if hub_id in published:
+                loop.call_soon_threadsafe(published[hub_id].put_nowait, None)
+        return result
+
+    def controlled_set_selection(self, *args, **kwargs):
+        nonlocal race_armed
+        result = real_set_selection(self, *args, **kwargs)
+        if race_armed:
+            race_armed = False
+            boot_release.set()
+            if not delivery_started.wait(5):
+                raise RuntimeError("timed out waiting for the daemon delivery")
+        return result
+
+    monkeypatch.setattr(enrol, "run_boundary", controlled_boundary)
+    monkeypatch.setattr(enrol, "_enrol_kind", controlled_enrol_kind)
+    monkeypatch.setattr(TeamSubscription, "set_selection", controlled_set_selection)
     async with serve(stub.app) as upstream:
         hub = upstream + "/v1"
         monkeypatch.setenv("RADIENT_API_BASE_URL", hub)
@@ -403,7 +459,7 @@ async def test_auto_sync_delivers_new_skills_and_agents_on_fast_pass(
             selected = {"skill": True, "agent": False, "team": False, "subscribe": False}
             snapshot = dict.fromkeys(selected, False)
 
-            async def save(*, wake: bool):
+            async def save(*, wake: bool, delivery: str | None = None):
                 nonlocal snapshot
                 while not completed.empty():
                     completed.get_nowait()
@@ -420,15 +476,30 @@ async def test_auto_sync_delivers_new_skills_and_agents_on_fast_pass(
                 assert snapshot == selected
                 if wake:
                     await asyncio.wait_for(completed.get(), 5)
+                    if delivery == SKILL_ONE:
+                        assert await asyncio.to_thread(delivery_started.wait, 5)
+                        assert not (root / "skills" / "release-guide" / "SKILL.md").is_file()
+                        release_delivery.set()
+                    if delivery is not None:
+                        await asyncio.wait_for(published[delivery].get(), 5)
+                    if delivery == SKILL_ONE:
+                        # Let the holder finish before the next enabled wake.
+                        assert await asyncio.to_thread(boot_sync_finished.wait, 5)
 
-            await save(wake=True)
-            skill = root / "skills" / "release-guide" / "SKILL.md"
-            assert skill.is_file(), stub.calls
+            pause_delivery.set()
+            race_armed = True
+            try:
+                await save(wake=True, delivery=SKILL_ONE)
+                skill = root / "skills" / "release-guide" / "SKILL.md"
+                assert skill.is_file(), stub.calls
+            finally:
+                boot_release.set()
+                release_delivery.set()
             assert skill.read_text().endswith("Check the synthetic release.\n")
             assert stub.calls.count(f"skills/{SKILL_ONE}") == 1
             assert LIST not in stub.calls and f"tenants/{T1}/agents" not in stub.calls
             selected["agent"] = True
-            await save(wake=True)
+            await save(wake=True, delivery=ROLE_ONE)
             assert any(
                 a.name == "release-pilot" for a in AgentRegistry(root).list_agents()
             ), stub.calls

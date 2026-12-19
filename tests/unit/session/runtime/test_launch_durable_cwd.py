@@ -20,12 +20,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 from pathlib import Path
 from typing import Any, Iterator
 
 import pytest
 
 from local_operator.session import cwd_move
+from local_operator.session.creation import write_session_cwd
 from local_operator.session.runtime import launch
 from local_operator.session.runtime.launch import (
     RuntimeStartupError,
@@ -56,6 +58,14 @@ def _record_cwd(config: Path, cwd: Path, session_id: str = OWN) -> None:
     (directory / "desktop.json").write_text(
         json.dumps({"version": 1, "cwd": str(cwd)}), encoding="utf-8"
     )
+
+
+def _record_runtime_cwd(config: Path, cwd: str, at: float = 200) -> None:
+    assert write_session_cwd(config / "sessions" / OWN, cwd, source="runtime", at=at)
+
+
+def _marker_time(config: Path, at: float) -> None:
+    os.utime(config / "sessions" / OWN / "desktop.json", (at, at))
 
 
 @contextlib.contextmanager
@@ -108,6 +118,55 @@ def test_the_marker_is_the_sessions_own_directory(tmp_path: Path) -> None:
     assert _durable_cwd_for_restart(config, OWN) == str(own)
 
 
+def test_newer_runtime_cwd_wins_on_restart(tmp_path: Path) -> None:
+    config, own, other = _tree(tmp_path)
+    _record_cwd(config, own)
+    _marker_time(config, 100)
+    _record_runtime_cwd(config, str(other))
+    assert _durable_cwd_for_restart(config, OWN) == str(other)
+
+
+def test_newer_runtime_cwd_reaches_spawn(tmp_path: Path) -> None:
+    config, own, other = _tree(tmp_path)
+    _record_cwd(config, own)
+    _marker_time(config, 100)
+    _record_runtime_cwd(config, str(other))
+    with _captured_spawn() as seen:
+        _spawn_runtime(OWN, "", defer_materialise=False, config_dir=config)
+    assert seen == [str(other)]
+
+
+def test_runtime_cwd_without_desktop_marker(tmp_path: Path) -> None:
+    config, own, _other = _tree(tmp_path)
+    _record_runtime_cwd(config, str(own))
+    assert _durable_cwd_for_restart(config, OWN) == str(own)
+
+
+def test_newer_desktop_cwd_wins(tmp_path: Path) -> None:
+    config, own, other = _tree(tmp_path)
+    _record_runtime_cwd(config, str(own), at=100)
+    _record_cwd(config, other)
+    _marker_time(config, 200)
+    assert _durable_cwd_for_restart(config, OWN) == str(other)
+
+
+def test_equal_timestamps_choose_runtime_cwd(tmp_path: Path) -> None:
+    config, own, other = _tree(tmp_path)
+    _record_cwd(config, own)
+    _marker_time(config, 200)
+    _record_runtime_cwd(config, str(other))
+    assert _durable_cwd_for_restart(config, OWN) == str(other)
+
+
+@pytest.mark.parametrize("bad", ["dead", "relative", ""])
+def test_unusable_runtime_cwd_falls_back_to_desktop(tmp_path: Path, bad: str) -> None:
+    config, own, _other = _tree(tmp_path)
+    _record_cwd(config, own)
+    _marker_time(config, 100)
+    _record_runtime_cwd(config, str(tmp_path / "dead") if bad == "dead" else bad)
+    assert _durable_cwd_for_restart(config, OWN) == str(own)
+
+
 def test_a_session_with_no_record_has_no_opinion(tmp_path: Path) -> None:
     """A SUBAGENT-shaped session (no marker, no ledger, no wake index) keeps HOME."""
     config, _own, _other = _tree(tmp_path)
@@ -123,6 +182,7 @@ def test_the_wake_index_is_the_second_source(tmp_path: Path) -> None:
     row = WakeSchedule(id="w1", message="tick", next_due_at=4_000_000_000_000)
     written = write_entry(config, OWN, cwd=str(own), schedules=[row])
     assert written is not None
+    _record_runtime_cwd(config, str(tmp_path / "missing"))
     assert _durable_cwd_for_restart(config, OWN) == str(own)
 
 
@@ -175,6 +235,7 @@ def test_a_recorded_move_outranks_the_record(tmp_path: Path) -> None:
     """The move destination is the session's address; the marker is older news."""
     config, own, other = _tree(tmp_path)
     _record_cwd(config, own)
+    _record_runtime_cwd(config, str(own))
     intent = cwd_move.enqueue_self_move(
         config, OWN, requested_cwd=str(other), effective_cwd=str(own), owner_pid=1
     )

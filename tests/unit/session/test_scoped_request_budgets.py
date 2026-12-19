@@ -204,7 +204,8 @@ def test_delegation_guidance_system_md_and_task_tool_description() -> None:
     assert "keep sequential or single-target work in warm context" in rendered
     assert "2+ independent concurrent workstreams" in rendered
     assert "per team policy" in rendered
-    assert "one owner per mutable state" in rendered
+    assert "one writer per mutable workspace/file at a time" in rendered
+    assert "one owner per mutable state" not in rendered
     assert "batch calls" not in rendered
 
     desc = _task_tool_description(model_choice=True)

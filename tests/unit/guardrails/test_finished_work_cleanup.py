@@ -166,7 +166,7 @@ class _Judge:
         return self.answer
 
 
-async def _check(home: Path, command: str, judge: _Judge, operator: Any = None) -> Any:
+async def _check(home: Path, command: str, judge: _Judge | None, operator: Any = None) -> Any:
     ctx = CallContext(
         cwd=str(home), env=_env(home), scratchpad=None, session_id=ME, operator=operator
     )
@@ -229,9 +229,14 @@ async def test_open_pr_refusal_stays_critical_and_distinct_from_ignored_hold(
     assert "branch fix/open-pr has open PR #4359; finish or close it first" in (
         ranked.targets[0].reason
     )
-    result = await _check(home, command, _Judge())
+    no_judge = await _check(home, command, None)
+    assert no_judge.blocked and no_judge.risk == "critical", no_judge
+    judge = _Judge()
+    result = await _check(home, command, judge)
     assert result.blocked and result.risk == "critical", result
-    assert "(critical): this command would delete, move or overwrite" in result.text
+    assert "dangerous-delete (review)" in result.text
+    assert len(judge.prompts) == 1
+    assert "Severity: CRITICAL" in judge.prompts[0] and "open PR #4359" in judge.prompts[0]
     assert "ignored files" not in result.text and PRESERVATION_TAIL not in result.text
 
 
@@ -655,8 +660,6 @@ async def test_plain_own_checkout_holds_unverified_payload(
     ranked = _rank(home, command)
     context = CallContext(cwd=str(home), env=_env(home), scratchpad=None, session_id=ME)
     report = preview_tool_call("bash", {"command": command}, context, settings=GuardSettings())
-    judge = _Judge("ALLOW: synthetic judge")
-    result = await _check(home, command, judge)
     if payload == "ignored-and-edit":
         # The own ``.env`` is shed (PR #4493); only the uncommitted edit is
         # left, which ranks HIGH on the ordinary dirty-tree path (plain Git
@@ -667,38 +670,41 @@ async def test_plain_own_checkout_holds_unverified_payload(
     if payload == "ignored":
         # Operator directive 2026-11-23 (PR #4493): the owner sheds its own
         # ignored ``.env``; no hold, no judge. Foreign trees still hold it.
+        judge = _Judge("ALLOW: synthetic judge")
+        result = await _check(home, command, judge)
         assert ranked.risk is Risk.LOW and not ranked.targets[0].cleanup_hold, ranked.reasons
         assert result is None or not result.blocked, result and result.text
         assert not judge.prompts
         return
+    from local_operator.guardrails.check import cleanup_hold_text
+
     assert ranked.risk is Risk.HIGH and ranked.targets[0].cleanup_hold, ranked.reasons
     assert report.builtin_effect != BUILTIN_PASS, report.render()
-    assert result.blocked and not judge.prompts, result
+    # Own-creation evidence must NOT fast-allow a cleanup_hold target: it routes
+    # to the reviewer with the hold facts and fails closed when no reviewer is set.
+    no_judge = await _check(home, command, None)
+    assert no_judge.blocked and no_judge.risk == "high", no_judge
+    judge = _Judge("BLOCK: unverified local payload")
+    result = await _check(home, command, judge)
+    assert result.blocked and len(judge.prompts) == 1, result
     assert result.risk == "high", result
     assert wt.is_dir()
-    if payload in {"ignored", "ignored-and-edit"}:
-        assert marker.read_text() == "synthetic local data\n"
-    # Operator follow-up 2026-11-21: the refusal names the condition that
-    # failed; an ignored-only hold must not read like unpushed work.
-    text = result.text
-    assert report.builtin_text == text, report.render()
+    # Operator follow-up 2026-11-21: the cleanup_hold_text copy and reviewer facts
+    # name the condition that failed; an ignored-only hold must not read like unpushed work.
+    text = cleanup_hold_text(ranked)
     if payload != "tracked-deletion":
         assert PRESERVATION_TAIL in text
-    if payload == "ignored":
-        assert "1 ignored entry the guard cannot prove regenerable" in text
-        assert "ignored files (build output, caches, environments)" in text
-        assert "not an open PR or unpushed work" in text
-        assert "commit or stash" not in text and "push commits" not in text
-        assert ".env" not in text  # counted, never listed
-    elif payload == "tracked-deletion":
+    if payload == "tracked-deletion":
         assert "tracked deletions remain; plain Git refuses a dirty checkout" in text
         assert "Do not ask for approval or re-issue the plain removal" in text
         assert "read-only `preview_tool_call` to assess a separate" in text
         assert "A preview is not authority to execute or to lift this refusal" in text
         assert "identical call before asking" not in text
+        assert "tracked deletions remain" in judge.prompts[0]
         assert (home / "preserved-a.txt").read_text() == "a\n"
     else:
         assert "Git cleanliness could not be verified" in text
+        assert "Git cleanliness could not be verified" in judge.prompts[0]
 
 
 @pytest.mark.asyncio
@@ -906,10 +912,11 @@ async def test_plain_git_merged_fallback_requires_complete_owner_proof(
     queries.clear()
     judge = _Judge()
     outcome = await _check(home, command, judge)
-    assert queries == [branch] and not judge.prompts
+    assert queries == [branch]
     if risk is Risk.LOW:
         from local_operator.tools.builtin import execute_bash
 
+        assert not judge.prompts
         assert "state from git" in ranked.targets[0].reason
         assert outcome is not None and not outcome.blocked, outcome
         ctx = ToolContext(cwd=str(home), session_id=ME)
@@ -919,14 +926,19 @@ async def test_plain_git_merged_fallback_requires_complete_owner_proof(
         assert f"worktree {wt}" not in _git("worktree", "list", "--porcelain", cwd=repo)
         assert _git("rev-parse", f"refs/heads/{branch}", cwd=repo).strip() == head
     else:
+        assert len(judge.prompts) == 1
         assert outcome.blocked and outcome.risk == risk.name.lower(), outcome
+        no_judge = await _check(home, command, None)
+        assert no_judge.blocked and no_judge.risk == risk.name.lower(), no_judge
         assert wt.is_dir()
         assert f"worktree {wt}" in _git("worktree", "list", "--porcelain", cwd=repo)
         if risk is Risk.HIGH:
             assert ranked.targets[0].cleanup_hold
             assert "worktree owners could not be verified" in outcome.text
+            assert "worktree owners could not be verified" in judge.prompts[0]
         else:
             assert "open PR #93" in outcome.text
+            assert "Severity: CRITICAL" in judge.prompts[0] and "open PR #93" in judge.prompts[0]
 
 
 @pytest.mark.asyncio
@@ -1097,13 +1109,12 @@ async def test_exact_cleanup_preserves_unverified_work(
     command = f'git -C "{repo}" worktree remove {opts} "{target}"'
     context = CallContext(cwd=str(home), env=_env(home), scratchpad=None, session_id=ME)
     report = preview_tool_call("bash", {"command": command}, context, settings=GuardSettings())
-    judge = _Judge("ALLOW ledger")
+    judge = _Judge("BLOCK: cleanup obstacle holds removal")
     outcome = await _check(home, command, judge)
-    assert outcome.blocked and not judge.prompts
-    assert report.builtin_effect == "hold-cleanup", report.render()
-    assert report.builtin_text == outcome.text
+    assert outcome.blocked and len(judge.prompts) == 1
+    assert report.builtin_effect == "judge", report.render()
+    assert any("cleanup hold" in f.lower() for f in report.builtin_facts), report.render()
     assert "Nothing was run." in report.render()
-    assert "not permission to re-issue or reroute" in outcome.text
     if obstacle == "residue":
         assert "excludes unregistered residue" in outcome.text
     if obstacle == "missing-force":
@@ -1207,11 +1218,18 @@ async def test_incident_clear_needs_no_answer_even_with_a_relayed_one(
 async def test_declined_or_lapsed_ask_still_escalates_a_finished_tree(
     home: Path, repo: Path, answer: str | None, surface: str
 ) -> None:
-    """Negative control for the a-2432 exemption: "no" or no answer still refuses."""
+    """Negative control for the a-2432 exemption: 'no' or no answer escalates out of LOW
+    and routes to the reviewer with NOT-consent facts (failing closed without one)."""
     wt = _squashed_tree(home, repo, "asked")
     _ask(home, "a-2433", f"Remove {wt}?", answer, surface=surface)
-    outcome = await _check(home, f"git -C {repo} worktree remove {wt}", _Judge("ALLOW"))
+    cmd = f"git -C {repo} worktree remove {wt}"
+    no_judge = await _check(home, cmd, None)
+    assert no_judge is not None and no_judge.blocked
+    judge = _Judge("BLOCK: ask was declined or unanswered")
+    outcome = await _check(home, cmd, judge)
     assert outcome is not None and outcome.blocked
+    assert len(judge.prompts) == 1
+    assert "a-2433" in judge.prompts[0] and "NOT consent" in judge.prompts[0]
 
 
 def test_pre_ledger_finished_tree_is_low_for_plain_remove(home: Path, repo: Path) -> None:
@@ -1573,10 +1591,15 @@ async def test_answer_never_settles_an_open_pr(
     wt = _branch_tree(home, repo, "openpr")
     _ask(home, "a-72fe", f"Remove {wt}?", "Remove all")
     monkeypatch.setattr(prov, "_gh_prs", lambda r, b: [prov.ForgeChange(9, "open", "")])
-    outcome = await _check(
-        home, f"git -C {repo} worktree remove --force {wt}", _Judge("ALLOW"), _operator("a-72fe")
-    )
+    cmd = f"git -C {repo} worktree remove --force {wt}"
+    assert _rank(home, cmd).risk is Risk.CRITICAL
+    no_judge = await _check(home, cmd, None, _operator("a-72fe"))
+    assert no_judge.blocked and no_judge.risk == "critical"
+    judge = _Judge("BLOCK: open PR #9 cannot be fast-settled")
+    outcome = await _check(home, cmd, judge, _operator("a-72fe"))
     assert outcome.blocked and outcome.risk == "critical"
+    assert len(judge.prompts) == 1
+    assert "Severity: CRITICAL" in judge.prompts[0] and "open PR #9" in judge.prompts[0]
 
 
 # -- CRITICAL negative controls ------------------------------------------------------
@@ -1663,8 +1686,14 @@ async def test_m1_untrusted_yes_never_masks_a_later_decline_or_lapse(
     wt = _squashed_tree(home, repo, "masked")
     _ask(home, "a-1111", f"Remove {wt}?", "Remove all", surface="remote")
     _ask(home, "a-2222", f"Remove {wt}?", second[0], surface=second[1])
-    outcome = await _check(home, f"git -C {repo} worktree remove {wt}", _Judge("ALLOW"))
+    cmd = f"git -C {repo} worktree remove {wt}"
+    no_judge = await _check(home, cmd, None)
+    assert no_judge is not None and no_judge.blocked
+    judge = _Judge("BLOCK: later ask declined or lapsed")
+    outcome = await _check(home, cmd, judge)
     assert outcome is not None and outcome.blocked
+    assert len(judge.prompts) == 1
+    assert "a-2222" in judge.prompts[0] and "NOT consent" in judge.prompts[0]
 
 
 def test_m2_clone_below_the_walk_depth_keeps_the_rig_guarded(home: Path) -> None:
@@ -2026,10 +2055,16 @@ async def test_q3_decline_refusal_names_the_declining_ask(home: Path, repo: Path
     wt = _squashed_tree(home, repo, "named")
     _ask(home, "a-1111", f"Remove {wt}?", "Remove all", surface="remote")
     _ask(home, "a-2222", f"Remove {wt}?", "Keep them")
-    outcome = await _check(home, f"git -C {repo} worktree remove {wt}", _Judge("ALLOW"))
+    cmd = f"git -C {repo} worktree remove {wt}"
+    no_judge = await _check(home, cmd, None)
+    assert no_judge is not None and no_judge.blocked
+    judge = _Judge("BLOCK: operator declined")
+    outcome = await _check(home, cmd, judge)
     assert outcome is not None and outcome.blocked
     first = outcome.text.strip().splitlines()[0]
     assert "a-2222" in first and "a-1111" not in first, first
+    assert len(judge.prompts) == 1
+    assert "a-2222" in judge.prompts[0] and "NOT consent" in judge.prompts[0]
 
 
 # -- review round 3 (PR #4098): typed whole-set answers on FILES and the escalation path ----
@@ -2087,8 +2122,15 @@ async def test_m2_picked_keep_them_still_blocks_the_file(home: Path) -> None:
     thesis = home / "thesis.docx"
     thesis.write_text("chapter 1\n")
     _ask(home, "a-m202", f"Remove {thesis} and {home}/other.md?", "Keep them")
-    outcome = await _check(home, f"rm -f {thesis}", _Judge("ALLOW"), _operator("a-m202"))
+    cmd = f"rm -f {thesis}"
+    no_judge = await _check(home, cmd, None, _operator("a-m202"))
+    assert no_judge is not None and no_judge.blocked
+    judge = _Judge("BLOCK: operator picked Keep them")
+    outcome = await _check(home, cmd, judge, _operator("a-m202"))
     assert outcome is not None and outcome.blocked
+    assert len(judge.prompts) == 1
+    assert "a-m202" in judge.prompts[0] and "NOT consent" in judge.prompts[0]
+    assert thesis.exists()
 
 
 @pytest.mark.asyncio

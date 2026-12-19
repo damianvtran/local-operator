@@ -203,7 +203,7 @@ async def test_radient_suggestion_retries_preserve_route_and_actual_spend(
         answer = await subject.decide(state=json.dumps(state), question=questions[0])
         assert answer and answer.value == "orchard" and len(seen) == 4
         assert ROUTE not in seen[-1].headers
-        assert json.loads(seen[-1].content)["model"] == "jev-1.13"
+        assert json.loads(seen[-1].content)["model"] == "jev-1.16.0"
     finally:
         await subject.aclose()
 
@@ -211,14 +211,14 @@ async def test_radient_suggestion_retries_preserve_route_and_actual_spend(
 @pytest.mark.parametrize(
     "settings,hint,model",
     [
-        ({"vendor": "radient"}, HINT, "jev-1.13"),
+        ({"vendor": "radient"}, HINT, "jev-1.16.0"),
         ({"model": "jev-1.13"}, HINT, "jev-1.13"),
         ({"model": "custom"}, HINT, "custom"),
-        ({"maxStateChars": 32}, HINT, "jev-1.13"),  # ladder dropped the roster
+        ({"maxStateChars": 32}, HINT, "jev-1.16.0"),  # ladder dropped the roster
         (
             {},
             RecommendationRequest("find apple", None, [candidate(" ", description="")]),
-            "jev-1.13",
+            "jev-1.16.0",
         ),
         ({"auto": False}, HINT, None),
     ],
@@ -271,10 +271,10 @@ async def test_only_radient_gets_the_route_when_a_suggestion_falls_through(manag
             (RADIENT, "resource-suggestions-v1", None),
             (VERTEX, None, MODEL),
             (STUDIO, None, MODEL),
-            (TYPESAFE, None, "jev-1.13.0"),
-            ("openrouter.ai", None, "typesafe/jev-1.13"),
+            (TYPESAFE, None, "jev-1.16.0"),
+            ("openrouter.ai", None, "typesafe/jev-1.16"),
         ]
-        assert seen[-1][2] == {**seen[0][2], "model": "typesafe/jev-1.13"}
+        assert seen[-1][2] == {**seen[0][2], "model": "typesafe/jev-1.16"}
     finally:
         await subject.aclose()
 

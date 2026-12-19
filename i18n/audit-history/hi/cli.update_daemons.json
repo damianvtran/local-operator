@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "cli.update_daemons",
-  "history_sha256": "9f23dda3d655a157e54c02e5bf399baa53bd0e9e5cbe3ad4cf648a49811d5e55",
+  "history_sha256": "2229a4c0d610cf15b95438c1e1e03c07091b4b2f690d47a8f8ffec9b7ef6dce0",
   "entries": [
     {
       "locale": "hi",
@@ -29,6 +29,73 @@
       "status": "passed",
       "keys_audited": 3,
       "note": "3/3 keys; placeholders/backticks/indent byte-checked; 'सेवा'/'बिल्ड' match glossary and cli.daemon_build; आप imperative 'चलाएँ'; no danda (terse CLI)."
+    },
+    {
+      "locale": "hi",
+      "namespace": "cli.update_daemons",
+      "source_sha256": "cca6124b02c365e63df15644a46121d8a9c8b0435df929a4411f9bf7390bdca7",
+      "target_sha256": "3d46118f9be984f9a7d78d1e363b354e15f55df250aeb90f6a771130b36728db",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5470 translator-only pass; independent of the English author)",
+        "session": "e7c964fcddd4",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt, PR #5470 (fix/pipx-migrate-uv-tool) at English head 79693edc7d. New keys translated: cli.update_daemons.migrate_needs_uv, cli.update_daemons.migrate_next_update, cli.update_daemons.migrate_next_services, cli.update_daemons.inplace_daemons_advice; the other 3 keys in the namespace are unchanged from the last passed row. Independent audit NOT completed: hi must not be treated as carrying an audited cli.update_daemons until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and i18n/style-guides/hi.md. Placeholders ({kind}/{installer}), backticked commands, PATH, uv, lop preserved byte-for-byte. The status label 'install:' in install_inplace_no_pointer is kept verbatim because the neighbouring `install: …` status lines are hardcoded English. No rendered, pseudo, RTL-visual or native-speaker audit claimed."
+    },
+    {
+      "locale": "hi",
+      "namespace": "cli.update_daemons",
+      "source_sha256": "7c41bcc744ace06420d6765a3b07230898e00c7381882ad550f14866e9605a0a",
+      "target_sha256": "a5b1e7086480b8ab1dccff79967d3f49c7b90da33f9a7e0e08c83c5d0735b27e",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5470 translator-only pass; independent of the English author)",
+        "session": "e7c964fcddd4",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Supersedes the translator-only row appended immediately before it in this same uncommitted pass: that row's source_sha256 cca6124b02c3… and target_sha256 3d46118f9be9… were hashed by mistake from the installed pipx runtime's catalogues, not this checkout, so it is stale from birth and carries no translation claim. Translator-only receipt, PR #5470 (fix/pipx-migrate-uv-tool) at English head 79693edc7d. New keys translated: cli.update_daemons.migrate_needs_uv, cli.update_daemons.migrate_next_update, cli.update_daemons.migrate_next_services, cli.update_daemons.inplace_daemons_advice; the other 3 keys in the namespace are unchanged from the last passed row. Independent audit NOT completed: hi must not be treated as carrying an audited cli.update_daemons until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and i18n/style-guides/hi.md. Placeholders ({kind}/{installer}), backticked commands, PATH, uv, lop preserved byte-for-byte. The status label 'install:' in install_inplace_no_pointer is kept verbatim because the neighbouring `install: …` status lines are hardcoded English. No rendered, pseudo, RTL-visual or native-speaker audit claimed."
+    },
+    {
+      "locale": "hi",
+      "namespace": "cli.update_daemons",
+      "source_sha256": "7c41bcc744ace06420d6765a3b07230898e00c7381882ad550f14866e9605a0a",
+      "context_sha256": "e78e6f4d682477e7ac134c53d90d1b150e4b7749c695b292ed3a4aff6c615bcf",
+      "target_sha256": "a5b1e7086480b8ab1dccff79967d3f49c7b90da33f9a7e0e08c83c5d0735b27e",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5470 translator-only pass; independent of the English author)",
+        "session": "e7c964fcddd4",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team, independent consolidated pass; did not author the translator bytes)",
+        "session": "ba37f81ef5e0",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-18",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "keys_audited": 4,
+      "note": "Independent consolidated i18n-auditor pass, PR #5470 (fix/pipx-migrate-uv-tool) at head bac2145b26 for the translator bytes; en source_sha256 7c41bcc744ac…, context e78e6f4d6824…. Scope: 4 new keys (migrate_needs_uv, migrate_next_update, migrate_next_services, inplace_daemons_advice); the other 3 keys are unchanged since the last passed row. Read each value against i18n/glossary.md, i18n/style-guides/hi.md, the en context sidecar, the call sites in update.py/services.py and neighbouring catalogue keys. Mechanical, by script over all 7 new keys: placeholders ({kind}, {installer}) and every backticked span byte-identical to en; PATH, uv, lop, serve verbatim; no bidi control characters; final full stop matches en (or the locale's own stop). Keys outside the new ones are byte-identical to origin/main, and the last passed row on base was at the base en hash. Rulings on translator notes: (1) both translator rows are superseded by this row; the first row's source hash is the pre-PR origin/main en hash, not this checkout's, the second's source matches the current en bytes; this row binds to the current en and target bytes. (3) Capitalising the sentence after a full stop where English is lowercase is accepted: i18n/style-guides/en.md says the lowercase lean is adapted, not copied, in locales that capitalise sentences; each value still opens lowercase as the context sidecar asks. (5) 'onto it' rendered as 'this generation' is accepted: in update.py the line prints right after 'copied … into <generation>' and 'pointer … -> <generation>', so 'it' is that generation. आप imperative (चलाएँ, करें); danda । only, nukta kept; जेनरेशन लेआउट / बिल्ड / निष्क्रिय सत्र match cli.install_help and wire.settings. 'सुपरवाइज़्ड डेमन' matches the exact phrase 'the supervised daemons' in the already-audited cli.services_help.services and cli.update_help.no_services, not the status-label word निगरानी में (glossary §2). Accepted for phrase consistency; noted, not blocking. The translator (session e7c964fcddd4) and the auditor (this session) are separate agent sessions on the same model id; no fallback observed. No rendered, pseudo-loc, RTL-visual or native-speaker check is claimed."
     }
   ]
 }

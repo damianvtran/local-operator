@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ru",
   "namespace": "wire.voice_lock",
-  "history_sha256": "31786d2afce5b0a50987bf0fce6b734ec601517b1a6d48b9c718f3a5ed4b4044",
+  "history_sha256": "25c8e63fc0a06718e78b2e92b249b6d9f6335bf9fa7455b9a385436e525cf5be",
   "entries": [
     {
       "locale": "ru",
@@ -29,6 +29,32 @@
       },
       "status": "passed",
       "note": "R1 audit passed (PR #5347 #7761568405, 36c4d2f95d): 26/26 keys, вы register, «ёлочки» quotes, maxCells<=27, NFC, check.py clean. Target ru/wire.voice_lock.json sha256 477b047948e1e0bb4f2663c71b522b57579ccf3395c02bf6b9017beb1074effc."
+    },
+    {
+      "locale": "ru",
+      "namespace": "wire.voice_lock",
+      "source_sha256": "780dc0fbbea5f66f327f7460cd17c92d74c2e93f0e33452a19bd2169d2bfcb3a",
+      "target_sha256": "2329efd6aba73908099dc795cb4e8552dc8505d2dd95fcd89cce7f8b5ae662fc",
+      "translator": {
+        "agent": "coder (job bd03d12ca283)",
+        "model": "google-vertex/gemini-4-neon",
+        "fallback": "none",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": "copy-reviewer (independent read-only audit, job 0e760601a887)",
+        "session": "0e760601a887",
+        "model": "google-vertex/gemini-4-neon",
+        "fallback": "none",
+        "date": "2026-12-18",
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 1
+      },
+      "status": "passed",
+      "note": "R1 audit passed (copy-reviewer job 0e760601a887): 26/26 keys, вы register, ёлочки/dashes, NFC, check.py --catalogues-only clean; 1 deferred nit. Target ru/wire.voice_lock.json sha256 2329efd6aba73908099dc795cb4e8552dc8505d2dd95fcd89cce7f8b5ae662fc."
     }
   ]
 }

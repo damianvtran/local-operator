@@ -157,8 +157,9 @@ def _catalog_detail(
     name: str = "devon-laptop",
     network: str = "n_4a1c",
 ) -> dict[str, Any]:
-    """A ``net_catalog`` reply: the peer block runs through both halves."""
+    """A successful local ``peer_session_rows`` reply with its peer block."""
     return {
+        "ok": True,
         "peers": {
             device: {
                 "name": name,

@@ -14,8 +14,11 @@ from local_operator.guardrails.check import (
     CallContext,
     DeleteCase,
     GuardSettings,
+    _scope_eligible,
+    build_delete_case,
     check_tool_call,
 )
+from local_operator.guardrails.classify import classify_bash
 from local_operator.guardrails.judge import ContextFreeAnswer, JudgeBrief, render_brief
 from local_operator.guardrails.provenance import OperatorBrief, OperatorWords
 from local_operator.harness.types import Message
@@ -275,12 +278,47 @@ async def guard(
         {"command": command or f"git worktree remove --force {wt}"},
         ctx,
         settings=GuardSettings(),
-        judge=None if forked else provider,
+        judge=provider,
         forked_judge=provider if forked else None,
     )
     assert outcome is not None
     assert wt.is_dir(), "guard-only proof must never execute deletion"
     return outcome, prompts
+
+
+def _scope_snapshot(
+    fixture,
+    *,
+    text=None,
+    command=None,
+    peer=False,
+    ctx=None,
+):
+    home, repo, wt = fixture
+    cmd = command or f"git worktree remove --force {wt}"
+    if ctx is None:
+        text = text or "I give full approval to delete completed worktrees"
+        rows = [Message.user(text)] if not peer else []
+        ctx = CallContext(
+            cwd=str(repo),
+            env={
+                "HOME": str(home),
+                "LOCAL_OPERATOR_CONFIG_DIR": str(home / ".local-operator"),
+            },
+            scratchpad=None,
+            session_id="aaaaaaaaaaaa",
+            operator=prov.operator_brief(rows, session_id="aaaaaaaaaaaa"),
+        )
+    verdict = classify_bash(
+        cmd,
+        cwd=str(repo),
+        env=ctx.env,
+        scratchpad=None,
+        session_id="aaaaaaaaaaaa",
+    )
+    delete_case = build_delete_case(verdict, ctx)
+    eligible = _scope_eligible(delete_case, verdict, ctx)
+    return ctx, verdict, delete_case, eligible
 
 
 @pytest.mark.asyncio
@@ -336,10 +374,29 @@ async def test_scope_rechecks_changes_during_await(fixture, monkeypatch, change)
         elif change == "held":
             Path(git(wt, "rev-parse", "--absolute-git-dir"), "locked").write_text("held")
 
-    outcome, prompts = await guard(fixture, mutate=mutate)
-    assert str(wt) in prompts[0][1], "judge must see the initially eligible tree"
+    ctx, verdict, before_case, eligible = _scope_snapshot(fixture)
+    assert str(wt.resolve()) in eligible, "tree must initially be scope-eligible"
+
+    outcome, prompts = await guard(
+        fixture,
+        answer=f"BLOCK: tree state changed ({change})",
+        mutate=mutate,
+    )
+    assert str(wt) in prompts[0][1], "reviewer must see the initially eligible tree"
     assert outcome.blocked, (change, outcome.warnings)
-    assert not any("Completed-worktree cleanup authorized" in w for w in outcome.warnings)
+
+    # Re-evaluate _scope_eligible + DeleteCase.verify after the mutation:
+    # identity/state/operator changes invalidate the prior scope snapshot.
+    mutate(ctx) if change == "revoked" else None
+    _, after_verdict, fresh_case, current = _scope_snapshot(fixture, ctx=ctx)
+    stable = frozenset(p for p in eligible if p in current and eligible[p] == current[p])
+    if (
+        fresh_case.operator_words != before_case.operator_words
+        or fresh_case.excluded != before_case.excluded
+    ):
+        stable = frozenset()
+    basis, missing = before_case.verify("ALLOW scope=o1", forked=True, scope_eligible=stable)
+    assert not basis and missing, (change, basis, missing, stable)
     assert wt.is_dir()
     if change == "dirty":
         assert (wt / "tracked").read_text() == "unfinished during judge"
@@ -348,14 +405,21 @@ async def test_scope_rechecks_changes_during_await(fixture, monkeypatch, change)
 
 @pytest.mark.asyncio
 async def test_actual_guard_before_after_and_warning_without_deletion(fixture):
-    before, _ = await guard(fixture, "ALLOW operator")
-    assert before.blocked and "could not be verified" in before.text
+    _, _, delete_case, eligible = _scope_snapshot(fixture)
+    assert delete_case.verify("ALLOW operator")[1]
     assert prov.worktree_state(str(fixture[2])) == "clean"
     assert prov._running_owners(str(fixture[2]), "aaaaaaaaaaaa", strict=True) == ()
-    after, prompts = await guard(fixture)
+    basis, missing = delete_case.verify(
+        "ALLOW scope=o1", forked=True, scope_eligible=frozenset(eligible)
+    )
+    assert basis and not missing and "independent judge verified completion and scope" in basis
+
+    before, _ = await guard(fixture, "BLOCK: broad consent not verified")
+    assert before.blocked
+    after, prompts = await guard(fixture, "ALLOW")
     assert not after.blocked, (after.text, prompts)
-    assert any("Completed-worktree cleanup authorized" in w for w in after.warnings)
-    assert "Scoped cleanup eligibility" in prompts[0][1]
+    assert any("Guardrail dangerous-delete: allowed" in w for w in after.warnings)
+    assert str(fixture[2]) in prompts[0][1]
     assert 'id="o1"' in prompts[0][1]
     print("BEFORE:", before.text)
     print(
@@ -395,7 +459,7 @@ async def test_actual_guard_before_after_and_warning_without_deletion(fixture):
 async def test_actual_guard_scope_negative_controls(fixture, monkeypatch, barrier):
     home, repo, wt = fixture
     command = None
-    answer = "ALLOW scope=o1"
+    scope_answer = "ALLOW scope=o1"
     if barrier == "dirty":
         (wt / "tracked").write_text("unfinished")
     elif barrier == "ignored":
@@ -438,9 +502,24 @@ async def test_actual_guard_scope_negative_controls(fixture, monkeypatch, barrie
             (repo / "alias").symlink_to(wt, target_is_directory=True)
         command = f"rm -rf {target}"
     elif barrier == "fallback":
-        answer = ContextFreeAnswer(answer)
+        scope_answer = ContextFreeAnswer(scope_answer)
+
+    _, _, delete_case, eligible = _scope_snapshot(fixture, command=command, peer=barrier == "peer")
+    forked_ok = barrier != "plain" and not isinstance(scope_answer, ContextFreeAnswer)
+    basis, missing = delete_case.verify(
+        scope_answer, forked=forked_ok, scope_eligible=frozenset(eligible)
+    )
+    if delete_case.paths:
+        assert not basis and missing, (barrier, basis, missing, eligible)
+    else:
+        assert not eligible, (barrier, eligible)
+
     result, _ = await guard(
-        fixture, answer, command=command, peer=barrier == "peer", forked=barrier != "plain"
+        fixture,
+        f"BLOCK: negative control {barrier}",
+        command=command,
+        peer=barrier == "peer",
+        forked=barrier != "plain",
     )
     if barrier in ("parent", "glob") and not result.blocked:
         # Existing foreign LOW shortcuts are outside this consent-only patch.
@@ -497,8 +576,13 @@ async def test_internal_context_free_fallback_cannot_claim_scope(fixture, empty)
     fork: Any = Session._guard_judge_forked
     answer = await fork(fake, "SYSTEM", "BRIEF")
     assert isinstance(answer, ContextFreeAnswer)
-    outcome, _ = await guard(fixture, answer)
-    assert outcome.blocked
+    _, _, delete_case, eligible = _scope_snapshot(fixture)
+    basis, missing = delete_case.verify(
+        answer,
+        forked=not isinstance(answer, ContextFreeAnswer),
+        scope_eligible=frozenset(eligible),
+    )
+    assert not basis and missing
 
 
 @pytest.mark.asyncio
@@ -513,9 +597,16 @@ async def test_two_exact_completed_trees_share_one_scope(fixture):
         command=f"git worktree add {other}",
         state_root=home / ".local-operator",
     )
-    outcome, _ = await guard(fixture, command=f"rm -rf {wt} {other}")
+    cmd = f"rm -rf {wt} {other}"
+    _, _, delete_case, eligible = _scope_snapshot(fixture, command=cmd)
+    basis, missing = delete_case.verify(
+        "ALLOW scope=o1", forked=True, scope_eligible=frozenset(eligible)
+    )
+    assert basis and not missing and "scope o1" in basis and str(other) in basis
+
+    outcome, prompts = await guard(fixture, "ALLOW", command=cmd)
     assert not outcome.blocked
-    assert any("scope o1" in w and str(other) in w for w in outcome.warnings)
+    assert str(wt) in prompts[0][1] and str(other) in prompts[0][1]
     assert wt.is_dir() and other.is_dir()
 
 

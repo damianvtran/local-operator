@@ -8,7 +8,13 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
-from local_operator.session.inline_ui_text import terminal_inline_ui
+from local_operator.session.inline_ui_text import (
+    INLINE_UI_PROVIDER_LOGIN_V1,
+    INLINE_UI_V1,
+    _decode,
+    project_inline_ui,
+    terminal_inline_ui,
+)
 from local_operator.tui.widgets.assistant import AssistantBlock, _markdown, flatten
 from scripts.visual_capture import save_capture, svg_text_runs_by_row
 
@@ -116,11 +122,154 @@ def test_wide_layout_and_percent_keep_exact_data_at_60_columns() -> None:
             "series", mode="percent", labels=["A"], series=[{"label": "No share", "values": [0]}]
         ),
         _widget("series", mode="dual", labels=["A"], series=[{"label": "One axis", "values": [1]}]),
+        _widget("computer_setup", extra="nope"),
+        _widget("computer_setup", suggestedShortcut="not a chord!"),
+        _widget("computer_setup", ctaLabel="   "),
+        _widget("computer_setup", ctaLabel="x" * 65),
     ],
 )
 def test_invalid_fences_are_hidden_with_prose_retained(fence) -> None:
     visible = terminal_inline_ui(f"Before.\n{fence}\nAfter.", streaming=False)
     assert visible == "Before.\n\nAfter."
+
+
+def _provider_payload(
+    kind: object = "mcp_plugin", provider_id: object = "notion"
+) -> dict[str, object]:
+    return {"type": "provider-login", "target": {"kind": kind, "id": provider_id}}
+
+
+def _payload_fence(payload: object) -> str:
+    return "```lop-ui\n" + json.dumps(payload) + "\n```"
+
+
+@pytest.mark.parametrize(
+    ("kind", "guidance"),
+    [
+        ("model_provider", "Open Settings → Models to log in."),
+        ("mcp_plugin", "Open Settings → Integrations to log in."),
+    ],
+)
+def test_provider_login_decoder_has_a_closed_titleless_schema(kind, guidance) -> None:
+    payload = _provider_payload(kind)
+    assert _decode(json.dumps(payload)) == {"payload": payload, "terminal": guidance}
+
+
+def test_provider_login_decoder_accepts_a_64_unit_id() -> None:
+    payload = _provider_payload(provider_id="a" * 61 + "0_-")
+    decoded = _decode(json.dumps(payload))
+    assert decoded is not None
+    assert decoded["payload"] == payload
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        [],
+        {"type": "provider-login"},
+        {**_provider_payload(), "title": "Notion"},
+        {**_provider_payload(), "credentials": {"token": "secret"}},
+        {"type": "provider-login", "target": []},
+        {"type": "provider-login", "target": {"kind": "mcp_plugin"}},
+        {
+            "type": "provider-login",
+            "target": {"kind": "mcp_plugin", "id": "notion", "name": "Notion"},
+        },
+        {
+            "type": "provider-login",
+            "target": {"kind": "mcp_plugin", "id": "notion", "scopes": ["read"]},
+        },
+        _provider_payload("unknown"),
+        _provider_payload(kind=["mcp_plugin"]),
+        _provider_payload(provider_id=""),
+        _provider_payload(provider_id=" notion"),
+        _provider_payload(provider_id="notion "),
+        _provider_payload(provider_id="a" * 65),
+        _provider_payload(provider_id="Notion"),
+        _provider_payload(provider_id="_notion"),
+        _provider_payload(provider_id="https://example.test"),
+        _provider_payload(provider_id=["notion"]),
+    ],
+)
+def test_invalid_provider_login_payloads_are_hidden_without_fallback(payload) -> None:
+    encoded = json.dumps(payload)
+    assert _decode(encoded) is None
+    projected = project_inline_ui(
+        f"Before.\n{_payload_fence(payload)}\nAfter.",
+        streaming=False,
+        source_version=1,
+        capabilities=frozenset({INLINE_UI_V1, INLINE_UI_PROVIDER_LOGIN_V1}),
+    )
+    assert projected == {"text": "Before.\n\nAfter."}
+
+
+@pytest.mark.parametrize(
+    ("kind", "guidance"),
+    [
+        ("model_provider", "Open Settings → Models to log in."),
+        ("mcp_plugin", "Open Settings → Integrations to log in."),
+    ],
+)
+def test_provider_login_projection_always_supplies_generated_guidance(kind, guidance) -> None:
+    payload = _provider_payload(kind)
+    source = _payload_fence(payload)
+    capability_sets = (
+        frozenset(),
+        frozenset({INLINE_UI_V1}),
+        frozenset({INLINE_UI_PROVIDER_LOGIN_V1}),
+        frozenset({INLINE_UI_V1, INLINE_UI_PROVIDER_LOGIN_V1}),
+    )
+    projections = [
+        project_inline_ui(source, streaming=False, source_version=1, capabilities=capabilities)
+        for capabilities in capability_sets
+    ]
+    # No model-written Settings prose is needed, and the model-supplied ID never
+    # becomes trusted fallback copy.
+    assert [projection["text"] for projection in projections] == [guidance + "\n"] * 4
+    assert all("notion" not in projection["text"] for projection in projections)
+    base, old, provider_only, capable = projections
+    assert "inline_ui" not in base
+    assert "inline_ui" not in old
+    # The provider opt-in is insufficient without the base inline-ui capability.
+    assert "inline_ui" not in provider_only
+    assert "inline_ui" in capable
+    assert capable["inline_ui"] == {
+        "version": 1,
+        "widgets": [{"offset": 0, "payload": payload}],
+    }
+
+
+def test_provider_guidance_is_counted_before_a_following_sibling_offset() -> None:
+    lead = "Before 📈\n\n"
+    provider = _provider_payload()
+    sibling = {"type": "bar", "title": "Sibling", "data": [["A", 1]]}
+    source = (
+        f"{lead}{_payload_fence(provider)}\n" f"Between 📈.\n\n{_payload_fence(sibling)}\nAfter."
+    )
+
+    def project(capabilities: frozenset[str]):
+        return project_inline_ui(
+            source, streaming=False, source_version=1, capabilities=capabilities
+        )
+
+    base = project(frozenset())
+    old = project(frozenset({INLINE_UI_V1}))
+    capable = project(frozenset({INLINE_UI_V1, INLINE_UI_PROVIDER_LOGIN_V1}))
+    assert base["text"] == old["text"] == capable["text"]
+    assert "inline_ui" not in base
+
+    def offset(projection, kind: str) -> int:
+        return next(
+            placement["offset"]
+            for placement in projection["inline_ui"]["widgets"]
+            if placement["payload"]["type"] == kind
+        )
+
+    guidance = "Open Settings → Integrations to log in."
+    expected_sibling_offset = len((lead + guidance + "\nBetween 📈.\n\n").encode("utf-16-le")) // 2
+    assert offset(old, "bar") == offset(capable, "bar") == expected_sibling_offset
+    assert offset(capable, "provider-login") == len(lead.encode("utf-16-le")) // 2
 
 
 @pytest.mark.parametrize(
@@ -375,6 +524,67 @@ async def test_busy_composer_queue_keeps_inline_ui_opt_in() -> None:
         assert queued._inline_ui_viewer_capable is True
 
 
+def test_computer_setup_widget_projects_and_renders_terminal_fallback() -> None:
+    from local_operator.session.inline_ui_text import INLINE_UI_V1, project_inline_ui
+
+    source = (
+        "Press Option+Space once enabled.\n\n"
+        + _widget(
+            "computer_setup",
+            title="Enable Local Operator Computer",
+            description="Turn on the global shortcut to summon or dismiss it.",
+            suggestedShortcut="Alt+Space",
+            ctaLabel="Enable",
+        )
+        + "\n"
+    )
+    projected = project_inline_ui(
+        source,
+        streaming=False,
+        source_version=1,
+        capabilities=frozenset({INLINE_UI_V1}),
+    )
+    assert projected["text"] == "Press Option+Space once enabled.\n\n\n"
+    envelope = projected.get("inline_ui")
+    assert envelope is not None
+    widgets = envelope["widgets"]
+    assert len(widgets) == 1
+    assert widgets[0]["payload"] == {
+        "type": "computer_setup",
+        "title": "Enable Local Operator Computer",
+        "description": "Turn on the global shortcut to summon or dismiss it.",
+        "suggestedShortcut": "alt+space",
+        "ctaLabel": "Enable",
+    }
+
+    for bad in (
+        '{"type":"computer_setup","title":"Enable","extra":1}',
+        '{"type":"computer_setup","title":"Enable","suggestedShortcut":"bad chord!"}',
+        '{"type":"computer_setup","title":"Enable","ctaLabel":""}',
+        '{"type":"computer_setup","title":true}',
+        '{"type":"computer_setup","title":"Enable","description":null}',
+        '{"type":"computer_setup","title":"Enable","ctaLabel":"' + ("🌐" * 33) + '"}',
+        '{"type":"computer_setup","title":"' + ("🌐" * 129) + '"}',
+        '{"type":"computer_setup","title":"Enable","suggestedShortcut":"alt+\\u202espace"}',
+    ):
+        bad_proj = project_inline_ui(
+            f"```lop-ui\n{bad}\n```\n",
+            streaming=False,
+            source_version=1,
+            capabilities=frozenset({INLINE_UI_V1}),
+        )
+        assert bad_proj.get("inline_ui") is None
+
+    replies: list[dict[str, object]] = []
+    visible = terminal_inline_ui(source, streaming=False, replies=replies)
+    assert replies == []
+    text = flatten(_markdown(visible), 80).plain
+    assert "Enable Local Operator Computer" in text
+    assert "alt+space" in text
+    assert "Settings → Keyboard shortcuts → Local Operator Computer" in text
+    assert "lop-ui" not in visible
+
+
 @pytest.mark.asyncio
 async def test_authoritative_empty_final_removes_a_widget_only_terminal_row():
     from local_operator.harness.types import (
@@ -402,3 +612,34 @@ async def test_authoritative_empty_final_removes_a_widget_only_terminal_row():
         assert "Requests by shift" in app.query_one(AssistantBlock).text()
         session.emit(MessageEndEvent(message=message))
         await wait_for(lambda: not list(app.query(AssistantBlock)), timeout=10)
+
+
+def test_terminal_inline_ui_overlay_never_duplicates_provider_login_guidance() -> None:
+    """Provider-login guidance is already in projected prose and must not render twice."""
+    from local_operator.session.inline_ui_text import terminal_inline_ui_overlay
+
+    guidance = "Open Settings \u2192 Integrations to log in."
+    lead = "Before.\n\n"
+    middle = f"{guidance}\nBetween.\n\n"
+    basis = f"{lead}{middle}After."
+    provider = {"offset": len(lead), "payload": _provider_payload("mcp_plugin")}
+    bar = {
+        "offset": len(lead + middle),
+        "payload": {"type": "bar", "title": "Sibling", "data": [["A", 1]]},
+    }
+
+    provider_only = {
+        "version": 1,
+        "messages": {"m1": {"version": 1, "text": basis, "widgets": [provider]}},
+    }
+    rendered_only = terminal_inline_ui_overlay(basis, "m1", provider_only)
+    assert rendered_only == basis
+    assert rendered_only.count(guidance) == 1
+
+    mixed = {
+        "version": 1,
+        "messages": {"m1": {"version": 1, "text": basis, "widgets": [provider, bar]}},
+    }
+    rendered_mixed = terminal_inline_ui_overlay(basis, "m1", mixed)
+    assert rendered_mixed.count(guidance) == 1
+    assert "Sibling" in rendered_mixed

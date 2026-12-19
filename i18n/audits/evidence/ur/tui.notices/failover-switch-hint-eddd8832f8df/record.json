@@ -1,0 +1,68 @@
+{
+  "schema": 1,
+  "audit_id": "failover-switch-hint-eddd8832f8df",
+  "audit_kind": "independent failover switch-model CTA notice delta review",
+  "locale": "ur",
+  "namespace": "tui.notices",
+  "status": "passed",
+  "verdict": "pass",
+  "pr": "damianvtran/local-operator#5482",
+  "audited_revision": "c5cd240075315acfc4775d768f52cc771f944449",
+  "base_revision": "e4aa81ab81d0b95996eacc82964571b45ce787e5",
+  "scope": "One added key (tui.notices.provider_switch_hint) audited against i18n/glossary.md and i18n/style-guides/ur.md; 45 existing keys verified byte-identical to base e4aa81ab81d0b95996eacc82964571b45ce787e5 and carried forward without semantic re-audit.",
+  "keys_audited": [
+    "tui.notices.provider_switch_hint"
+  ],
+  "keys_total": 46,
+  "carry_forward": {
+    "unchanged_key_values": 45,
+    "verification": "Compared JSON-decoded base e4aa81ab81d0b95996eacc82964571b45ce787e5 and head c5cd240075315acfc4775d768f52cc771f944449 source, target, and English context directly; exact 1 addition (tui.notices.provider_switch_hint), 0 removals, and 0 edits to the 45 existing entries."
+  },
+  "source_sha256": "d734ca6c3c59cc04b0593b24f78cbf853056e00663834928f83e310f10c451e3",
+  "target_sha256": "5bc087f0c52c6f98a0121ca61e7f523312b49a4bf761fb65a7e69dd83ec055ba",
+  "context_sha256": "3f3bff72246d0816b6a452da74a577d5fed754367f1bcbb41fc3c416d815e061",
+  "input_paths": {
+    "en": "local_operator/i18n/catalogues/en/tui.notices.json",
+    "target": "local_operator/i18n/catalogues/ur/tui.notices.json",
+    "context": "local_operator/i18n/catalogues/en/tui.notices.context.json",
+    "glossary": "i18n/glossary.md",
+    "style": "i18n/style-guides/ur.md"
+  },
+  "translator": {
+    "agent": "i18n-translator (lopdev)",
+    "session": "2e7df305173b",
+    "model": "google-vertex/gemini-4-neon",
+    "fallback": "none observed",
+    "date": "2026-12-18"
+  },
+  "auditor": {
+    "agent": "i18n-auditor (lopdev)",
+    "session": "eddd8832f8df",
+    "model": "google-vertex/gemini-4-neon",
+    "fallback": "none observed",
+    "date": "2026-12-18",
+    "timezone": "UTC",
+    "independent_from_translator": true,
+    "result": "pass",
+    "unresolved_blocker_major": 0,
+    "minor": 0,
+    "nit": 0,
+    "findings": []
+  },
+  "key_results": {
+    "tui.notices.provider_switch_hint": {
+      "result": "pass",
+      "observation": "'/model سے ماڈل بدلیں۔' accurately renders 'Switch models with /model.' using respectful Urdu imperative (بدلیں), invariant loanword ماڈل per ur style guide, Urdu full stop (۔ U+06D4), logical RTL order with /model verbatim and zero manual bidi controls."
+    }
+  },
+  "mechanical_checks": [
+    "Raw English and Urdu catalogue SHA-256 recomputed independently via catalogues.catalogue_sha256 and matched audited Git blobs.",
+    "Key parity verified (46/46 keys); 45 base keys confirmed byte-identical to base e4aa81ab81d0b95996eacc82964571b45ce787e5.",
+    "NFC normalization verified across all 46 entries; zero manual bidi control characters (RLM/LRM/FSI/PDI/ALM/LRE/RLE/PDF/LRO/RLO).",
+    "Runtime ICU parse/render verified via local_operator.i18n.runtime (0 arguments; renders '/model سے ماڈل بدلیں۔'); local_operator.i18n.display.isolated_status_text wraps cleanly in RLI/PDI (U+2067..U+2069)."
+  ],
+  "native_rendering": {
+    "performed": false,
+    "note": "Source, NFC/bidi codepoint, ICU runtime formatter, and display.isolated_status_text checks only; native Nastaliq terminal and browser/Electron visual rendering were not observed."
+  }
+}

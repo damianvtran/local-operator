@@ -29,6 +29,7 @@ from local_operator.tui.sidebar_pins import (
     PINS_FILE,
     PINS_LIMIT,
     SOURCE_BOOTSTRAP,
+    UNPINNED_FILE,
     _write_pins,
     explicitly_unpinned,
     read_pins,
@@ -435,6 +436,106 @@ def test_a_human_unpin_wins_against_a_concurrent_bootstrap_reassert(tmp_path: Pa
         second.join(timeout=15)
         assert sid not in read_pins(tmp_path), "a human unpin was overwritten by the reassert"
         assert sid in explicitly_unpinned(tmp_path)
+
+
+# -- the unpin ledger is not capped -----------------------------------------
+#
+# ``PINS_LIMIT`` bounds the pin LIST, a UX cap. Applied to the intent ledger it
+# turned a full file into silent loss: the write kept the alphabetically-first
+# ids, so an id sorting after the cutoff could never be remembered, and the
+# Librarian's bootstrap re-pinned a row its owner had removed.
+
+_LATE_ID = "f3cce3edac6a"
+
+
+def _seed_ledger(config: Path, ids: list[str]) -> None:
+    """A ledger file holding ``ids`` in the given order, each with a session dir."""
+    for session_id in ids:
+        _session(config, session_id)
+    (config / UNPINNED_FILE).write_text(json.dumps(ids))
+
+
+def _ledger_on_disk(config: Path) -> list[str]:
+    return json.loads((config / UNPINNED_FILE).read_text())
+
+
+def _early_ids(count: int) -> list[str]:
+    """Ids that all sort before ``_LATE_ID``."""
+    return [f"{index:012x}" for index in range(count)]
+
+
+def test_a_full_ledger_still_remembers_a_late_sorting_unpin(tmp_path: Path) -> None:
+    earlier = _early_ids(60)
+    assert len(earlier) > PINS_LIMIT and max(earlier) < _LATE_ID
+    _seed_ledger(tmp_path, earlier)
+    _session(tmp_path, _LATE_ID)
+
+    assert set_pin(tmp_path, _LATE_ID, True) is True
+    assert set_pin(tmp_path, _LATE_ID, False) is False
+
+    assert _LATE_ID in explicitly_unpinned(tmp_path)
+    assert set(earlier) <= explicitly_unpinned(tmp_path), "an earlier marker was dropped"
+    # The boot reassert must now be refused, which is the reported symptom.
+    assert set_pin(tmp_path, _LATE_ID, True, source=SOURCE_BOOTSTRAP) is False
+    assert _LATE_ID not in read_pins(tmp_path)
+
+
+def test_a_full_ledger_still_remembers_a_late_sorting_toggle_unpin(tmp_path: Path) -> None:
+    earlier = _early_ids(60)
+    _seed_ledger(tmp_path, earlier)
+    _session(tmp_path, _LATE_ID)
+
+    assert toggle_pin(tmp_path, _LATE_ID) is True
+    assert toggle_pin(tmp_path, _LATE_ID) is False
+
+    assert _LATE_ID in explicitly_unpinned(tmp_path)
+    assert set(earlier) <= explicitly_unpinned(tmp_path), "an earlier marker was dropped"
+    assert set_pin(tmp_path, _LATE_ID, True, source=SOURCE_BOOTSTRAP) is False
+    assert _LATE_ID not in read_pins(tmp_path)
+
+
+def test_the_ledger_is_written_newest_first_not_alphabetically(tmp_path: Path) -> None:
+    for session_id in ("bbbbbbbbbbbb", "aaaaaaaaaaaa", "cccccccccccc"):
+        _session(tmp_path, session_id)
+        assert set_pin(tmp_path, session_id, False) is False
+
+    on_disk = _ledger_on_disk(tmp_path)
+    assert on_disk == ["cccccccccccc", "aaaaaaaaaaaa", "bbbbbbbbbbbb"]
+    assert on_disk != sorted(on_disk)
+
+    # Clearing one keeps the rest in their order.
+    assert set_pin(tmp_path, "aaaaaaaaaaaa", True) is True
+    assert _ledger_on_disk(tmp_path) == ["cccccccccccc", "bbbbbbbbbbbb"]
+
+
+def test_an_existing_alphabetical_ledger_loses_nothing_on_an_unrelated_write(
+    tmp_path: Path,
+) -> None:
+    """No migration: a ledger already past the old cap is read as-is and kept."""
+    existing = sorted(_early_ids(60))
+    _seed_ledger(tmp_path, existing)
+    _session(tmp_path, _LATE_ID)
+
+    assert toggle_pin(tmp_path, _LATE_ID) is True  # a pin clears nothing here
+    assert toggle_pin(tmp_path, _LATE_ID) is False  # the unrelated write
+
+    on_disk = _ledger_on_disk(tmp_path)
+    assert on_disk == [_LATE_ID, *existing]
+    assert len(on_disk) > PINS_LIMIT
+
+
+def test_the_ledger_is_pruned_against_the_store_not_capped(tmp_path: Path) -> None:
+    """The bound is the session store: a marker for a deleted session drops out."""
+    earlier = _early_ids(60)
+    _seed_ledger(tmp_path, earlier)
+    import shutil
+
+    shutil.rmtree(tmp_path / "sessions" / earlier[0])
+    _session(tmp_path, _LATE_ID)
+
+    assert set_pin(tmp_path, _LATE_ID, False) is False
+
+    assert _ledger_on_disk(tmp_path) == [_LATE_ID, *earlier[1:]]
 
 
 # -- the strict reader the cleanup pass uses --------------------------------

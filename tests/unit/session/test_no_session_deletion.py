@@ -1989,7 +1989,8 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
     (
         "local_operator/session/compression.py::_publish",
         "os.replace",
-        "os.replace(tmp FILE, destination FILE): transcript archive, cache meta, "
+        "os.replace(tmp FILE, destination FILE): transcript archive (new or seekable-upgraded), "
+        "in-place folded transcript.jsonl, cache meta, cache/.fold-checked.json, "
         "compacted subagent-roster.v1.json, .compression-cooldown, sweep state, or "
         "sessions/last-compression.json; a session directory is never a destination.",
     ),
@@ -5635,6 +5636,7 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "local_operator/code_requests/cache.py::_enforce_byte_cap",
         "<path>.unlink",
         "Unlinks only S_ISREG-verified regular cache files under cache/code_requests/<host>/ "
+        "and top-level <sid>.json scan-cache files directly under cache/code_requests/ "
         "when over CACHE_MAX_BYTES; never touches sessions/ or directories.",
     ),
     (
@@ -5664,8 +5666,9 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
     (
         "local_operator/session/open_trace.py::sweep_open_traces",
         "os.unlink",
-        "Removes only an S_ISREG-verified *.jsonl.1 backup FILE directly under "
-        "<config_dir>/open-trace/ older than 7 days; never touches sessions/ or dirs.",
+        "Removes only S_ISREG-verified *.jsonl.1 backup FILEs older than 7 days or "
+        "oversized (> 16 MiB) stale (> 7 days) *.jsonl FILEs directly under "
+        "<config_dir>/open-trace/; never touches sessions/ or dirs.",
     ),
     (
         "local_operator/session/prefix_cache.py::evict_prefix_cache",
@@ -5696,6 +5699,22 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "os.replace",
         "Atomically publishes an O_EXCL 0600 temp FILE onto sessions/.cleanup-log.jsonl, "
         "sessions/.compression-log.jsonl, or run/storage-hygiene.json; never a session dir.",
+    ),
+    (
+        "local_operator/providers/usage_cache.py::UsageCacheStore._quarantine_corrupt_db",
+        "<path>.unlink",
+        "Unlinks the regular FILE usage_cache.db (and its -wal/-shm sidecars) only AFTER "
+        "copying all three to a sibling .corrupt-<ts> name and quick_check proved it damaged "
+        "(the other call removes that tool's own just-made copies); refuses a non-file path, "
+        "never touches sessions/ or any directory.",
+        2,
+    ),
+    (
+        "local_operator/computer_use/session_registry.py::clear_record",
+        "<path>.unlink",
+        "Unlinks only <config>/computer-use/session-registry/<validated-binding>.json, "
+        "outside sessions/; read_record proves the expected empty record, _file rejects "
+        "symlinks/non-regular files, and the post-unlink read proves removal.",
     ),
 )
 

@@ -50,6 +50,15 @@ which is to say, constantly. Usage is per account, not per token.
 Everything here degrades silently: a cache that cannot be read or written
 falls back to the uncached behaviour (fetch live, show live). The cache is an
 accelerator, never a dependency.
+
+The one fault that does NOT stay silent is a corrupt file (``SQLITE_CORRUPT`` /
+``SQLITE_NOTADB``). That is not transient: left alone every later read and write
+fails the same way forever, and the numbers stop moving with no sign why. A
+writable store therefore moves the bad file (and its ``-wal``/``-shm``) aside as
+``usage_cache.db.corrupt-<timestamp>`` — kept, never deleted — rebuilds an empty
+cache on the next open, and logs ONE warning naming the quarantine path. Locked,
+busy, full-disk and I/O errors are never treated as corruption. Read-only stores
+never write, so they only report unavailable.
 """
 
 from __future__ import annotations
@@ -59,6 +68,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import sqlite3
 import time
 import uuid
@@ -147,6 +157,38 @@ CREATE TABLE IF NOT EXISTS usage_fetch_leases (
   expires_at_ms INTEGER NOT NULL
 );
 """
+
+
+#: Ceiling on quarantine-and-rebuild cycles one store performs. A disk that
+#: re-corrupts a fresh file every time would otherwise fill the config dir with
+#: ``.corrupt-*`` copies; past this the store goes back to plain "unavailable".
+USAGE_CACHE_MAX_HEALS = 3
+
+#: Longest a heal waits for a peer that is mid-quarantine before giving up
+#: (the next failing call retries).
+USAGE_CACHE_HEAL_LOCK_WAIT_S = 2.0
+
+#: SQLite primary result codes that mean the FILE is damaged (not busy, locked,
+#: full or an I/O hiccup — those are transient and never trigger a quarantine).
+_SQLITE_CORRUPT = 11
+_SQLITE_NOTADB = 26
+
+
+def is_corruption_error(exc: BaseException) -> bool:
+    """True when ``exc`` says the database FILE is damaged.
+
+    Judged by SQLite's primary result code (``sqlite_errorcode`` masks extended
+    codes down to ``& 0xFF``), with a message fallback for builds that do not
+    populate it. ``sqlite3.OperationalError('database is locked')`` is a
+    ``DatabaseError`` too, so the class alone is not enough.
+    """
+    if not isinstance(exc, sqlite3.DatabaseError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int):
+        return (code & 0xFF) in (_SQLITE_CORRUPT, _SQLITE_NOTADB)
+    text = str(exc).lower()
+    return "malformed" in text or "not a database" in text
 
 
 def default_cache_path() -> Path:
@@ -421,6 +463,13 @@ class UsageCacheStore:
         # SQLite MAY create coordination sidecars, but never DB contents here.
         self._wal_aware = wal_aware
         self._routing_read_unavailable = False
+        #: Quarantine-and-rebuild cycles done by THIS store (bounded, see
+        #: :data:`USAGE_CACHE_MAX_HEALS`).
+        self._heals = 0
+        #: ``(st_dev, st_ino)`` of the file the writable connection opened, so a
+        #: peer's quarantine-and-rebuild (a NEW inode at the same path) is noticed
+        #: instead of this process quietly working in the moved-aside file.
+        self._conn_identity: tuple[int, int] | None = None
 
     # -- connection ----------------------------------------------------------
     def _connect(self) -> sqlite3.Connection | None:
@@ -436,7 +485,10 @@ class UsageCacheStore:
             if self._conn is None:
                 return self._connect_routing_reader()
         if self._conn is not None:
-            return self._conn
+            if self._read_only or not self._file_replaced():
+                return self._conn
+            # A peer healed the file; drop our handle on the old inode and reopen.
+            self._drop_connection()
         if self._read_only:
             # Read-only open: no mkdir, no O_CREAT, no WAL PRAGMA, no schema
             # DDL, no commit, no chmod — a phone GET must not write. An absent
@@ -455,6 +507,7 @@ class UsageCacheStore:
             # supply routing evidence; that explicit opt-in returned above.
             if not self._db_path.exists():
                 return None
+            conn = None
             try:
                 uri = f"file:{self._db_path}?mode=ro&immutable=1"
                 conn = sqlite3.connect(uri, timeout=5.0, uri=True)
@@ -466,35 +519,213 @@ class UsageCacheStore:
                 return conn
             except Exception:  # noqa: BLE001 — read-only miss, never fatal
                 logger.debug("usage cache: read-only open failed %s", self._db_path, exc_info=True)
+                if conn is not None:
+                    conn.close()
                 return None
         try:
-            self._db_path.parent.mkdir(parents=True, exist_ok=True)
-            # Create the file 0600 BEFORE sqlite opens it (same rule as
-            # auth.db): quota rows carry account identity, and the
-            # connect-then-chmod pattern leaves a readable window.
-            if not self._db_path.exists():
-                fd = os.open(self._db_path, os.O_CREAT | os.O_WRONLY, 0o600)
-                os.close(fd)
-            conn = sqlite3.connect(str(self._db_path), timeout=5.0)
+            conn = self._open_writable()
+        except Exception as exc:  # noqa: BLE001 — cache unavailable = cache miss
+            if not self._heal_if_corrupt(exc):
+                logger.debug("usage cache: cannot open %s", self._db_path, exc_info=True)
+                return None
+            # The bad file is aside; one fresh attempt builds an empty cache.
+            try:
+                conn = self._open_writable()
+            except Exception:  # noqa: BLE001 — still unavailable = cache miss
+                logger.debug("usage cache: cannot open %s", self._db_path, exc_info=True)
+                return None
+        self._conn = conn
+        self._conn_identity = self._file_identity()
+        return conn
+
+    def _file_identity(self) -> tuple[int, int] | None:
+        try:
+            st = os.stat(self._db_path)
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino)
+
+    def _file_replaced(self) -> bool:
+        """True when the path no longer names the file this connection opened."""
+        return self._conn_identity is not None and self._file_identity() != self._conn_identity
+
+    def _drop_connection(self) -> None:
+        conn, self._conn = self._conn, None
+        self._conn_identity = None
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                logger.debug("usage cache: close failed", exc_info=True)
+
+    def _open_writable(self) -> sqlite3.Connection:
+        """Create/open the writable database (0600, WAL, schema); raises on failure."""
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        # Create the file 0600 BEFORE sqlite opens it (same rule as
+        # auth.db): quota rows carry account identity, and the
+        # connect-then-chmod pattern leaves a readable window.
+        if not self._db_path.exists():
+            fd = os.open(self._db_path, os.O_CREAT | os.O_WRONLY, 0o600)
+            os.close(fd)
+        conn = sqlite3.connect(str(self._db_path), timeout=5.0)
+        try:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA busy_timeout=5000")
             conn.executescript(_SCHEMA)
             conn.commit()
-            for path in (
+        except BaseException:
+            conn.close()
+            raise
+        for path in (
+            self._db_path,
+            self._db_path.with_suffix(self._db_path.suffix + "-wal"),
+            self._db_path.with_suffix(self._db_path.suffix + "-shm"),
+        ):
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+        return conn
+
+    # -- corruption self-heal --------------------------------------------------
+    def _heal_if_corrupt(self, exc: BaseException) -> bool:
+        """Quarantine the database when ``exc`` proves the FILE is corrupt.
+
+        True means the bad file is now aside and the next :meth:`_connect`
+        starts from an empty cache; the caller may retry once. Never raises.
+        Read-only and WAL-aware stores promise to write nothing, so they only
+        report unavailable.
+        """
+        if self._read_only or self._wal_aware or not is_corruption_error(exc):
+            return False
+        if self._heals >= USAGE_CACHE_MAX_HEALS:
+            return False
+        try:
+            return self._quarantine_corrupt_db(exc)
+        except Exception:  # noqa: BLE001 — healing is best-effort, never a new failure
+            logger.debug("usage cache: quarantine failed", exc_info=True)
+            return False
+
+    def _db_is_corrupt(self) -> bool:
+        """Fresh-connection verdict on the on-disk file: ``quick_check`` says damaged.
+
+        A transient failure (locked/busy/I-O) is NOT corruption, so it answers
+        False and nothing is moved.
+        """
+        if not self._db_path.exists():
+            return False
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(str(self._db_path), timeout=5.0)
+            rows = conn.execute("PRAGMA quick_check").fetchall()
+        except Exception as exc:  # noqa: BLE001
+            return is_corruption_error(exc)
+        finally:
+            if conn is not None:
+                conn.close()
+        return not (len(rows) == 1 and str(rows[0][0]).lower() == "ok")
+
+    def _quarantine_corrupt_db(self, exc: BaseException) -> bool:
+        """Keep the damaged files as ``.corrupt-<ts>``, clear the path, warn once.
+
+        Serialised across processes by a ``flock`` on a sidecar lock file, and
+        re-verified under the lock, so two sessions that notice the same damage
+        at once cannot move a healthy file the first one just rebuilt.
+
+        The evidence is COPIED before any connection is closed: closing the last
+        WAL-mode connection checkpoints into the main file and deletes
+        ``-wal``/``-shm``, which would alter exactly the bytes worth keeping.
+        """
+        lock_fd = self._acquire_heal_lock()
+        if lock_fd is None:
+            return False  # a peer is mid-heal and not finishing; try again later
+        copies: list[Path] = []
+        try:
+            if not self._db_path.is_file():
+                self._drop_connection()
+                return False  # only ever a regular FILE is touched, never a directory
+            quarantine = self._quarantine_path()
+            for suffix in ("", "-wal", "-shm"):
+                source = self._db_path.with_name(self._db_path.name + suffix)
+                if source.is_file():
+                    target = quarantine.with_name(quarantine.name + suffix)
+                    shutil.copy2(source, target)
+                    copies.append(target)
+            self._drop_connection()
+            if not self._db_is_corrupt():
+                # A peer already healed it (or it was transient): keep nothing,
+                # reconnect to whatever is on disk now.
+                for copy in copies:
+                    copy.unlink(missing_ok=True)
+                return True
+            for suffix in ("", "-wal", "-shm"):
+                self._db_path.with_name(self._db_path.name + suffix).unlink(missing_ok=True)
+            self._heals += 1
+            logger.warning(
+                "usage cache: %s was corrupt (%s); kept it as %s and rebuilt an empty "
+                "cache. Cached quota numbers refill on the next refresh.",
                 self._db_path,
-                self._db_path.with_suffix(self._db_path.suffix + "-wal"),
-                self._db_path.with_suffix(self._db_path.suffix + "-shm"),
-            ):
-                try:
-                    os.chmod(path, 0o600)
-                except OSError:
-                    pass
-            self._conn = conn
-            return conn
-        except Exception:  # noqa: BLE001 — cache unavailable = cache miss
-            logger.debug("usage cache: cannot open %s", self._db_path, exc_info=True)
-            return None
+                exc,
+                quarantine,
+            )
+            return True
+        finally:
+            self._release_heal_lock(lock_fd)
+
+    def _quarantine_path(self) -> Path:
+        """A ``.corrupt-<ts>`` name no earlier quarantine already holds."""
+        stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}"
+        base = self._db_path.name + ".corrupt-" + stamp
+        candidate = self._db_path.with_name(base)
+        n = 1
+        while any(
+            candidate.with_name(candidate.name + suffix).exists() for suffix in ("", "-wal", "-shm")
+        ):
+            n += 1
+            candidate = self._db_path.with_name(f"{base}-{n}")
+        return candidate
+
+    def _acquire_heal_lock(self) -> int | None:
+        """Exclusive ``flock`` on ``<db>.heal.lock``, bounded wait.
+
+        Returns the held fd; ``-1`` when no lock mechanism exists here (the
+        ``quick_check`` re-verify still guards a healthy file); ``None`` when a
+        peer held it past the wait, so the caller does not heal this time.
+        """
+        try:
+            import fcntl
+        except ImportError:  # pragma: no cover — Windows has no fcntl
+            return -1
+        try:
+            fd = os.open(
+                self._db_path.with_name(self._db_path.name + ".heal.lock"),
+                os.O_CREAT | os.O_RDWR,
+                0o600,
+            )
+        except OSError:
+            return -1
+        deadline = time.monotonic() + USAGE_CACHE_HEAL_LOCK_WAIT_S
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(fd)
+                    return None
+                time.sleep(0.05)
+            except OSError:
+                os.close(fd)
+                return -1
+
+    @staticmethod
+    def _release_heal_lock(fd: int | None) -> None:
+        if fd is not None and fd >= 0:
+            try:
+                os.close(fd)  # closing drops the flock
+            except OSError:
+                pass
 
     def _connect_routing_reader(self) -> sqlite3.Connection | None:
         """Read committed quota evidence without borrowing display immutability.
@@ -546,6 +777,7 @@ class UsageCacheStore:
         if self._conn is not None:
             self._conn.close()
             self._conn = None
+        self._conn_identity = None
         # AuthStore closes its optional reader after each ranking. Retry a
         # temporary availability failure on the NEXT ranking, never per account.
         self._routing_read_unavailable = False
@@ -668,9 +900,10 @@ class UsageCacheStore:
             row = conn.execute(
                 "SELECT payload, expires_at_ms FROM usage_reports WHERE key = ?", (key,)
             ).fetchone()
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             logger.debug("usage cache: read failed", exc_info=True)
             self._abandon_routing_reader()
+            self._heal_if_corrupt(exc)
             return None
         if row is None:
             return None
@@ -726,9 +959,10 @@ class UsageCacheStore:
                 "SELECT key, payload FROM usage_reports WHERE substr(key, 1, ?) = ?",
                 (len(prefix), prefix),
             ).fetchall()
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             logger.debug("usage cache: account scan failed", exc_info=True)
             self._abandon_routing_reader()
+            self._heal_if_corrupt(exc)
             return None
         newest: UsageReport | None = None
         for key, payload in rows:
@@ -757,7 +991,8 @@ class UsageCacheStore:
             row = conn.execute(
                 "SELECT expires_at_ms FROM usage_reports WHERE key = ?", (key,)
             ).fetchone()
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            self._heal_if_corrupt(exc)
             return None
         return int(row[0]) if row is not None else None
 
@@ -775,7 +1010,8 @@ class UsageCacheStore:
             row = conn.execute(
                 "SELECT fetched_at_ms FROM usage_reports WHERE key = ?", (key,)
             ).fetchone()
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            self._heal_if_corrupt(exc)
             return None
         return int(row[0]) if row is not None else None
 
@@ -788,10 +1024,28 @@ class UsageCacheStore:
         *,
         expires_at_ms: int,
     ) -> None:
-        """Write one provider's report list, then opportunistically prune."""
-        conn = self._connect()
-        if conn is None:
-            return
+        """Write one provider's report list, then opportunistically prune.
+
+        A corrupt file is quarantined and the write retried ONCE against the
+        rebuilt cache, so the report this call was handed is not lost with it.
+        """
+        for _attempt in range(2):
+            conn = self._connect()
+            if conn is None:
+                return
+            healed = self._write_row(conn, key, provider, reports, expires_at_ms)
+            if not healed:
+                return
+
+    def _write_row(
+        self,
+        conn: sqlite3.Connection,
+        key: str,
+        provider: str,
+        reports: list[UsageReport],
+        expires_at_ms: int,
+    ) -> bool:
+        """One write attempt; True only when the file was corrupt and has been moved aside."""
         try:
             payload = json.dumps([report_to_dict(report) for report in reports])
             now = self._now_ms()
@@ -813,8 +1067,10 @@ class UsageCacheStore:
             )
             conn.commit()
             self._cleanup(conn, now)
-        except Exception:  # noqa: BLE001 — a failed write is a future miss
+        except Exception as exc:  # noqa: BLE001 — a failed write is a future miss
             logger.debug("usage cache: write failed", exc_info=True)
+            return self._heal_if_corrupt(exc)
+        return False
 
     def write_failure(self, key: str, provider: str) -> list[UsageReport] | None:
         """Record a failed fetch; return the last good reports if any exist.
@@ -855,8 +1111,9 @@ class UsageCacheStore:
         try:
             with conn:
                 conn.execute("DELETE FROM usage_reports WHERE key = ?", (key,))
-        except Exception:  # noqa: BLE001 — a failed drop is a stale read, never fatal
+        except Exception as exc:  # noqa: BLE001 — a failed drop is a stale read, never fatal
             logger.debug("usage cache: invalidate failed", exc_info=True)
+            self._heal_if_corrupt(exc)
 
     def _cleanup(self, conn: sqlite3.Connection, now_ms: int) -> None:
         """Drop rows whose retention has passed. Cheap: one indexed scan.
@@ -878,8 +1135,8 @@ class UsageCacheStore:
                     (now_ms - USAGE_LAST_GOOD_RETENTION_MS,),
                 )
                 conn.execute("DELETE FROM usage_fetch_leases WHERE expires_at_ms < ?", (now_ms,))
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            self._heal_if_corrupt(exc)
 
     # -- leases ----------------------------------------------------------------
     def try_lease(self, key: str, ttl_ms: int = USAGE_FETCH_LEASE_MS) -> bool:
@@ -920,8 +1177,9 @@ class UsageCacheStore:
                     (key, self._holder, expires, now),
                 )
             return cursor.rowcount > 0
-        except Exception:  # noqa: BLE001 — coordination failure = go fetch
+        except Exception as exc:  # noqa: BLE001 — coordination failure = go fetch
             logger.debug("usage cache: lease failed", exc_info=True)
+            self._heal_if_corrupt(exc)
             return True
 
     def release_lease(self, key: str) -> None:
@@ -941,8 +1199,9 @@ class UsageCacheStore:
                     "DELETE FROM usage_fetch_leases WHERE key = ? AND holder = ?",
                     (key, self._holder),
                 )
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             logger.debug("usage cache: lease release failed", exc_info=True)
+            self._heal_if_corrupt(exc)
 
 
 async def leased_account_usage(

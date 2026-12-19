@@ -382,6 +382,12 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "``_REF_PREFIX`` is the namespace of opaque references in the device's encrypted "
         "provider credential store, not a file name. None of these keys travel with sessions.",
     ),
+    "local_operator/plugins/token_seal.py": (
+        1,
+        "``_REF_PREFIX`` ('PLUGIN_OAUTH_TOKENS_') is the namespace prefix of opaque "
+        "SecretStore keys for encrypted native plugin OAuth tokens, never a file or "
+        "session-directory entry. None of these keys travel with sessions.",
+    ),
     "local_operator/providers/clients.py": (
         2,
         "``_CONTINUATION_PREFIX`` ('continuation_prefix_sha256_v1') and "
@@ -437,10 +443,11 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "session-directory entry.",
     ),
     "local_operator/vault_agent/eligibility.py": (
-        7,
+        8,
         "``ELIGIBILITY_NAME`` ('eligibility.json'), ``GRANT_NAME`` ('agent_access.json'), "
         "``ENROLLMENT_NAME`` ('enrollment.json'), ``LOCAL_STOP_NAME`` ('local_stop.json'), "
-        "``_GRANT_LOCK_NAME`` ('agent_access.lock'), and ``_GRANT_REVISION_NAME`` "
+        "``_DEVICE_REVISION_NAME`` ('device_lifecycle_revision.json', the stop/disconnect "
+        "fence), ``_GRANT_LOCK_NAME`` ('agent_access.lock'), and ``_GRANT_REVISION_NAME`` "
         "('agent_access_revision.json') live in the per-MACHINE <config>/vault/ directory, "
         "never inside a session directory. The gate, enrollment, grant and stop records "
         "are specific to this device's Authority identity and state. The lock and revision "
@@ -834,11 +841,12 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
     ),
     # ---- the transcript compression pass's STORE-LEVEL names ----
     "local_operator/session/compression.py": (
-        4,
+        5,
         "``COMPRESSION_LOG_NAME`` ('.compression-log.jsonl'), ``LAST_COMPRESSION_NAME`` "
         "('last-compression.json'), and ``SWEEP_STATE_NAME`` ('.compression-sweep-state.json') "
-        "live at the ``sessions/`` ROOT, and ``SWEEP_LOCK_NAME`` ('.compression-sweep.lock') "
-        "lives at the config root beside the delegated sweep lock — none of the four is ever "
+        "live at the ``sessions/`` ROOT, ``SWEEP_LOCK_NAME`` ('.compression-sweep.lock') "
+        "lives at the config root beside the delegated sweep lock, and ``FOLD_CHECKED_NAME`` "
+        "('.fold-checked.json') lives under ``<config>/cache/`` — none of the five is ever "
         "written inside a session directory, so none is a copy-set entry. The module's "
         "per-session path-shaped sidecars ARE session entries and are classified in "
         "``sync.EXCLUDED_ENTRIES``: ``LOCK_NAME`` (the per-device writer lock), "
@@ -1718,6 +1726,12 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "``_WINDOWS_EXECUTABLE_SUFFIX`` (``.exe``) is a file-name suffix stripped when "
         "comparing app ids against the deny-list and block list; it names no file on disk "
         "and is never an entry of a session directory",
+    ),
+    "local_operator/computer_use/recording.py": (
+        1,
+        "``COMPUTER_RECORDINGS_DIRNAME`` ('computer-recordings') is a local config-root "
+        "directory (``<config_dir>/computer-recordings/``) for desktop MP4 recordings, "
+        "never an entry inside a session directory",
     ),
     "local_operator/ui_browser/backend.py": (
         1,

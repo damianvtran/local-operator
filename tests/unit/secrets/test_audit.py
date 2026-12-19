@@ -9,6 +9,9 @@ verifies, or it reports the first entry that does not.
 from __future__ import annotations
 
 import sqlite3
+from pathlib import Path
+
+import pytest
 
 from local_operator.secrets.store import SecretStore
 
@@ -570,3 +573,72 @@ def test_rotation_allows_current_schema_version_and_refuses_future_schema(
     assert len(store.audit_entries()) == 20
     ok, bad_pos, _msg = store.verify_audit()
     assert ok and bad_pos is None
+
+
+def test_rotate_checkpoint_truncates_wal_after_vacuum(
+    store: SecretStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In WAL mode, rotate_checkpoint follows VACUUM with PRAGMA wal_checkpoint(TRUNCATE)
+    so the -wal file shrinks back to zero on disk."""
+    import shutil
+    from collections import namedtuple
+    from contextlib import closing
+
+    from local_operator.secrets import audit
+
+    now = 1_800_000_000.0
+    old_ts = now - 45 * 86400.0
+    hot_ts = now - 2 * 86400.0
+    wal_path = Path(f"{store.path}-wal")
+
+    DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: DiskUsage(10**11, 10**9, 10 * 1024**3))
+
+    with closing(sqlite3.connect(store.path, isolation_level=None)) as conn:
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+        conn.execute("PRAGMA busy_timeout=4321")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute("BEGIN IMMEDIATE")
+        for i in range(400):
+            audit.append(
+                conn,
+                event="get",
+                ts=old_ts + i,
+                outcome="ok",
+                secret_id=f"old-{i:04d}-{'x' * 80}",
+            )
+        for i in range(10):
+            audit.append(conn, event="get", ts=hot_ts + i, outcome="ok", secret_id=f"hot-{i}")
+        conn.execute("COMMIT")
+        assert wal_path.exists() and wal_path.stat().st_size > 0
+
+        res = audit.rotate_checkpoint(
+            conn,
+            store.path.parent,
+            db_path=store.path,
+            now=now,
+            min_rows=10,
+            vacuum_min_freelist_bytes=1,
+            vacuum_min_freelist_ratio=0.01,
+        )
+        assert res.archived_rows == 400
+        assert res.vacuumed is True
+        assert (not wal_path.exists()) or wal_path.stat().st_size == 0
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 4321
+
+        # Non-blocking behind a pinning reader (must not stall for 4.3s busy_timeout).
+        import time
+
+        conn.execute("BEGIN IMMEDIATE")
+        audit.append(conn, event="get", ts=hot_ts + 99, outcome="ok", secret_id="pin-row")
+        conn.execute("COMMIT")
+        with closing(sqlite3.connect(store.path, isolation_level=None)) as reader:
+            reader.execute("BEGIN")
+            reader.execute("SELECT COUNT(*) FROM audit").fetchone()
+            t0 = time.monotonic()
+            audit._truncate_wal_if_wal(conn)
+            assert time.monotonic() - t0 < 1.0
+            assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 4321
+            reader.execute("ROLLBACK")
+
+    assert store.verify_audit() == (True, None, "audit chain intact")

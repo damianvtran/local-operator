@@ -10,10 +10,12 @@ secret input or raw request body is journalled here.
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import json
 import os
 import sqlite3
+import stat
 import threading
 import time
 import uuid
@@ -22,11 +24,11 @@ from collections.abc import Awaitable, Callable
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from local_operator.server.utils.executors import run_interactive
 from local_operator.session.channel_spend import ChannelSpendRecord
-from local_operator.session.store_failures import BUSY_ERRONAMES
+from local_operator.session.store_failures import BUSY_ERRONAMES, SPACE_ERRNOS
 
 #: How long a lock wait on this store's connections may last, in milliseconds.
 #: Matches the attention store's house window rather than the driver's own
@@ -78,6 +80,46 @@ def _adopt_wal(db: sqlite3.Connection) -> None:
         db.execute(f"PRAGMA busy_timeout={_RECEIPT_BUSY_TIMEOUT_MS}")
 
 
+def _current_uid() -> int | None:
+    getuid = getattr(os, "getuid", None)
+    if not callable(getuid):
+        return None
+    value: Any = getuid()
+    return value if type(value) is int else None
+
+
+def _check_owner(st: os.stat_result, path: Path) -> None:
+    uid = _current_uid()
+    if uid is not None and st.st_uid != uid:
+        raise ReceiptStoreSafetyError(f"receipt path is not owned by current user: {path}")
+
+
+def _cantopen_error(path: Path) -> sqlite3.OperationalError:
+    """Return an ``OperationalError`` carrying ``SQLITE_CANTOPEN`` for unopenable paths.
+
+    Preserves SQLite's exact ``SQLITE_CANTOPEN`` classification when a receipt
+    path cannot be opened due to ordinary storage/OS failures (e.g. a directory
+    at the DB path, ``EACCES``, ``EROFS``, ``EIO``) so the desktop error ladder
+    classifies disk-full (HTTP 507) vs unavailable (HTTP 500) identically to
+    direct ``sqlite3.connect``, while keeping ``ReceiptStoreSafetyError`` (HTTP
+    409) strictly for security violations (symlinks, special non-regular files,
+    foreign ownership).
+    """
+    error = sqlite3.OperationalError(f"unable to open database file: {path}")
+    error.sqlite_errorcode = getattr(sqlite3, "SQLITE_CANTOPEN", 14)
+    error.sqlite_errorname = "SQLITE_CANTOPEN"
+    return error
+
+
+def _classify_path_oserror(error: OSError, path: Path) -> Exception:
+    """Map an ``OSError`` from receipt path inspection/open without masking storage errors."""
+    if error.errno == errno.ELOOP:
+        return ReceiptStoreSafetyError(f"receipt path is a symlink: {path}")
+    if error.errno in SPACE_ERRNOS:
+        return error
+    return _cantopen_error(path)
+
+
 def _close_sqlite_connection(conn: sqlite3.Connection) -> None:
     """Close ``conn`` quietly; used by both ``close()`` and refcount finalizers."""
     try:
@@ -88,6 +130,18 @@ def _close_sqlite_connection(conn: sqlite3.Connection) -> None:
 
 class ReceiptConflict(ValueError):
     pass
+
+
+class ReceiptStoreError(sqlite3.DatabaseError):
+    """Base class for a receipt store whose state cannot be trusted."""
+
+
+class ReceiptStoreIdentityError(ReceiptStoreError):
+    """The receipt store was absent, missing its schema, or replaced."""
+
+
+class ReceiptStoreSafetyError(ReceiptStoreError):
+    """A receipt path or sidecar was a symlink, non-regular, or foreign-owned."""
 
 
 class Unclaimed(Exception):
@@ -136,12 +190,140 @@ class DesktopReceipts:
         self._conn_key: tuple[int, int] | None = None
         self._conn_finalizer: weakref.finalize[Any, Any] | None = None
 
-    def _stat_key(self) -> tuple[int, int] | None:
+    def _checked_identity(
+        self,
+        path: Path,
+        *,
+        create: bool = False,
+        missing_ok: bool = True,
+        ensure_mode: bool = False,
+    ) -> tuple[int, int] | None:
+        """Open one path with O_NOFOLLOW, verify regular/owner, return ``(dev, ino)``.
+
+        SQLite opens paths itself without ``O_NOFOLLOW``, so callers pair this
+        preflight with a post-open main-DB identity check. ``os.fchmod`` on the
+        opened descriptor sets ``0o600`` race-free and POSIX-portably (Linux
+        ``os.chmod(..., follow_symlinks=False)`` raises ``NotImplementedError``).
+        """
+        published: os.stat_result | None = None
         try:
-            st = os.stat(self.path)
-        except OSError:
-            return None
-        return (st.st_dev, st.st_ino)
+            published = path.lstat()
+        except FileNotFoundError:
+            if not create:
+                if missing_ok:
+                    return None
+                raise ReceiptStoreIdentityError(f"receipt path is absent: {path}") from None
+        except OSError as error:
+            classified = _classify_path_oserror(error, path)
+            if classified is error:
+                raise
+            raise classified from error
+        if published is not None:
+            if stat.S_ISLNK(published.st_mode):
+                raise ReceiptStoreSafetyError(f"receipt path is a symlink: {path}")
+            _check_owner(published, path)
+            if stat.S_ISDIR(published.st_mode):
+                raise _cantopen_error(path)
+            if not stat.S_ISREG(published.st_mode):
+                raise ReceiptStoreSafetyError(f"receipt path is not a regular file: {path}")
+
+        flags = (os.O_RDWR if create else os.O_RDONLY) | getattr(os, "O_BINARY", 0)
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        if create:
+            flags |= os.O_CREAT
+        fd = -1
+        try:
+            fd = os.open(path, flags, 0o600)
+            held = os.fstat(fd)
+            _check_owner(held, path)
+            if stat.S_ISDIR(held.st_mode):
+                raise _cantopen_error(path)
+            if not stat.S_ISREG(held.st_mode):
+                raise ReceiptStoreSafetyError(f"receipt path is not a regular file: {path}")
+            if ensure_mode:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, 0o600)
+                else:
+                    os.chmod(path, 0o600)
+            current = path.lstat()
+            if stat.S_ISLNK(current.st_mode):
+                raise ReceiptStoreSafetyError(f"receipt path is a symlink: {path}")
+            _check_owner(current, path)
+            if stat.S_ISDIR(current.st_mode):
+                raise _cantopen_error(path)
+            if not stat.S_ISREG(current.st_mode):
+                raise ReceiptStoreSafetyError(f"receipt path is not a regular file: {path}")
+            if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino):
+                raise ReceiptStoreIdentityError(f"receipt path changed during open: {path}")
+            if published is not None and (current.st_dev, current.st_ino) != (
+                published.st_dev,
+                published.st_ino,
+            ):
+                raise ReceiptStoreIdentityError(f"receipt path was replaced: {path}")
+            return (held.st_dev, held.st_ino)
+        except ReceiptStoreError:
+            raise
+        except FileNotFoundError as error:
+            if missing_ok:
+                return None
+            raise ReceiptStoreIdentityError(f"receipt path is absent: {path}") from error
+        except OSError as error:
+            classified = _classify_path_oserror(error, path)
+            if classified is error:
+                raise
+            raise classified from error
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+    def _stat_key(self) -> tuple[int, int] | None:
+        return self._checked_identity(self.path, create=False, missing_ok=True)
+
+    def _check_sidecars_safety_locked(self) -> None:
+        """Verify WAL/SHM sidecars are safe paths when present — never pin their inodes.
+
+        SQLite legitimately unlinks and recreates ``-wal``/``-shm`` across
+        checkpoints, clean restarts, and interleaved STT writes; pinning sidecar
+        inodes would cause false-positive identity failures.
+        """
+        for path in (Path(f"{self.path}-wal"), Path(f"{self.path}-shm")):
+            self._checked_identity(path, create=False, missing_ok=True)
+
+    def _check_parent_locked(self, *, create: bool, missing_ok: bool = False) -> bool:
+        parent = self.path.parent
+        try:
+            info = parent.lstat()
+        except FileNotFoundError:
+            if create:
+                parent.mkdir(parents=True, exist_ok=True)
+                info = parent.lstat()
+            elif missing_ok:
+                return False
+            else:
+                raise ReceiptStoreIdentityError("receipt parent is absent") from None
+        except OSError as error:
+            classified = _classify_path_oserror(error, parent)
+            if classified is error:
+                raise
+            raise classified from error
+        if stat.S_ISLNK(info.st_mode):
+            raise ReceiptStoreSafetyError("receipt parent is a symlink")
+        _check_owner(info, parent)
+        if not stat.S_ISDIR(info.st_mode):
+            raise ReceiptStoreSafetyError("receipt parent is not a real directory")
+        return True
+
+    def _require_receipts_table(self, db: sqlite3.Connection) -> None:
+        with closing(
+            db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='receipts'")
+        ) as cur:
+            if cur.fetchone() is None:
+                raise ReceiptStoreIdentityError("receipts table is absent")
+
+    def _verify_main_identity_locked(self, expected_key: tuple[int, int]) -> None:
+        if self._checked_identity(self.path, create=False, missing_ok=False) != expected_key:
+            raise ReceiptStoreIdentityError("receipt database was replaced")
+        self._check_sidecars_safety_locked()
 
     def _close_locked(self) -> None:
         finalizer = self._conn_finalizer
@@ -159,27 +341,50 @@ class DesktopReceipts:
         with self._lock:
             self._close_locked()
 
-    def _ensure_conn_locked(self) -> sqlite3.Connection:
+    def _ensure_conn_locked(
+        self, expected_identity: tuple[int, int] | None = None
+    ) -> sqlite3.Connection:
         """Return a live WAL connection for ``self.path`` (caller holds ``self._lock``).
 
-        Validates ``(st_dev, st_ino)`` before reusing ``self._conn`` so a file
-        deleted or replaced on disk triggers a clean reopen instead of writing
-        to an unlinked inode. ``chmod(0o600)``, ``PRAGMA busy_timeout``, WAL
-        adoption, and schema setup run ONCE per opened inode rather than twice
-        per request.
+        Validates ``(st_dev, st_ino)`` of the main DB file before reusing
+        ``self._conn`` and checks path safety (non-symlink, regular, owned by
+        current uid) on the parent dir, DB file, and WAL/SHM sidecars. A pinned
+        caller (``expected_identity is not None``) never creates a missing store
+        or adopts a replaced inode.
         """
         if self._conn is not None:
-            current_key = self._stat_key()
-            if current_key is not None and current_key == self._conn_key:
-                return self._conn
+            try:
+                current_key = self._stat_key()
+                if current_key is not None and current_key == self._conn_key:
+                    if expected_identity is not None and current_key != expected_identity:
+                        self._close_locked()
+                        raise ReceiptStoreIdentityError("receipt database identity changed")
+                    self._check_sidecars_safety_locked()
+                    if expected_identity is not None:
+                        self._require_receipts_table(self._conn)
+                    return self._conn
+            except ReceiptStoreError:
+                self._close_locked()
+                raise
             self._close_locked()
+            if expected_identity is not None:
+                raise ReceiptStoreIdentityError("receipt database was replaced")
 
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._check_parent_locked(create=expected_identity is None)
+        self._check_sidecars_safety_locked()
+        conn_key = self._checked_identity(
+            self.path,
+            create=expected_identity is None,
+            missing_ok=False,
+            ensure_mode=expected_identity is None,
+        )
+        if conn_key is None or (expected_identity is not None and conn_key != expected_identity):
+            raise ReceiptStoreIdentityError("pinned receipt database is absent or replaced")
         # ``check_same_thread=False`` because async callers dispatch sync DB
         # work onto worker-pool threads; ``self._lock`` serialises every use.
         db = sqlite3.connect(self.path, timeout=10, check_same_thread=False)
         try:
-            os.chmod(self.path, 0o600)
+            self._verify_main_identity_locked(conn_key)
             # THE BUSY POLICY, spelled where the connection is opened. This
             # store is served by ONE desktop host process, but overlapping
             # request handlers reach `_claim` concurrently, and the journal it
@@ -187,22 +392,21 @@ class DesktopReceipts:
             # COMMIT -- the same mechanism as the 2026-09 attention incident,
             # one database over.
             db.execute(f"PRAGMA busy_timeout={_RECEIPT_BUSY_TIMEOUT_MS}")
-            _adopt_wal(db)
-            # The DDL is skipped when the table already exists: `CREATE TABLE
-            # IF NOT EXISTS` still takes the schema lock even when it creates
-            # nothing. The IF NOT EXISTS stays for the race a probe cannot
-            # close on its own.
-            with closing(
-                db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='receipts'")
-            ) as cur:
-                has_table = cur.fetchone() is not None
-            if not has_table:
-                db.execute(
-                    "CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, fingerprint "
-                    "TEXT NOT NULL, result TEXT)"
-                )
+            if expected_identity is not None:
+                self._require_receipts_table(db)
+            else:
+                _adopt_wal(db)
+                with closing(
+                    db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='receipts'")
+                ) as cur:
+                    has_table = cur.fetchone() is not None
+                if not has_table:
+                    db.execute(
+                        "CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, fingerprint "
+                        "TEXT NOT NULL, result TEXT)"
+                    )
             db.commit()
-            conn_key = self._stat_key()
+            self._verify_main_identity_locked(conn_key)
         except BaseException:
             db.close()
             raise
@@ -219,6 +423,15 @@ class DesktopReceipts:
         finalizer.atexit = False
         self._conn_finalizer = finalizer
         return db
+
+    def initialize(self) -> tuple[int, int]:
+        """Initialize a brand-new binding's store and return its pinned identity."""
+
+        with self._lock:
+            self._ensure_conn_locked()
+            if self._conn_key is None:
+                raise ReceiptStoreIdentityError("receipt store did not initialize")
+            return self._conn_key
 
     def issue_stt(
         self, record: ChannelSpendRecord, session_id: str | None = None
@@ -322,11 +535,20 @@ class DesktopReceipts:
                     db.executemany("UPDATE stt_receipts SET delivered = 1 WHERE id = ?", delivered)
 
     def _claim(
-        self, key: str, fingerprint: str, retry_safe: bool, equivalent: tuple[str, ...]
+        self,
+        key: str,
+        fingerprint: str,
+        retry_safe: bool,
+        equivalent: tuple[str, ...],
+        expected_identity: tuple[int, int] | None = None,
     ) -> tuple[str, dict[str, Any] | None]:
         with self._lock:
-            db = self._ensure_conn_locked()
-            with db:
+            db = self._ensure_conn_locked(expected_identity)
+            if self._conn_key is None:
+                raise ReceiptStoreIdentityError("receipt connection has no identity")
+            conn_key = self._conn_key
+            try:
+                self._verify_main_identity_locked(conn_key)
                 db.execute("BEGIN IMMEDIATE")
                 with closing(
                     db.execute("SELECT fingerprint, result FROM receipts WHERE id = ?", (key,))
@@ -336,14 +558,24 @@ class DesktopReceipts:
                     if row[0] != fingerprint and row[0] not in equivalent:
                         raise ReceiptConflict("Request ID was already used with different input")
                     if row[1] is not None:
-                        return row[0], json.loads(row[1])
+                        result = json.loads(row[1])
+                        db.commit()
+                        return row[0], result
                     if not retry_safe:
                         raise ReceiptConflict(
                             "Request outcome is indeterminate. Reconcile session state "
                             "before issuing a new request"
                         )
+                    db.commit()
                     return row[0], None
                 db.execute("INSERT INTO receipts VALUES (?, ?, NULL)", (key, fingerprint))
+                db.commit()
+            except BaseException:
+                try:
+                    db.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
         return fingerprint, None
 
     @staticmethod
@@ -353,66 +585,88 @@ class DesktopReceipts:
             json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
 
-    def _read(self, sql: str, parameters: tuple[Any, ...]) -> tuple[Any, ...] | None:
-        """Run one read against the store, without creating it or claiming anything.
+    def _read(
+        self,
+        sql: str,
+        parameters: tuple[Any, ...],
+        *,
+        expected_identity: tuple[int, int] | None = None,
+        strict: bool = False,
+        missing_table_ok: bool = False,
+    ) -> tuple[Any, ...] | None:
+        """Read without creating a store, refusing links and identity changes."""
 
-        BOTH READS GO THROUGH THIS, and ``_ensure_conn_locked`` is not one of
-        them: ``_ensure_conn_locked`` mkdirs, chmods, adopts WAL and ``CREATE
-        TABLE``s, so a lookup that opened through it would write on a path whose
-        callers promise it creates nothing (review round 2, MINOR 1).
+        def operational(error: sqlite3.OperationalError) -> None:
+            if missing_table_ok and "no such table" in str(error).lower():
+                return
+            if expected_identity is not None:
+                raise ReceiptStoreIdentityError("receipt claim outcome is unavailable") from error
+            if strict:
+                raise error
+            return None
 
-        When this instance already holds a live persistent write connection for
-        the SAME inode, reuse it directly without reopening SQLite. Otherwise
-        open READ-ONLY on purpose (and never create the DB file when absent). An
-        absent store, a store with no receipts table yet, and a store whose
-        write lock another connection holds all record nothing, and none of them
-        is a refusal: ``OperationalError`` answers ``None`` so the caller runs
-        its admissions and ``run`` owns the claim, including its conflict
-        semantics.
-
-        The path reaches SQLite as a proper ``file:`` URI rather than interpolated
-        raw, because a config root is arbitrary user data and two of its legal
-        characters are URI delimiters. Interpolated raw, a root containing ``?`` or
-        ``#`` truncates the filename there and takes ``?mode=ro`` with it, so the
-        open lands on the truncated path — CREATING a 0-byte file there, on the
-        very path whose docstring promises a read writes nothing — and then
-        answers ``None`` for a key the store does hold (review round 3, R11).
-        ``Path.as_uri`` percent-encodes, so those characters survive as data.
-        """
         with self._lock:
+            if not self._check_parent_locked(create=False, missing_ok=expected_identity is None):
+                return None
             if self._conn is not None:
                 current_key = self._stat_key()
                 if current_key is None:
-                    # The file was removed under our cached handle; close it
-                    # without recreating anything.
                     self._close_locked()
+                    if expected_identity is not None:
+                        raise ReceiptStoreIdentityError("receipt database is absent")
                     return None
                 if current_key == self._conn_key:
+                    if expected_identity is not None and current_key != expected_identity:
+                        self._close_locked()
+                        raise ReceiptStoreIdentityError("receipt database identity changed")
                     try:
+                        self._check_sidecars_safety_locked()
                         with closing(self._conn.execute(sql, parameters)) as cur:
                             return cur.fetchone()
-                    except sqlite3.OperationalError:
+                    except sqlite3.OperationalError as error:
+                        operational(error)
                         return None
-                # File was replaced with a new inode; release the stale handle
-                # and fall through to the read-only open below so a read never
-                # mutates an unfamiliar database file.
+                    except ReceiptStoreError:
+                        self._close_locked()
+                        raise
                 self._close_locked()
+                if expected_identity is not None:
+                    raise ReceiptStoreIdentityError("receipt database was replaced")
 
-        if not self.path.exists():
-            return None
-        try:
-            # The connect is INSIDE the try because a read-only open of a file
-            # that vanished since the check above raises at connect, not at the
-            # first statement.
-            with closing(
-                sqlite3.connect(self.path.absolute().as_uri() + "?mode=ro", uri=True, timeout=10)
-            ) as db:
-                with closing(db.execute(sql, parameters)) as cur:
-                    return cur.fetchone()
-        except sqlite3.OperationalError:
-            return None
+            try:
+                key = self._checked_identity(
+                    self.path, create=False, missing_ok=expected_identity is None
+                )
+            except sqlite3.OperationalError as error:
+                operational(error)
+                return None
+            if key is None:
+                return None
+            if expected_identity is not None and key != expected_identity:
+                raise ReceiptStoreIdentityError("receipt database identity changed")
+            try:
+                self._check_sidecars_safety_locked()
+            except sqlite3.OperationalError as error:
+                operational(error)
+                return None
+            try:
+                with closing(
+                    sqlite3.connect(
+                        self.path.absolute().as_uri() + "?mode=ro", uri=True, timeout=10
+                    )
+                ) as db:
+                    self._verify_main_identity_locked(key)
+                    with closing(db.execute(sql, parameters)) as cur:
+                        return cur.fetchone()
+            except sqlite3.OperationalError as error:
+                operational(error)
+                return None
+            except ReceiptStoreError:
+                raise
 
-    def recorded_fingerprint(self, key: str) -> str | None:
+    def recorded_fingerprint(
+        self, key: str, *, expected_identity: tuple[int, int] | None = None
+    ) -> str | None:
         """The fingerprint ``key`` was claimed with, or ``None``; a read, never a claim.
 
         For a caller that chooses part of the body itself (the voice route picks
@@ -422,10 +676,14 @@ class DesktopReceipts:
         (no table, a held lock) answers ``None`` rather than raising into the
         request.
         """
-        row = self._read("SELECT fingerprint FROM receipts WHERE id = ?", (key,))
+        row = self._read(
+            "SELECT fingerprint FROM receipts WHERE id = ?",
+            (key,),
+            expected_identity=expected_identity,
+        )
         return None if row is None else str(row[0])
 
-    def recorded(self, key: str) -> bool:
+    def recorded(self, key: str, *, expected_identity: tuple[int, int] | None = None) -> bool:
         """Has ``key`` already been claimed, WITHOUT claiming it or writing.
 
         WHY THE PROBE EXISTS AT ALL, and why it must stay a read rather than
@@ -451,9 +709,74 @@ class DesktopReceipts:
         table yet, and a write lock held elsewhere all answer "nothing recorded" —
         and a write before a refusal is exactly what must not happen.
         """
-        return self._read("SELECT 1 FROM receipts WHERE id = ?", (key,)) is not None
+        return (
+            self._read(
+                "SELECT 1 FROM receipts WHERE id = ?",
+                (key,),
+                expected_identity=expected_identity,
+            )
+            is not None
+        )
 
-    def _release(self, key: str) -> None:
+    def claim_state(
+        self, key: str, *, expected_identity: tuple[int, int] | None = None
+    ) -> Literal["missing", "pending", "finished"]:
+        """Read one claim strictly, without creating or changing the store.
+
+        Unlike ``recorded``/``_read``, an unreadable database or malformed
+        result raises instead of looking like an absent claim.  The dedicated
+        Computer ensure path needs that distinction before it may clear an
+        empty record or retry a create; an indeterminate read must fail closed.
+        """
+
+        def state(row: tuple[Any, ...] | None) -> Literal["missing", "pending", "finished"]:
+            if row is None:
+                return "missing"
+            if row[0] is None:
+                return "pending"
+            try:
+                payload = json.loads(row[0])
+            except (TypeError, ValueError):
+                raise sqlite3.DatabaseError("malformed receipt result") from None
+            if not isinstance(payload, dict):
+                raise sqlite3.DatabaseError("malformed receipt result")
+            return "finished"
+
+        row = self._read(
+            "SELECT result FROM receipts WHERE id = ?",
+            (key,),
+            expected_identity=expected_identity,
+            strict=True,
+            missing_table_ok=expected_identity is None,
+        )
+        return state(row)
+
+    def _write_locked(
+        self,
+        sql: str,
+        parameters: tuple[Any, ...],
+        *,
+        expected_identity: tuple[int, int] | None = None,
+    ) -> None:
+        """Execute one guarded write and commit on the same verified inode."""
+
+        with self._lock:
+            db = self._ensure_conn_locked(expected_identity)
+            if self._conn_key is None:
+                raise ReceiptStoreIdentityError("receipt connection has no identity")
+            conn_key = self._conn_key
+            try:
+                self._verify_main_identity_locked(conn_key)
+                db.execute(sql, parameters)
+                db.commit()
+            except BaseException:
+                try:
+                    db.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
+
+    def _release(self, key: str, *, expected_identity: tuple[int, int] | None = None) -> None:
         """Delete an UNFINISHED claim on ``key``, so the same id may run again.
 
         THE ``result IS NULL`` GUARD IS THE SAFETY, not a tidy-up: a recorded
@@ -462,18 +785,32 @@ class DesktopReceipts:
         only from :meth:`run`, on :class:`Unclaimed`, which is the moment the row
         is exactly that: an unfinished claim.
         """
-        with self._lock:
-            db = self._ensure_conn_locked()
-            with db:
-                db.execute("DELETE FROM receipts WHERE id = ? AND result IS NULL", (key,))
+        self._write_locked(
+            "DELETE FROM receipts WHERE id = ? AND result IS NULL",
+            (key,),
+            expected_identity=expected_identity,
+        )
 
-    def _finish(self, key: str, result: dict[str, Any]) -> None:
-        with self._lock:
-            db = self._ensure_conn_locked()
-            with db:
-                db.execute("UPDATE receipts SET result = ? WHERE id = ?", (json.dumps(result), key))
+    def _finish(
+        self,
+        key: str,
+        result: dict[str, Any],
+        *,
+        expected_identity: tuple[int, int] | None = None,
+    ) -> None:
+        self._write_locked(
+            "UPDATE receipts SET result = ? WHERE id = ?",
+            (json.dumps(result), key),
+            expected_identity=expected_identity,
+        )
 
-    def _replace(self, key: str, result: dict[str, Any]) -> None:
+    def _replace(
+        self,
+        key: str,
+        result: dict[str, Any],
+        *,
+        expected_identity: tuple[int, int] | None = None,
+    ) -> None:
         """Supersede a RECORDED outcome for ``key`` with a later one.
 
         THE INVARIANT, stated where the write happens: at-most-once exists to
@@ -497,13 +834,11 @@ class DesktopReceipts:
         re-ran an operation with nothing left to duplicate), and a draft mint
         starts nothing: the loser's id is one registry entry that ages out.
         """
-        with self._lock:
-            db = self._ensure_conn_locked()
-            with db:
-                db.execute(
-                    "UPDATE receipts SET result = ? WHERE id = ? AND result IS NOT NULL",
-                    (json.dumps(result), key),
-                )
+        self._write_locked(
+            "UPDATE receipts SET result = ? WHERE id = ? AND result IS NOT NULL",
+            (json.dumps(result), key),
+            expected_identity=expected_identity,
+        )
 
     async def run(
         self,
@@ -513,6 +848,7 @@ class DesktopReceipts:
         *,
         retry_safe: bool = False,
         replay_guard: Callable[[dict[str, Any]], bool] | None = None,
+        expected_identity: tuple[int, int] | None = None,
     ) -> dict[str, Any]:
         """Run ``operation`` once per ``key``, replaying its recorded outcome.
 
@@ -531,6 +867,7 @@ class DesktopReceipts:
             lambda _: operation(),
             retry_safe=retry_safe,
             replay_guard=replay_guard,
+            expected_identity=expected_identity,
         )
 
     @classmethod
@@ -580,6 +917,7 @@ class DesktopReceipts:
         equivalent: tuple[str, ...] = (),
         retry_safe: bool = False,
         replay_guard: Callable[[dict[str, Any]], bool] | None = None,
+        expected_identity: tuple[int, int] | None = None,
     ) -> dict[str, Any]:
         # Coalesce retries of THIS request, not unrelated sessions: a runtime
         # compaction can wait on a provider, and must not block another session's
@@ -589,7 +927,13 @@ class DesktopReceipts:
         try:
             async with lock:
                 claimed, cached = await run_interactive(
-                    self._executors, self._claim, key, fingerprint, retry_safe, equivalent
+                    self._executors,
+                    self._claim,
+                    key,
+                    fingerprint,
+                    retry_safe,
+                    equivalent,
+                    expected_identity,
                 )
                 superseding = False
                 if cached is not None:
@@ -608,12 +952,38 @@ class DesktopReceipts:
                     # nothing behind, so its id must stay usable: withdraw the
                     # claim and hand the refusal back for rendering. See
                     # :class:`Unclaimed` for why this is not an ``_finish``.
-                    await run_interactive(self._executors, self._release, key)
+                    if expected_identity is None:
+                        await run_interactive(self._executors, self._release, key)
+                    else:
+                        await run_interactive(
+                            self._executors,
+                            self._release,
+                            key,
+                            expected_identity=expected_identity,
+                        )
                     return unclaimed.result
                 if superseding:
-                    await run_interactive(self._executors, self._replace, key, result)
+                    if expected_identity is None:
+                        await run_interactive(self._executors, self._replace, key, result)
+                    else:
+                        await run_interactive(
+                            self._executors,
+                            self._replace,
+                            key,
+                            result,
+                            expected_identity=expected_identity,
+                        )
                 else:
-                    await run_interactive(self._executors, self._finish, key, result)
+                    if expected_identity is None:
+                        await run_interactive(self._executors, self._finish, key, result)
+                    else:
+                        await run_interactive(
+                            self._executors,
+                            self._finish,
+                            key,
+                            result,
+                            expected_identity=expected_identity,
+                        )
                 return result
         finally:
             # Include waiters in the count so removing an entry can never admit

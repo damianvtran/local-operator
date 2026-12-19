@@ -17,6 +17,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from local_operator.json_tolerant import JSON_UNREADABLE
+
 CREATED_AT_NAME = "created_at.json"
 
 #: THE SESSION'S DURABLE WORKING-DIRECTORY RECORD, ``{"v": 1, "cwd": <absolute>,
@@ -54,7 +56,10 @@ def _timestamp(value: object) -> float | None:
 def _stored(directory: Path) -> float | None:
     try:
         return _timestamp(json.loads((directory / CREATED_AT_NAME).read_text(encoding="utf-8")))
-    except (OSError, ValueError):
+    except (OSError, *JSON_UNREADABLE):
+        # Deep nesting included: the catalogue ranks EVERY candidate by birth
+        # in its store-wide pass, so a ``RecursionError`` here took the relay's
+        # (and the sidebar's) whole stored listing to zero rows.
         return None
 
 
@@ -68,7 +73,7 @@ def session_created_at(directory: Path) -> float:
         forked = _timestamp(origin.get("forked_at")) if isinstance(origin, dict) else None
         if isinstance(origin, dict) and origin.get("origin") == "fork" and forked is not None:
             return forked
-    except (OSError, ValueError):
+    except (OSError, *JSON_UNREADABLE):
         pass
     try:
         return _timestamp(getattr(directory.stat(), "st_birthtime", None)) or 0.0
@@ -175,7 +180,7 @@ def _read_record_at(dir_fd: int) -> dict[str, Any]:
         return {}
     try:
         document = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, *JSON_UNREADABLE):
         return {}
     return document if isinstance(document, dict) else {}
 

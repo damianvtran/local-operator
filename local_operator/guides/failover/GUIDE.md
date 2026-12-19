@@ -195,10 +195,15 @@ alternative is refusing to route on a provider that was probably fine.
 
 ## Sticky routing, and the way back up
 
-A successful fallback **stays pinned** for the rest of the user message: later
-tool calls and other model calls in that turn go to the same target. A turn that
-silently changed models halfway through would produce a transcript no one can
-reason about.
+A successful fallback **stays pinned within a request, and between requests
+until 5 minutes have passed** (`FALLBACK_FAILURE_COOLDOWN_MS`) since the pin or
+the last re-probe. Then the next model call of the turn re-probes the primary,
+exactly as a new user message would (still honoring `primary_retry_at_ms` for
+transport pins and periodic recovery-probe schedules below). A route **never
+changes mid-stream**; it changes only between requests, and every change is
+announced (below). A turn that rides a fallback to its end can last hours when
+it is answering job results, peer messages and wakes, which is how a session
+stayed on a fallback for ~15 hours after its primary's quota came back.
 
 Returning to the primary is three separate mechanisms:
 
@@ -229,10 +234,15 @@ Returning to the primary is three separate mechanisms:
   loop-back sweep re-walks benched targets before declaring a turn exhausted, so
   it can delay a target but never remove the last route to a served turn.
 
-**Running subagents never meet a message boundary.** A subagent's whole task is
-one user message, so a child that fell back stays there until it finishes —
-even after the primary's quota returns. Two hub ops give it a boundary without
-ending its turn:
+**Running subagents never meet a message boundary, so they re-probe on the
+timer.** A subagent's whole task is one user message. The same 5-minute
+mid-turn re-probe that covers a long parent turn covers every child (each child
+owns its own route state), so a child that fell back returns to its pin once
+the primary is usable again. A pinned child starts on its own pin, never on
+its parent's current fallback; if the pin cannot serve, it fails over by the
+same rules as a top-level session, and both the descent and the return are
+announced on the parent's stream. Two hub ops still give it a boundary
+immediately:
 
 - **`hub op='set_model'`** (`model='inherit'`, `provider/id`, or omitted to
   only re-probe; `cascade=true` for the whole running subtree) applies at the
@@ -248,6 +258,16 @@ ending its turn:
 `hub list` and `jobs` show each child's served model when it differs from its
 primary: `pinned X, ran on Y` for a pinned child, `on Y (primary X)` for one
 that inherits.
+
+**Every route change is visible to the model.** The system prompt's `Model:`
+line names the model actually serving, and both edges (falling back, coming
+back, including a hub or `/model` withdrawal) write a persisted
+`session_model_switch` record, so the model still knows after compaction or a
+reload. When one of several sign-ins for the primary's provider is signed out,
+the session says so once per account ("1 of 2 Anthropic sign-ins is signed
+out … /login anthropic") instead of skipping it: that account may hold the
+quota the fallback is replacing. Each preflight branch that keeps a fallback
+pinned logs its reason to runtime.log (`fallback … kept for …`).
 
 ## Retry and backoff
 
@@ -267,12 +287,15 @@ Everything lives under `values.retry` in `config.yml`:
 values:
   retry:
     enabled: true
-    maxRetries: 10          # shipped default
-    baseDelayMs: 500        # shipped default
-    modelFallback: true     # shipped default
-    usageAwareFallback: true   # NOT the default (ships false); see below
-    usageReservePercent: 10 # shipped default
+    maxRetries: 10                  # shipped default
+    baseDelayMs: 500                # shipped default
+    modelFallback: true             # shipped default
+    usageAwareFallback: true        # NOT the default (ships false); see below
+    usageReservePercent: 10         # shipped default
     accountSelectionPolicy: reset-soonest  # headroom | fair; see above
+    recoveryProbeEnabled: true      # shipped default; periodic async check after transient failover
+    recoveryProbeInitialDelayMs: 900000    # shipped default (15 min)
+    recoveryProbeIntervalMs: 1800000       # shipped default (30 min)
     # `false` restores the pure per-session hash spread for SESSIONS (the
     # setting is applied where a session's stream is built; store instances
     # the login/credential CLI or MCP auth build on their own never pass a
@@ -296,17 +319,55 @@ A target is either a legacy `provider/model` string or a mapping with
 chain re-list the *current* model at a different effort as a real route.
 An omitted effort carries/clamps the primary's choice under the existing routing
 rules. Explicit `effort: auto` instead clears that inherited override and uses
-the **target's own default**: `radient/auto` sends its router's `auto`, while a
-direct provider uses its default level or omits effort if it has none. This is a
-chain reset, not another fixed depth on the effort ladder. For example:
+the **target's own default**: a direct provider uses its default level or omits
+effort if it has none (and an explicit auto router sends its router's `auto`).
+This is a chain reset, not another fixed depth on the effort ladder. For
+example:
 
 ```yaml
 fallbackChains:
   default:
-    - provider: radient
-      model: auto
+    - provider: openai
+      model: gpt-6.3-astra
       effort: auto
 ```
+
+**Explicit failover policy (no silent failover, no implicit Radient Auto):**
+
+- When `retry.fallbackChains` is empty (the shipped default, including after
+  first-login default model selection), sessions fail directly on the primary
+  model with no automatic failover and surface the error with a prompt to switch
+  models (`/model` in TUI, Switch model in Mobile Relay).
+- `radient/auto` and `radient-key/auto` are **never** entered unless explicitly
+  named as a literal entry in `retry.fallbackChains` (wildcard entries such as
+  `radient/*` or `radient-key/*` never expand to `auto` for another model).
+  Agents must **not** add `radient/auto` to a fallback chain unless the user
+  explicitly asks for it, because Radient Auto routes to lower-cost,
+  lower-quality models that can degrade work without consent.
+
+**Periodic async recovery probes after transient failover:**
+
+When a session fails over to a configured fallback due to a transient issue
+(`transient`, `timeout`, or `quota` when `usageAwareFallback` is `false`), a
+lightweight async probe (`max_tokens: 16`, 10 s timeout, single-flight
+deduplicated across sessions) periodically checks whether the primary model
+endpoint is healthy again and arms recovery for the next turn request
+(including mid-turn on the next model call) without burning a full prompt.
+While periodic probing is active, `primary_retry_at_ms` aligns with the probe
+schedule so neither message boundaries nor the 5-minute mid-turn re-probe burn
+full-prompt retries ahead of the lightweight probe:
+
+- `retry.recoveryProbeEnabled` (default `true`): turn periodic background
+  recovery probes on or off.
+- `retry.recoveryProbeInitialDelayMs` (default `900000`, 15 min; range
+  `60000`–`86400000`): wait before the first background probe after failover.
+- `retry.recoveryProbeIntervalMs` (default `1800000`, 30 min; range
+  `60000`–`86400000`): wait between subsequent background probes while the
+  primary remains unavailable.
+
+Permanent failures (`auth`, `billing`, `request`) and `google-ai-ultra` are
+never probed, and quota failovers under `usageAwareFallback: true` continue to
+use the live usage endpoint instead.
 
 To author this mapping, use `lop config edit retry.fallbackChains '<JSON>'` or
 edit `config.yml`; the settings page preserves existing effort labels but its

@@ -37,7 +37,7 @@ from collections.abc import (
     Sequence,
 )
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, runtime_checkable
 
 import httpx
 
@@ -228,7 +228,15 @@ _USAGE_LIMIT_MARKERS = (
 #: `rate limit or quota exceeded (HTTP 403)` — sending the user to wait out a
 #: problem only a re-login or a scope change clears. So on a status that is
 #: ITSELF about the bearer (401/403), only the unambiguous set counts.
-_WEAK_USAGE_LIMIT_MARKERS = ("usage", "insufficient")
+_WEAK_USAGE_LIMIT_MARKERS = (
+    "usage limit",
+    "usage_limit",
+    "insufficient quota",
+    "insufficient_quota",
+    "insufficient balance",
+    "insufficient credits",
+    "insufficient funds",
+)
 
 #: The provider's own STRUCTURED ``error.code``/``error.type`` (the value
 #: ``clients._extract_error_code`` hands :class:`ProviderError`) that type a
@@ -993,6 +1001,10 @@ def _is_usage_limit(
     if status is not None and 400 <= status < 500 and not caller_standing:
         return False
     lowered = message.lower()
+    if status is None and (
+        is_input_refusal(message) or is_context_overflow(message) or is_request_too_large(message)
+    ):
+        return False
     if any(marker in lowered for marker in _USAGE_LIMIT_MARKERS):
         return True
     if status in (401, 403):
@@ -1150,6 +1162,7 @@ class ProviderError(RenderedStreamError):
     accepted: bool | None = None
     attempt_observed: bool = False
     last_attempt: "ProviderError | None" = None
+    failover_state: str | None = None
 
     def __init__(
         self,
@@ -1170,6 +1183,7 @@ class ProviderError(RenderedStreamError):
         failover_from: str = "",
         error_code: str | None = None,
         action_url: str | None = None,
+        failover_state: str | None = None,
     ) -> None:
         provider_text = message.strip() if isinstance(message, str) else str(message)
         promo_code = extract_radient_promo_code(
@@ -1325,6 +1339,11 @@ class ProviderError(RenderedStreamError):
         #: failure, which is what keeps the rendered sentence short when there
         #: was no failover to describe.
         self.failover_from = failover_from
+        #: Why failover stopped on this error: ``"none_configured"`` (retry and
+        #: modelFallback enabled with zero configured hops), ``"disabled"``
+        #: (retry or modelFallback off), ``"exhausted"`` (configured hops were
+        #: tried and all failed), or ``None`` when not stamped at exhaustion.
+        self.failover_state: str | None = failover_state
 
     @property
     def selector(self) -> str:
@@ -2051,6 +2070,36 @@ def _next_input_refusal_degrade(
         if shed is not None:
             return shed, "older_observations_removed"
     return None
+
+
+#: The env head's trailing ``Model: <provider/model>`` paragraph, as both
+#: builders write it (``prompts_api`` and the subagent env block): the block's
+#: last line, after a blank line or alone.
+_ENV_MODEL_LINE = re.compile(r"(?:(?<=\n\n)|^)Model: (\S+)\Z")
+
+
+def _request_naming_serving_model(request: ChatRequest) -> ChatRequest:
+    """``request`` with its env-head ``Model:`` line naming the model it goes to.
+
+    The session builds the head BEFORE the stream fn routes, so the label lagged
+    one request at each edge: the first fallback-served call still read the
+    primary, and the return probe still named the fallback (review R1-03). Here
+    each attempt is already aimed, so the line is rewritten only when it names
+    a different model -- i.e. exactly on the request that crosses an edge, which
+    starts a new provider cache namespace anyway. Steady state is byte-identical.
+    """
+    label = f"{request.model.provider}/{request.model.model_id}"
+    blocks = request.system_blocks
+    for index in range(len(blocks) - 1, -1, -1):
+        match = _ENV_MODEL_LINE.search(blocks[index])
+        if match is None:
+            continue
+        if match.group(1) == label:
+            return request
+        updated = list(blocks)
+        updated[index] = f"{blocks[index][: match.start()]}Model: {label}"
+        return request.model_copy(update={"system_blocks": updated})
+    return request
 
 
 def _request_with_degradations(request: ChatRequest, applied: Sequence[str]) -> ChatRequest:
@@ -3389,7 +3438,21 @@ def expand_fallback_targets(
         ):
             continue
         if target.selector.endswith("/*"):
-            target = dataclasses.replace(target, selector=f"{target.selector[:-1]}{bare_id}")
+            expanded_selector = f"{target.selector[:-1]}{bare_id}"
+            # Wildcard expansion (``radient/*`` / ``radient-key/*``) must never
+            # silently fail another model over into Radient Auto, which routes
+            # to lower-cost/lower-quality models without consent. Entering
+            # ``radient/auto`` or ``radient-key/auto`` requires an explicit
+            # literal entry naming ``auto``; same-selector effort resets when
+            # the user already selected ``radient/auto`` as primary remain
+            # allowed.
+            if (
+                is_radient_provider(entry_provider)
+                and bare_id.lower() == "auto"
+                and expanded_selector != selector
+            ):
+                continue
+            target = dataclasses.replace(target, selector=expanded_selector)
         if target.selector == selector and target.effort in (None, primary_effort):
             continue
         if target not in targets:
@@ -3755,12 +3818,28 @@ def _coerce_int(value: Any, default: int) -> int:
     the shipped default rather than killing the turn. Mirrors the ``float()``
     guard the ``usageReservePercent`` path already uses at this same boundary.
     """
-    if value is None:
+    if value is None or isinstance(value, bool):
         return default
     try:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _coerce_clamped_int(value: Any, default: int, *, minimum: int, maximum: int) -> int:
+    """Like :func:`_coerce_int`, clamped to ``[minimum, maximum]``."""
+    coerced = _coerce_int(value, default)
+    return max(minimum, min(maximum, coerced))
+
+
+#: Shipped defaults and bounds for the periodic async transient-recovery probe.
+#: Kept as module constants so ``config.py``, ``settings_io.py``, and
+#: ``tests/unit/test_settings_io.py::_consumer_defaults`` stay locked together.
+RECOVERY_PROBE_ENABLED_DEFAULT: Final = True
+RECOVERY_PROBE_INITIAL_DELAY_MS_DEFAULT: Final = 900_000  # 15 minutes
+RECOVERY_PROBE_INTERVAL_MS_DEFAULT: Final = 1_800_000  # 30 minutes
+RECOVERY_PROBE_MIN_DELAY_MS: Final = 60_000  # 1 minute
+RECOVERY_PROBE_MAX_DELAY_MS: Final = 86_400_000  # 24 hours
 
 
 PINNED_FALLBACK_SAME_FAMILY = "same-family"
@@ -3827,6 +3906,13 @@ class RetrySettings:
     #: every other retry field, so a config edit reaches running sessions with
     #: no ``/reload``.
     pinned_fallback: str = DEFAULT_PINNED_FALLBACK
+    #: Periodic lightweight async recovery probe after a transient failover.
+    #: Checks whether the primary model endpoint accepts requests again so a
+    #: temporary blip does not leave a long-running session on a fallback for
+    #: hours. Cadence is device-local (not synced across mesh devices).
+    recovery_probe_enabled: bool = RECOVERY_PROBE_ENABLED_DEFAULT
+    recovery_probe_initial_delay_ms: int = RECOVERY_PROBE_INITIAL_DELAY_MS_DEFAULT
+    recovery_probe_interval_ms: int = RECOVERY_PROBE_INTERVAL_MS_DEFAULT
 
     @staticmethod
     def from_settings(settings: Mapping[str, Any] | None) -> "RetrySettings":
@@ -3852,6 +3938,30 @@ class RetrySettings:
         connectivity_backoff_cap_ms = _coerce_int(
             retry.get("connectivityBackoffCapMs", retry.get("connectivity_backoff_cap_ms")),
             CONNECTIVITY_BACKOFF_CAP_MS,
+        )
+        recovery_probe_enabled = bool(
+            retry.get(
+                "recoveryProbeEnabled",
+                retry.get("recovery_probe_enabled", RECOVERY_PROBE_ENABLED_DEFAULT),
+            )
+        )
+        recovery_probe_initial_delay_ms = _coerce_clamped_int(
+            retry.get(
+                "recoveryProbeInitialDelayMs",
+                retry.get("recovery_probe_initial_delay_ms"),
+            ),
+            RECOVERY_PROBE_INITIAL_DELAY_MS_DEFAULT,
+            minimum=RECOVERY_PROBE_MIN_DELAY_MS,
+            maximum=RECOVERY_PROBE_MAX_DELAY_MS,
+        )
+        recovery_probe_interval_ms = _coerce_clamped_int(
+            retry.get(
+                "recoveryProbeIntervalMs",
+                retry.get("recovery_probe_interval_ms"),
+            ),
+            RECOVERY_PROBE_INTERVAL_MS_DEFAULT,
+            minimum=RECOVERY_PROBE_MIN_DELAY_MS,
+            maximum=RECOVERY_PROBE_MAX_DELAY_MS,
         )
         # Junk or an absent key degrades to the shipped default, the same
         # fail-safe contract as `_coerce_int` and usageReservePercent above:
@@ -3884,7 +3994,43 @@ class RetrySettings:
             # so every consumer downstream can rely on the declared type.
             fallback_chains=_normalize_chains(chains),
             pinned_fallback=pinned_fallback,
+            recovery_probe_enabled=recovery_probe_enabled,
+            recovery_probe_initial_delay_ms=recovery_probe_initial_delay_ms,
+            recovery_probe_interval_ms=recovery_probe_interval_ms,
         )
+
+
+def is_recovery_probe_eligible(
+    error: ProviderError | None,
+    *,
+    retry: RetrySettings,
+    primary_provider: str,
+) -> bool:
+    """Whether a primary target's failure qualifies for async recovery probing.
+
+    Only self-healing faults are probed:
+    - ``transient`` and ``timeout`` when ``retry.recovery_probe_enabled`` is on;
+    - ``quota`` ONLY when ``retry.usage_aware_fallback`` is off (when it is on,
+      the live usage oracle already owns recovery checks).
+    Permanent/deterministic errors (``auth``, ``billing``, ``request``,
+    ``aborted``, ``unknown``) and ``google-ai-ultra`` are never probed.
+    """
+    if not retry.recovery_probe_enabled:
+        return False
+    if not primary_provider or primary_provider == "google-ai-ultra":
+        return False
+    if error is None:
+        return False
+    if error.status == 402 or is_radient_promo_billing_error(error):
+        # HTTP 402 ("out of credits") is intentionally classified under
+        # kind="quota" for credential rotation, but an empty balance is a
+        # billing problem that will not self-heal on a 30-minute timer.
+        return False
+    if error.kind in ("transient", "timeout"):
+        return True
+    if error.kind == "quota":
+        return not retry.usage_aware_fallback
+    return False
 
 
 RouteChangeHandler = Callable[[FallbackTarget, str], Awaitable[None] | None]
@@ -3903,8 +4049,11 @@ class FailoverRouteState:
     """Session-sticky fallback route with a primary-probe cooldown.
 
     A successful fallback stays active for later model calls in the same user
-    message. At later message boundaries, quota-aware preflight may return to
-    the primary only after ``primary_retry_at_ms``. Without that suppression a
+    message until ``FALLBACK_FAILURE_COOLDOWN_MS`` has passed since the pin or
+    the last re-probe; then the next turn request re-probes the primary (never
+    mid-stream). At message boundaries, and at those mid-turn re-probes,
+    quota-aware preflight may return to the primary only after
+    ``primary_retry_at_ms``. Without that suppression a
     healthy quota endpoint would make a transport-broken primary consume the
     full prompt once per user message before failing over again.
     """
@@ -3930,6 +4079,27 @@ class FailoverRouteState:
     #: primary still fails (clock skew, stale usage cache, 429, or 5xx).
     primary_probe_pending: bool = False
     primary_probe_reason: str = "primary model recovered"
+    #: Wall-clock ms the CURRENT pin was placed (0 when on the primary). The
+    #: mid-turn re-probe (``SessionStreamFn._arm_midturn_reprobe``) measures
+    #: its interval from here, so a run that never meets a message boundary
+    #: (a long ``wait``, a subagent's single task) still re-checks the primary
+    #: once per interval instead of riding the fallback to the end of the run.
+    activated_at_ms: int = 0
+    #: Whether the active fallback pin came from a transient/self-healing
+    #: primary failure that should be checked periodically by the lightweight
+    #: async recovery probe.
+    probe_eligible: bool = False
+    #: Earliest epoch-ms timestamp when the background recovery probe should
+    #: next ping the primary model, or ``0`` when background probing is paused
+    #: (e.g. a real-turn probe is already armed or probing is inactive).
+    next_probe_at_ms: int = 0
+    #: Interval (ms) between periodic background probes after the initial delay.
+    probe_interval_ms: int = 0
+    #: Lazily allocated wakeup event for ``RecoveryProbeController`` so route
+    #: mutations outside a running event loop stay safe and synchronous.
+    _probe_wake: asyncio.Event | None = dataclasses.field(
+        default=None, init=False, repr=False, compare=False
+    )
     #: The selector a CHILD was launched on when the launch resolved an
     #: explicit model (a role tier, or a resumed child's recorded tier) —
     #: ``None`` on every parent session and every inherit-child, which is the
@@ -3970,6 +4140,13 @@ class FailoverRouteState:
     #: notice and to switching its own dial off, so the band stops asserting
     #: ``fast`` over requests that are being served standard.
     on_fast_refused: Callable[[str, str], Awaitable[None] | None] | None = None
+    #: Monotonic route-epoch metadata used to validate worker->parent route
+    #: mirroring without letting stale or request-level child faults overwrite
+    #: a newer parent route or primary recovery.
+    route_epoch_ms: int = 0
+    settled_at_ms: int = 0
+    settled_fault_kind: str | None = None
+    settled_verified: bool = False
 
     def fast_refused_for(self, selector: str) -> bool:
         return selector in self.fast_refused
@@ -3992,18 +4169,39 @@ class FailoverRouteState:
         else:
             self.fast_refused.discard(selector)
 
+    def probe_wake_event(self) -> asyncio.Event:
+        """Return the lazily created wake event for the recovery probe loop."""
+        if self._probe_wake is None:
+            self._probe_wake = asyncio.Event()
+        return self._probe_wake
+
+    def notify_probe_wake(self) -> None:
+        """Wake any waiting recovery-probe loop without requiring a running loop."""
+        wake = self._probe_wake
+        if wake is None:
+            return
+        try:
+            wake.set()
+        except RuntimeError:
+            pass
+
     def schedule_primary_probe(self, reason: str = "primary model recovered") -> bool:
         """Arm a one-shot primary probe for the next stream walk without settling.
 
         Returns ``False`` when no fallback is pinned. Leaves ``active``,
         ``primary_retry_at_ms``, and ``quota_pinned`` untouched and does NOT
         fire ``on_settle``: the primary earns the recovery transition only once
-        it serves a non-error response.
+        it serves a non-error response. Clears ``next_probe_at_ms`` so the
+        background recovery loop pauses until the next real turn consumes the
+        probe (if that turn fails on the primary, :meth:`rearm_primary_cooldown`
+        resumes the periodic cadence).
         """
         if self.active is None:
             return False
         self.primary_probe_pending = True
         self.primary_probe_reason = reason or "primary model recovered"
+        self.next_probe_at_ms = 0
+        self.notify_probe_wake()
         return True
 
     def consume_primary_probe(self) -> str | None:
@@ -4020,12 +4218,27 @@ class FailoverRouteState:
         self.primary_probe_pending = False
         self.primary_probe_reason = "primary model recovered"
 
+    def record_probe_failure(self, now_ms: int | None = None) -> None:
+        """Advance the periodic probe deadline after a transient probe failure."""
+        now = int(time.time() * 1000) if now_ms is None else now_ms
+        if self.probe_interval_ms > 0:
+            self.next_probe_at_ms = now + self.probe_interval_ms
+            self.primary_retry_at_ms = max(self.primary_retry_at_ms, self.next_probe_at_ms)
+        self.notify_probe_wake()
+
+    def stop_probing(self) -> None:
+        """Disable periodic background probing (e.g. permanent auth/billing/request error)."""
+        self.probe_eligible = False
+        self.next_probe_at_ms = 0
+        self.notify_probe_wake()
+
     def rearm_primary_cooldown(
         self,
         cooldown_ms: int,
         *,
         quota: bool = False,
         now_ms: int | None = None,
+        probe_eligible: bool | None = None,
     ) -> None:
         """Extend ``primary_retry_at_ms`` after a primary probe failed again.
 
@@ -4041,10 +4254,17 @@ class FailoverRouteState:
         would bypass ``USAGE_CHECK_TTL_S`` and ``primary_retry_due()`` and
         hammer the broken primary on every turn.
         """
+        now = int(time.time() * 1000) if now_ms is None else now_ms
         if cooldown_ms > 0:
-            now = int(time.time() * 1000) if now_ms is None else now_ms
             self.primary_retry_at_ms = max(self.primary_retry_at_ms, now + cooldown_ms)
         self.quota_pinned = quota
+        if probe_eligible is False:
+            self.probe_eligible = False
+            self.next_probe_at_ms = 0
+        elif self.probe_eligible and self.probe_interval_ms > 0:
+            self.next_probe_at_ms = now + max(self.probe_interval_ms, max(0, cooldown_ms))
+            self.primary_retry_at_ms = max(self.primary_retry_at_ms, self.next_probe_at_ms)
+        self.notify_probe_wake()
 
     async def activate(
         self,
@@ -4053,35 +4273,49 @@ class FailoverRouteState:
         *,
         cooldown_ms: int = 0,
         quota: bool = False,
+        probe_eligible: bool = False,
+        probe_initial_delay_ms: int = 0,
+        probe_interval_ms: int = 0,
+        preserve_probe_schedule: bool = False,
     ) -> None:
-        # Cancel any pending boot/boundary probe even when re-confirming the
-        # already-active fallback so a stale probe cannot linger after a fresh
-        # depleted/failure verdict.
-        self.cancel_primary_probe()
         if self.active == target:
             # Already on this route: nothing changed, so nothing is re-armed.
-            # The cooldown MUST NOT be bumped here. `stream_with_failover`
-            # calls `activate` on every request that enters the sticky
-            # fallback route, so bumping before this return turned a fixed
-            # post-failure cooldown into a sliding window: a user sending
-            # messages more often than the cooldown never reached
-            # `primary_retry_due()`, and stayed pinned to the fallback for the
-            # whole session even after the primary recovered. The docstring
-            # above promises a retry "only after primary_retry_at_ms", which
-            # is a deadline set when the route CHANGES, not on every use.
+            # Neither deadlines nor ``primary_probe_pending`` are touched here:
+            # ``stream_with_failover`` calls ``activate`` on every request that
+            # enters the sticky fallback route, so bumping deadlines turned a
+            # fixed cooldown into a sliding window, and cancelling a pending
+            # probe would race with a background recovery probe that just
+            # succeeded during an in-flight call.
             # The quota origin is sticky in the same direction: once a pin
-            # was placed on quota evidence it stays quota evidence (the
-            # preflight is the only quota pinner, and it re-pins on the same
-            # verdict), so a re-activation must not downgrade the marker.
+            # was placed on quota evidence it stays quota evidence, so a
+            # re-activation must not downgrade the marker.
             self.quota_pinned = self.quota_pinned or quota
             return
-        if cooldown_ms > 0:
-            self.primary_retry_at_ms = max(
-                self.primary_retry_at_ms,
-                int(time.time() * 1000) + cooldown_ms,
-            )
-        self.quota_pinned = quota
+        self.cancel_primary_probe()
+        now = int(time.time() * 1000)
+        if not preserve_probe_schedule:
+            if cooldown_ms > 0:
+                self.primary_retry_at_ms = max(
+                    self.primary_retry_at_ms,
+                    now + cooldown_ms,
+                )
+            self.quota_pinned = quota
+            if probe_eligible and probe_initial_delay_ms > 0:
+                self.probe_eligible = True
+                self.probe_interval_ms = max(0, int(probe_interval_ms))
+                self.next_probe_at_ms = now + max(int(probe_initial_delay_ms), max(0, cooldown_ms))
+                self.primary_retry_at_ms = max(self.primary_retry_at_ms, self.next_probe_at_ms)
+            else:
+                self.probe_eligible = False
+                self.next_probe_at_ms = 0
+                self.probe_interval_ms = 0
         self.active = target
+        self.activated_at_ms = now
+        self.route_epoch_ms = max(self.route_epoch_ms + 1, now)
+        self.settled_at_ms = now
+        self.settled_fault_kind = "quota" if quota else "server"
+        self.settled_verified = False
+        self.notify_probe_wake()
         if self.on_change is not None:
             result = self.on_change(target, reason)
             if inspect.isawaitable(result):
@@ -4129,7 +4363,17 @@ class FailoverRouteState:
         self.active = None
         self.primary_retry_at_ms = 0
         self.quota_pinned = False
+        self.activated_at_ms = 0
+        self.probe_eligible = False
+        self.next_probe_at_ms = 0
+        self.probe_interval_ms = 0
+        now_ms = int(time.time() * 1000)
+        self.route_epoch_ms = max(self.route_epoch_ms + 1, now_ms)
+        self.settled_at_ms = now_ms
+        self.settled_fault_kind = None
+        self.settled_verified = False
         self.cancel_primary_probe()
+        self.notify_probe_wake()
 
     async def clear_settled(self, reason: str) -> None:
         """Return the route to the primary and NOTIFY ``on_settle``.
@@ -4141,6 +4385,8 @@ class FailoverRouteState:
         was_fallback = self.active is not None
         self.clear()
         if was_fallback:
+            self.settled_at_ms = self.route_epoch_ms
+            self.settled_verified = True
             await self._settle(None, reason)
 
     async def _settle(self, target: FallbackTarget | None, reason: str) -> None:
@@ -5085,6 +5331,7 @@ class _AttemptLedger:
     """
 
     last: ProviderError | None = None
+    failover_state: str | None = None
 
 
 def _is_abort_error(exc: BaseException, signal: AbortSignal | None) -> bool:
@@ -5138,6 +5385,13 @@ async def stream_with_failover(
                 ):
                     exc.last_attempt = attempts.last
                 if (
+                    isinstance(exc, ProviderError)
+                    and exc.kind != "aborted"
+                    and exc.failover_state is None
+                    and attempts.failover_state is not None
+                ):
+                    exc.failover_state = attempts.failover_state
+                if (
                     route_state is not None
                     and route_state.active is not None
                     and probe_tracker.active
@@ -5149,9 +5403,15 @@ async def stream_with_failover(
                         (exc.retry_after_ms or 0) if isinstance(exc, ProviderError) else 0
                     )
                     exc_quota = isinstance(exc, ProviderError) and exc.kind == "quota"
+                    exc_permanent = isinstance(exc, ProviderError) and exc.kind in (
+                        "auth",
+                        "billing",
+                        "request",
+                    )
                     route_state.rearm_primary_cooldown(
                         max(60_000, probe_tracker.retry_after_ms, exc_retry_after),
                         quota=exc_quota,
+                        probe_eligible=(False if exc_permanent else None),
                     )
                     probe_tracker.rearmed = True
                 raise
@@ -5162,6 +5422,93 @@ async def stream_with_failover(
             )
     finally:
         await stream.aclose()
+
+
+async def _activate_fallback_route(
+    route_state: FailoverRouteState,
+    target: FallbackTarget,
+    *,
+    reported: ProviderError | None,
+    primary_last_error: ProviderError | None,
+    primary_last_retry_after_ms: int,
+    probing_primary: bool,
+    probe_tracker: _PrimaryProbeTracker | None,
+    retry: RetrySettings,
+    primary_provider: str,
+) -> None:
+    """Activate ``target`` on ``route_state`` using primary-scoped pin metadata.
+
+    Extracted from :func:`_stream_with_failover_events` to keep its control-flow
+    graph within Pyright's analysis ceiling while preserving both #5447's
+    short-burst 429 cooldown sizing and #5482's primary-scoped recovery-probe
+    schedule preservation.
+    """
+    # Recovery-probe eligibility and quota-pin origin come strictly from the
+    # primary target's own final failure. When a walk started already pinned on
+    # one fallback and is moving to a second fallback without retrying the
+    # primary, preserve the primary's existing ``quota_pinned`` flag, cooldown,
+    # and probe schedule so a fallback hop's 429 or 503 cannot rewrite why the
+    # primary was pinned off.
+    preserve_probe_schedule = primary_last_error is None and route_state.active is not None
+    # When resuming the already-pinned fallback after a failed primary probe,
+    # pass the primary probe's own quota flag so a fallback hop's ``reported``
+    # error during loop-back cannot re-set ``quota_pinned``.
+    pin_quota = (
+        route_state.quota_pinned
+        if preserve_probe_schedule
+        else (
+            probe_tracker.quota_failure
+            if probing_primary and probe_tracker is not None and route_state.active == target
+            else (
+                primary_last_error.kind == "quota"
+                if primary_last_error is not None
+                else (reported is not None and reported.kind == "quota")
+            )
+        )
+    )
+    pin_probe_eligible = (
+        is_recovery_probe_eligible(
+            primary_last_error,
+            retry=retry,
+            primary_provider=primary_provider,
+        )
+        if primary_last_error is not None
+        else False
+    )
+    cooldown_err = primary_last_error if primary_last_error is not None else reported
+    cooldown_retry_after_ms = (
+        primary_last_retry_after_ms
+        if primary_last_error is not None
+        else ((reported.retry_after_ms or 0) if reported is not None else 0)
+    )
+    if (
+        cooldown_err is not None
+        and cooldown_err.kind == "quota"
+        and 0 < cooldown_retry_after_ms <= 15_000
+    ):
+        # Short burst RPM/TPM 429s advertise a brief retry window; size outer
+        # fallback cooldown proportionately instead of a full 60s pin that
+        # busts prompt cache over a 2-second burst.
+        cooldown_ms = max(15_000, cooldown_retry_after_ms)
+    else:
+        cooldown_ms = max(60_000, cooldown_retry_after_ms)
+    primary_cooldown_ms = 0 if preserve_probe_schedule else cooldown_ms
+    # A pin placed on quota evidence (a 429 walk, not a transport outage) is
+    # re-probed at every message boundary when ``usageAwareFallback`` is
+    # enabled. Transport pins (and quota pins when usage-aware fallback is off)
+    # keep the cooldown / probe timer.
+    await route_state.activate(
+        target,
+        settle_reason_for_target(route_state, target, reported),
+        cooldown_ms=primary_cooldown_ms,
+        quota=pin_quota,
+        probe_eligible=pin_probe_eligible,
+        probe_initial_delay_ms=(retry.recovery_probe_initial_delay_ms if pin_probe_eligible else 0),
+        probe_interval_ms=(retry.recovery_probe_interval_ms if pin_probe_eligible else 0),
+        preserve_probe_schedule=preserve_probe_schedule,
+    )
+    if reported is not None:
+        route_state.settled_fault_kind = reported.kind
 
 
 async def _stream_with_failover_events(
@@ -5324,6 +5671,26 @@ async def _stream_with_failover_events(
     # strict pin's cross-vendor exclusions are already applied by construction
     # above, so the sweep cannot be a back door around the pin policy.
     full_targets = list(targets)
+    fallback_off = (
+        "retry.enabled"
+        if not retry.enabled
+        else "retry.modelFallback" if not retry.model_fallback else None
+    )
+    hops_tried = tuple(dict.fromkeys(t.selector for t in full_targets if t != primary_target))
+    exhaustion_failover_state = (
+        "disabled"
+        if fallback_off is not None
+        else ("exhausted" if hops_tried else "none_configured")
+    )
+    if _attempts is not None:
+        # Only propagate ``"disabled"`` / ``"none_configured"`` to early-exit
+        # raises (non-failover primary 400/403, mid-stream cuts, ``fail_closed``,
+        # input refusals, connectivity loss). ``"exhausted"`` is stamped
+        # exclusively at the genuine walk-exhaustion tail once configured hops
+        # have actually been walked.
+        _attempts.failover_state = (
+            exhaustion_failover_state if exhaustion_failover_state != "exhausted" else None
+        )
     probing_primary = False
     probe_reason = "primary model recovered"
     if route_state is not None:
@@ -5353,6 +5720,12 @@ async def _stream_with_failover_events(
 
     reported: ProviderError | None = None
     reported_score = -1
+    # Track the PRIMARY target's own final failure separately from ``reported``
+    # (which ranks failures across all hops): recovery-probe eligibility must be
+    # decided solely from why the primary failed, never from a later fallback
+    # hop's error.
+    primary_last_error: ProviderError | None = None
+    primary_last_retry_after_ms = 0
     clients: dict[tuple[str, str | None], "WireClient"] = {}
     rng = random.Random()
 
@@ -5509,7 +5882,9 @@ async def _stream_with_failover_events(
         # not a licence to re-send them), and the end-event stamp must stay
         # true for whichever attempt answers (QA Q-1).
         pristine = request if target == primary_target else request.with_model(spec)
-        current_request = _request_with_degradations(pristine, input_refusal_degradations)
+        current_request = _request_with_degradations(
+            _request_naming_serving_model(pristine), input_refusal_degradations
+        )
         if (
             route_state is not None
             and getattr(current_request.model, "fast_mode", False)
@@ -5532,23 +5907,16 @@ async def _stream_with_failover_events(
             and target != primary_target
             and not (request.purpose != "turn" and route_state.active == target)
         ):
-            cooldown_ms = max(60_000, reported.retry_after_ms or 0) if reported else 60_000
-            # When resuming the already-pinned fallback after a failed primary
-            # probe, pass the primary probe's own quota flag so a fallback hop's
-            # ``reported`` error during loop-back cannot re-set ``quota_pinned``.
-            pin_quota = (
-                _probe_tracker.quota_failure
-                if probing_primary and _probe_tracker is not None and route_state.active == target
-                else (reported is not None and reported.kind == "quota")
-            )
-            # A pin placed on quota evidence (a 429 walk, not a transport
-            # outage) is re-probed at every message boundary when
-            # ``usageAwareFallback`` is enabled. Transport pins keep the cooldown.
-            await route_state.activate(
+            await _activate_fallback_route(
+                route_state,
                 target,
-                settle_reason_for_target(route_state, target, reported),
-                cooldown_ms=cooldown_ms,
-                quota=pin_quota,
+                reported=reported,
+                primary_last_error=primary_last_error,
+                primary_last_retry_after_ms=primary_last_retry_after_ms,
+                probing_primary=probing_primary,
+                probe_tracker=_probe_tracker,
+                retry=retry,
+                primary_provider=request.model.provider,
             )
         state = AuthRetryKeyState()
         error: BaseException | None = None
@@ -5570,6 +5938,10 @@ async def _stream_with_failover_events(
         # the credential (rotation does not reset it) and not the turn.
         model_flap_retries = 0
         retry_same_key = False
+        # Deferred fast-mode refusal for plain 429s: only latch after standard
+        # speed actually serves cleanly so a true account-wide 429 does not
+        # permanently flip the user's fast dial off.
+        pending_fast_refusal: tuple[str, str] | None = None
         # Requests aimed at THIS target's provider that came back a server-side
         # fault, counted across every credential it rotates through.
         #
@@ -5603,12 +5975,16 @@ async def _stream_with_failover_events(
 
         def _note_target_error(err: ProviderError) -> None:
             nonlocal target_retry_after_ms, target_quota_failure, target_non_abort_failure
+            nonlocal primary_last_error, primary_last_retry_after_ms
             target_retry_after_ms = max(target_retry_after_ms, err.retry_after_ms or 0)
             target_quota_failure = target_quota_failure or err.kind == "quota"
             target_non_abort_failure = target_non_abort_failure or err.kind != "aborted"
-            if _probe_tracker is not None and target == primary_target:
-                _probe_tracker.retry_after_ms = target_retry_after_ms
-                _probe_tracker.quota_failure = target_quota_failure
+            if target == primary_target:
+                primary_last_error = err
+                primary_last_retry_after_ms = target_retry_after_ms
+                if _probe_tracker is not None:
+                    _probe_tracker.retry_after_ms = target_retry_after_ms
+                    _probe_tracker.quota_failure = target_quota_failure
 
         while state.attempts <= AUTH_RETRY_MAX_ATTEMPTS:
             if signal is not None and signal.aborted:
@@ -5991,6 +6367,17 @@ async def _stream_with_failover_events(
                 # cascade applies (`read_only`): a decorative call running beside
                 # a user's turn must not move that turn's routing, and restoring
                 # priority is as much a routing decision as removing it.
+                if route_state is not None and not failed_terminal and not request.isolated:
+                    now_settled = int(time.time() * 1000)
+                    route_state.settled_verified = True
+                    route_state.settled_at_ms = now_settled
+                    if target == primary_target:
+                        route_state.route_epoch_ms = max(
+                            route_state.route_epoch_ms + 1, now_settled
+                        )
+                    if pending_fast_refusal is not None:
+                        await route_state.record_fast_refusal(*pending_fast_refusal)
+                        pending_fast_refusal = None
                 if not request.isolated:
                     _clear_demotion(auth, provider, access)
                     if failed_terminal:
@@ -6018,6 +6405,18 @@ async def _stream_with_failover_events(
                         except Exception:
                             # Local bookkeeping must never replay a served turn.
                             logger.warning("Account affinity receipt could not be retained")
+                    warm_sticky = getattr(auth, "record_warm_sticky_success", None)
+                    if (
+                        successful_terminal
+                        and not failed_terminal
+                        and access is not None
+                        and access.credential_id > 0
+                        and callable(warm_sticky)
+                    ):
+                        try:
+                            warm_sticky(provider, session_id, access.credential_id)
+                        except Exception:
+                            logger.debug("Warm sticky timestamp update failed", exc_info=True)
                 if buffered is None:
                     return  # clean completion; a buffered stream flushes below
             except asyncio.CancelledError:
@@ -6093,9 +6492,14 @@ async def _stream_with_failover_events(
                         # Isolated errands (naming, compaction) must not move
                         # session state — the same rule the cascade applies to
                         # them everywhere else — so the latch and the notice
-                        # are the turn's to record. An errand that hits the
-                        # refusal simply retries at standard speed silently.
-                        await route_state.record_fast_refusal(refused_selector, exc.message)
+                        # are the turn's to record. Explicit refusal markers
+                        # latch immediately; plain 429s wait for the standard-
+                        # speed retry to succeed so an account-wide 429 does
+                        # not falsely switch fast mode off.
+                        if is_fast_mode_refusal(exc.status, exc.message):
+                            await route_state.record_fast_refusal(refused_selector, exc.message)
+                        else:
+                            pending_fast_refusal = (refused_selector, exc.message)
                     retry_same_key = True
                     continue
                 if (
@@ -6594,9 +6998,19 @@ async def _stream_with_failover_events(
             # already-pinned fallback below hits ``activate``'s
             # ``self.active == target`` fast path (zero route churn, zero
             # settle edge, and deliberately no cooldown bump).
+            primary_probe_still_eligible = is_recovery_probe_eligible(
+                primary_last_error,
+                retry=retry,
+                primary_provider=request.model.provider,
+            )
             route_state.rearm_primary_cooldown(
                 max(60_000, target_retry_after_ms),
                 quota=target_quota_failure,
+                probe_eligible=(
+                    False
+                    if (primary_last_error is not None and not primary_probe_still_eligible)
+                    else None
+                ),
             )
             if _probe_tracker is not None:
                 _probe_tracker.rearmed = True
@@ -6667,12 +7081,6 @@ async def _stream_with_failover_events(
             await _abortable_sleep(delay_ms, signal)
         pending = revisit
 
-    fallback_off = (
-        "retry.enabled"
-        if not retry.enabled
-        else "retry.modelFallback" if not retry.model_fallback else None
-    )
-    hops_tried = tuple(dict.fromkeys(t.selector for t in full_targets if t != primary_target))
     if pinned and pin_selector is not None:
         # A pinned child that ends the walk without serving fails LEGIBLY,
         # never with a bare provider error: under strict the refusal says the
@@ -6689,6 +7097,7 @@ async def _stream_with_failover_events(
             hops_tried=hops_tried,
             fallback_off=fallback_off,
         )
+        error.failover_state = exhaustion_failover_state
         if reported is not None:
             raise error from reported
         raise error
@@ -6703,8 +7112,14 @@ async def _stream_with_failover_events(
                 fallback_off=fallback_off,
                 chain_configured=chain_configured,
             )
+        reported.failover_state = exhaustion_failover_state
         raise reported
-    raise ProviderError(None, f"Failover exhausted for '{primary_selector}'", retryable=False)
+    raise ProviderError(
+        None,
+        f"Failover exhausted for '{primary_selector}'",
+        retryable=False,
+        failover_state=exhaustion_failover_state,
+    )
 
 
 async def _retain_ultra_outcome(
@@ -7697,24 +8112,75 @@ def dead_grant_reason(auth: Any, provider: str) -> tuple[bool, str | None]:
     if not callable(is_dead) or not isinstance(auth, CredentialLister):
         return False, None
     try:
-        rows = [row for row in auth.list_credentials(provider) if row.disabled_cause is None]
-        if provider == "google-ai-ultra":
-            from local_operator.providers.auth_store import AuthStore
+        # Lazy like the former Ultra-only AuthStore import: failover and the
+        # store import each other elsewhere, so neither may gain a module-level
+        # dependency on the other here.
+        from local_operator.providers.auth_store import aggregate_dead_grant_rows
 
-            selected = AuthStore.google_ai_ultra_account(rows)
-            rows = [selected] if selected is not None else []
-        if not rows or not all(row.credential_type == "oauth" and is_dead(row.id) for row in rows):
-            return False, None
-        reason_of = getattr(auth, "grant_dead_reason", None)
-        reasons: set[str | None] = {None}
-        if callable(reason_of):
-            reasons = {
-                value if isinstance(value, str) else None
-                for value in (reason_of(row.id) for row in rows)
-            }
+        reason_of: Any = None
+        reason_loaded = False
+
+        def read_reason(row: Any) -> Any:
+            nonlocal reason_of, reason_loaded
+            if not reason_loaded:
+                # Preserve the old lazy, optional adapter lookup: it happened
+                # only after every effective row was known to be dead.
+                reason_of = getattr(auth, "grant_dead_reason", None)
+                reason_loaded = True
+            return reason_of(row.id) if callable(reason_of) else None
+
+        rows = [row for row in auth.list_credentials(provider) if row.disabled_cause is None]
+        return aggregate_dead_grant_rows(
+            rows,
+            provider,
+            row_is_dead=lambda row: bool(is_dead(row.id)),
+            row_dead_reason=read_reason,
+        )
     except Exception:  # noqa: BLE001 - diagnosis must never mask the real failure
         return False, None
-    return True, (reasons.pop() if len(reasons) == 1 else None)
+
+
+def dead_grant_rows(auth: Any, provider: str) -> tuple[list[Any], int]:
+    """``(dead_rows, enabled_count)``: the signed-out OAuth rows of ``provider``.
+
+    The PARTIAL counterpart of :func:`dead_grant_reason`, which answers only
+    when every row is dead. One signed-out account beside a live one is
+    silent there by design (the provider can still serve), yet it is exactly
+    the remedy an operator needs when the live account runs out: on
+    2026-12-17 a logged-out second Anthropic account with 71% of its week left
+    went unnoticed while sessions ran on a fallback for hours. Same duck typing
+    and same fail-quiet contract: any error answers "none dead".
+    """
+    is_dead = getattr(auth, "grant_is_dead", None)
+    if not callable(is_dead) or not isinstance(auth, CredentialLister):
+        return [], 0
+    try:
+        rows = [row for row in auth.list_credentials(provider) if row.disabled_cause is None]
+        dead = [row for row in rows if row.credential_type == "oauth" and is_dead(row.id)]
+    except Exception:  # noqa: BLE001 - diagnosis must never mask the real failure
+        return [], 0
+    return dead, len(rows)
+
+
+def partial_sign_out_text(provider: str, total: int, identity: str, *, locale: str) -> str:
+    """The keyed "1 of N sign-ins is signed out" sentence, rendered in ``locale``.
+
+    Rendered HERE, beside :func:`sign_in_required_text`, for the same reason:
+    the ``wire.providers.reauth`` namespace is deferred from the eager client
+    bundle, so only finished text may leave this module. ``identity`` must
+    already be display-masked by the caller.
+    """
+    from local_operator.i18n.keys import wire_providers_reauth
+    from local_operator.i18n.messages import render
+    from local_operator.providers.login_catalog import picker_label
+
+    message = wire_providers_reauth.partial_sign_out(
+        total=str(total),
+        label=picker_label(provider, provider),
+        identity=identity,
+        provider=provider,
+    )
+    return render(message.code, dict(message.params), locale=locale)
 
 
 def sign_in_required_text(

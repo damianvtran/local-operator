@@ -1,0 +1,45 @@
+{
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.false.description": {
+    "role": "boolean choice description",
+    "tone": "plain",
+    "note": "Short lowercase fragment describing OFF: remain on the fallback until a user-message boundary checks again."
+  },
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.true.description": {
+    "role": "boolean choice description",
+    "tone": "plain",
+    "note": "Short lowercase fragment describing ON: run periodic background probes against the primary model."
+  },
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.help": {
+    "role": "settings row help",
+    "tone": "plain, precise",
+    "note": "Explains that an async lightweight probe checks if the primary model recovered after a transient failover so sessions do not stay on a fallback unnecessarily."
+  },
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.label": {
+    "role": "settings row label (boolean toggle)",
+    "tone": "plain",
+    "maxCells": 29,
+    "note": "Boolean toggle under Failover: periodically probe whether the primary model recovered after a transient failover. Keep within 29 cells."
+  },
+  "wire.settings.recovery_probe.retry_recoveryprobeinitialdelayms.help": {
+    "role": "settings row help",
+    "tone": "plain, precise",
+    "note": "Carries bounds (60000-86400000) and default (900000, i.e. 15 min) in milliseconds."
+  },
+  "wire.settings.recovery_probe.retry_recoveryprobeinitialdelayms.label": {
+    "role": "numeric setting label",
+    "tone": "plain",
+    "maxCells": 29,
+    "note": "Delay in milliseconds before the first background recovery probe after failover. Keep '(ms)' unit and fit within 29 cells."
+  },
+  "wire.settings.recovery_probe.retry_recoveryprobeintervalms.help": {
+    "role": "settings row help",
+    "tone": "plain, precise",
+    "note": "Carries bounds (60000-86400000) and default (1800000, i.e. 30 min) in milliseconds."
+  },
+  "wire.settings.recovery_probe.retry_recoveryprobeintervalms.label": {
+    "role": "numeric setting label",
+    "tone": "plain",
+    "maxCells": 29,
+    "note": "Interval in milliseconds between subsequent background recovery probes while the primary remains unavailable. Keep '(ms)' unit and fit within 29 cells."
+  }
+}

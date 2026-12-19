@@ -155,10 +155,23 @@ _WRITES = (
     ("POST", f"{BASE}/notices/1/shown", None),
     ("POST", f"{BASE}/notice-due", {"surface": "desktop"}),
 )
-_ALL = (("GET", BASE, None), ("GET", f"{BASE}/non-team-card", None), *_WRITES)
+_PURPOSE = f"{BASE}/work-false-positive"
+_ALL = (
+    ("GET", BASE, None),
+    ("GET", f"{BASE}/non-team-card", None),
+    *_WRITES,
+    ("GET", f"{_PURPOSE}?tenant_id={TENANT}", None),
+    ("POST", f"{_PURPOSE}/offer", {"tenant_id": TENANT}),
+    ("POST", f"{_PURPOSE}/withdraw", {"tenant_id": TENANT}),
+    (
+        "POST",
+        f"{_PURPOSE}/accept",
+        {"tenant_id": TENANT, "offer_id": "a" * 32, "disclosure_digest": "sha256:" + "b" * 64},
+    ),
+)
 
 
-def test_the_route_set_is_exactly_the_contract_and_has_no_grant_route() -> None:
+def test_the_route_set_is_exactly_the_contract_and_has_no_base_grant_route() -> None:
     served = {
         (method, getattr(route, "path", ""))
         for route in guard_routes.router.routes
@@ -173,6 +186,10 @@ def test_the_route_set_is_exactly_the_contract_and_has_no_grant_route() -> None:
         ("POST", f"{BASE}/reports/{{draft_id}}/discard"),
         ("POST", f"{BASE}/notices/{{notice_id}}/shown"),
         ("POST", f"{BASE}/notice-due"),
+        ("GET", _PURPOSE),
+        ("POST", f"{_PURPOSE}/offer"),
+        ("POST", f"{_PURPOSE}/accept"),
+        ("POST", f"{_PURPOSE}/withdraw"),
         # C4 work-only frozen desktop routes
         ("GET", f"{BASE}/work-scope"),
         ("PUT", f"{BASE}/work-scope"),
@@ -184,9 +201,9 @@ def test_the_route_set_is_exactly_the_contract_and_has_no_grant_route() -> None:
         ("POST", f"{BASE}/sessions/{{session_id}}/private"),
         ("POST", f"{BASE}/sessions/{{session_id}}/finish"),
     }
-    # A grant is answered only by the typed guard_consent card; a report is never
-    # confirmed from this plane. No path may even be NAMED like either.
-    for _method, path in served:
+    # Only this independent, typed choice can accept an offer. There is
+    # still no generic grant, base consent, or draft confirmation endpoint.
+    for _method, path in served - {("POST", f"{_PURPOSE}/accept")}:
         assert not any(
             word in path for word in ("accept", "approve", "grant", "confirm", "consent")
         )
@@ -194,6 +211,8 @@ def test_the_route_set_is_exactly_the_contract_and_has_no_grant_route() -> None:
 
 def test_the_capability_is_advertised_and_the_relay_may_republish_it() -> None:
     assert feature_flags()["guard"] == 1
+    assert feature_flags()["guard_work_false_positive"] == 1
+    assert "guard_work_false_positive" in DESKTOP_ONLY_FEATURES
     # L2d: the phone relay serves its own twin at /api/guard*, so the key is no longer
     # desktop-only. The relay still withholds it unless the twin is mounted
     # (tests/unit/mobile/test_guard_relay.py pins both directions).

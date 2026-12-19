@@ -310,10 +310,26 @@ def observe_authorization(op: dict[str, Any]) -> Callable[[str, bool], None]:
     Publishes whether a browser opened and, when none did, the URL a client
     can offer as a link. The URL is a one-time PKCE authorization request to
     the provider, not a credential, and the desktop plane is already behind the
-    bearer token.
+    bearer token. The shared auth guard runs before either write so a direct
+    observer caller cannot bypass the launcher/redirect validation. Refusals
+    are recorded with the same sanitized message and never raise into the SDK.
     """
 
     def observe(url: str, opened: bool) -> None:
+        from local_operator.mcp.auth import (
+            McpAuthorizationUrlError,
+            validate_authorization_url,
+        )
+
+        try:
+            url = validate_authorization_url(url)
+        except McpAuthorizationUrlError as exc:
+            # AUTHORIZATION_OBSERVER's contract is non-raising. Leave both
+            # publication fields untouched, but leave an observable, sanitized
+            # failure for a direct caller rather than silently dropping it.
+            op["status"] = "failed"
+            op["message"] = str(exc)
+            return
         op["browser_opened"] = bool(opened)
         op["authorization_url"] = url
 

@@ -822,9 +822,8 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ToolDocOp(
                 op="take_up",
                 blurb=(
-                    "Fetch the FULL screened body of one message and verify it "
-                    "against the body_sha256 the wake payload carried. A mismatch "
-                    "is a hold: nothing acked, no text returned."
+                    "Fetch one message's FULL screened body and verify its wake "
+                    "body_sha256; mismatch holds (no ack, no text)."
                 ),
             ),
             ToolDocOp(
@@ -876,11 +875,9 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ToolDocOp(
                 op="shared_conversations",
                 blurb=(
-                    "Conversations your OWNER explicitly shared with you (the "
-                    "chief-of-staff read grant). Metadata only. A conversation "
-                    "that was not shared never appears; a revoked grant takes "
-                    "effect immediately, and every page you read is audited on "
-                    "the hub."
+                    "Owner-shared conversations (chief-of-staff read grant); "
+                    "metadata only. Unshared rooms stay hidden, revokes apply "
+                    "immediately, and reads are hub-audited."
                 ),
             ),
             ToolDocOp(
@@ -975,8 +972,8 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
         notes=(
             "Operational constraints:\n"
             "\n"
-            "- Wake excerpts are bounded: `take_up` verifies the full screened "
-            "body's sha256. Mismatch is a HOLD; never ack or relay it.\n"
+            "- Wake excerpts are bounded; `take_up` verifies body sha256 "
+            "(mismatch = HOLD, never ack/relay).\n"
             "- No `decide` op: only the recipient HUMAN's ask-queue Approve/Deny "
             "answer may call it. Decline, dismiss or timeout leaves it pending. "
             "Decision outcomes are server-generated, never free-text approvals.\n"
@@ -997,6 +994,9 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "CSV/Markdown uses existing screening and exact file-set grants, "
             "not sender, incident or extension exemptions.\n"
             "- IMAGES: no base64 in bodies; `attachments` if hub allows.\n"
+            "- CITE: link alerts, threads, messages, channels & DMs as "
+            "`[Label](bridge://bcv_…[/bcmsg_root[/bcmsg_reply]])` using `cite:` "
+            "URIs, not bare `#channel`/`seq`.\n"
             "- Any session may collaborate; `take_up`/`ack`/`send`/`reply`, "
             "`channels` and `shared_*` are chief-of-staff only. `not_designated` "
             "is not an account problem or retryable: hand off to that session."
@@ -1581,26 +1581,24 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
         ops=(
             ToolDocOp(
                 op="status",
-                blurb=(
-                    "Read-only companion status, permissions, displays, "
-                    "and active lease (never launches)."
-                ),
+                blurb="Read-only host status, permissions, displays, lease.",
             ),
             ToolDocOp(
                 op="apps",
-                blurb="List windows (operation='list') or focus/launch a target app.",
+                blurb="List apps/windows (pid, window_id, flags, bounds, title) or focus/launch.",
                 fields=("operation", "app_id", "window_id", "app_ids", "cursor_scope"),
             ),
             ToolDocOp(
                 op="observe",
                 blurb=(
-                    "Tier 0 AX tree/diff (ax, ax_diff) or Tier 1 single-shot "
-                    "screenshot (window_screenshot, screenshot)."
+                    "AX tree/diff (ax, ax_diff), Vision OCR (ocr), or screenshot "
+                    "(window_screenshot, screenshot; include_ocr=True)."
                 ),
                 fields=(
                     "app_id",
                     "window_id",
                     "mode",
+                    "include_ocr",
                     "base_observation_id",
                     "max_depth",
                     "line_budget",
@@ -1611,10 +1609,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ),
             ToolDocOp(
                 op="ground",
-                blurb=(
-                    "System 1 visual target grounding (Jev 1.14 with fast-vision "
-                    "fallback) returning calibrated ClickAction coordinates."
-                ),
+                blurb="Locate target via Vision OCR first (fallback Jev/VLM); emits click_action.",
                 fields=(
                     "target_description",
                     "observation_id",
@@ -1630,10 +1625,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ),
             ToolDocOp(
                 op="act",
-                blurb=(
-                    "Run one validated action bound to observation_id "
-                    "(semantic ax_action preferred over pointer coords)."
-                ),
+                blurb="Run one action (auto-acquires direct input lease).",
                 fields=(
                     "app_id",
                     "window_id",
@@ -1646,10 +1638,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ),
             ToolDocOp(
                 op="batch",
-                blurb=(
-                    "Run an ordered sequence of pre-verified actions on one "
-                    "target app; stops at first failure."
-                ),
+                blurb="Run ordered actions on one app; stops on failure.",
                 fields=(
                     "app_id",
                     "window_id",
@@ -1662,31 +1651,48 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ),
             ToolDocOp(
                 op="lease_acquire",
-                blurb=(
-                    "One app per lease. Background needs an explicit window_id from apps list; "
-                    "input permits foreground control; stream is opt-in."
-                ),
+                blurb="Acquire input, background (window_id), or stream lease.",
                 fields=("app_id", "window_id", "lease_mode", "ttl_s", "app_ids", "cursor_scope"),
             ),
             ToolDocOp(
                 op="lease_release",
-                blurb="Release active desktop lease and stop any capture stream.",
+                blurb="Release lease and stop stream.",
                 fields=("lease_id",),
             ),
             ToolDocOp(
                 op="permissions_guide",
-                blurb=(
-                    "Read-only permission state and instructions "
-                    "(never opens windows from agent_tool)."
-                ),
+                blurb="Read-only permission state/guide.",
                 fields=("permission",),
             ),
             ToolDocOp(
-                op="worker_start",
-                blurb=(
-                    "Start a steerable worker. Single-app workers default to background; "
-                    "specify lease_mode='input' if foreground control is required."
+                op="record_start",
+                blurb="Start H.264 MP4 recording (window/display).",
+                fields=(
+                    "path",
+                    "scope",
+                    "app_id",
+                    "window_id",
+                    "fps",
+                    "max_width",
+                    "show_cursor",
+                    "timeout_s",
+                    "max_bytes",
+                    "record_events",
+                    "app_ids",
                 ),
+            ),
+            ToolDocOp(
+                op="record_stop",
+                blurb="Stop recording and finalize MP4.",
+                fields=("recording_id",),
+            ),
+            ToolDocOp(
+                op="record_status",
+                blurb="Read-only recording stats and auto-stop receipt.",
+            ),
+            ToolDocOp(
+                op="worker_start",
+                blurb="Start worker (defaults background; pass lease_mode='input' for foreground).",
                 fields=(
                     "goal",
                     "app_id",
@@ -1699,35 +1705,47 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ),
             ToolDocOp(
                 op="worker_status",
-                blurb="Peer into a live or finished worker's state and redacted trajectory.",
+                blurb="Read worker state/trajectory.",
                 fields=("worker_id", "from_step", "to_step", "tail", "after_seq"),
             ),
             ToolDocOp(
                 op="worker_steer",
-                blurb="Steer a running worker mid-flight (instruct, pause, resume, cancel).",
+                blurb="Steer worker (instruct/pause/resume/cancel).",
                 fields=("worker_id", "command", "instruction"),
             ),
             ToolDocOp(
                 op="worker_stop",
-                blurb="Cancel a worker and immediately release its desktop lease.",
+                blurb="Cancel worker and release lease.",
                 fields=("worker_id",),
             ),
         ),
         notes=(
-            "Never use computer to bypass browser authorization or site denials. "
-            "Background requires background_ax (Mac/Windows): AX press/set_value and waits "
-            "only; no helper activation or input fallback. The app may open UI. "
-            "For a cross-app goal set cursor_scope='desktop' from the first step and "
-            "on each new lease. Scope is inherited, presentation only; background always "
-            "stays app-only. Release before switching apps. Once Local Operator Computer has "
-            "OS permissions, all non-restricted apps are allowed without per-app "
-            "approvals unless listed on the user's Computer block list (`Settings -> "
-            "Computer` or `lop computer blocklist`), and the hard non-overridable "
-            "deny-list (SecurityAgent, LocalAuthentication, Keychain, System Settings, "
-            "Passwords, password managers, TCC/consent sheets, UAC/Secure Desktop, "
-            "polkit/pinentry, password/secure fields) is always enforced. `app_ids` only "
-            "narrows scope. Element refs are `e1`, `e2`, ... (no `@`). Canonical keys "
-            "use `meta`/`ctrl`/`alt`/`shift` (never `cmd`/`command`)."
+            "Actions (1-line schemas):\n"
+            '- ax_action: {"kind":"ax_action","observation_id":"...","ref":"e1",'
+            '"ax_op":"press"|"set_value"|"focus"|"show_menu"|"raise","value":"..."}\n'
+            '- click: {"kind":"click","observation_id":"...","frame_id":"...","x":int,"y":int}\n'
+            '- double_click: {"kind":"double_click","observation_id":"...",'
+            '"frame_id":"...","x":int,"y":int}\n'
+            '- type: {"kind":"type","observation_id":"...","text":"..."}\n'
+            '- key: {"kind":"key","observation_id":"...","keys":["meta","k"]} '
+            "(meta, never cmd/command)\n"
+            '- scroll: {"kind":"scroll","observation_id":"...","frame_id":"...",'
+            '"x":int,"y":int,"delta_x":0,"delta_y":-3}\n'
+            '- drag: {"kind":"drag","observation_id":"...","frame_id":"...",'
+            '"start_x":0,"start_y":0,"end_x":10,"end_y":10}\n'
+            '- wait: {"kind":"wait","observation_id":"...","duration_ms":250}\n'
+            '- wait_until: {"kind":"wait_until","observation_id":"...",'
+            '"until":"ax_change"|"window_title"|"element_present"|"visual_change"|"motion_stop",'
+            '"match":"..."}\n'
+            "Rules: Never bypass browser denials. Direct foreground calls auto-acquire an input "
+            "lease; with cursor_scope='desktop', focusing/acting on another allowed app switches "
+            "leases seamlessly. Background requires background_ax (AX press/set_value & waits "
+            "only; app-only; no auto-switch). Multi-app recording: record_start(scope='display', "
+            "record_events=True) -> drive apps with cursor_scope='desktop' -> record_stop(). "
+            "On window_off_space, focus the app or record_start(scope='display'). Blanket access "
+            "applies except user blocklist (`Settings -> Computer` / `lop computer blocklist`) "
+            "and hard deny-list (SecurityAgent, LocalAuthentication, Keychain, System Settings, "
+            "Passwords, password managers, TCC/UAC/polkit, secure fields). `app_ids` only narrows."
         ),
     ),
 }

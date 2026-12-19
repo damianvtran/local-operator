@@ -487,11 +487,23 @@ class LiveInlineUiEnvelope(InlineUiEnvelope):
     text: str
 
 
+def base_inline_ui_envelope(envelope: Any) -> dict[str, Any]:
+    """Remove only provider cards while retaining base prose and valid siblings."""
+    from local_operator.session.runtime.inline_ui_egress import filter_provider_carrier
+
+    filtered = filter_provider_carrier({"inline_ui": envelope}, capable=False)
+    base = filtered.get("inline_ui")
+    return base if isinstance(base, dict) else {"version": 1, "messages": {}}
+
+
 def read_live_inline_ui(data: object) -> dict[str, LiveInlineUiEnvelope | None]:
     """Read the shape of the authenticated runtime's already-validated sidecar."""
     if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1:
         return {}
     messages = data.get("messages")
+    if not isinstance(messages, dict):
+        return {}
+    messages = base_inline_ui_envelope(data).get("messages", {})
     if not isinstance(messages, dict):
         return {}
     decoded: dict[str, LiveInlineUiEnvelope | None] = {}
@@ -549,6 +561,9 @@ def project_live_inline_ui(
     """
     if not messages:
         return {}
+    messages = base_inline_ui_envelope({"version": 1, "messages": dict(messages)}).get(
+        "messages", {}
+    )
     return {
         row.id: envelope
         for row in projection.transcript
@@ -560,7 +575,10 @@ def project_live_inline_ui(
 
 def durable_inline_ui(rows: Iterable[TranscriptEntry]) -> dict[str, Any]:
     """Build bounded overlays for visible durable rows, using their marked source."""
-    from local_operator.session.runtime.inline_ui_egress import _attach
+    from local_operator.session.runtime.inline_ui_egress import (
+        _attach,
+        filter_provider_carrier,
+    )
 
     frame: dict[str, Any] = {}
     for row in rows:
@@ -573,7 +591,92 @@ def durable_inline_ui(rows: Iterable[TranscriptEntry]) -> dict[str, Any]:
             capabilities=frozenset({INLINE_UI_V1}),
         )
         _attach(frame, row.id, projection, include_text=True)
-    return frame
+    # ``frame`` is a CARRIER ({"inline_ui": envelope}) -- callers read
+    # ``["inline_ui"]`` from it or merge it into a history body -- so it is
+    # filtered as one. Wrapping it with ``base_inline_ui_envelope`` (which takes
+    # an envelope) nested it one level too deep and silently dropped every
+    # durable overlay. The base projection above never carries a provider
+    # placement; this is defense in depth that must not reshape base overlays.
+    return filter_provider_carrier(frame, capable=False)
+
+
+def _provider_recovery_details(
+    raw_text: str,
+    *,
+    provider_failure: Any | None = None,
+    cut_off: bool = False,
+    aborted: bool = False,
+    allow_incident_fallback: bool = False,
+) -> dict[str, Any] | None:
+    """Build additive ``details.provider_recovery`` for switchable provider errors.
+
+    Returns ``None`` for user aborts, cut-offs, invalid requests, context
+    overflows, content filters, MCP errors, and non-provider notices so the
+    mobile web client renders the Switch model CTA strictly from backend-owned
+    structured metadata with zero prose regexes.
+    """
+    from local_operator.providers.failure_evidence import classify_switch_model_error
+
+    switch_model, kind, provider = classify_switch_model_error(
+        raw_text,
+        provider_failure=provider_failure,
+        cut_off=cut_off,
+        aborted=aborted,
+        allow_incident_fallback=allow_incident_fallback,
+    )
+    if not switch_model:
+        return None
+    payload: dict[str, Any] = {"switch_model": True}
+    if kind:
+        payload["kind"] = kind
+    if provider:
+        payload["provider"] = provider
+    return payload
+
+
+def _session_incident_details(source: Mapping[str, Any] | None, text: str) -> dict[str, Any]:
+    """Derive notice ``details`` for a durable ``session_incident`` row."""
+    if not isinstance(source, Mapping):
+        source = {}
+    category = str(source.get("category") or "").strip().lower()
+    is_cut_off = (
+        bool(source.get("token"))
+        or text.startswith("[session interrupted")
+        or category in ("interrupted", "context-length", "reasoning-echo", "mcp")
+    )
+    pf = source.get("provider_failure")
+    raw = str(source.get("raw") or text)
+    recovery = _provider_recovery_details(
+        raw,
+        provider_failure=pf if isinstance(pf, Mapping) else None,
+        cut_off=is_cut_off,
+        aborted=False,
+        allow_incident_fallback=(pf is None),
+    )
+    if recovery is None:
+        return {}
+    return {
+        "severity": "error",
+        "provider_recovery": recovery,
+    }
+
+
+def _tier3_notice_recovery_details(raw_details: Mapping[str, Any]) -> dict[str, Any]:
+    """Preserve bounded recovery metadata on error notices under tier-3 capping."""
+    recovery = raw_details.get("provider_recovery")
+    if not isinstance(recovery, dict) or recovery.get("switch_model") is not True:
+        return {}
+    preserved: dict[str, Any] = {
+        "provider_recovery": {
+            key: value
+            for key, value in recovery.items()
+            if key in ("switch_model", "kind", "provider")
+        }
+    }
+    severity = raw_details.get("severity")
+    if isinstance(severity, str) and severity in ("info", "warning", "error"):
+        preserved["severity"] = severity
+    return preserved
 
 
 def _message_text(message: AgentMessage) -> str:
@@ -2431,6 +2534,8 @@ def cap_projection_frame(
                 for key, value in raw_details.items()
                 if key in _TIER3_MEDIA_TOOL_DETAIL_KEYS
             }
+        elif entry.get("kind") == "notice":
+            entry["details"] = _tier3_notice_recovery_details(raw_details)
         else:
             entry["details"] = {}
     dirty.add("transcript")
@@ -3086,7 +3191,11 @@ def fold_messages_to_entries(
                             else (
                                 _monitor_prompt_details(message.details)
                                 if message.custom_type == MONITOR_PROMPT_MESSAGE_TYPE
-                                else {}
+                                else (
+                                    _session_incident_details(message.details, text)
+                                    if message.custom_type == SESSION_INCIDENT_MESSAGE_TYPE
+                                    else {}
+                                )
                             )
                         ),
                         # A session incident ENDS the turn. The relay paints no
@@ -4226,11 +4335,25 @@ class ProjectionFold:
             self._retire_all_ephemeral_nested_calls()
             self._retire_abandoned_tool_rows()
             if event.error:
+                error_details: dict[str, Any] = {
+                    "severity": (
+                        "warning" if event.cut_off_cause == "runtime-retired" else "error"
+                    ),
+                }
+                recovery = _provider_recovery_details(
+                    event.error,
+                    provider_failure=getattr(event, "provider_failure", None),
+                    cut_off=cut_off,
+                    aborted=bool(event.aborted),
+                )
+                if recovery is not None:
+                    error_details["provider_recovery"] = recovery
                 self._append(
                     TranscriptEntry(
                         id=f"err-{time.time_ns()}",
                         kind="notice",
                         text=_compact(event.error, 400),
+                        details=error_details,
                         # The run ended in an error: a terminal marker, the same
                         # fact the durable fold gets from its ``:stop`` notice.
                         terminal=True,

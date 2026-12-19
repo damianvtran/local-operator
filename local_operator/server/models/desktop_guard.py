@@ -116,7 +116,16 @@ class GuardReportDraft(BaseModel):
     id: str
     tenant: str
     org: str
-    kind: Literal["credential_exposure", "excessive_guardrail", "other"]
+    kind: Literal["credential_exposure", "excessive_guardrail", "unnecessary_blocking", "other"]
+    friction_kind: (
+        Literal[
+            "unrequested_human_approval",
+            "owner_or_peer_permission_wait",
+            "repeated_block_no_action",
+            "idle_or_ask_timeout",
+        ]
+        | None
+    ) = None
     #: Epoch seconds floored to the minute, as the TUI shows it (security review S-4).
     created_at: float
 
@@ -315,7 +324,9 @@ SessionShareStateName = Literal[
     "not_shared",
     "private",
 ]
-ReportKindName = Literal["credential_exposure", "excessive_guardrail", "other"]
+ReportKindName = Literal[
+    "credential_exposure", "excessive_guardrail", "unnecessary_blocking", "other"
+]
 
 
 class GuardWorkTeam(BaseModel):
@@ -356,12 +367,54 @@ class GuardTenantRequest(BaseModel):
     tenant_id: str = Field(min_length=1, max_length=128)
 
 
+class GuardFalsePositiveAccept(GuardTenantRequest):
+    """One displayed, process-bound offer. No user-supplied signing payload."""
+
+    offer_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    disclosure_digest: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+
+
+class GuardFalsePositiveDelivery(BaseModel):
+    status: Literal[
+        "submitted",
+        "already_submitted",
+        "pending",
+        "delivery_unknown",
+        "refused",
+        "expired",
+        "quota",
+        "failed",
+    ]
+    day: str
+    receipt_id: str | None = None
+
+
+class GuardFalsePositive(BaseModel):
+    tenant_id: str
+    state: Literal["unavailable", "off", "active", "withdrawal_pending", "granting"]
+    paused: bool
+    offer_id: str | None = None
+    disclosure_digest: str | None = None
+    disclosure: str | None = None
+    receipt_id: str | None = None
+    delivery: GuardFalsePositiveDelivery | None = None
+
+
 class GuardReportSendRequest(BaseModel):
     """``POST /v1/desktop/guard/reports/send``: deliberate settings-only one-shot report."""
 
     model_config = {"extra": "forbid", "strict": True}
     tenant_id: str = Field(min_length=1, max_length=128)
     kind: ReportKindName
+    friction_kind: (
+        Literal[
+            "unrequested_human_approval",
+            "owner_or_peer_permission_wait",
+            "repeated_block_no_action",
+            "idle_or_ask_timeout",
+        ]
+        | None
+    ) = None
     team_label: str | None = Field(default=None, min_length=1, max_length=64)
     model_id: str | None = Field(default=None, min_length=1, max_length=96)
     session_id: str | None = Field(default=None, min_length=1, max_length=128)

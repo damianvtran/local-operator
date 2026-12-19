@@ -1067,6 +1067,77 @@ def _repair_unusable_capture(cache_dir: Path | None) -> None:
     )
 
 
+def refresh_models_dev_providers(
+    missing: Iterable[tuple[str, str]] = (),
+    *,
+    timeout: float = DEFAULT_TIMEOUT_S,
+    ttl_s: float = DEFAULT_TTL_S,
+    cache_dir: Path | None = None,
+) -> tuple[Mapping[str, Any] | None, bool]:
+    """Read and refresh the models.dev projection through the SWR state machine.
+
+    Intended for live catalogue paths (``ProviderController.live_catalogue``,
+    ``GET /v1/models``) after provider listings land: when any newly discovered
+    ``(provider, model_id)`` in ``missing`` is absent from a cached projection
+    older than :data:`MISS_REFETCH_MIN_AGE_S`, triggers a conditional
+    ``If-None-Match`` refetch (0-byte 304 when unchanged, updated projection
+    when a release just landed). Never raises; returns ``(providers, fetched)``.
+    """
+    global _providers_memo
+    missing_pairs = tuple(
+        (prov, mid) for prov, mid in missing if prov in _PRICE_CATALOGUE_KEYS and mid
+    )
+
+    def fetch() -> dict[str, Any]:
+        return _fetch(timeout, cache_dir)
+
+    def revalidate() -> dict[str, Any]:
+        return _fetch(DEFAULT_TIMEOUT_S, cache_dir)
+
+    def lacks_any(document: Mapping[str, Any], age_s: float) -> bool:
+        if not missing_pairs or age_s < MISS_REFETCH_MIN_AGE_S:
+            return False
+        known = _usable(document)
+        return known is not None and any(
+            _lookup(known, prov, mid) is None for prov, mid in missing_pairs
+        )
+
+    try:
+        listing = read_listing(
+            PRICE_CATALOGUE_KEY,
+            fetch,
+            soft_ttl_s=min(SOFT_TTL_S, ttl_s),
+            ttl_s=ttl_s,
+            cache_dir=cache_dir,
+            refetch_if=lacks_any,
+            revalidate=revalidate,
+        )
+        providers = _usable(listing.payload)
+        if providers is None and listing.payload is not None:
+            # Older capture or unrecognised shape: drop so stale ETag cannot turn
+            # the repair into a 304, then refetch unconditionally in this call.
+            invalidate(PRICE_CATALOGUE_KEY, cache_dir=cache_dir)
+            listing = read_listing(
+                PRICE_CATALOGUE_KEY, fetch, soft_ttl_s=0, ttl_s=0, cache_dir=cache_dir
+            )
+            providers = _usable(listing.payload)
+        if providers is None:
+            if listing.payload is not None:
+                note_unavailable("models.dev catalogue")
+            if listing.failed:
+                _schedule_revalidate(
+                    PRICE_CATALOGUE_KEY, lambda: _fetch(DEFAULT_TIMEOUT_S, cache_dir), cache_dir
+                )
+            return None, False
+        if listing.fetched:
+            _providers_memo = None
+        return providers, bool(listing.fetched)
+    except Exception as exc:  # noqa: BLE001 — live refresh must never fail catalogue reads
+        logger.debug("models.dev catalogue refresh failed: %s", exc)
+        note_unavailable("models.dev catalogue")
+        return None, False
+
+
 def _models_dev_providers(
     provider: str, model_id: str, timeout: float, ttl_s: float, cache_dir: Path | None
 ) -> Mapping[str, Any] | None:

@@ -51,6 +51,12 @@ _NOT_FORWARDED: dict[str, str] = {
         "Mesh does not transport inline UI, so an attach client's declaration "
         "must not enable model instructions or rich output through a relay."
     ),
+    "inline_ui_provider_login": (
+        "Inline provider-login cards strictly require direct local inline_ui "
+        "support from an authenticated Desktop owner and are never transported "
+        "across the mesh relay, so a relayed dial must not forward or enable "
+        "provider-login capability."
+    ),
     "operator_nonce": (
         "Operator authority is LOCAL-ONLY, and the runtime says so at the point it "
         "matters: a connection with no nonce is one of 'a follower, or a RELAY', and "

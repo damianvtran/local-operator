@@ -150,15 +150,21 @@ def test_own_tree_with_untracked_work_is_not_low(home: Path, mobile: Path) -> No
 async def test_home_primary_state_and_empty_expansion_stay_refused(
     home: Path, mobile: Path
 ) -> None:
-    for command in (
-        "rm -rf ~",
-        'rm -rf "$EMPTY"/',
-        "rm -rf ~/.local-operator",
-        f"rm -rf {mobile}",
+    for command, expected_risk in (
+        ("rm -rf ~", Risk.CRITICAL),
+        ('rm -rf "$EMPTY"/', Risk.CRITICAL),
+        ("rm -rf ~/.local-operator", Risk.CRITICAL),
+        (f"rm -rf {mobile}", Risk.HIGH),
     ):
-        judge = _Judge("ALLOW ledger")
+        assert _rank(home, command).risk is expected_risk, command
+        no_judge = await _check(home, command, None)
+        assert no_judge is not None and no_judge.blocked, command
+        judge = _Judge("BLOCK: protected target")
         outcome = await _check(home, command, judge)
         assert outcome is not None and outcome.blocked, command
+        assert len(judge.prompts) == 1, command
+        if expected_risk is Risk.CRITICAL:
+            assert "Severity: CRITICAL" in judge.prompts[0], command
 
 
 def test_sibling_kin_tree_still_holds_its_ignored_env(home: Path, mobile: Path) -> None:

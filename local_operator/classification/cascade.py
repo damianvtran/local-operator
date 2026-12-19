@@ -193,13 +193,22 @@ def leg_order(
     settings: Mapping[str, Any] | None,
     *,
     advisory: bool = False,
+    guardrail: bool = False,
 ) -> tuple[str, ...]:
-    """Only unpinned resource hints may use structured inference after every native leg."""
+    """Only unpinned resource hints may use structured inference after every native leg.
+
+    When ``guardrail=True``, native Jev 1.16 legs (``radient``, ``typesafe``,
+    ``openrouter``) always walk BEFORE Gemini Decision 2 (``google-vertex``,
+    ``google``) so System 1 guardrail triage prioritizes Jev 1.16 while still
+    falling back to Google Decisions when no native Jev credential exists.
+    """
     pin = pinned_vendor(settings)
     if pin in VENDOR_ORDER:
         return (pin,)
     if model_override(settings):
         return VENDOR_ORDER
+    if guardrail:
+        return (*VENDOR_ORDER, *DECISION_ROUTES)
     first, *rest = VENDOR_ORDER
     native = (first, *DECISION_ROUTES, *rest)
     return (*native, VERTEX_HINTS) if advisory else native

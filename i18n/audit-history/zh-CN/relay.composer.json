@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "relay.composer",
-  "history_sha256": "9fb1992401dd5db56a23700d16df39cb76d2676f283122f65cd5a37f63f655ca",
+  "history_sha256": "2ffd6e380f62a647a79ab14a064b31e69e93db21c9f227989b5d0a0fc1865606",
   "entries": [
     {
       "locale": "zh-CN",
@@ -130,6 +130,39 @@
       },
       "status": "passed",
       "note": "R1: 8 inline_reply additions; prior values byte-identical. Review ≠ send or approval. ICU, register, RTL and width checks passed. Evidence: i18n/audits/evidence/zh-CN/relay.composer/inline-replies-2f1e8b182135/record.json"
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "relay.composer",
+      "source_sha256": "2f3187f3005f0500e91e0169d017432742e0d2ad78b9360d3d82680813033a02",
+      "context_sha256": "1f98eb6e9f697927001d4d75b1c372ac3fd596811a8addbbd0105a45e4014cdd",
+      "target_sha256": "0452bfb0b2218b0566f91d1d93d2f067fd5559c470372550d6122389af5884b6",
+      "keys_audited": 15,
+      "round": "pr4-dictation-r1",
+      "translator": {
+        "agent": "i18n-translator (team lopdev; uncommitted PR 4 worktree over fb2ce63a0d9)",
+        "model": "unrecorded - translator serving model not provided to auditor; not inferred",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "cc10706de5b7",
+        "model": "google-vertex/gemini-4-neon",
+        "fallback": "none",
+        "date": "2026-12-18",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "independent_from_translator": true,
+        "severity_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 0,
+          "nit": 0
+        }
+      },
+      "status": "passed",
+      "note": "R1: 15 relay.composer.dictation.* keys audited independently (prior 23 keys byte-identical). Semantic accuracy, register, glossary, ICU/CLDR plurals, maxCells, NFC, typography & RTL checks passed (0 blocker/major)."
     }
   ]
 }

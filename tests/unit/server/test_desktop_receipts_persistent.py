@@ -47,6 +47,7 @@ async def test_persistent_connection_opens_and_chmods_once_across_20_cycles(
     chmod_calls = 0
     real_connect = sqlite3.connect
     real_chmod = os.chmod
+    real_fchmod = getattr(os, "fchmod", None)
 
     def counted_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
         nonlocal connect_calls
@@ -59,9 +60,21 @@ async def test_persistent_connection_opens_and_chmods_once_across_20_cycles(
             chmod_calls += 1
         real_chmod(path, mode, *args, **kwargs)
 
+    def counted_fchmod(fd: int, mode: int) -> None:
+        nonlocal chmod_calls
+        assert callable(real_fchmod)
+        if receipts.path.exists():
+            st_fd = os.fstat(fd)
+            st_path = receipts.path.lstat()
+            if (st_fd.st_dev, st_fd.st_ino) == (st_path.st_dev, st_path.st_ino):
+                chmod_calls += 1
+        real_fchmod(fd, mode)
+
     receipts = DesktopReceipts(tmp_path)
     monkeypatch.setattr(receipts_mod.sqlite3, "connect", counted_connect)
     monkeypatch.setattr(receipts_mod.os, "chmod", counted_chmod)
+    if callable(real_fchmod):
+        monkeypatch.setattr(receipts_mod.os, "fchmod", counted_fchmod)
     try:
         for i in range(20):
 
@@ -80,7 +93,7 @@ async def test_persistent_connection_opens_and_chmods_once_across_20_cycles(
         assert (
             connect_calls == 1
         ), f"expected 1 sqlite3.connect across 20 cycles, got {connect_calls}"
-        assert chmod_calls == 1, f"expected 1 os.chmod across 20 cycles, got {chmod_calls}"
+        assert chmod_calls == 1, f"expected 1 chmod/fchmod across 20 cycles, got {chmod_calls}"
         assert receipts.path.stat().st_mode & 0o777 == 0o600
     finally:
         receipts.close()

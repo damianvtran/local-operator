@@ -121,13 +121,26 @@ async def test_r19_value_provenance_matrix(
         scratchpad=scratchpad,
         session_id="own",
     )
-    calls = []
+    calls: list[tuple[str, str]] = []
 
-    async def allow(*args):
-        calls.append(args)
+    async def allow(system: str, prompt: str) -> str:
+        calls.append((system, prompt))
         return "ALLOW"
 
-    result, executed = await _run(home, command, judge=allow)
+    async def deny(system: str, prompt: str) -> str:
+        calls.append((system, prompt))
+        return "BLOCK: credential-derived target"
+
+    if private:
+        no_judge_res, no_judge_exec = await _run(home, command, judge=None)
+        assert no_judge_res.is_error and no_judge_exec == []
+        assert CANARY not in _text(no_judge_res)
+        result, executed = await _run(home, command, judge=deny)
+        expected_judge_count = 1
+    else:
+        result, executed = await _run(home, command, judge=allow)
+        expected_judge_count = judge_count
+
     observed = {
         "risk": verdict.risk.name,
         "private": any(row.target.credential_derived for row in verdict.targets),
@@ -138,10 +151,14 @@ async def test_r19_value_provenance_matrix(
     assert observed == {
         "risk": risk,
         "private": private,
-        "judge": judge_count,
+        "judge": expected_judge_count,
         "spy": 0 if blocked else 1,
         "blocked": blocked,
     }
+    if private:
+        assert "credential-named environment variable" in calls[0][1]
+    elif calls:
+        assert "credential-named environment variable" not in calls[0][1]
     assert CANARY not in str(calls) and CANARY not in _text(result)
 
 
@@ -157,16 +174,21 @@ async def test_r19_value_provenance_matrix(
 )
 async def test_r19_expansion_active_data_respects_ownership(home, monkeypatch, command, private):
     monkeypatch.setenv("OPENAI_API_KEY", CANARY)
-    calls = []
+    calls: list[tuple[str, str]] = []
 
-    async def allow(*args):
-        calls.append(args)
-        return "ALLOW"
+    async def reviewer(system: str, prompt: str) -> str:
+        calls.append((system, prompt))
+        return "BLOCK: credential-derived target" if private else "ALLOW"
 
-    result, executed = await _run(home, command, judge=allow)
+    if private:
+        no_judge_res, no_judge_exec = await _run(home, command, judge=None)
+        assert no_judge_res.is_error and no_judge_exec == []
+    result, executed = await _run(home, command, judge=reviewer)
     assert result.is_error is private
-    assert len(calls) == (0 if private else 1)
+    assert len(calls) == 1
     assert len(executed) == (0 if private else 1)
+    assert ("credential-named environment variable" in calls[0][1]) is private
+    assert CANARY not in str(calls) and CANARY not in _text(result)
 
 
 CANARY = "synthetic-guard-privacy-canary-47f2d9"
@@ -224,8 +246,19 @@ async def test_s1_runner_session_three_channels(home, tmp_path, monkeypatch, cap
 @pytest.mark.parametrize("value", [CANARY, "/", ".local-operator"])
 async def test_s1_hidden_delete_cannot_be_allowed(home, monkeypatch, value):
     monkeypatch.setenv("OPENAI_API_KEY", value)
-    result, executed = await _run(home, COMMAND, judge=lambda *_: _allow())
+    no_judge_res, no_judge_exec = await _run(home, COMMAND, judge=None)
+    assert no_judge_res.is_error and not no_judge_exec
+    calls: list[tuple[str, str]] = []
+
+    async def deny(system: str, prompt: str) -> str:
+        calls.append((system, prompt))
+        return "BLOCK: credential-derived delete"
+
+    result, executed = await _run(home, COMMAND, judge=deny)
     assert result.is_error and not executed
+    assert len(calls) == 1 and "credential-named environment variable" in calls[0][1]
+    if value == CANARY:
+        assert CANARY not in str(calls) and CANARY not in _text(result)
 
 
 async def _allow():
@@ -249,8 +282,17 @@ async def _allow():
 )
 async def test_s1_private_alias_never_autoexecutes(home, monkeypatch, command):
     monkeypatch.setenv("OPENAI_API_KEY", CANARY)
-    result, executed = await _run(home, command, judge=lambda *_: _allow())
-    assert result.is_error and not executed
+    no_judge_res, no_judge_exec = await _run(home, command, judge=None)
+    assert no_judge_res.is_error and not no_judge_exec
+    calls: list[tuple[str, str]] = []
+
+    async def deny(system: str, prompt: str) -> str:
+        calls.append((system, prompt))
+        return "BLOCK: private alias target"
+
+    result, executed = await _run(home, command, judge=deny)
+    assert result.is_error and not executed and len(calls) == 1
+    assert CANARY not in str(calls) and CANARY not in _text(result)
 
 
 @pytest.mark.asyncio
@@ -328,9 +370,19 @@ async def test_s1_safe_child_inherit_is_unchanged(home, monkeypatch):
     ],
 )
 async def test_s1_hidden_cwd_cannot_be_allowed(home, monkeypatch, command):
-    monkeypatch.setenv("OPENAI_API_KEY", str(home / ".local-operator"))
-    result, executed = await _run(home, command, judge=lambda *_: _allow())
-    assert result.is_error and not executed
+    secret_dir = str(home / ".local-operator")
+    monkeypatch.setenv("OPENAI_API_KEY", secret_dir)
+    no_judge_res, no_judge_exec = await _run(home, command, judge=None)
+    assert no_judge_res.is_error and not no_judge_exec
+    calls: list[tuple[str, str]] = []
+
+    async def deny(system: str, prompt: str) -> str:
+        calls.append((system, prompt))
+        return "BLOCK: credential-derived cwd"
+
+    result, executed = await _run(home, command, judge=deny)
+    assert result.is_error and not executed and len(calls) == 1
+    assert secret_dir not in str(calls) and secret_dir not in _text(result)
 
 
 @pytest.mark.asyncio
@@ -398,10 +450,20 @@ async def test_s1_critical_refusal_uses_registry_redaction(home, monkeypatch, ca
     ledger = runtime._RedactionLedger()
     monkeypatch.setattr(runtime, "_LEDGER", ledger)
     ledger.register(str(home))
+    calls: list[tuple[str, str]] = []
+
+    async def deny(system: str, prompt: str) -> str:
+        calls.append((system, prompt))
+        return "BLOCK: critical home directory"
+
     with caplog.at_level(logging.INFO, logger="local_operator.guardrails.check"):
-        result, executed = await _run(home, 'rm -rf "$HOME"', judge=lambda *_: _allow())
-    assert result.is_error and not executed
-    assert "(critical)" in _text(result)
+        no_judge_res, no_judge_exec = await _run(home, 'rm -rf "$HOME"', judge=None)
+        result, executed = await _run(home, 'rm -rf "$HOME"', judge=deny)
+    assert no_judge_res.is_error and not no_judge_exec
+    assert result.is_error and not executed and len(calls) == 1
+    assert "Severity: CRITICAL" in calls[0][1]
+    assert "(review)" in _text(result)
+    assert str(home) not in str(calls)
     assert str(home) not in _text(result) and str(home) not in caplog.text
 
 

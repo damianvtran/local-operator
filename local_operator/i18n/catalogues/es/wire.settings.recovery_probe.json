@@ -1,0 +1,10 @@
+{
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.false.description": "quedarse en la alternativa hasta el siguiente mensaje",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.true.description": "sondear el modelo principal periódicamente",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.help": "Comprueba periódicamente si el modelo principal se recuperó tras una conmutación temporal.",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.label": "Sonda de recuperación",
+  "wire.settings.recovery_probe.retry_recoveryprobeinitialdelayms.help": "Espera antes de la primera sonda de recuperación tras una conmutación (60000–86400000; predeterminado: 900000).",
+  "wire.settings.recovery_probe.retry_recoveryprobeinitialdelayms.label": "Retardo de la sonda (ms)",
+  "wire.settings.recovery_probe.retry_recoveryprobeintervalms.help": "Espera entre sondas de recuperación mientras el modelo principal no esté disponible (60000–86400000; predeterminado: 1800000).",
+  "wire.settings.recovery_probe.retry_recoveryprobeintervalms.label": "Intervalo entre sondas (ms)"
+}

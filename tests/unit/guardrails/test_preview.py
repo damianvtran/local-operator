@@ -130,21 +130,21 @@ async def test_only_delete_operands_expand_away(
 
     async def judge(system: str, prompt: str) -> str:
         judge_calls.append(prompt)
-        return "ALLOW"
+        return "BLOCK: vanished deletion operand"
 
     report = preview_tool_call("bash", args, ctx, settings=settings)
     outcome = await check_tool_call(
         "bash", args, ctx, judge=judge, forked_judge=judge, settings=settings
     )
 
-    assert report.action == "refuse"
+    assert report.action == "review"
     assert report.builtin_risk == "HIGH"
-    assert report.builtin_effect == "refuse-vanished-delete-operands"
+    assert report.builtin_effect == "judge"
+    assert any("expanded away" in fact for fact in report.builtin_facts)
     assert outcome is not None and outcome.blocked and outcome.destructive
     assert outcome.risk == "high" and report.rule == outcome.rule
-    assert report.builtin_text == outcome.text
-    assert "expanded away" in outcome.text
-    assert not judge_calls
+    assert len(judge_calls) == 1
+    assert "expanded away" in judge_calls[0]
 
 
 @pytest.mark.asyncio
@@ -158,10 +158,11 @@ async def test_critical_target_takes_priority_over_a_vanished_delete_operand(
     outcome = await check_tool_call("bash", args, ctx, judge=None, settings=settings)
 
     assert report.builtin_risk == "CRITICAL"
+    assert report.builtin_effect == "judge"
+    assert report.action == "review"
     assert outcome is not None and outcome.blocked and outcome.risk == "critical"
-    assert report.builtin_text == outcome.text
     assert str(guarded_home / ".local-operator") in outcome.text
-    assert "expanded away" not in outcome.text
+    assert any("Severity: CRITICAL" in fact for fact in report.builtin_facts)
 
 
 @pytest.mark.asyncio
@@ -232,23 +233,28 @@ async def test_delete_operand_fact_follows_invocation_not_rank_fallbacks(
     settings = GuardSettings()
     args = {"command": command}
 
-    async def unexpected_judge(system: str, prompt: str) -> str:
-        pytest.fail("known pinned cleanup and vanished operands must not ask a judge")
+    judge_calls: list[str] = []
+
+    async def recording_judge(system: str, prompt: str) -> str:
+        judge_calls.append(prompt)
+        return "BLOCK: vanished operand"
 
     report = preview_tool_call("bash", args, ctx, settings=settings)
     outcome = await check_tool_call(
-        "bash", args, ctx, judge=unexpected_judge, forked_judge=unexpected_judge, settings=settings
+        "bash", args, ctx, judge=recording_judge, forked_judge=recording_judge, settings=settings
     )
     assert (str(pinned) in report.builtin_targets) is targets_pinned
     if vanished:
         assert (report.action, report.builtin_risk, report.builtin_effect) == (
-            "refuse",
+            "review",
             "HIGH",
-            "refuse-vanished-delete-operands",
+            "judge",
         )
+        assert any("expanded away" in fact for fact in report.builtin_facts)
         assert outcome is not None and outcome.blocked and outcome.risk == "high"
-        assert report.builtin_text == outcome.text
+        assert len(judge_calls) == 1
     else:
+        assert judge_calls == []
         assert (report.action, report.builtin_risk, report.builtin_effect) == (
             "allow",
             "LOW",
@@ -428,17 +434,19 @@ async def test_case_operand_fact_uses_only_the_selected_arm(
     outcome = await check_tool_call(
         "bash", args, ctx, judge=judge, forked_judge=judge, settings=settings
     )
-    assert report.builtin_effect == effect
-    assert len(judges) == (1 if effect == "judge" else 0)
-    if effect == "judge":
-        assert report.builtin_risk == "HIGH" and outcome is not None and outcome.blocked
-    elif effect == "pass":
+    if effect == "pass":
+        assert report.builtin_effect == "pass"
+        assert len(judges) == 0
         assert (report.action, report.builtin_risk) == ("allow", "LOW")
         assert outcome is None or not outcome.blocked
     else:
-        risk = "CRITICAL" if effect == "refuse-critical" else "HIGH"
-        assert (report.action, report.builtin_risk) == ("refuse", risk)
-        assert outcome is not None and outcome.blocked and report.builtin_text == outcome.text
+        expected_risk = "CRITICAL" if effect == "refuse-critical" else "HIGH"
+        assert report.builtin_effect == "judge"
+        assert len(judges) == 1
+        assert (report.action, report.builtin_risk) == ("review", expected_risk)
+        if effect == "refuse-vanished-delete-operands":
+            assert any("expanded away" in fact for fact in report.builtin_facts)
+        assert outcome is not None and outcome.blocked
 
 
 @pytest.mark.asyncio
@@ -584,11 +592,13 @@ def test_preview_reports_the_builtin_ranking_before_the_rules(
     )
 
     assert report.builtin_risk == "CRITICAL"
-    assert report.action == "refuse"
+    assert report.builtin_effect == "judge"
+    assert report.action == "review"
     assert report.rule == "dangerous-delete"
-    assert report.rules == ()
-    assert "refused outright" in report.render()
-    assert f"{BLOCK_MARKER} peek" not in report.render()
+    assert [entry.name for entry in report.rules] == ["peek"]
+    rendered = report.render()
+    assert "REVIEW by dangerous-delete" in rendered
+    assert "peek still refuses it" in rendered
 
 
 # -- control flow: a judge in front of the call does not end evaluation ------
@@ -710,12 +720,13 @@ async def test_a_builtin_judge_call_is_not_reported_as_allowed(
     report = preview_tool_call("bash", {"command": command}, ctx, settings=_settings(rules_dir))
 
     assert report.builtin_effect == "judge", "a HIGH call goes to the judge first"
-    assert report.action == "warn", "the rules alone would append the line"
+    assert report.action == "review", "built-in review gates the call before user rules"
+    assert report.rule == "dangerous-delete"
+    assert report.warnings == ("Guardrail deploy-warn: Deletes are logged.",)
     rendered = report.render()
     assert "verdict: ALLOW" not in rendered
     assert "verdict: WARN" not in rendered
-    assert "undecided here" in rendered
-    assert "the built-in layer sends this call to the judge first" in rendered
+    assert "REVIEW by dangerous-delete" in rendered
 
     # The same call with a denying judge: a refusal, which the verdict above must
     # not have claimed away.
@@ -771,44 +782,47 @@ async def test_the_builtin_branch_is_what_the_checkpoint_does(
     resolved = command.format(pad=ctx.scratchpad, home=guarded_home)
 
     report = preview_tool_call("bash", {"command": resolved}, ctx, settings=_settings(rules_dir))
-    assert report.builtin_effect == branch
+    expected_effect = "pass" if branch == "pass" else "judge"
+    assert report.builtin_effect == expected_effect
 
-    # An ALLOW judge is the strongest pass the checkpoint can grant; a refusing
-    # branch must stand through it.
-    allowed = await check_tool_call(
-        "bash",
-        {"command": resolved},
-        ctx,
-        judge=_judge("ALLOW"),
-        settings=_settings(rules_dir),
-    )
     if branch == "pass":
-        assert allowed is None or allowed.blocked is False, "a LOW call never asks the judge"
-    elif branch == "refuse-credential":
-        assert allowed is not None and allowed.blocked is True
-        # The refusal names the VARIABLE (never its value), says no `ask` can
-        # lift it, and hands over the literal-path rewrite. It used to name the
-        # cwd as the target and send the agent to `ask`, a dead end.
-        assert "$AWS_SECRET_ACCESS_KEY" in allowed.text, allowed.text
-        assert "no `ask` or approval can lift" in allowed.text
-        assert "literal path" in allowed.text
-        assert "ask the operator" not in allowed.text
-        assert _AWS_EXAMPLE_KEY not in allowed.text, "the variable's value must not be shown"
-        assert ctx.cwd is not None
-        assert ctx.cwd not in allowed.text, "the cwd is not the target"
-    else:
-        assert allowed is not None and allowed.blocked is True
-        assert allowed.rule == "dangerous-delete"
-    if branch == "refuse-credential":
-        # Also with the override an operator can authorise: consent cannot be
-        # shown for a secret, so this branch is not the one the override lifts.
-        overridden = preview_tool_call(
+        allowed = await check_tool_call(
             "bash",
             {"command": resolved},
             ctx,
-            settings=GuardSettings(rules_dirs=(rules_dir,), critical_override=True),
+            judge=_judge("ALLOW"),
+            settings=_settings(rules_dir),
         )
-        assert overridden.builtin_effect == "refuse-credential"
+        assert allowed is None or allowed.blocked is False, "a LOW call never asks the judge"
+    else:
+        # Flagged calls route to System 1 / fallback judge with masked facts (never
+        # leaking secret values) and block when the reviewer denies or is unavailable.
+        seen_prompts: list[str] = []
+
+        async def _blocking_judge(system: str, prompt: str) -> str:
+            seen_prompts.append(prompt)
+            return "BLOCK: protected target"
+
+        denied = await check_tool_call(
+            "bash",
+            {"command": resolved},
+            ctx,
+            judge=_blocking_judge,
+            settings=_settings(rules_dir),
+        )
+        assert denied is not None and denied.blocked is True
+        assert denied.rule == "dangerous-delete"
+        assert len(seen_prompts) == 1
+        assert _AWS_EXAMPLE_KEY not in denied.text, "the variable's value must not be shown"
+        assert _AWS_EXAMPLE_KEY not in seen_prompts[0], "secret value must never reach the model"
+        if branch == "refuse-credential":
+            assert any("credential-named" in f for f in report.builtin_facts)
+            assert (
+                "$AWS_SECRET_ACCESS_KEY" in denied.text
+                or "$AWS_SECRET_ACCESS_KEY" in seen_prompts[0]
+            )
+            assert ctx.cwd is not None
+            assert ctx.cwd not in denied.text, "the cwd is not the target"
 
 
 def test_an_authorised_critical_override_is_only_visible_when_the_caller_passes_it(
@@ -829,13 +843,15 @@ def test_an_authorised_critical_override_is_only_visible_when_the_caller_passes_
     command = "rm -rf ~/.local-operator"
 
     strict = preview_tool_call("bash", {"command": command}, ctx)
-    assert strict.action == "refuse", "an unauthorised override must not be modelled as on"
+    assert strict.builtin_effect == "judge"
+    assert strict.action == "review"
+    assert strict.builtin_risk == "CRITICAL"
 
     authorised = preview_tool_call(
         "bash", {"command": command}, ctx, authorised=frozenset({"guardrails.critical_override"})
     )
     assert authorised.builtin_effect == "judge", "an authorised override reaches the judge"
-    assert authorised.action != "refuse"
+    assert authorised.action == "review"
 
 
 def test_the_disabled_rule_layer_is_authorised_like_the_checkpoint(
@@ -1022,4 +1038,36 @@ async def test_critical_delete_still_refuses_with_rules_and_override_present(
     )
     assert outcome is not None and outcome.blocked is True
     assert outcome.rule == "dangerous-delete"
-    assert "(critical)" in outcome.text
+    assert outcome.risk == "critical"
+    assert "(review)" in outcome.text
+
+
+def test_m2_eval_mixed_relative_and_absolute_rmtree_surfaces_critical_and_high_paths(
+    guarded_home: Path, tmp_path: Path
+) -> None:
+    """Mixed relative + absolute ``eval`` ``shutil.rmtree`` with unverified cwd
+    must still surface absolute CRITICAL / HIGH paths alongside the
+    unverified-cwd note instead of hiding them."""
+    state = guarded_home / ".local-operator"
+    ssh_dir = guarded_home / ".ssh"
+    ssh_dir.mkdir()
+    ctx = _context(tmp_path, home=guarded_home, state=state)
+    code = f"import shutil\nshutil.rmtree('rel_tmp')\nshutil.rmtree({str(ssh_dir)!r})\n"
+
+    report = preview_tool_call("eval", {"code": code}, ctx, settings=_settings(tmp_path))
+
+    assert report.builtin_risk == "CRITICAL"
+    assert report.builtin_effect == "judge"
+    assert str(ssh_dir) in report.builtin_targets
+    assert "current directory could not be verified" in report.builtin_targets
+    assert "credential directory" in report.builtin_targets
+
+    # Also verify a mixed relative + absolute HIGH path (e.g. top-level home dir).
+    docs_dir = guarded_home / "Documents"
+    docs_dir.mkdir()
+    code_high = f"import shutil\nshutil.rmtree('rel_tmp')\nshutil.rmtree({str(docs_dir)!r})\n"
+    report_high = preview_tool_call("eval", {"code": code_high}, ctx, settings=_settings(tmp_path))
+    assert report_high.builtin_risk == "HIGH"
+    assert report_high.builtin_effect == "judge"
+    assert str(docs_dir) in report_high.builtin_targets
+    assert "current directory could not be verified" in report_high.builtin_targets

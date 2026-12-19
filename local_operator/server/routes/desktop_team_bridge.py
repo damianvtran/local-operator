@@ -103,6 +103,7 @@ from local_operator.server.desktop import require_desktop
 from local_operator.server.features import feature_flags
 from local_operator.server.models.desktop_team_bridge_owner_audit import (
     OwnerAuditConversationPage,
+    OwnerAuditMessageLookup,
     OwnerAuditMessagePage,
     OwnerAuditThread,
     owner_audit_projection,
@@ -2398,6 +2399,10 @@ class ConversationReactIn(_Strict):
 _REPLIES_QUERY = frozenset(
     {"expected_account_id", "tenant_id", "limit", "after_seq", "before_seq", "order", "endpoint_id"}
 )
+#: The query names the single-message lookup read accepts.
+#: ``expected_account_id`` and ``tenant_id`` are REQUIRED (see
+#: ``_required_owner_query``); ``endpoint_id`` is an optional agent-member hint.
+_MESSAGE_LOOKUP_QUERY = frozenset({"expected_account_id", "tenant_id", "endpoint_id"})
 #: The reaction DELETE's query: the receipt only. ``actor_endpoint_id`` is
 #: deliberately absent, so the desktop can never remove an agent's reaction.
 _REACTION_DELETE_QUERY = frozenset({"expected_account_id", "tenant_id"})
@@ -4107,6 +4112,46 @@ async def conversation_message_body(
     )
 
 
+@router.get(
+    "/v1/desktop/team-bridge/conversations/{conversation_id}/messages/{message_id}",
+    response_model=CRUDResponse[Any],
+)
+async def conversation_message(
+    conversation_id: str,
+    message_id: str,
+    request: Request,
+    endpoint_id: str | None = Query(default=None),
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """One message plus its thread root in O(1) under the captured-owner gate.
+
+    Registered after ``.../messages/{message_id}/replies`` and ``.../body`` so
+    exact suffix routes stay unambiguous. Uses the same id grammar, closed query
+    allowlist, and required captured-owner receipt as ``conversation_replies``.
+    """
+
+    _require_conversation_id(conversation_id)
+    _require_message_id(message_id)
+    owner = _required_owner_query(request, _MESSAGE_LOOKUP_QUERY)
+    endpoint_values = request.query_params.getlist("endpoint_id")
+    if len(endpoint_values) > 1:
+        _raise_read("invalid_request")
+    if endpoint_id is not None and _ENDPOINT_ID.fullmatch(endpoint_id) is None:
+        _raise_read("invalid_request")
+    client = _conversation_client(config_manager)
+    return reply(
+        await _conversation_reply(
+            client.conversation_message(
+                conversation_id,
+                message_id,
+                tenant_id=owner.tenant_id,
+                expected_account_id=owner.expected_account_id,
+                endpoint_id=endpoint_id,
+            )
+        )
+    )
+
+
 @router.post(
     "/v1/desktop/team-bridge/conversations/{conversation_id}/messages/{message_id}/admit",
     response_model=CRUDResponse[Any],
@@ -4586,6 +4631,7 @@ def _owner_audit_no_store(
     operation: Literal[
         "owner_audit_conversations",
         "owner_audit_messages",
+        "owner_audit_message",
         "owner_audit_replies",
         "owner_audit_attachment",
     ],
@@ -4809,6 +4855,39 @@ async def owner_audit_replies(
 
 
 @router.get(
+    "/v1/desktop/team-bridge/owner-audit/conversations/{conversation_id}/messages/{message_id}",
+    response_model=CRUDResponse[OwnerAuditMessageLookup],
+    # Only the fields the hub SENT: an omitted field must not become an
+    # explicit null that reads as state (see the contract module).
+    response_model_exclude_unset=True,
+)
+async def owner_audit_message(
+    conversation_id: str,
+    message_id: str,
+    request: Request,
+    response: Response,
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """One audited message plus its thread root (``OwnerAuditMessageLookup``) in O(1)."""
+
+    with _owner_audit_no_store("owner_audit_message"):
+        response.headers["Cache-Control"] = OWNER_AUDIT_CACHE_CONTROL
+        _require_conversation_id(conversation_id)
+        _require_message_id(message_id)
+        query = _owner_audit_query(request, frozenset({"expected_account_id", "tenant_id"}))
+        client = _conversation_client(config_manager)
+        return await _owner_audit_reply(
+            client.owner_audit_message(
+                conversation_id,
+                message_id,
+                expected_account_id=query["expected_account_id"],
+                tenant_id=query.get("tenant_id"),
+            ),
+            OwnerAuditMessageLookup,
+        )
+
+
+@router.get(
     "/v1/desktop/team-bridge/owner-audit/conversations/{conversation_id}/messages/{message_id}"
     "/attachments/{attachment_id}"
 )
@@ -5000,6 +5079,52 @@ async def list_holds(
     except ReadRefused as exc:
         _raise_read(exc.code)
     return reply(payload)
+
+
+@router.get("/v1/desktop/team-bridge/rejections", response_model=CRUDResponse[Any])
+async def list_teammate_rejections(
+    request: Request,
+    response: Response,
+    expected_account_id: str | None = Query(default=None),
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Teammates' messages this machine's screening turned away (kept 7 days).
+
+    WHY (operator report 2026-12-18): a teammate's reject raised nothing the
+    owner could find. Rows carry ids, display names, the coarse refusal class
+    and ``resend_to_account_id`` (the sender's account) for the "ask them to
+    send it to you directly" follow-up. No body, category or reason, and no
+    deliver route: the hub's reject is terminal and a committed reject receipt
+    cannot be superseded, so a reject is never turned into a deliverable here.
+    """
+
+    response.headers["Cache-Control"] = OWNER_AUDIT_CACHE_CONTROL
+    if set(request.query_params) - HOLDS_QUERY_PARAMS or not is_account_id(
+        expected_account_id or ""
+    ):
+        _raise_read("invalid_request")
+    from local_operator.team_bridge.client import BridgeRefusal, BridgeSignInRequired
+    from local_operator.team_bridge.read_context import (
+        ReadRefused,
+        recheck_read_owner,
+        wire_for,
+    )
+    from local_operator.team_bridge.store import Store
+
+    wire = wire_for(config_manager.config_dir)
+    owner = await _hold_owner(config_manager, str(expected_account_id), wire=wire)
+    rows = await asyncio.to_thread(
+        Store(config_manager.config_dir).teammate_rejects_readonly, owner
+    )
+    try:
+        await recheck_read_owner(config_manager.config_dir, owner, wire=wire)
+    except BridgeSignInRequired as exc:
+        _raise_sign_in(exc)
+    except BridgeRefusal as exc:
+        _raise_bridge(exc)
+    except ReadRefused as exc:
+        _raise_read(exc.code)
+    return reply({"items": rows, "count": len(rows)})
 
 
 async def _decide_hold(

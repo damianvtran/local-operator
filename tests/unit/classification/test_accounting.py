@@ -128,7 +128,7 @@ async def test_an_answer_records_one_billed_row_from_the_vendors_own_cost(manage
     assert wire.hosts == ["api.radienthq.com"]
     (row,) = rows
     assert row.channel == "classification"
-    assert (row.provider, row.model) == ("radient", "jev-1.13")
+    assert (row.provider, row.model) == ("radient", "jev-1.16")
     assert (row.units, row.unit) == (1, "calls")
     assert row.amount_micro == 27
     assert (row.billing_basis, row.cost_source, row.status) == (

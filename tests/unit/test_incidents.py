@@ -430,7 +430,7 @@ def test_model_switch_deliberate_names_old_and_new_and_persists():
     assert "was zai/glm-5.3" in text
     assert "applies from now on" in text
     # A deliberate switch is not transient, so it must not carry the fallback caveat.
-    assert "temporary fallback" not in text
+    assert "You stay on this fallback" not in text
 
 
 def test_model_switch_transient_fallback_is_marked_temporary():
@@ -441,7 +441,11 @@ def test_model_switch_transient_fallback_is_marked_temporary():
         transient=True,
     )
     assert "You are now running as kimi/k3" in text
-    assert "temporary fallback" in text
+    # The pin is sticky across requests and reload and can end mid-turn, so the
+    # record must not promise a per-request detour (design D2).
+    assert "for the current request" not in text
+    assert "You stay on this fallback until a later [model switch] record says you are back" in text
+    assert "the Model: line in your environment always names the model serving now" in text
     assert "Reason: anthropic 429 — falling back" in text
     assert "applies from now on" not in text
 

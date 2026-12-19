@@ -7,9 +7,9 @@ both parent agents (via ``computer(op="worker_*")``) and the Desktop UI (via
 automation:
 
 * Launches a focused child subagent with a code-defined ``profile_override``
-  and a :class:`ChildSurface` restricted strictly to non-recursive ``computer``
-  ops (``status``, ``apps``, ``observe``, ``act``, ``batch``, ``lease_acquire``,
-  ``lease_release``).
+  and a :class:`ChildSurface` restricted to non-recursive ``computer`` ops
+  (``status``, ``apps``, ``observe``, ``act``, ``batch``, ``lease_acquire``,
+  ``lease_release``) plus name-based local ``send`` handoffs.
 * Records every step into an append-only redacted JSONL
   :class:`TrajectoryStore` (``<session_dir>/computer-use/<worker_id>.jsonl``)
   without inline base64, supporting live peering by ``from_step``, ``to_step``,
@@ -64,6 +64,7 @@ from local_operator.computer_use.trajectory import (
 if TYPE_CHECKING:
     from local_operator.computer_use.system1 import System1VisualAdapter
     from local_operator.harness.types import AgentTool
+    from local_operator.providers.model_tiers import TierTarget
     from local_operator.session.session import Session
 
 logger = logging.getLogger(__name__)
@@ -92,9 +93,14 @@ WORKER_ALLOWED_COMPUTER_OPS: frozenset[str] = frozenset(
         "act",
         "batch",
         "lease_acquire",
+        "lease_update",
         "lease_release",
     }
 )
+
+#: Builtin send is deliberately gated by shape; attaching it as a host tool
+#: would bypass that gate. Raw session/pid/peer addressing stays unavailable.
+_WORKER_ALLOWED_SEND_KEYS: frozenset[str] = frozenset({"target", "message", "wake", "i"})
 
 DEFAULT_WORKER_MAX_STEPS = 40
 MAX_WORKER_MAX_STEPS = 200
@@ -129,6 +135,14 @@ when done or blocked. Background: AX press/set_value and waits ONLY. No focus, \
 launch, raising, global captures or input fallback. The app itself may open UI. \
 If unsupported, stop and report it. Never replace a revoked lease on your own.
 
+Local Session Handoff:
+- When asked to tell an existing local session such as Ada to do something, \
+use `send(target="Ada", message="...")` once, with optional `wake=False` for \
+a quiet mailbox drop. Do not send a second confirmation copy.
+- Use only a conversation name in `target`. Never use recursive `task`, raw \
+session/pid IDs, `peer`/remote routing, model switches, `now`/mid-turn steer, \
+`patience`, or `repeat`.
+
 Safety & Steering Rules:
 - Web tasks belong to `browser`; never work around a browser or site denial.
 - Keep the assigned app-only or cross-app cursor scope. On supported hosts a \
@@ -146,6 +160,27 @@ re-observe before acting.
 #: routes (`/v1/desktop/computer/workers`) can peer into and steer live workers.
 _LIVE_CONTROLLERS_LOCK = threading.Lock()
 _LIVE_CONTROLLERS: dict[str, "weakref.ref[ComputerUseWorkerController]"] = {}
+
+
+def find_active_workers_for_session(
+    session_id: str,
+) -> list[tuple["ComputerUseWorkerController", "ComputerUseWorkerRecord"]]:
+    """Return all live non-terminal ComputerUseWorker records owned by ``session_id``.
+
+    Used by desktop ``mode="steer"`` and voice admission routes to synchronously
+    forward mid-turn instructions directly to running workers in-process (bumping
+    ``record.generation`` before the next OS action fires).
+    """
+    if not session_id:
+        return []
+    matches: list[tuple[ComputerUseWorkerController, ComputerUseWorkerRecord]] = []
+    for controller in list_live_controllers():
+        if controller.session_id != session_id:
+            continue
+        for record in list(controller._workers.values()):
+            if not record.is_terminal():
+                matches.append((controller, record))
+    return matches
 
 
 def register_live_controller(controller: "ComputerUseWorkerController") -> None:
@@ -340,6 +375,9 @@ class ComputerUseWorkerController:
         #: Direct (non-worker) lease held by the parent session in the current turn.
         self.direct_lease: ComputerLease | None = None
         self.direct_interrupted = False
+        #: Preserved direct cursor_scope when a desktop-scoped switch released its
+        #: previous lease and could not immediately re-acquire on either target.
+        self.pending_direct_cursor_scope: CursorScope | None = None
         #: Recent observation cache for coordinate/ref validation (`observation_id -> dict`).
         self._recent_observations: dict[str, dict[str, Any]] = {}
         #: Bounded in-memory frame cache for ``op="ground"`` (`observation_id -> CachedFrame`).
@@ -360,8 +398,11 @@ class ComputerUseWorkerController:
         if self._system1_adapter is None:
             from local_operator.computer_use.system1 import System1VisualAdapter
 
+            parent = self._parent_session()
+            parent_auth = getattr(getattr(parent, "_stream_fn", None), "_auth_store", None)
             self._system1_adapter = System1VisualAdapter(
                 config_dir=self._config_dir,
+                auth_store=parent_auth,
                 session_id=self.session_id,
             )
             self._owns_system1_adapter = True
@@ -402,6 +443,7 @@ class ComputerUseWorkerController:
         obs_id = obs_data.get("observation_id")
         if not isinstance(obs_id, str) or not obs_id:
             return
+        self._recent_observations.pop(obs_id, None)
         self._recent_observations[obs_id] = dict(obs_data)
         # Keep bounded (last 32 observations) so memory stays tiny.
         if len(self._recent_observations) > 32:
@@ -459,14 +501,22 @@ class ComputerUseWorkerController:
     def get_cached_frame(self, observation_id: str) -> CachedFrame | None:
         return self._recent_frames.get(observation_id)
 
-    def get_latest_cached_frame(self, *, app_id: str | None = None) -> CachedFrame | None:
-        """Return the most recent cached screenshot frame (optionally filtered by ``app_id``)."""
+    def get_latest_cached_frame(
+        self,
+        *,
+        app_id: str | None = None,
+        window_id: str | None = None,
+    ) -> CachedFrame | None:
+        """Return the most recent cached screenshot frame matching optional target filters."""
         norm_filter = normalize_app_id(app_id) if app_id else None
         for cached in reversed(list(self._recent_frames.values())):
-            if norm_filter is None:
-                return cached
-            if cached.app_id and normalize_app_id(cached.app_id) == norm_filter:
-                return cached
+            if norm_filter is not None and (
+                not cached.app_id or normalize_app_id(cached.app_id) != norm_filter
+            ):
+                continue
+            if window_id and cached.window_id != window_id:
+                continue
+            return cached
         return None
 
     def get_record(self, worker_id: str) -> ComputerUseWorkerRecord | None:
@@ -482,7 +532,7 @@ class ComputerUseWorkerController:
             name="computer_worker",
             description="Fast, steerable native desktop automation worker.",
             instructions=COMPUTER_WORKER_SYSTEM_INSTRUCTIONS,
-            tools=("computer",),
+            tools=("computer", "send"),
             may_delegate=False,
         )
 
@@ -490,9 +540,21 @@ class ComputerUseWorkerController:
         """Generation + pause + cancel gate checked before EVERY worker tool call."""
 
         def gate(tool_name: str, args: Mapping[str, Any] | None = None) -> str | None:
-            del args
-            if tool_name != "computer":
-                return f"ComputerUseWorker may only call 'computer', not {tool_name!r}."
+            if tool_name == "send":
+                send_args = args or {}
+                if not set(send_args).issubset(_WORKER_ALLOWED_SEND_KEYS):
+                    return (
+                        "ComputerUseWorker send allows only target, message, wake, and i; "
+                        "raw IDs, remote routing, model switches, and mid-turn steer are forbidden."
+                    )
+                target = send_args.get("target")
+                if not isinstance(target, str) or not target.strip():
+                    return "ComputerUseWorker send requires a name-based local target."
+            elif tool_name != "computer":
+                return (
+                    f"ComputerUseWorker may only call 'computer' or name-based 'send', "
+                    f"not {tool_name!r}."
+                )
             if record.state == "cancelled":
                 return "Worker has been cancelled. Release any lease and stop immediately."
             if record.state == "paused":
@@ -561,6 +623,7 @@ class ComputerUseWorkerController:
         lease_mode: LeaseMode | None = None,
         cursor_scope: CursorScope = "app",
         max_steps: int = DEFAULT_WORKER_MAX_STEPS,
+        tier_target: "TierTarget | None" = None,
     ) -> ComputerUseWorkerRecord:
         """Start a fast, steerable background ComputerUseWorker."""
         clean_goal = goal.strip()
@@ -686,8 +749,23 @@ class ComputerUseWorkerController:
             content: list[Any],
             is_error: bool,
         ) -> None:
-            del tool_name, args
+            del args
             record.updated_at = time.time()
+            parent = self._parent_session()
+            comms = getattr(parent, "subagent_comms", None)
+            child_session = getattr(comms, "child_session", None)
+            child = child_session(record.job_id) if callable(child_session) else None
+            if child is not None:
+                request_if_due = getattr(child, "request_route_reprobe_if_due", None)
+                if callable(request_if_due) and request_if_due():
+                    record.trajectory.append(
+                        "route_reprobe_requested",
+                        step_delta=0,
+                        generation=record.generation,
+                        target_app_id=record.target.app_id if record.target else None,
+                        summary="Metered primary route re-probe requested after tool result",
+                        data={"tool_name": tool_name},
+                    )
             if not is_error:
                 return
             combined = " ".join(
@@ -702,19 +780,53 @@ class ComputerUseWorkerController:
             elif ErrorCode.POLICY_DENIED.value in combined:
                 record.last_error = "policy_denied"
 
-        # Use an empty ceiling plus `host_tools=(worker_tool,)` so the child
-        # receives ONLY our restricted, non-recursive worker `computer` tool
-        # (never shadowed by the unrestricted builtin `computer` tool), while
-        # `ungated_host_tools` stays empty so `_loop_surface_tool_gate` still
-        # checks generation/pause/cancel/step-budget before every call.
+        # Only builtin `send` sits in the ceiling; the restricted worker
+        # `computer` remains a host tool so the unrestricted builtin computer
+        # can never shadow it. Send is NOT a host tool: host tools bypass this
+        # gate, while `_loop_surface_tool_gate` checks every call's shape and
+        # the existing generation/pause/cancel/step-budget rules.
         surface = ChildSurface(
-            ceiling=frozenset(),
+            ceiling=frozenset({"send"}),
             host_tools=(worker_tool,),
             on_assistant_message=_on_assistant_message,
             on_tool_result=_on_tool_result,
             tool_gate=self._make_worker_tool_gate(record),
+            send_name_only=True,
             minimal_system_prompt=True,
+            share_provider_lineage=True,
         )
+
+        # Resolve optional mid-tier worker model from explicit caller override or
+        # ComputerSession's tier resolver; fall back cleanly to parent's model.
+        resolved_tier: Any = tier_target
+        if resolved_tier is None:
+            resolver_fn = getattr(parent, "resolve_worker_mid_tier", None)
+            if callable(resolver_fn):
+                try:
+                    resolved_tier = resolver_fn()
+                except Exception:  # noqa: BLE001 — degrade cleanly to parent large
+                    resolved_tier = None
+
+        worker_model_spec: Any = None
+        if resolved_tier is not None:
+            from local_operator.harness.types import ModelSpec
+
+            tier_provider = getattr(resolved_tier, "provider", None)
+            tier_model_id = getattr(resolved_tier, "model_id", None)
+            tier_effort = getattr(resolved_tier, "reasoning_effort", None)
+            if isinstance(tier_provider, str) and isinstance(tier_model_id, str):
+                parent_model = getattr(parent, "model", None)
+                if (
+                    parent_model is None
+                    or tier_provider != getattr(parent_model, "provider", None)
+                    or tier_model_id != getattr(parent_model, "model_id", None)
+                    or tier_effort != getattr(parent_model, "reasoning_effort", None)
+                ):
+                    worker_model_spec = ModelSpec(
+                        provider=tier_provider,
+                        model_id=tier_model_id,
+                        reasoning_effort=tier_effort if isinstance(tier_effort, str) else None,
+                    )
 
         prompt_lines = [f"Task: {clean_goal}"]
         if target is not None:
@@ -735,6 +847,8 @@ class ComputerUseWorkerController:
             "\n".join(prompt_lines),
             parent_session=parent,
             jobs_manager=jobs_manager,
+            model_spec=worker_model_spec,
+            pin_model=False,
             agent="computer_worker",
             profile_override=self._build_worker_profile(),
             surface=surface,
@@ -1033,6 +1147,7 @@ class ComputerUseWorkerController:
         """Attention-turn teardown hook: release direct leases and optionally cancel workers."""
         lease = self.direct_lease
         self.direct_interrupted = False
+        self.pending_direct_cursor_scope = None
         if lease is not None and (turn_id is None or lease.turn_id in (None, turn_id)):
             lease_id = lease.lease_id
             self.direct_lease = None

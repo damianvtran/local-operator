@@ -3020,3 +3020,81 @@ async def test_utterance_voice_lock_fail_closed_preserves_exact_status_and_code(
     assert detail["code"] == error_code
     assert cascades.stt[-1][1]["attended_composer"] is False
     assert rig.pool.remote.admissions == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("iso_kwargs", "transcript_text"),
+    [
+        (
+            {
+                "applied": False,
+                "mode": "voiceprint",
+                "outcome": "degraded_passthrough",
+                "degraded": True,
+                "degraded_reason": "verifier_unavailable",
+            },
+            "unverified bystander command",
+        ),
+        (
+            {
+                "applied": False,
+                "mode": "voiceprint",
+                "outcome": "degraded_passthrough",
+                "degraded": False,
+            },
+            "unverified outcome-only command",
+        ),
+        (
+            {
+                "applied": True,
+                "mode": "voiceprint",
+                "outcome": "matched",
+                "degraded": True,
+                "degraded_reason": "low_confidence_short_audio",
+            },
+            "degraded flag set",
+        ),
+        (
+            {
+                "applied": False,
+                "mode": "voiceprint",
+                "outcome": "degraded_passthrough",
+                "degraded": True,
+                "degraded_reason": "personal_auth_required",
+            },
+            "",
+        ),
+    ],
+)
+async def test_utterance_s3_refuses_degraded_or_passthrough_with_503_before_admit(
+    rig: Any,
+    cascades: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    iso_kwargs: dict[str, Any],
+    transcript_text: str,
+) -> None:
+    """S-3 defense-in-depth: ``voice_utterance`` refuses degraded/passthrough with 503."""
+    from local_operator.stt import AudioPath, SpeakerIsolationResult, SttOutcome
+    from local_operator.stt.voice_lock import CODE_ISOLATION_UNAVAILABLE
+
+    iso = SpeakerIsolationResult(**iso_kwargs)
+
+    async def transcribe(path: Path, **kwargs: Any) -> SttOutcome:
+        return SttOutcome(
+            text=transcript_text,
+            path=AudioPath.PROVIDER_STT_RADIENT,
+            attempts=(),
+            provider="elevenlabs",
+            speaker_isolation=iso,
+        )
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", transcribe)
+    _choose(rig, "radient")
+    await _enable(rig, SESSION_A)
+
+    response = await _recording(rig)
+    assert response.status_code == 503, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == CODE_ISOLATION_UNAVAILABLE
+    assert rig.pool.remote.admissions == []

@@ -82,6 +82,7 @@ from local_operator.i18n.keys import wire_settings_hub_defaults as _hd
 from local_operator.i18n.keys import wire_settings_hub_org as _ho
 from local_operator.i18n.keys import wire_settings_keymap as _wk
 from local_operator.i18n.keys import wire_settings_network_preauth as _np
+from local_operator.i18n.keys import wire_settings_recovery_probe as _rp
 from local_operator.i18n.keys import wire_settings_transcript_display as _td
 from local_operator.i18n.keys import wire_voice as _wv
 from local_operator.i18n.keys import wire_voice_lock as _wvl
@@ -144,6 +145,10 @@ _CHILD_SETTINGS_NAMESPACES = (
     # Only the two new relay controls use this child; the existing network copy
     # keeps its audited parent catalogue unchanged.
     "wire.settings.network_preauth",
+    # Failover recovery-probe controls (`retry.recoveryProbe*`): their own child
+    # namespace so their eight keys never move the audited `wire.settings` source
+    # hash and `hi/wire.settings.json` stays under its deferred size ceiling.
+    "wire.settings.recovery_probe",
     # The transcript layout switch (`display.transcript_display`): its own child
     # namespace so its six English keys never move the audited `wire.settings`
     # source hash — the `hub_org` pattern.
@@ -2743,6 +2748,41 @@ SETTINGS: tuple[Setting, ...] = (
         kind=Kind.CASCADE,
         default={},
         help=_t(_ws.retry_fallbackchains_help()),
+    ),
+    Setting(
+        key="retry.recoveryProbeEnabled",
+        path=("retry", "recoveryProbeEnabled"),
+        section="failover",
+        label=_t(_rp.retry_recoveryprobeenabled_label()),
+        kind=Kind.BOOL,
+        default=True,
+        help=_t(_rp.retry_recoveryprobeenabled_help()),
+        choices=_bool_choices(
+            _t(_rp.retry_recoveryprobeenabled_choice_true_description()),
+            _t(_rp.retry_recoveryprobeenabled_choice_false_description()),
+        ),
+    ),
+    Setting(
+        key="retry.recoveryProbeInitialDelayMs",
+        path=("retry", "recoveryProbeInitialDelayMs"),
+        section="failover",
+        label=_t(_rp.retry_recoveryprobeinitialdelayms_label()),
+        kind=Kind.INT,
+        default=900_000,
+        help=_t(_rp.retry_recoveryprobeinitialdelayms_help()),
+        minimum=60_000,
+        maximum=86_400_000,
+    ),
+    Setting(
+        key="retry.recoveryProbeIntervalMs",
+        path=("retry", "recoveryProbeIntervalMs"),
+        section="failover",
+        label=_t(_rp.retry_recoveryprobeintervalms_label()),
+        kind=Kind.INT,
+        default=1_800_000,
+        help=_t(_rp.retry_recoveryprobeintervalms_help()),
+        minimum=60_000,
+        maximum=86_400_000,
     ),
     Setting(
         key="retry.pinnedFallback",
@@ -6864,7 +6904,7 @@ SETTINGS: tuple[Setting, ...] = (
         section="voice_lock",
         label=_t(_wvl.fail_mode_label()),
         kind=Kind.ENUM,
-        default="closed",
+        default="degraded_passthrough",
         help=_t(_wvl.fail_mode_help()),
         choices=(
             Choice(

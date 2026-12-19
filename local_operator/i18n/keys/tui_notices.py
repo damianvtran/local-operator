@@ -105,6 +105,10 @@ def plugin_oauth_waiting_tui(*, provider: str) -> Msg:
     return Msg("tui.notices.plugin_oauth_waiting_tui", {"provider": provider})
 
 
+def provider_switch_hint() -> Msg:
+    return Msg("tui.notices.provider_switch_hint", {})
+
+
 def reasoning_echo_filled() -> Msg:
     return Msg("tui.notices.reasoning_echo_filled", {})
 

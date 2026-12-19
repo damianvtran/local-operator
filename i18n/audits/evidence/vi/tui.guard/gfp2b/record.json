@@ -1,0 +1,63 @@
+{
+  "artifacts": [
+    "record.json",
+    "report.md",
+    "audit.log",
+    "receipt.json"
+  ],
+  "audit_date": "2026-12-15",
+  "audit_id": "gfp2b",
+  "auditor": {
+    "actual_model_source": "Task resume receipt and agent disclosure for PR #5333 remediation",
+    "agent": "i18n-auditor",
+    "audit_instance": "second-independent",
+    "date": "2026-12-15",
+    "fallback": "None observed on this remediation.",
+    "findings": 0,
+    "independence": "Distinct translator and auditor session IDs; independent reports supplied by manager.",
+    "independent_from_first_auditor_session": "fd093f2c9331",
+    "independent_from_translator_session": "3149b34dd38c",
+    "model": "openai/gpt-6.3-astra",
+    "result": "passed",
+    "session": "528c13fd7537",
+    "unresolved_blocker_major": 0
+  },
+  "changed_key_count": 3,
+  "comparison_base": "a4a3adaf21c2305381be253d0d66798cf5eff675",
+  "current_report_verdict": "pass",
+  "disposition": "PR #5333 audit B, 3 fp_usage_* / 146; 143 unchanged. “Đã tắt chia sẻ” versus “Đã không chia sẻ” distinguishes disabling from non-sharing; glossary-consistent usage terminology.",
+  "input_hashes": {
+    "context": "35d0c22100e72ea50e119cbb5dba7063f2885b1717d0f3fe7519762874876eb2",
+    "en": "fc4b64cb2c87b65fe26f5a0ac3bb5fcb0763149e5f90648acac995470c69f32b",
+    "glossary": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+    "style_guide": "99eed3b6f9b619f9eb7fb00e4ffc8963df0adaea29891dfa3aefc58d658eba51",
+    "target": "19791a48f1b2d4b8e984391f43739ce097aea7638d3dc1e2bf96bb189842ca9b"
+  },
+  "input_paths": {
+    "context": "local_operator/i18n/catalogues/en/tui.guard.context.json",
+    "en": "local_operator/i18n/catalogues/en/tui.guard.json",
+    "glossary": "i18n/glossary.md",
+    "style_guide": "i18n/style-guides/vi.md",
+    "target": "local_operator/i18n/catalogues/vi/tui.guard.json"
+  },
+  "key_count": 146,
+  "locale": "vi",
+  "namespace": "tui.guard",
+  "note": "i18n/audits/evidence/vi/tui.guard/gfp2b/record.json PR #5333 audit B, 3 fp_usage_* / 146; 143 unchanged. “Đã tắt chia sẻ” versus “Đã không chia sẻ” distinguishes disabling from non-sharing; glossary-consistent usage terminology.",
+  "previous_record": "i18n/audits/evidence/vi/tui.guard/gfp2a/record.json",
+  "record": "i18n/audits/evidence/vi/tui.guard/gfp2b/record.json",
+  "schema": 1,
+  "source_sha256": "fc4b64cb2c87b65fe26f5a0ac3bb5fcb0763149e5f90648acac995470c69f32b",
+  "status": "passed",
+  "target_sha256": "19791a48f1b2d4b8e984391f43739ce097aea7638d3dc1e2bf96bb189842ca9b",
+  "translator": {
+    "actual_model_source": "Task resume receipt and agent disclosure for PR #5333 remediation",
+    "agent": "i18n-translator",
+    "date": "2026-12-15",
+    "fallback": "None observed on this remediation.",
+    "model": "openai/gpt-6.3-astra",
+    "scope": "3 fp_usage_* additions only; the previous 143 keys are unchanged.",
+    "session": "3149b34dd38c"
+  },
+  "unresolved_blocker_major": 0
+}

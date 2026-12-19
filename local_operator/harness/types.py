@@ -1233,6 +1233,9 @@ class Message(BaseModel):
     # Only the live driver's own prompt may self-stop. The durable harness
     # injection stamp also covers unrelated continuations and replayed rows.
     _loop_iteration: bool = PrivateAttr(default=False)
+    # Set only for direct, owner-typed local input; never serialized or
+    # recovered from model-visible text, transcript or provider metadata.
+    _guard_direct_input: bool = PrivateAttr(default=False)
     # Set by the harness on a row a delegating AGENT wrote (a parent's hub steer,
     # a child's launch prompt): not a person's message, plus the sender's own
     # person stamp (``intent.DelegatedInput``). In memory only, for the same
@@ -2622,6 +2625,9 @@ class ToolContext(BaseModel):
     #: not opted into confirmed send reuse; never infer a turn from a call id
     #: or the session's lifetime. Hosts create a fresh context/scope per turn.
     send_turn_id: str | None = Field(default=None, frozen=True)
+    #: Server-owned worker boundary: resolve target only as a conversation
+    #: name. This is host context, never a SendParams/tool-wire field.
+    send_name_only: bool = Field(default=False, exclude=True, repr=False)
     #: Only confirmed local deliveries live here, never in process-global or
     #: persistent storage. Off wire and isolated from another attention turn.
     #: Key: turn, sender SID, resolved target SID, exact body, mode, wake, patience.
@@ -2707,6 +2713,9 @@ class ToolContext(BaseModel):
     bridge_runtime: Any | None = Field(default=None, exclude=True, repr=False)
     # Host identity frozen for this dispatch context, not a model argument.
     bridge_session_agent_display: str | None = Field(default=None, exclude=True, repr=False)
+    #: Session-scoped System 1 pre-execution guardrail reviewer (e.g. for
+    #: ``computer`` per-action guardrail checks). Never serialized on the wire.
+    guard_system1: Any | None = Field(default=None, exclude=True, repr=False)
     # The path a READER resolved, reported by the reader itself the instant it
     # resolved it: ``(resolved_path, resolvable)``. Installed by the loop for the
     # duration of ONE call -- the recorder it holds is bound to that call's own id
@@ -2747,6 +2756,9 @@ class ToolContext(BaseModel):
     # the host stamps its independently verified session ID; this marker is
     # neither constructor data nor serialized tool input.
     _bridge_roster_root_id: str | None = PrivateAttr(default=None)
+    # An unforgeable in-process edge to this turn. Never constructor input,
+    # provider metadata, transcript state, or a contextvar inherited by jobs.
+    _work_friction: Any = PrivateAttr(default=None)
 
     def bind_bridge_roster_root(self, session_id: str, raw_ancestry: object) -> None:
         """Bind the host's verified root ID to this context's uncoerced lineage."""
@@ -3528,6 +3540,11 @@ class ProviderFailure(BaseModel):
     #: provider/model before this request (same meaning as
     #: ``AgentEndEvent.failover_from``); ``""`` otherwise.
     failover_from: str = ""
+    #: Why failover stopped on this failure: ``"none_configured"`` (retry and
+    #: modelFallback enabled with zero fallback hops), ``"disabled"`` (retry or
+    #: modelFallback off), ``"exhausted"`` (configured hops all failed), or
+    #: ``""`` when absent/not stamped. Omitted from serialized dumps when empty.
+    failover_state: str = ""
 
     @model_serializer(mode="wrap")
     def _omit_unproven(self, handler: Any, info: Any) -> Any:
@@ -3536,6 +3553,8 @@ class ProviderFailure(BaseModel):
             for field in ("status", "request_sent", "accepted", "retry_after_ms"):
                 if data.get(field) is None:
                     data.pop(field, None)
+            if not data.get("failover_state"):
+                data.pop("failover_state", None)
         return data
 
 
@@ -4379,6 +4398,33 @@ class SupplementProgressEvent(AgentEvent[Literal["supplement_progress"]]):
         return value
 
 
+ComputerHudState = Literal["ack", "acting", "thinking", "answering", "delegated", "done", "error"]
+ComputerHudMode = Literal["replace", "append", "clear"]
+ComputerHudSource = Literal["system1", "system2"]
+
+
+class ComputerHudDisplayEvent(AgentEvent[Literal["computer_hud_display"]]):
+    """Ephemeral live HUD display update emitted by ``ComputerSession``.
+
+    Carried over the normal runtime event relay and Desktop SSE stream with
+    ``replay=False`` so reconnecting clients never paint stale HUD chrome.
+    Host code stamps ``source``, ``turn_id``, ``generation``, and ``hud_seq``;
+    models invoking ``computer_hud`` cannot forge ``system1`` or backtrack
+    monotonic sequence numbers.
+    """
+
+    type: Literal["computer_hud_display"] = "computer_hud_display"
+    text: str = ""
+    state: ComputerHudState = "answering"
+    step: str | None = None
+    speak: bool = False
+    mode: ComputerHudMode = "replace"
+    turn_id: str = ""
+    generation: int = 0
+    hud_seq: int = 0
+    source: ComputerHudSource = "system2"
+
+
 EventHandler = Callable[[AgentEvent], Awaitable[None] | None]
 
 
@@ -4695,6 +4741,13 @@ class LoopConfig(BaseModel):
     get_steering_messages: Callable[[], Awaitable[list[AgentMessage]]] | None = Field(
         default=None, exclude=True
     )
+    #: Registers the current model-call stream preemption signal while an LLM
+    #: response is streaming (cleared in ``finally``). Used by
+    #: ``Session.interrupt_stream_for_steer()`` to abort an obsolete non-tool
+    #: stream in <20ms without marking the turn aborted or penalizing failover.
+    register_stream_preempt: Callable[[AbortSignal | None], None] | None = Field(
+        default=None, exclude=True
+    )
     has_steering_messages: Callable[[], bool] | None = Field(default=None, exclude=True)
     #: Run-scoped opt-in: drain the steering queue ONCE before this run's first
     #: event/request, instead of only from the second inner iteration onward.
@@ -4847,6 +4900,10 @@ class LoopConfig(BaseModel):
     guard_judge_forked: Callable[[str, str], Awaitable[str]] | None = Field(
         default=None, exclude=True
     )
+    #: Pre-execution System 1 guardrail reviewer (Jev 1.16 decision model).
+    #: Runs first on flagged guardrail calls; falls back to ``guard_judge``
+    #: when unavailable or returning no verdict.
+    guard_system1: Any | None = Field(default=None, exclude=True)
     # Which guardrail LOOSENINGS (``guardrails.check.LOOSENING_KEYS``) an
     # operator — not the model — authorised in this process (``harness.approval.
     # loosening_is_authorised``). Read per call; ``None`` means none. A bare

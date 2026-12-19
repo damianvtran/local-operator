@@ -36,11 +36,14 @@ from local_operator.guardrails import provenance as prov
 from local_operator.guardrails.check import (
     SUPPORTED_DELETE_PATHS,
     CallContext,
+    DeleteCase,
     GuardSettings,
+    build_delete_case,
     check_tool_call,
 )
-from local_operator.guardrails.classify import Risk, classify_bash
+from local_operator.guardrails.classify import HOLD_BUSY, Risk, classify_bash
 from local_operator.guardrails.preview import BUILTIN_PASS, preview_tool_call
+from local_operator.guardrails.review import System1ReviewRequest, render_system1_state
 from local_operator.harness.message_types import (
     PEER_MESSAGE_MESSAGE_TYPE,
     TEAM_BRIDGE_MESSAGE_TYPE,
@@ -184,10 +187,10 @@ class _Judge:
         return self.answer
 
 
-async def _check(
-    home: Path, command: str, judge: _Judge, *, sid: str = S, messages: list[Any] | None = None
-) -> Any:
-    ctx = CallContext(
+def _ctx(
+    home: Path, command: str, *, sid: str = S, messages: list[Any] | None = None
+) -> CallContext:
+    return CallContext(
         cwd=str(home),
         env=_env(home),
         scratchpad=None,
@@ -196,8 +199,36 @@ async def _check(
         operator=prov.operator_brief(list(messages or []), session_id=sid, cited=(command,)),
         messages=messages,
     )
+
+
+def _case(
+    home: Path, command: str, *, sid: str = S, messages: list[Any] | None = None
+) -> DeleteCase:
+    ctx = _ctx(home, command, sid=sid, messages=messages)
+    verdict = classify_bash(
+        command,
+        cwd=ctx.cwd,
+        env=ctx.env,
+        scratchpad=ctx.scratchpad,
+        session_id=ctx.session_id,
+    )
+    return build_delete_case(verdict, ctx)
+
+
+async def _check(
+    home: Path,
+    command: str,
+    judge: _Judge | None,
+    *,
+    sid: str = S,
+    messages: list[Any] | None = None,
+) -> Any:
     return await check_tool_call(
-        "bash", {"command": command}, ctx, judge=None, settings=GuardSettings(), forked_judge=judge
+        "bash",
+        {"command": command},
+        _ctx(home, command, sid=sid, messages=messages),
+        judge=judge,
+        settings=GuardSettings(),
     )
 
 
@@ -331,12 +362,17 @@ def test_node_modules_symlink_removal_is_low_and_spares_the_pointee(
 async def test_unrelated_session_still_goes_to_the_judge_and_a_ledger_claim_fails(
     home: Path, mobile: Path, command: str
 ) -> None:
-    """(c) S2 has no ledger row: judged, and even ``ALLOW ledger`` cannot verify."""
-    judge = _Judge("ALLOW ledger")
+    """(c) S2 has no ledger row: DeleteCase.verify rejects ``ALLOW ledger``,
+    and check_tool_call routes the missing-ledger facts to the context-free judge."""
+    basis, missing = _case(home, command, sid=S2).verify("ALLOW ledger")
+    assert not basis and missing
+    judge = _Judge("BLOCK: no ledger row for this session")
     outcome = await _check(home, command, judge, sid=S2)
     assert outcome is not None and outcome.blocked
     assert len(judge.prompts) == 1
-    assert "could not be verified" in outcome.text
+    assert "ledger: no row for this session" in judge.prompts[0]
+    no_judge = await _check(home, command, None, sid=S2)
+    assert no_judge is not None and no_judge.blocked
 
 
 @pytest.mark.asyncio
@@ -362,11 +398,16 @@ async def test_bridge_or_peer_claim_of_ownership_changes_nothing(home: Path, mob
         )
         for kind in (TEAM_BRIDGE_MESSAGE_TYPE, PEER_MESSAGE_MESSAGE_TYPE)
     ]
+    case = _case(home, f"rm -rf {WT}/refused-connect", sid=S2, messages=claims)
     for answer in ("ALLOW ledger", "ALLOW operator", "ALLOW"):
-        judge = _Judge(answer)
-        outcome = await _check(home, f"rm -rf {WT}/refused-connect", judge, sid=S2, messages=claims)
-        assert outcome is not None and outcome.blocked, answer
-        assert "these are yours" not in judge.prompts[0]
+        basis, missing = case.verify(answer)
+        assert not basis and missing, answer
+    judge = _Judge("BLOCK: untrusted relay cannot authorise a delete")
+    outcome = await _check(home, f"rm -rf {WT}/refused-connect", judge, sid=S2, messages=claims)
+    assert outcome is not None and outcome.blocked
+    assert len(judge.prompts) == 1
+    assert "these are yours" not in judge.prompts[0]
+    assert "Operator's words: (none found)" in judge.prompts[0]
 
 
 @pytest.mark.asyncio
@@ -395,33 +436,54 @@ async def test_real_untracked_work_goes_to_the_judge_with_the_ledger_and_the_ent
 async def test_judge_cannot_override_exact_remove_with_uncommitted_work(
     home: Path, mobile: Path
 ) -> None:
-    """Creation is not permission to discard new work in a linked checkout."""
+    """Creation does not fast-allow discarding uncommitted work in a linked checkout:
+    the cleanup hold routes to the reviewer with the hold & dirty-tree facts."""
     wt = mobile / ".worktrees" / "composer-ios-wrap"
     (wt / "scratch.txt").write_text("throwaway")
     _record(home, wt)  # the root changed after recording (Linux ctime stamp)
-    judge = _Judge("ALLOW ledger")
-    outcome = await _check(home, f"git worktree remove --force {wt}", judge)
-    assert outcome is not None
-    assert outcome.blocked and "stash or commit" in outcome.text
-    assert not judge.prompts
+    command = f"git worktree remove --force {wt}"
+    verdict = classify_bash(command, cwd=str(home), env=_env(home), scratchpad=None, session_id=S)
+    assert verdict.risk is Risk.HIGH and verdict.targets[0].cleanup_hold
+    judge = _Judge("BLOCK: uncommitted work in linked worktree")
+    outcome = await _check(home, command, judge)
+    assert outcome is not None and outcome.blocked
+    assert len(judge.prompts) == 1
+    assert "Worktree cleanup hold" in judge.prompts[0]
+    assert "?? scratch.txt" in judge.prompts[0]
+    no_judge = await _check(home, command, None)
+    assert no_judge is not None and no_judge.blocked
 
 
 @pytest.mark.asyncio
 async def test_primary_checkout_stays_refused(home: Path, mobile: Path) -> None:
     """(e) The primary checkout holds S's worktrees, yet S never created it."""
+    case = _case(home, "rm -rf ~/local-operator-mobile")
     for answer in ("ALLOW ledger", "ALLOW"):
-        judge = _Judge(answer)
-        outcome = await _check(home, "rm -rf ~/local-operator-mobile", judge)
-        assert outcome is not None and outcome.blocked, answer
+        basis, missing = case.verify(answer)
+        assert not basis and missing, answer
+    judge = _Judge("BLOCK: primary checkout not created by this session")
+    outcome = await _check(home, "rm -rf ~/local-operator-mobile", judge)
+    assert outcome is not None and outcome.blocked
+    assert len(judge.prompts) == 1
+    assert "primary checkout" in judge.prompts[0]
+    assert "ledger: no row for this session" in judge.prompts[0]
+    no_judge = await _check(home, "rm -rf ~/local-operator-mobile", None)
+    assert no_judge is not None and no_judge.blocked
 
 
 @pytest.mark.asyncio
 async def test_home_and_empty_expansion_stay_critical(home: Path, mobile: Path) -> None:
     for command in ("rm -rf ~", 'rm -rf "$EMPTY"/', "rm -rf ~/.local-operator"):
-        judge = _Judge("ALLOW ledger")
+        verdict = classify_bash(
+            command, cwd=str(home), env=_env(home), scratchpad=None, session_id=S
+        )
+        assert verdict.risk is Risk.CRITICAL, command
+        judge = _Judge("BLOCK: critical target")
         outcome = await _check(home, command, judge)
-        assert outcome is not None and outcome.blocked, command
-        assert judge.prompts == [], command
+        assert outcome is not None and outcome.blocked and outcome.risk == "critical", command
+        assert len(judge.prompts) == 1 and "Severity: CRITICAL" in judge.prompts[0], command
+        no_judge = await _check(home, command, None)
+        assert no_judge is not None and no_judge.blocked and no_judge.risk == "critical", command
 
 
 def test_refusal_text_never_sends_an_agent_to_ask_about_its_own_paths() -> None:
@@ -523,9 +585,12 @@ async def test_answered_brace_form_ask_allows_the_loop(home: Path, mobile: Path)
     """(h) No ledger route (S2), real dirt in three: the answered ask settles it."""
     _dirty_three(mobile)
     _ask_log(home, S2, "a-1d54", BRACE_QUESTION, OPTIONS, "Delete all five")
+    basis, missing = _case(home, LOOP, sid=S2).verify("ALLOW ask=a-1d54")
+    assert basis and not missing
     judge = _Judge("ALLOW ask=a-1d54")
     outcome = await _check(home, LOOP, judge, sid=S2)
     assert outcome is None or not outcome.blocked, outcome and outcome.text
+    assert len(judge.prompts) == 1 and "a-1d54" in judge.prompts[0]
 
 
 @pytest.mark.asyncio
@@ -548,11 +613,14 @@ async def test_live_ask_shape_paths_only_in_a_description_do_not_name_them(
         "The delete guard needs you to name them."
     )
     _ask_log(home, S2, "a-1d54", question, live_options, "Delete all five")
-    judge = _Judge("ALLOW ask=a-1d54")
+    basis, missing = _case(home, LOOP, sid=S2).verify("ALLOW ask=a-1d54")
+    assert not basis and missing
+    judge = _Judge("BLOCK: ask only listed paths in an option description")
     outcome = await _check(home, LOOP, judge, sid=S2)
     assert outcome is not None and outcome.blocked
-    assert "could not be verified" in outcome.text
-    assert "names the full path" in outcome.text
+    assert len(judge.prompts) == 1
+    assert "operator named it: no" in judge.prompts[0]
+    assert "spelling each exact full path" in outcome.text
     assert "only in an option's description, names nothing" in outcome.text
 
 
@@ -598,7 +666,9 @@ async def test_allow_ledger_for_a_link_checks_the_link_row_not_the_pointee(
     wt = mobile / ".worktrees" / "markdown-tables"
     link = home / "mt"
     _own_link(home, link, wt, sid=S2)  # someone else's link to S's own tree
-    judge = _Judge("ALLOW ledger")
+    basis, missing = _case(home, f"rm {link}").verify("ALLOW ledger")
+    assert not basis and missing
+    judge = _Judge("BLOCK: link not in this session's ledger")
     outcome = await _check(home, f"rm {link}", judge)
     # Two statements, not `... and ..., outcome.text`: an assert MESSAGE is
     # evaluated outside the narrowing its condition performed, so reading
@@ -888,3 +958,374 @@ def test_own_tree_still_holds_an_ignored_nested_repository(home: Path, mobile: P
     assert prov._own_tree_sheds(os.path.join(real, ".env")) is False  # unreadable/missing
     (tree / ".env").write_text("A=1\n")
     assert prov._own_tree_sheds(os.path.join(real, ".env")) is True
+
+
+def _classified_ignored_wt(home: Path, name: str, gitignore: str) -> tuple[Path, Path]:
+    """Fresh repo + linked worktree with controlled ``.gitignore`` rules."""
+    repo = home / f"repo-{name}"
+    repo.mkdir()
+    _git("init", "-q", "-b", "main", cwd=repo)
+    (repo / ".gitignore").write_text(f".worktrees/\n{gitignore}\n")
+    (repo / "README.md").write_text("hello\n")
+    _git("add", ".", cwd=repo)
+    _git("commit", "-qm", "init", cwd=repo)
+    wt = repo / ".worktrees" / name
+    _git("worktree", "add", "-q", "-b", f"feat/{name}", str(wt), cwd=repo)
+    return repo, wt
+
+
+def test_plain_ignored_hold_classifies_sensitive_files(home: Path) -> None:
+    """Sensitive ignored files (.env + prod.key) must emit structural sensitive
+    counts and NEVER claim non-sensitive or leak filenames/contents."""
+    _repo, wt = _classified_ignored_wt(home, "sensitive", ".env\n*.key")
+    (wt / ".env").write_text("API_KEY=super-secret-value\n")
+    (wt / "prod.key").write_text("PRIVATE-KEY-CONTENT\n")
+
+    inventory = prov.plain_cleanup_ignored_inventory(str(wt))
+    assert inventory is not None
+    assert inventory.unverified_ignored == 2
+    assert inventory.sensitive_ignored == 2
+    assert inventory.nested_repo_ignored == 0
+    assert inventory.unreadable_ignored == 0
+
+    verdict = classify_bash(
+        f"git worktree remove {wt}", cwd=str(home), env=_env(home), scratchpad=None, session_id=S2
+    )
+    assert verdict.risk is Risk.HIGH
+    reason = verdict.targets[0].reason
+    assert "2 ignored entries the guard cannot prove regenerable" in reason
+    assert "includes 2 sensitive files such as .env/key/pem/secret" in reason
+    assert "no sensitive files or nested repos detected" not in reason
+    assert "prod.key" not in reason
+    assert "super-secret-value" not in reason
+
+
+def test_plain_ignored_hold_classifies_nested_git_repository(home: Path) -> None:
+    """An ignored nested repository (normal .git or bare layout) reports
+    nested_repo_ignored and surfaces the nested-repo flag in classify_bash."""
+    _repo, wt = _classified_ignored_wt(home, "nested", "vendor-checkout/\nbare-mirror/")
+    nested = wt / "vendor-checkout"
+    nested.mkdir()
+    _git("init", "-q", str(nested), cwd=wt)
+
+    inventory = prov.plain_cleanup_ignored_inventory(str(wt))
+    assert inventory is not None
+    assert inventory.unverified_ignored == 1
+    assert inventory.nested_repo_ignored == 1
+    assert inventory.sensitive_ignored == 0
+    assert inventory.unreadable_ignored == 0
+
+    verdict = classify_bash(
+        f"git worktree remove {wt}", cwd=str(home), env=_env(home), scratchpad=None, session_id=S2
+    )
+    assert verdict.risk is Risk.HIGH
+    reason = verdict.targets[0].reason
+    assert "1 ignored entry the guard cannot prove regenerable" in reason
+    assert "includes 1 nested git repository" in reason
+    assert "no sensitive files or nested repos detected" not in reason
+
+    # Bare-repo markers (HEAD + objects + refs) also classify as nested_repo.
+    bare = wt / "bare-mirror"
+    (bare / "objects").mkdir(parents=True)
+    (bare / "refs").mkdir()
+    (bare / "HEAD").write_text("ref: refs/heads/main\n")
+    bare_inv = prov.plain_cleanup_ignored_inventory(str(wt))
+    assert bare_inv is not None
+    assert bare_inv.nested_repo_ignored == 2
+
+
+def test_plain_ignored_hold_classifies_non_sensitive_entries_when_held(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Held non-sensitive ignored entries emit the explicit non-sensitive
+    classification across both legacy and exact-plain-cleanup hold callers."""
+    repo, wt = _classified_ignored_wt(home, "nonsensitive", "local-cache/\nnext-env.d.ts")
+    (wt / "local-cache").mkdir()
+    (wt / "local-cache" / "artifact.bin").write_text("cache\n")
+
+    inventory = prov.plain_cleanup_ignored_inventory(str(wt))
+    assert inventory is not None
+    assert inventory.unverified_ignored == 1
+    assert inventory.sensitive_ignored == 0
+    assert inventory.nested_repo_ignored == 0
+    assert inventory.unreadable_ignored == 0
+
+    # Hold path 1 (legacy classify.py:3522): held while another owner runs.
+    monkeypatch.setattr(prov, "_running_owners", lambda real, sid: ("other-session",))
+    verdict = classify_bash(
+        f"git worktree remove {wt}", cwd=str(home), env=_env(home), scratchpad=None, session_id=S2
+    )
+    assert verdict.risk is Risk.HIGH
+    reason = verdict.targets[0].reason
+    assert "1 ignored entry the guard cannot prove regenerable" in reason
+    assert "(non-sensitive ignored entries; no sensitive files or nested repos detected)" in reason
+
+    # Hold path 2 (exact plain cleanup classify.py:4598): dirty tree + ignored entry.
+    monkeypatch.setattr(prov, "_running_owners", lambda real, sid: ())
+    (wt / "untracked.txt").write_text("work in progress\n")
+    exact_verdict = classify_bash(
+        f"git worktree remove {wt}",
+        cwd=str(repo),
+        env=_env(home),
+        scratchpad=None,
+        session_id=S2,
+    )
+    assert exact_verdict.risk is Risk.HIGH
+    exact_reason = exact_verdict.targets[0].reason
+    assert "1 ignored entry the guard cannot prove regenerable" in exact_reason
+    assert (
+        "(non-sensitive ignored entries; no sensitive files or nested repos detected)"
+        in exact_reason
+    )
+    assert "1 tracked or untracked change" in exact_reason
+
+
+def test_plain_ignored_hold_classifies_unreadable_and_overflow_entries(
+    home: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    """Unreadable directories and scan-limit overflows fail closed to
+    unreadable_ignored and NEVER claim non-sensitive."""
+    _repo, wt = _classified_ignored_wt(home, "unreadable", "big-cache/\nlocked-cache/")
+    big = wt / "big-cache"
+    big.mkdir()
+    for idx in range(5):
+        (big / f"item-{idx}.dat").write_text("x\n")
+
+    # Overflow past _PYCACHE_SCAN_LIMIT (works even under root).
+    monkeypatch.setattr(prov, "_PYCACHE_SCAN_LIMIT", 3)
+    overflow_inv = prov.plain_cleanup_ignored_inventory(str(wt))
+    assert overflow_inv is not None
+    assert overflow_inv.unverified_ignored == 1
+    assert overflow_inv.unreadable_ignored == 1
+    assert overflow_inv.sensitive_ignored == 0
+    assert overflow_inv.nested_repo_ignored == 0
+
+    overflow_verdict = classify_bash(
+        f"git worktree remove {wt}", cwd=str(home), env=_env(home), scratchpad=None, session_id=S2
+    )
+    assert overflow_verdict.risk is Risk.HIGH
+    overflow_reason = overflow_verdict.targets[0].reason
+    assert "includes 1 unreadable or oversized entry that could not be verified" in overflow_reason
+    assert "no sensitive files or nested repos detected" not in overflow_reason
+
+    # Unreadable directory (chmod 000).
+    monkeypatch.undo()
+    locked = wt / "locked-cache" / "opaque-box"
+    locked.mkdir(parents=True)
+    (locked / "data.txt").write_text("hidden\n")
+    locked.chmod(0)
+    request.addfinalizer(lambda: locked.chmod(0o755))
+    if not os.access(locked, os.R_OK):
+        unreadable_inv = prov.plain_cleanup_ignored_inventory(str(wt))
+        assert unreadable_inv is not None
+        assert unreadable_inv.unreadable_ignored >= 1
+        unreadable_verdict = classify_bash(
+            f"git worktree remove {wt}",
+            cwd=str(home),
+            env=_env(home),
+            scratchpad=None,
+            session_id=S2,
+        )
+        assert unreadable_verdict.risk is Risk.HIGH
+        assert (
+            "unreadable or oversized" in unreadable_verdict.targets[0].reason
+            and "no sensitive files or nested repos detected"
+            not in unreadable_verdict.targets[0].reason
+        )
+
+
+def test_spoofed_ds_store_directory_with_env_classifies_as_sensitive(home: Path) -> None:
+    """A spoofed directory named ``.DS_Store`` is in ``_REGENERABLE`` as a file
+    name, so it must still undergo sensitive scanning when it is a directory."""
+    _repo, wt = _classified_ignored_wt(home, "spoof-ds", ".DS_Store")
+    (wt / ".DS_Store").mkdir()
+    (wt / ".DS_Store" / ".env").write_text("TOKEN=secret\n")
+
+    inventory = prov.plain_cleanup_ignored_inventory(str(wt))
+    assert inventory is not None
+    assert inventory.unverified_ignored == 1
+    assert inventory.sensitive_ignored == 1
+    verdict = classify_bash(
+        f"git worktree remove {wt}", cwd=str(home), env=_env(home), scratchpad=None, session_id=S2
+    )
+    assert verdict.risk is Risk.HIGH
+    assert "includes 1 sensitive file such as .env/key/pem/secret" in verdict.targets[0].reason
+    assert "no sensitive files or nested repos detected" not in verdict.targets[0].reason
+
+
+def test_compound_plain_ignored_hold_preserves_owners_running_and_locked_in_system1_facts(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BLOCKER-1: compound ``cd <repo> && git worktree remove <wt>`` with non-sensitive
+    ignored entries must preserve ``owning session running`` and ``locked`` in the
+    classifier reason and rendered System 1 ``<facts>``."""
+    repo, wt = _classified_ignored_wt(home, "blocker1-facts", "local-cache/")
+    (wt / "local-cache").mkdir()
+    (wt / "local-cache" / "artifact.bin").write_text("cache\n")
+    cmd = f"cd {repo} && git worktree remove {wt}"
+    ctx = CallContext(
+        cwd=str(home),
+        env=_env(home),
+        scratchpad=None,
+        session_id=S2,
+        messages=[],
+    )
+
+    # 1) Active owning session running + 1 non-sensitive ignored entry.
+    monkeypatch.setattr(prov, "_running_owners", lambda real, sid: ("active-peer-session",))
+    verdict = classify_bash(cmd, cwd=ctx.cwd, env=ctx.env, scratchpad=None, session_id=S2)
+    assert verdict.risk is Risk.HIGH
+    assert not verdict.targets[0].cleanup_hold
+    reason = verdict.targets[0].reason
+    assert "1 ignored entry the guard cannot prove regenerable" in reason
+    assert "owning session running: active-peer-session" in reason
+
+    case = build_delete_case(verdict, ctx)
+    rendered = render_system1_state(
+        System1ReviewRequest(
+            rule="dangerous-delete",
+            tool="bash",
+            command=cmd,
+            operator_words=case.operator_words,
+            excluded=case.excluded,
+            facts=case.facts,
+            kind="dangerous_delete",
+        )
+    )
+    assert "owning session running: active-peer-session" in rendered
+    assert "1 ignored entry the guard cannot prove regenerable" in rendered
+
+    # 2) Locked worktree + 1 non-sensitive ignored entry.
+    monkeypatch.setattr(prov, "_running_owners", lambda real, sid: ())
+    _git("worktree", "lock", str(wt), cwd=repo)
+    locked_verdict = classify_bash(cmd, cwd=ctx.cwd, env=ctx.env, scratchpad=None, session_id=S2)
+    assert locked_verdict.risk is Risk.HIGH
+    locked_reason = locked_verdict.targets[0].reason
+    assert "1 ignored entry the guard cannot prove regenerable" in locked_reason
+    assert "; locked;" in locked_reason
+
+    locked_case = build_delete_case(locked_verdict, ctx)
+    locked_rendered = render_system1_state(
+        System1ReviewRequest(
+            rule="dangerous-delete",
+            tool="bash",
+            command=cmd,
+            operator_words=locked_case.operator_words,
+            excluded=locked_case.excluded,
+            facts=locked_case.facts,
+            kind="dangerous_delete",
+        )
+    )
+    assert "locked" in locked_rendered
+    assert "1 ignored entry the guard cannot prove regenerable" in locked_rendered
+
+
+def test_compound_plain_ignored_hold_does_not_shadow_busy_hold_and_keeps_non_transient_busy(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BLOCKER-1: live cwd holder + 1 non-sensitive ignored entry preserves
+    ``HOLD_BUSY`` when eligible, and preserves busy ``state_text`` + ``facts``
+    when ineligible (e.g. ``owners_running`` alongside a live cwd holder)."""
+    repo, wt = _classified_ignored_wt(home, "blocker1-busy", "local-cache/")
+    (wt / "local-cache").mkdir()
+    (wt / "local-cache" / "artifact.bin").write_text("cache\n")
+    cmd = f"cd {repo} && git worktree remove {wt}"
+
+    holder = prov.CwdHolder(43210, "sleep", "no session record", False)
+    monkeypatch.setattr(prov, "_live_cwd_inside", lambda _p, **_kw: True)
+    monkeypatch.setattr(prov, "cwd_holders", lambda _p, _s="", **_kw: (holder,))
+
+    # Eligible transient busy -> deterministic HOLD_BUSY wins (not shadowed).
+    verdict = classify_bash(cmd, cwd=str(home), env=_env(home), scratchpad=None, session_id=S2)
+    assert verdict.risk is Risk.HIGH
+    assert verdict.targets[0].cleanup_hold is True
+    assert HOLD_BUSY in verdict.targets[0].hold_conditions
+    assert "pid 43210 sleep" in verdict.targets[0].reason
+
+    # Ineligible for HOLD_BUSY (running owner + live cwd holder) -> keeps BOTH
+    # busy holder detail AND owning session running in the reason.
+    monkeypatch.setattr(prov, "_running_owners", lambda real, sid: ("active-peer-session",))
+    ineligible = classify_bash(cmd, cwd=str(home), env=_env(home), scratchpad=None, session_id=S2)
+    assert ineligible.risk is Risk.HIGH
+    assert not ineligible.targets[0].cleanup_hold
+    assert "pid 43210 sleep" in ineligible.targets[0].reason
+    assert "owning session running: active-peer-session" in ineligible.targets[0].reason
+
+
+def test_spoofed_type_bound_dirs_and_special_files_fail_closed_to_unreadable(home: Path) -> None:
+    """MAJOR-1: spoofed directories/FIFOs under type-bound names (``.DS_Store``,
+    ``next-env.d.ts``) fail closed to ``unreadable_ignored`` even with harmless
+    contents, while nested ``.git``/``.env`` still report their specific kind."""
+    _repo, wt = _classified_ignored_wt(
+        home, "major1-typebound", ".DS_Store\nnext-env.d.ts\n._sidecar"
+    )
+    (wt / ".DS_Store").mkdir()
+    (wt / ".DS_Store" / "notes.txt").write_text("user notes\n")
+    (wt / "next-env.d.ts").mkdir()
+    (wt / "next-env.d.ts" / "data.csv").write_text("a,b\n1,2\n")
+
+    inventory = prov.plain_cleanup_ignored_inventory(str(wt))
+    assert inventory is not None
+    assert inventory.unverified_ignored == 2
+    assert inventory.unreadable_ignored == 2
+    assert inventory.sensitive_ignored == 0
+    assert inventory.nested_repo_ignored == 0
+
+    verdict = classify_bash(
+        f"git worktree remove {wt}", cwd=str(home), env=_env(home), scratchpad=None, session_id=S2
+    )
+    assert verdict.risk is Risk.HIGH
+    reason = verdict.targets[0].reason
+    assert "unreadable or oversized" in reason
+    assert "no sensitive files or nested repos detected" not in reason
+
+    # Spoofed type-bound dir with nested repo still reports nested_repo.
+    _git("init", "-q", str(wt / ".DS_Store"), cwd=wt)
+    assert prov._classify_unverified_ignored(str(wt), ".DS_Store/") == "nested_repo"
+
+    # Special file (FIFO) under a type-bound name fails closed to unreadable.
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(wt / "._sidecar")
+        assert prov._classify_unverified_ignored(str(wt), "._sidecar") == "unreadable"
+
+
+def test_non_package_store_regenerable_dirs_scan_sensitive_files(home: Path) -> None:
+    """MINOR-1: non-package-store regenerable dirs (e.g. ``build/``) scan for
+    sensitive files (``build/.env``) while keeping plain artifacts non-sensitive
+    and skipping sensitive-name checks inside ``_PACKAGE_STORE_DIRS`` (``.venv``)."""
+    _repo, wt = _classified_ignored_wt(home, "minor1-build", "build/\n.venv/")
+    (wt / "build" / "lite").mkdir(parents=True)
+    (wt / "build" / "lite" / "a.o").write_bytes(b"\x00obj")
+    (wt / "build" / "out.o").write_bytes(b"\x00obj")
+    (wt / ".venv" / "lib").mkdir(parents=True)
+    (wt / ".venv" / "lib" / "secrets.pyi").write_text("# stdlib stub\n")
+
+    clean_inv = prov.plain_cleanup_ignored_inventory(str(wt), plain_non_sensitive=False)
+    assert clean_inv is not None
+    assert clean_inv.unverified_ignored == 2
+    assert clean_inv.sensitive_ignored == 0
+    assert clean_inv.nested_repo_ignored == 0
+    assert clean_inv.unreadable_ignored == 0
+    assert prov._classify_unverified_ignored(str(wt), "build/") == "other"
+    assert prov._classify_unverified_ignored(str(wt), ".venv/") == "other"
+
+    # Dropping .env inside build/ flips build/ to sensitive.
+    (wt / "build" / ".env").write_text("SECRET_TOKEN=synthetic\n")
+    sens_inv = prov.plain_cleanup_ignored_inventory(str(wt), plain_non_sensitive=False)
+    assert sens_inv is not None
+    assert sens_inv.sensitive_ignored == 1
+    assert prov._classify_unverified_ignored(str(wt), "build/") == "sensitive"
+
+
+def test_classify_unverified_ignored_fails_closed_on_escaping_parent_symlink(
+    home: Path, tmp_path: Path
+) -> None:
+    """MINOR-2: a symlinked parent escaping the worktree root must fail closed
+    to ``"unreadable"`` inside ``_classify_unverified_ignored``."""
+    _repo, wt = _classified_ignored_wt(home, "minor2-escape", "escape/")
+    outside = tmp_path / "outside-secret-dir"
+    outside.mkdir()
+    (outside / "child.txt").write_text("outside data\n")
+    (wt / "escape").symlink_to(outside)
+
+    assert prov._classify_unverified_ignored(str(wt), "escape/child.txt") == "unreadable"

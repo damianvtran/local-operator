@@ -1,0 +1,3 @@
+{
+  "cli.sessions_list.skipped_unreadable": "{count, plural, other {đã bỏ qua # phiên không đọc được: {ids}}}"
+}

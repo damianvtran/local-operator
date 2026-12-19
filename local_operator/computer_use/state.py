@@ -14,6 +14,7 @@ computer-use companion and lets TUI/exec sessions discover it without Electron.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Literal
 
@@ -46,6 +47,12 @@ KNOWN_CAPABILITIES: frozenset[str] = frozenset(
         "permissions_guide",
         "hud",
         "voice",
+        "key_phases",
+        "drag_waypoints",
+        "stream_frames",
+        "visual_wait",
+        "jpeg_observe",
+        "vision_ocr",
     }
 )
 
@@ -86,18 +93,46 @@ def publish(state: ComputerHostState, root: Path | None = None) -> Path:
     return _bridge_state.publish(state, root, dirname=RUN_DIRNAME, filename=STATE_FILENAME)
 
 
+#: Per-path ``(mtime_ns, size, state)`` cache for :func:`read`.
+#: Avoids re-opening and JSON-parsing ``host.json`` on every hot RPC while
+#: revalidating via a single ``os.stat()`` syscall so atomic replacement
+#: invalidates immediately.
+_STATE_CACHE: dict[str, tuple[int, int, ComputerHostState | None]] = {}
+
+
+def invalidate_state_cache(root: Path | None = None) -> None:
+    """Clear the cached ``host.json`` snapshot for ``root`` (or all roots)."""
+    if root is None:
+        _STATE_CACHE.clear()
+        return
+    _STATE_CACHE.pop(str(state_path(root)), None)
+
+
 def read(root: Path | None = None) -> ComputerHostState | None:
     """Read ``host.json`` without mutating the filesystem or probing sockets."""
-    return _bridge_state.read(
+    path = state_path(root)
+    cache_key = str(path)
+    try:
+        st = os.stat(path)
+    except OSError:
+        _STATE_CACHE.pop(cache_key, None)
+        return None
+    cached = _STATE_CACHE.get(cache_key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    parsed = _bridge_state.read(
         root,
         dirname=RUN_DIRNAME,
         filename=STATE_FILENAME,
         model=ComputerHostState,
     )
+    _STATE_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, parsed)
+    return parsed
 
 
 def remove(root: Path | None = None) -> None:
     """Remove ``host.json`` cleanly (used on graceful shutdown or test teardown)."""
+    _STATE_CACHE.pop(str(state_path(root)), None)
     _bridge_state.remove(root, dirname=RUN_DIRNAME, filename=STATE_FILENAME)
 
 
@@ -146,6 +181,7 @@ __all__ = [
     "advertisable",
     "available",
     "heartbeat_age",
+    "invalidate_state_cache",
     "liveness",
     "pid_alive",
     "publish",

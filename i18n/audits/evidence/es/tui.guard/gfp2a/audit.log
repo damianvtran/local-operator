@@ -1,0 +1,7 @@
+es/tui.guard: 146 keys, unchanged 143 vs a4a3adaf21c2305381be253d0d66798cf5eff675; added 3 fp_usage_*
+CLDR ['many', 'one', 'other']; 209 integer samples verified via synthetic plural. Scratch ru request, en-only fixture: '21 items' (en); missing arg and unknown key -> code/None; malformed ICU rejected
+Offline runtime.render_message; Rich cells raw / pseudo (doubled text); not terminal layout or shaping.
+tui.guard.fp_usage_finished 66/137 Sesión finalizada (solo lectura) · No se compartieron datos de uso
+tui.guard.fp_usage_not_shared 33/71 Datos de uso · No se compartieron
+tui.guard.fp_usage_unshared 30/65 Datos de uso · No se comparten
+OK es: 146 ICU renders and signatures, zero plural arms/manual bidi controls, 3 expanded previews

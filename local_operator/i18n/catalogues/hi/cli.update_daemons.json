@@ -1,5 +1,9 @@
 {
   "cli.update_daemons.incomplete_heading": "अपडेट इंस्टॉल हो गया, लेकिन ये सेवाएँ अभी भी पुराने बिल्ड पर चल रही हैं:",
   "cli.update_daemons.incomplete_row": "  {name}: {remedy}",
-  "cli.update_daemons.remedy_fallback": "कारण और इसे नए बिल्ड पर लाने का तरीका जानने के लिए `lop services status` चलाएँ"
+  "cli.update_daemons.remedy_fallback": "कारण और इसे नए बिल्ड पर लाने का तरीका जानने के लिए `lop services status` चलाएँ",
+  "cli.update_daemons.migrate_needs_uv": "माइग्रेट करने से इनकार: जेनरेशन लेआउट `uv` से बनता है, और PATH पर `uv` नहीं मिला। `uv` इंस्टॉल करें, फिर `lop install migrate` दोबारा चलाएँ; कुछ भी कॉपी नहीं किया गया",
+  "cli.update_daemons.migrate_next_update": "{installer} अब PATH पर मौजूद `lop` को नहीं बदलता; इसे `lop update` से अपडेट करें (`uv` आवश्यक है)",
+  "cli.update_daemons.migrate_next_services": "आगे: serve डेमन और सुपरवाइज़्ड डेमन को इस जेनरेशन पर लाने के लिए `lop services restart` चलाएँ, फिर निष्क्रिय सत्रों को लाने के लिए `lop refresh --all` चलाएँ",
+  "cli.update_daemons.inplace_daemons_advice": "इंस्टॉल अपनी जगह पर ही बदल दिया गया, इसलिए चल रहे डेमन अभी भी पिछले बिल्ड पर हैं और `lop update` उन्हें यहाँ से नए बिल्ड पर नहीं ला सकता। `lop install migrate` और फिर `lop services restart` चलाएँ, या ऐप और उसके डेमन फिर से शुरू करें"
 }

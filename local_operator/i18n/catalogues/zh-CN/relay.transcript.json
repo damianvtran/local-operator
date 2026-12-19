@@ -62,5 +62,6 @@
   "relay.transcript.todos.pending": "待处理",
   "relay.transcript.todos.done": "已完成",
   "relay.transcript.todos.blocked": "受阻",
-  "relay.transcript.todos.dropped": "已取消"
+  "relay.transcript.todos.dropped": "已取消",
+  "relay.transcript.notice.switch_model": "切换模型"
 }

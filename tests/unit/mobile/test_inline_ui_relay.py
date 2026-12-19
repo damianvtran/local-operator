@@ -433,8 +433,15 @@ def test_runtime_overlay_offsets_and_tombstones() -> None:
                 {"id": "note", "label": "Note", "kind": "text", "placeholder": "Include…"},
             ],
         },
+        {
+            "type": "computer_setup",
+            "title": "Enable Local Operator Computer",
+            "description": "Turn on the global shortcut to summon or dismiss it.",
+            "suggestedShortcut": "alt+space",
+            "ctaLabel": "Enable",
+        },
     ],
-    ids=["chart", "actions", "preferences"],
+    ids=["chart", "actions", "preferences", "computer_setup"],
 )
 async def test_warm_mobile_send_streams_and_replays_widget(
     owner_kind: Literal["daemon", "tui"],

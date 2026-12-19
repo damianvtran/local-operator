@@ -317,7 +317,8 @@ def test_preview_still_refuses_function_body(ctx: CallContext, template: str) ->
         "bash", {"command": _guard(template)}, ctx, settings=GuardSettings(rules_dirs=())
     )
     assert report.builtin_risk == "CRITICAL"
-    assert report.action == "refuse"
+    assert report.action == "review"
+    assert report.builtin_effect == BUILTIN_JUDGE
 
 
 def _run_marker_script(home: Path, script: str) -> None:

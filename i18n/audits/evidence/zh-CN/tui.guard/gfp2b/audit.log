@@ -1,0 +1,7 @@
+zh-CN/tui.guard: 146 keys, unchanged 143 vs a4a3adaf21c2305381be253d0d66798cf5eff675; added 3 fp_usage_*
+CLDR ['other']; 209 integer samples verified via synthetic plural. Scratch ru request, en-only fixture: '21 items' (en); missing arg and unknown key -> code/None; malformed ICU rejected
+Offline runtime.render_message; Rich cells raw / pseudo (doubled text); not terminal layout or shaping.
+tui.guard.fp_usage_finished 35/75 会话已结束（只读） · 未共享用量数据
+tui.guard.fp_usage_not_shared 17/39 用量数据 · 未共享
+tui.guard.fp_usage_unshared 21/47 用量数据 · 共享已关闭
+OK zh-CN: 146 ICU renders and signatures, zero plural arms/manual bidi controls, 3 expanded previews

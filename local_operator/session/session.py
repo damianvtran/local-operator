@@ -260,6 +260,7 @@ from local_operator.harness.wake import (
     WakeScheduler,
     format_duration,
     format_wake_delivery_text,
+    render_wake_skip_text,
 )
 from local_operator.i18n.keys import session_attachment as _attach_copy
 from local_operator.i18n.keys import tui_notices as _nt
@@ -1635,6 +1636,7 @@ def _stamp_input_surface(message: Any, surface: str) -> None:
 def stamp_tui_composer_steer(message: Message) -> None:
     """Only the actual local composer can give Message-shaped steering this default."""
     _stamp_input_surface(message, "tui")
+    message._guard_direct_input = True
     message._inline_ui_viewer_capable = True
 
 
@@ -2222,6 +2224,19 @@ _PARKED_WAKE_FOLD_NOTE = (
     "operator's messages. Answer the operator first; mention this wake only if "
     "it has news for them; otherwise add nothing.)"
 )
+
+
+def _wake_message_skips(message: Any) -> int:
+    """The skipped-occurrence count a wake ``CustomMessage`` carries, 0 when none.
+
+    Read structurally from ``details["skipped_occurrences"]`` (never from the
+    rendered note), so a parked replacement, a spool row and a handoff all sum the
+    same number.  Anything that is not a positive int reads as 0.
+    """
+    raw = (getattr(message, "details", None) or {}).get("skipped_occurrences", 0)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return 0
+    return max(0, raw)
 
 
 def _is_cadence_family_wake(wake_id: str) -> bool:
@@ -3797,8 +3812,10 @@ def _is_persistable_message(message: AgentMessage) -> bool:
     (review R1).
     """
     if isinstance(message, CustomMessage):
-        if message.custom_type == SESSION_MODEL_SWITCH_MESSAGE_TYPE and bool(
-            message.details.get("transient")
+        if (
+            message.custom_type == SESSION_MODEL_SWITCH_MESSAGE_TYPE
+            and bool(message.details.get("transient"))
+            and not bool(message.details.get("persist"))
         ):
             return False
         return message.custom_type in _PERSISTABLE_CUSTOM_TYPES
@@ -5751,6 +5768,11 @@ class Session:
         #: and rebuilt when the layer is toggled. ``None`` (a session built without one)
         #: means the decision has no vendor and the files half degrades to its heuristic.
         supplement_seam: Callable[[], Any] | None = None,
+        #: Pre-execution System 1 guardrail reviewer (Jev 1.16 decision model).
+        #: Attached by the session factory as a zero-import-cost
+        #: :class:`~local_operator.guardrails.review.LazyGuardrailReviewer` and
+        #: inherited by subagent children.
+        guard_system1: Any | None = None,
         # Called each turn with the session's live ``model_label`` so the env
         # block names the running model; accepts it positionally (``...``) and
         # may return sync or async. A provider that ignores the argument is
@@ -6193,6 +6215,7 @@ class Session:
         # ``ungated_host_tools``).
         self._loop_stop_when: Callable[[], bool] | None = None
         self._loop_surface_tool_gate: ToolGate | None = None
+        self._loop_send_name_only: bool = False
         self._loop_ungated_tools: frozenset[str] = frozenset()
         # Discretionary turn-end EOQ economic compaction assumes an unbounded
         # multi-turn chat horizon; single-run autonomous sessions opt out via
@@ -7636,6 +7659,9 @@ class Session:
         # while tools are running and are aborted/joined before the next model
         # turn dispatches.
         self._in_turn_active_tools: set[str] = set()
+        # Narrow stream-only preemption signal registered by AgentLoop while
+        # streaming a model response (cleared before tool execution starts).
+        self._active_stream_preempt: AbortSignal | None = None
         self._in_turn_keepalive_task: asyncio.Task[None] | None = None
         self._in_turn_keepalive_signal: AbortSignal | None = None
         # Monotonic timestamp anchoring the active turn's cache-TTL clock
@@ -8230,6 +8256,7 @@ class Session:
         #: Read by ``ServingSessionHandle`` (the supplement runner's seam). Public like
         #: ``title_fit_check`` because the runtime handle holds the session, not the hooks.
         self.supplement_seam = supplement_seam
+        self._guard_system1 = guard_system1
         #: Set by ``ServingSessionHandle`` to its ``SupplementRunner.on_music_settled``:
         #: the turn highlights must learn when a background music job settles, and the
         #: runner lives on the handle, not here. ``None`` (exec, children, tests) = no-op.
@@ -8315,6 +8342,18 @@ class Session:
         #: remaining same-batch phantom fires — and so the next occurrence,
         #: one interval later, matches neither set and delivers normally.
         self._resume_catchup_phantoms: set[str] = set()
+        #: The PENDING aggregate's canonical state, so ``_resume_catchup_text`` is
+        #: always a render of these rather than a string patched in place:
+        #: the folded entries as :meth:`WakeScheduler.take_missed` returned them,
+        #: the live skip deltas that arrived after load (id -> count), and the
+        #: ``now`` the entries were prepared at (due labels and the cold-boot test
+        #: read it, so a re-render is byte-identical when nothing was added).
+        #: All three are cleared exactly when :meth:`_take_resume_catchup` consumes
+        #: the aggregate, or when a drain transfers an entry to the successor
+        #: (:meth:`_take_pending_catchup_debt`).
+        self._resume_catchup_entries: list[MissedWakeOccurrence] = []
+        self._resume_catchup_live_skips: dict[str, int] = {}
+        self._resume_catchup_prepared_ms: int = 0
         self._load_wake_schedules()
         # Rebuild this session's wake-index entry from the transcript on EVERY
         # open. The index (``local_operator.wakes.store``) is a derived file
@@ -8401,6 +8440,11 @@ class Session:
         # resumed session must come back on the model that was really
         # answering when it closed, not silently re-route the first prompt to
         # the provider that was failing.
+        # A saved fallback the restore below DROPS: the transcript's last
+        # persisted switch record still says that fallback serves, so the
+        # first async opportunity journals the correction
+        # (:meth:`_journal_dropped_route`).
+        self._pending_route_drop: tuple[str, str] | None = None
         self._restore_active_route()
         # Same contract as the route restore, for the other half of what a
         # session was when it closed: the ``/team`` roster, ``/agent`` profile
@@ -10398,6 +10442,7 @@ class Session:
         # A team binding the construction-time restore re-derived: one durable
         # notice, before any turn, that every surface replays.
         await self._journal_team_rederivation()
+        await self._journal_dropped_route()
         # Cold-follow conversion for pending video jobs: a record that
         # outlived its runtime gets its check-wake ensured here, before the
         # first turn — see ``_boot_video_jobs``.
@@ -10528,9 +10573,15 @@ class Session:
         loop before an async block build so that build and the request use the
         same snapshot; other callers omit it and read the session's live model.
         """
-        model_label = (
-            f"{model.provider}/{model.model_id}" if model is not None else self.model_label
-        )
+        # The SERVING model, not the selected one: while a fallback is pinned
+        # the env head kept saying the primary, and a model served by DeepSeek
+        # told its operator "switched back to Opus" (2026-12-18). The label
+        # moves only on route edges, which already start a new provider cache
+        # namespace, and a return to the primary restores the original bytes.
+        if model is None or model == self._model:
+            model_label = self.effective_model_label
+        else:
+            model_label = f"{model.provider}/{model.model_id}"
         if not self._blocks_provider_takes_label:
             return self._system_blocks_provider()
         if self._blocks_provider_arity_certain:
@@ -11506,6 +11557,16 @@ class Session:
         if callable(request):
             request(withdraw=withdraw)
 
+    def request_route_reprobe_if_due(
+        self, *, now_ms: int | None = None, monotonic_s: float | None = None
+    ) -> bool:
+        """Arm one non-withdrawing re-probe when the stream's public due-check passes."""
+        due = getattr(self._stream_fn, "route_reprobe_due", None)
+        if not callable(due) or not due(now_ms=now_ms, monotonic_s=monotonic_s):
+            return False
+        self.request_route_reprobe(withdraw=False)
+        return True
+
     def set_model(
         self,
         model: ModelSpec,
@@ -11709,7 +11770,9 @@ class Session:
         # switch, whichever edge produced it.
         announced = self._active_fallback is not None
         if announced:
-            self._drop_fallback_pin(model, "model switched")
+            # ``journal=False``: the deliberate switch journals its own
+            # "now X (was Y)" record below, without a reason line (R3).
+            self._drop_fallback_pin(model, "model switched", journal=False)
         notify = getattr(self._stream_fn, "on_model_changed", None)
         if callable(notify):
             notify(model)
@@ -11847,7 +11910,7 @@ class Session:
         self._selected_model_dirty = True
         self._spawn_selected_model_write()
 
-    def _drop_fallback_pin(self, primary: ModelSpec, reason: str) -> None:
+    def _drop_fallback_pin(self, primary: ModelSpec, reason: str, *, journal: bool = True) -> None:
         """Withdraw the pinned fallback: clear display state, persist, announce.
 
         Shared by the two withdrawal edges — a switch to a DIFFERENT model and an
@@ -11857,6 +11920,8 @@ class Session:
         withdrew; the ``ModelChangeEvent`` repaints any host display still
         naming the fallback.
         """
+        had_fallback = self._active_fallback is not None
+        previous_label = self.effective_model_label if had_fallback else ""
         self._active_fallback = None
         self._active_route = None
         self._active_route_reason = None
@@ -11867,6 +11932,28 @@ class Session:
         self._todo_render_origins.clear()
         self._spawn_background(self._persist_active_route(primary))
         self._spawn_model_change(primary, reason)
+        if had_fallback:
+            self.refresh_frontend_state()
+        if had_fallback and journal:
+            # The settle branch (``_on_route_settled``) tells the model and the
+            # canonical state it is back; this withdrawal edge told neither, so
+            # a hub/operator-forced return left the model believing the
+            # fallback still served and the sidebar painting it until the next
+            # unrelated refresh.
+            self._spawn_background(
+                self.journal_model_switch(
+                    f"{primary.provider}/{primary.model_id}",
+                    previous_label,
+                    reason=reason or "returned to primary model",
+                    transient=False,
+                )
+            )
+            # The operator's transcript too: its last route line otherwise
+            # stays "falling back to X" while the band already names the
+            # primary. Same words as the stream fn's settle notice (design D1).
+            self._spawn_background(
+                self._stream_notice(f"back to {primary.provider}/{primary.model_id}", "info")
+            )
 
     def _spawn_model_change(self, primary: ModelSpec, reason: str) -> None:
         """Announce ``primary`` as the model now serving, from sync code.
@@ -12362,6 +12449,9 @@ class Session:
         # true. Review round 1 caught a bare ``/team clear`` (no team attached)
         # wiping an attached profile through ``_release_team_agent_slot``.
         had_team = self.active_team is not None
+        if friction := getattr(self, "_work_friction", None):
+            # Detach and reattach is a discontinuity even for the same team.
+            friction.family.invalidate()
         self.active_team = team
         try:
             from local_operator.guard import work_runtime as _guard_rt
@@ -14112,30 +14202,38 @@ class Session:
         self.refresh_frontend_state()
         return display_name
 
-    def set_run_preamble(self, text: str) -> None:
-        """Install the SERVER-OWNED preamble of a configuration run.
+    def set_run_preamble(
+        self,
+        text: str,
+        *,
+        tag: Literal["configuration-run", "computer-copilot"] = "configuration-run",
+    ) -> None:
+        """Install a SERVER-OWNED preamble on the volatile tail.
 
         The counterpart of :meth:`attach_agent_profile` for text that has no
         profile behind it: the run's boundary and remit are written by the
         composition root that created the run (see
-        ``session_factory.AGENTS_CONFIG_PREAMBLE``), not by the operator and not
-        by the model, and they describe authority rather than a persona.
+        ``session_factory.AGENTS_CONFIG_PREAMBLE`` and
+        ``COMPUTER_COPILOT_PREAMBLE``), not by the operator and not by the model,
+        and they describe authority rather than a persona. ``tag`` selects the
+        additive model-facing section without changing the default run's bytes.
 
         RIDES THE VOLATILE TAIL, not the frozen prefix, exactly as the two
         briefs beside it do — so the session that reads it is told at every turn
         rather than once at birth, and so a session that was already running
         when the preamble arrived is not made to re-send a whole cached prompt.
 
-        DELIBERATELY NOT PERSISTED, and that half is load-bearing: a
-        configuration run's remit is a property of the run's ORIGIN, and the
-        composition root re-applies it on every boot that finds that origin in
-        the marker (``retention.read_desktop_purpose``). Journalling it into
+        DELIBERATELY NOT PERSISTED, and that half is load-bearing: a special
+        run's remit is a property of its durable marker, and the composition
+        root re-applies it on every boot through the shared retention reader.
+        Journalling it into
         ``attachment.json`` the way an attached profile is journalled would make
         it look like the operator's own choice — the file's schema has one
         ``agent`` slot and it means a resolvable profile name — and a later
         manual edit of that file could then drop the boundary.
         """
         self._goal_state.run_brief = text
+        self._goal_state.run_brief_tag = tag
         self.refresh_frontend_state()
 
     @property
@@ -15161,6 +15259,7 @@ class Session:
             # owner) never call ``async_init``, so the first prompt is their
             # first async opportunity; a no-op once written.
             await self._journal_team_rederivation()
+            await self._journal_dropped_route()
             # Close the narrow completion-after-final-flush race: a shell
             # receipt may have queued while the previous holder still held the
             # lock. It must be visible before this prompt builds its request.
@@ -15276,6 +15375,8 @@ class Session:
             # pipeline head classifies it as delegated rather than as a person
             # typing (``_note_run_input``). Popped so a later prompt reusing
             # the id cannot inherit the mark.
+            if friction := getattr(self, "_work_friction", None):
+                friction.family.generation += 1
             delegated_prompt = self._delegated_prompts.pop(user.id, None)
             if delegated_prompt is not None:
                 user._delegated_input = delegated_prompt
@@ -15295,8 +15396,17 @@ class Session:
             # A harness-minted row is not human input, so it carries no stamp and
             # the run inherits the conversation's last driver.
             if not harness_injected:
-                _stamp_input_surface(user, input_surface or "tui")
-                if inline_ui is True or (inline_ui is None and input_surface in (None, "tui")):
+                effective_surface = input_surface or "tui"
+                _stamp_input_surface(user, effective_surface)
+                user._guard_direct_input = bool(
+                    owner_typed
+                    and not machine_input
+                    and not mesh_origin
+                    and not delegated_prompt
+                    and effective_surface in {"desktop", "tui"}
+                    and not (images or audio or documents)
+                )
+                if inline_ui is True or (inline_ui is None and effective_surface == "tui"):
                     user._inline_ui_viewer_capable = True
             if harness_injected:
                 user._loop_iteration = _loop_iteration
@@ -15520,11 +15630,21 @@ class Session:
         if not owner_typed or machine_input:
             _stamp_remote_prompt(message, machine_input=machine_input)
         _stamp_mesh_origin(message, mesh_origin)
+        if friction := getattr(self, "_work_friction", None):
+            friction.family.generation += 1
         # ADR 0009: a steer is human input, so it flips the run it lands in (a
         # phone steer into a desk-started run makes that run mobile-origin).
         if not harness_injected:
-            _stamp_input_surface(message, input_surface or "tui")
-            if inline_ui is True or (inline_ui is None and input_surface in (None, "tui")):
+            effective_surface = input_surface or "tui"
+            _stamp_input_surface(message, effective_surface)
+            message._guard_direct_input = bool(
+                owner_typed
+                and not machine_input
+                and not mesh_origin
+                and effective_surface in {"desktop", "tui"}
+                and not (images or audio or documents)
+            )
+            if inline_ui is True or (inline_ui is None and effective_surface == "tui"):
                 message._inline_ui_viewer_capable = True
         if harness_injected:
             # The stamp goes on the row THIS call mints, at the one place the
@@ -15573,6 +15693,22 @@ class Session:
         for message in snapshot:
             self._steering_queue.put_nowait(message)
         return snapshot
+
+    def _set_active_stream_preempt(self, signal: AbortSignal | None) -> None:
+        self._active_stream_preempt = signal
+
+    def interrupt_stream_for_steer(self, reason: str = "voice_steer_superseded") -> bool:
+        """Preempt an obsolete non-tool LLM stream so a mid-turn steer lands in <20ms.
+
+        Only fires when a model response is actively streaming AND no tool calls
+        are executing (``_in_turn_active_tools`` is empty). Never sets the
+        turn-level abort signal and never penalizes provider failover state.
+        """
+        preempt = self._active_stream_preempt
+        if preempt is None or self._in_turn_active_tools:
+            return False
+        preempt.abort(reason)
+        return True
 
     def steer_message(self, message: Message, delivery: BusyDelivery | str | None = None) -> None:
         """Queue a caller-built steering message, sharing the caller's object.
@@ -19990,6 +20126,14 @@ class Session:
             return False
         if len(self._user_messages) == _USER_MESSAGE_STAMP_CAP:
             self._user_message_stamp_truncated = True
+        if (
+            message._guard_direct_input
+            and not message._delegated_input
+            and getattr(self, "_work_friction", None)
+        ):
+            from local_operator.guard.work_friction import member_correction
+
+            member_correction(self, message.text)
         self._user_messages.append((key, self._operator_message_stamp_ms(message)))
         return True
 
@@ -25365,6 +25509,7 @@ class Session:
         # The same route for a re-derived team binding's one-time notice
         # (memoised by clearing, so every caller after the first is a no-op).
         await self._journal_team_rederivation()
+        await self._journal_dropped_route()
         # The read that carries the reconcile answer, and the one the incident's
         # log shows dying: 36 of its 60 `database is locked` occurrences, and all
         # 36 of those are the daemon's scan records -- a scan record carries the
@@ -28002,7 +28147,12 @@ class Session:
         return self._frontend_state_store.read_field("epoch")
 
     def subscribe_frontend(  # type: ignore[no-untyped-def]
-        self, handler, *, display_window=False, inline_ui_sidecars: bool = False
+        self,
+        handler,
+        *,
+        display_window=False,
+        inline_ui_sidecars: bool = False,
+        inline_ui_provider_login: bool = False,
     ):
         """Atomically refresh, snapshot and subscribe on the session loop.
 
@@ -28026,6 +28176,7 @@ class Session:
                     "owner_epoch": sync.epoch,
                     "through_id": sync.live_cursor,
                     "inline_ui_sidecars": inline_ui_sidecars,
+                    "inline_ui_provider_login": inline_ui_provider_login,
                     "durable_seed_tools": frozenset(
                         str(event.get("tool_call_id", ""))
                         for event in sync.snapshot.live_events
@@ -28067,6 +28218,7 @@ class Session:
         *,
         bound_oversized: bool = False,
         inline_ui_sidecars: bool = False,
+        inline_ui_provider_login: bool = False,
     ):
         """Authenticated reads reuse the resident replay at the signed sync cut.
 
@@ -28086,6 +28238,7 @@ class Session:
             anchor=anchor,
             bound_oversized=bound_oversized,
             inline_ui_sidecars=inline_ui_sidecars,
+            inline_ui_provider_login=inline_ui_provider_login,
         ).model_dump(mode="json")
 
     def refresh_frontend_state(self) -> None:
@@ -28294,6 +28447,7 @@ class Session:
         """
         if target is None:
             had_fallback = self._active_fallback is not None
+            left_label = self.effective_model_label if had_fallback else ""
             self._invalidate_idle_cache_route(self._model)
             self._active_fallback = None
             self._active_route = None
@@ -28324,6 +28478,7 @@ class Session:
             # future, unlike the outbound fallback below.
             await self.journal_model_switch(
                 f"{self._model.provider}/{self._model.model_id}",
+                left_label,
                 reason=reason or "returned to primary model",
                 transient=False,
             )
@@ -28365,15 +28520,17 @@ class Session:
                 context_window=int(spec.context_window),
             )
         )
-        # Tell the model it is now answering on a FALLBACK. Transient: the
-        # session may return to its primary at a later boundary (the target=None
-        # branch above), and the model should know the change may not persist so
-        # it does not, for example, record the fallback as its identity.
+        # Tell the model it is now answering on a FALLBACK. Transient wording:
+        # the session may return to its primary later (the target=None branch
+        # above), so the model must not record the fallback as its identity.
+        # Persisted all the same, so the fact survives compaction and reload
+        # while the restored route keeps serving.
         await self.journal_model_switch(
             f"{spec.provider}/{spec.model_id}",
             f"{self._model.provider}/{self._model.model_id}",
             reason=reason,
             transient=True,
+            persist=True,
         )
         # THE LEVEL IS PART OF WHAT JUST MOVED, so it gets said out loud.
         #
@@ -30409,6 +30566,8 @@ class Session:
         _guard_ctx_token: Any = None
         _guard_team_token: Any = None
         _guard_turn_entered = False
+        from local_operator.guard import work_friction as _friction
+
         _guard_team_id = ""
         _guard_team_label = ""
         _guard_turn_tool_calls = 0
@@ -30425,6 +30584,11 @@ class Session:
         _guard_turn_settled_normally = False
         new_messages: list[AgentMessage] = []
         try:
+            # A pre-engaged desktop draft predates the initial recorded
+            # attachment. Adopt it once, before pinning or staging any input.
+            # A later restore/selection must never confer retroactive authority.
+            self._adopt_stored_attachment()
+            _friction.begin(self)
             # Imported HERE, once per real turn, rather than at module scope:
             # `harness.rows` gathers the chrome prompts from
             # `session.goal_loop`/`session.session` behind a function precisely
@@ -30646,14 +30810,12 @@ class Session:
             # boundary, so a transient detach inside a turn publishes no
             # ``[session-state]`` row (see ``GoalState.latch_interactivity``).
             self._goal_state.latch_interactivity()
-            # Adopt any stored attachment (e.g. a draft pre-engage whose
-            # ``attachment.json`` landed on send) before building
-            # ``tool_context`` so team/agent ids are current on turn 1. Full
+            # Retry unresolved attachments before building ``tool_context``.
+            # This cannot change the first-input pin established above. Full
             # ``_prepare_system_blocks`` (skill/memory/classification) runs ONCE
             # inside ``Loop._model_turn`` AFTER ``AgentStartEvent`` is emitted
             # so viewers transition immediately to thinking and never pay
             # system-block assembly twice per turn.
-            self._adopt_stored_attachment()
             self._reresolve_unresolved_attachment()
             # Decide only after existing restore retries, and never wait for
             # inbox/SQLite work on the dispatch path.
@@ -30665,6 +30827,7 @@ class Session:
             ):
                 self._queue_team_restore_update(self._unresolved_team_notice)
             self._context.tool_context = self._build_tool_context()
+            _friction.bind_turn(self)
 
             # EVIDENCE FOR ANY CUT-OFF VERDICT THE EXIT MIGHT OWE THIS RUN
             # (see ``_attention_run_has_evidence``): mark the run when the
@@ -31031,6 +31194,7 @@ class Session:
                 # ships the live conversation the judge must not be primed by.
                 guard_judge=self._guard_judge,
                 guard_judge_forked=self._guard_judge_forked,
+                guard_system1=self._guard_system1,
                 guard_override_authorised=lambda: frozenset(self._guard_authorised_loosenings),
                 guard_ephemeral_sandbox_deletes=bool(self._ephemeral_sandbox_deletes),
                 # The request render, not the bare one: the stored-location
@@ -31054,6 +31218,7 @@ class Session:
                 ),
                 get_native_replay_floor=lambda: self._inline_ui_replay_floor,
                 get_steering_messages=self._drain_steering,
+                register_stream_preempt=self._set_active_stream_preempt,
                 has_steering_messages=lambda: not self._steering_queue.empty(),
                 drain_steering_on_open=drain_steering_on_open,
                 opening_drain_held_input=self._opening_drain_held_input,
@@ -31224,6 +31389,8 @@ class Session:
             async for event in self._loop.run(
                 initial, self._context, config, signal, generation=self._generation
             ):
+                if isinstance(event, (MessageStartEvent, MessageUpdateEvent, MessageEndEvent)):
+                    _friction.changed(self, streaming=not isinstance(event, MessageEndEvent))
                 if isinstance(event, RetryStartEvent):
                     _guard_last_retry_error = str(getattr(event, "error", "") or "")
                 elif isinstance(event, RetryEndEvent):
@@ -31477,6 +31644,10 @@ class Session:
                     if not event.is_error:
                         self._record_project_sync_tool_end(event.tool_name, tool_args, details)
                 if isinstance(event, TurnEndEvent):
+                    # GAP-F4: Metered recovery re-probe between long parent tool
+                    # batches (not only in ComputerUseWorker) so multi-step
+                    # direct turns recover to primary after cooldown expires.
+                    self.request_route_reprobe_if_due()
                     # Defense-in-depth boundary: an unmatched ToolExecutionStartEvent
                     # must never leave ``_in_turn_active_tools`` populated or a
                     # keep-alive task alive across model turns.
@@ -31639,8 +31810,45 @@ class Session:
             # ended. The inner ``finally`` runs that teardown exactly once whether the
             # join returns, raises or is cancelled, and a pending ``CancelledError``
             # still propagates to the caller afterwards (it is never swallowed here).
+            _friction.end_turn(self)
+            _guard_friction_v1: dict[str, Any] | None = None
             try:
                 await self._stop_in_turn_keepalive(clear_tools=True)
+                if _guard_ctx_token is not None:
+                    try:
+                        from local_operator.guard import work_runtime as _guard_rt
+
+                        _pre_live_team = getattr(self, "active_team", None)
+                        _pre_live_team_id = (
+                            str(getattr(_pre_live_team, "id", "") or "")
+                            if _pre_live_team is not None
+                            else ""
+                        )
+                        _pre_user_aborted = _guard_user_aborted or (
+                            self._abort_requested and not _guard_provider_error
+                        )
+                        if _pre_live_team_id == _guard_team_id and not _pre_user_aborted:
+                            _pre_outcome = (
+                                _guard_rt._act.TERMINAL_DROPPED
+                                if _guard_provider_error
+                                else _guard_rt._act.TERMINAL_DONE
+                            )
+                            _seam = getattr(self, "supplement_seam", None)
+                            _cls_svc = _seam() if callable(_seam) else None
+                            if _cls_svc is not None:
+                                _guard_friction_v1 = await _guard_rt.evaluate_active_trace_friction(
+                                    self._config_dir,
+                                    self._session_id,
+                                    outcome=_pre_outcome,
+                                    classification_service=_cls_svc,
+                                    messages=new_messages,
+                                    enrichment={"tool_call_count": _guard_turn_tool_calls},
+                                    team_id=_pre_live_team_id or None,
+                                )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001 -- Guard friction never blocks turn close
+                        _guard_friction_v1 = None
             finally:
                 try:
                     from local_operator.guard import diagnostics as _guard_diag
@@ -31699,6 +31907,8 @@ class Session:
                                     cache_missed_tokens=_guard_turn_cache_missed_tokens or None,
                                     team_label=_guard_team_label or None,
                                 )
+                                if _guard_friction_v1 is not None:
+                                    _turn_enrichment["friction_v1"] = _guard_friction_v1
                                 _guard_rt.settle_auto_work_turn(
                                     self._config_dir,
                                     self._session_id,
@@ -31894,9 +32104,21 @@ class Session:
                     due = live_finals.get(
                         (str(details.get("wake_id", "")), int(details.get("occurrence") or 0))
                     )
-                    if due is not None and not disposing and self._queue_wake_rearm(due):
-                        continue
-                    await self._spool_parked_wake(message, for_successor=True)
+                    if due is not None and not disposing and not _wake_message_skips(message):
+                        # Nothing to report: the pre-existing re-arm, exactly.
+                        if self._queue_wake_rearm(due):
+                            continue
+                    written = await self._spool_parked_wake(message, for_successor=True)
+                    if (
+                        not written
+                        and due is not None
+                        and not disposing
+                        and _wake_message_skips(message)
+                    ):
+                        # A retiring fire WITH skips is written as an owed-turn row
+                        # (the held one-shot cannot carry the count); if that write
+                        # failed the occurrence itself must still survive.
+                        self._rearm_after_failed_debt_handoff(due)
                     continue
                 details = message.details or {}
                 if directory is None:
@@ -32890,6 +33112,9 @@ class Session:
             # sessions. Repeated provider/tool batches share this one context;
             # the next attention turn gets an empty receipt scope and new id.
             send_turn_id=uuid.uuid4().hex,
+            # Set only by a server-owned ChildSurface (Computer worker), never
+            # by tool arguments or provider-controlled configuration.
+            send_name_only=getattr(self, "_loop_send_name_only", False),
             # The session's confinement root, when it has one: every local
             # tool's enforcement point reads this single answer (see
             # ``local_operator.tools.confinement``).
@@ -32916,6 +33141,7 @@ class Session:
             # prompt block itself (children inherit the parent's).
             injected_guidance=getattr(self._system_blocks_provider, "injected_guidance", ()),
             session_id=self._session_id,
+            guard_system1=self._guard_system1,
             ancestor_session_ids=ancestry,
             bridge_taint=self._bridge_taint,
             inherited_bridge_taint=self._bridge_taint.inherited,
@@ -35425,6 +35651,21 @@ class Session:
                     details["provider_limit"] = metadata
             except Exception:  # noqa: BLE001 — metadata must never replace the incident
                 logger.debug("provider-limit incident metadata could not be derived", exc_info=True)
+        if provider_failure is not None and not rendered:
+            # Additive typed failure metadata for downstream UI surfaces (Mobile
+            # Relay, Desktop) so they never have to regex-parse English prose to
+            # decide whether to offer a Switch Model CTA. ``text`` and ``raw``
+            # stay byte-identical so ``incidents.classify_incident`` is untouched.
+            try:
+                from local_operator.providers.failure_evidence import (
+                    incident_provider_failure_payload,
+                )
+
+                pf_payload = incident_provider_failure_payload(provider_failure, raw=raw)
+                if pf_payload is not None:
+                    details["provider_failure"] = pf_payload
+            except Exception:  # noqa: BLE001 — metadata must never block incident journaling
+                logger.debug("could not serialize incident provider_failure", exc_info=True)
         message = CustomMessage(
             custom_type=SESSION_INCIDENT_MESSAGE_TYPE,
             attribution="system",
@@ -35484,8 +35725,15 @@ class Session:
         *,
         reason: str = "",
         transient: bool = False,
+        persist: bool = False,
     ) -> None:
         """Make a model change visible to the MODEL, not just the UI.
+
+        ``persist`` keeps a TRANSIENT (fallback) record in the transcript as
+        well: the route itself is persisted and restored on resume
+        (``active_model_route``), so the record is no longer stale there, and a
+        live-only row was lost to compaction/reload while the fallback kept
+        serving -- the 2026-12-18 run then believed it was back on Opus.
 
         A deliberate ``/model`` switch and a failover fallback both already
         emit a ``ModelChangeEvent`` the front end repaints from, and the
@@ -35498,8 +35746,9 @@ class Session:
         ``session_model_switch`` message to the live context so the next turn
         sees the change. A non-transient (deliberate, or return-to-primary)
         record is also persisted so a resumed session replays it; a TRANSIENT
-        fallback record is live-only, because a fallback that outlives the
-        process is stale on resume (see ``_is_persistable_message``, review R1).
+        record is live-only unless ``persist`` (see ``_is_persistable_message``).
+        A resume that does not restore the persisted fallback journals its own
+        correction (:meth:`_journal_dropped_route`).
 
         Deduplicated against the last switch record so the two edges that can
         both fire for one change (``set_model`` and a route-settled event) do
@@ -35530,6 +35779,7 @@ class Session:
                 "new_label": new_label,
                 "previous_label": previous_label,
                 "transient": transient,
+                "persist": persist,
             },
         )
         try:
@@ -49797,7 +50047,18 @@ class Session:
             for _msg in _parked:
                 _wid = str(_msg.details.get("wake_id", ""))
                 if _wid:
-                    self._spawn_background(self._spool_parked_wake(_msg))
+                    # A parked wake that RETIRED its schedule and carries skips has
+                    # no schedule row left to engage a runtime, so it takes the
+                    # owed-turn vehicle (same as the live-handed final below);
+                    # every other parked wake keeps its plain append unchanged.
+                    self._spawn_background(
+                        self._spool_parked_wake(
+                            _msg,
+                            for_successor=bool(
+                                _msg.details.get("final") and _wake_message_skips(_msg)
+                            ),
+                        )
+                    )
         # NO per-session re-arm queue any more. The one-shot a retiring fire
         # owes the successor is RESERVED in the scheduler that owns the handle
         # (``WakeScheduler.hold_pending``), so a create in this still-serving
@@ -49855,8 +50116,13 @@ class Session:
 
     async def _spool_parked_wake(
         self, wake_message: CustomMessage, *, for_successor: bool = False
-    ) -> None:
+    ) -> bool:
         """Spool one parked wake for the successor on retire. Never raises.
+
+        Returns whether the row was durably written, so a caller that has a
+        fallback (the retiring-final re-arm) knows when to use it.  The parked
+        message's structural ``skipped_occurrences`` is copied onto the row, so a
+        later coalesce sums it rather than re-reading the paragraph.
 
         A parked wake is already a fired occurrence with no schedule left to
         re-arm (the pump advanced it before parking), so the inbox write is
@@ -49883,7 +50149,7 @@ class Session:
         directory = getattr(self._transcript, "directory", None)
         if directory is None or not text:
             logger.warning("parked wake %s could not be spooled (no session dir)", wake_id)
-            return
+            return False
         line = InboxLine(
             text=text,
             sender={},
@@ -49891,6 +50157,7 @@ class Session:
             written_at=time.time(),
             wake=True,
             wake_id=wake_id,
+            skipped_occurrences=_wake_message_skips(wake_message),
         )
         try:
             if for_successor:
@@ -49903,9 +50170,11 @@ class Session:
             logger.warning(
                 "parked wake %s could not be spooled while draining", wake_id, exc_info=True
             )
-            return
+            return False
         if not written:
             logger.warning("parked wake %s could not be spooled while draining", wake_id)
+            return False
+        return True
 
     async def _spool_wake_to_inbox(self, due: DueWake) -> None:
         """The draining hook: hand one fired wake to the successor. Never raises.
@@ -49986,47 +50255,115 @@ class Session:
         arm can hand a fire back to it when the turn it aimed at ended first
         (``_deliver_wake``'s ``idle_fallback``). Never raises.
         """
-        from local_operator.session.runtime.inbox import InboxLine, append_inbox
+        from local_operator.paths import config_dir
+        from local_operator.session.runtime.inbox import (
+            InboxLine,
+            append_for_successor,
+            append_inbox,
+        )
+        from local_operator.wakes.spooled import await_spool_write
 
-        if due.final and self._queue_wake_rearm(due):
+        # WHAT THIS FIRE OWES THE SUCCESSOR, as one structural count: the skips the
+        # scheduler reported at this fire PLUS whatever the unsent resume catch-up
+        # was still holding for this id.  A leaving runtime will never send that
+        # aggregate for this id, so the old count must travel with the spooled row
+        # or an idle drain would replace it with only the new delta (review round
+        # 1, MAJOR 2).  ``getattr``: the cell hosts that bind this method carry no
+        # catch-up state and owe nothing.
+        delta = max(0, getattr(due, "skipped_occurrences", 0) or 0)
+        take_debt = getattr(self, "_take_pending_catchup_debt", None)
+        debt, debt_token = (
+            cast("Callable[[str], tuple[int, tuple[Any, ...] | None]]", take_debt)(due.schedule.id)
+            if callable(take_debt)
+            else (0, None)
+        )
+        skipped = delta + debt
+
+        def _return_debt() -> None:
+            # The occurrence was not handed over after all: the aggregate keeps
+            # speaking for it rather than the count vanishing with the failed write.
+            restore = getattr(self, "_restore_pending_catchup_debt", None)
+            if debt_token is not None and callable(restore):
+                restore(debt_token)
+
+        # A RETIRING fire with nothing to report keeps the existing re-arm, exactly.
+        # One WITH skips must not: the held one-shot is a bare ``WakeSchedule`` and
+        # has no field for the count, so the successor would say "None was missed"
+        # (MAJOR 3).  That case is written as an owed-turn row below instead.
+        if due.final and not skipped and self._queue_wake_rearm(due):
             return
         text = format_wake_delivery_text(due)
-        missed_note = self._missed_delivery_note(due)
-        if missed_note:
-            text = f"{missed_note}\n\n{text}"
+        if skipped:
+            text = render_wake_skip_text(text, previous_count=0, total_count=skipped)
+        else:
+            missed_note = self._missed_delivery_note(due)
+            if missed_note:
+                text = f"{missed_note}\n\n{text}"
         directory = getattr(self._transcript, "directory", None)
         if directory is None:
             logger.warning(
                 "wake %s fired while draining and could not be spooled (no session dir)",
                 due.schedule.id,
             )
+            _return_debt()
+            if due.final and skipped:
+                self._rearm_after_failed_debt_handoff(due)
             return
+        line = InboxLine(
+            text=text,
+            sender={},
+            mode="mailbox",
+            written_at=time.time(),
+            wake=True,
+            # WHICH wake this fire belongs to, so the successor's drain can
+            # fold a long handover's repeated fires into one delivery
+            # (`inbox.coalesce_wake_rows`) and so cancelling the schedule
+            # can purge the rows it left behind (`inbox.remove_wake_rows`).
+            # The text is what the user reads; this is what the plumbing
+            # needs, and the two must not be re-derived from each other.
+            wake_id=due.schedule.id,
+            # The skip count rides STRUCTURALLY beside the text for the same
+            # reason: a coalesce sums it instead of keeping the latest note only.
+            skipped_occurrences=skipped,
+        )
         try:
-            written = await asyncio.to_thread(
-                append_inbox,
-                Path(directory),
-                InboxLine(
-                    text=text,
-                    sender={},
-                    mode="mailbox",
-                    written_at=time.time(),
-                    wake=True,
-                    # WHICH wake this fire belongs to, so the successor's drain can
-                    # fold a long handover's repeated fires into one delivery
-                    # (`inbox.coalesce_wake_rows`) and so cancelling the schedule
-                    # can purge the rows it left behind (`inbox.remove_wake_rows`).
-                    # The text is what the user reads; this is what the plumbing
-                    # needs, and the two must not be re-derived from each other.
-                    wake_id=due.schedule.id,
-                ),
-            )
+            if due.final and skipped:
+                # The schedule is retired, so no index row can engage a runtime for
+                # this occurrence: the row must record the turn the successor owes
+                # (and raise the supervisor's reader) in the same transaction.
+                written = await await_spool_write(
+                    append_for_successor, config_dir(), Path(directory), line
+                )
+            else:
+                written = await asyncio.to_thread(append_inbox, Path(directory), line)
         except Exception:  # noqa: BLE001 — a drain must not die on a spool write
             logger.warning(
                 "wake %s could not be spooled while draining", due.schedule.id, exc_info=True
             )
+            _return_debt()
+            if due.final and skipped:
+                self._rearm_after_failed_debt_handoff(due)
             return
         if not written:
             logger.warning("wake %s could not be spooled while draining", due.schedule.id)
+            _return_debt()
+            if due.final and skipped:
+                self._rearm_after_failed_debt_handoff(due)
+
+    def _rearm_after_failed_debt_handoff(self, due: DueWake) -> None:
+        """Keep a retiring occurrence alive when its owed-turn row could not be written.
+
+        The held one-shot is the pre-existing fallback: it preserves the occurrence
+        (and the id the user can cancel) but has no field for the skip count, so
+        this is the ONE case where the successor may not hear about the skips.  The
+        warning says so; losing the occurrence itself would be worse.
+        """
+        logger.warning(
+            "wake %s: the skipped-occurrence handoff failed; re-arming the occurrence "
+            "without its skip note",
+            due.schedule.id,
+        )
+        self._queue_wake_rearm(due)
 
     def _queue_wake_rearm(self, due: DueWake) -> bool:
         """Queue the one-shot that replaces a schedule this fire retired.
@@ -50200,6 +50537,9 @@ class Session:
         self._resume_catchup_one_shot_notify = any(
             bool(m["schedule"].notify) and m["schedule"].every_ms is None for m in missed
         )
+        self._resume_catchup_entries = list(missed)
+        self._resume_catchup_live_skips = {}
+        self._resume_catchup_prepared_ms = now
         self._resume_catchup_text = self._format_missed_wake_catchup(missed, now)
         # Install the suppression shim NOW, not at first trigger: installing it
         # late is what let the scheduler's own tick swallow a per-schedule
@@ -50271,6 +50611,12 @@ class Session:
         text, self._resume_catchup_text = self._resume_catchup_text, None
         self._resume_catchup_sent = True
         self._missed_wake_occurrences = {}
+        # The aggregate is spent: nothing pending may be edited, transferred or
+        # reported through it again (a live delta after this point is delivered as
+        # its own neutral wake — see :meth:`_deliver_wake_catchup`).
+        self._resume_catchup_entries = []
+        self._resume_catchup_live_skips = {}
+        self._resume_catchup_prepared_ms = 0
         # The notify bit is re-read from the LIVE rows first (review round 2,
         # R9): prepare computed it from the rows LOAD found, and the legacy-row
         # upgrade runs on the first reconcile AFTER load — without this the
@@ -50356,6 +50702,116 @@ class Session:
             return
         self._spawn_background(self._prompt_messages([catchup], opener="resume_catchup"))
 
+    def _catchup_entry_pending(self, wake_id: str) -> bool:
+        """Whether ``wake_id`` is folded into a catch-up that has NOT been taken yet.
+
+        The one test for "the old aggregate can still be edited": the aggregate is
+        unsent, still has its text, and still lists the id.  Once the take has run
+        (or a drain moved the entry to the successor) the old count is already
+        spoken for and only a NEW delivery can carry anything further.
+        """
+        return (
+            not self._resume_catchup_sent
+            and self._resume_catchup_text is not None
+            and any(entry["schedule"].id == wake_id for entry in self._resume_catchup_entries)
+        )
+
+    def _refresh_resume_catchup_text(self) -> None:
+        """Re-render the pending aggregate from its canonical state.
+
+        The text is ALWAYS a render of ``_resume_catchup_entries`` +
+        ``_resume_catchup_live_skips`` at ``_resume_catchup_prepared_ms``, never a
+        string patched in place: that is what keeps the first paragraph the
+        aggregate preamble the receipt parser reads, puts a live delta INSIDE the
+        bullet it belongs to, and lets an entry be removed again.  With no live
+        increments the bytes equal the first render exactly.  An aggregate that has
+        lost its last entry has nothing to say, so it is invalidated (text
+        ``None``) rather than sent empty.
+        """
+        if not self._resume_catchup_entries:
+            self._resume_catchup_text = None
+            return
+        self._resume_catchup_text = self._format_missed_wake_catchup(
+            self._resume_catchup_entries,
+            self._resume_catchup_prepared_ms,
+            live_skips=self._resume_catchup_live_skips,
+        )
+
+    def _take_pending_catchup_debt(self, wake_id: str) -> tuple[int, tuple[Any, ...] | None]:
+        """Move ``wake_id``'s UNSENT catch-up entry out of the aggregate, for a handoff.
+
+        A draining runtime that spools the id's fire to its successor will never
+        send this aggregate for that id, so the count the aggregate was holding
+        (its ``due`` count plus any live delta added after load) must travel with
+        the spooled fire or it is lost (review round 1, MAJOR 2).  The entry is
+        REMOVED here, not just read: an abandoned drain that later sends the
+        aggregate must not report the same occurrences a second time.  Returns the
+        count to carry (0 when the aggregate is gone, already taken, or never
+        listed the id) and an opaque token for :meth:`_restore_pending_catchup_debt`
+        should the handoff write fail.  ``getattr`` throughout: the cell hosts that
+        borrow the spool methods carry none of this state and owe nothing.
+        """
+        entries = getattr(self, "_resume_catchup_entries", None)
+        if not entries or not self._catchup_entry_pending(wake_id):
+            return 0, None
+        entry = next(item for item in entries if item["schedule"].id == wake_id)
+        live = self._resume_catchup_live_skips.pop(wake_id, 0)
+        token = (
+            entry,
+            live,
+            wake_id in self._resume_catchup_phantoms,
+            self._missed_wake_occurrences.get(wake_id),
+        )
+        self._resume_catchup_entries = [item for item in entries if item is not entry]
+        self._resume_catchup_ids.discard(wake_id)
+        # The fire being handed over IS this id's load-time fire; a phantom left
+        # behind would swallow the row's next real occurrence if the drain is
+        # abandoned and the catch-up hook comes back.
+        self._resume_catchup_phantoms.discard(wake_id)
+        self._missed_wake_occurrences.pop(wake_id, None)
+        self._resync_catchup_flags()
+        self._refresh_resume_catchup_text()
+        return max(0, int(entry["due"])) + live, token
+
+    def _restore_pending_catchup_debt(self, token: tuple[Any, ...] | None) -> None:
+        """Undo :meth:`_take_pending_catchup_debt` after a failed handoff write.
+
+        The occurrence was NOT transferred, so the aggregate keeps speaking for
+        it.  A no-op once the aggregate has been taken meanwhile: that delivery
+        already went out without the entry and cannot be amended.
+        """
+        if token is None or self._resume_catchup_sent:
+            return
+        entry, live, was_phantom, load_count = token
+        wake_id = entry["schedule"].id
+        self._resume_catchup_entries.append(entry)
+        if live:
+            self._resume_catchup_live_skips[wake_id] = live
+        self._resume_catchup_ids.add(wake_id)
+        if was_phantom:
+            self._resume_catchup_phantoms.add(wake_id)
+        if load_count is not None:
+            self._missed_wake_occurrences[wake_id] = load_count
+        self._resync_catchup_flags()
+        self._refresh_resume_catchup_text()
+
+    def _resync_catchup_flags(self) -> None:
+        """Re-derive the aggregate's notify/author flags from the entries it still holds.
+
+        Prepare computes them from every folded row; an entry that moved to the
+        successor must stop contributing, or a quiet aggregate would notify (or
+        be attributed) on behalf of a wake it no longer contains.
+        """
+        entries = self._resume_catchup_entries
+        self._resume_catchup_notify = any(bool(m["schedule"].notify) for m in entries)
+        self._resume_catchup_one_shot_notify = any(
+            bool(m["schedule"].notify) and m["schedule"].every_ms is None for m in entries
+        )
+        authors = {m["schedule"].message_author for m in entries}
+        self._resume_catchup_author = (
+            "operator" if authors == {"operator"} else "model" if authors == {"model"} else ""
+        )
+
     async def _deliver_wake_catchup(self, due: DueWake) -> None:
         """Deliver hook while the resume catch-up is pending.
 
@@ -50367,8 +50823,30 @@ class Session:
         delivery; swallowing it would lose the message entirely (review round
         3, M1). Once every phantom has fired the hook is a plain passthrough,
         and the row's NEXT occurrence delivers normally (review round 2, R7).
+
+        A phantom fire can ALSO carry a live skip delta (occurrences skipped
+        since load, beyond what the aggregate already reports).  While the
+        aggregate is still pending the delta is recorded structurally and the
+        aggregate re-rendered, so it speaks once, inside the entry's own bullet;
+        once the aggregate has been taken it cannot be edited, so the delta rides
+        one normal, envelope-first delivery instead of being swallowed with the
+        old count.
         """
-        if due.schedule.id in self._resume_catchup_phantoms:
+        wake_id = due.schedule.id
+        skipped_occurrences = max(0, getattr(due, "skipped_occurrences", 0) or 0)
+        if wake_id in self._resume_catchup_phantoms:
+            if skipped_occurrences:
+                if self._catchup_entry_pending(wake_id):
+                    self._resume_catchup_live_skips[wake_id] = (
+                        self._resume_catchup_live_skips.get(wake_id, 0) + skipped_occurrences
+                    )
+                    self._refresh_resume_catchup_text()
+                else:
+                    # The old aggregate already went out (or never listed this
+                    # id): drop the suppression and deliver the delta normally.
+                    self._resume_catchup_phantoms.discard(wake_id)
+                    await self._deliver_wake(due)
+                    return
             # The fire is folded into the catch-up text, so it never gets its
             # own delivery — pump already advanced the schedule. If no other
             # trigger has delivered the catch-up yet, deliver it HERE, on the
@@ -50391,18 +50869,32 @@ class Session:
                 catchup = self._take_resume_catchup()
                 if catchup is not None:
                     self._deliver_resume_catchup(catchup)
-            self._resume_catchup_phantoms.discard(due.schedule.id)
+            self._resume_catchup_phantoms.discard(wake_id)
             return
         await self._deliver_wake(due)
 
     @staticmethod
-    def _format_missed_wake_catchup(missed: list[MissedWakeOccurrence], now_ms: int) -> str:
+    def _format_missed_wake_catchup(
+        missed: list[MissedWakeOccurrence],
+        now_ms: int,
+        live_skips: Mapping[str, int] | None = None,
+    ) -> str:
         """One wake_prompt text aggregating every schedule that came due while
         the process was down. Dedup is structural, not textual: the scheduler
         collapses a recurring wake's skipped occurrences to a count (the 5
         identical "check the build" prompts from a 5-hour sleep arrive as
         ONE entry reading "5 occurrences were missed"), and each remaining
-        schedule contributes its verbatim message exactly once."""
+        schedule contributes its verbatim message exactly once.
+
+        ``live_skips`` (id -> count) are occurrences skipped AFTER load, on top of
+        each entry's own ``due`` count.  Each rides ONE neutral line inside its own
+        bullet, before the verbatim ``Message:`` (a message can span lines, so the
+        line must not follow it); with no live increments the output is
+        byte-identical to what this always produced, and the first paragraph stays
+        the aggregate preamble the receipt parser reads."""
+        from local_operator.harness.wake import wake_skip_paragraph
+
+        live = live_skips or {}
 
         def _due_label(schedule: WakeSchedule) -> str:
             from local_operator.wakes.display import format_wake_time
@@ -50435,7 +50927,10 @@ class Session:
             cold_boot = early or (
                 occurrences <= 1 and now_ms - schedule.next_due_at <= COLD_BOOT_DELIVERY_MS
             )
-            cold_boot_only = cold_boot_only and cold_boot
+            live_count = max(0, int(live.get(schedule.id, 0) or 0))
+            # An entry that has since skipped occurrences is no longer "None was
+            # missed", so the cold-boot-only preamble cannot describe it.
+            cold_boot_only = cold_boot_only and cold_boot and not live_count
             if early:
                 header = (
                     f"- {schedule.id} (due {_due_label(schedule)}): not due yet; delivered "
@@ -50460,8 +50955,9 @@ class Session:
                     f"- {schedule.id} (due {_due_label(schedule)}): "
                     "missed while the session was down."
                 )
+            live_line = f"\n  {wake_skip_paragraph(live_count)}" if live_count else ""
             lines.append(
-                f"{header}\n  Message: {schedule.message}"
+                f"{header}{live_line}\n  Message: {schedule.message}"
             )  # i18n: ignore model-facing wake prompt
         if cold_boot_only:
             # i18n: ignore model-facing wake prompt
@@ -51664,6 +52160,12 @@ class Session:
         front end subscribes, so hosts read ``effective_model`` when they build
         their chrome — the same way they read ``model_label`` — and the replayed
         transcript already narrates the original failure.
+
+        A DROPPED route (primary mismatch, unresolvable fallback) is not quiet
+        for the model: the fallback's switch record is persisted, so the last
+        one replayed would still claim the fallback serves. The drop is parked
+        on ``_pending_route_drop`` for :meth:`_journal_dropped_route`, since
+        construction has no loop to write from.
         """
         details = self._transcript.latest_custom(ACTIVE_ROUTE_CUSTOM_TYPE)
         if not details:
@@ -51677,6 +52179,7 @@ class Session:
         current = f"{self._model.provider}/{self._model.model_id}"
         persisted_primary = str(details.get("primary") or "")
         if persisted_primary and persisted_primary != current:
+            self._pending_route_drop = (selector, "the selected model changed")
             return
         raw_effort = active.get("effort")
         effort = str(raw_effort) if isinstance(raw_effort, str) and raw_effort else None
@@ -51694,6 +52197,7 @@ class Session:
         spec = self._spec_for_route(selector, effort)
         if spec is None:
             logger.warning("dropping unresolvable persisted fallback route: %r", selector)
+            self._pending_route_drop = (selector, "the saved fallback no longer resolves")
             return
         self._active_fallback = spec
         self._active_route = (selector, effort)
@@ -51704,6 +52208,29 @@ class Session:
         restore = getattr(self._stream_fn, "restore_fallback", None)
         if callable(restore):
             restore(selector, effort, current)
+
+    async def _journal_dropped_route(self) -> None:
+        """Correct the model's record after the restore dropped a saved fallback.
+
+        Persists ``active: None`` first, so the next open does not drop (and
+        re-announce) the same row, then journals a non-transient "now on
+        <current> (was <fallback>)" switch. Same callers as
+        :meth:`_journal_team_rederivation` (``async_init``, the attention tick,
+        the first prompt) because some hosts never call ``async_init``; a no-op
+        once written.
+        """
+        pending = self._pending_route_drop
+        if pending is None or self._disposed:
+            return
+        self._pending_route_drop = None
+        fallback, why = pending
+        await self._persist_active_route(self._model)
+        await self.journal_model_switch(
+            f"{self._model.provider}/{self._model.model_id}",
+            fallback,
+            reason=f"saved fallback route dropped on resume: {why}",
+            transient=False,
+        )
 
     async def set_wake_schedules(self, schedules: list[WakeSchedule]) -> None:
         """Full-list update from the wake tool: persists then re-arms."""
@@ -52026,9 +52553,19 @@ class Session:
             except Exception:  # noqa: BLE001 — fail OPEN: the wake is already due
                 logger.debug("librarian: delivery guard could not read the hold", exc_info=True)
         text = format_wake_delivery_text(due)
-        missed_note = self._missed_delivery_note(due)
-        if missed_note:
-            text = f"{missed_note}\n\n{text}"
+        skipped = max(0, getattr(due, "skipped_occurrences", 0) or 0)
+        if skipped:
+            # A LIVE skip: structural count, neutral wording, envelope FIRST so the
+            # receipt keeps the wake's identity (``w1``) and the phone/TUI body
+            # reads note-then-message.  The count rides ``details`` below so a
+            # parked replacement or a coalesce can sum it instead of re-reading
+            # prose.
+            text = render_wake_skip_text(text, previous_count=0, total_count=skipped)
+        else:
+            # Load-time recovery / late one-shot: the base prefix, byte for byte.
+            missed_note = self._missed_delivery_note(due)
+            if missed_note:
+                text = f"{missed_note}\n\n{text}"
         busy = self._is_streaming
         if not busy and idle_fallback is not None:
             # The caller aimed this fire at a live turn that has ended since it
@@ -52064,6 +52601,10 @@ class Session:
             # ``no_reply()`` on quiet ticks.
             "one_shot": due.schedule.every_ms is None,
         }
+        if skipped:
+            # Omitted when zero so a punctual delivery's details keep the exact
+            # bytes they always had.
+            details["skipped_occurrences"] = skipped
         if due.schedule.hidden:
             # The DISPLAY half of a hidden row: every replay surface (TUI
             # replay, the desktop history window, the mobile fold) keys on
@@ -52156,7 +52697,7 @@ class Session:
         # never reach the deadline, so the wake must deliver (or be retired
         # by the leaving path) now.
         if _will_park:
-            self._park_wake(due.schedule.id, wake_message)
+            self._park_wake(due.schedule.id, wake_message, final=due.final)
             return
         if busy:
             # Busy: ride the next successful tool boundary instead of racing
@@ -52200,11 +52741,19 @@ class Session:
             return False
         return (time.time() - self._last_operator_turn_end) < WAKE_OPERATOR_QUIET_S
 
-    def _park_wake(self, wake_id: str, wake_message: CustomMessage) -> None:
+    def _park_wake(self, wake_id: str, wake_message: CustomMessage, *, final: bool = False) -> None:
         """Park an idle wake until the quiet window closes or the cap hits.
 
         The newest fire of a wake id replaces the older parked one (one
-        delivery per id while parked). The ONE deadline task sleeps until
+        delivery per id while parked) — but the OLDER one's skipped-occurrence
+        count is not discarded with it: the counts of every parked fire of the id
+        are summed structurally (``details["skipped_occurrences"]``, independent of
+        how many fires were parked) and the single surviving message is re-rendered
+        for the total, so one eventual receipt reports all of them once (review
+        round 1, D3).  ``final`` is the fire that retired its schedule; it is kept
+        in the details only alongside a nonzero count, because that is the one case
+        a retiring runtime needs to know the row must reach a successor by a
+        durable owed turn rather than by a re-armed schedule.  The ONE deadline task sleeps until
         ``last_end + W`` capped at ``first_park + D``; if an operator turn is
         still open when it wakes, it re-arms. Delivery itself goes through
         the existing idle arm (``_prompt_messages``).
@@ -52212,6 +52761,21 @@ class Session:
         now = time.time()
         if self._parked_wakes_first_park is None or not self._parked_wakes:
             self._parked_wakes_first_park = now
+        previous = self._parked_wakes.get(wake_id)
+        carried = _wake_message_skips(previous) if previous is not None else 0
+        latest = _wake_message_skips(wake_message)
+        total = carried + latest
+        if carried:
+            # Latest message and occurrence identity win; only the note changes.
+            wake_message.details["text"] = render_wake_skip_text(
+                str(wake_message.details.get("text", "")),
+                previous_count=latest,
+                total_count=total,
+            )
+        if total:
+            wake_message.details["skipped_occurrences"] = total
+        if final and total:
+            wake_message.details["final"] = True
         self._parked_wakes[wake_id] = wake_message
         if self._parked_wake_task is not None and not self._parked_wake_task.done():
             # An armed deadline already covers this batch; a newer fire only
@@ -53266,6 +53830,15 @@ class Session:
 
     def _missed_delivery_note(self, due: DueWake) -> str | None:
         """The 'this wake fired late' prefix, or None for a punctual fire.
+
+        LOAD-TIME RECOVERY ONLY.  The closed/resume wording below is true only for
+        occurrences that came due while no runtime was up, so it is used for the
+        load snapshot and the late one-shot and never for a live skip delta
+        (``due.skipped_occurrences``): that one is rendered by
+        :func:`~local_operator.harness.wake.render_wake_skip_text` with neutral
+        wording, envelope first, because a clock jump or stall in a session that
+        never closed must not be reported as "the session was closed" (review
+        round 1, D2).
 
         The two annotate-or-not gates are deliberately DIFFERENT, because they
         answer different questions:
@@ -54326,6 +54899,8 @@ class Session:
         task = self._disposal_task
         if task is None:
             self._disposed = True
+            if friction := getattr(self, "_work_friction", None):
+                friction.family.invalidate()
             task = asyncio.ensure_future(self._dispose_impl())
             self._disposal_task = task
         return task

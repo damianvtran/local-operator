@@ -9,6 +9,10 @@ from __future__ import annotations
 from ..messages import Msg
 
 
+def install_inplace_no_pointer(*, kind: str) -> Msg:
+    return Msg("cli.services_status.install_inplace_no_pointer", {"kind": kind})
+
+
 def install_service(*, command: str) -> Msg:
     return Msg("cli.services_status.install_service", {"command": command})
 
@@ -17,8 +21,16 @@ def install_service_help() -> Msg:
     return Msg("cli.services_status.install_service_help", {})
 
 
+def restart_inplace_no_pointer(*, kind: str) -> Msg:
+    return Msg("cli.services_status.restart_inplace_no_pointer", {"kind": kind})
+
+
 def restart_supervision_limit() -> Msg:
     return Msg("cli.services_status.restart_supervision_limit", {})
+
+
+def serve_inplace_no_pointer() -> Msg:
+    return Msg("cli.services_status.serve_inplace_no_pointer", {})
 
 
 def serve_install_isolated_home() -> Msg:

@@ -19,14 +19,43 @@ implementation: the routes are thin skins over `server/utils/desktop_guard.py`,
 which composes `surface.org_states`, `surface.non_team_card`,
 `GuardConsentHost.revoke/share_again`, `GuardReports.drafts/discard`.
 
-**There is no grant route.** A first grant or a widening is answered ONLY by the
+**There is no base grant route.** A first grant or widening is answered ONLY by the
 typed `guard_consent` card (accept = typed `approve-operation` carrying
 `request_digest` + `disclosure_digest`; decline = `deny`). The generic
 `approve` on that card keeps refusing (`guard_consent_typed_approval_required`).
-Nothing here accepts a scope, a digest or a signature in a body, and request
-models forbid extra keys. **Report confirmation is also not a route** (it sends
-data off this computer and needs a person-gated answer the desktop plane does
-not yet have a typed card for); only *discard*, the safe direction, is.
+The desktop cannot send a draft, supply scopes or present a signing payload.
+The manual settings-only report is independent of both drafts and agent reports.
+
+### Separate mistaken-block purpose (C4)
+
+Only `features.guard_work_false_positive = 1` advertises this desktop-only
+member settings surface. No paired, MCP, admin or agent enrollment; old
+clients have no authority. Use the ordinary desktop authentication and
+`CRUDResponse.result` envelope at `/v1/desktop/guard/work-false-positive`:
+
+- `GET ?tenant_id=…` reads local state without network.
+- `POST /offer {tenant_id}` gets a fresh authenticated disclosure or reconciles
+  the exact in-progress member gesture. Display the entire disclosure including
+  destination, timing, small-group risk and retention. Never preselect it.
+- `POST /accept {tenant_id,offer_id,disclosure_digest}` consumes that one
+  rendered offer on an affirmative member gesture, never a report request.
+- `POST /withdraw {tenant_id}` disables the purpose locally first. Retry only
+  this withdrawal if pending. Base Stop remains independent and fail-safe.
+
+The result contains `tenant_id`, `paused`, `state` (`off`, `granting`,
+`active`, `withdrawal_pending`, `unavailable`), nullable `offer_id`,
+`disclosure_digest`, `disclosure` (canonical label, newline, exact body),
+`receipt_id`, and nullable `delivery` (`status`, UTC `day`, nullable
+`receipt_id`). An unresolved acceptance is not active; a withdrawal pending
+confirmation cannot send. Never show another account’s receipt. Repeat at
+Pause, Stop, Private, Finish and on receipts: an agent report may have been
+sent before Finish; these controls cannot recall a report already sent or
+in transit. Private means no further sharing, not “never shared”.
+
+There is no incident write route on this plane. `guard.report_false_positive`
+requires a host-observed final block, a fresh work-only check and the signed
+purpose. It sends only the fixed category as an agent. It cannot authorize the
+blocked work, resolve an advisory or convert a draft.
 
 ## 1. Auth, origin, errors
 

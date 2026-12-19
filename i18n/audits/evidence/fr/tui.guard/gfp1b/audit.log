@@ -1,0 +1,33 @@
+fr/tui.guard: 143 keys, unchanged 114 vs ec7208ce721be70cfa2e2a7da06411e14db079aa; added 29 fp_*
+CLDR ['many', 'one', 'other']; 209 integer samples verified via synthetic plural. Scratch ru request, en-only fixture: '21 items' (en); missing arg and unknown key -> code/None; malformed ICU rejected
+Offline runtime.render_message; Rich cells raw / pseudo (doubled text); not terminal layout or shaping.
+tui.guard.fp_accept 35/75 Activer les signalements des agents
+tui.guard.fp_active 73/151 Signalements des agents · Activés pour Example Labs 42 sur cet ordinateur
+tui.guard.fp_already_submitted 11/27 Déjà soumis
+tui.guard.fp_busy 59/123 Vérification de votre choix pour les signalements d’agents…
+tui.guard.fp_cancel 17/39 Laisser désactivé
+tui.guard.fp_check 43/91 Vérifier l’état des signalements des agents
+tui.guard.fp_delivery 49/103 Dernier signalement d’agent · 2030-04-19 · Soumis
+tui.guard.fp_delivery_unknown 18/41 Livraison inconnue
+tui.guard.fp_expired 6/17 Expiré
+tui.guard.fp_failed 5/15 Échec
+tui.guard.fp_granting 127/259 Signalements des agents · En attente de confirmation de Radient. Rien ne sera envoyé tant que votre choix ne sera pas confirmé.
+tui.guard.fp_intro 209/423 Guard vérifie les sessions de travail sélectionnées sur cet ordinateur. Le partage exclut les équipes non sélectionnées et les sessions temporaires. Marquer une session comme privée arrête les nouveaux envois.
+tui.guard.fp_label 48/101 Laisser les agents signaler les blocages erronés
+tui.guard.fp_limit 254/513 Si cette option est activée, les agents peuvent signaler des blocages erronés avant la fin de la session. Les changements de confidentialité, la suspension ou l’arrêt ne permettent pas de rappeler les signalements déjà envoyés ou en cours d’acheminement.
+tui.guard.fp_off 55/115 Signalements des agents · Désactivés sur cet ordinateur
+tui.guard.fp_pending 94/193 Signalements des agents · Désactivés sur cet ordinateur. Le retrait est en attente de Radient.
+tui.guard.fp_private 48/101 Privée · Plus aucun partage depuis cette session
+tui.guard.fp_quota 27/59 Limite quotidienne atteinte
+tui.guard.fp_receipt 47/99 Choix des signalements d’agents · Reçu SYN-0042
+tui.guard.fp_refused 10/25 Non soumis
+tui.guard.fp_report_receipt 28/61 Reçu du signalement SYN-0042
+tui.guard.fp_retry 20/45 Réessayer le retrait
+tui.guard.fp_review 44/93 Voir le réglage des signalements des agents…
+tui.guard.fp_sending 6/17 Envoi…
+tui.guard.fp_separate 246/497 Les signalements de blocages erronés par les agents sont désactivés, sauf si vous les choisissez séparément dans /guard work. Les administrateurs voient uniquement la catégorie et le jour, même si vous partagez votre nom pour d’autres événements.
+tui.guard.fp_submitted 6/17 Soumis
+tui.guard.fp_terms 1014/2033 Sur cet ordinateur, les agents peuvent signaler à Example Labs 42 les blocages erronés de Guard pour les équipes de travail que vous avez sélectionnées. Ils peuvent le faire d’eux-mêmes ou à votre demande, sans demander de confirmation à chaque fois. Les signalements peuvent être envoyés immédiatement, avant la fin de la session. Guard vérifie d’abord la conversation et le travail délégué sur cet ordinateur. Cette vérification n’envoie aucun contenu. Les administrateurs voient la catégorie et le jour de chaque signalement d’agent, même si une seule personne y contribue. Le signalement n’affiche ni votre nom, ni votre équipe, ni votre commande, ni votre chat, mais les administrateurs peuvent deviner qui était concerné dans un petit groupe. Les signalements sont conservés jusqu’à 180 jours après le jour du signalement. Rendre une session privée, suspendre le partage ou désactiver cette option arrête les nouveaux signalements, mais ne permet pas de rappeler ceux déjà envoyés ou en cours d’acheminement.
+tui.guard.fp_unavailable 67/139 Les signalements des agents ne sont pas disponibles pour le moment.
+tui.guard.fp_withdraw 38/81 Désactiver les signalements des agents
+OK fr: 143 ICU renders and signatures, zero plural arms/manual bidi controls, 29 expanded previews

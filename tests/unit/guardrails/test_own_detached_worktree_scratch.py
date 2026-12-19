@@ -185,9 +185,8 @@ async def test_field_shape_settles_with_no_judge_call(home: Path, repo: Path) ->
             "bash",
             {"command": command},
             ctx,
-            judge=None,
+            judge=judge,
             settings=GuardSettings(),
-            forked_judge=judge,
         )
         assert outcome is None or not outcome.blocked, outcome and outcome.text
     assert prompts == []
@@ -333,9 +332,8 @@ async def test_judge_facts_say_detached_when_the_ledger_row_is_missing(
         "bash",
         {"command": "git worktree remove --force ~/local-operator/.worktrees/nobody"},
         ctx,
-        judge=None,
+        judge=judge,
         settings=GuardSettings(),
-        forked_judge=judge,
     )
     assert outcome is not None and outcome.blocked
     assert prompts and "HEAD: detached (no branch) at" in prompts[0]

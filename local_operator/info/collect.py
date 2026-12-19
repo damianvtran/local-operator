@@ -441,6 +441,7 @@ def collect_sessions(
             )
         )
 
+    skipped_stored: list[str] = []
     if include_stored and root is not None:
         lines.extend(
             _stored_lines(
@@ -448,6 +449,7 @@ def collect_sessions(
                 {line.session_id for line in lines},
                 stored_limit,
                 kinds=stored_kinds,
+                skipped=skipped_stored,
             )
         )
 
@@ -499,6 +501,7 @@ def collect_sessions(
         fleet_subagents_queued=sum(line.subagents_queued or 0 for line in reporting),
         fleet_session_trajectories=session_trajectories,
         fleet_trajectories=session_trajectories + fleet_running,
+        skipped_stored=tuple(skipped_stored),
     )
 
 
@@ -700,6 +703,7 @@ def _stored_lines(
     limit: int | None,
     *,
     kinds: frozenset[str] | None = None,
+    skipped: list[str] | None = None,
 ) -> list[SessionLine]:
     """One ``SessionLine`` per STORED session: a directory with no live record.
 
@@ -721,8 +725,17 @@ def _stored_lines(
     did anybody ask — and they stay empty when there is no record, because a
     SIGKILLed runtime writes none and "unknown" is the honest answer.
 
-    Best-effort, never a gate: a store that cannot be read yields no stored rows
-    rather than failing a listing whose first job is the LIVE fleet.
+    Best-effort, never a gate: a store that cannot be WALKED yields no stored
+    rows rather than failing a listing whose first job is the LIVE fleet.
+
+    ONE BAD ROW COSTS ONLY ITSELF, and is named. The ``except Exception`` below
+    used to wrap the candidate build WITH its per-row name reads, so one crafted
+    ``title.json`` (``RecursionError`` out of ``json``) emptied the whole stored
+    half and the listing read "no sessions to list" over 50 healthy rows. Now
+    the last-resort catch covers only the store-wide work — the directory
+    walk, and the outcome store read the ``kinds`` filter makes — while a row
+    whose own reads raise (its name, its exit/run record) is left out and its
+    id appended to ``skipped`` for the caller to report.
 
     ``limit`` is the CLI's ``--limit`` verbatim when given; ``None`` means no
     flag was passed and becomes :data:`STORED_SESSIONS_DEFAULT_LIMIT` HERE
@@ -740,23 +753,27 @@ def _stored_lines(
     would make the search cost track the whole store rather than the answer.
     """
     from local_operator.resume import recent_session_rows
-    from local_operator.session.runtime import journal
 
     resolved = STORED_SESSIONS_DEFAULT_LIMIT if limit is None else limit
+    bad: list[str] = skipped if skipped is not None else []
+    candidates: list[tuple[str, str | None, float]]
     try:
         if kinds is None:
+            # ``skipped=``: the per-row name reads are guarded INSIDE the scan,
+            # so a row that raises is reported, not fatal to this try. A LIVE
+            # session is listed from its registry record whatever its sidecars
+            # say, so it is not reported as skipped from the stored half.
+            scan_skipped: list[str] = []
             candidates = [
-                (row.id, row.name, row.mtime) for row in recent_session_rows(root, resolved)
+                (row.id, row.name, row.mtime)
+                for row in recent_session_rows(root, resolved, skipped=scan_skipped)
             ]
+            bad.extend(session_id for session_id in scan_skipped if session_id not in live_ids)
         else:
-            from local_operator.resume import session_name
-
             matched = stored_sessions_by_outcome(root, kinds, exclude_ids=live_ids, limit=resolved)
-            candidates = [
-                (session_id, session_name(root / "sessions" / session_id), mtime)
-                for session_id, mtime in matched
-            ]
-    except Exception:  # noqa: BLE001 — a listing must not fail on the store
+            # Named in the per-row loop below, under the per-row guard.
+            candidates = [(session_id, None, mtime) for session_id, mtime in matched]
+    except Exception:  # noqa: BLE001 — store-wide only: a listing must not fail on the store
         return []
     lines: list[SessionLine] = []
     for session_id, name, mtime in candidates:
@@ -765,45 +782,94 @@ def _stored_lines(
         # output the operator reads to decide what to send where.
         if session_id in live_ids:
             continue
-        # THE SESSION'S OWN ACCOUNT OF ITS LAST DEPARTURE, read here because this
-        # is the only place that knows the row stayed STORED — and read ONE SMALL
-        # FILE PER ROW ACTUALLY LISTED, never a scan: the candidate set is already
-        # capped by ``recent_session_rows`` (or by the outcome filter) before this
-        # loop, and a store-wide walk here would make a listing's cost track the
-        # store's history rather than the page the caller asked for. A row whose
-        # runtime was SIGKILLed has no record, and the three fields stay
-        # ``None``/""/``None`` so the table can print "unknown" instead of a
-        # time nobody observed.
-        directory = root / "sessions" / session_id
-        exit_record = journal.read_exit_record(directory)
-        # THE RECORD MUST BELONG TO THE RUN THAT DIED (review round 1, MAJOR-1).
-        # A session can exit cleanly (run A leaves a record), be resumed, and have
-        # run B killed — and A's record is still on disk, naming A's pid and A's
-        # time. Surfacing it would report a clean ``idle-exit`` for a run nobody
-        # has an exit record for, which is the wrong-history direction this whole
-        # change exists to stop. The run record is written at every boot and
-        # removed only by that run's own clean exit, so a run key that DISAGREES
-        # with the exit record means the latest run never reported leaving:
-        # unknown, exactly like a session with no record at all.
-        if exit_record is not None:
-            run_record = journal.read_run_record(directory)
-            if run_record is not None and not run_record.covers_run(
-                exit_record.pid, exit_record.started_at
-            ):
-                exit_record = None
-        lines.append(
-            SessionLine(
-                pid=0,
-                state="stored",
-                session_id=session_id,
-                conversation_name=name,
-                last_activity_s=mtime,
-                stopped_at_s=exit_record.at if exit_record is not None else None,
-                stop_reason=exit_record.reason if exit_record is not None else "",
-                stop_requested=exit_record.requested if exit_record is not None else None,
+        try:
+            line = _stored_line(root, session_id, name, mtime)
+        except Exception:  # noqa: BLE001 — one row costs itself, never its neighbours
+            # DEBUG, not WARNING: the id goes to the caller's ``skipped`` list,
+            # which REPORTS it (``lop sessions`` prints a keyed note). A WARNING
+            # here also reached the operator's terminal under the CLI's log
+            # handler, as an English line plus a full traceback per bad row.
+            logger.debug(
+                "sessions listing: skipped unreadable session %s", session_id, exc_info=True
             )
-        )
+            bad.append(session_id)
+            continue
+        lines.append(line)
     return lines
+
+
+def _stored_line(
+    root: Path,
+    session_id: str,
+    name: str | None,
+    mtime: float,
+) -> SessionLine:
+    """One stored row's per-row reads, split out of :func:`_stored_lines` to be guarded.
+
+    ``name`` is ``None`` when the caller has not read it yet (the ``kinds``
+    path), so the name read sits under the same per-row guard as the records.
+    """
+    from local_operator.resume import session_name
+    from local_operator.session.runtime import journal
+
+    directory = root / "sessions" / session_id
+    if name is None:
+        name = session_name(directory)
+    # THE SESSION'S OWN ACCOUNT OF ITS LAST DEPARTURE, read here because this
+    # is the only place that knows the row stayed STORED — and read ONE SMALL
+    # FILE PER ROW ACTUALLY LISTED, never a scan: the candidate set is already
+    # capped by ``recent_session_rows`` (or by the outcome filter) before this
+    # loop, and a store-wide walk here would make a listing's cost track the
+    # store's history rather than the page the caller asked for. A row whose
+    # runtime was SIGKILLed has no record, and the three fields stay
+    # ``None``/""/``None`` so the table can print "unknown" instead of a
+    # time nobody observed.
+    exit_record = journal.read_exit_record(directory)
+    # THE RECORD MUST BELONG TO THE RUN THAT DIED (review round 1, MAJOR-1).
+    # A session can exit cleanly (run A leaves a record), be resumed, and have
+    # run B killed — and A's record is still on disk, naming A's pid and A's
+    # time. Surfacing it would report a clean ``idle-exit`` for a run nobody
+    # has an exit record for, which is the wrong-history direction this whole
+    # change exists to stop. The run record is written at every boot and
+    # removed only by that run's own clean exit, so a run key that DISAGREES
+    # with the exit record means the latest run never reported leaving:
+    # unknown, exactly like a session with no record at all.
+    if exit_record is not None:
+        run_record = journal.read_run_record(directory)
+        if run_record is not None and not run_record.covers_run(
+            exit_record.pid, exit_record.started_at
+        ):
+            exit_record = None
+    return SessionLine(
+        pid=0,
+        state="stored",
+        session_id=session_id,
+        conversation_name=name,
+        last_activity_s=mtime,
+        stopped_at_s=exit_record.at if exit_record is not None else None,
+        stop_reason=exit_record.reason if exit_record is not None else "",
+        stop_requested=exit_record.requested if exit_record is not None else None,
+    )
+
+
+def skipped_sessions_note(session_ids: Sequence[str]) -> str:
+    """The one sentence every ``sessions`` surface prints for rows it could not read.
+
+    NAMED by id so the reader can find the directory: a row left out silently
+    is the "no sessions to list" defect in a smaller form. ``""`` when nothing
+    was skipped.
+
+    DELIBERATELY ENGLISH, NOT A CATALOGUE KEY: this is the ``sessions`` tool's
+    text and ``details`` note, which a MODEL reads, and model-facing copy stays
+    English (AGENTS.md, "Internationalization is mandatory"). The operator-
+    facing ``lop sessions`` stderr line renders the keyed
+    ``cli.sessions_list.skipped_unreadable`` instead, with the same English
+    wording so the two surfaces read alike.
+    """
+    if not session_ids:
+        return ""
+    noun = "session" if len(session_ids) == 1 else "sessions"
+    return f"skipped {len(session_ids)} unreadable {noun}: {', '.join(session_ids)}"
 
 
 def session_rows(
@@ -812,6 +878,7 @@ def session_rows(
     include_stored: bool = False,
     stored_limit: int | None = None,
     stored_kinds: frozenset[str] | None = None,
+    skipped: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """``lop sessions --json``'s rows, in its established key order.
 
@@ -838,6 +905,12 @@ def session_rows(
     cap applies AFTER the filter (see :func:`stored_sessions_by_outcome`),
     which is the difference between "a failed session older than the newest
     fifty still shows" and a silently wrong answer.
+
+    ``skipped``, when given, receives the ids of stored sessions left out
+    because reading that one row raised (:attr:`SessionsInfo.skipped_stored`).
+    An out-parameter rather than a new return shape because the row list IS
+    the published ``--json`` document; each caller says what it could not
+    show in its own channel (:func:`skipped_sessions_note`).
     """
     from local_operator.session.placement import local_placement
 
@@ -847,6 +920,8 @@ def session_rows(
         stored_limit=stored_limit,
         stored_kinds=stored_kinds,
     )
+    if skipped is not None:
+        skipped.extend(info.skipped_stored)
     lines: Sequence[SessionLine] = info.lines
     if stored_kinds is not None:
         # A SET FILTER ANSWERS A SET QUESTION: exactly the matched stored rows,
@@ -1022,7 +1097,20 @@ def _stamps(lines: Sequence[Any], root: Path | None) -> list[Any]:
 
     if root is None:
         return [None for _ in lines]
-    return [read_stamp(root, str(getattr(line, "session_id", "") or "")) for line in lines]
+
+    def _one(session_id: str) -> Any:
+        # ONE ROW'S STAMP COSTS ONLY THAT ROW'S PLACEMENT. ``read_stamp`` is
+        # tolerant, but this list is built for EVERY row of the listing after
+        # the per-row guards, so a raise here (a nested ``mesh.json`` once did)
+        # failed the whole ``lop sessions`` / ``sessions`` answer. ``None`` is
+        # the reader's own "no stamp to trust": the row lists as a local one.
+        try:
+            return read_stamp(root, session_id)
+        except Exception:  # noqa: BLE001 — one row costs itself, never its neighbours
+            logger.debug("sessions listing: unreadable stamp for %s", session_id, exc_info=True)
+            return None
+
+    return [_one(str(getattr(line, "session_id", "") or "")) for line in lines]
 
 
 def build_subagent_tree(

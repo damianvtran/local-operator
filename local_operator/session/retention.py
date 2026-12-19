@@ -35,8 +35,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import stat
 import sys
 from pathlib import Path
+from typing import Any
 
 from local_operator import procstate
 from local_operator.session.runtime.artefact_names import SIGNAL_REFUSALS_NAME
@@ -209,6 +211,107 @@ DESKTOP_MARKER_NAME = "desktop.json"
 #: marker's other readers take the keys they know.
 DESKTOP_PURPOSE_KEY = "purpose"
 
+#: Additive session-shape key, independent of ``purpose`` and its hidden
+#: agent-config origin semantics. Absent means an ordinary session and preserves
+#: the marker bytes and behavior of every older writer.
+DESKTOP_SHAPE_KEY = "shape"
+COMPUTER_SHAPE = "computer"
+
+#: Dedicated Computer sessions are stamped with ``computer-copilot`` (and legacy
+#: PR #5447 sessions may carry an empty/missing origin until lazily migrated).
+#: Every other non-empty origin belongs to a different authority domain and
+#: fails closed.
+COMPUTER_ORIGIN_ALLOWLIST: frozenset[str] = frozenset({"", "computer-copilot"})
+
+
+class ComputerOriginError(ValueError):
+    """A Computer marker and its origin/purpose sidecars disagree."""
+
+
+def _current_uid() -> int | None:
+    getuid = getattr(os, "getuid", None)
+    if not callable(getuid):
+        return None
+    value: Any = getuid()
+    return value if type(value) is int else None
+
+
+def validate_computer_origin(session_dir: Path) -> None:
+    """Reject every origin outside :data:`COMPUTER_ORIGIN_ALLOWLIST`.
+
+    The sidecar is read with a no-follow open, owner check, and inode
+    comparison.  A missing sidecar is the normal Computer state; a present but
+    malformed, linked, non-regular, foreign-owned, or foreign-origin sidecar is
+    never treated as ``user``.
+    """
+
+    path = session_dir / "origin.json"
+    uid = _current_uid()
+    try:
+        published = path.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise ComputerOriginError("computer session origin is unavailable") from error
+    if stat.S_ISLNK(published.st_mode) or not stat.S_ISREG(published.st_mode):
+        raise ComputerOriginError("computer session origin is not a regular file")
+    if uid is not None and published.st_uid != uid:
+        raise ComputerOriginError("computer session origin is not owned by current user")
+
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = -1
+    try:
+        fd = os.open(path, flags)
+        held = os.fstat(fd)
+        if not stat.S_ISREG(held.st_mode) or (held.st_dev, held.st_ino) != (
+            published.st_dev,
+            published.st_ino,
+        ):
+            raise ComputerOriginError("computer session origin changed during open")
+        if uid is not None and held.st_uid != uid:
+            raise ComputerOriginError("computer session origin is not owned by current user")
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            fd = -1
+            payload = json.load(handle)
+        origin = payload.get("origin") if isinstance(payload, dict) else None
+        if (
+            not isinstance(payload, dict)
+            or "origin" not in payload
+            or not isinstance(origin, str)
+            or origin not in COMPUTER_ORIGIN_ALLOWLIST
+        ):
+            raise ComputerOriginError("computer session origin is not allowed")
+        # Re-check the published identity after parsing so a replaced sidecar
+        # cannot be accepted on the strength of the first lstat alone.
+        current = path.lstat()
+        if (current.st_dev, current.st_ino) != (held.st_dev, held.st_ino):
+            raise ComputerOriginError("computer session origin changed during read")
+        if uid is not None and current.st_uid != uid:
+            raise ComputerOriginError("computer session origin is not owned by current user")
+    except ComputerOriginError:
+        raise
+    except (OSError, UnicodeError, ValueError) as error:
+        raise ComputerOriginError("computer session origin is unreadable") from error
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def validate_computer_session_dir(session_dir: Path) -> None:
+    """Apply Computer's origin/purpose boundary before any runtime shaping."""
+
+    from local_operator.resume import ORIGIN_COMPUTER_COPILOT, session_origin
+
+    if (
+        read_desktop_shape(session_dir) != COMPUTER_SHAPE
+        and session_origin(session_dir) != ORIGIN_COMPUTER_COPILOT
+    ):
+        return
+    validate_computer_origin(session_dir)
+    if read_desktop_purpose(session_dir):
+        raise ComputerOriginError("computer session purpose is not allowed")
+
+
 #: The ``purpose`` value for a CONFIGURATION RUN: the supervised session the
 #: Agents/Teams page starts to author agents and teams by conversation.
 #:
@@ -249,6 +352,28 @@ def read_desktop_purpose(session_dir: Path) -> str:
     if not isinstance(payload, dict):
         return ""
     value = payload.get(DESKTOP_PURPOSE_KEY)
+    return value if isinstance(value, str) else ""
+
+
+def read_desktop_shape(session_dir: Path) -> str:
+    """The additive desktop ``shape``, or ``""`` when absent or unusable.
+
+    This is the runtime-child reader for the same lean reason as
+    :func:`read_desktop_purpose`: the session factory must not import the server
+    package. It is deliberately independent of purpose/origin: Computer's
+    copilot shape must never stamp or infer the hidden agent-config origin.
+    """
+    try:
+        raw = (session_dir / DESKTOP_MARKER_NAME).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    value = payload.get(DESKTOP_SHAPE_KEY)
     return value if isinstance(value, str) else ""
 
 

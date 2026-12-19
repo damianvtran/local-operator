@@ -75,10 +75,30 @@ PermissionName: TypeAlias = Literal[
     "input",
 ]
 SettleMode: TypeAlias = Literal["none", "change", "idle"]
-ObserveMode: TypeAlias = Literal["ax", "ax_diff", "window_screenshot", "screenshot"]
+ObserveMode: TypeAlias = Literal[
+    "ax", "ax_diff", "window_screenshot", "screenshot", "stream_frames", "ocr"
+]
+ObserveFormat: TypeAlias = Literal["png", "jpeg"]
+KeyPhase: TypeAlias = Literal["press", "down", "up"]
+LeaseUpdateAction: TypeAlias = Literal["renew", "pause_stream", "resume_stream"]
 AxOp: TypeAlias = Literal["press", "set_value", "focus", "show_menu", "raise"]
-WaitUntilKind: TypeAlias = Literal["ax_change", "window_title", "element_present"]
+WaitUntilKind: TypeAlias = Literal[
+    "ax_change", "window_title", "element_present", "visual_change", "motion_stop"
+]
 LeaseMode: TypeAlias = Literal["input", "stream", "background"]
+RecordScope: TypeAlias = Literal["window", "display"]
+RecordingStatus: TypeAlias = Literal[
+    "stopped",
+    "timed_out",
+    "max_bytes",
+    "secure_input_stopped",
+    "stream_error",
+]
+
+#: Function keys ``f21``–``f24`` have no CGKeyCode on macOS (darwin) hosts.
+MACOS_UNSUPPORTED_KEYS: frozenset[str] = frozenset({"f21", "f22", "f23", "f24"})
+MAX_DRAG_WAYPOINTS = 32
+MAX_LEASE_TTL_S = 300
 CursorScope: TypeAlias = Literal["app", "desktop"]
 CursorMode: TypeAlias = Literal[
     "hidden",
@@ -140,7 +160,11 @@ class ErrorCode(str, enum.Enum):
     BATCH_FAILED = "batch_failed"
     APP_NOT_FOUND = "app_not_found"
     WINDOW_NOT_FOUND = "window_not_found"
+    WINDOW_OFF_SPACE = "window_off_space"
+    RECORDING_ACTIVE = "recording_active"
+    RECORDING_NOT_FOUND = "recording_not_found"
     CAPABILITY_UNSUPPORTED = "capability_unsupported"
+    UNSUPPORTED_KEY = "unsupported_key"
     TIMEOUT = "timeout"
     HOST_UNAVAILABLE = "host_unavailable"
     INTERNAL_ERROR = "internal_error"
@@ -322,6 +346,9 @@ class Window(_WireModel):
     focused: bool = False
     minimized: bool = False
     onscreen: bool = True
+    is_main: bool | None = None
+    has_ax_window: bool | None = None
+    layer: int | None = None
 
 
 class App(_WireModel):
@@ -422,9 +449,11 @@ class CoordinateSpace(_WireModel):
 class FrameGeometry(_WireModel):
     native: CoordinateSpace
     model_visible: CoordinateSpace
-    # Optional logical display origin and crop sub-rectangle for multi-display /
-    # window-cropped frames. Defaults preserve 100% backwards compatibility with
-    # existing proto: 1 payloads that omit these fields.
+    # Optional logical desktop capture bounds emitted by native companion hosts
+    # (e.g. macOS ScreenCaptureKit window/display bounds) alongside legacy
+    # display origin and crop sub-rectangle fields. Defaults preserve 100%
+    # backwards compatibility with existing proto: 1 payloads that omit them.
+    capture_bounds: Rect | None = None
     origin_x: float = 0.0
     origin_y: float = 0.0
     crop_rect: Rect | None = None
@@ -437,6 +466,97 @@ class FrameGeometry(_WireModel):
         )
 
 
+class Point(_WireModel):
+    """2D coordinate in ``model_visible`` pixel space (used by drag waypoints/receipts)."""
+
+    x: Coordinate
+    y: Coordinate
+
+
+class DragPathReceipt(_WireModel):
+    """Structured telemetry for a completed or cancelled drag path."""
+
+    start: Point
+    end: Point
+    waypoint_count: int = Field(default=0, ge=0, le=MAX_DRAG_WAYPOINTS)
+    steps_executed: int = Field(default=0, ge=0)
+    released: bool = True
+
+
+class StreamTelemetry(_WireModel):
+    """Drop and cadence telemetry for ``mode='stream_frames'`` observations."""
+
+    target_fps: int | None = Field(default=None, ge=1, le=60)
+    actual_fps: float | None = Field(default=None, ge=0.0)
+    delivered_fps: float | None = Field(default=None, ge=0.0)
+    dropped_frames: int = Field(default=0, ge=0)
+    ring_capacity: int | None = Field(default=None, ge=1)
+    latest_seq: int | None = Field(default=None, ge=0)
+    dropped_ring_overwrite: int | None = Field(default=None, ge=0)
+    dropped_secure_input: int | None = Field(default=None, ge=0)
+    capture_to_encode_ms: float | None = Field(default=None, ge=0.0)
+    ring_bytes: int | None = Field(default=None, ge=0)
+    paused: bool = False
+
+
+class CaptureStreamConfig(_WireModel):
+    """Optional HFR watch-and-act capture ring attached to an ``input`` lease."""
+
+    enabled: bool = True
+    target_fps: int = Field(default=15, ge=1, le=30)
+    max_edge: int = Field(default=1024, ge=320, le=1600)
+    format: ObserveFormat = "jpeg"
+    jpeg_quality: float = Field(default=0.78, ge=0.1, le=1.0)
+    ring_capacity: int = Field(default=24, ge=4, le=60)
+    crop: Rect | None = None
+    display_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class ObserveParams(_WireModel):
+    """Validated parameters for ``POST /observe`` including display/crop/JPEG/HFR bursts."""
+
+    target: Target
+    mode: ObserveMode = "ax"
+    base_observation_id: str | None = None
+    max_depth: int | None = Field(default=None, ge=1, le=64)
+    line_budget: int | None = Field(default=None, ge=1, le=4000)
+    scale: float | None = Field(default=None, gt=0.0, le=4.0)
+    display_id: str | None = Field(default=None, min_length=1, max_length=128)
+    crop: Rect | None = None
+    format: ObserveFormat | None = None
+    jpeg_quality: float | None = Field(default=None, ge=0.1, le=1.0)
+    max_edge: int | None = Field(default=None, ge=64, le=4096)
+    count: int | None = Field(default=None, ge=1, le=8)
+    max_frames: int | None = Field(default=None, ge=1, le=8)
+    after_seq: int | None = Field(default=None, ge=0)
+    window_ms: int | None = Field(default=None, ge=1, le=30_000)
+    wait_ms: int | None = Field(default=None, ge=0, le=30_000)
+    include_ocr: bool | None = None
+
+
+class LeaseParams(_WireModel):
+    """Validated parameters for ``POST /lease`` ``operation='acquire'``."""
+
+    mode: LeaseMode
+    target: Target
+    ttl_s: int | None = Field(default=None, ge=5, le=MAX_LEASE_TTL_S)
+    capture_stream: CaptureStreamConfig | None = None
+
+    @model_validator(mode="after")
+    def _validate_capture_stream_mode(self) -> Self:
+        if self.capture_stream is not None and self.mode == "background":
+            raise ValueError("capture_stream is not supported on mode='background' leases")
+        return self
+
+
+class LeaseUpdateParams(_WireModel):
+    """Validated parameters for ``op='lease_update'`` (renew / pause / resume stream)."""
+
+    lease_id: Identifier
+    action: LeaseUpdateAction
+    ttl_s: int | None = Field(default=None, ge=5, le=MAX_LEASE_TTL_S)
+
+
 class Frame(_WireModel):
     frame_id: Identifier
     mime_type: str = "image/png"
@@ -444,6 +564,37 @@ class Frame(_WireModel):
     artifact_path: str | None = None
     sha256: str | None = None
     geometry: FrameGeometry
+    seq: int | None = Field(default=None, ge=0)
+    pts_ns: int | None = Field(default=None, ge=0)
+
+
+class StreamFrameItem(_WireModel):
+    """Sequenced stream frame item emitted by native hosts in ``Observation.frames``."""
+
+    seq: int = Field(ge=0)
+    pts_ns: int = Field(ge=0)
+    captured_at: float
+    frame: Frame
+
+
+class OcrBlock(_WireModel):
+    """On-device Vision OCR text block with top-left coordinates.
+
+    ``bounds`` lives in ``frame.geometry.model_visible`` pixel space,
+    ``normalized_bounds`` is top-left ``[0..1]`` normalized, and optional
+    ``desktop_bounds`` is in top-left logical desktop space.
+    """
+
+    text: str
+    confidence: float = Field(ge=0.0, le=1.0)
+    bounds: Rect
+    normalized_bounds: Rect
+    desktop_bounds: Rect | None = None
+
+
+def unwrap_stream_frame(item: Frame | StreamFrameItem) -> Frame:
+    """Return the underlying :class:`Frame` for either raw or wrapped stream items."""
+    return item.frame if isinstance(item, StreamFrameItem) else item
 
 
 class Observation(_WireModel):
@@ -453,6 +604,10 @@ class Observation(_WireModel):
     mode: ObserveMode
     tree: Tree | None = None
     frame: Frame | None = None
+    frames: tuple[Frame | StreamFrameItem, ...] | None = None
+    stream_telemetry: StreamTelemetry | None = None
+    ocr_blocks: tuple[OcrBlock, ...] | None = None
+    ocr_latency_ms: float | None = Field(default=None, ge=0.0)
     window_title: str | None = None
     secure_input: bool = False
 
@@ -465,6 +620,7 @@ class Receipt(_WireModel):
     settled: bool = False
     new_observation_id: str | None = None
     details: dict[str, Any] = Field(default_factory=dict)
+    drag_path_receipt: DragPathReceipt | None = None
     post_observation: Observation | None = None
 
 
@@ -571,7 +727,24 @@ class DoubleClickAction(eval_protocol.DoubleClickAction):
 
 
 class DragAction(eval_protocol.DragAction):
-    """Atomic press-drag-release reusing :class:`evaluation.protocol.DragAction`."""
+    """Atomic press-drag-release reusing :class:`evaluation.protocol.DragAction`.
+
+    Live-only additive extensions (never modifies ``evaluation/protocol.py``):
+    ``waypoints`` (max 32 intermediate coordinates, behind ``drag_waypoints``
+    host capability) and ``cancel`` (abort mid-drag cleanly).
+    """
+
+    waypoints: list[Point] | None = Field(default=None, max_length=MAX_DRAG_WAYPOINTS)
+    cancel: bool = False
+
+    @field_validator("waypoints", mode="before")
+    @classmethod
+    def _coerce_waypoints(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, tuple):
+            return list(value)
+        return value
 
     @model_validator(mode="before")
     @classmethod
@@ -619,7 +792,15 @@ class TypeAction(eval_protocol.TypeAction):
 
 
 class KeyAction(eval_protocol.KeyAction):
-    """Key chord action reusing :class:`evaluation.protocol.KeyAction` with lowercase names."""
+    """Key chord action reusing :class:`evaluation.protocol.KeyAction` with lowercase names.
+
+    Live-only additive extensions (never modifies ``evaluation/protocol.py``):
+    ``phase`` (``press`` | ``down`` | ``up``, behind ``key_phases`` capability)
+    and ``simultaneous`` (chord vs ordered modifier-key press).
+    """
+
+    phase: KeyPhase = "press"
+    simultaneous: bool = True
 
     @field_validator("keys", mode="before")
     @classmethod
@@ -630,6 +811,13 @@ class KeyAction(eval_protocol.KeyAction):
     @classmethod
     def _known_unique_keys(cls, keys: tuple[str, ...]) -> tuple[str, ...]:
         return _normalize_keys(keys)
+
+
+def unsupported_keys_for_platform(action: KeyAction, platform: str | None) -> tuple[str, ...]:
+    """Return any keys in ``action`` unsupported on ``platform`` (e.g. f21-f24 on darwin)."""
+    if (platform or "").strip().lower() == "darwin":
+        return tuple(k for k in action.keys if k in MACOS_UNSUPPORTED_KEYS)
+    return ()
 
 
 class PasteTextAction(eval_protocol.PasteTextAction):
@@ -669,12 +857,14 @@ class AxAction(_WireModel):
 
 
 class WaitUntilAction(_WireModel):
-    """Event-driven wait via native accessibility/window observers."""
+    """Event-driven wait via native accessibility, window, or visual observers."""
 
     kind: Literal["wait_until"] = "wait_until"
     observation_id: Identifier
     until: WaitUntilKind
     match: str | None = Field(default=None, max_length=1024)
+    region: Rect | None = None
+    threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     timeout_ms: int = Field(default=5_000, ge=50, le=MAX_WAIT_MS)
 
 
@@ -714,14 +904,20 @@ def validate_action_for_observation(
             f"current observation {observation.observation_id!r}"
         )
     if isinstance(action, (ClickAction, DoubleClickAction, DragAction, ScrollAction)):
-        frame = observation.frame
-        if frame is None or frame.frame_id != action.frame_id:
+        candidate_frames = ([observation.frame] if observation.frame is not None else []) + [
+            unwrap_stream_frame(item) for item in (observation.frames or ())
+        ]
+        frame = next((f for f in candidate_frames if f.frame_id == action.frame_id), None)
+        if frame is None:
             raise ValueError(
                 f"pointer action references frame_id {action.frame_id!r} not present in observation"
             )
         if isinstance(action, DragAction):
             frame.geometry.map_point(action.start_x, action.start_y)
             frame.geometry.map_point(action.end_x, action.end_y)
+            if action.waypoints:
+                for wp in action.waypoints:
+                    frame.geometry.map_point(wp.x, wp.y)
         else:
             frame.geometry.map_point(action.x, action.y)
     elif isinstance(action, AxAction) and observation.tree is not None:
@@ -798,6 +994,69 @@ class HostStatusResult(_WireModel):
     active_lease: LeaseInfo | None = None
     listening: bool = False
     capture_tier: Literal[0, 1, 2] = 0
+
+
+class RecordStartResult(_WireModel):
+    """Response payload for ``POST /record/start``."""
+
+    recording_id: Identifier
+    path: str = Field(min_length=1)
+    events_path: str | None = None
+    scope: RecordScope
+    app_id: str | None = None
+    window_id: str | None = None
+    width: int = Field(ge=2)
+    height: int = Field(ge=2)
+    fps: int = Field(ge=1)
+    show_cursor: bool
+    timeout_s: int = Field(ge=1)
+    max_bytes: int = Field(ge=1)
+    started_at: float
+    capture_bounds: Rect
+    backing_scale: float = Field(gt=0.0)
+
+    @field_validator("width", "height")
+    @classmethod
+    def _validate_even_dimensions(cls, value: int) -> int:
+        if value % 2 != 0:
+            raise ValueError(f"encoded video dimension must be an even integer, got {value}")
+        return value
+
+
+class RecordStopResult(_WireModel):
+    """Response payload for ``POST /record/stop`` (and ``last_stopped`` receipt)."""
+
+    recording_id: Identifier
+    path: str = Field(min_length=1)
+    events_path: str | None = None
+    status: RecordingStatus
+    duration_s: float = Field(ge=0.0)
+    frame_count: int = Field(ge=0)
+    measured_fps: float = Field(ge=0.0)
+    bytes: int = Field(ge=0)
+    width: int = Field(ge=0)
+    height: int = Field(ge=0)
+    codec: Literal["h264"] = "h264"
+    dropped_secure_frames: int = Field(default=0, ge=0)
+    event_count: int = Field(default=0, ge=0)
+    capture_bounds: Rect
+    backing_scale: float = Field(gt=0.0)
+
+
+class RecordStatusResult(_WireModel):
+    """Response payload for ``POST /record/status``."""
+
+    active: bool
+    recording_id: str | None = None
+    path: str | None = None
+    events_path: str | None = None
+    elapsed_s: float = Field(default=0.0, ge=0.0)
+    frame_count: int = Field(default=0, ge=0)
+    bytes: int = Field(default=0, ge=0)
+    width: int | None = Field(default=None, ge=0)
+    height: int | None = Field(default=None, ge=0)
+    fps: int | None = Field(default=None, ge=1)
+    last_stopped: RecordStopResult | None = None
 
 
 class CursorStateParams(_WireModel):
@@ -882,7 +1141,10 @@ __all__ = [
     "MAX_BATCH_SIZE",
     "MAX_COORDINATE",
     "MAX_DRAG_MS",
+    "MAX_DRAG_WAYPOINTS",
     "MAX_ENVELOPE_BYTES",
+    "MAX_LEASE_TTL_S",
+    "MACOS_UNSUPPORTED_KEYS",
     "MAX_SCROLL_DELTA",
     "MAX_TEXT_LENGTH",
     "MAX_WAIT_MS",
@@ -892,6 +1154,7 @@ __all__ = [
     "AxAction",
     "AxOp",
     "BatchResult",
+    "CaptureStreamConfig",
     "ClickAction",
     "ComputerAction",
     "Coordinate",
@@ -905,6 +1168,7 @@ __all__ = [
     "Display",
     "DoubleClickAction",
     "DragAction",
+    "DragPathReceipt",
     "ElementRef",
     "ErrorCode",
     "Frame",
@@ -914,10 +1178,22 @@ __all__ = [
     "Identifier",
     "InvocationSource",
     "KeyAction",
+    "KeyPhase",
     "LeaseInfo",
     "LeaseMode",
+    "LeaseParams",
+    "LeaseUpdateAction",
+    "LeaseUpdateParams",
     "MouseButton",
     "Node",
+    "ObserveFormat",
+    "ObserveParams",
+    "OcrBlock",
+    "Point",
+    "StreamFrameItem",
+    "StreamTelemetry",
+    "unsupported_keys_for_platform",
+    "unwrap_stream_frame",
     "Observation",
     "ObserveMode",
     "PasteTextAction",
@@ -925,6 +1201,11 @@ __all__ = [
     "PermissionState",
     "Permissions",
     "Receipt",
+    "RecordScope",
+    "RecordStartResult",
+    "RecordStatusResult",
+    "RecordStopResult",
+    "RecordingStatus",
     "Rect",
     "RpcError",
     "RpcErrorResponse",

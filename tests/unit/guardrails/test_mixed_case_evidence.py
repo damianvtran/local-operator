@@ -32,7 +32,14 @@ import pytest
 
 from local_operator.guardrails import evidence as ev_mod
 from local_operator.guardrails import provenance as prov
-from local_operator.guardrails.check import CallContext, GuardSettings, check_tool_call
+from local_operator.guardrails.check import (
+    CallContext,
+    DeleteCase,
+    GuardSettings,
+    build_delete_case,
+    check_tool_call,
+)
+from local_operator.guardrails.classify import classify_bash
 
 PARENT = "aaaaaaaaaaaa"
 CHILD = "bbbbbbbbbbbb"
@@ -125,8 +132,8 @@ class _Judge:
         return self.answer
 
 
-async def _check(home: Path, command: str, sid: str, judge: _Judge) -> Any:
-    ctx = CallContext(
+def _ctx(home: Path, command: str, sid: str) -> CallContext:
+    return CallContext(
         cwd=str(home / "work"),
         env={"HOME": str(home), "LOCAL_OPERATOR_SCRATCHPAD": str(_pad(home, sid))},
         scratchpad=str(_pad(home, sid)),
@@ -134,13 +141,27 @@ async def _check(home: Path, command: str, sid: str, judge: _Judge) -> Any:
         operator=prov.operator_brief([], session_id=sid, cited=(command,)),
         messages=[],
     )
+
+
+def _case(home: Path, command: str, sid: str) -> DeleteCase:
+    ctx = _ctx(home, command, sid)
+    verdict = classify_bash(
+        command,
+        cwd=ctx.cwd,
+        env=ctx.env,
+        scratchpad=ctx.scratchpad,
+        session_id=ctx.session_id,
+    )
+    return build_delete_case(verdict, ctx)
+
+
+async def _check(home: Path, command: str, sid: str, judge: _Judge | None) -> Any:
     return await check_tool_call(
         "bash",
         {"command": command},
-        ctx,
+        _ctx(home, command, sid),
         judge=judge,
         settings=GuardSettings(judge_timeout_s=5.0),
-        forked_judge=judge,
     )
 
 
@@ -149,9 +170,14 @@ MKDIR = "mkdir -p {packet}/units {packet}/logs"
 
 @pytest.mark.asyncio
 async def test_incident_shape_plain_allow_runs_on_listed_b1_evidence(home: Path) -> None:
-    """(1) The node2 refusal: listed B1 evidence + plain ALLOW now runs."""
+    """(1) The node2 refusal: listed B1 evidence verifies directly and plain ALLOW runs."""
     _child_of(home, CHILD, PARENT)
     packet = _packet(home, CHILD, MKDIR.format(packet=_pad(home, CHILD) / "qa" / "packet"))
+    basis, missing = _case(home, _incident(packet), PARENT).verify("ALLOW")
+    assert not missing
+    assert "t1-pytest8-launch-2.log created by subagent " + CHILD in basis
+
+    ev_mod._TREE_CACHE.clear()
     judge = _Judge("ALLOW")
     outcome = await _check(home, _incident(packet), PARENT, judge)
     assert outcome is not None
@@ -159,7 +185,7 @@ async def test_incident_shape_plain_allow_runs_on_listed_b1_evidence(home: Path)
     assert f"subagent {CHILD} call call-mk" in judge.prompts[0]
     assert not outcome.blocked, outcome.text
     allowed = " ".join(outcome.warnings)
-    assert "t1-pytest8-launch-2.log created by subagent " + CHILD in allowed
+    assert "Guardrail dangerous-delete: allowed" in allowed
 
 
 @pytest.mark.asyncio
@@ -175,13 +201,26 @@ async def test_incident_shape_judge_block_still_blocks(home: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_b2_only_evidence_still_needs_the_citation(home: Path) -> None:
-    """(3) Name + birth time is not resolver-pinned: plain ALLOW blocks, a citation runs."""
+    """(3) Name + birth time is not resolver-pinned: DeleteCase.verify needs the citation,
+    and check_tool_call routes the evidence to the reviewer (blocking on BLOCK or no judge)."""
     _child_of(home, CHILD, PARENT)
     # Names ``logs`` but never re-resolves to creating it: B2 only.
     packet = _packet(home, CHILD, "node gen.mjs logs")
-    outcome = await _check(home, _incident(packet), PARENT, _Judge("ALLOW"))
-    assert outcome is not None and outcome.blocked
-    assert "could not be verified" in outcome.text
+    case = _case(home, _incident(packet), PARENT)
+    basis, missing = case.verify("ALLOW")
+    assert not basis and missing
+    cited_basis, cited_missing = case.verify("ALLOW evidence=e1")
+    assert cited_basis and not cited_missing
+
+    ev_mod._TREE_CACHE.clear()
+    block_judge = _Judge("BLOCK: B2 evidence requires citation")
+    blocked = await _check(home, _incident(packet), PARENT, block_judge)
+    assert blocked is not None and blocked.blocked
+    assert f"e1: subagent {CHILD} call call-mk" in block_judge.prompts[0]
+
+    ev_mod._TREE_CACHE.clear()
+    no_judge = await _check(home, _incident(packet), PARENT, None)
+    assert no_judge is not None and no_judge.blocked
 
     ev_mod._TREE_CACHE.clear()
     judge = _Judge("ALLOW evidence=e1")
@@ -193,12 +232,22 @@ async def test_b2_only_evidence_still_needs_the_citation(home: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_no_evidence_plain_allow_blocks(home: Path) -> None:
-    """(4) Nothing listed: the pre-existing refusal, unchanged."""
+    """(4) Nothing listed: DeleteCase.verify rejects plain ALLOW; reviewer gets no evidence."""
     _child_of(home, CHILD, PARENT)
     packet = _packet(home, CHILD, None)
-    outcome = await _check(home, _incident(packet), PARENT, _Judge("ALLOW"))
+    basis, missing = _case(home, _incident(packet), PARENT).verify("ALLOW")
+    assert not basis and missing
+
+    ev_mod._TREE_CACHE.clear()
+    judge = _Judge("BLOCK: no creation evidence")
+    outcome = await _check(home, _incident(packet), PARENT, judge)
     assert outcome is not None and outcome.blocked
-    assert "could not be verified" in outcome.text
+    assert len(judge.prompts) == 1
+    assert "no history evidence" in judge.prompts[0]
+
+    ev_mod._TREE_CACHE.clear()
+    no_judge = await _check(home, _incident(packet), PARENT, None)
+    assert no_judge is not None and no_judge.blocked
 
 
 @pytest.mark.asyncio
@@ -216,14 +265,20 @@ async def test_all_verifiable_targets_stay_judge_free(home: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_pad_owned_outside_the_task_tree_has_no_evidence(home: Path) -> None:
-    """(6) A stranger's mkdir is not this tree's evidence: plain ALLOW blocks."""
+    """(6) A stranger's mkdir is not this tree's evidence: never listed or verified."""
     _child_of(home, CHILD, PARENT)
     packet = _packet(home, STRANGER, MKDIR.format(packet=_pad(home, STRANGER) / "qa" / "packet"))
-    judge = _Judge("ALLOW")
+    case = _case(home, _incident(packet), PARENT)
+    basis, missing = case.verify("ALLOW")
+    assert not basis and missing
+    assert f"subagent {STRANGER}" not in "\n".join(case.evidence.describe())
+
+    ev_mod._TREE_CACHE.clear()
+    judge = _Judge("BLOCK: stranger's scratchpad has no evidence")
     outcome = await _check(home, _incident(packet), PARENT, judge)
     assert outcome is not None and outcome.blocked
-    assert "could not be verified" in outcome.text
     assert f"subagent {STRANGER}" not in judge.prompts[0]
+    assert "no history evidence" in judge.prompts[0]
 
 
 @pytest.mark.asyncio
@@ -232,7 +287,14 @@ async def test_peer_session_with_the_same_shape_blocks(home: Path) -> None:
     _child_of(home, CHILD, PARENT)
     _child_of(home, SIBLING, PARENT)
     packet = _packet(home, CHILD, MKDIR.format(packet=_pad(home, CHILD) / "qa" / "packet"))
-    judge = _Judge("ALLOW")
+    case = _case(home, _incident(packet), SIBLING)
+    basis, missing = case.verify("ALLOW")
+    assert not basis and missing
+    assert f"subagent {CHILD}" not in "\n".join(case.evidence.describe())
+
+    ev_mod._TREE_CACHE.clear()
+    judge = _Judge("BLOCK: sibling peer's scratchpad has no evidence")
     outcome = await _check(home, _incident(packet), SIBLING, judge)
     assert outcome is not None and outcome.blocked
-    assert "could not be verified" in outcome.text
+    assert f"subagent {CHILD}" not in judge.prompts[0]
+    assert "no history evidence" in judge.prompts[0]

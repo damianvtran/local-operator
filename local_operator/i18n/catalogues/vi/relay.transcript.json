@@ -62,5 +62,6 @@
   "relay.transcript.todos.pending": "Đang chờ",
   "relay.transcript.todos.done": "Đã hoàn tất",
   "relay.transcript.todos.blocked": "Bị chặn",
-  "relay.transcript.todos.dropped": "Đã bỏ"
+  "relay.transcript.todos.dropped": "Đã bỏ",
+  "relay.transcript.notice.switch_model": "Đổi mô hình"
 }

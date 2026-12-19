@@ -260,7 +260,9 @@ def _account_status_from_data(
     ):
         return "expired", None
 
-    has_refresh = isinstance(data.get("refresh"), str) and bool(str(data.get("refresh")).strip())
+    has_refresh = data.get("has_refresh") is True or (
+        isinstance(data.get("refresh"), str) and bool(str(data.get("refresh")).strip())
+    )
     if not has_refresh:
         expires = data.get("expires")
         if (

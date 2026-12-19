@@ -556,8 +556,15 @@ def test_network_team_restore_rechecks_view_and_custody_after_staging(
     _set_owner_view(owner, network.network_id, head_id, allowed=True)
     assert TEAM_NOT_ATTACHED_FIELD in _catalog_row(link)
 
-    inbound = owner._link_for(head_id, network_id=network.network_id)
+    # The exact server-side mate of the client `link`: LinkCrypto derives one
+    # shared link_id for both ends and RelayServer.links is keyed by it. The
+    # owner can also hold its own live outbound link to the same head device,
+    # so `owner._link_for(...)` picks the first alive match by insertion order
+    # and may wrap the wrong PeerLink._write — the revocation would then never
+    # run on the request path and the product would rightly keep the notice.
+    inbound = owner.links.get(link.link_id)
     assert inbound is not None
+    assert inbound.device_id == head_id and inbound.network_id == network.network_id
     write = inbound._write
     observed = []
 

@@ -28,3 +28,12 @@ class InlineUiOptIn(TypedDict, total=False):
 def inline_ui_opt_in(enabled: bool | int) -> InlineUiOptIn:
     """Omit the key on legacy-compatible internal calls, without an untyped splat."""
     return {"inline_ui": True} if enabled else {}
+
+
+class InlineUiProviderLoginOptIn(TypedDict, total=False):
+    inline_ui_provider_login: bool
+
+
+def inline_ui_provider_login_opt_in(enabled: bool | int) -> InlineUiProviderLoginOptIn:
+    """Omit the provider reader declaration unless every viewer gate enabled it."""
+    return {"inline_ui_provider_login": True} if enabled else {}

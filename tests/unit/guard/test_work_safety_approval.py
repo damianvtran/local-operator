@@ -23,6 +23,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -43,7 +44,7 @@ from local_operator.guard import consent as C
 from local_operator.guard import ingest, install_key, surface
 from local_operator.guard import work_runtime as wr
 from local_operator.guard import work_safety_approval as wsa
-from local_operator.guard.v2_queue import FAMILY_TRACES, GuardV2Queue
+from local_operator.guard.v2_queue import FAMILY_TRACES, V2_TTL_DAYS, GuardV2Queue
 from local_operator.guard.work_scope import WorkScopeStore
 from local_operator.harness.types import AskOption, AskQuestion, ToolContext, ToolResult
 from local_operator.hub_org.eligibility import OrgRef
@@ -682,10 +683,25 @@ def test_unnumbered_pause_coalesces_and_censored_wait_marks_partial() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _sample_trace(work_safety: dict[str, Any] | None = None) -> dict[str, Any]:
+def _utc_today() -> str:
+    """Return current UTC day (YYYY-MM-DD) so sample traces stay inside ``V2_TTL_DAYS``."""
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+def _utc_min_day() -> str:
+    """Return the oldest UTC day still inside the v2 queue retention window."""
+    return (datetime.now(timezone.utc).date() - timedelta(days=V2_TTL_DAYS)).isoformat()
+
+
+def _sample_trace(
+    work_safety: dict[str, Any] | None = None, *, day: str | None = None
+) -> dict[str, Any]:
+    # WorkV2Uploader.flush_destination filters pending rows by
+    # ``min_day = utc_today - V2_TTL_DAYS`` (3 days), so default to UTC today
+    # instead of a hardcoded calendar date that rots after 3 days.
     tr: dict[str, Any] = {
         "trace_id": "aa" * 16,
-        "day": "2026-12-15",
+        "day": day if day is not None else _utc_today(),
         "workflow_class": "general",
         "outcome": "done",
         "spans": [
@@ -980,7 +996,7 @@ def test_sqlite_v4_to_v5_migration_and_offers_negotiation_never_sends_processor(
         assert host.active_optional_grant(TENANT) is None
         # Pending queued trace had work_safety_v1 stripped while base trace survived!
         rows = queue.pending_for_destination(
-            ACCOUNT, TENANT, install_id, FAMILY_TRACES, min_day="2026-12-01", limit=10
+            ACCOUNT, TENANT, install_id, FAMILY_TRACES, min_day=_utc_min_day(), limit=10
         )
         assert len(rows) == 1
         assert "work_safety_v1" not in rows[0].body
@@ -1070,7 +1086,7 @@ def test_upload_time_grant_gen_withdrawal_and_rotation_strips_work_safety(
                 account_id=ACCOUNT,
                 tenant_id=TENANT,
                 install_id=install_id,
-                min_day="2026-12-01",
+                min_day=_utc_min_day(),
                 ceiling=None,
                 enriched=False,
             )
@@ -1093,7 +1109,7 @@ def test_upload_time_grant_gen_withdrawal_and_rotation_strips_work_safety(
                 account_id=ACCOUNT,
                 tenant_id=TENANT,
                 install_id=install_id,
-                min_day="2026-12-01",
+                min_day=_utc_min_day(),
                 ceiling=None,
                 enriched=False,
             )
@@ -1110,7 +1126,7 @@ def test_upload_time_grant_gen_withdrawal_and_rotation_strips_work_safety(
                 account_id=ACCOUNT,
                 tenant_id=TENANT,
                 install_id=install_id,
-                min_day="2026-12-01",
+                min_day=_utc_min_day(),
                 ceiling=None,
                 enriched=False,
             )
@@ -1167,7 +1183,7 @@ async def test_execute_ask_blocking_hook_vs_queued_ask_and_detached_context(
                         is_error=False,
                         exit_code=0,
                     )
-                trace = wr.end_active_trace(day="2026-12-15")
+                trace = wr.end_active_trace(day=_utc_today())
                 assert trace is not None
                 ws = trace.get("work_safety_v1")
                 assert ws is not None
@@ -1993,7 +2009,7 @@ async def test_major3_major4_minor2_coalescing_deploy_regex_and_exception_censor
                         is_error=False,
                         exit_code=0,
                     )
-                trace = wr.end_active_trace(day="2026-12-15")
+                trace = wr.end_active_trace(day=_utc_today())
                 assert trace is not None
                 ws = trace["work_safety_v1"]
                 assert ws["approval"]["coverage"] == "partial"

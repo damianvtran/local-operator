@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "wire.voice_lock",
-  "history_sha256": "56ad2f8ed5a71ce37e10901916305265dbede56710c9ca7c2d25f5e15d9d4685",
+  "history_sha256": "60b0e1249931d41a4c2e3b3f2d12dcab968f8c77ffaebb5a5c3202ad1ac4eedc",
   "entries": [
     {
       "locale": "zh-CN",
@@ -29,6 +29,32 @@
       },
       "status": "passed",
       "note": "R1 audit passed (PR #5347 #7761568405, 36c4d2f95d): 26/26 keys, 你 register, full-width punctuation, maxCells<=29, NFC, check.py clean. Target zh-CN/wire.voice_lock.json sha256 a06cee83803cc68a73b26b3c1872b368056382eb9240ba25db3efa8bdd1b8168."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.voice_lock",
+      "source_sha256": "780dc0fbbea5f66f327f7460cd17c92d74c2e93f0e33452a19bd2169d2bfcb3a",
+      "target_sha256": "35c596e01d51e2d368f30979330b0512f9ac713d9bcdcfed7a940824c74513e0",
+      "translator": {
+        "agent": "coder (job bd03d12ca283)",
+        "model": "google-vertex/gemini-4-neon",
+        "fallback": "none",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": "copy-reviewer (independent read-only audit, job 0e760601a887)",
+        "session": "0e760601a887",
+        "model": "google-vertex/gemini-4-neon",
+        "fallback": "none",
+        "date": "2026-12-18",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0
+      },
+      "status": "passed",
+      "note": "R1 audit passed (copy-reviewer job 0e760601a887): 26/26 keys, 你 register, full-width punctuation, NFC, check.py --catalogues-only clean; 0 findings. Target zh-CN/wire.voice_lock.json sha256 35c596e01d51e2d368f30979330b0512f9ac713d9bcdcfed7a940824c74513e0."
     }
   ]
 }

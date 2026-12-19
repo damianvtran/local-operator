@@ -14,12 +14,13 @@ from httpx import ASGITransport, AsyncClient
 
 from local_operator.config import ConfigManager
 from local_operator.harness.types import Message
-from local_operator.resume import ORIGIN_NAME, write_session_title
+from local_operator.resume import ORIGIN_NAME, SessionRow, write_session_title
 from local_operator.server.features import DESKTOP_ONLY_FEATURES, feature_flags
 from local_operator.server.routes import capabilities, desktop_sessions
 from local_operator.server.utils.desktop_sessions import (
     DesktopSessionBridge,
     DesktopSessions,
+    _LocatedSession,
 )
 from local_operator.session import index_read_model, page_cache, replay_cache
 from local_operator.session import transcript_index as ti
@@ -550,6 +551,17 @@ async def test_peer_condensed_fallback_restores_raw_limit_100_and_through_id_hon
     # A same-id local copy is not authority for the peer's fork provenance.
     (directory / ORIGIN_NAME).write_text('{"origin":"fork","forked_at":1700000000.125}')
     _index_session(tmp_path, sid)
+    peer_row = SessionRow(
+        id=sid,
+        mtime=1_700_000_000.0,
+        name="peer chat",
+        live_state="idle",
+        locality="remote",
+        owner_device="peer-1",
+        owner_device_name="peer-1",
+        reachable=True,
+        unreachable_reason="",
+    )
 
     pool = DesktopSessions(tmp_path)
     async with pool.session(sid, read=True) as bridge:
@@ -571,7 +583,7 @@ async def test_peer_condensed_fallback_restores_raw_limit_100_and_through_id_hon
             captured_limits.append(int(kwargs["limit"]))
             return {"entries": [], "has_more": False, "cursor_missing": False}
 
-        monkeypatch.setattr(bridge, "remote_row", {"session_id": sid, "device_id": "peer-1"})
+        monkeypatch.setattr(bridge, "remote_row", peer_row)
         monkeypatch.setattr(bridge, "_remote_history", _fake_remote_history)
 
         peer_page = await bridge.history(condensed=True)
@@ -589,8 +601,19 @@ async def test_peer_condensed_fallback_restores_raw_limit_100_and_through_id_hon
             route_limits.append(int(kwargs["limit"]))
             return {"entries": [], "has_more": False, "cursor_missing": False}
 
-        monkeypatch.setattr(route_bridge, "remote_row", {"session_id": sid, "device_id": "peer-1"})
+        monkeypatch.setattr(route_bridge, "remote_row", peer_row)
         monkeypatch.setattr(route_bridge, "_remote_history", _fake_route_remote)
+        # Warm-path admission re-verifies remote placement via ``_locate`` and
+        # refuses with 409 PeerSessionOwnerChanged when a resident peer bridge
+        # disagrees with current placement (e.g. a same-id local copy on disk).
+        real_locate = host_pool._locate
+        monkeypatch.setattr(
+            host_pool,
+            "_locate",
+            lambda target_id: (
+                _LocatedSession("", None, peer_row) if target_id == sid else real_locate(target_id)
+            ),
+        )
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             resp = await client.get(f"/v1/desktop/sessions/{sid}/history?condensed=1", headers=AUTH)

@@ -15,7 +15,7 @@ Every time the operator asks you to review or improve their teams, **check the
 live public Hub**, even for installed teams and those with Subscribe off. This
 is not an instruction to subscribe, publish or install anything. A request to
 look for improvements is a comparison; apply only changes the operator asked
-for. Ordinary delegation still starts with the existing team and its owner.
+for. Ordinary delegation still starts with the existing team and its manager session.
 
 1. **Identify the local copy.** Use `team` `list` and `show`; check scope,
    canonical name, revision, roster, overrides and both briefs (page long fields).

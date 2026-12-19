@@ -318,5 +318,10 @@
     "role": "Screen-reader status for a read-only to-do",
     "tone": "Brief state, not an action.",
     "note": "This item is no longer planned. It counts as closed, not successfully completed."
+  },
+  "relay.transcript.notice.switch_model": {
+    "role": "Action button under a provider error notice",
+    "tone": "Short imperative button label.",
+    "note": "Opens the model picker sheet so the operator can switch to a working model after a provider or model failure. Keep it concise for a mobile button."
   }
 }

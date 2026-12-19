@@ -24,7 +24,6 @@ import pytest
 
 from local_operator.harness.wake import (
     COLD_BOOT_DELIVERY_MS,
-    LOAD_GRACE_MS,
     WAKE_COALESCE_WINDOW_MS,
     WakeSchedule,
     WakeScheduler,
@@ -181,7 +180,7 @@ async def test_a_recurring_trigger_opens_the_pull_forward_like_a_one_shot(
 
 @pytest.mark.asyncio
 async def test_a_recurring_trigger_without_the_supervisor_stamp_pulls_nothing() -> None:
-    """Negative control for Q1: an interactive resume keeps today's behaviour."""
+    """No future row is pulled; an overdue row still keeps its original cadence."""
     runtime = _Runtime(T + 12_000)
     try:
         missed = await runtime.boot(
@@ -190,10 +189,11 @@ async def test_a_recurring_trigger_without_the_supervisor_stamp_pulls_nothing() 
         )
         assert missed == []
         assert runtime.delivered == ["w1"]
-        # Load-time phase on an ordinary resume (pre-existing, unchanged): the
-        # re-armed due (load + LOAD_GRACE_MS) plus one period.
+        # The grace re-arm changes only when the overdue row fires, never its
+        # recurrence phase: w1 advances from its original due time exactly as
+        # it does in a supervisor-pull boot.
         assert {wid: r.next_due_at - T for wid, r in runtime.rows().items()} == {
-            "w1": 12_000 + LOAD_GRACE_MS + 30 * MIN,
+            "w1": 30 * MIN,
             "w2": 2 * MIN,
         }
     finally:

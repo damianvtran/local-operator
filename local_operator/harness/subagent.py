@@ -1386,6 +1386,9 @@ class ChildSurface:
     #: mutations in real time without parsing transcripts.
     on_tool_result: Callable[[str, dict[str, Any], list[Any], bool], None] | None = None
     tool_gate: ChildToolGate | None = None
+    #: Server-owned addressing restriction for a bounded worker. It is not a
+    #: model argument and is copied into the child's host ToolContext.
+    send_name_only: bool = False
     #: Host tool names explicitly exempted from BOTH :attr:`tool_gate` and the
     #: child loop's scoped ``LoopConfig.tool_gate`` (e.g. Critic v5's terminal
     #: ``submit_verdict`` tool, which must always be callable on the final answer
@@ -1410,6 +1413,10 @@ class ChildSurface:
     #: terminal host tool (such as Critic v5's ``submit_verdict``) can end the
     #: child turn cleanly without spending an extra follow-up model request.
     stop_when: Callable[[], bool] | None = None
+    #: Share the parent's provider cache lineage (sticky OAuth credential &
+    #: warm host affinity) when a non-pinned child stays on the parent's provider
+    #: (e.g. a ``ComputerUseWorker`` running the same provider's ``mid`` tier).
+    share_provider_lineage: bool = False
 
     @property
     def host_tool_names(self) -> frozenset[str]:
@@ -2619,6 +2626,10 @@ def run_subagent(
         # Before the runner can settle it: a delivery that raced this line
         # would inject the result the launcher is about to interpret itself.
         jobs_manager.mark_consumed(job_id)
+    if friction := getattr(parent_session, "_work_friction", None):
+        # Registration itself cuts outstanding content checks. Until the
+        # child is fully attached the family cannot prove complete coverage.
+        friction.family.generation += 1
     job = jobs_manager.get(job_id)
     launch_message_id = f"subagent-launch:{job_id}"
     if job is not None:
@@ -4259,6 +4270,21 @@ def _pinned_fallback_notice(
     return f"subagent '{label}'{role_clause} pinned {pair}{effort}{cause}."
 
 
+def _pinned_return_notice(label: str, role: str, requested: str, previous: str) -> str:
+    """The parent-stream line for a pinned child's route RETURNING to its pin.
+
+    The other half of :func:`_pinned_fallback_notice`, in the same vocabulary
+    and pair spelling. Without it the parent heard the descent and never the
+    recovery, so it could only infer from silence which model finished the
+    child's work.
+    """
+    role_clause = f" ({role})" if role else ""
+    pin = _display_model_name(requested).replace(" ", "\u00a0")
+    was = _display_model_name(previous).replace(" ", "\u00a0") if previous else ""
+    left = f" (was {was})" if was else ""
+    return f"subagent '{label}'{role_clause} back on pinned {pin}{left}."
+
+
 def _make_relay(
     job_id: str,
     label: str,
@@ -4497,6 +4523,7 @@ def _make_relay(
             # a reader of those surfaces needs to know.
             if job is not None:
                 effective = f"{event.provider}/{event.model_id}"
+                previous_label = str(getattr(job, "model_label", "") or "")
                 job.model_label = effective
                 if event.context_window > 0:
                     job.context_window = event.context_window
@@ -4565,6 +4592,21 @@ def _make_relay(
                         # Recovery edge: the requested model serves again, so
                         # the marker must not outlive it — a stale badge would
                         # claim a substitution that has ended.
+                        if bool(getattr(job, "model_fallback", False)):
+                            # Said once per episode, like the descent: the
+                            # parent must hear the return too, not infer it.
+                            await emit(
+                                NoticeEvent(
+                                    text=_pinned_return_notice(
+                                        label,
+                                        str(getattr(job, "agent_role", "") or ""),
+                                        requested,
+                                        previous_label,
+                                    ),
+                                    kind="info",
+                                    headline=f"'{label}' back on {requested}",
+                                )
+                            )
                         job.model_fallback = False
                         job.model_fallback_reason = ""
                         # Cleared with the flag, never left to be read as "this
@@ -5647,6 +5689,7 @@ async def _construct_child_session(
         web_search_settings=ConfigManager(config_dir()).get_config_value("web_search", None),
         web_fetch_settings=ConfigManager(config_dir()).get_config_value("web_fetch", None),
         shell_write_root=shell_write_root,
+        guard_system1=getattr(parent_session, "_guard_system1", None),
     )
     # ``restricted`` also carries a sticky MCP-activation denial inherited by
     # plain descendants; that is not a role allowlist and must not shrink their
@@ -6018,6 +6061,9 @@ async def _construct_child_session(
     setattr(system_blocks_provider, "stable_head_blocks", STABLE_HEAD_BLOCK_COUNT)
     # Asks the child Session to install ``live_tools`` (read in the provider).
     setattr(system_blocks_provider, "session_tool_membership", True)
+    # The goal comes from the verified live parent; these instructions are
+    # captured independently for the child and must also be covered locally.
+    setattr(system_blocks_provider, "standing_instructions", user_instructions)
     setattr(system_blocks_provider, "repo_guidance", repo_guidance)
     setattr(system_blocks_provider, "injected_guidance", injected_guidance)
     setattr(system_blocks_provider, "knowledge_hooks", parent_hooks)
@@ -6027,9 +6073,44 @@ async def _construct_child_session(
     fork_stream = getattr(parent_stream, "fork", None)
     # Transport pooling is shared infrastructure; routing, callbacks, effort,
     # usage attribution and cache identity belong to this conversation.
-    child_stream: Any = (
-        fork_stream(transcript.directory.name) if callable(fork_stream) else parent_stream
+    # Inherit-model children (no explicit launch pin, running parent's primary
+    # model) receive a snapshot copy of parent's sticky failover route state so
+    # spawned workers never cold-hit a dead primary or benched intermediate hop.
+    effective_child_model = model_spec if model_spec is not None else parent_session.model
+    same_provider = effective_child_model.provider == parent_session.model.provider
+    inherit_route = not pin_model and (
+        same_provider and effective_child_model.model_id == parent_session.model.model_id
     )
+    child_cache_lineage: str | None = None
+    if not pin_model and same_provider and surface is not None and surface.share_provider_lineage:
+        lineage = getattr(parent_stream, "_cache_lineage_id", None)
+        if isinstance(lineage, str) and lineage:
+            child_cache_lineage = lineage
+    child_primary_selector = f"{effective_child_model.provider}/{effective_child_model.model_id}"
+    child_stream: Any
+    if callable(fork_stream):
+        try:
+            fork_kwargs: dict[str, Any] = {
+                "inherit_route_state": inherit_route,
+                "primary_selector": child_primary_selector,
+            }
+            if child_cache_lineage is not None:
+                fork_kwargs["cache_lineage_id"] = child_cache_lineage
+            child_stream = fork_stream(
+                transcript.directory.name,
+                **fork_kwargs,
+            )
+        except TypeError:
+            try:
+                child_stream = fork_stream(
+                    transcript.directory.name,
+                    inherit_route_state=inherit_route,
+                    primary_selector=child_primary_selector,
+                )
+            except TypeError:
+                child_stream = fork_stream(transcript.directory.name)
+    else:
+        child_stream = parent_stream
     subagent_budget: Any | None = None
     uninstall_subagent_budget: Callable[[], None] | None = None
     parent_subagent_max = getattr(parent_session, "_subagent_max_requests", None)
@@ -6147,6 +6228,7 @@ async def _construct_child_session(
         # descendants): the same value the construction context above carried,
         # so the executor wraps every command the ``read``-tier schema admitted.
         shell_write_root=shell_write_root,
+        guard_system1=getattr(parent_session, "_guard_system1", None),
         request_approval=request_approval,
         inherited_bridge_taint=inherited_bridge_taint,
         include_tool_intent=effective_include_intent,
@@ -6487,6 +6569,8 @@ async def _construct_child_session(
     child._saver_agent_pin_value = agent_pin
     if surface is not None and surface.stop_when is not None:
         child._loop_stop_when = surface.stop_when
+    if surface is not None and surface.send_name_only:
+        child._loop_send_name_only = True
     if surface is not None and surface.tool_gate is not None:
         # Stashed alongside ``_loop_stop_when`` / ``_loop_ungated_tools`` so
         # ``Session`` can compose ``ChildSurface.tool_gate`` into pre-execution

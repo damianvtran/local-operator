@@ -2555,6 +2555,133 @@ class TestMigration:
         assert update_mod.install_migrate_command() == 0
         assert len(list(update_mod.generations_dir().iterdir())) == 1
 
+    def _migrating(
+        self,
+        home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        kind: "update_mod.InstallKind",
+        *,
+        uv: str | None,
+    ) -> Path:
+        """Run the real clone against a legacy tree standing in for ``sys.prefix``.
+
+        ``install_kind`` is a double with the real keyword-only signature; the
+        clone is the real one, aimed at a small ``_build_tree`` venv instead of
+        the test process's own (136 MB) interpreter tree.
+        """
+        legacy = home / "legacy-venv"
+        _build_tree(legacy, home / "legacy-bin", "0.51.9")
+        real_clone = update_mod.clone_into_generation
+
+        def kind_double(*, prefix: Any = None, executable: Any = None) -> Any:
+            return kind
+
+        monkeypatch.setattr(update_mod, "install_kind", kind_double)
+        monkeypatch.setattr(update_mod, "clone_into_generation", lambda: real_clone(legacy))
+        monkeypatch.setattr(update_mod.shutil, "which", lambda name, *a, **k: uv)
+        return legacy
+
+    @pytest.mark.parametrize(
+        ("kind", "installer"),
+        [("PIPX", "`pipx upgrade`"), ("PIP", "`pip install -U`")],
+    )
+    def test_migrating_pipx_or_pip_names_the_next_steps(
+        self,
+        home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        kind: str,
+        installer: str,
+    ) -> None:
+        """The old installer stops moving the ``lop`` on PATH, and the daemons still
+        sit on the old build: the success block says what to run, in order."""
+        self._migrating(home, monkeypatch, getattr(update_mod.InstallKind, kind), uv="/bin/uv")
+        assert update_mod.install_migrate_command() == 0
+        out = capsys.readouterr().out
+        assert f"{installer} no longer changes the `lop` on PATH" in out
+        assert "`lop update`" in out
+        assert out.index("`lop services restart`") < out.index("`lop refresh --all`")
+
+    def test_migrating_pipx_without_uv_refuses_before_copying(
+        self,
+        home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Every later generation is built by uv; a copy that ``lop update`` cannot
+        extend is worse than none, so the refusal precedes the 136 MB copy."""
+        self._migrating(home, monkeypatch, update_mod.InstallKind.PIPX, uv=None)
+        assert update_mod.install_migrate_command() == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "`uv` was not found" in captured.err
+        assert not update_mod.generations_dir().exists()
+        assert not update_mod.pointer_path().exists()
+
+    def test_migrating_a_uv_tool_prints_no_pipx_sentence(
+        self,
+        home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Negative control: the advice is about pipx and pip habits, so a uv tool
+        — and a uv tool without ``uv`` on PATH, which is not a refusal here —
+        gets the old three lines and nothing else."""
+        self._migrating(home, monkeypatch, update_mod.InstallKind.UV_TOOL, uv=None)
+        assert update_mod.install_migrate_command() == 0
+        out = capsys.readouterr().out
+        assert "pipx" not in out
+        assert "pip install" not in out
+        assert "lop services restart" not in out
+
+    def test_a_pipx_migrated_generation_may_repair_the_daemon_plists(
+        self, home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The refresh child asks ``_repair_refusal`` from inside the generation.
+
+        The clone of a pipx venv has no uv receipt, so it was classified ``pip`` and
+        refused because the plists still record the pipx prefix. The layout
+        names the installer now, so the same call answers ``None``.
+        """
+        from local_operator import launchd
+
+        pipx_home = home / "pipx-home"
+        legacy = pipx_home / "venvs" / "local-operator"
+        _build_tree(legacy, home / "legacy-bin", "0.51.9")
+        monkeypatch.setenv("PIPX_HOME", str(pipx_home))
+        generation = update_mod.clone_into_generation(legacy)
+        root = generation / "tools" / "local-operator"
+        plists = [Path("/Users/x/Library/LaunchAgents/com.local-operator.mobile.plist")]
+        monkeypatch.setattr(update_mod, "_installed_daemon_plists", lambda: plists)
+        monkeypatch.setattr(
+            launchd, "load", lambda _path: {"Program": f"{legacy}/bin/Local Operator"}
+        )
+        monkeypatch.setattr(update_mod, "_is_editable_direct_url", lambda: False)
+        monkeypatch.setattr(update_mod, "distribution", lambda _name: object())
+        monkeypatch.setattr(update_mod.sys, "prefix", str(root))
+        assert update_mod.install_kind() is update_mod.InstallKind.UV_TOOL
+        assert update_mod._repair_refusal() is None
+
+    def test_a_pip_venv_outside_the_layout_is_still_refused(
+        self, home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Negative control: only the layout earns the exemption. A hand-made venv
+        whose prefix differs from the plists' must not repoint them at itself."""
+        from local_operator import launchd
+
+        venv = home / "some-venv"
+        _build_tree(venv, home / "some-bin", "0.51.9")
+        plists = [Path("/Users/x/Library/LaunchAgents/com.local-operator.mobile.plist")]
+        monkeypatch.setattr(update_mod, "_installed_daemon_plists", lambda: plists)
+        monkeypatch.setattr(
+            launchd, "load", lambda _path: {"Program": "/opt/other-venv/bin/Local Operator"}
+        )
+        monkeypatch.setattr(update_mod, "_is_editable_direct_url", lambda: False)
+        monkeypatch.setattr(update_mod, "distribution", lambda _name: object())
+        monkeypatch.setattr(update_mod.sys, "prefix", str(venv))
+        assert update_mod.install_kind() is update_mod.InstallKind.PIP
+        assert "another installation" in (update_mod._repair_refusal() or "")
+
 
 # -- status ----------------------------------------------------------------------
 

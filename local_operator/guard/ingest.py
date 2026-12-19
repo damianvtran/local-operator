@@ -65,6 +65,7 @@ from typing import Any, Final, Protocol
 
 from . import activity as _act
 from . import decisions as _dec
+from . import friction as _friction
 from . import posture as _pst
 from . import work_safety_approval as _wsa
 from .consent import canonical_json
@@ -251,6 +252,7 @@ _TRACE_RECORD_OPTIONAL_KEYS: Final = (
             "stale_team_names",
             "stale_skill_names",
             "work_safety_v1",
+            "friction_v1",
         }
     )
     | _TRACE_USD_COST_FIELDS
@@ -274,6 +276,7 @@ _TRACE_ENRICHMENT_KEYS: Final = frozenset(
         "mcp_unhealthy_servers",
         "stale_team_names",
         "stale_skill_names",
+        "friction_v1",
     }
 )
 _TRACE_SPAN_REQUIRED_KEYS: Final = frozenset({"span_id", "kind", "offset_ms", "duration_ms"})
@@ -935,6 +938,8 @@ def _valid_trace_optional_field(key: str, value: Any) -> bool:
             _wsa.validate_work_safety_v1(value)
             and len(canonical_json(dict(value))) <= _TRACE_MAX_BYTES
         )
+    if key == "friction_v1":
+        return _friction.validate_friction_v1(value)
     return False
 
 
@@ -1107,6 +1112,10 @@ def sanitize_trace_enrichment(raw: Mapping[str, Any] | None) -> dict[str, Any]:
         if key == "work_safety_v1":
             if _valid_trace_optional_field(key, value):
                 clean[key] = copy.deepcopy(dict(value))
+            continue
+        if key == "friction_v1":
+            if _friction.validate_friction_v1(value):
+                clean[key] = dict(value)
             continue
     # Check the same raw-zero and microdollar rules as Go *before* rounding
     # erases evidence of a positive split. Never invent a smaller charge to fit.
@@ -1423,6 +1432,12 @@ def strip_work_safety(trace: Mapping[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in trace.items() if k != "work_safety_v1"}
 
 
+def strip_friction(trace: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of ``trace`` with ``friction_v1`` removed."""
+
+    return {k: v for k, v in trace.items() if k != "friction_v1"}
+
+
 def legacy_trace(trace: Mapping[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in trace.items() if k not in _TRACE_ENRICHMENT_KEYS}
 
@@ -1467,9 +1482,9 @@ def build_trace_payload(
         if observability_enrichment is True:
             trace = _enriched_trace(trace)
             projected_differently |= trace != legacy
-        # Distinct batch_id whenever work_safety_v1 is carried so a retry after
-        # stripping stale/withdrawn work_safety_v1 never collides with 409 guard_replay.
-        projected_differently |= "work_safety_v1" in trace
+        # Distinct batch_id whenever work_safety_v1 or friction_v1 is carried so
+        # retries after stripping an optional block never collide with 409 guard_replay.
+        projected_differently |= "work_safety_v1" in trace or "friction_v1" in trace
         entry: dict[str, Any] = {
             "trace_id": trace["trace_id"],
             "day": trace["day"],
@@ -1490,6 +1505,8 @@ def build_trace_payload(
                     entry[opt_key] = list(val)
                 elif opt_key == "work_safety_v1":
                     entry[opt_key] = copy.deepcopy(dict(val))
+                elif opt_key == "friction_v1":
+                    entry[opt_key] = dict(val)
                 else:
                     entry[opt_key] = val
         clean.append(entry)
@@ -1590,6 +1607,7 @@ def build_report_action_payload(
     nonce: str | None = None,
     detection_category: str | None = None,
     rule_source: str | None = None,
+    friction_kind: str | None = None,
     harness: str | None = None,
     client_version: str | None = None,
     team_label: str | None = None,
@@ -1604,6 +1622,15 @@ def build_report_action_payload(
 
     if kind not in REPORT_KINDS:
         raise ValueError("unknown guard report kind")
+    if kind == "unnecessary_blocking":
+        if friction_kind is None or friction_kind not in _friction.FRICTION_KIND_SET:
+            raise ValueError("unnecessary_blocking guard report requires a valid friction_kind")
+        if detection_category is not None or rule_source is not None:
+            raise ValueError(
+                "detection_category and rule_source are not allowed for unnecessary_blocking"
+            )
+    elif friction_kind is not None:
+        raise ValueError("friction_kind is only allowed for unnecessary_blocking guard reports")
     payload: dict[str, Any] = {
         "schema": REPORT_ACTION_SCHEMA,
         "tenant": tenant,
@@ -1617,6 +1644,8 @@ def build_report_action_payload(
     epoch = _validate_epoch(namespace_epoch)
     if epoch is not None:
         payload["namespace_epoch"] = epoch
+    if friction_kind is not None:
+        payload["friction_kind"] = friction_kind
     if detection_category is not None:
         if detection_category not in REPORT_DETECTION_CATEGORIES:
             raise ValueError("unknown guard report detection_category")

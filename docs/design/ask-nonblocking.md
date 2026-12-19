@@ -568,7 +568,8 @@ interaction state: no wire change, §4 is untouched by this section.**
   Enter on a focused row, or the explicit `/asks` / header action), **or ONCE by the
   open-by-default policy** when a conversation is opened with asks already pending (the shared
   six-clause contract `tui/ask_open_policy.py` states — landed with the TUI/relay change
-  (#2067, released in v0.68.9); the desktop drawer's open-by-default arrives with UI #897
+  (#2067, released in v0.68.9); **the relay page no longer does this: it never opens the sheet
+  by itself since the ask revamp (PR 3a, ruling 2026-12-17 "show a banner and a count")**; the desktop drawer's open-by-default arrives with UI #897
   and the app sheet with its own PR). **Never automatic on ask arrival** — §5.1's
   no-arrival-mount, no-focus-steal rule
   is unchanged for an ask that lands while the conversation is already on screen. Left by Esc,
@@ -1486,7 +1487,7 @@ flip it defines are exactly what the paragraphs below say does not move.
   `withdraw(answered_in_chat)`). No surface offers one: D10 (#2481, and #1116 on desktop) made a
   lapsed ask read-only on every surface, and this amendment keeps that (decision D17).
 * **Old and new runtimes.** The open-policy dropped-row checks (TUI `ask_open_policy`, phone
-  `ask-open-policy.ts`, desktop) still compare the tally with the answerable rows NAMED, lapsed rows
+  `ask-open-policy.ts`, desktop; the phone one was deleted when the relay page stopped auto-opening, ask revamp PR 3a) still compare the tally with the answerable rows NAMED, lapsed rows
   included. That stays correct against both runtimes, because rows are open-first and only the tail is
   dropped. A lapsed-only frame now carries tally 0 and reads SETTLED.
 * **Removed.** `store.pending_asks` had no production caller. Its invariant ("a timeout notice is

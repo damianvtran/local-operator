@@ -821,7 +821,7 @@ class ViewerSessionProtocol(SessionProtocol, Protocol):
     paint path.
 
     It is deliberately not used for dispatch, and the reason is measured rather
-    than stylistic. This protocol carries 165 public members and a POSITIVE
+    than stylistic. This protocol carries 166 public members and a POSITIVE
     ``isinstance`` walks every one of them; measured on an arm64 host, CPython
     3.12.13, min-of-seven over 2,000 iterations:
 
@@ -930,7 +930,10 @@ class ViewerSessionProtocol(SessionProtocol, Protocol):
     implement — ``child_input``, ``child_set_model``, ``child_recall``,
     ``child_pause``, ``child_status`` — plus the facade-only
     ``admit_child_input`` the desktop child-reader route admits a wire body
-    through), so
+    through, 166 once ``inline_ui_provider_login_capable`` joined the viewer
+    contract so the desktop bridge checks the authenticated owner's negotiated
+    provider-login capability through a declared member rather than an
+    undeclared duck-probe), so
     recompute it
     rather
     than adjusting it by the size of your own change.
@@ -1181,6 +1184,11 @@ class ViewerSessionProtocol(SessionProtocol, Protocol):
     @property
     def can_detach_runtime(self) -> bool:
         """Whether leaving this session would leave a runtime running."""
+        ...
+
+    @property
+    def inline_ui_provider_login_capable(self) -> bool:
+        """Whether the attached client negotiated base and provider-login inline UI."""
         ...
 
     # --- the runtime on the other end -------------------------------------

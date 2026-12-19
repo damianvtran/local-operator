@@ -206,6 +206,18 @@ class OwnerAuditThread(_HubShape):
     has_more: bool = False
 
 
+class OwnerAuditMessageLookup(_HubShape):
+    """``GET .../owner-audit/conversations/{id}/messages/{message_id}``: O(1) lookup.
+
+    When the target is a root/standalone message, ``root`` and ``message`` are
+    both that root view; when it is a reply, ``root`` is the thread root view
+    and ``message`` is the reply view.
+    """
+
+    root: OwnerAuditMessage
+    message: OwnerAuditMessage
+
+
 def owner_audit_projection(model: type[_HubShape], payload: Any) -> dict[str, Any]:
     """Validate ``payload`` as ``model``; return exactly the fields the hub sent.
 
@@ -223,6 +235,7 @@ __all__ = [
     "OwnerAuditConversationPage",
     "OwnerAuditMember",
     "OwnerAuditMessage",
+    "OwnerAuditMessageLookup",
     "OwnerAuditMessagePage",
     "OwnerAuditSender",
     "OwnerAuditThread",

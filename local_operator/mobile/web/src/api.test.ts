@@ -74,4 +74,117 @@ describe("transcribeAudio language hint", () => {
 		expect(body.get("client")).toBe("web");
 		expect(body.get("session_id")).toBeNull();
 	});
+
+	it("parses speaker_isolation strictly and treats malformed non-null isolation as degraded", async () => {
+		const cases = [
+			{
+				payload: {
+					text: "degraded speech",
+					provider: "elevenlabs",
+					model: null,
+					path: "provider_stt_elevenlabs",
+					speaker_isolation: {
+						applied: false,
+						mode: "voiceprint",
+						outcome: "degraded_passthrough",
+						degraded: true,
+						degraded_reason: "VERIFIER_UNAVAILABLE",
+					},
+				},
+				expected: {
+					applied: false,
+					mode: "voiceprint",
+					outcome: "degraded_passthrough",
+					degraded: true,
+					degraded_reason: "verifier_unavailable",
+				},
+			},
+			{
+				payload: {
+					text: "verified speech",
+					provider: "radient",
+					model: "scribe_v3",
+					path: "provider_stt_radient",
+					speaker_isolation: {
+						applied: true,
+						mode: "voiceprint",
+						outcome: "matched",
+						degraded: false,
+						degraded_reason: "verifier_unavailable",
+					},
+				},
+				expected: {
+					applied: true,
+					mode: "voiceprint",
+					outcome: "matched",
+					degraded: false,
+				},
+			},
+			{
+				payload: {
+					text: "bad reason",
+					provider: "radient",
+					model: null,
+					path: "provider_stt_radient",
+					speaker_isolation: {
+						applied: false,
+						mode: "voiceprint",
+						outcome: "degraded_passthrough",
+						degraded: true,
+						degraded_reason: "bad reason with spaces!",
+					},
+				},
+				expected: {
+					applied: false,
+					mode: "voiceprint",
+					outcome: "degraded_passthrough",
+					degraded: true,
+				},
+			},
+			{
+				payload: {
+					text: "malformed scalar",
+					provider: "radient",
+					model: null,
+					path: "provider_stt_radient",
+					speaker_isolation: "not-an-object",
+				},
+				expected: {
+					degraded: true,
+					outcome: "degraded_passthrough",
+				},
+			},
+			{
+				payload: {
+					text: "coerced degraded",
+					provider: "radient",
+					model: null,
+					path: "provider_stt_radient",
+					speaker_isolation: {
+						degraded: "yes",
+						outcome: "matched",
+					},
+				},
+				expected: {
+					degraded: true,
+					outcome: "matched",
+				},
+			},
+		];
+
+		for (const { payload, expected } of cases) {
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(
+					async () =>
+						new Response(JSON.stringify(payload), {
+							status: 200,
+							headers: { "content-type": "application/json" },
+						}),
+				),
+			);
+			const result = await transcribeAudio(new Blob(["RIFF"], { type: "audio/webm" }));
+			expect(result.speaker_isolation).toEqual(expected);
+		}
+	});
 });

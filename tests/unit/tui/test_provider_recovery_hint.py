@@ -47,6 +47,7 @@ from local_operator.tui.widgets.transcript import NoticeBlock
 
 RENDERED_QUOTA = "out of credits (HTTP 402): insufficient credits"
 RENDERED_AUTH = "authentication failed (HTTP 401): bad key"
+SWITCH_HINT = "Switch models with /model."
 
 
 @pytest.fixture(autouse=True)
@@ -101,7 +102,12 @@ async def test_the_awaited_arm_gains_the_usage_limit_remedy(
     out = await app._with_recovery_hint_async(RENDERED_QUOTA)
 
     assert out.startswith(RENDERED_QUOTA)
-    assert "Check your inbox" in out and "$5 in free credits" in out
+    assert (
+        f"\n{SWITCH_HINT} You haven't verified" in out
+        and "Check your inbox" in out
+        and "$5 in free credits" in out
+    )
+    assert len(out.splitlines()) <= 3
     assert "/login" not in out, "the quota remedy must not borrow the auth remedy"
     assert calls == ["tok-1"]
 
@@ -183,7 +189,7 @@ async def test_the_sync_arm_is_cache_only_and_never_blocks(
     producers = _observed_sync_path(monkeypatch)
 
     cold = _sync_call_without_sleep(monkeypatch, lambda: app._with_recovery_hint(RENDERED_QUOTA))
-    assert cold == RENDERED_QUOTA
+    assert cold == f"{RENDERED_QUOTA}\n{SWITCH_HINT}"
     assert producers == ["cached"], (
         "the sync arm must render from the cache-only producer, exactly once — "
         f"reached {producers}"
@@ -193,7 +199,12 @@ async def test_the_sync_arm_is_cache_only_and_never_blocks(
     await app._with_recovery_hint_async(RENDERED_QUOTA)  # warms the shared cache
 
     warm = _sync_call_without_sleep(monkeypatch, lambda: app._with_recovery_hint(RENDERED_QUOTA))
-    assert "Check your inbox" in warm and "$5 in free credits" in warm
+    assert (
+        f"\n{SWITCH_HINT} You haven't verified" in warm
+        and "Check your inbox" in warm
+        and "$5 in free credits" in warm
+    )
+    assert len(warm.splitlines()) <= 3
     assert calls == ["tok-1"], "the warm render must come from the cache"
 
 
@@ -233,7 +244,7 @@ def test_a_deliberately_slow_probe_does_not_delay_the_sync_arm(
 
     out = _sync_call_without_sleep(monkeypatch, lambda: app._with_recovery_hint(RENDERED_QUOTA))
 
-    assert out == RENDERED_QUOTA
+    assert out == f"{RENDERED_QUOTA}\n{SWITCH_HINT}"
     assert producers == ["cached"], f"the sync arm reached {producers}, not the cache"
     assert calls == [], "neither probe twin may run on the sync path"
 
@@ -246,7 +257,8 @@ def test_the_sync_arm_answers_the_no_credential_case_without_a_probe(
 
     out = app._with_recovery_hint(RENDERED_QUOTA)
 
-    assert out == f"{RENDERED_QUOTA}\n{rr._neutral_text()}"
+    assert out == f"{RENDERED_QUOTA}\n{SWITCH_HINT} {rr._neutral_text()}"
+    assert len(out.splitlines()) <= 3
     assert calls == []
 
 
@@ -254,7 +266,7 @@ def test_the_sync_arm_answers_the_no_credential_case_without_a_probe(
 async def test_a_radient_auth_error_keeps_its_login_hint_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The disjointness the display sites depend on: one kind, one remedy."""
+    """The disjointness the display sites depend on: auth hint + switch hint, no quota probe."""
     calls: list[str] = []
     app = _app(monkeypatch, tmp_path, arm_probe=True, calls=calls)
 
@@ -262,6 +274,8 @@ async def test_a_radient_auth_error_keeps_its_login_hint_only(
     awaited = await app._with_recovery_hint_async(RENDERED_AUTH)
 
     assert "/login radient" in out and "/login radient" in awaited
+    assert out.endswith(f"\n{SWITCH_HINT}") and awaited.endswith(f"\n{SWITCH_HINT}")
+    assert len(out.splitlines()) == 3 and len(awaited.splitlines()) == 3
     assert "Check your inbox" not in out and "Check your inbox" not in awaited
     assert calls == [], "an auth error must not spend a Radient usage probe"
 
@@ -274,8 +288,9 @@ async def test_another_providers_quota_error_is_untouched(
     app = _app(monkeypatch, tmp_path, arm_probe=True, calls=calls)
     app._session = MagicMock(model_label="openai/gpt-5")
 
-    assert app._with_recovery_hint(RENDERED_QUOTA) == RENDERED_QUOTA
-    assert await app._with_recovery_hint_async(RENDERED_QUOTA) == RENDERED_QUOTA
+    expected = f"{RENDERED_QUOTA}\n{SWITCH_HINT}"
+    assert app._with_recovery_hint(RENDERED_QUOTA) == expected
+    assert await app._with_recovery_hint_async(RENDERED_QUOTA) == expected
     assert calls == []
 
 
@@ -326,3 +341,193 @@ async def test_the_scheduler_kicks_only_when_a_probe_could_decide(
     app._session = MagicMock(model_label="openai/gpt-5")
     app._schedule_recovery_notice(notice, RENDERED_QUOTA)
     assert len(tasks) == 1
+
+
+# ---------------------------------------------------------------------------
+# Slice B: Switch Model CTA composition, inclusion/exclusion, and accent
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "error_text",
+    [
+        "rate limit or quota exceeded (HTTP 429): too many requests",
+        "out of credits (HTTP 402): balance is zero",
+        "provider timeout: upstream did not respond",
+        "transient provider error (HTTP 503): overloaded",
+        "provider error (HTTP 502): bad gateway",
+        "Failover exhausted for 'anthropic/claude-opus-4-6' after trying 2 target(s)",
+        "No API key configured for provider 'anthropic'.",
+        "failed on anthropic/claude-opus-4-6: rate limit or quota exceeded (HTTP 429): try later",
+    ],
+)
+def test_switch_hint_appended_to_switchable_provider_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_text: str
+) -> None:
+    app = _app(monkeypatch, tmp_path, arm_probe=False, calls=[])
+    app._session = MagicMock(model_label="anthropic/claude-opus-4-6")
+
+    out = app._with_recovery_hint(error_text)
+    assert out == f"{error_text}\n{SWITCH_HINT}"
+    assert len(out.splitlines()) == 2
+    assert ".." not in out
+    assert app._has_provider_switch_hint(out) is True
+    # Idempotency: calling twice never duplicates the switch hint.
+    assert app._with_recovery_hint(out) == out
+
+
+@pytest.mark.parametrize(
+    "error_text,kwargs",
+    [
+        ("aborted", {"aborted": True}),
+        ("rate limit or quota exceeded (HTTP 429): cancelled", {"aborted": True}),
+        ("runtime retired during turn", {"cut_off": True}),
+        ("invalid request (HTTP 400): bad schema", {}),
+        ("MCP server 'linear' authentication failed: 401 unauthorized", {}),
+        ("context length exceeded: prompt too long (200000 tokens)", {}),
+        ("content filter triggered by safety policy", {}),
+        ("provider error: unknown internal exception", {}),
+        ("unexpected local tool failure", {}),
+    ],
+)
+def test_switch_hint_excluded_for_non_switchable_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error_text: str,
+    kwargs: dict[str, object],
+) -> None:
+    app = _app(monkeypatch, tmp_path, arm_probe=False, calls=[])
+    app._session = MagicMock(model_label="anthropic/claude-opus-4-6")
+
+    out = app._with_recovery_hint(error_text, **kwargs)  # type: ignore[arg-type]
+    assert SWITCH_HINT not in out
+    assert app._has_provider_switch_hint(out) is False
+
+
+def test_switch_hint_uses_structured_provider_failure_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.harness.types import ProviderFailure
+
+    app = _app(monkeypatch, tmp_path, arm_probe=False, calls=[])
+    app._session = MagicMock(model_label="anthropic/claude-opus-4-6")
+
+    switchable = ProviderFailure(
+        provider="anthropic",
+        model_id="claude-opus-4-6",
+        kind="unknown",
+        failover_state="none_configured",
+    )
+    out = app._with_recovery_hint("custom upstream refusal", provider_failure=switchable)
+    assert out == f"custom upstream refusal\n{SWITCH_HINT}"
+
+    non_switchable = ProviderFailure(
+        provider="anthropic",
+        model_id="claude-opus-4-6",
+        kind="request",
+        failover_state="none_configured",
+    )
+    out_req = app._with_recovery_hint("custom upstream refusal", provider_failure=non_switchable)
+    assert out_req == "custom upstream refusal"
+
+
+@pytest.mark.asyncio
+async def test_cold_radient_402_folds_delayed_guidance_onto_switch_hint_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cold sync render adds line 2 switch hint; delayed probe folds onto line 2 (<= 3 lines)."""
+    from local_operator.tui.widgets.transcript import NoticeBlock
+
+    calls: list[str] = []
+    app = _app(monkeypatch, tmp_path, arm_probe=True, calls=calls)
+    tasks: list[object] = []
+    app.run_worker = lambda coro, **_kw: tasks.append(coro)  # type: ignore[method-assign]
+
+    rendered = app._with_recovery_hint(RENDERED_QUOTA)
+    assert rendered == f"{RENDERED_QUOTA}\n{SWITCH_HINT}"
+    notice = NoticeBlock(rendered, "error", accent="/model")
+    app._schedule_recovery_notice(notice, RENDERED_QUOTA)
+    assert len(tasks) == 1
+    await tasks[0]  # type: ignore[misc]
+    final_text = notice.text()
+    assert final_text.startswith(f"{RENDERED_QUOTA}\n{SWITCH_HINT} ")
+    assert "Check your inbox" in final_text
+    assert len(final_text.splitlines()) <= 3
+    assert ".." not in final_text
+    assert notice._accent == "/model"
+
+
+@pytest.mark.asyncio
+async def test_cold_radient_402_restate_never_injects_switch_hint_when_excluded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1 Major #4: cold-cache Radient 402 restate must preserve exclusions
+    (``switch_model_suggested=False``, ``cut_off=True``, ``aborted=True``) and
+    keep ``accent=""`` with zero ``/model`` injection.
+    """
+    calls: list[str] = []
+    app = _app(monkeypatch, tmp_path, arm_probe=True, calls=calls)
+    tasks: list[object] = []
+    app.run_worker = lambda coro, **_kw: tasks.append(coro)  # type: ignore[method-assign]
+
+    # 1. Explicit switch_model_suggested=False via provider_failure metadata.
+    excluded_pf = {
+        "provider": "radient",
+        "model_id": "auto",
+        "kind": "billing",
+        "switch_model_suggested": False,
+    }
+    rendered = app._with_recovery_hint(RENDERED_QUOTA, provider_failure=excluded_pf)
+    assert SWITCH_HINT not in rendered
+    notice = NoticeBlock(rendered, "error", accent="")
+    app._schedule_recovery_notice(
+        notice,
+        RENDERED_QUOTA,
+        allow_switch_hint=False,
+        provider_failure=excluded_pf,
+    )
+    assert len(tasks) == 1
+    await tasks[0]  # type: ignore[misc]
+    assert SWITCH_HINT not in notice.text()
+    assert "Check your inbox" in notice.text()
+    assert notice._accent == ""
+
+    # Even a direct call to _finish_recovery_notice without allow_switch_hint
+    # must not re-classify bare text into injecting Switch models with /model.
+    rr.reset_recovery_cache()
+    notice_direct = NoticeBlock(rendered, "error", accent="")
+    await app._finish_recovery_notice(notice_direct, rendered)
+    assert SWITCH_HINT not in notice_direct.text()
+    assert "Check your inbox" in notice_direct.text()
+    assert notice_direct._accent == ""
+
+    # 2. cut_off=True and aborted=True: _schedule_recovery_notice skips probing
+    #    completely, and direct _finish_recovery_notice also keeps exclusions.
+    rr.reset_recovery_cache()
+    tasks.clear()
+    cut_rendered = app._with_recovery_hint(RENDERED_QUOTA, cut_off=True)
+    assert SWITCH_HINT not in cut_rendered
+    cut_notice = NoticeBlock(cut_rendered, "error", accent="")
+    app._schedule_recovery_notice(cut_notice, RENDERED_QUOTA, cut_off=True)
+    app._schedule_recovery_notice(cut_notice, RENDERED_QUOTA, aborted=True)
+    assert len(tasks) == 0
+    await app._finish_recovery_notice(cut_notice, cut_rendered)
+    assert SWITCH_HINT not in cut_notice.text()
+    assert cut_notice._accent == ""
+
+
+def test_notice_block_receives_slash_model_accent_for_switch_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify real NoticeBlock renders with accent='/model' when hint is present."""
+    from local_operator.tui.widgets.transcript import NoticeBlock
+
+    app = _app(monkeypatch, tmp_path, arm_probe=False, calls=[])
+    app._session = MagicMock(model_label="anthropic/claude-opus-4-6")
+
+    rendered = app._with_recovery_hint("rate limit or quota exceeded (HTTP 429): busy")
+    accent = "/model" if app._has_provider_switch_hint(rendered) else ""
+    assert accent == "/model"
+    block = NoticeBlock(rendered, "error", accent=accent)
+    assert block._accent == "/model"
+    assert "/model" in block.text()

@@ -118,11 +118,13 @@ class TurnEnded(SessionEvent):
         cut_off_cause: str = "",
         notify: bool = True,
         quiet_accepted: bool = False,
+        provider_failure: Any = None,
     ) -> None:
         super().__init__()
         self.quiet_accepted = quiet_accepted
         self.aborted = aborted
         self.error = error
+        self.provider_failure = provider_failure
         #: True when the session CLASSIFIED this end as an involuntary cut-off
         #: (``AgentEndEvent.cut_off_cause``). A distinct fact from ``aborted``,
         #: and the only one that can tell a runtime death apart from the user's
@@ -868,18 +870,35 @@ class EventController:
         """
         from local_operator.harness.types import AgentStartEvent
         from local_operator.session.attached import deserialize_event
+        from local_operator.session.runtime.inline_ui_egress import (
+            filter_provider_carrier,
+            strip_null_inline_ui_rows,
+        )
 
         if not getattr(state, "streaming", False):
             return
         self._restoring_projection = True
         try:
             self._on_event(AgentStartEvent(generation=state.generation))
-            local_overlay = getattr(state, "_live_inline_ui", None)
+            raw_overlay = getattr(state, "_live_inline_ui", None)
+            # Defense in depth: the TUI surface never negotiates provider-login
+            # cards; strip them and omit empty envelopes even for synthetic states.
+            local_overlay: dict[str, Any] | None = None
+            if raw_overlay:
+                filtered = filter_provider_carrier({"inline_ui": raw_overlay}, capable=False)
+                local_overlay = strip_null_inline_ui_rows(filtered.get("inline_ui"))
             for data in state.live_events:
                 # The local store, unlike a socket seed, holds the overlay
                 # privately so an ordinary state dump stays a legacy shape.
                 if local_overlay and data.get("type") == "message_update":
                     data = {**data, "inline_ui": local_overlay}
+                elif "inline_ui" in data:
+                    filtered_event = filter_provider_carrier(data, capable=False)
+                    cleaned_overlay = strip_null_inline_ui_rows(filtered_event.get("inline_ui"))
+                    if cleaned_overlay is None:
+                        data = {k: v for k, v in filtered_event.items() if k != "inline_ui"}
+                    else:
+                        data = {**filtered_event, "inline_ui": cleaned_overlay}
                 event = deserialize_event(data)
                 identity = str(getattr(getattr(event, "message", None), "id", "") or "")
                 if identity and identity in rendered_ids:
@@ -1104,6 +1123,7 @@ class EventController:
                 # `_finalize_turn` gates the completion/error toasts on it.
                 notify=bool(getattr(event, "notify", True)),
                 quiet_accepted=bool(getattr(event, "quiet_accepted", False)),
+                provider_failure=getattr(event, "provider_failure", None),
             )
         )
 

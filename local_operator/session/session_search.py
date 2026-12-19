@@ -358,6 +358,7 @@ def search_store(
     limit: int | None = None,
     strict: bool = False,
     include_archived: bool = False,
+    skipped: list[str] | None = None,
 ) -> list[SessionMatch]:
     """One-shot store search: scan the rows, build the index, answer ``query``.
 
@@ -400,6 +401,12 @@ def search_store(
     version-gated and bounded to the ids it is given. ``include_archived=True``
     is for a surface that has already revealed them (the picker's toggle) and
     leaves the same body search available over that population.
+
+    ``skipped`` forwards to :func:`~local_operator.resume.recent_session_rows`:
+    given a list, a session whose own per-row reads raise is left out of the
+    search and its id appended there for the caller to NAME (the ``sessions``
+    tool's ``list query=``), instead of one bad row failing the whole search.
+    Omitted, every existing caller keeps its contract unchanged.
     """
     from local_operator.resume import SearchScan
     from local_operator.session.deep_search import (
@@ -420,6 +427,7 @@ def search_store(
                 include_archived=include_archived,
                 include_opened_by=False,  # search never projects workstream opener metadata
                 scan=scan,
+                skipped=skipped,
             )
         if not query.strip():
             return search_rows(rows, query, limit=limit)

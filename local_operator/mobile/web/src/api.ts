@@ -649,15 +649,60 @@ function recordingFilename(blob: Blob): string {
     so a report ("transcription failed") can be found in `mobile.log` and the
     request log's `reason` stops being blank. The daemon drops anything that is
     not its own session-id shape, so a value from an unexpected route is safe. */
-export function transcribeAudio(
-	blob: Blob,
-	options: { signal?: AbortSignal; sessionId?: string } = {},
-): Promise<{
+export type SpeakerIsolationOutcome = {
+	applied?: boolean;
+	mode?: string;
+	degraded?: boolean;
+	outcome?: string;
+	degraded_reason?: string;
+};
+
+export type TranscribeAudioResult = {
 	text: string;
 	provider: string;
 	model: string | null;
 	path: string;
-}> {
+	speaker_isolation?: SpeakerIsolationOutcome;
+};
+
+const DEGRADED_REASON_RE = /^[a-z0-9_]{1,64}$/i;
+
+function parseSpeakerIsolation(raw: unknown): SpeakerIsolationOutcome | undefined {
+	if (raw === undefined || raw === null) return undefined;
+	if (typeof raw !== "object" || Array.isArray(raw)) {
+		// Fail safe for auto-submit: malformed non-null isolation metadata is
+		// treated as degraded so the composer forces user review before sending.
+		return { degraded: true, outcome: "degraded_passthrough" };
+	}
+	const obj = raw as Record<string, unknown>;
+	const applied = typeof obj.applied === "boolean" ? obj.applied : undefined;
+	const mode = typeof obj.mode === "string" && obj.mode.trim() ? obj.mode.trim() : undefined;
+	const outcome =
+		typeof obj.outcome === "string" && obj.outcome.trim() ? obj.outcome.trim() : undefined;
+	const degraded =
+		typeof obj.degraded === "boolean"
+			? obj.degraded
+			: obj.degraded !== undefined
+				? true
+				: undefined;
+	const rawReason = obj.degraded_reason;
+	const degraded_reason =
+		degraded === true && typeof rawReason === "string" && DEGRADED_REASON_RE.test(rawReason)
+			? rawReason.toLowerCase()
+			: undefined;
+	const parsed: SpeakerIsolationOutcome = {};
+	if (applied !== undefined) parsed.applied = applied;
+	if (mode !== undefined) parsed.mode = mode;
+	if (degraded !== undefined) parsed.degraded = degraded;
+	if (outcome !== undefined) parsed.outcome = outcome;
+	if (degraded_reason !== undefined) parsed.degraded_reason = degraded_reason;
+	return parsed;
+}
+
+export function transcribeAudio(
+	blob: Blob,
+	options: { signal?: AbortSignal; sessionId?: string } = {},
+): Promise<TranscribeAudioResult> {
 	const form = new FormData();
 	form.append("audio", blob, recordingFilename(blob));
 	form.append("client", "web");
@@ -685,13 +730,188 @@ export function transcribeAudio(
 			}
 			throw new HttpError(res.status, detail, code);
 		}
-		return (await res.json()) as {
-			text: string;
-			provider: string;
-			model: string | null;
-			path: string;
+		const body = (await res.json()) as {
+			text?: unknown;
+			provider?: unknown;
+			model?: unknown;
+			path?: unknown;
+			speaker_isolation?: unknown;
 		};
+		const speaker_isolation = parseSpeakerIsolation(body.speaker_isolation);
+		const parsed: TranscribeAudioResult = {
+			text: typeof body.text === "string" ? body.text : "",
+			provider: typeof body.provider === "string" ? body.provider : "",
+			model: typeof body.model === "string" ? body.model : null,
+			path: typeof body.path === "string" ? body.path : "",
+		};
+		if (speaker_isolation !== undefined) parsed.speaker_isolation = speaker_isolation;
+		return parsed;
 	});
+}
+
+export interface TranscriptionSessionCreateResponse {
+	session_id: string;
+	state?: string;
+	status?: string;
+	idempotent?: boolean;
+	provider?: string;
+	model?: string | null;
+	vad_mode?: string;
+	expires_at?: string;
+}
+
+export interface TranscriptionSessionChunkResponse {
+	session_id?: string;
+	chunk_index?: number;
+	is_flush?: boolean;
+	idempotent?: boolean;
+	text?: string;
+	skipped_silence?: boolean;
+	silence_skipped_secs?: number;
+	silence_skipped_secs_total?: number;
+	total_silence_skipped_secs?: number;
+	voiced_secs?: number;
+	billed_secs?: number;
+	cost_usd?: number;
+	provider?: string;
+	model?: string | null;
+	path?: string;
+}
+
+export interface TranscriptionSessionCompleteResponse {
+	session_id?: string;
+	state?: string;
+	status?: string;
+	idempotent?: boolean;
+	text?: string;
+	full_text?: string;
+	chunks?: Array<TranscriptionSessionChunkResponse & { is_flush?: boolean }>;
+	silence_skipped_secs?: number;
+	silence_skipped_secs_total?: number;
+	total_silence_skipped_secs?: number;
+	billed_secs?: number;
+	billed_secs_total?: number;
+	total_billed_secs?: number;
+	cost_usd?: number;
+	cost_usd_total?: number;
+	provider?: string;
+	model?: string | null;
+	path?: string;
+}
+
+export interface TranscriptionSessionCancelResponse {
+	session_id?: string;
+	status?: string;
+}
+
+async function parseRelayJson<T>(res: Response): Promise<T> {
+	if (res.status === 401) {
+		handleUnauthorized();
+		throw new Error("unauthorized");
+	}
+	if (!res.ok) {
+		let detail = `${res.status}`;
+		let code = "";
+		let extras: Record<string, unknown> = {};
+		try {
+			const body = (await res.json()) as { error?: string; code?: string };
+			if (body.error) detail = body.error;
+			if (typeof body.code === "string") code = body.code;
+			if (body && typeof body === "object") extras = body as Record<string, unknown>;
+		} catch {
+			/* A non-JSON error body carries no more than the status did. */
+		}
+		throw new HttpError(res.status, detail, code, extras);
+	}
+	return (await res.json()) as T;
+}
+
+/** Create a chunked long-form transcription session through the local relay proxy. */
+export function createTranscriptionSession(
+	options: {
+		idempotencyKey?: string;
+		language?: string;
+		provider?: string;
+		model?: string;
+		vadMode?: string;
+		cleanup?: string;
+		sessionId?: string;
+		signal?: AbortSignal;
+	} = {},
+): Promise<TranscriptionSessionCreateResponse> {
+	const language =
+		options.language ?? (typeof navigator !== "undefined" ? navigator.language : "");
+	const payload: Record<string, unknown> = {};
+	if (options.provider) payload.provider = options.provider;
+	if (options.model) payload.model = options.model;
+	if (language) payload.language = language;
+	if (options.vadMode) payload.vad_mode = options.vadMode;
+	if (options.cleanup) payload.cleanup = options.cleanup;
+	if (options.idempotencyKey) payload.idempotency_key = options.idempotencyKey;
+	if (options.sessionId) payload.session_id = options.sessionId;
+	const headers: Record<string, string> = { "Content-Type": "application/json" };
+	if (options.idempotencyKey) headers["Idempotency-Key"] = options.idempotencyKey;
+	return fetch("/api/transcribe/sessions", {
+		method: "POST",
+		headers,
+		body: JSON.stringify(payload),
+		signal: options.signal,
+	}).then((res) => parseRelayJson<TranscriptionSessionCreateResponse>(res));
+}
+
+/** Upload one complete container audio chunk to an active transcription session. */
+export function appendTranscriptionSessionChunk(
+	transcriptionSessionId: string,
+	blob: Blob,
+	options: {
+		chunkIndex: number;
+		idempotencyKey: string;
+		chatSessionId?: string;
+		signal?: AbortSignal;
+	},
+): Promise<TranscriptionSessionChunkResponse> {
+	const form = new FormData();
+	form.append("audio", blob, recordingFilename(blob));
+	form.append("chunk_index", String(options.chunkIndex));
+	form.append("idempotency_key", options.idempotencyKey);
+	form.append("client", "web");
+	if (options.chatSessionId) form.append("chat_session_id", options.chatSessionId);
+	return fetch(
+		`/api/transcribe/sessions/${encodeURIComponent(transcriptionSessionId)}/chunks`,
+		{
+			method: "POST",
+			body: form,
+			signal: options.signal,
+		},
+	).then((res) => parseRelayJson<TranscriptionSessionChunkResponse>(res));
+}
+
+/** Finalize a transcription session and flush any trailing buffered speech. */
+export function completeTranscriptionSession(
+	transcriptionSessionId: string,
+	options: { chatSessionId?: string; signal?: AbortSignal } = {},
+): Promise<TranscriptionSessionCompleteResponse> {
+	const query = options.chatSessionId
+		? `?chat_session_id=${encodeURIComponent(options.chatSessionId)}`
+		: "";
+	return fetch(
+		`/api/transcribe/sessions/${encodeURIComponent(transcriptionSessionId)}/complete${query}`,
+		{
+			method: "POST",
+			signal: options.signal,
+		},
+	).then((res) => parseRelayJson<TranscriptionSessionCompleteResponse>(res));
+}
+
+/** Cancel a transcription session and release server-side buffers. */
+export function cancelTranscriptionSession(
+	transcriptionSessionId: string,
+	options: { signal?: AbortSignal } = {},
+): Promise<TranscriptionSessionCancelResponse> {
+	return fetch(`/api/transcribe/sessions/${encodeURIComponent(transcriptionSessionId)}`, {
+		method: "DELETE",
+		signal: options.signal,
+	}).then((res) => parseRelayJson<TranscriptionSessionCancelResponse>(res));
 }
 
 /** A command frame, plus the proof fields a paired phone adds to it.

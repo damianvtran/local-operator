@@ -158,9 +158,11 @@ def test_member_schema_has_no_analytics_and_recommends_self_reporting(
         assert tool.call_approval_tier({"action": read_action}) == "read"
 
     actions = tool.parameters["properties"]["action"]["enum"]
+    assert tool.call_approval_tier({"action": "report_false_positive"}) == "write"
     assert actions == [
         "status",
         "report_draft",
+        "report_false_positive",
         "my_insights",
         "update_advisory",
         "advisory_history",
@@ -180,9 +182,11 @@ def test_member_schema_has_no_analytics_and_recommends_self_reporting(
     # (never mentioning admin actions).
     assert set(tool.parameters["properties"]) == {
         "action",
+        "block",
         "kind",
         "detection_category",
         "rule_source",
+        "friction_kind",
         "tenant",
         "from_day",
         "to_day",
@@ -208,16 +212,18 @@ def test_member_schema_has_no_analytics_and_recommends_self_reporting(
     code_prop = tool.parameters["properties"]["advisory_code"]
     code_enum = code_prop.get("enum") or next(b for b in code_prop["anyOf"] if "enum" in b)["enum"]
     assert tuple(code_enum) == guard_tool.MEMBER_ADVISORY_CODES
-    assert len(code_enum) == 13
+    assert len(code_enum) == 14
     assert {
         "api_spend_spike",
         "subscription_usage_surge",
         "excessive_human_approval_asks",
+        "unnecessary_agent_blocking",
     } <= set(code_enum)
     assert not {
         "org_api_spend_spike",
         "org_subscription_usage_surge",
         "org_excessive_human_approval_asks",
+        "org_unnecessary_agent_blocking",
     }.intersection(code_enum)
     note_desc = tool.parameters["properties"]["note"]["description"].lower()
     assert "never" in note_desc and "secret" in note_desc and "credential" in note_desc
@@ -260,12 +266,13 @@ def test_admin_schema_adds_open_insights(root: Path, monkeypatch: pytest.MonkeyP
     assert scope_enum == ["me", "org", "member"]
     code_prop = tool.parameters["properties"]["advisory_code"]
     code_enum = code_prop.get("enum") or next(b for b in code_prop["anyOf"] if "enum" in b)["enum"]
-    assert len(code_enum) == 31
-    assert len(guard_tool.ORG_ADVISORY_CODES) == 18
+    assert len(code_enum) == 33
+    assert len(guard_tool.ORG_ADVISORY_CODES) == 19
     assert {
         "org_api_spend_spike",
         "org_subscription_usage_surge",
         "org_excessive_human_approval_asks",
+        "org_unnecessary_agent_blocking",
     } <= set(code_enum)
     assert set(code_enum) == set(guard_tool.ORG_ADVISORY_CODES) | set(
         guard_tool.MEMBER_ADVISORY_CODES
@@ -532,7 +539,9 @@ def test_report_draft_rejects_free_text_and_unknown_kinds(
     _team(monkeypatch)
     _raise_guard(root)
     assert _run({"action": "report_draft", "kind": "leak", "tenant": TENANT}).is_error
-    assert _run({"action": "report_draft", "kind": "other", "detail": "sk-live-123"}).is_error
+    assert _run(
+        {"action": "report_draft", "kind": "other", "detail": "synthetic_free_text"}
+    ).is_error
     assert _run({"action": "report_draft"}).is_error
     assert GuardReports(root).drafts() == []
 
@@ -566,7 +575,7 @@ def test_host_confirm_is_single_use(root: Path) -> None:
 
 def test_draft_refuses_an_unknown_kind_before_any_file(root: Path) -> None:
     with pytest.raises(GuardReportRefused):
-        GuardReports(root).draft(TENANT, "sk-live-123")
+        GuardReports(root).draft(TENANT, "synthetic_unknown_kind")
     assert not (root / "guard").exists()
 
 
@@ -670,7 +679,7 @@ def test_update_advisory_local_validation_and_role_guards(
     _raise_guard(root)
 
     # report_draft refuses note & advisory triage fields (no free-text on reports).
-    assert _run({"action": "report_draft", "kind": "other", "note": "sk-live-123"}).is_error
+    assert _run({"action": "report_draft", "kind": "other", "note": "synthetic_free_text"}).is_error
     assert _run({"action": "status", "advisory_code": "low_cache_hit_rate"}).is_error
 
     # Missing required fields.

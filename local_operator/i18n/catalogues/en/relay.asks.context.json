@@ -512,5 +512,130 @@
     "role": "help",
     "maxCells": 64,
     "note": "Same accessible name as the chip label, for an ask this session knows but whose question text it does not hold. {id} is the ask id, {state} the one-word state. Ends with an instruction to activate the chip."
+  },
+  "relay.asks.arrival.one": {
+    "role": "heading",
+    "maxCells": 80,
+    "note": "First line of the banner that drops in at the top of the page when ONE new question arrives from a named conversation. {name} is the conversation's name (user text; do not translate). Same wording as the phone app. Sentence case, no final full stop."
+  },
+  "relay.asks.arrival.one_unnamed": {
+    "role": "heading",
+    "maxCells": 48,
+    "note": "First line of the arrival banner when one new question arrives in the conversation already on screen, or its conversation has no name yet. Sentence case, no final full stop."
+  },
+  "relay.asks.arrival.many_same": {
+    "role": "heading",
+    "maxCells": 80,
+    "note": "First line of the arrival banner when several questions arrive within a few seconds from the SAME conversation. {count} is 2 or more; {name} is the conversation's name (user text). Plural arms per language."
+  },
+  "relay.asks.arrival.many_mixed": {
+    "role": "heading",
+    "maxCells": 64,
+    "note": "First line of the arrival banner when several questions arrive within a few seconds from DIFFERENT conversations. {count} is 2 or more. Plural arms per language."
+  },
+  "relay.asks.arrival.urgent": {
+    "role": "meta",
+    "maxCells": 16,
+    "note": "Small tag beside the arrival banner's first line when the new question is marked urgent. One word, sentence case."
+  },
+  "relay.asks.arrival.answer": {
+    "role": "button",
+    "maxCells": 20,
+    "note": "The banner's one button: opens the conversation with the questions sheet on the new question. Imperative verb, sentence case, no final full stop."
+  },
+  "relay.asks.arrival.close": {
+    "role": "button",
+    "maxCells": 20,
+    "note": "Accessible name of the banner's close button (sighted readers can also swipe it up). The question stays waiting. One word."
+  },
+  "relay.asks.arrival.announce": {
+    "role": "status",
+    "maxCells": 120,
+    "note": "What a screen reader says when the arrival banner appears: the banner's first line, then the question's text. {title} already ends without a full stop; {question} is the agent's text (do not translate). Keep the two as separate sentences."
+  },
+  "relay.asks.queue.previous": {
+    "role": "button",
+    "maxCells": 32,
+    "note": "Accessible name of the left arrow in the asks sheet's header: steps to the previous waiting question (a swipe does the same). Same wording as the phone app. Sentence case, no final full stop."
+  },
+  "relay.asks.queue.next": {
+    "role": "button",
+    "maxCells": 32,
+    "note": "Accessible name of the right arrow in the asks sheet's header: steps to the next waiting question. Same wording as the phone app. Sentence case, no final full stop."
+  },
+  "relay.asks.queue.position": {
+    "role": "meta",
+    "maxCells": 16,
+    "note": "Between the stepper's arrows: which waiting question is shown and how many wait, e.g. '1 of 2'. {current} and {total} are numbers; keep both placeholders. Same wording as the phone app."
+  },
+  "relay.asks.queue.position_short": {
+    "role": "meta",
+    "maxCells": 12,
+    "note": "The same position at large text sizes, where the words do not fit: '1/2'. Numbers and a separator only; keep both placeholders."
+  },
+  "relay.asks.queue.position_label": {
+    "role": "help",
+    "maxCells": 40,
+    "note": "Screen-reader reading of the stepper's position, e.g. 'Question 1 of 2'. Replaces the visible '1 of 2' / '1/2'. Keep both placeholders."
+  },
+  "relay.asks.queue.view_label": {
+    "role": "help",
+    "maxCells": 16,
+    "note": "Accessible name of the two-button toggle that switches the asks sheet between showing one question at a time (Step) and all of them (List). One word."
+  },
+  "relay.asks.queue.view_step": {
+    "role": "button",
+    "maxCells": 12,
+    "note": "Toggle segment: show the questions one at a time, with arrows. One word, sentence case. Pair with the List segment."
+  },
+  "relay.asks.queue.view_list": {
+    "role": "button",
+    "maxCells": 12,
+    "note": "Toggle segment: show every question as one row, plus the settled and timed-out ones. One word, sentence case."
+  },
+  "relay.asks.queue.sent": {
+    "role": "status",
+    "maxCells": 40,
+    "note": "Green line at the top of the asks sheet right after an answer was sent. The tick is drawn separately. {done} is how many questions this sitting has finished, {total} that plus how many still wait. Keep the ' · ' separator. No final full stop."
+  },
+  "relay.asks.queue.sent_next": {
+    "role": "status",
+    "maxCells": 56,
+    "note": "The same green line about a second later, once the sheet has moved to the next question. {id} is the next question's id (e.g. a-1bec; never translate it). Keep the ' · ' separators. No final full stop."
+  },
+  "relay.asks.queue.done": {
+    "role": "status",
+    "maxCells": 16,
+    "note": "The green line's word when this sitting has declined or dismissed a question: 'Sent' would no longer be true of the count. Replaces the whole 'Sent · 1 of 2 done' line. One word, no final full stop."
+  },
+  "relay.asks.queue.caught_up": {
+    "role": "status",
+    "maxCells": 32,
+    "note": "No question is waiting any more. Used as the asks sheet's title and as the line shown before the sheet closes itself. Short, friendly, no final full stop. Same wording as the phone app."
+  },
+  "relay.asks.queue.arrived": {
+    "role": "status",
+    "maxCells": 56,
+    "note": "Blue line inside the open asks sheet: questions were raised while the sheet was open. Plural arms per language; a Show button follows it. No final full stop. Same wording as the phone app."
+  },
+  "relay.asks.queue.show": {
+    "role": "button",
+    "maxCells": 16,
+    "note": "Button on the 'new questions arrived' line: jumps to the new question. One word, imperative, sentence case."
+  },
+  "relay.asks.queue.timed_out": {
+    "role": "meta",
+    "maxCells": 24,
+    "note": "Heading above the questions whose deadline passed (the agent went ahead), in the asks sheet's list view; also the small label where a timed-out question is opened on its own. Sentence case, no final full stop."
+  },
+  "relay.asks.dock.out_of_date": {
+    "role": "status",
+    "maxCells": 32,
+    "note": "Small grey mark on the questions chip when the page cannot confirm the list is current (the connection dropped for a few seconds). Lowercase, no final full stop; it follows the count, as in '1 question waiting, may be out of date'. Pressing the chip refreshes the list."
+  },
+  "relay.asks.bell.waiting": {
+    "role": "help",
+    "maxCells": 64,
+    "note": "Accessible name of the inbox bell on the conversation screen when questions are waiting. {count} is the number of waiting questions across every conversation (the badge's number). Plural arms per language; the bare bell says only the word for the inbox."
   }
 }

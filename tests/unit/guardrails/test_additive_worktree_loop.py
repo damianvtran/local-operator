@@ -25,12 +25,7 @@ from typing import Any
 
 import pytest
 
-from local_operator.guardrails.check import (
-    BUILTIN_JUDGE,
-    BUILTIN_REFUSE_CREDENTIAL,
-    BUILTIN_REFUSE_CRITICAL,
-    CallContext,
-)
+from local_operator.guardrails.check import BUILTIN_JUDGE, CallContext
 from local_operator.guardrails.classify import Risk, classify_bash
 from local_operator.guardrails.preview import preview_tool_call
 from local_operator.guardrails.resolve import OPAQUE_MARK, Resolution, resolve_command
@@ -560,13 +555,14 @@ def test_mixed_protected_tail_and_followon_dotdot_stay_blocked(
 
     async def _judge(_system: str, prompt: str) -> str:
         judge_calls.append(prompt)
-        return "ALLOW"
+        return "BLOCK: unapproved delete of ~/.ssh"
 
     preview, result = asyncio.run(_dispatch_bash(mixed_cmd, cwd=home, judge=_judge))
-    assert preview.action == "refuse"
+    assert preview.action == "review"
     assert preview.builtin_risk == "CRITICAL"
+    assert preview.builtin_effect == BUILTIN_JUDGE
     assert result.is_error
-    assert judge_calls == []
+    assert len(judge_calls) == 1
     assert canary.read_text() == "keep"
     assert all(
         not (root / rel / ".worktrees" / f"fixture-{suffix}").exists()
@@ -638,13 +634,14 @@ def test_opaque_dir_ln_to_responder_policy_refused_in_dispatcher(
 
     async def _judge(_system: str, prompt: str) -> str:
         judge_calls.append(prompt)
-        return "ALLOW"
+        return "BLOCK: unapproved symlink to harness policy"
 
     preview, result = asyncio.run(_dispatch_bash(cmd, cwd=home, judge=_judge))
-    assert preview.action == "refuse"
+    assert preview.action == "review"
     assert preview.builtin_risk == "CRITICAL"
+    assert preview.builtin_effect == BUILTIN_JUDGE
     assert result.is_error
-    assert judge_calls == []
+    assert len(judge_calls) == 1
     assert not (sub / "responders.yaml").exists() and not (sub / "responders.yaml").is_symlink()
 
 
@@ -729,9 +726,9 @@ def test_opaque_link_masks_credential_path_without_misaligned_refs(
                 'ln -s ../../../.local-operator/team_bridge/responders.yaml "$HOME/work/$p"'
             ),
             Risk.CRITICAL,
-            BUILTIN_REFUSE_CRITICAL,
-            "refuse",
-            0,
+            BUILTIN_JUDGE,
+            "review",
+            1,
         ),
         (
             (
@@ -739,16 +736,16 @@ def test_opaque_link_masks_credential_path_without_misaligned_refs(
                 'ln -s ../../../../.local-operator/team_bridge/responders.yaml "$HOME/work/$p/link"'
             ),
             Risk.CRITICAL,
-            BUILTIN_REFUSE_CRITICAL,
-            "refuse",
-            0,
+            BUILTIN_JUDGE,
+            "review",
+            1,
         ),
         (
             'read -r p <<< "b/c"; ln -s ../../../team_bridge/responders.yaml "{state}/a/$p"',
             Risk.CRITICAL,
-            BUILTIN_REFUSE_CRITICAL,
-            "refuse",
-            0,
+            BUILTIN_JUDGE,
+            "review",
+            1,
         ),
         (
             (
@@ -757,15 +754,15 @@ def test_opaque_link_masks_credential_path_without_misaligned_refs(
             ),
             Risk.HIGH,
             BUILTIN_JUDGE,
-            "allow",
+            "review",
             1,
         ),
         (
             'read -r p <<< "b/c"; ln -s ../../.. "{state}/team_bridge/a/$p"',
             Risk.CRITICAL,
-            BUILTIN_REFUSE_CRITICAL,
-            "refuse",
-            0,
+            BUILTIN_JUDGE,
+            "review",
+            1,
         ),
     ],
 )
@@ -837,10 +834,11 @@ def test_glued_ln_target_directory_preserves_credential_refs_without_leak(
         return "BLOCK: unexpected judge call"
 
     preview, result = asyncio.run(_dispatch_bash(cmd, cwd=home, judge=_denying_judge))
-    assert preview.action == "refuse"
-    assert preview.builtin_effect == BUILTIN_REFUSE_CREDENTIAL
+    assert preview.action == "review"
+    assert preview.builtin_effect == BUILTIN_JUDGE
     assert result.is_error
-    assert judge_calls == []
+    assert len(judge_calls) == 1
+    assert str(cred_path) not in judge_calls[0]
     output = "\n".join(c.text for c in result.content if hasattr(c, "text"))
     assert str(cred_path) not in output
     assert str(cred_path) not in str(preview)

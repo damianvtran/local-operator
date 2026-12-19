@@ -7,6 +7,7 @@ import { useEffect } from "react";
 import { useRoute } from "./router";
 import { PairingSheetHost, PairScreen } from "./screens/pair";
 import { reconcileDeviceKey } from "./lib/operator-device";
+import { AskArrivalHost } from "./components/ask-arrival-host";
 import { AccountRoutingScreen } from "./screens/account-routing";
 import { LibraryScreen } from "./screens/library";
 import { LibraryAssetScreen } from "./screens/library-asset";
@@ -36,6 +37,7 @@ export function App() {
 		<>
 			<Screen route={route} />
 			<PairingSheetHost />
+			<AskArrivalHost />
 		</>
 	);
 }

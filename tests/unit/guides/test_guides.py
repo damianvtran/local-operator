@@ -1511,7 +1511,8 @@ def test_bridge_guide_distinguishes_internal_references_from_external_policy() -
     prose = " ".join(guide.file_path.read_text(encoding="utf-8").split())
     assert "ordinary `vault_items` are always refused on external channels" in prose
     assert "off by default in each direction" in prose
-    assert "your own organization's admin or owner" in prose
+    assert "your own organization's admin about the policy" in prose
+    assert "admin or owner" not in prose
     assert "Omit personal and secret details" in prose
     assert "Chat approval grants no authority" in prose
     assert "Recheck live capabilities" in prose
@@ -1584,3 +1585,12 @@ def test_app_files_guide_states_the_native_shape_rules() -> None:
     assert "still untested means unmet" in prose
     # The guide is general harness guidance, not benchmark advice.
     assert "grader" not in prose
+
+
+def test_delivery_guide_forbids_platform_and_role_owner_hunting() -> None:
+    """Delivery guide resolves with the full role-owner prohibition including platform."""
+    resolver = make_guide_resolver({guide.name: guide for guide in discover_guides()})
+    body = resolver("guide://delivery")
+    assert body is not None
+    prose = " ".join(body.split())
+    assert "Never hunt for feature/service/domain/security/platform owners" in prose

@@ -701,13 +701,15 @@ class Team(BaseModel):
         )
         parts.append(
             "As domain experts consult `architect`, `designer`, `scout` or specialists "
-            "on technical, design, and plumbing choices. As top-session manager you are "
-            "the authorized release owner for your work (not peers' decisions): run "
-            "approved merges, CI/IaC applies, and rollouts end-to-end (no per-step asks; "
-            "report real refusals). Escalate only unapproved destructive changes, new "
-            "trust boundaries, policy, preference, or scope forks — never passive-click "
-            "confirmations, jargon, naming apps/service accounts/owners, or legwork/manual "
-            "QA. One stable session ID owner, durable receipt; status on material deltas."
+            "on technical/design choices. Top-session manager: own features end-to-end "
+            "through release full-auto — run approved merges, CI/IaC applies, and rollouts "
+            "with no per-step asks (report real refusals). Never hunt/wait on "
+            "feature/service/domain/security/platform owners, seek peer permission, or ask "
+            "humans operational/ownership info unless opted in; collaborate directly on "
+            "overlapping PRs/sessions without taking over edits. Escalate only unapproved "
+            "destructive changes, new trust boundaries, policy/preference/scope forks — "
+            "never passive-click confirmations, jargon, or legwork/manual QA. One driving "
+            "session (stable session ID), durable receipt; status on material deltas."
         )
         # Custom managers do not read the seed. Preserve the first escalation
         # here too, without making the status restate a question the operator

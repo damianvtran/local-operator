@@ -64,6 +64,7 @@ def client(monkeypatch):
     static_by_provider = {
         "deepseek": deepseek_models,
         "anthropic": anthropic_models,
+        "google": google_models,
         "google-vertex": google_models,
     }
     monkeypatch.setattr(
@@ -76,6 +77,10 @@ def client(monkeypatch):
             ),
             "static",
         ),
+    )
+    monkeypatch.setattr(
+        "local_operator.server.routes.models._refresh_price_catalogue_for_rows",
+        lambda listed, **_kw: False,
     )
     had_env_config = hasattr(app.state, "env_config")
     previous = getattr(app.state, "env_config", None)
@@ -171,7 +176,8 @@ def test_vertex_http_catalogue_uses_live_inventory_with_enriched_prices(
     rows = response.json()["result"]["models"]
     assert [row["id"] for row in rows] == ["gemini-4-neon"]
     assert rows[0]["provider"] == "google-vertex"
-    assert rows[0]["name"] == "Gemini 4 Neon"
+    assert rows[0]["name"] == "Vertex Gemini 4 Neon"
+    assert rows[0]["info"]["name"] == "Vertex Gemini 4 Neon"
     assert rows[0]["info"]["context_window"] == 1_048_576
     assert rows[0]["info"]["input_price"] == 3.0
     assert rows[0]["info"]["output_price"] == 15.0
@@ -824,3 +830,170 @@ async def test_vertex_listing_credential_passes_oauth_project_and_falls_back_to_
     key_store: Any = Store(None, "AQ.key")
     assert await _vertex_listing_credential(oauth_store) == ("ya29.t", True, "corp-proj")
     assert await _vertex_listing_credential(key_store) == ("AQ.key", False, None)
+
+
+def test_google_http_catalogue_uses_live_discovery_and_models_dev_enrichment(
+    client, mock_credential_manager, tmp_path, monkeypatch
+):
+    """``GET /v1/models?provider=google`` uses live AI Studio discovery plus
+    live ``models.dev`` refresh/enrichment to serve newly released models."""
+    import httpx
+
+    from local_operator.model import prices
+    from local_operator.providers.controller import _refresh_price_catalogue_for_rows
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    cache_dir = tmp_path / ".local-operator" / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    helium_entry = {
+        "id": "gemini-helium",
+        "name": "Gemini Helium",
+        "cost": {"input": 1.5, "output": 7.5, "cache_read": 0.15},
+        "limit": {"context": 1_048_576, "output": 65_536},
+        "modalities": {"input": ["text", "image", "audio"], "output": ["text"]},
+        "reasoning_options": [
+            {"type": "effort", "values": ["minimal", "low", "medium", "high", "xhigh"]}
+        ],
+    }
+    body = {"google": {"id": "google", "models": {"gemini-helium": helium_entry}}}
+
+    def fake_get(url: str, **_kwargs: Any) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=body,
+            headers={"etag": '"studio-fresh"'},
+            request=httpx.Request("GET", url),
+        )
+
+    seen: list[tuple[str, dict[str, Any]]] = []
+
+    def listing(provider: str, **kwargs: Any):
+        seen.append((provider, kwargs))
+        return [DiscoveredModel(id="gemini-helium", name="gemini-helium")], "ok"
+
+    monkeypatch.setattr("httpx.get", fake_get)
+    monkeypatch.setattr("local_operator.server.routes.models.available_models", listing)
+    monkeypatch.setattr(
+        "local_operator.server.routes.models._refresh_price_catalogue_for_rows",
+        _refresh_price_catalogue_for_rows,
+    )
+
+    response = client.get("/v1/models?provider=google")
+    assert response.status_code == 200, response.text
+    rows = response.json()["result"]["models"]
+    assert [row["id"] for row in rows] == ["gemini-helium"]
+    assert rows[0]["provider"] == "google"
+    assert rows[0]["name"] == "Gemini Helium"
+    assert rows[0]["info"]["name"] == "Gemini Helium"
+    assert rows[0]["info"]["context_window"] == 1_048_576
+    assert rows[0]["info"]["max_tokens"] == 65_536
+    assert rows[0]["info"]["input_price"] == 1.5
+    assert rows[0]["info"]["output_price"] == 7.5
+    assert rows[0]["info"]["cache_reads_price"] == 0.15
+    assert rows[0]["info"]["supports_prompt_cache"] is True
+    assert seen[0][0] == "google"
+    assert "api_key" in seen[0][1]
+    assert (cache_dir / f"{prices.PRICE_CATALOGUE_KEY}.json").exists()
+
+
+def test_vertex_http_catalogue_refreshes_stale_models_dev_for_gemini_helium(
+    client, mock_credential_manager, tmp_path, monkeypatch
+):
+    """``GET /v1/models?provider=google-vertex`` refreshes a stale
+    ``models-dev.listing.json`` when a newly discovered Vertex model is absent."""
+    import httpx
+
+    from local_operator.model import prices
+    from local_operator.providers.controller import _refresh_price_catalogue_for_rows
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    cache_dir = tmp_path / ".local-operator" / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    stale = prices.project({"google-vertex": {"id": "google-vertex", "models": {}}}, '"old-v"')
+    (cache_dir / f"{prices.PRICE_CATALOGUE_KEY}.json").write_text(
+        json.dumps({"fetched_at": time.time() - 20 * 60, "payload": stale}),
+        encoding="utf-8",
+    )
+
+    helium_entry = {
+        "id": "gemini-helium",
+        "name": "Gemini Helium",
+        "cost": {"input": 1.5, "output": 7.5, "cache_read": 0.15},
+        "limit": {"context": 1_048_576, "output": 65_536},
+        "modalities": {"input": ["text", "image", "audio"], "output": ["text"]},
+        "reasoning_options": [
+            {"type": "effort", "values": ["minimal", "low", "medium", "high", "xhigh"]}
+        ],
+    }
+    fresh_body = {
+        "google-vertex": {"id": "google-vertex", "models": {"gemini-helium": helium_entry}}
+    }
+    headers_seen: list[dict[str, str]] = []
+
+    def fake_get(url: str, **kwargs: Any) -> httpx.Response:
+        headers_seen.append(dict(kwargs.get("headers") or {}))
+        return httpx.Response(
+            200,
+            json=fresh_body,
+            headers={"etag": '"new-v"'},
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr("httpx.get", fake_get)
+    monkeypatch.setattr(
+        "local_operator.server.routes.models.available_models",
+        lambda provider, **_kw: ([DiscoveredModel(id="gemini-helium", name="gemini-helium")], "ok"),
+    )
+    monkeypatch.setattr(
+        "local_operator.server.routes.models._refresh_price_catalogue_for_rows",
+        _refresh_price_catalogue_for_rows,
+    )
+
+    response = client.get("/v1/models?provider=google-vertex")
+    assert response.status_code == 200, response.text
+    assert headers_seen == [{"If-None-Match": '"old-v"'}]
+    rows = response.json()["result"]["models"]
+    assert [row["id"] for row in rows] == ["gemini-helium"]
+    assert rows[0]["provider"] == "google-vertex"
+    assert rows[0]["name"] == "Vertex Gemini Helium"
+    assert rows[0]["info"]["name"] == "Vertex Gemini Helium"
+    assert rows[0]["info"]["context_window"] == 1_048_576
+    assert rows[0]["info"]["input_price"] == 1.5
+    assert rows[0]["info"]["output_price"] == 7.5
+
+
+@pytest.mark.parametrize("provider", ["google", "google-vertex"])
+@pytest.mark.parametrize("status", ["static", "unauthenticated", "empty", "owner_unavailable"])
+def test_google_and_vertex_http_catalogue_skips_models_dev_refresh_on_non_live_status(
+    client, mock_credential_manager, monkeypatch, provider, status
+):
+    """``GET /v1/models`` must not fire ``models.dev`` HTTP refresh when
+    discovery fell back to a non-live status (``static``, ``unauthenticated``,
+    ``empty``, ``owner_unavailable``)."""
+    refresh_calls: list[Any] = []
+
+    def spy_refresh(listed, **_kwargs: Any):
+        refresh_calls.append(listed)
+        raise AssertionError("_refresh_price_catalogue_for_rows must not run for non-live status")
+
+    monkeypatch.setattr(
+        "local_operator.server.routes.models.available_models",
+        lambda _provider, **_kw: (
+            [DiscoveredModel(id="gemini-helium", name="gemini-helium")],
+            status,
+        ),
+    )
+    monkeypatch.setattr(
+        "local_operator.server.routes.models._refresh_price_catalogue_for_rows",
+        spy_refresh,
+    )
+
+    response = client.get(f"/v1/models?provider={provider}")
+    assert response.status_code == 200, response.text
+    assert refresh_calls == []
+    rows = response.json()["result"]["models"]
+    assert [row["id"] for row in rows] == ["gemini-helium"]

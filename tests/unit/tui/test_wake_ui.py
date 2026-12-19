@@ -1536,6 +1536,75 @@ async def test_live_wake_fire_emits_a_delivery_receipt(tmp_path) -> None:
     await session.dispose()
 
 
+def _skipped_receipt_text(skipped: int = 2) -> str:
+    """The REAL delivered text of a live skip: what ``Session._deliver_wake`` emits."""
+    from local_operator.harness.wake import (
+        DueWake,
+        format_wake_delivery_text,
+        render_wake_skip_text,
+    )
+
+    due = DueWake(
+        schedule=WakeSchedule(
+            id="w1", message="check the deploy", next_due_at=1, every_ms=86_400_000, created_at=1
+        ),
+        occurrence=1,
+    )
+    return render_wake_skip_text(
+        format_wake_delivery_text(due), previous_count=0, total_count=skipped
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [(60, 20), (80, 24), (150, 40)], ids=["60x20", "80x24", "150x40"])
+async def test_a_skipped_wake_receipt_keeps_its_identity_and_expands_to_note_then_message(
+    size: tuple[int, int],
+) -> None:
+    """Review round 1, D1: the collapsed row must still name ``w1`` at every width, and
+    the expansion is the note then the user's message with no model-facing envelope."""
+    text = _skipped_receipt_text(2)
+    app = StyledTranscriptApp()
+    async with app.run_test(size=size) as pilot:
+        view = app.query_one(TranscriptView)
+        wake = WakeBlock(text)
+        view.append_block(wake)
+        await pilot.pause()
+        collapsed = _wake_text(wake).plain
+        assert "w1" in collapsed.splitlines()[0]
+        assert "cancel with wake(" not in collapsed
+        wake.toggle_expanded()
+        await pilot.pause()
+        expanded = _wake_text(wake).plain
+        flat = " ".join(expanded.split())
+        assert flat.index("2 occurrences were missed") < flat.index("check the deploy")
+        assert "cancel with wake(" not in expanded
+        assert "no_reply()" not in expanded
+        assert "(alarm)" not in expanded
+
+
+def test_a_pending_catchup_with_a_live_delta_renders_the_old_line_and_one_new_line() -> None:
+    """The delta rides INSIDE the bullet: the collapsed row still reads
+    ``catch-up — 1 missed wake (w1)`` and the expansion carries both facts once."""
+    from local_operator.session.session import Session
+
+    schedule = WakeSchedule(
+        id="w1", message="check the deploy", next_due_at=1, every_ms=86_400_000, created_at=1
+    )
+    entry: Any = {"schedule": schedule, "occurrences": 2, "due": 2}
+    text = Session._format_missed_wake_catchup([entry], 10 * 86_400_000, live_skips={"w1": 1})
+    block = WakeBlock(text, catchup=True)
+    row = block._build_row(100).plain
+    assert "catch-up" in row and "1 missed wake" in row and "w1" in row
+    assert "(alarm)" not in row
+    block.toggle_expanded()
+    # Whitespace-normalised: the bullet wraps at the card width.
+    expanded = " ".join(block._build_content(100).plain.split())
+    assert expanded.count("2 occurrences were missed while the session was down.") == 1
+    assert expanded.count("(1 occurrence was missed.)") == 1
+    assert expanded.count("check the deploy") == 1
+    assert "The session resumed after being closed" not in expanded
+
+
 class TestWakePanelOwedState:
     """The panel is where the incident's operator was looking (design D1).
 

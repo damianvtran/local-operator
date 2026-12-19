@@ -755,3 +755,37 @@ def test_a_carried_auto_means_the_standing_level_off_the_router() -> None:
     # Any other level is plain ``resolve_effort_in``.
     assert resolve_carried_effort_in(opus, "medium", "low", standing) == "low"
     assert resolve_carried_effort_in(("low", "high"), "high", "turbo", standing) == "high"
+
+
+class TestGeminiHeliumOfflineLadder:
+    """Gemini Helium exposes its 5-rung thinking ladder offline on Google hostings."""
+
+    @pytest.mark.parametrize("hosting", ["google-vertex", "google"])
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            "gemini-helium",
+            "models/gemini-helium",
+            "gemini-helium-20261218",
+            "google/gemini-helium:batch",
+            "publishers/google/models/gemini-helium@default",
+        ],
+    )
+    def test_gemini_helium_offers_five_rungs_and_no_default_on_google_hostings(
+        self, hosting: str, model_id: str
+    ) -> None:
+        assert supported_efforts(model_id, hosting) == (
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+        )
+        assert default_effort(model_id, hosting) is None
+
+    @pytest.mark.parametrize("hosting", ["openrouter", "radient", "github-copilot"])
+    def test_gemini_helium_offline_ladder_stays_scoped_to_google_native_hostings(
+        self, hosting: str
+    ) -> None:
+        assert supported_efforts("google/gemini-helium", hosting) == ()
+        assert default_effort("google/gemini-helium", hosting) is None

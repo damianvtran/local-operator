@@ -65,6 +65,66 @@ def delivery_steer_hint() -> Msg:
     return Msg("relay.composer.delivery.steer_hint", {})
 
 
+def dictation_chunk_failed() -> Msg:
+    return Msg("relay.composer.dictation.chunk_failed", {})
+
+
+def dictation_collapse() -> Msg:
+    return Msg("relay.composer.dictation.collapse", {})
+
+
+def dictation_discard() -> Msg:
+    return Msg("relay.composer.dictation.discard", {})
+
+
+def dictation_discard_aria() -> Msg:
+    return Msg("relay.composer.dictation.discard_aria", {})
+
+
+def dictation_expand() -> Msg:
+    return Msg("relay.composer.dictation.expand", {})
+
+
+def dictation_finish() -> Msg:
+    return Msg("relay.composer.dictation.finish", {})
+
+
+def dictation_finish_aria() -> Msg:
+    return Msg("relay.composer.dictation.finish_aria", {})
+
+
+def dictation_long_transcript_words(*, count: int | float) -> Msg:
+    return Msg("relay.composer.dictation.long_transcript_words", {"count": count})
+
+
+def dictation_pause() -> Msg:
+    return Msg("relay.composer.dictation.pause", {})
+
+
+def dictation_pause_aria() -> Msg:
+    return Msg("relay.composer.dictation.pause_aria", {})
+
+
+def dictation_paused(*, duration: str) -> Msg:
+    return Msg("relay.composer.dictation.paused", {"duration": duration})
+
+
+def dictation_resume() -> Msg:
+    return Msg("relay.composer.dictation.resume", {})
+
+
+def dictation_resume_aria() -> Msg:
+    return Msg("relay.composer.dictation.resume_aria", {})
+
+
+def dictation_silence_saved(*, seconds: int | float) -> Msg:
+    return Msg("relay.composer.dictation.silence_saved", {"seconds": seconds})
+
+
+def dictation_stop() -> Msg:
+    return Msg("relay.composer.dictation.stop", {})
+
+
 def inline_reply_cards(*, count: int | float) -> Msg:
     return Msg("relay.composer.inline_reply.cards", {"count": count})
 

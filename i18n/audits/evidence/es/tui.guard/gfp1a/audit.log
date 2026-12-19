@@ -1,0 +1,33 @@
+es/tui.guard: 143 keys, unchanged 114 vs ec7208ce721be70cfa2e2a7da06411e14db079aa; added 29 fp_*
+CLDR ['many', 'one', 'other']; 209 integer samples verified via synthetic plural. Scratch ru request, en-only fixture: '21 items' (en); missing arg and unknown key -> code/None; malformed ICU rejected
+Offline runtime.render_message; Rich cells raw / pseudo (doubled text); not terminal layout or shaping.
+tui.guard.fp_accept 31/67 Activar los informes de agentes
+tui.guard.fp_active 68/141 Informes de agentes · Activados para Example Labs 42 en esta máquina
+tui.guard.fp_already_submitted 10/25 Ya enviado
+tui.guard.fp_busy 54/113 Comprobando tu decisión sobre los informes de agentes…
+tui.guard.fp_cancel 20/45 Mantener desactivado
+tui.guard.fp_check 43/91 Ver estado del envío de informes de agentes
+tui.guard.fp_delivery 47/99 Último informe de agente · 2030-04-19 · Enviado
+tui.guard.fp_delivery_unknown 19/43 Entrega desconocida
+tui.guard.fp_expired 8/21 Caducado
+tui.guard.fp_failed 5/15 Error
+tui.guard.fp_granting 106/217 Informes de agentes · A la espera de que Radient confirme tu decisión. Hasta entonces, no se enviará nada.
+tui.guard.fp_intro 208/421 Guard revisa las sesiones de trabajo seleccionadas en esta máquina. Lo que se comparte excluye los equipos no seleccionados y las sesiones temporales. Marcar una sesión como privada detiene los nuevos envíos.
+tui.guard.fp_label 54/113 Permitir que los agentes informen de bloqueos erróneos
+tui.guard.fp_limit 196/397 Si está activado, los agentes pueden informar de bloqueos erróneos antes de que termines. Los cambios de privacidad, la pausa o la detención no pueden recuperar informes ya enviados o en tránsito.
+tui.guard.fp_off 50/105 Informes de agentes · Desactivados en esta máquina
+tui.guard.fp_pending 90/185 Informes de agentes · Desactivados en esta máquina. La retirada está pendiente de Radient.
+tui.guard.fp_private 50/105 Privada · Sin más uso compartido desde esta sesión
+tui.guard.fp_quota 23/51 Límite diario alcanzado
+tui.guard.fp_receipt 52/109 Decisión sobre informes de agentes · Recibo SYN-0042
+tui.guard.fp_refused 10/25 No enviado
+tui.guard.fp_report_receipt 27/59 Recibo del informe SYN-0042
+tui.guard.fp_retry 22/49 Reintentar la retirada
+tui.guard.fp_review 41/87 Ver configuración de informes de agentes…
+tui.guard.fp_sending 9/23 Enviando…
+tui.guard.fp_separate 219/443 Los informes de agentes sobre bloqueos erróneos están desactivados salvo que los elijas por separado en /guard work. Los administradores solo ven la categoría y el día, incluso si compartes tu nombre para otros eventos.
+tui.guard.fp_submitted 7/19 Enviado
+tui.guard.fp_terms 899/1803 En esta máquina, los agentes pueden informar a Example Labs 42 de los bloqueos erróneos de Guard en los equipos de trabajo que seleccionaste. Pueden hacerlo por su cuenta o cuando se lo pidas, sin pedir confirmación cada vez. Los informes pueden enviarse de inmediato, antes de que termines la sesión. Antes, Guard revisa en esta máquina la conversación y el trabajo delegado. Esa revisión no envía ningún contenido. Los administradores ven la categoría y el día de cada informe de agente, aunque solo participe una persona. El informe no muestra tu nombre, equipo, comando ni chat, pero los administradores podrían deducir quién estuvo implicado en un grupo pequeño. Los informes se conservan hasta 180 días después del día del informe. Hacer privada una sesión, pausar el uso compartido o desactivar esto detiene los informes nuevos, pero no puede recuperar los informes ya enviados o en tránsito.
+tui.guard.fp_unavailable 57/119 Los informes de agentes no están disponibles ahora mismo.
+tui.guard.fp_withdraw 34/73 Desactivar los informes de agentes
+OK es: 143 ICU renders and signatures, zero plural arms/manual bidi controls, 29 expanded previews

@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "wire.providers.reauth",
-  "history_sha256": "7a94c4a455645d9c0c8a17bc15673304c5a4a4ce1b4000a6745cd4b9a038cd38",
+  "history_sha256": "1f97aef93a8d0e8c2e47266a5834e511d73a74459e4ead4a6ab0f4342fcf4f84",
   "entries": [
     {
       "locale": "ur",
@@ -36,6 +36,39 @@
       "status": "passed",
       "note": "Independent audit (single round) of the new wire.providers.reauth namespace (4 keys) at commit 6e1581210b1c, English source sha256 e65b54faf66049e3f6501e9545d5e97d9cf36954c66bf871aecfafbe34c4ad95. Result passed: no translation findings; the auditor's separate code MINOR (leading '/' of /login detached in an RTL paragraph) is fixed in code by isolating the commands as TechnicalSpans, not in the catalogue. target_sha256 is the committed file after applying the auditor's exact replacements. One independent audit suffices by manager decision: this is a recovery notice and status text, not destructive or safety copy, so no second audit was run. Native-speaker review and rendered-frame certification not claimed.",
       "round": "rr1"
+    },
+    {
+      "locale": "ur",
+      "namespace": "wire.providers.reauth",
+      "source_sha256": "6671c106dc206ea79869f2622ab87bdb2c4dad29591f639396a6d0bd0df91887",
+      "context_sha256": "b054fad0053f6b12164ba918efccfae01514f93c95948377494d44643499034e",
+      "target_sha256": "360cab5a30251a3bc5849f40acff3d3ec607304c0060530aeb686d986370e3fa",
+      "translator": {
+        "agent": "i18n-translator (lopdev team task subagent)",
+        "model": "not stated in the auditor's brief",
+        "date": "2026-12-18",
+        "provenance": "identity as supplied in the manager's delegation brief (translation committed as 76e07dd06); translator instance and served model not independently observed by the auditor"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team task subagent), not the translator",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-18",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "severity_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 0,
+          "nit": 0
+        },
+        "fallback_used": false,
+        "independent_from_translator": true,
+        "actual_model_source": "served model named in the auditor session's own system context (no fallback)"
+      },
+      "status": "passed",
+      "note": "Independent audit (single round) of the new key wire.providers.reauth.partial_sign_out for PR #5457 at commit 76e07dd06; the English source changed, so the whole carried namespace (5 keys) is re-receipted at source sha256 6671c106dc206ea79869f2622ab87bdb2c4dad29591f639396a6d0bd0df91887. The four pre-existing keys are unchanged and were re-read. Accepted unchanged: native word order around {label}; no manual bidi marks, as the ur style guide requires (runtime FSI/PDI isolation) and matching sibling keys. Placeholders {total} {label} {identity} {provider} and the /login {provider} / lop login {provider} literals verified byte-exact. Warning/recovery copy, not destructive or safety copy: one independent audit. Native-speaker review and rendered-frame certification not claimed.",
+      "round": "pso1"
     }
   ]
 }

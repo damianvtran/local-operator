@@ -3099,3 +3099,42 @@ def test_batch_reader_verifies_only_exact_members_and_leaves_v1_intact(api) -> N
         "GET", "/v1/desktop/team-bridge/holds", params={"expected_account_id": owner.account_id}
     ).json()["result"]["history"]
     assert other_id not in {entry["message_id"] for entry in history}
+
+
+@pytest.mark.parametrize("kind", ["human", "agent"])
+def test_rejections_route_lists_teammate_rejects_and_deliver_refuses_them(api, kind) -> None:
+    """Operator report 2026-12-18: a reject is listed with whom to ask, never delivered."""
+
+    config_dir, store, owner, call = api
+    rejected = "bcmsg_0123abcd"
+    store.record_teammate_reject(
+        owner,
+        message_id=rejected,
+        conversation_id="bcv_abcd1234",
+        conversation_name="#ops",
+        sender_account_id="acc_bob",
+        sender_kind=kind,
+        sender_name="Bob",
+        refusal_class="manipulation",
+        burst=1,
+        now=time.time(),
+    )
+    path = "/v1/desktop/team-bridge/rejections"
+    assert (
+        call("GET", path, params={"expected_account_id": "acc_recv"}, auth=False).status_code == 401
+    )
+    assert (
+        call("GET", path, params={"expected_account_id": "acc_recv", "x": "1"}).status_code >= 400
+    )
+    listed = call("GET", path, params={"expected_account_id": "acc_recv"})
+    assert listed.status_code == 200
+    (item,) = listed.json()["result"]["items"]
+    assert item["message_id"] == rejected
+    assert item["resend_to_account_id"] == "acc_bob"
+    assert item["sender_kind"] == kind
+    assert "body" not in item and "social_engineering" not in json.dumps(item)
+    # Not a hold: absent from the holds list, and Deliver refuses the id.
+    holds = call("GET", "/v1/desktop/team-bridge/holds", params={"expected_account_id": "acc_recv"})
+    assert rejected not in json.dumps(holds.json()["result"])
+    out = call("POST", f"/v1/desktop/team-bridge/holds/{rejected}/deliver", json=_body())
+    assert out.status_code >= 400

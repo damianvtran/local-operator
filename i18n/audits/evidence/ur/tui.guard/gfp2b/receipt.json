@@ -1,0 +1,36 @@
+{
+  "audit_date": "2026-12-15",
+  "audit_id": "gfp2b",
+  "auditor": {
+    "actual_model_source": "Task resume receipt and agent disclosure for PR #5333 remediation",
+    "agent": "i18n-auditor",
+    "audit_instance": "second-independent",
+    "date": "2026-12-15",
+    "fallback": "None observed on this remediation.",
+    "findings": 0,
+    "independence": "Distinct translator and auditor session IDs; independent reports supplied by manager.",
+    "independent_from_first_auditor_session": "fd093f2c9331",
+    "independent_from_translator_session": "3149b34dd38c",
+    "model": "openai/gpt-6.3-astra",
+    "result": "passed",
+    "session": "528c13fd7537",
+    "unresolved_blocker_major": 0
+  },
+  "locale": "ur",
+  "namespace": "tui.guard",
+  "schema": 1,
+  "seals": [
+    {
+      "path": "i18n/audits/evidence/ur/tui.guard/gfp2b/audit.log",
+      "sha256": "155e776f347cf346bd5162bca8db8c16b7a1a80f91f4710e58c0a2ce6a49517c"
+    },
+    {
+      "path": "i18n/audits/evidence/ur/tui.guard/gfp2b/report.md",
+      "sha256": "03b4f41e655c082995225e6374be0bdcc54fd62ccebdd85fd230a14e4540b34a"
+    },
+    {
+      "path": "i18n/audits/evidence/ur/tui.guard/gfp2b/record.json",
+      "sha256": "fce2deca92cd64450e8ab9dcb4a3dc691a3d7b627d10d656095850a57a3bf6cc"
+    }
+  ]
+}

@@ -244,7 +244,8 @@ def values_digest(values: Mapping[str, str]) -> str:
 #: ``sha256sum`` of any one file). A test pins this against the shipped set, so
 #: a deliberate edit to a default updates the digest in the same change; any
 #: other difference -- an edited install tree -- reads as "not intact".
-BUILTIN_POLICY_SHA256: Final = "115bca87565130cd11818c963b03f0265dc1dd8305c6a7d58698cb6cffc0e8cd"
+#: Updated after #5464 revised ``guardrails/defaults/dangerous-delete.md``.
+BUILTIN_POLICY_SHA256: Final = "5998fd614b8c0c8d9b5fbb74eb51d02ba4d99c03ff123785345cf08c04218a03"
 
 
 def _builtin_digest() -> str | None:

@@ -523,13 +523,25 @@ def usage_health(
     percentage; reserve thresholds only apply to amounts with real denominators.
     """
     lowered_model = model_id.lower()
-    included = [limit for limit in report.limits if not limit.paid_fallback]
+    now = time.time() * 1000.0 if now_ms is None else float(now_ms)
+    # Expired included windows (resets_at_ms <= now) have already rolled over;
+    # keep paid_fallback untouched so paid_usable() stays strictly fail-closed.
+    included = [
+        limit
+        for limit in report.limits
+        if not limit.paid_fallback
+        and not (
+            limit.resets_at_ms is not None
+            and math.isfinite(limit.resets_at_ms)
+            and limit.resets_at_ms <= now
+        )
+    ]
     relevant = [
         limit
         for limit in included
         if limit.shared or not limit.tier or limit.tier.lower() in lowered_model
     ]
-    plan = _usage_windows_health(relevant, reserve_percent=reserve_percent, now_ms=now_ms)
+    plan = _usage_windows_health(relevant, reserve_percent=reserve_percent, now_ms=now)
     if plan.state == "healthy":
         return plan
     best = plan
@@ -572,7 +584,7 @@ def _usage_windows_health(
     measured: list[tuple[UsageLimit, float]] = []
     for limit in relevant:
         fraction = limit.amount.fraction()
-        if fraction is not None:
+        if fraction is not None and math.isfinite(fraction):
             measured.append((limit, max(0.0, min(1.0, 1.0 - fraction))))
     if not measured:
         # Balance-only endpoints (Moonshot/Kimi and DeepSeek) expose an
@@ -690,6 +702,7 @@ def shared_tier_saturation(
     report: UsageReport,
     *,
     reserve_percent: float = 10.0,
+    now_ms: float | None = None,
 ) -> tuple[float | None, bool]:
     """How full the shared windows are, and whether they are the binding limit.
 
@@ -709,6 +722,7 @@ def shared_tier_saturation(
     mistake an unparseable report for a licence to spend.
     """
     threshold = min(100.0, max(0.0, float(reserve_percent))) / 100.0
+    now = time.time() * 1000.0 if now_ms is None else float(now_ms)
     shared: list[float] = []
     tier_binding = False
     for limit in report.limits:
@@ -720,8 +734,14 @@ def shared_tier_saturation(
         # pre-marker wire shape reads the way it always did.
         if limit.paid_fallback or limit.id.endswith(":extra"):
             continue
+        if (
+            limit.resets_at_ms is not None
+            and math.isfinite(limit.resets_at_ms)
+            and limit.resets_at_ms <= now
+        ):
+            continue
         fraction = limit.amount.fraction()
-        if fraction is None:
+        if fraction is None or not math.isfinite(fraction):
             continue
         remaining = max(0.0, min(1.0, 1.0 - fraction))
         if limit.shared or not limit.tier:

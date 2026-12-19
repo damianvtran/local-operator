@@ -16,8 +16,31 @@
  */
 import type { InputMode } from "../types";
 
-/** The recorder's hard stop; the server's byte cap is the other bound. */
+/** The legacy single-shot recorder's hard stop; the server's byte cap is the other bound. */
 export const MAX_RECORDING_MS = 120_000;
+
+/** Rotate MediaRecorder every 30 s so every uploaded chunk is a complete,
+    independently decodable MP4/WebM container (timeslice fragments lack headers). */
+export const CHUNK_ROTATION_MS = 30_000;
+
+/** Bounds for relay-advertised ``capabilities.stt_sessions.chunk_rotation_s``. */
+export const MIN_CHUNK_ROTATION_S = 5;
+export const MAX_CHUNK_ROTATION_S = 120;
+
+/** Hard safety ceiling for chunked long-form dictation sessions (4 hours). */
+export const MAX_SESSION_RECORDING_MS = 4 * 60 * 60 * 1000;
+
+/** Character threshold above which a dictated draft renders a compact collapsible review card. */
+export const LONG_TRANSCRIPT_COLLAPSE_CHARS = 2_000;
+
+/** Clamp an optional server-advertised rotation interval (seconds) to safe bounds (ms). */
+export function resolveChunkRotationMs(chunkRotationS?: number): number {
+	if (typeof chunkRotationS !== "number" || !Number.isFinite(chunkRotationS) || chunkRotationS <= 0) {
+		return CHUNK_ROTATION_MS;
+	}
+	const clamped = Math.min(MAX_CHUNK_ROTATION_S, Math.max(MIN_CHUNK_ROTATION_S, chunkRotationS));
+	return Math.round(clamped * 1000);
+}
 
 /**
  * First supported wins. ``audio/mp4`` leads because iOS Safari (>= 16.4)
@@ -39,11 +62,97 @@ export function pickRecorderMime(isSupported: (mime: string) => boolean): string
 	return "";
 }
 
-/** ``m:ss`` for the recording status row. */
+/** ``m:ss`` below one hour and ``h:mm:ss`` at or above one hour. */
 export function formatDuration(seconds: number): string {
 	const safe = Math.max(0, Math.floor(seconds));
+	if (safe >= 3600) {
+		const hours = Math.floor(safe / 3600);
+		const minutes = Math.floor((safe % 3600) / 60);
+		return `${hours}:${String(minutes).padStart(2, "0")}:${String(safe % 60).padStart(2, "0")}`;
+	}
 	const minutes = Math.floor(safe / 60);
 	return `${minutes}:${String(safe % 60).padStart(2, "0")}`;
+}
+
+export interface LongTranscriptSummary {
+	isLong: boolean;
+	wordCount: number;
+	charCount: number;
+	preview: string;
+}
+
+/** Summarize a composer draft for the collapsible long-transcript card. */
+export function summarizeLongTranscript(text: string): LongTranscriptSummary {
+	const trimmed = text.trim();
+	const charCount = trimmed.length;
+	const wordCount = trimmed ? trimmed.split(/\s+/).length : 0;
+	const isLong = charCount > LONG_TRANSCRIPT_COLLAPSE_CHARS;
+	const preview = charCount > 180 ? `${trimmed.slice(0, 180).trimEnd()}…` : trimmed;
+	return { isLong, wordCount, charCount, preview };
+}
+
+/** Whether a session-start refusal should seamlessly degrade to single-shot
+    ``POST /api/transcribe`` (dark-flag rollout ``501``, older relay ``404``, or
+    explicit ``transcription_sessions_disabled`` code). */
+export function shouldFallbackFromSessionError(err: unknown): boolean {
+	if (!err || typeof err !== "object") return false;
+	const candidate = err as { status?: unknown; code?: unknown };
+	if (candidate.status === 501 || candidate.status === 404) return true;
+	if (candidate.code === "transcription_sessions_disabled") return true;
+	return false;
+}
+
+export interface CompleteSessionChunkLike {
+	chunk_index?: number;
+	is_flush?: boolean;
+	text?: string;
+	skipped_silence?: boolean;
+}
+
+export interface CompleteSessionLike {
+	text?: string;
+	chunks?: CompleteSessionChunkLike[];
+}
+
+/**
+ * Extract ONLY the unemitted trailing text from ``POST .../complete``.
+ *
+ * ``radient-ml/agent-server`` PR #782 returns the FULL accumulated session
+ * ``text`` alongside the full ``chunks`` list (where any trailing VAD flush
+ * has ``is_flush: true``). Re-appending ``completeResult.text`` directly would
+ * duplicate every already-streamed chunk.
+ */
+export function extractCompleteSessionFlushText(
+	completeResult: CompleteSessionLike,
+	appendedChunkIndices: ReadonlySet<number>,
+	emittedTakeText: string,
+): string {
+	const chunks = completeResult.chunks;
+	if (Array.isArray(chunks) && chunks.length > 0) {
+		let flush = "";
+		for (const chunk of chunks) {
+			if (!chunk || chunk.skipped_silence) continue;
+			const chunkText = (chunk.text ?? "").trim();
+			if (chunkText === "") continue;
+			const hasIndex = typeof chunk.chunk_index === "number";
+			const alreadyAppended = hasIndex && appendedChunkIndices.has(chunk.chunk_index!);
+			if (alreadyAppended) continue;
+			if (chunk.is_flush === true || hasIndex) {
+				flush = joinDraft(flush, chunkText);
+			}
+		}
+		return flush;
+	}
+
+	const raw = (completeResult.text ?? "").trim();
+	if (raw === "") return "";
+	const emitted = emittedTakeText.trim();
+	if (emitted === "") return raw;
+	if (raw === emitted) return "";
+	if (raw.startsWith(emitted) && raw.length > emitted.length && /\s/.test(raw[emitted.length]!)) {
+		return raw.slice(emitted.length).trim();
+	}
+	return "";
 }
 
 /**
