@@ -10,6 +10,7 @@ secret input or raw request body is journalled here.
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import json
 import os
@@ -27,7 +28,7 @@ from typing import Any, Literal
 
 from local_operator.server.utils.executors import run_interactive
 from local_operator.session.channel_spend import ChannelSpendRecord
-from local_operator.session.store_failures import BUSY_ERRONAMES
+from local_operator.session.store_failures import BUSY_ERRONAMES, SPACE_ERRNOS
 
 #: How long a lock wait on this store's connections may last, in milliseconds.
 #: Matches the attention store's house window rather than the driver's own
@@ -91,6 +92,32 @@ def _check_owner(st: os.stat_result, path: Path) -> None:
     uid = _current_uid()
     if uid is not None and st.st_uid != uid:
         raise ReceiptStoreSafetyError(f"receipt path is not owned by current user: {path}")
+
+
+def _cantopen_error(path: Path) -> sqlite3.OperationalError:
+    """Return an ``OperationalError`` carrying ``SQLITE_CANTOPEN`` for unopenable paths.
+
+    Preserves SQLite's exact ``SQLITE_CANTOPEN`` classification when a receipt
+    path cannot be opened due to ordinary storage/OS failures (e.g. a directory
+    at the DB path, ``EACCES``, ``EROFS``, ``EIO``) so the desktop error ladder
+    classifies disk-full (HTTP 507) vs unavailable (HTTP 500) identically to
+    direct ``sqlite3.connect``, while keeping ``ReceiptStoreSafetyError`` (HTTP
+    409) strictly for security violations (symlinks, special non-regular files,
+    foreign ownership).
+    """
+    error = sqlite3.OperationalError(f"unable to open database file: {path}")
+    error.sqlite_errorcode = getattr(sqlite3, "SQLITE_CANTOPEN", 14)
+    error.sqlite_errorname = "SQLITE_CANTOPEN"
+    return error
+
+
+def _classify_path_oserror(error: OSError, path: Path) -> Exception:
+    """Map an ``OSError`` from receipt path inspection/open without masking storage errors."""
+    if error.errno == errno.ELOOP:
+        return ReceiptStoreSafetyError(f"receipt path is a symlink: {path}")
+    if error.errno in SPACE_ERRNOS:
+        return error
+    return _cantopen_error(path)
 
 
 def _close_sqlite_connection(conn: sqlite3.Connection) -> None:
@@ -187,11 +214,18 @@ class DesktopReceipts:
                     return None
                 raise ReceiptStoreIdentityError(f"receipt path is absent: {path}") from None
         except OSError as error:
-            raise ReceiptStoreSafetyError(f"receipt path cannot be inspected: {path}") from error
+            classified = _classify_path_oserror(error, path)
+            if classified is error:
+                raise
+            raise classified from error
         if published is not None:
-            if stat.S_ISLNK(published.st_mode) or not stat.S_ISREG(published.st_mode):
-                raise ReceiptStoreSafetyError(f"receipt path is not a regular file: {path}")
+            if stat.S_ISLNK(published.st_mode):
+                raise ReceiptStoreSafetyError(f"receipt path is a symlink: {path}")
             _check_owner(published, path)
+            if stat.S_ISDIR(published.st_mode):
+                raise _cantopen_error(path)
+            if not stat.S_ISREG(published.st_mode):
+                raise ReceiptStoreSafetyError(f"receipt path is not a regular file: {path}")
 
         flags = (os.O_RDWR if create else os.O_RDONLY) | getattr(os, "O_BINARY", 0)
         flags |= getattr(os, "O_NOFOLLOW", 0)
@@ -201,15 +235,24 @@ class DesktopReceipts:
         try:
             fd = os.open(path, flags, 0o600)
             held = os.fstat(fd)
+            _check_owner(held, path)
+            if stat.S_ISDIR(held.st_mode):
+                raise _cantopen_error(path)
             if not stat.S_ISREG(held.st_mode):
                 raise ReceiptStoreSafetyError(f"receipt path is not a regular file: {path}")
-            _check_owner(held, path)
-            if ensure_mode and hasattr(os, "fchmod"):
-                os.fchmod(fd, 0o600)
+            if ensure_mode:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, 0o600)
+                else:
+                    os.chmod(path, 0o600)
             current = path.lstat()
-            if stat.S_ISLNK(current.st_mode) or not stat.S_ISREG(current.st_mode):
-                raise ReceiptStoreSafetyError(f"receipt path is not a regular file: {path}")
+            if stat.S_ISLNK(current.st_mode):
+                raise ReceiptStoreSafetyError(f"receipt path is a symlink: {path}")
             _check_owner(current, path)
+            if stat.S_ISDIR(current.st_mode):
+                raise _cantopen_error(path)
+            if not stat.S_ISREG(current.st_mode):
+                raise ReceiptStoreSafetyError(f"receipt path is not a regular file: {path}")
             if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino):
                 raise ReceiptStoreIdentityError(f"receipt path changed during open: {path}")
             if published is not None and (current.st_dev, current.st_ino) != (
@@ -225,9 +268,10 @@ class DesktopReceipts:
                 return None
             raise ReceiptStoreIdentityError(f"receipt path is absent: {path}") from error
         except OSError as error:
-            raise ReceiptStoreSafetyError(
-                f"receipt path cannot be opened safely: {path}"
-            ) from error
+            classified = _classify_path_oserror(error, path)
+            if classified is error:
+                raise
+            raise classified from error
         finally:
             if fd >= 0:
                 os.close(fd)
@@ -258,12 +302,15 @@ class DesktopReceipts:
             else:
                 raise ReceiptStoreIdentityError("receipt parent is absent") from None
         except OSError as error:
-            raise ReceiptStoreSafetyError(
-                f"receipt parent cannot be inspected: {parent}"
-            ) from error
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-            raise ReceiptStoreSafetyError("receipt parent is not a real directory")
+            classified = _classify_path_oserror(error, parent)
+            if classified is error:
+                raise
+            raise classified from error
+        if stat.S_ISLNK(info.st_mode):
+            raise ReceiptStoreSafetyError("receipt parent is a symlink")
         _check_owner(info, parent)
+        if not stat.S_ISDIR(info.st_mode):
+            raise ReceiptStoreSafetyError("receipt parent is not a real directory")
         return True
 
     def _require_receipts_table(self, db: sqlite3.Connection) -> None:
@@ -586,14 +633,22 @@ class DesktopReceipts:
                 if expected_identity is not None:
                     raise ReceiptStoreIdentityError("receipt database was replaced")
 
-            key = self._checked_identity(
-                self.path, create=False, missing_ok=expected_identity is None
-            )
+            try:
+                key = self._checked_identity(
+                    self.path, create=False, missing_ok=expected_identity is None
+                )
+            except sqlite3.OperationalError as error:
+                operational(error)
+                return None
             if key is None:
                 return None
             if expected_identity is not None and key != expected_identity:
                 raise ReceiptStoreIdentityError("receipt database identity changed")
-            self._check_sidecars_safety_locked()
+            try:
+                self._check_sidecars_safety_locked()
+            except sqlite3.OperationalError as error:
+                operational(error)
+                return None
             try:
                 with closing(
                     sqlite3.connect(
