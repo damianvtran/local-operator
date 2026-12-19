@@ -1199,6 +1199,25 @@ def _inplace_install_kind() -> str | None:
     return None
 
 
+def _no_reload_target() -> bool:
+    """Is there NO interpreter a serve daemon could re-exec onto?
+
+    A daemon moves itself by exec'ing the pointer's interpreter
+    (``server.reload.plan_for``), and without a pointer it refuses — after it has
+    already been signalled. Since ``disk_build`` learned to read an in-place
+    install, a pipx/pip machine HAS a stamp and no pointer, so the stamp check
+    alone no longer stops the signal: this does. An unreadable answer is "no
+    target", because signalling is the act that cannot be taken back.
+    """
+    from local_operator import update
+
+    try:
+        return update.current_interpreter() is None
+    except Exception:  # noqa: BLE001 — an unreadable pointer is no target
+        logger.debug("install interpreter unreadable", exc_info=True)
+        return True
+
+
 def _current_stamp() -> Any:
     """The build the pointer names, or ``None`` when it cannot be read.
 
@@ -1337,7 +1356,7 @@ def reload_serve_daemons(
             from local_operator.i18n.keys import cli_services_status as copy
             from local_operator.i18n.text import tr
 
-            warning = tr("cli.services_status")(copy.restart_inplace_no_pointer(kind=inplace))
+            warning = tr("cli.services_status")(copy.restart_inplace_no_build(kind=inplace))
         else:
             warning = (
                 "warning: this install has no build the pointer can name, so no "
@@ -1346,6 +1365,45 @@ def reload_serve_daemons(
                 "from the install that owns them."
             )
         refreshes.append(ServiceRefresh("serve daemons", warnings=(warning,)))
+        return refreshes
+    if _no_reload_target():
+        # A STAMP BUT NO POINTER: a pipx/pip tree (or a uv tool never migrated) that
+        # was upgraded in place. The build is real and the daemons may well be behind
+        # it, but there is no interpreter for a daemon to move onto, so the signal
+        # would only make it refuse. SIGNAL NOTHING, and say what the drift is — the
+        # old "nothing can be compared" answer was the stamp being None, which it no
+        # longer is here.
+        from local_operator.i18n.keys import cli_services_status as copy
+        from local_operator.i18n.text import tr
+
+        say = tr("cli.services_status")
+        behind = False
+        for record in daemons:
+            name = _serve_name(record)
+            if _serves_current_build(record, stamp):
+                refreshes.append(
+                    ServiceRefresh(name, lines=(f"{name} is already on {_label(stamp)}",))
+                )
+                continue
+            behind = True
+            refreshes.append(
+                ServiceRefresh(
+                    name,
+                    warnings=(
+                        say(
+                            copy.serve_inplace_drift(
+                                name=name,
+                                serving=_record_label(record),
+                                installed=_label(stamp),
+                            )
+                        ),
+                    ),
+                )
+            )
+        if behind:
+            refreshes.append(
+                ServiceRefresh("serve daemons", warnings=(say(copy.serve_inplace_advice()),))
+            )
         return refreshes
     pending: list[Any] = []
 
@@ -1814,7 +1872,7 @@ def status_lines() -> list[str]:
         from local_operator.i18n.keys import cli_services_status as copy
         from local_operator.i18n.text import tr
 
-        install_line = tr("cli.services_status")(copy.install_inplace_no_pointer(kind=inplace))
+        install_line = tr("cli.services_status")(copy.install_inplace_no_build(kind=inplace))
     else:
         install_line = "install: no build the pointer can name, so nothing can be compared"
     lines: list[str] = [install_line]
@@ -1845,11 +1903,15 @@ def status_lines() -> list[str]:
             if len(stuck) > 1
             else "serve daemons: none serving (1 recorded, not serving its address)"
         )
+    # ONE READ of "can a daemon move onto this install at all", for every row: an
+    # in-place install has a stamp and no pointer, and `lop services restart` would
+    # signal nothing there, so no row may promise that it will.
+    movable = stamp is None or not _no_reload_target()
     for record in daemons:
-        lines.extend(_daemon_status_lines(record, stamp))
+        lines.extend(_daemon_status_lines(record, stamp, movable=movable))
     for report in stuck:
         lines.extend(not_serving_lines(report))
-    lines.extend(_fleet_action_lines(daemons, stamp))
+    lines.extend(_fleet_action_lines(daemons, stamp, movable=movable))
     # A restart the update handed to a background worker (it was slow, not
     # failed) reports how it ENDED here, since the update had already exited.
     try:
@@ -1950,7 +2012,7 @@ def _heavy_audit_row(directory: Path) -> list[str]:
     return [tr("cli.services_heavy")(row)]
 
 
-def _fleet_action_lines(daemons: Sequence[Any], stamp: Any) -> list[str]:
+def _fleet_action_lines(daemons: Sequence[Any], stamp: Any, *, movable: bool = True) -> list[str]:
     """What the reader should DO about the fleet, or nothing at all.
 
     The advice is only printed when ``restart`` would actually act on a serve daemon:
@@ -1985,13 +2047,19 @@ def _fleet_action_lines(daemons: Sequence[Any], stamp: Any) -> list[str]:
             from local_operator.i18n.keys import cli_services_status as copy
             from local_operator.i18n.text import tr
 
-            return [tr("cli.services_status")(copy.serve_inplace_no_pointer())]
+            return [tr("cli.services_status")(copy.serve_inplace_no_build())]
         return ["no build to compare against, so no serve daemon can be moved automatically"]
     stale = [r for r in daemons if not _serves_current_build(r, stamp)]
     if not stale:
         return []
-    movable = [r for r in stale if getattr(r, "reloadable", False)]
     if not movable:
+        # AN IN-PLACE INSTALL: a stamp, no pointer, so `restart` signals nothing.
+        from local_operator.i18n.keys import cli_services_status as copy
+        from local_operator.i18n.text import tr
+
+        return [tr("cli.services_status")(copy.serve_inplace_advice())]
+    movable_now = [r for r in stale if getattr(r, "reloadable", False)]
+    if not movable_now:
         # Written to the budget like every other line here — the first version of this
         # sentence was 86 columns, over the budget it was added to protect. And the noun
         # agrees with its count (round 13, R13-3): "the stale ones" over ONE daemon is
@@ -2001,13 +2069,13 @@ def _fleet_action_lines(daemons: Sequence[Any], stamp: Any) -> list[str]:
                 "the stale daemon cannot be moved by `lop services restart`; restart it by hand"
             ]
         return ["the stale ones cannot be moved by `lop services restart`; restart them by hand"]
-    if len(movable) == len(stale):
+    if len(movable_now) == len(stale):
         return ["run `lop services restart` to move the stale ones onto the current build"]
     # ``need`` agrees with its count (code round 12, R12-3): the first version said
     # "1 need restarting by hand" at one, which is right at two and wrong at one.
-    needs = len(stale) - len(movable)
+    needs = len(stale) - len(movable_now)
     return [
-        f"run `lop services restart` for the {len(movable)} it can move; "
+        f"run `lop services restart` for the {len(movable_now)} it can move; "
         f"{needs} need{'s' if needs == 1 else ''} restarting by hand"
     ]
 
@@ -2104,7 +2172,7 @@ def _serve_supervision_lines(record: Any) -> list[str]:
     return ["  " + state, "  " + remedy, "  " + text(copy.restart_supervision_limit())]
 
 
-def _daemon_status_lines(record: Any, stamp: Any) -> list[str]:
+def _daemon_status_lines(record: Any, stamp: Any, *, movable: bool = True) -> list[str]:
     """One daemon's lines: where it is, what it serves, and what that means.
 
     SHORT LINES, AND THE VERDICT LEADS (design review D6). Folding everything onto one
@@ -2145,7 +2213,7 @@ def _daemon_status_lines(record: Any, stamp: Any) -> list[str]:
         return [where, f"  current ({serving})", *_serve_supervision_lines(record)]
     action = (
         "`lop services restart` will move it"
-        if getattr(record, "reloadable", False)
+        if getattr(record, "reloadable", False) and movable
         else "cannot move itself; restart it by hand"
     )
     return [

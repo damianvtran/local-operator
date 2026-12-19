@@ -13,7 +13,7 @@
   },
   "cli.update_daemons.migrate_needs_uv": {
     "role": "lop install migrate refusal (stderr) when a pipx or pip install is asked to migrate on a machine without the uv tool",
-    "note": "Lowercase start like the command's other refusals. `uv`, `lop install migrate` and PATH are literal; keep the backticks. Ends by telling the reader the machine was left untouched."
+    "note": "Lowercase start like the command's other refusals, but the sentence after the full stop starts with a capital. `uv`, `lop install migrate` and PATH are literal; keep the backticks. Ends by telling the reader the machine was left untouched."
   },
   "cli.update_daemons.migrate_next_update": {
     "role": "lop install migrate success output (stdout): why the old installer no longer updates the lop on PATH",
@@ -25,6 +25,6 @@
   },
   "cli.update_daemons.inplace_daemons_advice": {
     "role": "lop update closing warning (stderr) after a pipx or pip install was upgraded in place while serve or supervised daemons are running",
-    "note": "Lowercase start like the command's other warnings. `lop update`, `lop install migrate` and `lop services restart` are literal commands; keep their backticks. Must read as advice, not as a failure of the install."
+    "note": "Lowercase start like the command's other warnings, but the sentence after the full stop starts with a capital. `lop update`, `lop install migrate` and `lop services restart` are literal commands; keep their backticks. Must read as advice, not as a failure of the install."
   }
 }

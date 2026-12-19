@@ -9,8 +9,8 @@ from __future__ import annotations
 from ..messages import Msg
 
 
-def install_inplace_no_pointer(*, kind: str) -> Msg:
-    return Msg("cli.services_status.install_inplace_no_pointer", {"kind": kind})
+def install_inplace_no_build(*, kind: str) -> Msg:
+    return Msg("cli.services_status.install_inplace_no_build", {"kind": kind})
 
 
 def install_service(*, command: str) -> Msg:
@@ -21,16 +21,27 @@ def install_service_help() -> Msg:
     return Msg("cli.services_status.install_service_help", {})
 
 
-def restart_inplace_no_pointer(*, kind: str) -> Msg:
-    return Msg("cli.services_status.restart_inplace_no_pointer", {"kind": kind})
+def restart_inplace_no_build(*, kind: str) -> Msg:
+    return Msg("cli.services_status.restart_inplace_no_build", {"kind": kind})
 
 
 def restart_supervision_limit() -> Msg:
     return Msg("cli.services_status.restart_supervision_limit", {})
 
 
-def serve_inplace_no_pointer() -> Msg:
-    return Msg("cli.services_status.serve_inplace_no_pointer", {})
+def serve_inplace_advice() -> Msg:
+    return Msg("cli.services_status.serve_inplace_advice", {})
+
+
+def serve_inplace_drift(*, name: str, serving: str, installed: str) -> Msg:
+    return Msg(
+        "cli.services_status.serve_inplace_drift",
+        {"name": name, "serving": serving, "installed": installed},
+    )
+
+
+def serve_inplace_no_build() -> Msg:
+    return Msg("cli.services_status.serve_inplace_no_build", {})
 
 
 def serve_install_isolated_home() -> Msg:

@@ -13,7 +13,9 @@
   "cli.services_status.supervision_unknown": "chưa rõ giám sát: không thể xác định unit systemd",
   "cli.services_status.unsupervised_scope": "không được giám sát: {scope}; systemd không thể khởi động lại nó",
   "cli.services_status.unsupervised_unknown": "không được giám sát: không tìm thấy unit systemd; systemd không thể khởi động lại nó",
-  "cli.services_status.restart_inplace_no_pointer": "cảnh báo: đây là bản cài {kind} không có con trỏ thế hệ, nên không dịch vụ nào có thể chuyển sang bản dựng mới và KHÔNG có gì nhận được tín hiệu. Hãy chạy `lop install migrate` rồi `lop services restart`, hoặc khởi động lại ứng dụng và các daemon của nó.",
-  "cli.services_status.install_inplace_no_pointer": "install: bản cài {kind} không có con trỏ thế hệ, nên không thể so sánh hay chuyển dịch vụ từ bản cài này",
-  "cli.services_status.serve_inplace_no_pointer": "không có con trỏ thế hệ, nên không daemon serve nào có thể được chuyển tự động; hãy chạy `lop install migrate` rồi `lop services restart`, hoặc khởi động lại ứng dụng và các daemon của nó"
+  "cli.services_status.restart_inplace_no_build": "cảnh báo: đây là bản cài {kind} không có con trỏ thế hệ và không đọc được bản dựng, nên không daemon serve nào có thể chuyển sang bản dựng mới và KHÔNG daemon serve nào nhận được tín hiệu. `lop services restart` vẫn khởi động lại các daemon được giám sát. Hãy chạy `lop install migrate` rồi `lop services restart`, hoặc khởi động lại ứng dụng và các daemon của nó.",
+  "cli.services_status.install_inplace_no_build": "install: bản cài {kind} không có con trỏ thế hệ và không đọc được bản dựng, nên không thể so sánh các daemon serve với bản cài này",
+  "cli.services_status.serve_inplace_no_build": "không có con trỏ thế hệ và không đọc được bản dựng, nên không daemon serve nào có thể được chuyển tự động; hãy chạy `lop install migrate` rồi `lop services restart`, hoặc khởi động lại ứng dụng và các daemon của nó",
+  "cli.services_status.serve_inplace_drift": "cảnh báo: {name} đang chạy {serving}, nhưng bản cài là {installed}; KHÔNG có tín hiệu nào được gửi tới nó",
+  "cli.services_status.serve_inplace_advice": "Bản cài này không có con trỏ thế hệ, nên `lop services restart` không thể chuyển daemon serve sang bản dựng mới. Hãy khởi động lại ứng dụng hoặc `lop serve`, hoặc chạy `lop install migrate` rồi `lop services restart`."
 }
