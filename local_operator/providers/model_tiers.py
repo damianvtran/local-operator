@@ -259,35 +259,50 @@ def _is_chat_provider(provider: str) -> bool:
 
 
 def _provider_env_vars(provider: str) -> tuple[str, ...]:
-    try:
-        from local_operator.providers.registry import get_provider_definition
+    """Return all canonical environment variable names for ``provider``.
 
+    Reads :func:`local_operator.providers.registry.env_key_names` and
+    :attr:`ProviderDefinition.env_keys` (handling ``str``, ``tuple[str, ...]``,
+    and callable resolvers such as ``_anthropic_env_key`` / ``_bedrock_env_key``).
+    """
+    names: list[str] = []
+    try:
+        from local_operator.providers.registry import (
+            credential_file_names,
+            env_key_names,
+            get_provider_definition,
+        )
+
+        for key_name in (*env_key_names(provider), *credential_file_names(provider)):
+            if isinstance(key_name, str) and key_name.strip() and key_name.strip() not in names:
+                names.append(key_name.strip())
         definition = get_provider_definition(provider)
-        if definition is not None:
-            names: list[str] = []
-            env_var = getattr(definition, "env_var", None)
-            if isinstance(env_var, str) and env_var.strip():
-                names.append(env_var.strip())
-            alt = getattr(definition, "alt_env_vars", ()) or ()
-            for item in alt:
-                if isinstance(item, str) and item.strip() and item.strip() not in names:
-                    names.append(item.strip())
-            return tuple(names)
+        if definition is not None and definition.env_keys is not None:
+            raw_keys = definition.env_keys
+            if isinstance(raw_keys, str) and raw_keys.strip():
+                if raw_keys.strip() not in names:
+                    names.append(raw_keys.strip())
+            elif isinstance(raw_keys, tuple):
+                for item in raw_keys:
+                    if isinstance(item, str) and item.strip() and item.strip() not in names:
+                        names.append(item.strip())
     except Exception:  # noqa: BLE001
         pass
+    if names:
+        return tuple(names)
     fallback_map: dict[str, tuple[str, ...]] = {
-        "anthropic": ("ANTHROPIC_API_KEY",),
+        "anthropic": ("ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"),
         "openai": ("OPENAI_API_KEY",),
-        "google": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+        "google": ("GOOGLE_AI_STUDIO_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"),
         "google-vertex": ("GOOGLE_VERTEX_API_KEY", "VERTEX_API_KEY"),
         "xai": ("XAI_API_KEY",),
         "deepseek": ("DEEPSEEK_API_KEY",),
         "openrouter": ("OPENROUTER_API_KEY",),
         "radient": ("RADIENT_API_KEY",),
         "zai": ("ZAI_API_KEY",),
-        "alibaba": ("DASHSCOPE_API_KEY", "ALIBABA_API_KEY"),
+        "alibaba": ("ALIBABA_CLOUD_API_KEY", "ALIBABA_TOKEN_PLAN_API_KEY", "DASHSCOPE_API_KEY"),
         "mistral": ("MISTRAL_API_KEY",),
-        "meta": ("META_API_KEY",),
+        "meta": ("META_API_KEY", "MODEL_API_KEY"),
         "together": ("TOGETHER_API_KEY",),
     }
     return fallback_map.get(provider, ())
@@ -416,22 +431,51 @@ class ProviderModelTierResolver:
             return None
 
     def _has_env_or_secret(self, provider: str) -> bool:
-        env_names = _provider_env_vars(provider)
-        for env_name in env_names:
-            val = os.environ.get(env_name)
-            if val and val.strip():
-                return True
-        if not env_names:
-            return False
         try:
-            from local_operator.providers.registry import provider_secret_value
+            from local_operator.providers.registry import (
+                env_key_value_accepted,
+                provider_env_key,
+                provider_secret_value,
+            )
 
+            resolved = provider_env_key(provider, base=self._config_dir)
+            if isinstance(resolved, str) and resolved.strip():
+                return True
+            env_names = _provider_env_vars(provider)
+            for env_name in env_names:
+                val = os.environ.get(env_name)
+                if val and val.strip() and env_key_value_accepted(provider, env_name, val.strip()):
+                    return True
             for env_name in env_names:
                 val = provider_secret_value(env_name, base=self._config_dir)
                 if val and str(val).strip():
                     return True
         except Exception:  # noqa: BLE001
-            pass
+            for env_name in _provider_env_vars(provider):
+                val = os.environ.get(env_name)
+                if val and val.strip():
+                    return True
+        # Also honor explicit api_key entries in config.json (zero network I/O).
+        if self._config_dir is not None:
+            try:
+                from local_operator.config import read_config_values
+
+                values = read_config_values(self._config_dir)
+                if isinstance(values, Mapping):
+                    api_keys = values.get("api_keys")
+                    if isinstance(api_keys, Mapping):
+                        cfg_val = api_keys.get(provider)
+                        if isinstance(cfg_val, str) and cfg_val.strip():
+                            return True
+                    providers_cfg = values.get("providers")
+                    if isinstance(providers_cfg, Mapping):
+                        entry = providers_cfg.get(provider)
+                        if isinstance(entry, Mapping):
+                            cfg_key = entry.get("api_key")
+                            if isinstance(cfg_key, str) and cfg_key.strip():
+                                return True
+            except Exception:  # noqa: BLE001
+                pass
         return False
 
     def _storage_provider(self, provider: str) -> str:
@@ -494,13 +538,25 @@ class ProviderModelTierResolver:
             blob = shared_catalogue.cached(self._config_dir)
             if not isinstance(blob, Mapping):
                 return None
-            providers_map = (
-                blob.get("providers") if isinstance(blob.get("providers"), Mapping) else blob
-            )
-            entry = providers_map.get(provider) if isinstance(providers_map, Mapping) else None
-            if not isinstance(entry, Mapping):
-                return None
-            raw_models = entry.get("models")
+
+            raw_models: Any = None
+            # Real shared_catalogue.cached() shape: top-level validated document
+            # ``{"provider": "openai", "models": [...], ...}``.
+            if isinstance(blob.get("models"), Sequence) and not isinstance(
+                blob.get("models"), (str, bytes)
+            ):
+                doc_provider = str(blob.get("provider") or "").strip().lower()
+                if not doc_provider or _canonical_provider(doc_provider) == provider:
+                    raw_models = blob.get("models")
+            # Also accept nested multi-provider map shape ``{"providers": {p: {"models": [...]}}}``.
+            if raw_models is None:
+                providers_map = (
+                    blob.get("providers") if isinstance(blob.get("providers"), Mapping) else blob
+                )
+                entry = providers_map.get(provider) if isinstance(providers_map, Mapping) else None
+                if isinstance(entry, Mapping):
+                    raw_models = entry.get("models")
+
             if not isinstance(raw_models, Sequence) or isinstance(raw_models, (str, bytes)):
                 return None
             ids: set[str] = set()
@@ -516,7 +572,7 @@ class ProviderModelTierResolver:
             return None
 
     def _usage_health_rank(self, provider: str, model_id: str) -> int:
-        """Return 0 (healthy), 1 (unknown/no report), 2 (warning), 3 (depleted)."""
+        """Return 0 (healthy), 1 (unknown/no report), 2 (reserve), 3 (depleted)."""
         if self._config_dir is None:
             return 1
         db_path = self._config_dir / "usage_cache.db"
@@ -524,19 +580,56 @@ class ProviderModelTierResolver:
             return 1
         try:
             from local_operator.providers.usage import usage_health
-            from local_operator.providers.usage_cache import UsageCacheStore
+            from local_operator.providers.usage_cache import (
+                UsageCacheStore,
+                credential_ref_for_row,
+            )
 
-            cache = UsageCacheStore(db_path, read_only=True)
+            cache = UsageCacheStore(db_path, read_only=True, wal_aware=True)
             try:
                 storage = self._storage_provider(provider)
-                read_reports = getattr(cache, "read_provider_reports", None) or getattr(
-                    cache, "list_reports", None
-                )
-                if not callable(read_reports):
+                reports: list[Any] = []
+
+                # 1. Check account-scoped reports matching live AuthStore identities.
+                identities: set[str] = set()
+                for cred in self._provider_credentials(provider):
+                    ref = credential_ref_for_row(cred)
+                    if ref:
+                        identities.add(ref)
+                    cid = getattr(cred, "id", None)
+                    if cid is not None:
+                        identities.add(f"cred:{cid}")
+                    data = getattr(cred, "data", None)
+                    if isinstance(data, Mapping):
+                        for field_name in ("email", "account_id", "identity"):
+                            val = data.get(field_name)
+                            if isinstance(val, str) and val.strip():
+                                identities.add(val.strip())
+                if identities:
+                    acct_report = cache.latest_account_report(storage, identities)
+                    if acct_report is not None:
+                        reports.append(acct_report)
+
+                # 2. Also read every stored usage_reports row for this provider via
+                #    the committed-WAL read-only connection + read_reports_read_only.
+                conn = cache._connect()
+                if conn is not None:
+                    prefix = f"{storage}:"
+                    rows = conn.execute(
+                        "SELECT key FROM usage_reports WHERE provider = ? "
+                        "OR substr(key, 1, ?) = ?",
+                        (storage, len(prefix), prefix),
+                    ).fetchall()
+                    for (key,) in rows:
+                        readable, row_reports = cache.read_reports_read_only(
+                            str(key), include_expired=True
+                        )
+                        if readable and row_reports:
+                            reports.extend(row_reports)
+
+                if not reports:
                     return 1
-                reports = read_reports(storage)
-                if not isinstance(reports, Sequence) or not reports:
-                    return 1
+
                 best = 3
                 for report in reports:
                     health = usage_health(report, model_id)
@@ -545,15 +638,13 @@ class ProviderModelTierResolver:
                         return 0
                     if state == "unknown":
                         best = min(best, 1)
-                    elif state == "warning":
+                    elif state == "reserve":
                         best = min(best, 2)
                     elif state in ("depleted", "exhausted"):
                         best = min(best, 3)
                 return best
             finally:
-                close_fn = getattr(cache, "close", None)
-                if callable(close_fn):
-                    close_fn()
+                cache.close()
         except Exception:  # noqa: BLE001
             return 1
 

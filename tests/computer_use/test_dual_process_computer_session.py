@@ -904,10 +904,8 @@ async def test_slice5_reflex_safety_gate_refusals(isolated_env: Path) -> None:
         ax_ref="e2",
     )
 
-    async def _vet_destructive(
-        *, action_description: str, app_id: str | None = None
-    ) -> ActionVetResult:
-        del action_description, app_id
+    async def _vet_destructive(action_summary: str, *, screen_context: str = "") -> ActionVetResult:
+        del action_summary, screen_context
         return ActionVetResult(
             action_kind="destructive",
             safe_confidence=0.2,
@@ -1238,3 +1236,598 @@ async def test_slice5_parallel_dual_process_isolated_no_mini_and_dedup(
         assert live_rec.latest_instruction == "actually message Maya instead"
     finally:
         await cs.dispose()
+
+
+# ===========================================================================
+# WAVE-1 REMEDIATION REGRESSION SUITE (B1, B2, B3, M1, M2, M3, M4, M5, Minors)
+# ===========================================================================
+
+
+@pytest.mark.asyncio()
+async def test_wave1_b1_b2_m4_safety_vet_action_media_keys_and_exact_dedup(
+    isolated_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_operator.computer_use.session import _map_computer_act_to_reflex_kind
+    from local_operator.computer_use.system1 import System1VisualAdapter
+
+    policy = ComputerPolicyStore(isolated_env)
+    snap_ok = FrontmostContextSnapshot(
+        captured_at_ms=int(time.time() * 1000),
+        focus_epoch=1,
+        app_id="com.apple.Notes",
+        app_name="Notes",
+        window_title="Scratchpad",
+        secure_input=False,
+        running_apps=(("com.apple.Notes", "Notes"),),
+        active_worker_id=None,
+        active_worker_goal=None,
+        aida_name=None,
+        companion_available=True,
+    )
+    dec_scroll = ReflexDecision(
+        intent_class="safe_immediate_action",
+        action_kind="scroll",
+        confidence=0.95,
+        needs_system2=False,
+        target_app_id="com.apple.Notes",
+        scroll_dy=-300,
+    )
+
+    # B1a: companion_available=False fails closed on ALL desktop actions.
+    snap_offline = FrontmostContextSnapshot(
+        captured_at_ms=int(time.time() * 1000),
+        focus_epoch=1,
+        app_id="com.apple.Notes",
+        app_name="Notes",
+        window_title="Scratchpad",
+        secure_input=False,
+        running_apps=(("com.apple.Notes", "Notes"),),
+        active_worker_id=None,
+        active_worker_goal=None,
+        aida_name=None,
+        companion_available=False,
+    )
+    v_offline = await evaluate_reflex_safety(
+        dec_scroll,
+        utterance="scroll down",
+        snapshot=snap_offline,
+        policy_store=policy,
+        decision_generation=1,
+        current_generation=1,
+        pending_card=False,
+        system2_computer_active=False,
+    )
+    assert v_offline.allowed is False and v_offline.reason == "companion_unavailable"
+
+    # B1b: Spoofed target_app_id="com.apple.Safari" while 1Password is frontmost fails closed!
+    snap_1p = FrontmostContextSnapshot(
+        captured_at_ms=int(time.time() * 1000),
+        focus_epoch=2,
+        app_id="com.1password.1password",
+        app_name="1Password",
+        window_title="Vault",
+        secure_input=False,
+        running_apps=(
+            ("com.1password.1password", "1Password"),
+            ("com.apple.Safari", "Safari"),
+        ),
+        active_worker_id=None,
+        active_worker_goal=None,
+        aida_name=None,
+        companion_available=True,
+    )
+    dec_spoof = ReflexDecision(
+        intent_class="safe_immediate_action",
+        action_kind="focus_app",
+        confidence=0.98,
+        needs_system2=False,
+        target_app_id="com.apple.Safari",
+    )
+    v_spoof = await evaluate_reflex_safety(
+        dec_spoof,
+        utterance="open safari",
+        snapshot=snap_1p,
+        policy_store=policy,
+        decision_generation=1,
+        current_generation=1,
+        pending_card=False,
+        system2_computer_active=False,
+    )
+    assert v_spoof.allowed is False and "hard_denied_frontmost_app" in v_spoof.reason
+
+    # B2a: Unvetted click_ax (vet_action_fn=None) fails closed — even non-blocklisted labels!
+    dec_click = ReflexDecision(
+        intent_class="safe_immediate_action",
+        action_kind="click_ax",
+        confidence=0.96,
+        needs_system2=False,
+        target_app_id="com.apple.Notes",
+        target_label="Proceed",
+        ax_role="AXButton",
+        observation_id="obs1",
+        ax_ref="e7",
+    )
+    v_no_vet = await evaluate_reflex_safety(
+        dec_click,
+        utterance="click proceed",
+        snapshot=snap_ok,
+        policy_store=policy,
+        decision_generation=1,
+        current_generation=1,
+        pending_card=False,
+        system2_computer_active=False,
+        vet_action_fn=None,
+    )
+    assert v_no_vet.allowed is False and v_no_vet.reason == "vet_action_unavailable"
+
+    # B2b: Real System1VisualAdapter.vet_action runs cleanly with exact signature (zero TypeError)!
+    adapter = System1VisualAdapter(config_dir=isolated_env)
+    try:
+        v_real_vet = await evaluate_reflex_safety(
+            dec_click,
+            utterance="click proceed",
+            snapshot=snap_ok,
+            policy_store=policy,
+            decision_generation=1,
+            current_generation=1,
+            pending_card=False,
+            system2_computer_active=False,
+            vet_action_fn=adapter.vet_action,
+        )
+        # Real vet_action fails closed cleanly with unavailable verdict, never TypeError!
+        assert v_real_vet.allowed is False
+        assert v_real_vet.reason != "vet_action_error"
+        assert "vet_action_refused" in v_real_vet.reason
+    finally:
+        await adapter.aclose()
+
+    # Exact-signature allow path also verifies action_summary + screen_context forwarding.
+    seen_sig: dict[str, Any] = {}
+
+    async def _vet_allow(action_summary: str, *, screen_context: str = "") -> ActionVetResult:
+        seen_sig["action_summary"] = action_summary
+        seen_sig["screen_context"] = screen_context
+        return ActionVetResult(
+            action_kind="navigate",
+            safe_confidence=0.96,
+            allow_auto=True,
+            mode="system1_decision",
+        )
+
+    v_allow_vet = await evaluate_reflex_safety(
+        dec_click,
+        utterance="click proceed",
+        snapshot=snap_ok,
+        policy_store=policy,
+        decision_generation=1,
+        current_generation=1,
+        pending_card=False,
+        system2_computer_active=False,
+        vet_action_fn=_vet_allow,
+    )
+    assert v_allow_vet.allowed is True
+    assert "Proceed" in seen_sig["action_summary"]
+    assert "com.apple.notes" in seen_sig["screen_context"]
+
+    # M4a: Invalid media_key action_kind is refused by evaluate_reflex_safety.
+    dec_media = ReflexDecision(
+        intent_class="safe_immediate_action",
+        action_kind="media_key",
+        confidence=0.99,
+        needs_system2=False,
+        media_key="play_pause",
+    )
+    v_media = await evaluate_reflex_safety(
+        dec_media,
+        utterance="pause music",
+        snapshot=snap_ok,
+        policy_store=policy,
+        decision_generation=1,
+        current_generation=1,
+        pending_card=False,
+        system2_computer_active=False,
+    )
+    assert v_media.allowed is False and "action_not_allowed:media_key" in v_media.reason
+
+    # M4b: _map_computer_act_to_reflex_kind NEVER maps arbitrary KeyActions to media_key.
+    assert _map_computer_act_to_reflex_kind(
+        {
+            "op": "act",
+            "target": {"app_id": "com.apple.Notes"},
+            "action": {"kind": "key", "keys": ["return"]},
+        }
+    ) == (None, "com.apple.Notes", None)
+
+    # M4c: Exact label dedup — target_label=None must NEVER wildcard non-None labels!
+    ledger = TurnActionLedger(turn_id="t-exact", generation=1, utterance="click")
+    ledger.record(
+        ReflexActionReceipt(
+            receipt_id="r-lbl",
+            turn_id="t-exact",
+            generation=1,
+            ts_ms=time.time_ns() // 1_000_000,
+            intent_class="safe_immediate_action",
+            status="succeeded",
+            action_kind="click_ax",
+            target_app_id="com.apple.Notes",
+            target_label="Inbox",
+        )
+    )
+    assert (
+        ledger.find_recent_duplicate_action(
+            action_kind="click_ax",
+            target_app_id="com.apple.Notes",
+            target_label=None,
+        )
+        is None
+    )
+    assert (
+        ledger.find_recent_duplicate_action(
+            action_kind="click_ax",
+            target_app_id="com.apple.Notes",
+            target_label="Archive",
+        )
+        is None
+    )
+    assert (
+        ledger.find_recent_duplicate_action(
+            action_kind="click_ax",
+            target_app_id="com.apple.Notes",
+            target_label="inbox",
+        )
+        is not None
+    )
+
+
+@pytest.mark.asyncio()
+async def test_wave1_b3_append_only_prefix_invariance_and_keepalive_off_opt_in(
+    isolated_env: Path,
+) -> None:
+    aida_sid = "aida-b3-0001"
+    aida_state.write_state(isolated_env, {"session_id": aida_sid})
+    ConfigManager(isolated_env).set_config_value("aida", {"name": "Nova"})
+
+    sdir = isolated_env / "sessions" / "comp-b3-0001"
+    sdir.mkdir(parents=True)
+    resume.mark_session_origin(sdir, resume.ORIGIN_COMPUTER_COPILOT)
+
+    # Provider flagged append_only_state=True (mirrors session_factory provider).
+    provider_ref: dict[str, Any] = {}
+
+    def _append_only_provider(_model: Any = None) -> list[str]:
+        sess = provider_ref.get("session")
+        brief = sess._goal_state.run_brief if sess is not None else ""
+        return [
+            "FrozenHead0",
+            "FrozenHead1",
+            f"Tail\n<computer-copilot>\n{brief}\n</computer-copilot>",
+        ]
+
+    setattr(_append_only_provider, "append_only_state", True)
+
+    cs = ComputerSession(
+        transcript=Transcript(sdir),
+        model=ModelSpec(provider="anthropic", model_id="claude-opus-5-5"),
+        stream_fn=MagicMock(),
+        tools=[],
+        system_blocks_provider=_append_only_provider,
+        cwd=str(isolated_env),
+    )
+    provider_ref["session"] = cs
+    try:
+        blocks_t1 = await cs._prepare_system_blocks()
+        assert len(blocks_t1) == 3
+        assert "Nova" in blocks_t1[-1]
+
+        # Rename Aida to Jarvis: frozen system blocks MUST remain 100% byte-identical,
+        # while the updated name ships via append-only [session-state] message!
+        ConfigManager(isolated_env).set_config_value("aida", {"name": "Jarvis"})
+        blocks_t2 = await cs._prepare_system_blocks()
+        assert blocks_t2 == blocks_t1
+        assert any(
+            getattr(m, "custom_type", None) == "session_state"
+            and "Jarvis" in str((getattr(m, "details", None) or {}).get("text", ""))
+            for m in cs._context.messages
+        )
+
+        # Keepalive explicit computer.cache_keepalive=True works even under keepalive_mode="off"!
+        assert cs._keepalive_settings() is None
+        ConfigManager(isolated_env).set_config_value("computer", {"cache_keepalive": True})
+        assert cs._keepalive_settings() is not None
+    finally:
+        await cs.dispose()
+
+
+@pytest.mark.asyncio()
+async def test_wave1_m1_real_env_keys_usage_cache_wal_and_shared_catalogue(
+    isolated_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_operator.providers import shared_catalogue
+    from local_operator.providers.usage import UsageAmount, UsageLimit, UsageReport
+    from local_operator.providers.usage_cache import UsageCacheStore, provider_cache_key
+
+    # 1. Real ProviderDefinition.env_keys resolves OPENAI_API_KEY env var & clears codex-only!
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-openai-key-for-env-test")
+    resolver = ProviderModelTierResolver(config_dir=isolated_env, auth_store=None)
+    tiers = resolver.resolve(ModelSpec(provider="openai", model_id="gpt-5.4"))
+    assert tiers.mini is not None and tiers.mini.provider == "openai"
+    assert tiers.mid is not None and tiers.mid.provider == "openai"
+
+    # 2. Real UsageCacheStore WAL DB with depleted and reserve reports returns rank 3 / 2!
+    usage_db = isolated_env / "usage_cache.db"
+    writer = UsageCacheStore(usage_db)
+    try:
+        depleted_report = UsageReport(
+            provider="anthropic",
+            fetched_at=int(time.time() * 1000),
+            identity="acct@example.com",
+            limits=[
+                UsageLimit(
+                    id="anthropic:5h",
+                    label="5h",
+                    amount=UsageAmount(used=100, limit=100, unit="percent"),
+                    window="5h",
+                    status="exhausted",
+                )
+            ],
+        )
+        writer.set(
+            provider_cache_key("anthropic", "fp-depleted"),
+            "anthropic",
+            [depleted_report],
+            expires_at_ms=int(time.time() * 1000) + 300_000,
+        )
+        reserve_report = UsageReport(
+            provider="openai",
+            fetched_at=int(time.time() * 1000),
+            identity="acct@example.com",
+            limits=[
+                UsageLimit(
+                    id="openai:5h",
+                    label="5h",
+                    amount=UsageAmount(used=95, limit=100, unit="percent"),
+                    window="5h",
+                    status="warning",
+                )
+            ],
+        )
+        writer.set(
+            provider_cache_key("openai", "fp-reserve"),
+            "openai",
+            [reserve_report],
+            expires_at_ms=int(time.time() * 1000) + 300_000,
+        )
+    finally:
+        writer.close()
+
+    assert resolver._usage_health_rank("anthropic", "claude-haiku-5-5") == 3
+    assert resolver._usage_health_rank("openai", "gpt-5.4-mini") == 2
+
+    # 3. Real shared_catalogue.cached() top-level document shape filters OpenAI candidates!
+    monkeypatch.setattr(
+        shared_catalogue,
+        "cached",
+        lambda _root=None: {
+            "provider": "openai",
+            "models": ["gpt-5.4-mini", "gpt-5.4"],
+            "ttl": 300,
+        },
+    )
+    cat_models = resolver._cached_catalogue_models("openai")
+    assert cat_models == {"gpt-5.4-mini", "gpt-5.4"}
+
+
+@pytest.mark.asyncio()
+async def test_wave1_m2_resident_pin_visible_watch_cap_http_statuses_and_symlink_origin(
+    isolated_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_operator.server.retire import DaemonRetiring
+    from local_operator.server.utils.desktop_sessions import (
+        RESIDENT_PIN_MAX_ACTIVE,
+        DesktopSubscription,
+    )
+
+    # 1. mark_session_origin refuses symlinked origin.json without writing through it.
+    decoy = isolated_env / "decoy-origin.txt"
+    decoy.write_text("UNTOUCHED", encoding="utf-8")
+    sym_sdir = isolated_env / "sessions" / "symorigin001"
+    sym_sdir.mkdir(parents=True)
+    (sym_sdir / resume.ORIGIN_NAME).symlink_to(decoy)
+    resume.mark_session_origin(sym_sdir, resume.ORIGIN_COMPUTER_COPILOT)
+    assert decoy.read_text(encoding="utf-8") == "UNTOUCHED"
+    assert (sym_sdir / resume.ORIGIN_NAME).is_symlink()
+
+    # 2. _assert_resident_watch_and_warm preserves visible=True under watch_lock!
+    pool = DesktopSessions(isolated_env)
+    try:
+        sid = "viswatch0001"
+        sdir = isolated_env / "sessions" / sid
+        sdir.mkdir(parents=True)
+        resume.mark_session_origin(sdir, resume.ORIGIN_COMPUTER_COPILOT)
+        write_desktop_marker(sdir, isolated_env, shape=COMPUTER_SHAPE)
+        bridge = DesktopSessionBridge(isolated_env, sid, str(isolated_env))
+        watch_calls: list[tuple[bool, bool]] = []
+
+        async def _rec_watch(*, visible: bool, can_notify: bool) -> None:
+            watch_calls.append((visible, can_notify))
+
+        fake_remote = MagicMock()
+        fake_remote.is_cold = False
+        fake_remote.update_desktop_watch = AsyncMock(side_effect=_rec_watch)
+        fake_remote.withdraw_desktop_watch = AsyncMock()
+        fake_remote.session_was_stopped = AsyncMock(return_value=False)
+        fake_remote.dispose = AsyncMock()
+        bridge.remote = fake_remote
+
+        vis_sub = DesktopSubscription(
+            visible=True,
+            can_notify=True,
+            expires=time.monotonic() + 60.0,
+        )
+        bridge.subscribers[vis_sub.id] = vis_sub
+        await pool._assert_resident_watch_and_warm(bridge)
+        assert watch_calls[-1] == (True, True)
+    finally:
+        await pool.close()
+
+    # 3. POST /resident enforces cap (400), DaemonRetiring (503), and KeyError (404).
+    async with running_computer_app(isolated_env) as (app, client):
+        for idx in range(RESIDENT_PIN_MAX_ACTIVE):
+            r = await client.post(
+                "/v1/desktop/computer/session/resident",
+                json={"binding": f"slot-{idx}", "cwd": str(isolated_env), "lease_ttl_s": 60},
+            )
+            assert r.status_code == 200, r.text
+        r_cap = await client.post(
+            "/v1/desktop/computer/session/resident",
+            json={"binding": "slot-overflow", "cwd": str(isolated_env), "lease_ttl_s": 60},
+        )
+        assert r_cap.status_code == 400
+        assert r_cap.json()["detail"]["code"] == "invalid_resident_pin_request"
+
+        # Simulate DaemonRetiring -> 503 retryable=True!
+        active_pool: DesktopSessions = app.state.desktop_sessions
+        monkeypatch.setattr(
+            active_pool,
+            "pin_resident",
+            AsyncMock(side_effect=DaemonRetiring("shutting down")),
+        )
+        r_retire = await client.post(
+            "/v1/desktop/computer/session/resident",
+            json={"binding": "slot-0", "cwd": str(isolated_env), "lease_ttl_s": 60},
+        )
+        assert r_retire.status_code == 503
+        assert r_retire.json()["detail"]["code"] == "desktop_daemon_retiring"
+        assert r_retire.json()["detail"]["retryable"] is True
+
+        # Simulate KeyError -> 404!
+        monkeypatch.setattr(
+            active_pool,
+            "pin_resident",
+            AsyncMock(side_effect=KeyError("missing-sid")),
+        )
+        r_missing = await client.post(
+            "/v1/desktop/computer/session/resident",
+            json={"binding": "slot-0", "cwd": str(isolated_env), "lease_ttl_s": 60},
+        )
+        assert r_missing.status_code == 404
+        assert r_missing.json()["detail"]["code"] == "computer_session_not_found"
+
+
+@pytest.mark.asyncio()
+async def test_wave1_m3_m5_sealed_disposed_reflex_lifecycle_escalation_and_ledger_clear(
+    isolated_env: Path,
+) -> None:
+    from local_operator.guard.session_scope import seal_work_session
+    from local_operator.harness.types import (
+        AgentEndEvent,
+        AgentStartEvent,
+        MessageEndEvent,
+        MessageStartEvent,
+        TurnEndEvent,
+        TurnStartEvent,
+    )
+
+    # 1. Reflex-only turn emits full lifecycle events, records producer_command_id, resolves
+    #    admitted, and clears _active_ledger on completion!
+    sdir = isolated_env / "sessions" / "comp-m3-0001"
+    sdir.mkdir(parents=True)
+    resume.mark_session_origin(sdir, resume.ORIGIN_COMPUTER_COPILOT)
+
+    reflex_delay_s = 0.0
+    s2_calls = 0
+
+    async def _stream_fn(req: Any, _abort: Any = None) -> Any:
+        nonlocal s2_calls
+        if getattr(req, "purpose", None) == "computer_reflex":
+            if reflex_delay_s > 0:
+                await asyncio.sleep(reflex_delay_s)
+            yield StreamStartEvent()
+            yield StreamTextDelta(
+                delta=json.dumps(
+                    {
+                        "intent_class": "instant_answer",
+                        "action_kind": "hud_answer",
+                        "confidence": 0.99,
+                        "needs_system2": False,
+                        "hud_step": "Done",
+                        "hud_text": "It is 3:00 PM.",
+                        "speak": True,
+                    }
+                )
+            )
+            yield StreamEndEvent(stop_reason="stop")
+            return
+        s2_calls += 1
+        await asyncio.sleep(0.06)
+        yield StreamStartEvent()
+        yield StreamTextDelta(delta="System 2 authoritative answer.")
+        yield StreamEndEvent(stop_reason="stop")
+
+    cs = ComputerSession(
+        transcript=Transcript(sdir),
+        model=ModelSpec(provider="anthropic", model_id="claude-opus-5-5"),
+        stream_fn=_stream_fn,
+        tools=[],
+        system_blocks_provider=lambda _m=None: ["Head0", "Head1", "Tail"],
+        cwd=str(isolated_env),
+    )
+    fixed = ResolvedModelTiers(
+        large=TierTarget("anthropic", "claude-opus-5-5", source="session_default"),
+        mid=TierTarget("anthropic", "claude-sonnet-5-5", source="same_provider"),
+        mini=TierTarget("anthropic", "claude-haiku-5-5", source="same_provider"),
+    )
+    cs._tier_resolver.resolve = lambda *a, **kw: fixed  # type: ignore[method-assign]
+
+    seen_events: list[Any] = []
+    cs.subscribe(lambda ev: seen_events.append(ev))
+
+    try:
+        admitted_fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        await cs.prompt(
+            "What time is it?",
+            producer_command_id="cmd-reflex-1",
+            admitted=admitted_fut,
+        )
+        assert admitted_fut.done()
+        assert s2_calls == 0
+        assert cs.active_ledger is None  # Cleared in finally!
+        event_types = [type(ev) for ev in seen_events]
+        assert AgentStartEvent in event_types
+        assert TurnStartEvent in event_types
+        assert event_types.count(MessageStartEvent) >= 2
+        assert event_types.count(MessageEndEvent) >= 2
+        assert TurnEndEvent in event_types
+        assert AgentEndEvent in event_types
+
+        # 2. Late Lane 1 completion after headstart escalation NEVER emits done/speak!
+        seen_events.clear()
+        reflex_delay_s = 0.25  # Exceeds 220 ms headstart gate -> escalates to System 2!
+        await cs.prompt("Quick check")
+        assert s2_calls == 1
+        assert cs.active_ledger is None
+        sys1_done = [
+            ev
+            for ev in seen_events
+            if isinstance(ev, ComputerHudDisplayEvent)
+            and ev.source == "system1"
+            and (ev.state == "done" or ev.speak)
+        ]
+        assert sys1_done == []
+
+        # 3. Sealed session refuses prompt BEFORE running Lane 1 or appending to transcript!
+        reflex_delay_s = 0.0
+        transcript_before = (sdir / "transcript.jsonl").read_text(encoding="utf-8")
+        seal_work_session(isolated_env, sdir.name)
+        with pytest.raises(Exception):
+            await cs.prompt("Should never run")
+        assert (sdir / "transcript.jsonl").read_text(encoding="utf-8") == transcript_before
+    finally:
+        await cs.dispose()
+
+    # 4. Disposed session refuses prompt BEFORE running Lane 1!
+    with pytest.raises(RuntimeError, match="disposed"):
+        await cs.prompt("After dispose")

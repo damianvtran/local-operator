@@ -83,6 +83,7 @@ from local_operator.resume import (
 )
 from local_operator.server.desktop import require_desktop
 from local_operator.server.models.schemas import CRUDResponse
+from local_operator.server.retire import DaemonRetiring
 from local_operator.server.routes.desktop_sessions import (
     RUNTIME_BUSY_RETRY_AFTER_MS,
     CreateSession,
@@ -736,6 +737,27 @@ async def pin_computer_resident_session(
                 lease_expires_at_ms=pin_info["lease_expires_at_ms"],
             )
         )
+    except DaemonRetiring:
+        raise _session_http_error(
+            session_registry.SessionRegistryError(
+                "desktop_daemon_retiring", status=503, retryable=True
+            )
+        ) from None
+    except KeyError:
+        raise _session_http_error(
+            session_registry.SessionRegistryError(
+                "computer_session_not_found", status=404, retryable=False
+            )
+        ) from None
+    except ValueError as error:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "invalid_resident_pin_request",
+                "message": str(error),
+                "retryable": False,
+            },
+        ) from None
     except session_registry.SessionRegistryError as error:
         raise _session_http_error(error) from None
     except ReceiptStoreIdentityError:

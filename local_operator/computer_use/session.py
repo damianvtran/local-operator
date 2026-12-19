@@ -27,6 +27,7 @@ import logging
 import time
 import uuid
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from local_operator.clients._http import scrub_secrets
@@ -53,6 +54,8 @@ from local_operator.computer_use.hud_tool import (
 from local_operator.computer_use.policy import ComputerPolicyStore
 from local_operator.harness.types import (
     AbortSignal,
+    AgentEndEvent,
+    AgentStartEvent,
     AgentTool,
     AudioContent,
     ComputerHudDisplayEvent,
@@ -62,9 +65,12 @@ from local_operator.harness.types import (
     DocumentContent,
     ImageContent,
     Message,
+    MessageEndEvent,
+    MessageStartEvent,
     TextContent,
     ToolResult,
-    one_turn_scrubbed_text,
+    TurnEndEvent,
+    TurnStartEvent,
 )
 from local_operator.providers.model_tiers import (
     ProviderModelTierResolver,
@@ -122,15 +128,20 @@ def _map_computer_act_to_reflex_kind(
     kind = str(action.get("kind") or "").strip()
     if kind == "scroll":
         return "scroll", target_app_id, None
-    if kind == "key":
-        keys = action.get("keys")
-        if isinstance(keys, (list, tuple)) and len(keys) == 1:
-            return "media_key", target_app_id, str(keys[0])
-        return None, target_app_id, None
     if kind == "ax_action":
+        ax_op = str(action.get("ax_op") or "press").strip()
+        if ax_op != "press":
+            return None, target_app_id, None
         label = str(action.get("label") or action.get("ref") or "").strip() or None
         return "click_ax", target_app_id, label
     return None, target_app_id, None
+
+
+@dataclass
+class _EscalationGate:
+    """Shared mutable fence flipped the instant a 220 ms headstart escalates to System 2."""
+
+    escalated: bool = False
 
 
 class ComputerSession(Session):
@@ -147,7 +158,7 @@ class ComputerSession(Session):
         self._reflex_bench = ReflexRouteBench()
         self._action_gate = asyncio.Lock()
         self._system2_computer_active: bool = False
-        self._active_one_turn_request: Any = None
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._desktop_context_cache = DesktopContextCache(
             config_dir=self._config_dir,
             session_id=self._session_id,
@@ -370,15 +381,11 @@ class ComputerSession(Session):
     # -- HUD display emission & secret scrubbing -----------------------------
 
     def _scrub_hud_value(self, raw: str, *, max_chars: int) -> str:
-        """Scrub one-turn and session secrets from HUD text before clamping."""
+        """Scrub session secrets and credential shapes from HUD text before clamping."""
         text = raw or ""
         if not text:
             return ""
-        # 1. Active one-turn secret scope (fail closed to static fallback if present).
-        active_req = getattr(self, "_active_one_turn_request", None)
-        if active_req is not None and getattr(active_req, "_one_turn_secrets", None):
-            text = one_turn_scrubbed_text(active_req, text, fallback="Status updated.")
-        # 2. Session VariableStore redaction (exact values + credential shapes).
+        # 1. Session VariableStore redaction (exact values + credential shapes).
         if getattr(self, "_variables", None) is not None:
             text = self._redact_tool_result_text(text)
             # Also explicitly scrub any raw variable secret values via scrub_secrets.
@@ -395,7 +402,7 @@ class ComputerSession(Session):
                         pass
             if secret_values:
                 text = scrub_secrets(text, secret_values)
-        # 3. Unconditional credential-shape scrubbing (covers sessions with no VariableStore).
+        # 2. Unconditional credential-shape scrubbing (covers sessions with no VariableStore).
         text = scrub_shapes(text)
         return text[:max_chars]
 
@@ -477,30 +484,33 @@ class ComputerSession(Session):
     async def _prepare_system_blocks(
         self, model: Any = None, *, commit_state: bool = True
     ) -> list[str]:
-        """Refresh volatile Aida awareness without touching frozen ``system_blocks[:2]``."""
-        # Update only the volatile run_brief (which lands AFTER the frozen head
-        # blocks). Never mutate self._frozen_system_blocks[:2].
+        """Refresh volatile Aida awareness without breaking frozen prompt-cache prefix.
+
+        Under ``append_only_state=True``, ``super()._prepare_system_blocks()``
+        already emits any change in ``self._goal_state.run_brief`` as an
+        append-only ``[session-state]`` delta while keeping
+        ``self._frozen_system_blocks`` 100% byte-identical across turns and
+        Aida renames. Only legacy non-append-only providers append the
+        directive to ``blocks[-1]``.
+        """
         updated_preamble = self._build_computer_preamble()
         if self._goal_state.run_brief != updated_preamble:
             self._goal_state.run_brief = updated_preamble
             self._goal_state.run_brief_tag = "computer-copilot"
         blocks = await super()._prepare_system_blocks(model, commit_state=commit_state)
-        directive = self._build_aida_directive()
-        if directive and len(blocks) >= 3 and directive not in blocks[-1]:
-            blocks = list(blocks)
-            blocks[-1] = f"{blocks[-1]}\n\n{directive}" if blocks[-1] else directive
-            if getattr(self, "_context", None) is not None:
-                self._context.system_blocks = list(blocks)
+        if not getattr(self._system_blocks_provider, "append_only_state", False):
+            directive = self._build_aida_directive()
+            if directive and len(blocks) >= 3 and directive not in blocks[-1]:
+                blocks = list(blocks)
+                blocks[-1] = f"{blocks[-1]}\n\n{directive}" if blocks[-1] else directive
+                if getattr(self, "_context", None) is not None:
+                    self._context.system_blocks = list(blocks)
         return blocks
 
     # -- Opt-in prompt-cache keepalive ---------------------------------------
 
-    def _keepalive_covers(self, mode: str) -> bool:
-        """Opt resident Computer sessions into keepalive under always_on or config opt-in."""
-        if super()._keepalive_covers(mode):
-            return True
-        if mode == "always_on":
-            return True
+    def _computer_cache_keepalive_opted_in(self) -> bool:
+        """Return True when ``computer.cache_keepalive`` is explicitly enabled in config."""
         try:
             from local_operator.config import read_config_values
 
@@ -512,6 +522,27 @@ class ComputerSession(Session):
         except Exception:  # noqa: BLE001 — fail closed on unreadable config
             return False
         return False
+
+    def _keepalive_settings(self) -> Any | None:
+        """Honor explicit ``computer.cache_keepalive=True`` even when global mode is ``off``."""
+        base = super()._keepalive_settings()
+        if base is not None:
+            return base
+        if self._disposed or self._parent_session_id:
+            return None
+        if not self._computer_cache_keepalive_opted_in():
+            return None
+        from local_operator.compaction import api as compaction_api
+
+        return self._compaction_settings or compaction_api.CompactionSettings()
+
+    def _keepalive_covers(self, mode: str) -> bool:
+        """Opt resident Computer sessions into keepalive under always_on or config opt-in."""
+        if super()._keepalive_covers(mode):
+            return True
+        if mode == "always_on":
+            return True
+        return self._computer_cache_keepalive_opted_in()
 
     # -- Transient TurnActionLedger injection into System 2 ------------------
 
@@ -562,6 +593,7 @@ class ComputerSession(Session):
         abort: AbortSignal,
         headstart_done: asyncio.Event | None = None,
         allow_skip_system2: bool = False,
+        escalation_gate: _EscalationGate | None = None,
     ) -> None:
         """Execute Lane 1 (System-1 fast reflex on ``mini``, ``isolated=True``)."""
         try:
@@ -596,6 +628,8 @@ class ComputerSession(Session):
             if decision is None or generation != self._turn_generation or abort.aborted:
                 return
 
+            escalated = escalation_gate is not None and escalation_gate.escalated
+
             # Emit fast System-1 HUD cue immediately when still current generation.
             if decision.intent_class == "delegate_or_plan":
                 step = decision.hud_step or "Thinking…"
@@ -614,6 +648,7 @@ class ComputerSession(Session):
             if decision.intent_class == "instant_answer":
                 can_skip_s2 = (
                     allow_skip_system2
+                    and not escalated
                     and not decision.needs_system2
                     and decision.confidence >= REFLEX_SKIP_S2_CONFIDENCE
                     and bool(decision.hud_text.strip())
@@ -630,6 +665,8 @@ class ComputerSession(Session):
                         hud_text=decision.hud_text,
                     )
                 )
+                # Once escalated to System 2, NEVER emit state="done" or speak=True
+                # from a late Lane 1 completion while System 2 is mid-turn.
                 self.emit_hud_display(
                     text=decision.hud_text,
                     state="done" if can_skip_s2 else "answering",
@@ -651,10 +688,15 @@ class ComputerSession(Session):
                 else ComputerPolicyStore(self._config_dir)
             )
             vet_fn = None
-            if decision.action_kind == "click_ax" and controller is not None:
-                adapter = getattr(controller, "_system1_adapter", None)
-                if adapter is not None:
+            if decision.action_kind == "click_ax":
+                # Always resolve real System1VisualAdapter.vet_action via the lazy
+                # worker controller; if unavailable, evaluate_reflex_safety fails closed.
+                try:
+                    vet_controller = self._ensure_computer_worker()
+                    adapter = vet_controller.system1_adapter
                     vet_fn = adapter.vet_action
+                except Exception:  # noqa: BLE001 — fail closed inside safety gate
+                    vet_fn = None
 
             async with self._action_gate:
                 verdict = await evaluate_reflex_safety(
@@ -685,7 +727,6 @@ class ComputerSession(Session):
                                     "focus_app",
                                     "open_app",
                                     "scroll",
-                                    "media_key",
                                     "click_ax",
                                     "worker_start",
                                 }
@@ -724,14 +765,19 @@ class ComputerSession(Session):
                     )
 
                 active_controller = self._ensure_computer_worker()
-                ok, worker_id, err = await execute_safe_reflex_action(
-                    decision=decision,
-                    normalized_app_id=verdict.normalized_app_id,
-                    session_id=self._session_id,
-                    turn_id=turn_id,
-                    controller=active_controller,
-                    mid_tier=tiers.mid,
-                )
+                try:
+                    ok, worker_id, err = await execute_safe_reflex_action(
+                        decision=decision,
+                        normalized_app_id=verdict.normalized_app_id,
+                        session_id=self._session_id,
+                        turn_id=turn_id,
+                        controller=active_controller,
+                        mid_tier=tiers.mid,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 — record failed receipt & clear acting HUD
+                    ok, worker_id, err = False, None, f"{type(exc).__name__}: {exc}"
                 status: Literal["succeeded", "failed"] = "succeeded" if ok else "failed"
                 ledger.record(
                     ReflexActionReceipt(
@@ -749,9 +795,26 @@ class ComputerSession(Session):
                         error=err,
                     )
                 )
+                if not ok:
+                    # Never leave the HUD stranded in state="acting" after a failed reflex RPC.
+                    if generation == self._turn_generation:
+                        self.emit_hud_display(
+                            text="",
+                            state="thinking",
+                            step="Continuing…",
+                            speak=False,
+                            mode="replace",
+                            source="system1",
+                            turn_id=turn_id,
+                            generation=generation,
+                        )
+                    return
+
+                escalated_now = escalation_gate is not None and escalation_gate.escalated
                 can_skip_s2 = (
                     ok
                     and allow_skip_system2
+                    and not escalated_now
                     and not decision.needs_system2
                     and decision.confidence >= REFLEX_SKIP_S2_CONFIDENCE
                     and decision.action_kind != "worker_start"
@@ -785,18 +848,59 @@ class ComputerSession(Session):
         user_text: str,
         assistant_text: str,
         message_id: str | None = None,
+        producer_command_id: str | None = None,
         admitted: asyncio.Future[None] | None = None,
     ) -> None:
-        """Persist a clean user + assistant transcript pair when Lane 1 resolved a trivial turn."""
+        """Persist transcript & emit full lifecycle events when Lane 1 resolved a trivial turn."""
         extra: dict[str, Any] = {}
         if message_id:
             extra["id"] = message_id
         user_msg = Message.user(user_text, **extra)
         assistant_msg = Message.assistant(assistant_text)
-        await self._transcript.append_messages([user_msg, assistant_msg])
-        self._context.messages.extend([user_msg, assistant_msg])
-        if admitted is not None and not admitted.done():
-            admitted.set_result(None)
+
+        await self._emit(AgentStartEvent())
+        await self._emit(TurnStartEvent())
+        try:
+            await self._transcript.append_message(
+                user_msg,
+                producer_command_id=producer_command_id,
+            )
+            self._context.messages.append(user_msg)
+            if admitted is not None and not admitted.done():
+                admitted.set_result(None)
+            await self._emit(MessageStartEvent(message=user_msg))
+            await self._emit(MessageEndEvent(message=user_msg))
+
+            await self._transcript.append_message(assistant_msg)
+            self._context.messages.append(assistant_msg)
+            await self._emit(MessageStartEvent(message=assistant_msg))
+            await self._emit(MessageEndEvent(message=assistant_msg))
+
+            await self._emit(TurnEndEvent(message=assistant_msg))
+            await self._emit(AgentEndEvent(messages=[user_msg, assistant_msg]))
+        finally:
+            self.refresh_frontend_state()
+
+    def _check_base_prompt_admission(self) -> None:
+        """Mirror base ``Session.prompt`` admission guards before any Lane 1 work."""
+        if self._disposed:
+            raise RuntimeError("session is disposed")
+        from local_operator.guard.session_scope import require_session_writable
+
+        require_session_writable(self._config_dir, self._session_id)
+        if self._standalone_agent_recovery is not None:
+            from local_operator.session.errors import AttachmentUnavailable
+
+            raise AttachmentUnavailable()
+        self._require_team_follow_handoff()
+        if self._turn_lock.locked():
+            from local_operator.session.errors import TURN_IN_FLIGHT, TurnInFlight
+
+            raise TurnInFlight(
+                "context compaction is running; the prompt can be sent once it finishes"
+                if self._compacting
+                else TURN_IN_FLIGHT
+            )
 
     async def prompt(
         self,
@@ -820,16 +924,14 @@ class ComputerSession(Session):
         inline_ui: bool | None = None,
     ) -> None:
         """Hybrid dual-process turn entry: System-1 fast reflex || System-2 reasoning."""
-        # Harness injections, loop iterations, or multimodal/file prompts bypass Lane 1.
-        if (
-            harness_injected
-            or _loop_iteration
-            or images
-            or audio
-            or documents
-            or not text.strip()
-            or self._turn_lock.locked()
-        ):
+        # Harness injections, loop iterations, or multimodal/file prompts bypass Lane 1,
+        # but STILL advance generation and clear any stale ledger so Turn 1 never leaks!
+        if harness_injected or _loop_iteration or images or audio or documents or not text.strip():
+            if not self._turn_lock.locked():
+                self._cancel_reflex_lane("bypass_turn")
+                self._turn_generation += 1
+                self._active_ledger = None
+                self._system2_computer_active = False
             await super().prompt(
                 text,
                 images,
@@ -851,6 +953,10 @@ class ComputerSession(Session):
             )
             return
 
+        # 0. Fail closed on disposed, Guard-sealed, recovery-blocked, or busy sessions
+        #    BEFORE launching Lane 1 or touching transcript/HUD!
+        self._check_base_prompt_admission()
+
         # 1. Monotonic fence + fresh TurnActionLedger.
         self._cancel_reflex_lane("new_turn")
         self._turn_generation += 1
@@ -864,6 +970,7 @@ class ComputerSession(Session):
             utterance=text,
         )
         self._active_ledger = ledger
+        escalation_gate = _EscalationGate(escalated=False)
 
         # 2. Non-blocking cached desktop context snapshot (<=40 ms cap) + tier lookup (<0.2 ms).
         controller = getattr(self, "_computer_worker", None)
@@ -901,46 +1008,77 @@ class ComputerSession(Session):
             )
             ledger.reflex_outcome = "no_mini_ack"
         elif track == "headstart_220ms":
-            # Short single-clause utterance: give Lane 1 up to 220 ms head-start.
-            abort = AbortSignal()
-            self._reflex_abort = abort
-            done_evt = asyncio.Event()
-            task = asyncio.create_task(
-                self._run_reflex_lane(
-                    utterance=text,
-                    turn_id=turn_id,
-                    generation=generation,
-                    snapshot=snapshot,
-                    tiers=tiers,
-                    ledger=ledger,
-                    abort=abort,
-                    headstart_done=done_evt,
-                    allow_skip_system2=True,
+            # Run the 220 ms headstart AND any reflex-only completion strictly INSIDE
+            # self._turn_lock after re-checking dispose/seal guards so no concurrent
+            # prompt, compaction, or sealed session can race with Lane 1!
+            resolved_alone = False
+            async with self._turn_lock:
+                if self._disposed:
+                    self._active_ledger = None
+                    raise RuntimeError("session is disposed")
+                from local_operator.guard.session_scope import require_session_writable
+
+                require_session_writable(self._config_dir, self._session_id)
+
+                abort = AbortSignal()
+                self._reflex_abort = abort
+                done_evt = asyncio.Event()
+                task = asyncio.create_task(
+                    self._run_reflex_lane(
+                        utterance=text,
+                        turn_id=turn_id,
+                        generation=generation,
+                        snapshot=snapshot,
+                        tiers=tiers,
+                        ledger=ledger,
+                        abort=abort,
+                        headstart_done=done_evt,
+                        allow_skip_system2=True,
+                        escalation_gate=escalation_gate,
+                    )
                 )
-            )
-            self._reflex_task = task
-            try:
-                await asyncio.wait_for(done_evt.wait(), timeout=HEAD_START_CAP_S)
-            except asyncio.TimeoutError:
-                ledger.reflex_outcome = "headstart_escalated"
-            if ledger.reflex_outcome == "skipped_s2" and generation == self._turn_generation:
-                last_hud = next(
-                    (
-                        r.hud_text
-                        for r in reversed(ledger.receipts)
-                        if r.hud_text and r.status == "succeeded"
-                    ),
-                    "Done.",
-                )
-                await self._record_reflex_only_turn(
-                    user_text=text,
-                    assistant_text=last_hud,
-                    message_id=message_id,
-                    admitted=admitted,
-                )
+                self._reflex_task = task
+                try:
+                    await asyncio.wait_for(done_evt.wait(), timeout=HEAD_START_CAP_S)
+                except asyncio.TimeoutError:
+                    escalation_gate.escalated = True
+                    ledger.reflex_outcome = "headstart_escalated"
+
+                if (
+                    not escalation_gate.escalated
+                    and ledger.reflex_outcome == "skipped_s2"
+                    and generation == self._turn_generation
+                    and not self._disposed
+                ):
+                    last_hud = next(
+                        (
+                            r.hud_text
+                            for r in reversed(ledger.receipts)
+                            if r.hud_text and r.status == "succeeded"
+                        ),
+                        "Done.",
+                    )
+                    try:
+                        await self._record_reflex_only_turn(
+                            user_text=text,
+                            assistant_text=last_hud,
+                            message_id=message_id,
+                            producer_command_id=producer_command_id,
+                            admitted=admitted,
+                        )
+                    finally:
+                        if self._active_ledger is ledger:
+                            self._active_ledger = None
+                    resolved_alone = True
+                else:
+                    # Flip fence BEFORE releasing _turn_lock so late Lane 1 completion
+                    # can never emit state="done" while System 2 runs.
+                    escalation_gate.escalated = True
+            if resolved_alone:
                 return
         else:
             # Complex / contextual / delegation turn: launch Lane 1 || Lane 2 at t = 0 ms!
+            escalation_gate.escalated = True
             ledger.reflex_outcome = "parallel_s2"
             abort = AbortSignal()
             self._reflex_abort = abort
@@ -955,6 +1093,7 @@ class ComputerSession(Session):
                     abort=abort,
                     headstart_done=None,
                     allow_skip_system2=False,
+                    escalation_gate=escalation_gate,
                 )
             )
 
@@ -981,6 +1120,9 @@ class ComputerSession(Session):
         finally:
             if self._turn_generation == generation:
                 self._cancel_reflex_lane("turn_complete")
+            if self._active_ledger is ledger or self._turn_generation == generation:
+                self._active_ledger = None
+                self._system2_computer_active = False
 
     # -- <300 ms Mid-Turn User Steer Preemption ------------------------------
 
@@ -1006,10 +1148,14 @@ class ComputerSession(Session):
                         command="instruct",
                         instruction=instruction,
                     )
+                except asyncio.CancelledError:
+                    raise
                 except Exception:  # noqa: BLE001
                     logger.debug("worker steer failed for %s", worker_id, exc_info=True)
 
-            loop.create_task(_steer_one())
+            task = loop.create_task(_steer_one())
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
 
     def steer(
         self,
@@ -1037,6 +1183,7 @@ class ComputerSession(Session):
             self._turn_generation += 1
             gen_new = self._turn_generation
             self._cancel_reflex_lane("voice_steer_superseded")
+            self._system2_computer_active = False
             if self._active_ledger is not None:
                 self._active_ledger = TurnActionLedger(
                     turn_id=self._current_turn_id or f"ct-{uuid.uuid4().hex[:10]}",
@@ -1082,6 +1229,14 @@ class ComputerSession(Session):
 
     async def dispose(self) -> None:
         self._cancel_reflex_lane("session_disposed")
+        self._active_ledger = None
+        bg = list(self._bg_tasks)
+        self._bg_tasks.clear()
+        for task in bg:
+            if not task.done():
+                task.cancel()
+        if bg:
+            await asyncio.gather(*bg, return_exceptions=True)
         with contextlib.suppress(Exception):
             await self._desktop_context_cache.aclose()
         await super().dispose()

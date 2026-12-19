@@ -657,7 +657,20 @@ def mark_session_origin(session_dir: Path, origin: str, **details: object) -> No
         except OSError:
             previous = None
         session_dir.mkdir(parents=True, exist_ok=True)
-        (session_dir / ORIGIN_NAME).write_text(json.dumps(payload), encoding="utf-8")
+        # Refuse to write into a symlinked session dir or through a symlinked origin.json.
+        dir_st = os.lstat(session_dir)
+        if not stat.S_ISDIR(dir_st.st_mode):
+            return
+        target = session_dir / ORIGIN_NAME
+        try:
+            st = os.lstat(target)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                return
+        except FileNotFoundError:
+            pass
+        from local_operator.atomic_files import atomic_write_text
+
+        atomic_write_text(target, json.dumps(payload), mode=0o600, hidden=True)
         if previous is not None:
             os.utime(session_dir, (previous, previous))
     except (OSError, TypeError, ValueError):

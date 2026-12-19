@@ -10640,6 +10640,8 @@ RESIDENT_PIN_MIN_TTL_S: Final[float] = 15.0
 RESIDENT_PIN_MAX_TTL_S: Final[float] = 300.0
 RESIDENT_PIN_DEFAULT_TTL_S: Final[float] = 90.0
 RESIDENT_PIN_HEARTBEAT_S: Final[float] = 15.0
+#: Hard upper bound on simultaneous distinct resident pin bindings per daemon.
+RESIDENT_PIN_MAX_ACTIVE: Final[int] = 2
 
 
 @dataclass
@@ -10747,6 +10749,7 @@ class DesktopSessions:
         #: Active TTL-bounded resident pins keyed by UI binding (max 1 per binding).
         self._resident_pins: dict[str, _ResidentPin] = {}
         self._resident_lock = asyncio.Lock()
+        self._closed: bool = False
 
     def bump_list_epoch(self) -> int:
         """Advance the write epoch so subsequent ``list()`` calls never join pre-write scans."""
@@ -14025,13 +14028,16 @@ class DesktopSessions:
     async def _assert_resident_watch_and_warm(
         self, bridge: DesktopSessionBridge
     ) -> Literal["warm", "warming"]:
-        """Assert notify-only watch presence and warm a cold resident bridge."""
-        remote = bridge.remote
-        if remote is None:
-            return "warming"
-        # Record presence BEFORE scheduling warm so the spawned runtime counts
-        # attach_clients() >= 1 from its first tick without claiming pane focus.
-        await remote.update_desktop_watch(visible=False, can_notify=True)
+        """Assert watch presence (preserving visible leases) and warm a cold resident bridge."""
+        async with bridge.watch_lock:
+            remote = bridge.remote
+            if remote is None:
+                return "warming"
+            # Preserve any live visible subscriber lease under watch_lock so the
+            # 15 s resident heartbeat never clobbers remote._desktop_visible to False.
+            live = bridge._live_leases(include_dwelling=True)
+            visible = any(sub.visible and not sub.dwelling for sub in live)
+            await remote.update_desktop_watch(visible=visible, can_notify=True)
         if not remote.is_cold:
             return "warm"
         if not await remote.session_was_stopped():
@@ -14132,16 +14138,21 @@ class DesktopSessions:
     ) -> dict[str, Any]:
         """Hold one session bridge + runtime resident for ``ttl_s`` seconds.
 
-        Bounded to one active pin per ``binding`` and clamped to
+        Bounded to one active pin per ``binding`` (and ``RESIDENT_PIN_MAX_ACTIVE``
+        total distinct bindings per daemon) and clamped to
         ``[RESIDENT_PIN_MIN_TTL_S, RESIDENT_PIN_MAX_TTL_S]``. Calling again for
         the same ``(binding, session_id)`` renews the TTL in O(1) without
         spawning a second bridge or runtime.
         """
+        if self._closed:
+            raise DaemonRetiring("desktop session pool closed")
         self.assert_admitting()
         clamped_ttl = max(RESIDENT_PIN_MIN_TTL_S, min(float(ttl_s), RESIDENT_PIN_MAX_TTL_S))
         replaced: _ResidentPin | None = None
 
         async with self._resident_lock:
+            if self._closed or self.retiring_probe():
+                raise DaemonRetiring("desktop daemon retiring")
             existing = self._resident_pins.get(binding)
             if existing is not None and not existing.released:
                 if existing.session_id == session_id:
@@ -14161,6 +14172,11 @@ class DesktopSessions:
                     replaced = existing
                     pin_to_refresh = None
             else:
+                active_count = sum(1 for p in self._resident_pins.values() if not p.released)
+                if active_count >= RESIDENT_PIN_MAX_ACTIVE:
+                    raise ValueError(
+                        f"resident pin limit reached ({RESIDENT_PIN_MAX_ACTIVE} active bindings)"
+                    )
                 pin_to_refresh = None
 
         if replaced is not None:
@@ -14188,20 +14204,44 @@ class DesktopSessions:
             expires_at_wall=now_wall + clamped_ttl,
             ttl_s=clamped_ttl,
         )
-        bridge._resident_pins_count += 1
         displaced: _ResidentPin | None = None
         async with self._resident_lock:
+            # Re-verify pool, retirement, bridge presence, and active cap after
+            # awaiting session() so a concurrent close()/forget()/retire never
+            # leaks a bridge or spawns an orphan heartbeat task.
+            if self._closed or self.retiring_probe():
+                await stack.aclose()
+                raise DaemonRetiring("desktop daemon retiring")
+            if session_id not in self.bridges or bridge._closing:
+                await stack.aclose()
+                raise KeyError(session_id)
             prev = self._resident_pins.get(binding)
-            if prev is not None and not prev.released:
+            if prev is None or prev.released:
+                active_count = sum(1 for p in self._resident_pins.values() if not p.released)
+                if active_count >= RESIDENT_PIN_MAX_ACTIVE:
+                    await stack.aclose()
+                    raise ValueError(
+                        f"resident pin limit reached ({RESIDENT_PIN_MAX_ACTIVE} active bindings)"
+                    )
+            else:
                 prev.released = True
                 displaced = prev
+            bridge._resident_pins_count += 1
             self._resident_pins[binding] = pin
             pin.heartbeat_task = asyncio.create_task(self._resident_heartbeat(pin))
 
         if displaced is not None:
             await self._teardown_resident_pin(displaced, cancel_heartbeat=True)
 
-        warm_state = await self._assert_resident_watch_and_warm(bridge)
+        try:
+            warm_state = await self._assert_resident_watch_and_warm(bridge)
+        except BaseException:
+            async with self._resident_lock:
+                if self._resident_pins.get(binding) is pin:
+                    self._resident_pins.pop(binding, None)
+                pin.released = True
+            await self._teardown_resident_pin(pin, cancel_heartbeat=True)
+            raise
         return self._resident_payload(pin, warm_state=warm_state)
 
     async def unpin_resident(self, binding: str = "default") -> dict[str, Any]:
@@ -14304,6 +14344,7 @@ class DesktopSessions:
         raise TemporaryRefusal(CODE_DELETED, session_id, deleted_at=stamp)
 
     async def close(self) -> None:
+        self._closed = True
         async with self._resident_lock:
             pins = list(self._resident_pins.values())
             self._resident_pins.clear()

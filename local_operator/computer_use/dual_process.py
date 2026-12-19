@@ -42,12 +42,7 @@ from local_operator.computer_use.policy import (
     normalize_app_id,
     validate_app_id,
 )
-from local_operator.computer_use.protocol import (
-    AxAction,
-    KeyAction,
-    ScrollAction,
-    Target,
-)
+from local_operator.computer_use.protocol import AxAction, ScrollAction, Target
 from local_operator.harness.types import (
     AbortSignal,
     ChatRequest,
@@ -65,7 +60,6 @@ ReflexActionKind = Literal[
     "focus_app",
     "open_app",
     "scroll",
-    "media_key",
     "click_ax",
     "worker_start",
 ]
@@ -80,13 +74,14 @@ ReceiptStatus = Literal[
 LaunchTrack = Literal["no_mini_ack", "headstart_220ms", "parallel_t0"]
 
 #: Strict allow-list of reversible actions that Lane 1 may ever execute.
+#: Media keys are intentionally excluded (not in ``KeyAction`` key vocabulary)
+#: and route cleanly to System 2 / AX actions.
 REFLEX_SAFE_ACTIONS: frozenset[str] = frozenset(
     {
         "hud_answer",
         "focus_app",
         "open_app",
         "scroll",
-        "media_key",
         "click_ax",
         "worker_start",
     }
@@ -101,16 +96,6 @@ SAFE_AX_ROLES: frozenset[str] = frozenset(
         "AXButton",
     }
 )
-
-#: Reversible media keys allowed in Lane 1.
-SAFE_MEDIA_KEYS: Mapping[str, str] = {
-    "play_pause": "play_pause",
-    "volume_up": "volume_up",
-    "volume_down": "volume_down",
-    "mute": "mute",
-    "next_track": "next_track",
-    "prev_track": "prev_track",
-}
 
 #: Timing and confidence invariants (from arch spec §6).
 DESKTOP_CONTEXT_TTL_S: float = 1.5
@@ -170,7 +155,7 @@ REFLEX_SYSTEM_PROMPT = (
     "{\n"
     '  "intent_class": "instant_answer" | "safe_immediate_action" | "delegate_or_plan",\n'
     '  "action_kind": "hud_answer" | "focus_app" | "open_app" | "scroll" '
-    '| "media_key" | "click_ax" | "worker_start",\n'
+    '| "click_ax" | "worker_start",\n'
     '  "confidence": 0.0..1.0,\n'
     '  "needs_system2": true | false,\n'
     '  "hud_step": "2-5 word progress label",\n'
@@ -181,14 +166,12 @@ REFLEX_SYSTEM_PROMPT = (
     '  "ax_role": null | "AXTab" | "AXRadioButton" | "AXDisclosureTriangle" | "AXButton",\n'
     '  "scroll_dx": 0,\n'
     '  "scroll_dy": 0,\n'
-    '  "media_key": null | "play_pause" | "volume_up" | "volume_down" '
-    '| "mute" | "next_track" | "prev_track",\n'
     '  "worker_goal": null | "bounded safe UI goal"\n'
     "}\n"
     "Rules:\n"
     "- NEVER attempt typing, sending messages, deleting, approving, billing, shell, or file edits; "
     'set intent_class="delegate_or_plan", action_kind="hud_answer", needs_system2=true.\n'
-    "- For trivial reversible UI commands (focus/open app, scroll, media key) or trivial instant "
+    "- For trivial reversible UI commands (focus/open app, scroll) or trivial instant "
     "answers with high certainty, emit a crisp hud_step/hud_text.\n"
     "- For anything contextual, multi-step, or delegating to Chief of Staff, emit ONLY a calm "
     'ack (e.g. hud_step="Checking with Aida…") with needs_system2=true.'
@@ -374,6 +357,8 @@ async def evaluate_reflex_safety(
         return SafetyVerdict(True, "hud_only")
 
     # Every desktop / OS / worker action requires all safety preconditions.
+    if not snapshot.companion_available:
+        return SafetyVerdict(False, "companion_unavailable")
     if snapshot.secure_input:
         return SafetyVerdict(False, "secure_input")
     if decision.text_to_type is not None:
@@ -384,6 +369,34 @@ async def evaluate_reflex_safety(
         return SafetyVerdict(False, "unsafe_utterance_token")
     if decision.confidence < REFLEX_MIN_ACTION_CONFIDENCE:
         return SafetyVerdict(False, "low_confidence")
+
+    # Always verify policy store integrity unconditionally (fail closed on corrupt policy).
+    try:
+        policy_store.list_blocked_apps()
+    except PolicyError:
+        return SafetyVerdict(False, "policy_corrupt")
+
+    # Validate BOTH frontmost app (snapshot.app_id) AND explicit target_app_id so a
+    # spoofed target_app_id cannot bypass a hard-denied or blocked frontmost surface.
+    frontmost_raw = (snapshot.app_id or "").strip()
+    if frontmost_raw:
+        try:
+            frontmost_norm = validate_app_id(frontmost_raw)
+        except PolicyError:
+            return SafetyVerdict(False, "invalid_frontmost_app_id")
+        if is_hard_denied_app(frontmost_norm):
+            return SafetyVerdict(False, f"hard_denied_frontmost_app:{frontmost_norm}")
+        try:
+            fm_verdict = policy_store.evaluate_target(
+                frontmost_norm,
+                is_secure_input=snapshot.secure_input,
+                window_title=snapshot.window_title,
+            )
+        except PolicyError:
+            return SafetyVerdict(False, "policy_corrupt")
+        if not fm_verdict.allowed:
+            reason_code = getattr(getattr(fm_verdict, "error_code", None), "value", "policy_denied")
+            return SafetyVerdict(False, f"frontmost_app_blocked:{reason_code}:{frontmost_norm}")
 
     raw_app_id = decision.target_app_id or snapshot.app_id
     normalized_app: str | None = None
@@ -409,17 +422,6 @@ async def evaluate_reflex_safety(
         if not verdict.allowed:
             reason_code = getattr(getattr(verdict, "error_code", None), "value", "policy_denied")
             return SafetyVerdict(False, f"policy_blocked:{reason_code}:{normalized_app}")
-    elif decision.action_kind != "media_key":
-        # Check policy readability even when target_app_id is omitted on scroll/click.
-        try:
-            policy_store.list_blocked_apps()
-        except PolicyError:
-            return SafetyVerdict(False, "policy_corrupt")
-
-    if decision.action_kind == "media_key":
-        if not decision.media_key or decision.media_key not in SAFE_MEDIA_KEYS:
-            return SafetyVerdict(False, "invalid_media_key")
-        return SafetyVerdict(True, "ok", normalized_app_id=normalized_app)
 
     if decision.action_kind == "scroll":
         if decision.scroll_dx == 0 and decision.scroll_dy == 0:
@@ -437,18 +439,24 @@ async def evaluate_reflex_safety(
             return SafetyVerdict(False, "missing_ax_label")
         if _DESTRUCTIVE_AX_LABEL_RE.search(label) is not None:
             return SafetyVerdict(False, f"destructive_ax_label:{label}")
-        if vet_action_fn is not None:
-            try:
-                verdict = await vet_action_fn(
-                    action_description=f"Click {decision.ax_role} '{label}'",
-                    app_id=normalized_app,
-                )
-            except Exception:  # noqa: BLE001 — vetting failure fails closed
-                return SafetyVerdict(False, "vet_action_error")
-            allow_auto = bool(getattr(verdict, "allow_auto", False))
-            action_kind_vet = str(getattr(verdict, "action_kind", "destructive"))
-            if not allow_auto or action_kind_vet == "destructive":
-                return SafetyVerdict(False, f"vet_action_refused:{action_kind_vet}")
+        # Fail closed: click_ax MUST be vetted by System1VisualAdapter.vet_action
+        # (non-blocklisted labels like "Proceed" or "Save" are never clicked unvetted).
+        if vet_action_fn is None:
+            return SafetyVerdict(False, "vet_action_unavailable")
+        screen_ctx_parts = [f"app={normalized_app or frontmost_raw or 'unknown'}"]
+        if snapshot.window_title:
+            screen_ctx_parts.append(f"window={snapshot.window_title}")
+        try:
+            verdict = await vet_action_fn(
+                f"Click {decision.ax_role} '{label}'",
+                screen_context=" ".join(screen_ctx_parts),
+            )
+        except Exception:  # noqa: BLE001 — vetting failure fails closed
+            return SafetyVerdict(False, "vet_action_error")
+        allow_auto = bool(getattr(verdict, "allow_auto", False))
+        action_kind_vet = str(getattr(verdict, "action_kind", "destructive"))
+        if not allow_auto or action_kind_vet == "destructive":
+            return SafetyVerdict(False, f"vet_action_refused:{action_kind_vet}")
         return SafetyVerdict(True, "ok", normalized_app_id=normalized_app)
 
     if decision.action_kind == "worker_start":
@@ -759,7 +767,8 @@ class TurnActionLedger:
             item_label = (item.target_label or "").strip().lower() or None
             if norm_app != item_app:
                 continue
-            if norm_label is not None and item_label is not None and norm_label != item_label:
+            # Require exact normalized label equality (None never wildcards non-None).
+            if norm_label != item_label:
                 continue
             return item
         return None
@@ -995,24 +1004,6 @@ async def execute_safe_reflex_action(
         )
         return True, None, None
 
-    if decision.action_kind == "media_key":
-        key_name = SAFE_MEDIA_KEYS.get(decision.media_key or "")
-        if not key_name:
-            return False, None, "invalid_media_key"
-        await client.act(
-            action=KeyAction(
-                observation_id=decision.observation_id or "obs_reflex",
-                keys=(key_name,),
-            ),
-            session_id=session_id,
-            target=target,
-            settle="none",
-            turn_id=turn_id,
-            auto_start=False,
-            timeout_s=2.0,
-        )
-        return True, None, None
-
     if decision.action_kind == "click_ax":
         if not decision.observation_id or not decision.ax_ref:
             return False, None, "missing_ax_observation_ref"
@@ -1059,7 +1050,6 @@ __all__ = [
     "ReflexDecision",
     "ReflexRouteBench",
     "SAFE_AX_ROLES",
-    "SAFE_MEDIA_KEYS",
     "SafetyVerdict",
     "TurnActionLedger",
     "build_reflex_user_prompt",
