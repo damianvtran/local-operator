@@ -1013,7 +1013,8 @@ def _foreign_query(paths: Iterable[str]) -> tuple[str, list[str]]:
     clauses += ["(path >= ? AND path < ?)"] * (len(ranges) // 2)
     sql = (
         "SELECT owner, path, dev, ino, created_at, creator, kind, command, stamp"
-        f" FROM created WHERE kind != 'symlink' AND ({' OR '.join(clauses) or '0'})"
+        " FROM created WHERE kind NOT IN ('symlink', 'worktree-gitfile')"
+        f" AND ({' OR '.join(clauses) or '0'})"
     )
     return sql, [*ancestors, *ranges]
 
@@ -1072,7 +1073,10 @@ class ForeignCreations:
       it existed). The guarantee is macOS/BSD-only, where birth time is used —
       except a ``worktree`` row, kept live by its ``.git`` companion row
       (``_gitfile_holds``) as ``owned_record`` does.
-    * Symlink rows are skipped: they vouch for a link entry, never a tree.
+    * Symlink and ``worktree-gitfile`` rows are skipped: a symlink vouches for
+      a link entry, and ``worktree-gitfile`` is a generation witness for its
+      parent worktree row (read directly by ``_gitfile_holds`` and
+      ``_is_shared_worktree_container``), never a standalone tree row.
     """
 
     def __init__(
@@ -1179,6 +1183,61 @@ class ForeignCreations:
             )
         return self._tree[owner]
 
+    @staticmethod
+    def _is_shared_worktree_container(
+        path: str, kinds: set[str], conn: sqlite3.Connection | None
+    ) -> bool:
+        """True only when ``path`` is a shared ``.worktrees`` parent, never a checkout.
+
+        WHY (field case 2026-12-19, session 0e565f3fa834, guard 0.129.4): the
+        first ``git worktree add .worktrees/<name>`` in a repo without a
+        ``.worktrees/`` directory records both the newly created parent
+        ``<repo>/.worktrees`` (``kind="worktree"``) and the checkout inside it
+        (``commit_creations``). Owned provenance already forbids a container
+        row from vouching for checkouts inside it (QA Q7, #3964;
+        ``_foreign_inside``, ``exact_record``). Without the symmetric exclusion
+        here, another session's ``.worktrees`` container row matched every
+        sibling inside it as ``relation="inside"`` — blocking harmless
+        ``git worktree add`` commands for nonexistent siblings and defeating
+        ``self.cleared`` on finished foreign worktrees.
+
+        Fails closed on every ambiguity: any non-``worktree`` live kind at
+        ``path``, any basename other than exact ``".worktrees"``, any symlink
+        or non-directory, any present or unstatable ``.git`` entry inside
+        ``path``, a missing/unreadable DB connection, or any
+        ``WORKTREE_GITFILE_KIND`` row for ``<path>/.git`` (a real worktree
+        literally named ``.worktrees``, even after its ``.git`` file was
+        removed).
+        """
+        clean = path.rstrip("/")
+        if kinds != {"worktree"} or os.path.basename(clean) != ".worktrees":
+            return False
+        try:
+            st = os.lstat(clean)
+        except (OSError, ValueError):
+            return False
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+        git_entry = os.path.join(clean, ".git")
+        try:
+            os.lstat(git_entry)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            return False
+        else:
+            return False
+        if conn is None:
+            return False
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM created WHERE path = ? AND kind = ? LIMIT 1",
+                (git_entry, WORKTREE_GITFILE_KIND),
+            ).fetchone()
+        except (sqlite3.Error, ValueError):
+            return False
+        return row is None
+
     def match(self, paths: Iterable[str]) -> ForeignHit | None:
         """The foreign live directory at, under or above any of ``paths``.
 
@@ -1188,13 +1247,26 @@ class ForeignCreations:
         live = self._live_rows(reals)
         if live is None:
             return None
+        conn = self._connection()
+        container_cache: dict[str, bool] = {}
+
+        def is_container(path: str) -> bool:
+            if path not in container_cache:
+                container_cache[path] = self._is_shared_worktree_container(
+                    path, live[path][2], conn
+                )
+            return container_cache[path]
 
         def foreign(path: str) -> CreationRecord | None:
-            owners, rec = live[path]
+            owners, rec, _kinds = live[path]
             return None if any(self._related(o) for o in owners) else rec
 
         for real in reals:
-            covering = [p for p in live if p == real or real.startswith(p.rstrip("/") + "/")]
+            covering = [
+                p
+                for p in live
+                if p == real or (real.startswith(p.rstrip("/") + "/") and not is_container(p))
+            ]
             if covering:
                 nearest = max(covering, key=len)
                 rec = foreign(nearest)
@@ -1228,14 +1300,16 @@ class ForeignCreations:
         creators = live[real][0] if real in live else set()
         prefix = real + "/"
         for p in sorted(p for p in live if p.startswith(prefix)):
-            owners, rec = live[p]
+            owners, rec, _kinds = live[p]
             if owners & creators or any(self._related(o) for o in owners):
                 continue
             return ForeignHit(rec.creator, rec, "holds")
         return None
 
-    def _live_rows(self, reals: list[str]) -> dict[str, tuple[set[str], CreationRecord]] | None:
-        """path -> (owners, row) for the LIVE generation of rows related to ``reals``.
+    def _live_rows(
+        self, reals: list[str]
+    ) -> dict[str, tuple[set[str], CreationRecord, set[str]]] | None:
+        """path -> (owners, row, kinds) for the LIVE generation of rows related to ``reals``.
 
         Rows of a root in :attr:`cleared` are kept out; ``None`` when the
         ledger is unreadable.
@@ -1253,8 +1327,8 @@ class ForeignCreations:
         except (sqlite3.Error, ValueError):
             logger.debug("guardrail ledger unreadable", exc_info=True)
             return None
-        # path -> (owners, row) over rows of the LIVE generation only.
-        live: dict[str, tuple[set[str], CreationRecord]] = {}
+        # path -> (owners, row, kinds) over rows of the LIVE generation only.
+        live: dict[str, tuple[set[str], CreationRecord, set[str]]] = {}
         for owner, *fields in rows:
             rec = CreationRecord(*fields)
             identity = self._live(rec.path)
@@ -1274,7 +1348,9 @@ class ForeignCreations:
                 # the route (``foreign_under``, checked before clearing), so
                 # other foreign data stays protected.
                 continue
-            live.setdefault(rec.path, (set(), rec))[0].add(owner)
+            entry = live.setdefault(rec.path, (set(), rec, set()))
+            entry[0].add(owner)
+            entry[2].add(rec.kind)
         return live
 
 
