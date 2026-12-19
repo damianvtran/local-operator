@@ -152,6 +152,7 @@ async def test_429_with_retry_after_is_a_typed_pre_acceptance_quota_refusal():
         "transport_phase": "",
         "retry_after_ms": 12_000,
         "failover_from": "",
+        "failover_state": "disabled",
     }
     # Typed fields only: no provider prose (or the echoed key) in the record.
     assert KEY not in json.dumps(record)
@@ -232,9 +233,7 @@ async def test_503_service_overloaded_carries_meta_server_error_code():
 @pytest.mark.asyncio
 async def test_401_is_kind_auth_and_an_unknown_code_is_never_published():
     end, _ = await _run(
-        lambda _r: _error_response(
-            401, {"type": "authentication_error", "code": "sk-secret-looking-code-123"}
-        )
+        lambda _r: _error_response(401, {"type": "authentication_error", "code": KEY})
     )
     record = _dumped(end)["provider_failure"]
     assert (record["status"], record["kind"], record["accepted"]) == (401, "auth", False)

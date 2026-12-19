@@ -54,6 +54,19 @@
         "settings_io.py": 6
       }
     },
+    "wire.settings.recovery_probe": {
+      "reason": "failover recovery probe settings labels/help and choice descriptions rendered in-process by settings_io._t as plain strings",
+      "render_points": [
+        {
+          "path": "local_operator/settings_io.py",
+          "symbol": "settings_io._t",
+          "note": "three failover recovery probe registry rows (retry.recoveryProbeEnabled, retry.recoveryProbeInitialDelayMs, retry.recoveryProbeIntervalMs) supply rendered label/help and two choice-description strings to Settings; their message IDs are not sent as envelope codes"
+        }
+      ],
+      "references": {
+        "settings_io.py": 10
+      }
+    },
     "wire.settings.hub_org": {
       "reason": "org Agent Hub settings section rendered in-process by settings_io._t as plain strings",
       "render_points": [
@@ -435,7 +448,7 @@
       "references": {
         "harness_import/service.py": 2,
         "harness_import/sources/chatgpt.py": 19,
-        "harness_import/sources/grokbot.py": 11,
+        "harness_import/sources/grokbot.py": 10,
         "harness_import/types.py": 4
       }
     },

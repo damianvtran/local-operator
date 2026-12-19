@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "es",
   "namespace": "tui.notices",
-  "history_sha256": "6ca9caf774701bc1d5415a44ef24e2cc20208cc892f33d379c8f87c28448b23a",
+  "history_sha256": "88b0d33a3ebc4ed81f81d49e7dc436a192f1a563e4a6c350dbc552ad80d80dee",
   "entries": [
     {
       "locale": "es",
@@ -145,6 +145,56 @@
       },
       "status": "passed",
       "note": "Original independent catalogue audit 82e388877c16 read all 21 added translated values across seven locales on this English source; no copy findings. PR #5051: 3 plugin OAuth notices; neutral tú, exact composer Detener, literal Ctrl+C; complete copy at narrow NoticeBlock widths. Catalogue audit only. Fresh hash-bound review 7b7ed4fcefd4: Three OAuth notices only; existing keys retained, not semantically re-audited. 42 unchanged values carried forward with unchanged English context. Source and offline formatter/template checks only; no desktop, native browser, terminal shaping or visual certification, and no vendor or account action. Target SHA-256 2a8eece843e4d5274e3f60cd31ecb55d1b37de6a2ffcf8de956d2e195b67e782. Evidence: i18n/audits/evidence/es/tui.notices/plugin-oauth-7b7ed4fcefd4/record.json"
+    },
+    {
+      "locale": "es",
+      "namespace": "tui.notices",
+      "source_sha256": "d734ca6c3c59cc04b0593b24f78cbf853056e00663834928f83e310f10c451e3",
+      "context_sha256": "3f3bff72246d0816b6a452da74a577d5fed754367f1bcbb41fc3c416d815e061",
+      "target_sha256": "d5d2740da37f8d84d429eb46512e7f4ea8c12f2c6e3aa3b3f57ff8a68b93c9a0",
+      "translator": {
+        "agent": "i18n-translator (lopdev)",
+        "session": "2e7df305173b",
+        "model": "google-vertex/gemini-4-neon",
+        "fallback": "none observed",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt (direct LLM reasoning, no MT service) for branch feat/failover-policy-recovery-probe @ 1607fc1c0b62: 1 new key tui.notices.provider_switch_hint ('Switch models with /model.'). /model preserved verbatim; locale address, punctuation and NFC checked against i18n/glossary.md and i18n/style-guides/es.md; 45 existing keys unchanged. Independent i18n-auditor pass pending; tui.notices must not ship for this locale until a passed receipt is appended against this source hash."
+    },
+    {
+      "locale": "es",
+      "namespace": "tui.notices",
+      "source_sha256": "d734ca6c3c59cc04b0593b24f78cbf853056e00663834928f83e310f10c451e3",
+      "context_sha256": "3f3bff72246d0816b6a452da74a577d5fed754367f1bcbb41fc3c416d815e061",
+      "target_sha256": "d5d2740da37f8d84d429eb46512e7f4ea8c12f2c6e3aa3b3f57ff8a68b93c9a0",
+      "translator": {
+        "agent": "i18n-translator (lopdev)",
+        "session": "2e7df305173b",
+        "model": "google-vertex/gemini-4-neon",
+        "fallback": "none observed",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev)",
+        "session": "8a2a42ff2163",
+        "model": "google-vertex/gemini-4-neon",
+        "fallback": "Mid-session provider quota fallback from google-vertex/gemini-4-neon via openai/gpt-6.3-astra to openrouter/deepseek/deepseek-v4.1-flash-1214 during audit; primary model recovered and re-verified all 70 entries before receipt emission.",
+        "date": "2026-12-18",
+        "independent_from_translator": true,
+        "result": "passed",
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0,
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent audit (1 new key provider_switch_hint): PASS 0 BLOCKER/MAJOR. Natural tú imperative, /model verbatim, NFC, 45 existing keys unchanged."
     }
   ]
 }

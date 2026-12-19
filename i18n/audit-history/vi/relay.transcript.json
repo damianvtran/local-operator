@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "relay.transcript",
-  "history_sha256": "b66f1a587c47273da06b19dbd4c796336e57752deab121eb69504e01119f88ff",
+  "history_sha256": "c3f5f36d6d9c16c796c42e4877799aabac5d072539ce00fdc9e803e73d9df758",
   "entries": [
     {
       "locale": "vi",
@@ -320,6 +320,56 @@
         "relay.transcript.todos.dropped"
       ],
       "note": "R1: 7 new keys. Invariant việc; Đang chờ is waiting, Đã tạm dừng paused, Bị chặn blocked. Đã bỏ does not claim Đã hoàn tất. Natural NFC status fragments. Evidence: i18n/audits/evidence/vi/relay.transcript/inline-relay-todos-795366f6850e/record.json"
+    },
+    {
+      "locale": "vi",
+      "namespace": "relay.transcript",
+      "source_sha256": "0032d79764ba2e5b8fe7a83c10cc5ebeeaa664376ecb9cefc46ae2b0d3ef7afb",
+      "context_sha256": "8725548636af3d45489e38e3834f2c6e4afe093f729f42d4c2930b46b94ddd44",
+      "target_sha256": "383aa561f1e764fda8b67747fcf2226ca97ac6b35b60f48a1ead90646175a43d",
+      "translator": {
+        "agent": "i18n-translator (lopdev)",
+        "session": "2e7df305173b",
+        "model": "google-vertex/gemini-4-neon",
+        "fallback": "none observed",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt (direct LLM reasoning, no MT service) for branch feat/failover-policy-recovery-probe @ 1607fc1c0b62: 1 new key relay.transcript.notice.switch_model ('Switch model'). Concise action button label matching shipped wire.slash.model and relay.* voice; NFC and locale style guide checked; 64 existing keys unchanged. Independent i18n-auditor pass pending; relay.transcript must not ship for this locale until a passed receipt is appended against this source hash."
+    },
+    {
+      "locale": "vi",
+      "namespace": "relay.transcript",
+      "source_sha256": "0032d79764ba2e5b8fe7a83c10cc5ebeeaa664376ecb9cefc46ae2b0d3ef7afb",
+      "context_sha256": "8725548636af3d45489e38e3834f2c6e4afe093f729f42d4c2930b46b94ddd44",
+      "target_sha256": "383aa561f1e764fda8b67747fcf2226ca97ac6b35b60f48a1ead90646175a43d",
+      "translator": {
+        "agent": "i18n-translator (lopdev)",
+        "session": "2e7df305173b",
+        "model": "google-vertex/gemini-4-neon",
+        "fallback": "none observed",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev)",
+        "session": "8a2a42ff2163",
+        "model": "google-vertex/gemini-4-neon",
+        "fallback": "Mid-session provider quota fallback from google-vertex/gemini-4-neon via openai/gpt-6.3-astra to openrouter/deepseek/deepseek-v4.1-flash-1214 during audit; primary model recovered and re-verified all 70 entries before receipt emission.",
+        "date": "2026-12-18",
+        "independent_from_translator": true,
+        "result": "passed",
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0,
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent audit (1 new key notice.switch_model): PASS 0 BLOCKER/MAJOR. Concise verb button label (11c), NFC, 64 existing keys unchanged."
     }
   ]
 }

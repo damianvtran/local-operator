@@ -1,0 +1,10 @@
+{
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.false.description": "संदेश सीमा तक फ़ॉलबैक पर बने रहें",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.true.description": "प्राथमिक मॉडल की समय-समय पर जाँच करें",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.help": "अस्थायी फ़ेलओवर के बाद समय-समय पर जाँचें कि प्राथमिक मॉडल बहाल हुआ या नहीं।",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.label": "बहाली जाँच",
+  "wire.settings.recovery_probe.retry_recoveryprobeinitialdelayms.help": "फ़ेलओवर के बाद पहली बहाली जाँच से पहले इंतज़ार (60000–86400000; डिफ़ॉल्ट 900000)।",
+  "wire.settings.recovery_probe.retry_recoveryprobeinitialdelayms.label": "बहाली जाँच देरी (ms)",
+  "wire.settings.recovery_probe.retry_recoveryprobeintervalms.help": "प्राथमिक मॉडल अनुपलब्ध रहने के दौरान बहाली जाँचों के बीच इंतज़ार (60000–86400000; डिफ़ॉल्ट 1800000)।",
+  "wire.settings.recovery_probe.retry_recoveryprobeintervalms.label": "बहाली जाँच अंतराल (ms)"
+}

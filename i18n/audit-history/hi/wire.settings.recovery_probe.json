@@ -1,0 +1,58 @@
+{
+  "schema": 1,
+  "locale": "hi",
+  "namespace": "wire.settings.recovery_probe",
+  "history_sha256": "1c9aabd0797b7a734cac4dc6b599ae379b25eb9aa199e1ad76c21ff81f1319ab",
+  "entries": [
+    {
+      "locale": "hi",
+      "namespace": "wire.settings.recovery_probe",
+      "source_sha256": "f04c55773987a4d038170c35f1beafd35efce26892e6572ada030ae4e872edcd",
+      "context_sha256": "8044cb786c1a9a8fef1f04ad118c44bde11512af826bba38f95611e5d5db5c06",
+      "target_sha256": "98c45739b064f1680e7ac9cf0866edf0ed36fcb041421ad5d2f19617f0d6af46",
+      "translator": {
+        "agent": "i18n-translator (lopdev)",
+        "session": "2e7df305173b",
+        "model": "google-vertex/gemini-4-neon",
+        "fallback": "none observed",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt (direct LLM reasoning, no MT service) for branch feat/failover-policy-recovery-probe: first receipt for child namespace wire.settings.recovery_probe. The 8 translated strings (retry_recoveryprobe{enabled,initialdelayms,intervalms}.*) were moved verbatim from wire.settings (commit 64f2a0cb405, session 2e7df305173b) so wire.settings stays byte-identical to e4aa81ab8 and hi/wire.settings.json stays under DEFERRED_MAX_BYTES (163,840 B). All three labels <= 29 cells; bounds (60000–86400000), defaults (900000 / 1800000), and millisecond units preserved. Independent i18n-auditor pass pending; wire.settings.recovery_probe must not ship for this locale until a passed receipt is appended against this source hash."
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.settings.recovery_probe",
+      "source_sha256": "f04c55773987a4d038170c35f1beafd35efce26892e6572ada030ae4e872edcd",
+      "context_sha256": "8044cb786c1a9a8fef1f04ad118c44bde11512af826bba38f95611e5d5db5c06",
+      "target_sha256": "98c45739b064f1680e7ac9cf0866edf0ed36fcb041421ad5d2f19617f0d6af46",
+      "translator": {
+        "agent": "i18n-translator (lopdev)",
+        "session": "2e7df305173b",
+        "model": "google-vertex/gemini-4-neon",
+        "fallback": "none observed",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev)",
+        "session": "eddd8832f8df",
+        "model": "google-vertex/gemini-4-neon",
+        "fallback": "none observed",
+        "date": "2026-12-18",
+        "independent_from_translator": true,
+        "result": "passed",
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0,
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent audit (8 keys): PASS 0 BLOCKER/MAJOR. Labels 6/14/16c<=29c, (ms), bounds/defaults verbatim, polite imperative, nukta (फ़/ज़), danda ।, NFC, फ़ेलओवर/फ़ॉलबैक consistent with retry_*."
+    }
+  ]
+}

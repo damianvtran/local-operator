@@ -1,0 +1,10 @@
+{
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.false.description": "rester en repli jusqu’au prochain message",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.true.description": "sonder périodiquement le modèle principal",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.help": "Vérifie périodiquement si le modèle principal est rétabli après un basculement temporaire.",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.label": "Sonde de reprise",
+  "wire.settings.recovery_probe.retry_recoveryprobeinitialdelayms.help": "Attente avant la première sonde de reprise après basculement (60000–86400000 ; par défaut : 900000).",
+  "wire.settings.recovery_probe.retry_recoveryprobeinitialdelayms.label": "Délai avant la sonde (ms)",
+  "wire.settings.recovery_probe.retry_recoveryprobeintervalms.help": "Attente entre les sondes de reprise tant que le modèle principal reste indisponible (60000–86400000 ; par défaut : 1800000).",
+  "wire.settings.recovery_probe.retry_recoveryprobeintervalms.label": "Intervalle des sondes (ms)"
+}

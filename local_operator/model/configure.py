@@ -5152,6 +5152,8 @@ class SessionStreamFn:
         # ``_arm_midturn_reprobe`` counts from the later of this and the pin.
         self._last_reprobe_ms = 0
         self._primary_selector: str | None = None
+        self._primary_spec: ModelSpec | None = None
+        self._recovery_probe: Any | None = None
         self._usage_checked_selector: str | None = None
         self._usage_checked_at = 0.0
         # Quota is re-probed at EVERY user-message boundary, but the user only
@@ -6116,6 +6118,18 @@ class SessionStreamFn:
         """
         self._settings = values
         self._push_usage_aware_pick(values)
+        from local_operator.providers.failover import RetrySettings
+
+        retry = RetrySettings.from_settings(values)
+        if not retry.recovery_probe_enabled:
+            probe, self._recovery_probe = self._recovery_probe, None
+            if probe is not None:
+                probe.cancel()
+            self._route_state.notify_probe_wake()
+        elif self._route_state.active is not None and self._route_state.probe_eligible:
+            self._route_state.probe_interval_ms = retry.recovery_probe_interval_ms
+            self._route_state.notify_probe_wake()
+            self._ensure_recovery_probe()
 
     def set_notice_handler(
         self, handler: Callable[[str, str], Awaitable[None] | None] | None
@@ -6171,7 +6185,11 @@ class SessionStreamFn:
         state from the same entry it restored this pin from — a settle edge
         here would only write that entry back to the transcript it came from.
         """
-        from local_operator.providers.failover import FallbackTarget
+        from local_operator.providers.failover import (
+            FallbackTarget,
+            RetrySettings,
+            parse_selector,
+        )
 
         self._route_state.active = FallbackTarget(selector, effort)
         self._route_state.quota_pinned = False
@@ -6180,9 +6198,30 @@ class SessionStreamFn:
         # without it the TUI's boot-time quota preflight — which runs seconds
         # after this and probes only that the primary HAS AUTH, not that it
         # recovered — would clear the pin before the first request proved
-        # anything, turning every restore into an immediate un-restore. After
-        # the grace, the ordinary boundary probe reclaims a recovered primary.
-        self._route_state.primary_retry_at_ms = int(time.time() * 1000) + 60_000
+        # anything, turning every restore into an immediate un-restore. When
+        # periodic recovery probing is enabled for an eligible primary, seed
+        # its schedule here synchronously without spawning a task; the first
+        # async entry into this stream starts the background probe loop.
+        now_ms = int(time.time() * 1000)
+        self._route_state.activated_at_ms = now_ms
+        retry = RetrySettings.from_settings(self._settings)
+        primary_provider, _ = parse_selector(primary_selector)
+        if (
+            retry.recovery_probe_enabled
+            and primary_provider
+            and primary_provider != "google-ai-ultra"
+        ):
+            self._route_state.probe_eligible = True
+            self._route_state.probe_interval_ms = retry.recovery_probe_interval_ms
+            self._route_state.next_probe_at_ms = now_ms + retry.recovery_probe_initial_delay_ms
+            self._route_state.primary_retry_at_ms = max(
+                now_ms + 60_000, self._route_state.next_probe_at_ms
+            )
+        else:
+            self._route_state.probe_eligible = False
+            self._route_state.probe_interval_ms = 0
+            self._route_state.next_probe_at_ms = 0
+            self._route_state.primary_retry_at_ms = now_ms + 60_000
         self._primary_selector = primary_selector
 
     def mark_launch_pin(self, selector: str) -> None:
@@ -6363,6 +6402,9 @@ class SessionStreamFn:
         ``Session.set_model`` is sync and discards a returned awaitable.
         """
         self._route_state.clear()
+        probe, self._recovery_probe = self._recovery_probe, None
+        if probe is not None:
+            probe.cancel()
         # The selector memo still matches the re-selected model, so preflight
         # would otherwise trust the quota reading that pinned the fallback for
         # the rest of the TTL. Reset the clock so the explicit re-selection gets
@@ -6432,6 +6474,7 @@ class SessionStreamFn:
         # yields before it calls the stream, and its resolver may fall back to
         # the run's snapshot), so a bool let a stale call consume the check the
         # new provider was owed, reproducing F7 on a narrower path (review F10).
+        self._primary_spec = model
         self._quota_recheck_for = f"{model.provider}/{model.model_id}"
 
     def _effort_for(self, model: ModelSpec) -> str | None:
@@ -6859,6 +6902,48 @@ class SessionStreamFn:
         if kept:
             self._last_quota_state[selector] = kept
 
+    def _resolve_primary_spec(self) -> ModelSpec | None:
+        if self._primary_spec is not None and (
+            self._primary_selector is None
+            or f"{self._primary_spec.provider}/{self._primary_spec.model_id}"
+            == self._primary_selector
+        ):
+            return self._primary_spec
+        if self._primary_selector:
+            from local_operator.providers.failover import parse_selector
+
+            provider, model_id = parse_selector(self._primary_selector)
+            if provider and model_id:
+                return build_model_spec(provider, model_id)
+        return self._primary_spec
+
+    def _ensure_recovery_probe(self) -> None:
+        """Start (or wake) the session's async transient-recovery probe loop."""
+        from local_operator.providers.failover import RetrySettings
+
+        if self._closed:
+            return
+        retry = RetrySettings.from_settings(self._settings)
+        if (
+            self._route_state.active is None
+            or not self._route_state.probe_eligible
+            or self._route_state.next_probe_at_ms <= 0
+            or not retry.recovery_probe_enabled
+        ):
+            return
+        if self._recovery_probe is None:
+            from local_operator.providers.recovery_probe import RecoveryProbeController
+
+            self._recovery_probe = RecoveryProbeController(
+                route_state=self._route_state,
+                auth_store=self._auth_store,
+                get_settings=lambda: self._settings,
+                get_primary_spec=self._resolve_primary_spec,
+                client_for=self._client_for,
+                session_id=self._session_id,
+            )
+        self._recovery_probe.ensure_started()
+
     async def _on_route_change(self, target: Any, reason: str) -> None:
         effort = f" ({target.effort} effort)" if target.effort else ""
         await self._notice(f"{reason} — falling back to {target.selector}{effort}")
@@ -6872,6 +6957,7 @@ class SessionStreamFn:
         # A PARTIAL sign-out is the remedy the all-dead notice above skips: a
         # signed-out sibling may hold exactly the quota this fallback replaces.
         await self._announce_partial_sign_out()
+        self._ensure_recovery_probe()
 
     async def _announce_sign_in_required(self) -> None:
         """Tell the user ONCE, in their language, that the primary needs a sign-in.
@@ -7563,8 +7649,15 @@ class SessionStreamFn:
 
         if selector != self._primary_selector:
             self._primary_selector = selector
+            self._primary_spec = model
             self._route_state.clear()
+            probe, self._recovery_probe = self._recovery_probe, None
+            if probe is not None:
+                probe.cancel()
             self._usage_checked_at = 0.0
+        else:
+            self._primary_spec = model
+            self._ensure_recovery_probe()
         # EITHER gate opens the check: the user-message boundary (the ordinary
         # once-per-message case) or a mid-message model switch, which brings a
         # provider this turn has never checked. The switch needs its own token
@@ -7665,7 +7758,11 @@ class SessionStreamFn:
                     # proof: having an unblocked credential does not guarantee
                     # the primary can serve, and clearing early persists fake
                     # recovery switches on clock skew, stale cache, 429, or 5xx.
-                    self._route_state.schedule_primary_probe("primary model recovered")
+                    # Preserve an already-pending probe reason (e.g. background
+                    # recovery probe) rather than overwriting it on mid-turn or
+                    # message-boundary entry.
+                    if not self._route_state.primary_probe_pending:
+                        self._route_state.schedule_primary_probe("primary model recovered")
                 else:
                     self._route_state.cancel_primary_probe()
             return
@@ -7773,6 +7870,7 @@ class SessionStreamFn:
                         usage_memo=usage_memo,
                     )
                     if fallback is not None:
+                        self._route_state.cancel_primary_probe()
                         await self._route_state.activate(
                             fallback,
                             f"{model.provider} credentials temporarily unavailable",
@@ -7809,7 +7907,8 @@ class SessionStreamFn:
                 # indeterminate report — once primary cooldown is due, arm one
                 # wire probe matching ``usageAwareFallback: false``.
                 if self._route_state.active is not None and self._route_state.primary_retry_due():
-                    self._route_state.schedule_primary_probe("primary model recovered")
+                    if not self._route_state.primary_probe_pending:
+                        self._route_state.schedule_primary_probe("primary model recovered")
                     return True
                 return False
 
@@ -7876,7 +7975,11 @@ class SessionStreamFn:
                 # low/exhausted is a real new transition to announce, not a
                 # duplicate of what we said before recovery.
                 self._clear_quota_latch(selector)
-                self._route_state.schedule_primary_probe("primary model recovered")
+                # Preserve an already-pending probe reason (e.g. background
+                # recovery probe) rather than overwriting it on message-boundary
+                # usage re-evaluation.
+                if not self._route_state.primary_probe_pending:
+                    self._route_state.schedule_primary_probe("primary model recovered")
                 return
             if health.state == "unknown":
                 # Fail-open, indeterminate: NOT a transition. Leave the latch as
@@ -8100,6 +8203,7 @@ class SessionStreamFn:
                         "no configured model fallback is available",
                     )
                     return
+                self._route_state.cancel_primary_probe()
                 await self._route_state.activate(
                     fallback,
                     f"{model.provider} {condition}{remaining} for {model.model_id}",
@@ -8492,6 +8596,7 @@ class SessionStreamFn:
         fallback_provider, _model_id = parse_selector(fallback.selector)
         if fallback_provider != model.provider:
             take_out_of_rotation(access.credential_id)
+        self._route_state.cancel_primary_probe()
         await self._route_state.activate(
             fallback,
             f"{model.provider} {condition}{remaining}",
@@ -8539,6 +8644,7 @@ class SessionStreamFn:
         if fallback is not None and not keep_effort:
             fallback_provider, _model_id = parse_selector(fallback.selector)
             if fallback_provider == model.provider:
+                self._route_state.cancel_primary_probe()
                 await self._route_state.activate(
                     fallback,
                     text,
@@ -9163,6 +9269,8 @@ class SessionStreamFn:
         # therefore stops the recovery with that failure as its reason
         # instead of re-pointing the call at another credential or model.
         if request.purpose == "turn":
+            self._primary_spec = request.model
+            self._ensure_recovery_probe()
             # Conversation turns only: an aside, a compaction summary or a
             # helper carries a different prompt, so comparing it with the
             # turn chain would report a break that is by design. Isolated
@@ -10199,6 +10307,12 @@ class SessionStreamFn:
         if self._closed:
             return
         self._closed = True
+        # Cancel and await any background recovery probe BEFORE releasing or
+        # closing the shared HTTP transport so an in-flight probe cannot touch
+        # a closed client.
+        probe, self._recovery_probe = self._recovery_probe, None
+        if probe is not None:
+            await probe.aclose()
         bg_task = getattr(self, "_bg_usage_refresh_task", None)
         if bg_task is not None and not bg_task.done():
             bg_task.cancel()

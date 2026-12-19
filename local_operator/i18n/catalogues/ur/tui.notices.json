@@ -43,5 +43,6 @@
   "tui.notices.temporary_refused": "اس چیٹ کو عارضی نہیں بنایا جا سکتا: {reason}",
   "tui.notices.plugin_oauth_waiting_desktop": "{provider}: اپنے براؤزر میں سائن اِن مکمل کریں۔ منسوخ کرنے کے لیے یہاں “روکیں” منتخب کریں۔",
   "tui.notices.plugin_oauth_waiting_tui": "{provider}: اپنے براؤزر میں سائن اِن مکمل کریں۔ منسوخ کرنے کے لیے یہاں Ctrl+C دبائیں۔",
-  "tui.notices.plugin_oauth_not_completed": "سائن اِن مکمل نہیں ہو سکا۔ یہ ٹیب بند کریں اور Local Operator میں واپس جائیں۔"
+  "tui.notices.plugin_oauth_not_completed": "سائن اِن مکمل نہیں ہو سکا۔ یہ ٹیب بند کریں اور Local Operator میں واپس جائیں۔",
+  "tui.notices.provider_switch_hint": "/model سے ماڈل بدلیں۔"
 }

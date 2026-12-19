@@ -149,6 +149,10 @@ def message_show_more_label() -> Msg:
     return Msg("relay.transcript.message.show_more_label", {})
 
 
+def notice_switch_model() -> Msg:
+    return Msg("relay.transcript.notice.switch_model", {})
+
+
 def older_failed() -> Msg:
     return Msg("relay.transcript.older.failed", {})
 

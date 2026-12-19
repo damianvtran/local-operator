@@ -3540,6 +3540,11 @@ class ProviderFailure(BaseModel):
     #: provider/model before this request (same meaning as
     #: ``AgentEndEvent.failover_from``); ``""`` otherwise.
     failover_from: str = ""
+    #: Why failover stopped on this failure: ``"none_configured"`` (retry and
+    #: modelFallback enabled with zero fallback hops), ``"disabled"`` (retry or
+    #: modelFallback off), ``"exhausted"`` (configured hops all failed), or
+    #: ``""`` when absent/not stamped. Omitted from serialized dumps when empty.
+    failover_state: str = ""
 
     @model_serializer(mode="wrap")
     def _omit_unproven(self, handler: Any, info: Any) -> Any:
@@ -3548,6 +3553,8 @@ class ProviderFailure(BaseModel):
             for field in ("status", "request_sent", "accepted", "retry_after_ms"):
                 if data.get(field) is None:
                     data.pop(field, None)
+            if not data.get("failover_state"):
+                data.pop("failover_state", None)
         return data
 
 

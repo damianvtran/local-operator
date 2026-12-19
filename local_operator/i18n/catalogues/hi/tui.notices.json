@@ -43,5 +43,6 @@
   "tui.notices.temporary_refused": "इस चैट को अस्थायी नहीं बनाया जा सकता: {reason}",
   "tui.notices.plugin_oauth_waiting_desktop": "{provider}: अपने ब्राउज़र में साइन-इन पूरा करें। रद्द करने के लिए यहाँ “रोकें” चुनें।",
   "tui.notices.plugin_oauth_waiting_tui": "{provider}: अपने ब्राउज़र में साइन-इन पूरा करें। रद्द करने के लिए यहाँ Ctrl+C दबाएँ।",
-  "tui.notices.plugin_oauth_not_completed": "साइन-इन पूरा नहीं हो सका। यह टैब बंद करें और Local Operator में वापस जाएँ।"
+  "tui.notices.plugin_oauth_not_completed": "साइन-इन पूरा नहीं हो सका। यह टैब बंद करें और Local Operator में वापस जाएँ।",
+  "tui.notices.provider_switch_hint": "/model से मॉडल बदलें।"
 }

@@ -8043,6 +8043,7 @@ class Session:
         #: was reached by failover. Carried for the incident's own sentence; see
         #: ``incidents.Incident.failover_from``.
         self._pending_incident_failover_from: str = ""
+        self._pending_incident_failure: Any | None = None
         #: Journal notices (model switch / session incident) whose LIVE append
         #: arrived while a turn owned the message list. They are already on
         #: disk; only the live splice is parked, because appending one between
@@ -31495,6 +31496,9 @@ class Session:
                             self._pending_incident_failover_from = (
                                 getattr(event, "failover_from", "") or ""
                             )
+                            self._pending_incident_failure = getattr(
+                                event, "provider_failure", None
+                            )
                         self._abort_requested = True
                         self._continuation_queue.clear()
                         self._held_end = None
@@ -31753,9 +31757,11 @@ class Session:
             pending_incident = self._pending_incident
             pending_incident_model = self._pending_incident_model
             pending_incident_from = self._pending_incident_failover_from
+            pending_incident_failure = self._pending_incident_failure
             self._pending_incident = None
             self._pending_incident_model = ""
             self._pending_incident_failover_from = ""
+            self._pending_incident_failure = None
             if pending_incident:
                 # Split here rather than pass the pair down: ``journal_incident``
                 # speaks ``provider``/``model`` because that is what
@@ -31767,6 +31773,7 @@ class Session:
                     provider=failing_provider,
                     model=failing_model_id,
                     failover_from=pending_incident_from,
+                    provider_failure=pending_incident_failure,
                 )
 
             await self._refresh_context_metadata()
@@ -35468,6 +35475,7 @@ class Session:
         provider: str = "",
         model: str = "",
         failover_from: str = "",
+        provider_failure: Any | None = None,
     ) -> bool:
         """Persist and surface WHY the session last failed.
 
@@ -35590,6 +35598,21 @@ class Session:
         details: dict[str, Any] = {"text": text, "raw": raw[:1000]}
         if token:
             details["token"] = token
+        if provider_failure is not None and not rendered:
+            # Additive typed failure metadata for downstream UI surfaces (Mobile
+            # Relay, Desktop) so they never have to regex-parse English prose to
+            # decide whether to offer a Switch Model CTA. ``text`` and ``raw``
+            # stay byte-identical so ``incidents.classify_incident`` is untouched.
+            try:
+                from local_operator.providers.failure_evidence import (
+                    incident_provider_failure_payload,
+                )
+
+                pf_payload = incident_provider_failure_payload(provider_failure, raw=raw)
+                if pf_payload is not None:
+                    details["provider_failure"] = pf_payload
+            except Exception:  # noqa: BLE001 — metadata must never block incident journaling
+                logger.debug("could not serialize incident provider_failure", exc_info=True)
         message = CustomMessage(
             custom_type=SESSION_INCIDENT_MESSAGE_TYPE,
             attribution="system",

@@ -1,0 +1,10 @@
+{
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.false.description": "оставаться на резервной модели до следующего сообщения",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.true.description": "периодически проверять основную модель",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.help": "Периодически проверять, восстановилась ли основная модель после временного переключения.",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.label": "Проверка восстановления",
+  "wire.settings.recovery_probe.retry_recoveryprobeinitialdelayms.help": "Пауза перед первой проверкой восстановления после переключения (60000–86400000; по умолчанию 900000).",
+  "wire.settings.recovery_probe.retry_recoveryprobeinitialdelayms.label": "Задержка до проверки (мс)",
+  "wire.settings.recovery_probe.retry_recoveryprobeintervalms.help": "Пауза между проверками восстановления, пока основная модель недоступна (60000–86400000; по умолчанию 1800000).",
+  "wire.settings.recovery_probe.retry_recoveryprobeintervalms.label": "Интервал проверок (мс)"
+}

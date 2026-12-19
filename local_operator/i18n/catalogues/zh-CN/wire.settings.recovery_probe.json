@@ -1,0 +1,10 @@
+{
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.false.description": "留在回退模型直至消息边界",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.true.description": "定期探测主模型",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.help": "发生短暂故障转移后，定期检查主模型是否已恢复。",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.label": "恢复探测",
+  "wire.settings.recovery_probe.retry_recoveryprobeinitialdelayms.help": "故障转移后首次恢复探测前的等待时间（60000–86400000；默认900000）。",
+  "wire.settings.recovery_probe.retry_recoveryprobeinitialdelayms.label": "恢复探测延迟（毫秒）",
+  "wire.settings.recovery_probe.retry_recoveryprobeintervalms.help": "主模型仍不可用时两次恢复探测之间的等待时间（60000–86400000；默认1800000）。",
+  "wire.settings.recovery_probe.retry_recoveryprobeintervalms.label": "恢复探测间隔（毫秒）"
+}

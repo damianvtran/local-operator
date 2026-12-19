@@ -62,5 +62,6 @@
   "relay.transcript.todos.pending": "В ожидании",
   "relay.transcript.todos.done": "Выполнена",
   "relay.transcript.todos.blocked": "Заблокирована",
-  "relay.transcript.todos.dropped": "Снята"
+  "relay.transcript.todos.dropped": "Снята",
+  "relay.transcript.notice.switch_model": "Сменить модель"
 }

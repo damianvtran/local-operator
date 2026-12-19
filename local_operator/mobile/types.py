@@ -41,7 +41,7 @@ import time
 import uuid
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 
 # Discovery + control-plane primitives now live in the session runtime package:
 # a record, a heartbeat, a client kind and an attach cap describe one session
@@ -892,6 +892,14 @@ SubagentStatus = Literal["running", "completed", "failed", "cancelled", "parked"
 TodoStatus = Literal["pending", "done", "blocked", "dropped"]
 
 
+class ProviderRecoveryDetails(TypedDict, total=False):
+    """Structured provider-error recovery affordance on a transcript notice."""
+
+    switch_model: bool
+    kind: str
+    provider: str
+
+
 @dataclass
 class TranscriptEntry:
     """One renderable transcript row, pre-folded for the phone."""
@@ -1033,7 +1041,18 @@ class TranscriptEntry:
             "diff_removed": self.diff_removed,
             "elapsed_s": self.elapsed_s,
             "error": self.error,
-            "details": dict(self.details) if self.details else {},
+            "details": (
+                {
+                    **self.details,
+                    **(
+                        {"provider_recovery": dict(self.details["provider_recovery"])}
+                        if isinstance(self.details.get("provider_recovery"), dict)
+                        else {}
+                    ),
+                }
+                if self.details
+                else {}
+            ),
             "images": [dict(item) for item in self.images] if self.images else [],
             "videos": [dict(item) for item in self.videos] if self.videos else [],
         }

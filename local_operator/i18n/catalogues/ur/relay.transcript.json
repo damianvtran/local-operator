@@ -62,5 +62,6 @@
   "relay.transcript.todos.pending": "زیرِ التوا",
   "relay.transcript.todos.done": "مکمل",
   "relay.transcript.todos.blocked": "مسدود",
-  "relay.transcript.todos.dropped": "چھوڑ دیا گیا"
+  "relay.transcript.todos.dropped": "چھوڑ دیا گیا",
+  "relay.transcript.notice.switch_model": "ماڈل بدلیں"
 }

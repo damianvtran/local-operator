@@ -62,5 +62,6 @@
   "relay.transcript.todos.pending": "En attente",
   "relay.transcript.todos.done": "Terminée",
   "relay.transcript.todos.blocked": "Bloquée",
-  "relay.transcript.todos.dropped": "Abandonnée"
+  "relay.transcript.todos.dropped": "Abandonnée",
+  "relay.transcript.notice.switch_model": "Changer de modèle"
 }

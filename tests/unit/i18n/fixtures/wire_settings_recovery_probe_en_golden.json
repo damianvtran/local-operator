@@ -1,0 +1,12 @@
+{
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.false.description": "stay on fallback until boundary",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.false.label": "off",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.true.description": "probe primary periodically",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.true.label": "on",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.help": "Periodically check if the primary model recovered after a transient failover.",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.label": "Recovery probe",
+  "wire.settings.recovery_probe.retry_recoveryprobeinitialdelayms.help": "Wait before the first recovery probe after failover (60000–86400000; default 900000).",
+  "wire.settings.recovery_probe.retry_recoveryprobeinitialdelayms.label": "Recovery probe delay (ms)",
+  "wire.settings.recovery_probe.retry_recoveryprobeintervalms.help": "Wait between recovery probes while the primary stays down (60000–86400000; default 1800000).",
+  "wire.settings.recovery_probe.retry_recoveryprobeintervalms.label": "Recovery probe interval (ms)"
+}
