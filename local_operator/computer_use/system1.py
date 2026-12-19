@@ -76,6 +76,10 @@ from local_operator.decision_models import (
     PINNED_MULTIMODAL_DECISIONS_MODEL,
     canonical_model_id,
 )
+from local_operator.providers.model_tiers import (
+    FAST_VISION_MODEL_DEFAULTS,
+    fast_vision_candidates,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -93,10 +97,10 @@ OPENAI_CHAT_ENDPOINT = "https://api.openai.com/v1/chat/completions"
 ANTHROPIC_MESSAGES_ENDPOINT = "https://api.anthropic.com/v1/messages"
 RADIENT_CHAT_ENDPOINT = "https://api.radienthq.com/v1/chat/completions"
 
-DEFAULT_OPENAI_VISION_MODEL = "gpt-4.1-mini"
-DEFAULT_VERTEX_VISION_MODEL = "gemini-3.1-flash-lite"
-DEFAULT_ANTHROPIC_VISION_MODEL = "claude-haiku-4-5"
-DEFAULT_RADIENT_VISION_MODEL = "gpt-4.1-mini"
+DEFAULT_OPENAI_VISION_MODEL = FAST_VISION_MODEL_DEFAULTS["openai"]
+DEFAULT_VERTEX_VISION_MODEL = FAST_VISION_MODEL_DEFAULTS["google-vertex"]
+DEFAULT_ANTHROPIC_VISION_MODEL = FAST_VISION_MODEL_DEFAULTS["anthropic"]
+DEFAULT_RADIENT_VISION_MODEL = FAST_VISION_MODEL_DEFAULTS["radient"]
 
 DEFAULT_VISION_FALLBACK_ORDER: tuple[str, ...] = (
     "openai",
@@ -1006,11 +1010,34 @@ class System1VisualAdapter:
             )
         )
         self._vision_fallback_order = tuple(vision_fallback_order)
+        resolved_vision = fast_vision_candidates(
+            config_dir=config_dir,
+            auth_store=auth_store,
+            session_id=session_id,
+        )
         self._vision_models: dict[str, str] = {
-            "openai": openai_model,
-            GOOGLE_VERTEX: vertex_model,
-            "anthropic": anthropic_model,
-            "radient": radient_vision_model,
+            "openai": (
+                resolved_vision["openai"]
+                if openai_model == DEFAULT_OPENAI_VISION_MODEL and "openai" in resolved_vision
+                else openai_model
+            ),
+            GOOGLE_VERTEX: (
+                resolved_vision[GOOGLE_VERTEX]
+                if vertex_model == DEFAULT_VERTEX_VISION_MODEL and GOOGLE_VERTEX in resolved_vision
+                else vertex_model
+            ),
+            "anthropic": (
+                resolved_vision["anthropic"]
+                if anthropic_model == DEFAULT_ANTHROPIC_VISION_MODEL
+                and "anthropic" in resolved_vision
+                else anthropic_model
+            ),
+            "radient": (
+                resolved_vision["radient"]
+                if radient_vision_model == DEFAULT_RADIENT_VISION_MODEL
+                and "radient" in resolved_vision
+                else radient_vision_model
+            ),
         }
         self._bench = System1RouteBench()
         self._per_leg_timeout_s: float = 2.5

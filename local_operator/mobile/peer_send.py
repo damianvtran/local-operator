@@ -610,6 +610,34 @@ def _address_contains(rec: Any, needle: str, *, name_only: bool = False) -> bool
     return any(needle in field for field in _address_fields_lower(rec, name_only=name_only))
 
 
+def _resolve_chief_of_staff_session_id(needle_folded: str, root: Path) -> str | None:
+    """Resolve a Chief-of-Staff / Aida name alias to her durable session id.
+
+    Matches her live configured display name (``aida.naming.live_display_name``),
+    ``"aida"``, or ``"chief of staff"``/``"chief-of-staff"``. Returns ``None``
+    when Aida is not configured or ``needle_folded`` is not one of her aliases.
+    """
+    if not needle_folded:
+        return None
+    try:
+        from local_operator.aida import naming as aida_naming
+        from local_operator.aida import state as aida_state
+
+        state = aida_state.read_state(root)
+        if not isinstance(state, Mapping):
+            return None
+        session_id = state.get("session_id")
+        if not isinstance(session_id, str) or not session_id.strip():
+            return None
+        live_name = aida_naming.live_display_name(root).strip().lower()
+    except Exception:  # noqa: BLE001 — alias lookup never breaks peer resolution
+        return None
+    aliases = {"aida", "chief of staff", "chief-of-staff"}
+    if live_name:
+        aliases.add(live_name)
+    return session_id.strip() if needle_folded in aliases else None
+
+
 def _exact_field_rank(rec: Any, needle: str, *, name_only: bool = False) -> "int | None":
     """The precedence rank of the first field that EQUALS ``needle``, else None.
 
@@ -1042,6 +1070,32 @@ def resolve_peer_target(
                 # ``exact_ignored``.
                 exact_field[:] = [_EXACT_FIELD_LABELS[rank]]
             return winner, [], ""
+
+    # --- CHIEF OF STAFF (Aida) alias tier ------------------------------------
+    # Fires only when no live exact conversation-name collision won above, so
+    # an explicit session literally sharing the name stays authoritative while
+    # "Aida" / "Chief of Staff" / renamed Aida resolves reliably even under
+    # ``name_only=True`` (e.g., ComputerUseWorker) or when parked/renamed.
+    aida_sid = _resolve_chief_of_staff_session_id(needle, config_dir())
+    if aida_sid is not None:
+        for rec, state in scanned:
+            if rec.session_id == aida_sid:
+                if state not in eligible:
+                    return None, [], _not_dialable(f"Chief of Staff ({needle_source})", rec, state)
+                if require_started and not getattr(rec, "started", True):
+                    return (
+                        None,
+                        [],
+                        unengaged_refusal(
+                            unengaged_label(session_id=aida_sid), capability=capability
+                        ),
+                    )
+                return rec, [], ""
+        if session_has_durable_history(aida_sid, root=config_dir()):
+            # Aida exists on disk and is parked/cold; report live miss so callers
+            # fall through to resolve_stored_target instead of silently landing on
+            # a substring namesake like "aida-notes".
+            return None, [], f"no live session matches {needle_source!r}"
 
     # --- ROLE tier: a team role word is a delegation handle, not an address --
     # Refuse BEFORE the substring tier (which would silently land on a namesake)
@@ -1525,6 +1579,18 @@ def resolve_stored_target(
     if exact_withheld:
         label = _stored_withheld_label(needle, exact_withheld)
         return None, [], unengaged_refusal(label, count=len(exact_withheld), cold=True)
+    # Chief-of-Staff (Aida) alias leg: resolves parked or renamed Aida even when
+    # her session is older than STORED_DISCOVERY_LIMIT (200) and works under
+    # ``name_only=True`` without exposing raw session IDs.
+    aida_sid = _resolve_chief_of_staff_session_id(needle_folded, directory)
+    if aida_sid is not None and aida_sid not in excluded:
+        if session_has_durable_history(aida_sid, root=directory):
+            return aida_sid, [], ""
+        return (
+            None,
+            [],
+            unengaged_refusal(f"the Chief of Staff session ({aida_sid!r})", count=1, cold=True),
+        )
     # ROLE tier, mirrored: a team role word is refused before any substring match
     # (see :func:`role_refusal`), and after an exact hit so a stored session
     # literally named the role word still resolves.

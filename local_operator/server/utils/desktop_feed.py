@@ -3151,6 +3151,10 @@ class DesktopFeed:
         """
         return self.epoch, dict(self._status_revision)
 
+    def invalidate_user_cache(self, session_id: str) -> None:
+        """Evict one cached ``_is_user_session`` verdict after an origin migration."""
+        self._user_cache.pop(session_id, None)
+
     def _user_session(self, session_id: str) -> bool:
         """``_is_user_session``, with the answer remembered per session.
 

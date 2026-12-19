@@ -1731,14 +1731,43 @@ def apply_config_run_shape(session: Any) -> bool:
     return True
 
 
+def is_computer_copilot_dir(session_dir: Path) -> bool:
+    """Whether ``session_dir`` is a dedicated Local Operator Computer session.
+
+    Checks both durable witnesses (``desktop.json`` ``shape="computer"`` OR
+    ``origin.json`` ``origin="computer-copilot"``) while keeping configuration
+    runs strictly authoritative and failing closed via
+    :func:`validate_computer_session_dir`.
+    """
+    if is_config_run_dir(session_dir):
+        return False
+    from local_operator.resume import ORIGIN_COMPUTER_COPILOT, session_origin
+    from local_operator.session.retention import (
+        COMPUTER_SHAPE,
+        read_desktop_shape,
+        validate_computer_session_dir,
+    )
+
+    if (
+        read_desktop_shape(session_dir) != COMPUTER_SHAPE
+        and session_origin(session_dir) != ORIGIN_COMPUTER_COPILOT
+    ):
+        return False
+    validate_computer_session_dir(session_dir)
+    return True
+
+
 def apply_computer_copilot_shape(session: Any) -> bool:
     """Apply only the short Computer preamble when the durable marker names it.
 
-    The normal tool inventory, model selection and provider failover are left
-    untouched. Ordinary markers and absent markers return False without writing
-    anything; configuration runs are excluded by the composition root so their
-    existing bounded inventory and preamble remain authoritative.
+    When ``session`` is already a :class:`ComputerSession` (dispatched by the
+    composition root), its preamble and ``computer_hud`` tool are already
+    installed so this returns ``True`` without overwriting them.
     """
+    from local_operator.computer_use.session import ComputerSession
+
+    if isinstance(session, ComputerSession):
+        return True
     directory = getattr(getattr(session, "transcript", None), "directory", None)
     if not directory:
         return False
@@ -8529,8 +8558,15 @@ async def create_session(
         plan.session_kwargs["owner_prompt_consent"] = True
     if local_plugin_setup_host:
         plan.session_kwargs["local_plugin_setup_host"] = True
+    session_cls: type[Session] = Session
+    transcript_obj = plan.session_kwargs.get("transcript")
+    transcript_dir = getattr(transcript_obj, "directory", None)
+    if transcript_dir and is_computer_copilot_dir(Path(transcript_dir)):
+        from local_operator.computer_use.session import ComputerSession
+
+        session_cls = ComputerSession
     try:
-        session = Session(**plan.session_kwargs)
+        session = session_cls(**plan.session_kwargs)
     except BaseException:
         # Construction never transferred ownership to Session.dispose, so the
         # factory must relinquish its generation without touching a successor.

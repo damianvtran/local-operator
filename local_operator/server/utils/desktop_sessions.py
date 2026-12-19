@@ -59,6 +59,7 @@ from local_operator.harness.types import (
 from local_operator.i18n.keys import wire_errors_desktop as _wd
 from local_operator.resume import (
     ORIGIN_AGENT_CONFIG,
+    ORIGIN_COMPUTER_COPILOT,
     ORIGIN_SUBAGENT,
     SessionRow,
     bind_session_attachment,
@@ -179,6 +180,7 @@ from local_operator.session.page_cache import load_transcript_page
 from local_operator.session.placement import local_placement, read_stamp
 from local_operator.session.restored_rows import record_field
 from local_operator.session.retention import (
+    COMPUTER_SHAPE,
     DESKTOP_MARKER_NAME,
     DESKTOP_PURPOSE_KEY,
     DESKTOP_SHAPE_KEY,
@@ -1187,7 +1189,8 @@ def _door_may_open(path: Path) -> bool:
     """
     if is_user_session(path):
         return True
-    return session_origin(path) == ORIGIN_AGENT_CONFIG
+    origin = session_origin(path)
+    return origin == ORIGIN_AGENT_CONFIG or origin == ORIGIN_COMPUTER_COPILOT
 
 
 def read_desktop_marker(session_dir: Path) -> dict[str, Any] | None:
@@ -2241,6 +2244,8 @@ class DesktopSessionBridge:
         self.stream_ended_at: float | None = None
         self.stream_ended_overflowed = False
         self.users = 0
+        #: Count of active server-side resident pins holding this bridge alive.
+        self._resident_pins_count: int = 0
         #: Whether :meth:`close` has run for this bridge. Read only by the
         #: subscriber-stream end log (C5), to name "bridge dispose" instead of
         #: the "client disconnect" every ordinary SSE teardown would report:
@@ -3644,6 +3649,11 @@ class DesktopSessionBridge:
         """
         return any(sub.dwelling for sub in self.subscribers.values())
 
+    @property
+    def is_resident(self) -> bool:
+        """Whether at least one TTL-bounded server-side resident pin holds this bridge."""
+        return self._resident_pins_count > 0
+
     def _cancel_dwells(self) -> None:
         """Drop every dwelling subscription and cancel its timer.
 
@@ -4147,12 +4157,12 @@ class DesktopSessionBridge:
                             msg_row["invocation_start"] = True
         else:
             payload = event.model_dump(mode="json")
-        # Same-session subscribers see the refusal live, but a later cursor
-        # must not recover it from a warm bridge without a fresh owner check.
-        team_restore = (
+        # Same-session subscribers see ephemeral events live, but a later cursor
+        # must not recover stale HUD chrome or team-restore refusals from replay.
+        ephemeral_event = payload.get("type") == "computer_hud_display" or (
             payload.get("type") == "notice" and payload.get("code") in TEAM_RESTORE_NOTICE_CODES
         )
-        self.publish("event", payload, replay=not team_restore)
+        self.publish("event", payload, replay=not ephemeral_event)
 
     @property
     def watched_trajectory_jobs(self) -> frozenset[str]:
@@ -8395,8 +8405,10 @@ class DesktopSessionBridge:
             # alive without making that claim, and `_visible_attach_surfaces`
             # stays empty.
             visible = any(s.visible for s in live if not s.dwelling)
-            can_notify = any(s.can_notify for s in live if not s.dwelling) or any(
-                s.dwelling for s in live
+            can_notify = (
+                any(s.can_notify for s in live if not s.dwelling)
+                or any(s.dwelling for s in live)
+                or self.is_resident
             )
             # RECORDED ON EVERY BEAT, COLD OR NOT, and gating only the WARM on
             # `visible` is what makes the record correct rather than sloppy.
@@ -10624,6 +10636,29 @@ def _copy_session_page(page: SessionPage) -> SessionPage:
     )
 
 
+RESIDENT_PIN_MIN_TTL_S: Final[float] = 15.0
+RESIDENT_PIN_MAX_TTL_S: Final[float] = 300.0
+RESIDENT_PIN_DEFAULT_TTL_S: Final[float] = 90.0
+RESIDENT_PIN_HEARTBEAT_S: Final[float] = 15.0
+#: Hard upper bound on simultaneous distinct resident pin bindings per daemon.
+RESIDENT_PIN_MAX_ACTIVE: Final[int] = 2
+
+
+@dataclass
+class _ResidentPin:
+    """TTL-bounded server-side residency lease holding one bridge & runtime warm."""
+
+    binding: str
+    session_id: str
+    bridge: DesktopSessionBridge
+    stack: contextlib.AsyncExitStack
+    expires_at: float
+    expires_at_wall: float
+    ttl_s: float
+    heartbeat_task: asyncio.Task[None] | None = None
+    released: bool = False
+
+
 class DesktopSessions:
     """Bounded adapter cache; canonical identity lives in the session directory."""
 
@@ -10711,6 +10746,10 @@ class DesktopSessions:
         #: truthful reading was "create is in flight". Loop-only mutation, like
         #: ``self.drafts``.
         self._materialising: set[str] = set()
+        #: Active TTL-bounded resident pins keyed by UI binding (max 1 per binding).
+        self._resident_pins: dict[str, _ResidentPin] = {}
+        self._resident_lock = asyncio.Lock()
+        self._closed: bool = False
 
     def bump_list_epoch(self) -> int:
         """Advance the write epoch so subsequent ``list()`` calls never join pre-write scans."""
@@ -12035,6 +12074,19 @@ class DesktopSessions:
             # MATERIALISES the session. A fresh id keeps today's exclusivity
             # and refuses a directory it did not expect.
             path.mkdir(parents=True, mode=0o700, exist_ok=from_draft)
+            if shape == COMPUTER_SHAPE:
+                if purpose is not None:
+                    raise ValueError(
+                        "Computer shape cannot be combined with another desktop purpose."
+                    )
+                # Stamp origin BEFORE desktop.json so no live feed or catalog scan
+                # can observe an unmarked Computer session and memoise it as visible.
+                mark_session_origin(path, ORIGIN_COMPUTER_COPILOT)
+                if session_origin(path) != ORIGIN_COMPUTER_COPILOT:
+                    raise ValueError(
+                        "This Computer session could not be hidden from your session lists, "
+                        "so it was not created. Retry after checking storage."
+                    )
             if purpose is not None:
                 # ORIGIN **FIRST**, AND THIS ORDER IS THE CONTRACT.
                 #
@@ -13008,6 +13060,7 @@ class DesktopSessions:
         return (
             bridge.users == 0
             and not bridge.dwelling
+            and not bridge.is_resident
             and self._handouts.get(bridge.session_id, 0) == own_handout
         )
 
@@ -13038,7 +13091,9 @@ class DesktopSessions:
         """
         idle = [b for b in self.bridges.values() if self._evictable(b)]
         if not idle:
-            idle = [b for b in self.bridges.values() if b.dwelling and not b.users]
+            idle = [
+                b for b in self.bridges.values() if b.dwelling and not b.users and not b.is_resident
+            ]
         if not idle:
             return None
         victim = min(idle, key=lambda b: b.touched)
@@ -13970,6 +14025,259 @@ class DesktopSessions:
             }
         return await transcript_index.checkpoints_view(self.root, session_id)
 
+    async def _assert_resident_watch_and_warm(
+        self, bridge: DesktopSessionBridge
+    ) -> Literal["warm", "warming"]:
+        """Assert watch presence (preserving visible leases) and warm a cold resident bridge."""
+        async with bridge.watch_lock:
+            remote = bridge.remote
+            if remote is None:
+                return "warming"
+            # Preserve any live visible subscriber lease under watch_lock so the
+            # 15 s resident heartbeat never clobbers remote._desktop_visible to False.
+            live = bridge._live_leases(include_dwelling=True)
+            visible = any(sub.visible and not sub.dwelling for sub in live)
+            await remote.update_desktop_watch(visible=visible, can_notify=True)
+        if not remote.is_cold:
+            return "warm"
+        if not await remote.session_was_stopped():
+            try:
+                bridge._schedule_warm()
+            except DaemonRetiring:
+                pass
+        return "warming" if remote.is_cold else "warm"
+
+    async def _teardown_resident_pin(self, pin: _ResidentPin, *, cancel_heartbeat: bool) -> None:
+        """Release bridge reference, withdraw watch if unused, and stop heartbeat."""
+        task = pin.heartbeat_task
+        pin.heartbeat_task = None
+        if cancel_heartbeat and task is not None and task is not asyncio.current_task():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        bridge = pin.bridge
+        bridge._resident_pins_count = max(0, bridge._resident_pins_count - 1)
+        remote = bridge.remote
+        if remote is not None and not bridge.is_resident:
+            has_live_watch = any(
+                sub.expires > time.monotonic() or sub.dwelling
+                for sub in bridge.subscribers.values()
+            )
+            if not has_live_watch:
+                with contextlib.suppress(Exception):
+                    await remote.withdraw_desktop_watch()
+        with contextlib.suppress(Exception):
+            await pin.stack.aclose()
+
+    async def _resident_heartbeat(self, pin: _ResidentPin) -> None:
+        """Renew notify-only watch lease every 15 s and self-heal until TTL expiry."""
+        try:
+            while True:
+                now = time.monotonic()
+                remaining = pin.expires_at - now
+                if pin.released or self.retiring_probe() or remaining <= 0.0:
+                    async with self._resident_lock:
+                        if pin.released or self._resident_pins.get(pin.binding) is not pin:
+                            return
+                        if not self.retiring_probe() and time.monotonic() < pin.expires_at:
+                            # Renewed concurrently while waking up.
+                            continue
+                        self._resident_pins.pop(pin.binding, None)
+                        pin.released = True
+                    await self._teardown_resident_pin(pin, cancel_heartbeat=False)
+                    return
+
+                sleep_s = min(RESIDENT_PIN_HEARTBEAT_S, remaining)
+                await asyncio.sleep(max(0.01, sleep_s))
+
+                if pin.released or self.retiring_probe():
+                    continue
+                if time.monotonic() >= pin.expires_at:
+                    continue
+                try:
+                    await self._assert_resident_watch_and_warm(pin.bridge)
+                except DaemonRetiring:
+                    async with self._resident_lock:
+                        if not pin.released and self._resident_pins.get(pin.binding) is pin:
+                            self._resident_pins.pop(pin.binding, None)
+                            pin.released = True
+                        else:
+                            return
+                    await self._teardown_resident_pin(pin, cancel_heartbeat=False)
+                    return
+                except Exception:  # noqa: BLE001 — next beat retries until TTL
+                    logger.debug(
+                        "resident heartbeat tick failed for %s (%s)",
+                        pin.binding,
+                        pin.session_id,
+                        exc_info=True,
+                    )
+        except asyncio.CancelledError:
+            raise
+
+    @staticmethod
+    def _resident_payload(
+        pin: _ResidentPin, *, warm_state: Literal["warm", "warming"]
+    ) -> dict[str, Any]:
+        return {
+            "binding": pin.binding,
+            "session_id": pin.session_id,
+            "resident": True,
+            "warm_state": warm_state,
+            "lease_ttl_s": pin.ttl_s,
+            "lease_expires_at": pin.expires_at_wall,
+            "lease_expires_at_ms": int(pin.expires_at_wall * 1000),
+        }
+
+    async def pin_resident(
+        self,
+        binding: str,
+        session_id: str,
+        *,
+        ttl_s: float = RESIDENT_PIN_DEFAULT_TTL_S,
+    ) -> dict[str, Any]:
+        """Hold one session bridge + runtime resident for ``ttl_s`` seconds.
+
+        Bounded to one active pin per ``binding`` (and ``RESIDENT_PIN_MAX_ACTIVE``
+        total distinct bindings per daemon) and clamped to
+        ``[RESIDENT_PIN_MIN_TTL_S, RESIDENT_PIN_MAX_TTL_S]``. Calling again for
+        the same ``(binding, session_id)`` renews the TTL in O(1) without
+        spawning a second bridge or runtime.
+        """
+        if self._closed:
+            raise DaemonRetiring("desktop session pool closed")
+        self.assert_admitting()
+        clamped_ttl = max(RESIDENT_PIN_MIN_TTL_S, min(float(ttl_s), RESIDENT_PIN_MAX_TTL_S))
+        replaced: _ResidentPin | None = None
+
+        async with self._resident_lock:
+            if self._closed or self.retiring_probe():
+                raise DaemonRetiring("desktop daemon retiring")
+            existing = self._resident_pins.get(binding)
+            if existing is not None and not existing.released:
+                if existing.session_id == session_id:
+                    now_mono = time.monotonic()
+                    now_wall = time.time()
+                    existing.ttl_s = clamped_ttl
+                    existing.expires_at = now_mono + clamped_ttl
+                    existing.expires_at_wall = now_wall + clamped_ttl
+                    if existing.heartbeat_task is None or existing.heartbeat_task.done():
+                        existing.heartbeat_task = asyncio.create_task(
+                            self._resident_heartbeat(existing)
+                        )
+                    pin_to_refresh = existing
+                else:
+                    self._resident_pins.pop(binding, None)
+                    existing.released = True
+                    replaced = existing
+                    pin_to_refresh = None
+            else:
+                active_count = sum(1 for p in self._resident_pins.values() if not p.released)
+                if active_count >= RESIDENT_PIN_MAX_ACTIVE:
+                    raise ValueError(
+                        f"resident pin limit reached ({RESIDENT_PIN_MAX_ACTIVE} active bindings)"
+                    )
+                pin_to_refresh = None
+
+        if replaced is not None:
+            await self._teardown_resident_pin(replaced, cancel_heartbeat=True)
+
+        if pin_to_refresh is not None:
+            warm_state = await self._assert_resident_watch_and_warm(pin_to_refresh.bridge)
+            return self._resident_payload(pin_to_refresh, warm_state=warm_state)
+
+        stack = contextlib.AsyncExitStack()
+        try:
+            bridge = await stack.enter_async_context(self.session(session_id, read=True))
+        except BaseException:
+            await stack.aclose()
+            raise
+
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        pin = _ResidentPin(
+            binding=binding,
+            session_id=session_id,
+            bridge=bridge,
+            stack=stack,
+            expires_at=now_mono + clamped_ttl,
+            expires_at_wall=now_wall + clamped_ttl,
+            ttl_s=clamped_ttl,
+        )
+        displaced: _ResidentPin | None = None
+        async with self._resident_lock:
+            # Re-verify pool, retirement, bridge presence, and active cap after
+            # awaiting session() so a concurrent close()/forget()/retire never
+            # leaks a bridge or spawns an orphan heartbeat task.
+            if self._closed or self.retiring_probe():
+                await stack.aclose()
+                raise DaemonRetiring("desktop daemon retiring")
+            if session_id not in self.bridges or bridge._closing:
+                await stack.aclose()
+                raise KeyError(session_id)
+            prev = self._resident_pins.get(binding)
+            if prev is None or prev.released:
+                active_count = sum(1 for p in self._resident_pins.values() if not p.released)
+                if active_count >= RESIDENT_PIN_MAX_ACTIVE:
+                    await stack.aclose()
+                    raise ValueError(
+                        f"resident pin limit reached ({RESIDENT_PIN_MAX_ACTIVE} active bindings)"
+                    )
+            else:
+                prev.released = True
+                displaced = prev
+            bridge._resident_pins_count += 1
+            self._resident_pins[binding] = pin
+            pin.heartbeat_task = asyncio.create_task(self._resident_heartbeat(pin))
+
+        if displaced is not None:
+            await self._teardown_resident_pin(displaced, cancel_heartbeat=True)
+
+        try:
+            warm_state = await self._assert_resident_watch_and_warm(bridge)
+        except BaseException:
+            async with self._resident_lock:
+                if self._resident_pins.get(binding) is pin:
+                    self._resident_pins.pop(binding, None)
+                pin.released = True
+            await self._teardown_resident_pin(pin, cancel_heartbeat=True)
+            raise
+        return self._resident_payload(pin, warm_state=warm_state)
+
+    async def unpin_resident(self, binding: str = "default") -> dict[str, Any]:
+        """Release the resident pin for ``binding`` idempotently."""
+        async with self._resident_lock:
+            pin = self._resident_pins.pop(binding, None)
+            if pin is None or pin.released:
+                return {"released": False, "binding": binding, "session_id": None}
+            pin.released = True
+        await self._teardown_resident_pin(pin, cancel_heartbeat=True)
+        return {"released": True, "binding": binding, "session_id": pin.session_id}
+
+    def resident_info(self, binding: str = "default") -> dict[str, Any] | None:
+        """Return live resident lease status for ``binding``, or ``None`` if unpinned."""
+        pin = self._resident_pins.get(binding)
+        if pin is None or pin.released or time.monotonic() >= pin.expires_at:
+            return None
+        remote = pin.bridge.remote
+        warm_state: Literal["warm", "warming"] = (
+            "warm" if remote is not None and not remote.is_cold else "warming"
+        )
+        return self._resident_payload(pin, warm_state=warm_state)
+
+    async def _unpin_resident_session(self, session_id: str) -> None:
+        """Release every resident pin targeting ``session_id``."""
+        matching: list[_ResidentPin] = []
+        async with self._resident_lock:
+            for binding, pin in list(self._resident_pins.items()):
+                if pin.session_id == session_id:
+                    self._resident_pins.pop(binding, None)
+                    if not pin.released:
+                        pin.released = True
+                        matching.append(pin)
+        for pin in matching:
+            await self._teardown_resident_pin(pin, cancel_heartbeat=True)
+
     async def forget(
         self,
         session_id: str,
@@ -14001,6 +14309,7 @@ class DesktopSessions:
         flight was started for a directory that is now gone, and leaving it in
         place would hand its answer to a later caller.
         """
+        await self._unpin_resident_session(session_id)
         async with self.lock:
             bridge = self.bridges.pop(session_id, None)
             self._locate_flights.pop(session_id, None)
@@ -14035,6 +14344,14 @@ class DesktopSessions:
         raise TemporaryRefusal(CODE_DELETED, session_id, deleted_at=stamp)
 
     async def close(self) -> None:
+        self._closed = True
+        async with self._resident_lock:
+            pins = list(self._resident_pins.values())
+            self._resident_pins.clear()
+            for pin in pins:
+                pin.released = True
+        for pin in pins:
+            await self._teardown_resident_pin(pin, cancel_heartbeat=True)
         inflight = [task for _, _, task in self._inflight_lists.values()]
         self._inflight_lists.clear()
         for task in inflight:

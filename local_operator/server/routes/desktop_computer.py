@@ -45,7 +45,7 @@ import sqlite3
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
@@ -76,8 +76,14 @@ from local_operator.computer_use.worker import (
     list_live_controllers,
 )
 from local_operator.paths import config_dir
+from local_operator.resume import (
+    ORIGIN_COMPUTER_COPILOT,
+    mark_session_origin,
+    session_origin,
+)
 from local_operator.server.desktop import require_desktop
 from local_operator.server.models.schemas import CRUDResponse
+from local_operator.server.retire import DaemonRetiring
 from local_operator.server.routes.desktop_sessions import (
     RUNTIME_BUSY_RETRY_AFTER_MS,
     CreateSession,
@@ -95,6 +101,9 @@ from local_operator.server.utils.desktop_receipts import (
     ReceiptStoreSafetyError,
 )
 from local_operator.server.utils.desktop_sessions import (
+    RESIDENT_PIN_DEFAULT_TTL_S,
+    RESIDENT_PIN_MAX_TTL_S,
+    RESIDENT_PIN_MIN_TTL_S,
     DesktopSessions,
     write_desktop_marker,
 )
@@ -177,6 +186,40 @@ class ComputerSessionResult(BaseModel):
     revision: str = Field(pattern=r"^$|^[a-f0-9]{32}$")
     created: bool
     replayed: bool
+
+
+class ComputerResidentBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    binding: str = Field(
+        default="default",
+        min_length=1,
+        max_length=64,
+        pattern=session_registry.BINDING_PATTERN,
+    )
+    cwd: str = Field(default="~", min_length=1, max_length=4096)
+    model: DraftModel | None = None
+    lease_ttl_s: float = Field(
+        default=RESIDENT_PIN_DEFAULT_TTL_S,
+        ge=RESIDENT_PIN_MIN_TTL_S,
+        le=RESIDENT_PIN_MAX_TTL_S,
+    )
+
+
+class ComputerResidentResult(ComputerSessionResult):
+    """Additive resident lease metadata layered over ``ComputerSessionResult``."""
+
+    resident: bool = True
+    warm_state: Literal["warm", "warming"] = "warming"
+    lease_ttl_s: float
+    lease_expires_at: float
+    lease_expires_at_ms: int
+
+
+class ComputerResidentReleaseResult(BaseModel):
+    released: bool
+    binding: str
+    session_id: str | None = None
 
 
 def _session_answer(
@@ -275,45 +318,76 @@ def _create_body(record: session_registry.SessionRecord) -> CreateSession:
         raise session_registry.SessionRegistryError("computer_session_registry_corrupt") from None
 
 
-def _ensure_computer_shape(root: Path, session_id: str, *, repair: bool) -> None:
-    """Validate Computer's additive shape, repairing only when explicitly allowed.
+def _ensure_computer_shape(root: Path, session_id: str, *, repair: bool) -> bool:
+    """Validate Computer's additive shape and hidden origin, repairing only when allowed.
 
     Only a strict, otherwise ordinary marker with no shape is repairable. A
     foreign shape, hidden purpose, or unknown future field fails closed rather
     than being rewritten. With ``repair=False`` this entire path is read-only.
+
+    Returns ``True`` when a legacy unmarked Computer directory was lazily
+    migrated to :data:`ORIGIN_COMPUTER_COPILOT` so callers can evict cached
+    sidebar verdicts immediately.
     """
 
+    session_dir = root / "sessions" / session_id
     try:
         # Origin is checked before marker repair, classification, or returning
         # an id.  Only the explicit Computer allow-list is accepted.
-        validate_computer_origin(root / "sessions" / session_id)
+        validate_computer_origin(session_dir)
     except ComputerOriginError:
         raise session_registry.SessionRegistryError("computer_session_origin") from None
 
     payload = session_registry.read_session_marker(root, session_id)
     if payload is None:
-        return
+        return False
     known_fields = {"version", "cwd", "model", DESKTOP_SHAPE_KEY}
     if set(payload) - known_fields:
         raise session_registry.SessionRegistryError("computer_session_marker_shape")
-    if payload.get(DESKTOP_SHAPE_KEY) == COMPUTER_SHAPE:
-        return
-    if not repair or DESKTOP_SHAPE_KEY in payload:
-        raise session_registry.SessionRegistryError("computer_session_marker_shape")
-    try:
-        write_desktop_marker(
-            root / "sessions" / session_id,
-            Path(payload["cwd"]),
-            model=payload.get("model"),
-            shape=COMPUTER_SHAPE,
-        )
-    except OSError:
-        raise session_registry.SessionRegistryError(
-            "computer_session_marker_unavailable", status=503, retryable=True
-        ) from None
-    verified = session_registry.read_session_marker(root, session_id)
-    if verified is None or verified.get(DESKTOP_SHAPE_KEY) != COMPUTER_SHAPE:
-        raise session_registry.SessionRegistryError("computer_session_marker_shape")
+    if payload.get(DESKTOP_SHAPE_KEY) != COMPUTER_SHAPE:
+        if not repair or DESKTOP_SHAPE_KEY in payload:
+            raise session_registry.SessionRegistryError("computer_session_marker_shape")
+        try:
+            write_desktop_marker(
+                session_dir,
+                Path(payload["cwd"]),
+                model=payload.get("model"),
+                shape=COMPUTER_SHAPE,
+            )
+        except OSError:
+            raise session_registry.SessionRegistryError(
+                "computer_session_marker_unavailable", status=503, retryable=True
+            ) from None
+        verified = session_registry.read_session_marker(root, session_id)
+        if verified is None or verified.get(DESKTOP_SHAPE_KEY) != COMPUTER_SHAPE:
+            raise session_registry.SessionRegistryError("computer_session_marker_shape")
+
+    if not repair:
+        return False
+
+    # Lazily migrate legacy PR #5447 unmarked (or empty-origin) Computer
+    # sessions to ORIGIN_COMPUTER_COPILOT so they disappear from user listings.
+    if session_origin(session_dir) != ORIGIN_COMPUTER_COPILOT:
+        mark_session_origin(session_dir, ORIGIN_COMPUTER_COPILOT)
+        try:
+            validate_computer_origin(session_dir)
+        except ComputerOriginError:
+            raise session_registry.SessionRegistryError("computer_session_origin") from None
+        if session_origin(session_dir) != ORIGIN_COMPUTER_COPILOT:
+            raise session_registry.SessionRegistryError("computer_session_origin")
+        return True
+    return False
+
+
+def _notify_origin_migrated(request: Request, pool: Any, session_id: str) -> None:
+    """Evict stale live-feed and sidebar verdicts after legacy origin migration."""
+    feed = getattr(request.app.state, "desktop_feed", None)
+    invalidate = getattr(feed, "invalidate_user_cache", None)
+    if callable(invalidate):
+        invalidate(session_id)
+    bump = getattr(pool, "bump_list_epoch", None)
+    if callable(bump):
+        bump()
 
 
 async def _after_create_failure(
@@ -365,7 +439,11 @@ async def _ensure_locked(
             # This branch is reachable only for create=true. Repair a legacy
             # dedicated record idempotently, then apply the same strict read as
             # a probe; revision, request id and receipt generation do not move.
-            await asyncio.to_thread(_ensure_computer_shape, root, record.session_id, repair=True)
+            migrated = await asyncio.to_thread(
+                _ensure_computer_shape, root, record.session_id, repair=True
+            )
+            if migrated:
+                _notify_origin_migrated(request, pool, record.session_id)
             state = await asyncio.to_thread(
                 session_registry.classify_session,
                 root,
@@ -416,7 +494,9 @@ async def _ensure_locked(
 
         # Publish and read back the dedicated shape after either a real create
         # or a finished-receipt replay, BEFORE the id becomes durable/usable.
-        await asyncio.to_thread(_ensure_computer_shape, root, session_id, repair=True)
+        migrated = await asyncio.to_thread(_ensure_computer_shape, root, session_id, repair=True)
+        if migrated:
+            _notify_origin_migrated(request, pool, session_id)
         # Persist only the id returned by the real create (including its finished
         # receipt replay), then independently prove marker + pool servability.
         updated = replace(record, session_id=session_id)
@@ -592,6 +672,141 @@ async def ensure_computer_session(
                 "computer_session_receipt_unsafe", status=409, retryable=False
             )
         ) from None
+
+
+@router.post(
+    "/v1/desktop/computer/session/resident",
+    response_model=CRUDResponse[ComputerResidentResult],
+)
+async def pin_computer_resident_session(
+    body: ComputerResidentBody, request: Request
+) -> CRUDResponse[ComputerResidentResult]:
+    """Ensure the dedicated Computer session AND pin it resident for ``lease_ttl_s``."""
+    try:
+        root = _config_root(request)
+        pool = _pool_for(root, request)
+        store = _receipts_for(root, request)
+        lock = session_registry.make_lock(root, body.binding)
+        try:
+            await asyncio.to_thread(lock.acquire)
+        except WakeLockBusy:
+            raise session_registry.SessionRegistryError(
+                "computer_session_lock_busy", status=503, retryable=True
+            ) from None
+        except (WakeLockUnavailable, OSError):
+            raise session_registry.SessionRegistryError(
+                "computer_session_lock_unavailable", status=503, retryable=True
+            ) from None
+        try:
+            await asyncio.to_thread(session_registry.assert_lock_held, lock)
+            ensured = await _ensure_locked(
+                ComputerSessionBody(
+                    binding=body.binding,
+                    create=True,
+                    cwd=body.cwd,
+                    model=body.model,
+                ),
+                request,
+                root,
+                pool,
+                store,
+            )
+        finally:
+            await asyncio.to_thread(lock.release)
+
+        base = ensured.result
+        if base is None or base.session_id is None:
+            raise session_registry.SessionRegistryError("computer_session_owner_unknown")
+        pin_info = await pool.pin_resident(
+            body.binding,
+            base.session_id,
+            ttl_s=body.lease_ttl_s,
+        )
+        return desktop_reply(
+            ComputerResidentResult(
+                session_id=base.session_id,
+                binding=base.binding,
+                root_key=base.root_key,
+                revision=base.revision,
+                created=base.created,
+                replayed=base.replayed,
+                resident=True,
+                warm_state=pin_info["warm_state"],
+                lease_ttl_s=pin_info["lease_ttl_s"],
+                lease_expires_at=pin_info["lease_expires_at"],
+                lease_expires_at_ms=pin_info["lease_expires_at_ms"],
+            )
+        )
+    except DaemonRetiring:
+        raise _session_http_error(
+            session_registry.SessionRegistryError(
+                "desktop_daemon_retiring", status=503, retryable=True
+            )
+        ) from None
+    except KeyError:
+        raise _session_http_error(
+            session_registry.SessionRegistryError(
+                "computer_session_not_found", status=404, retryable=False
+            )
+        ) from None
+    except ValueError as error:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "invalid_resident_pin_request",
+                "message": str(error),
+                "retryable": False,
+            },
+        ) from None
+    except session_registry.SessionRegistryError as error:
+        raise _session_http_error(error) from None
+    except ReceiptStoreIdentityError:
+        raise _session_http_error(
+            session_registry.SessionRegistryError("computer_session_indeterminate")
+        ) from None
+    except ReceiptStoreSafetyError:
+        raise _session_http_error(
+            session_registry.SessionRegistryError(
+                "computer_session_receipt_unsafe", status=409, retryable=False
+            )
+        ) from None
+
+
+@router.delete(
+    "/v1/desktop/computer/session/resident",
+    response_model=CRUDResponse[ComputerResidentReleaseResult],
+)
+async def release_computer_resident_session(
+    request: Request,
+    binding: str = Query(
+        default="default",
+        min_length=1,
+        max_length=64,
+        pattern=session_registry.BINDING_PATTERN,
+    ),
+) -> CRUDResponse[ComputerResidentReleaseResult]:
+    """Idempotently release a binding's resident Computer pin and withdraw its watch."""
+    try:
+        root = _config_root(request)
+        existing_pool = getattr(request.app.state, "desktop_sessions", None)
+        if not isinstance(existing_pool, DesktopSessions):
+            return desktop_reply(
+                ComputerResidentReleaseResult(released=False, binding=binding, session_id=None)
+            )
+        if session_registry.canonical_root(existing_pool.root) != session_registry.canonical_root(
+            root
+        ):
+            raise session_registry.SessionRegistryError("computer_session_owner_unknown")
+        outcome = await existing_pool.unpin_resident(binding)
+        return desktop_reply(
+            ComputerResidentReleaseResult(
+                released=bool(outcome["released"]),
+                binding=binding,
+                session_id=outcome.get("session_id"),
+            )
+        )
+    except session_registry.SessionRegistryError as error:
+        raise _session_http_error(error) from None
 
 
 def _resolve_companion_control_key(request: Request, root: Path) -> str | None:
