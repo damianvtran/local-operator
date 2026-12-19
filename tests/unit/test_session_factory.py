@@ -7326,6 +7326,12 @@ async def test_resource_cues_and_read_results_across_wait_and_steer(
     def answer() -> list[Any]:
         return [StreamTextDelta(delta="Done."), StreamEndEvent(stop_reason="stop")]
 
+    wait_status = (
+        "I have read both dial procedures: the blue dial is checked first and the green "
+        "dial second, and the status tool reported success. The dial job is still running, "
+        "so I am waiting on it now and will continue the remaining steps as soon as it settles."
+    )
+
     async def status_only(call_id, args, signal, on_update, context):
         # Models an outer tool reporting success without forwarding the nested body.
         return ToolResult(
@@ -7365,7 +7371,12 @@ async def test_resource_cues_and_read_results_across_wait_and_steer(
                 call("status_only", "status"),
                 call("read", "guide", path="guide://dial-procedure"),
                 call("read", "skill", path="skill://dial-workflow"),
-                call("wait", "wait", job_id=job_id, wait_ms=30_000),
+                # A person opened this turn, so the wait must carry a real
+                # status (session/owed_reply.py refuses a bare one).
+                [
+                    StreamTextDelta(delta=wait_status),
+                    *call("wait", "wait", job_id=job_id, wait_ms=30_000),
+                ],
                 answer(),
                 answer(),
             ]

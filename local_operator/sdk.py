@@ -879,6 +879,9 @@ async def _build_session(
     # (``session/declared_mcp_ready.py``); this tells it an SDK owner wants
     # every configured server, not just declared ones, or (None) no wait.
     session.set_first_turn_mcp_wait(spec.mcp_ready_timeout_s)
+    # An SDK prompt is a program's input, not a person's: nobody reads a reply
+    # in between, so the owed-reply force must not refuse its ``wait`` calls.
+    session.exempt_owed_reply()
     if spec.public_research is not None:
         session.set_public_research(spec.public_research)
     if hasattr(session, "set_completion_verification"):

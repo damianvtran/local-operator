@@ -10640,6 +10640,16 @@ class GoogleClient:
 # ---------------------------------------------------------------------------
 
 
+#: The mock's status ahead of a long ``[bash:N]`` sleep: long enough
+#: (``OWED_REPLY_NARRATION_MIN_CHARS``) to pay the owed reply beside the call.
+_MOCK_BASH_STATUS = (
+    "Status for your request: I have looked at what you asked and the next step is a "
+    "shell command that takes about {seconds} seconds to finish. Nothing else is "
+    "pending on my side, nothing has failed so far, and I will carry on with the rest "
+    "of the work as soon as that command returns its result."
+)
+
+
 def _mock_bash_sleep(text: str) -> int | None:
     """The ``N`` of a ``[bash:N]`` marker, bounded to a minute, else ``None``.
 
@@ -10762,6 +10772,15 @@ class MockClient:
             else None
         )
         if sleep_for is not None:
+            from local_operator.session import owed_reply as _owed
+
+            if sleep_for > _owed.OWED_REPLY_SLEEP_SECONDS:
+                # A person's prompt owes a reply before a long foreground
+                # sleep (``session/owed_reply.py`` refuses a bare one), so the
+                # mock behaves like a compliant model and narrates a real
+                # status first; the sleep itself still runs as the e2e
+                # parked-turn cells require.
+                yield StreamTextDelta(delta=_MOCK_BASH_STATUS.format(seconds=sleep_for))
             yield StreamToolCallDelta(index=0, id="call_mock_bash", name="bash")
             yield StreamToolCallDelta(
                 index=0, argument_delta=json.dumps({"command": f"sleep {sleep_for}"})

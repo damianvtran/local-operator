@@ -535,7 +535,14 @@ async def test_a_tui_owned_stop_through_the_dispose_route_reports_interrupted(
     stream = ScriptedStream(
         [
             tool_call_turn(
-                text="holding the turn open",
+                # A person opened this turn: a long sleep needs a real status
+                # beside it (session/owed_reply.py refuses a bare one).
+                text=(
+                    "Holding the turn open as you asked: the next step is a shell "
+                    "command that sleeps for thirty seconds. Nothing else is pending, "
+                    "nothing has failed, and I will continue with the remaining work "
+                    "as soon as that command returns its result to me in this turn."
+                ),
                 tool_name="bash",
                 tool_call_id="call-parked",
                 arguments={"command": "sleep 30"},
