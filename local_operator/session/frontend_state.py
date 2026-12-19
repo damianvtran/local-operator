@@ -1885,6 +1885,16 @@ class PendingGateState(BaseModel):
     #: person-only on every client path.
     taint_raised: bool = False
     bridge_latched: bool = False
+    #: Canonical gate descriptors from ``harness.approval.GATE_SPECS``.
+    #: ``person_only`` carries the gate's inherent policy (not the session's
+    #: Team Bridge latch) so clients can distinguish natively person-only gates
+    #: from ordinary tools temporarily latched by Team Bridge content.
+    person_only: bool = False
+    plain_text_detail: bool = False
+    detail_review_required: bool = False
+    #: Exact Team Bridge notice line when ``bridge_latched=True``; the legacy
+    #: S-46 prefix also remains on ``detail`` for older clients.
+    bridge_notice: str = ""
 
 
 class PendingAskState(BaseModel):
@@ -4466,6 +4476,15 @@ class FrontendSessionState(BaseModel):
     mcp_startup: dict[str, Any] | None = None
     loop: dict[str, Any] | None = None
     pending_gate: PendingGateState | None = None
+    #: The session's live blocking gate queue in FIFO order, excluding any
+    #: queued-ask legacy mirror fronted on ``pending_gate``. Presence (even
+    #: ``[]``) is the capability proxy for queued-gate support; ``None`` marks
+    #: an older publisher or a snapshot that yielded the queue for line room.
+    pending_gates: list[PendingGateState] | None = None
+    pending_gates_total: int | None = None
+    #: True when ``pending_gates`` is a prefix of the live blocking queue
+    #: because wire bounds dropped tail rows; absent (``None``) otherwise.
+    pending_gates_truncated: bool | None = None
     #: The outcome of the last identified settings switch — see
     #: :class:`SettingsResultState`. ``None`` until a switch with a
     #: ``request_id`` lands; a viewer that predates it ignores the field.
@@ -4567,6 +4586,12 @@ class FrontendSessionState(BaseModel):
         # presence is the capability read a renderer keys its ask paint on.
         if mutable.peer_cycle_display is None:
             payload.pop("peer_cycle_display", None)
+        if mutable.pending_gates is None:
+            payload.pop("pending_gates", None)
+        if mutable.pending_gates_total is None:
+            payload.pop("pending_gates_total", None)
+        if mutable.pending_gates_truncated is None:
+            payload.pop("pending_gates_truncated", None)
         if mutable.asks is None:
             payload.pop("asks", None)
         if mutable.asks_open is None:
@@ -5274,6 +5299,7 @@ def sync_wire_payload(
                 from local_operator.i18n.messages import localize_notice_payload
 
                 localize_notice_payload(event)
+        _bound_pending_gates_in_place(snapshot)
         _bound_asks_in_place(snapshot)
         _bound_spend_channels_in_place(snapshot)
         # Charge the proof's independent byte cap before residual consumers
@@ -5333,6 +5359,7 @@ def sync_wire_payload(
         # `pending_gate` mirror, so the desktop drew the legacy dock for a
         # remote ask instead of the Asks panel.
         _bound_usage_diagnostics_in_place(payload, snapshot)
+        _yield_pending_gates_when_the_frame_has_no_room(snapshot, payload)
         _yield_asks_when_the_frame_has_no_room(snapshot, payload)
         wire_sidecar = (
             sync.snapshot._live_inline_ui_provider
@@ -5467,6 +5494,34 @@ def _bound_usage_diagnostics_in_place(payload: dict[str, Any], snapshot: dict[st
         if excess <= 0:
             break
     snapshot["usage_components"] = components[dropped:]
+
+
+def _yield_pending_gates_when_the_frame_has_no_room(
+    snapshot: dict[str, Any], payload: dict[str, Any]
+) -> None:
+    """Drop queued gate tail rows, then queue metadata, when the frame is full.
+
+    Runs BEFORE :func:`_yield_asks_when_the_frame_has_no_room`: ``pending_gate``
+    still carries the head blocking card unconditionally, so yielding the
+    multi-gate queue metadata recovers bytes ahead of asks without ever
+    yielding ``pending_gate`` itself.
+    """
+    if not any(
+        key in snapshot
+        for key in ("pending_gates", "pending_gates_total", "pending_gates_truncated")
+    ):
+        return
+    if _frame_line_bytes(payload) <= _MODEL_CATALOGUE_LINE_LIMIT:
+        return
+    rows = snapshot.get("pending_gates")
+    if isinstance(rows, list) and len(rows) > 1:
+        snapshot["pending_gates"] = rows[:1]
+        snapshot["pending_gates_truncated"] = True
+        if _frame_line_bytes(payload) <= _MODEL_CATALOGUE_LINE_LIMIT:
+            return
+    snapshot.pop("pending_gates", None)
+    snapshot.pop("pending_gates_total", None)
+    snapshot.pop("pending_gates_truncated", None)
 
 
 def _yield_asks_when_the_frame_has_no_room(
@@ -5821,6 +5876,95 @@ def _bound_goal_record_in_place(payload: dict[str, Any], snapshot: dict[str, Any
 #: :func:`bound_ask_rows`). A frame that genuinely cannot carry the list at all
 #: is handled by ``_yield_asks_when_the_frame_has_no_room``, which drops whole
 #: rows (the head last) and says so rather than shipping something corrupt.
+#: Maximum blocking gates carried on one wire frame; matches the ask fold cap.
+PENDING_GATES_WIRE_CAP = 20
+#: Tail text budget (chars) for ``pending_gates`` on the wire. The head row
+#: always survives whole and does not spend this allowance, and no row's
+#: ``detail`` is ever clipped — whole tail rows drop instead.
+PENDING_GATES_WIRE_TEXT_BUDGET_CHARS = 6_000
+
+
+def bound_pending_gate_rows(
+    rows: Any,
+    *,
+    cap: int = PENDING_GATES_WIRE_CAP,
+    budget: int = PENDING_GATES_WIRE_TEXT_BUDGET_CHARS,
+) -> tuple[list[dict[str, Any]], bool]:
+    """``(rows, dropped)``: bound ``pending_gates`` by count and tail text budget.
+
+    Shared by :func:`sync_wire_payload` (attach snapshot) and
+    ``FrontendStateStore.mutate`` (live deltas). The head row always survives
+    whole and never spends the tail budget; tail rows drop whole so a gate's
+    ``detail`` is never clipped.
+    """
+    if not isinstance(rows, list):
+        return [], False
+    kept: list[dict[str, Any]] = []
+    spent = 0
+    dropped = False
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        raw_options = [o for o in (row.get("options") or []) if isinstance(o, dict)]
+        options = [dict(option) for option in raw_options]
+        charge = (
+            len(str(row.get("title") or ""))
+            + len(str(row.get("detail") or ""))
+            + len(str(row.get("bridge_notice") or ""))
+            + len(str(row.get("session_name") or ""))
+            + sum(
+                len(str(option.get("label") or "")) + len(str(option.get("description") or ""))
+                for option in options
+            )
+        )
+        if kept and (len(kept) >= cap or spent + charge > budget):
+            dropped = True
+            break
+        kept.append({**row, "options": options})
+        if len(kept) > 1:
+            spent += charge
+    return kept, dropped
+
+
+def _pending_gates_is_truncated(
+    *,
+    kept_count: int,
+    dropped: bool,
+    total: Any,
+    already_truncated: Any,
+) -> bool:
+    """Whether ``pending_gates`` is a prefix of the live blocking queue."""
+    return (
+        dropped
+        or already_truncated is True
+        or (isinstance(total, int) and not isinstance(total, bool) and kept_count < total)
+    )
+
+
+def _bound_pending_gates_in_place(snapshot: dict[str, Any]) -> None:
+    """Clip ``pending_gates`` to its wire bound on the attach snapshot route.
+
+    Unlike ``asks``, an empty list ``[]`` is kept in place because presence of
+    ``pending_gates`` (even ``[]``) is the capability proxy for queued gates.
+    Preserves ``pending_gates_truncated: True`` when re-serializing a follower
+    snapshot whose rows were already bounded by the owner.
+    """
+    rows = snapshot.get("pending_gates")
+    if not isinstance(rows, list):
+        return
+    kept, dropped = bound_pending_gate_rows(rows)
+    snapshot["pending_gates"] = kept
+    if _pending_gates_is_truncated(
+        kept_count=len(kept),
+        dropped=dropped,
+        total=snapshot.get("pending_gates_total"),
+        already_truncated=snapshot.get("pending_gates_truncated"),
+    ):
+        snapshot["pending_gates_truncated"] = True
+    else:
+        snapshot.pop("pending_gates_truncated", None)
+
+
 ASK_WIRE_TEXT_BUDGET_CHARS = 6_000
 
 
@@ -8168,6 +8312,18 @@ class FrontendStateStore:
         return self._state.pending_gate
 
     @property
+    def pending_gates(self) -> "tuple[PendingGateState, ...] | None":
+        """The blocking pending-gate queue without cloning the whole state.
+
+        Preserves ``None`` when the producer has not published the queue and
+        returns an immutable tuple (including ``()`` when live-but-empty) once
+        published. Kept off :data:`_SHAREABLE_STATE_FIELDS` because the model
+        stores a mutable list.
+        """
+        gates = self._state.pending_gates
+        return None if gates is None else tuple(gates)
+
+    @property
     def queued_engine_live(self) -> bool:
         """Whether this runtime runs the queued-ask engine, WITHOUT cloning the state.
 
@@ -9065,6 +9221,31 @@ class FrontendStateStore:
             # ``list[PendingAskState]`` field (pydantic warns on every serialize)
             # and would make the next identical mutation look like a change
             # against the fuller list it would then re-emit.
+        if "pending_gates" in wire_changes and isinstance(wire_changes["pending_gates"], list):
+            # Apply the same count + tail text bound on live deltas as on attach
+            # snapshots, while keeping the full validated list in ``normalized``.
+            # Preserve truncation when a follower or relay re-publishes a
+            # pre-bounded slice alongside ``pending_gates_total > len(kept)`` or
+            # ``pending_gates_truncated=True``.
+            kept_gates, dropped_gates = bound_pending_gate_rows(wire_changes["pending_gates"])
+            total_gates = (
+                normalized["pending_gates_total"]
+                if "pending_gates_total" in normalized
+                else self._state.pending_gates_total
+            )
+            state_truncated = (
+                normalized["pending_gates_truncated"]
+                if "pending_gates_truncated" in normalized
+                else self._state.pending_gates_truncated
+            )
+            truncated_gates = _pending_gates_is_truncated(
+                kept_count=len(kept_gates),
+                dropped=dropped_gates,
+                total=total_gates,
+                already_truncated=state_truncated,
+            )
+            wire_changes["pending_gates"] = kept_gates
+            wire_changes["pending_gates_truncated"] = True if truncated_gates else None
         if not normalized:
             return None
         # Unchanged fields are immutable snapshot components and can be shared.
@@ -10814,6 +10995,11 @@ class FrontendStateStore:
                 "asks": None,
                 "asks_open": None,
                 "asks_truncated": None,
+                # Blocking gate queues are transient in-memory futures of a live
+                # process; omit them from durable checkpoints just like ``asks``.
+                "pending_gates": None,
+                "pending_gates_total": None,
+                "pending_gates_truncated": None,
                 # A claim about THIS host's credential store, not about the
                 # conversation: a checkpoint reopened on a machine without the
                 # sign-in would otherwise serve a stale ``ok``, and one that

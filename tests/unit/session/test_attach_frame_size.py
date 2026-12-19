@@ -961,6 +961,12 @@ _CAPPED_COLLECTION_FIELDS = {
         "the frame (tail rows, then the head, the asks_open tally only last) "
         "(_bound_asks_in_place / _yield_asks_when_the_frame_has_no_room)"
     ),
+    "pending_gates": (
+        "capped at PENDING_GATES_WIRE_CAP and tail text budget without clipping "
+        "row details, and yielded ahead of asks when a full attach frame has no "
+        "room while pending_gate head still rides "
+        "(_bound_pending_gates_in_place / _yield_pending_gates_when_the_frame_has_no_room)"
+    ),
     "jobs": "trajectories stripped, receipts folded, free text clipped on the wire",
     # Swept at the RECORD (GOAL_HISTORY_MAX, newest-first) and yielded at the
     # WIRE: the whole list is dropped and `goal_history_truncated` set when the
@@ -1638,6 +1644,30 @@ def _all_year_base_fixture(tmp_path_factory: pytest.TempPathFactory) -> dict[str
             for index in range(20)
         ],
         "asks_open": 20,
+        "pending_gates": [
+            {
+                "request_id": f"gate-{index:04x}",
+                "kind": "approval",
+                "title": "bash",
+                "detail": "run command " * 16,
+                "options": [],
+                "secret": False,
+                "question_index": 0,
+                "question_total": 1,
+                "session_name": "busy-session",
+                "approval_mode": "ask",
+                "approval_provenance": "session",
+                "approval_global_mode": "auto",
+                "taint_raised": False,
+                "bridge_latched": False,
+                "person_only": False,
+                "plain_text_detail": False,
+                "detail_review_required": False,
+                "bridge_notice": "",
+            }
+            for index in range(20)
+        ],
+        "pending_gates_total": 20,
         "peer_cycle_display": _busy_peer_cycle_display(session_id="s1", epoch="e1"),
         # Every switch kind refused at the publish clip, with a UUID-width
         # request id and the longest refusal code: the field's widest shape.

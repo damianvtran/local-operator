@@ -104,7 +104,9 @@ from local_operator.mobile.projection import (
 from local_operator.mobile.types import (
     PendingRequest,
     SessionProjection,
+    approval_pending_request,
     ask_pending_request,
+    stamp_gate_payload,
 )
 
 # The conversation's own recorded approval choice: read at construction, written
@@ -1858,8 +1860,14 @@ class ServingSessionHandle(SessionHandle):
         # ``_mcp_reload_tasks`` exists: a read warning is emitted as a notice
         # through the same fire-and-forget seam every other notice uses.
         self._adopt_persisted_approval_override()
-        # State the adopted mode before any switch: the desktop chip reads it.
-        self._publish_approval_mode()
+        # State the adopted mode and empty blocking-gate queue before any switch
+        # or gate arrives: the desktop chip reads approval_mode and presence of
+        # pending_gates advertises multi-gate queue support immediately.
+        self._publish_approval_mode(
+            pending_gates=[],
+            pending_gates_total=0,
+            pending_gates_truncated=None,
+        )
         self._gates_installed = install_gates
         if install_gates:
             self._install_gates()
@@ -1962,20 +1970,15 @@ class ServingSessionHandle(SessionHandle):
             # approvals concurrently, and each must get its own card. Clearing
             # by request_id (pop_pending) is what keeps them independent — one
             # answered card must not dismiss the sibling that is still waiting.
+            notice = bridge_card_notice(self._session) if latched else ""
             self._fold.push_pending(
-                PendingRequest(
+                approval_pending_request(
                     request_id=request_id,
-                    kind="approval",
                     title=tool_name,
-                    # The notice line rides the detail so every surface shows
-                    # it, an older desktop build included (S-46).
-                    detail=(
-                        f"{bridge_card_notice(self._session)}\n{description}"
-                        if latched
-                        else description
-                    ),
+                    description=description,
                     taint_raised=bool(taint_raised),
                     bridge_latched=latched,
+                    bridge_notice=notice,
                 )
             )
             self._notify()
@@ -9778,9 +9781,28 @@ class ServingSessionHandle(SessionHandle):
             # the phone's by one publication.
             self._refresh_ask_projection()
             front = self._projection.pending
-            payload = front.to_json() if front is not None else None
-            if payload is not None:
-                # The policy in force rides WITH the card: a viewer cannot
+            fold = getattr(self, "_fold", None)
+            pending_requests_fn = getattr(fold, "pending_requests", None)
+            blocking: tuple[PendingRequest, ...]
+            if callable(pending_requests_fn):
+                blocking = cast(tuple[PendingRequest, ...], tuple(cast(Any, pending_requests_fn())))
+            elif front is not None:
+                from local_operator.asks import store as ask_store
+
+                is_mirror = (
+                    front.kind == "ask"
+                    and ask_store.parse_mirror_request_id(front.request_id) is not None
+                )
+                blocking = () if is_mirror else (front,)
+            else:
+                blocking = ()
+
+            mode = ""
+            provenance = ""
+            global_mode = ""
+            session_name = ""
+            if front is not None or blocking:
+                # The policy in force rides WITH each card: a viewer cannot
                 # derive it (the per-conversation record outranks the file), and
                 # "Ask — session override; global Auto" is the one line that
                 # explains why this gate is asking while the file says auto.
@@ -9809,18 +9831,12 @@ class ServingSessionHandle(SessionHandle):
                         global_mode or ("auto" if live_auto else "ask"),
                         pinned_auto=(bool(live_auto) if pinned else None),
                     )
-                    payload["approval_mode"] = mode
-                    payload["approval_provenance"] = provenance
-                    # The default the mode outranks, published separately: a
-                    # session-ask card over a global-auto file would otherwise
-                    # have to invent "global Ask" (the U4 defect).
-                    payload["approval_global_mode"] = global_mode
                     # No ``approval_suspended`` fold any more (#3928): the latch
                     # suspends no grant, so the resolved mode IS the effect.
                 else:
-                    payload["approval_mode"] = ""
-                    payload["approval_provenance"] = ""
-                    payload["approval_global_mode"] = ""
+                    mode = ""
+                    provenance = ""
+                    global_mode = ""
                 # The card gains the session's name so a DESKTOP banner for it
                 # can be triaged: "Waiting for approval" with three sessions
                 # open names none of them (design round 1, D3). Stamped here
@@ -9828,10 +9844,44 @@ class ServingSessionHandle(SessionHandle):
                 # property of the SESSION, not of the question, and because the
                 # privacy gate belongs on the publication boundary where every
                 # other notification fact is decided.
-                payload["session_name"] = self._notifiable_session_name()
+                session_name = self._notifiable_session_name()
+
+            rows = [
+                stamp_gate_payload(
+                    req,
+                    approval_mode=mode,
+                    approval_provenance=provenance,
+                    approval_global_mode=global_mode,
+                    session_name=session_name,
+                )
+                for req in blocking
+            ]
+            if (
+                rows
+                and blocking
+                and front is not None
+                and front.request_id == blocking[0].request_id
+            ):
+                payload: dict[str, Any] | None = rows[0]
+            elif front is not None:
+                payload = stamp_gate_payload(
+                    front,
+                    approval_mode=mode,
+                    approval_provenance=provenance,
+                    approval_global_mode=global_mode,
+                    session_name=session_name,
+                )
+            else:
+                payload = None
             # One state update: a viewer folding deltas must never see Auto
-            # alongside the previous Ask-only card, even for a single frame.
-            self._publish_approval_mode(pending_gate=payload)
+            # alongside the previous Ask-only card, or pending_gate out of step
+            # with pending_gates, even for a single frame.
+            self._publish_approval_mode(
+                pending_gate=payload,
+                pending_gates=rows,
+                pending_gates_total=len(rows),
+                pending_gates_truncated=None,
+            )
         except Exception:  # noqa: BLE001 — a card is never worth failing a gate
             logger.debug("could not publish the pending gate", exc_info=True)
 
