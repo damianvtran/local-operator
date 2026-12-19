@@ -281,29 +281,29 @@ class ComputerParams(BaseModel):
     escalation_id: str | None = Field(
         default=None,
         max_length=64,
-        description="Optional escalation id to answer/validate (worker_steer).",
+        description="Escalation id (worker_steer).",
     )
     executive_session_id: str | None = Field(
         default=None,
         max_length=128,
-        description="Optional Layer-2 Executive session id (worker_start only).",
+        description="Executive session id (worker_start).",
     )
     question: str | None = Field(
         default=None,
         max_length=2000,
-        description="Question for Layer-2 Executive session (ask_executive, worker-only).",
+        description="Question for Executive (ask_executive).",
     )
     context_summary: str | None = Field(
         default=None,
         max_length=1200,
-        description="Brief screen/task context for Executive (ask_executive, worker-only).",
+        description="Screen/task context (ask_executive).",
     )
     # System 1 visual grounding fields (op='ground')
     target_description: str | None = Field(default=None, description="Target description (ground).")
     observation_id: str | None = Field(default=None, description="Cached observation_id (ground).")
     auto_observe: bool = Field(
         default=True,
-        description="Capture screenshot if uncached (ground).",
+        description="Auto-capture if uncached (ground).",
     )
     min_confidence: float | None = Field(
         default=None,
@@ -315,47 +315,47 @@ class ComputerParams(BaseModel):
     # Screen recording fields (op='record_start' / 'record_stop')
     path: str | None = Field(
         default=None,
-        description="record_start: output .mp4 path (omit to auto-generate).",
+        description="Output .mp4 path (record_start).",
     )
     scope: RecordScope | None = Field(
         default=None,
-        description="record_start: capture one window or full display.",
+        description="window or display (record_start).",
     )
     fps: int | None = Field(
         default=None,
         ge=RECORD_MIN_FPS,
         le=RECORD_MAX_FPS,
-        description="record_start: target fps (5-60, default 30).",
+        description="Target fps 5-60, default 30 (record_start).",
     )
     max_width: int | None = Field(
         default=None,
         ge=RECORD_MIN_WIDTH,
         le=RECORD_MAX_WIDTH,
-        description="record_start: max even width px (480-3840, default 1920).",
+        description="Max even width 480-3840, default 1920 (record_start).",
     )
     show_cursor: bool | None = Field(
         default=None,
-        description="record_start: include OS cursor in video (default true).",
+        description="Include OS cursor, default true (record_start).",
     )
     timeout_s: int | None = Field(
         default=None,
         ge=RECORD_MIN_TIMEOUT_S,
         le=RECORD_MAX_TIMEOUT_S,
-        description="record_start: auto-stop ceiling seconds (1-600, default 300).",
+        description="Ceiling s, default 300 (record_start/ask_executive).",
     )
     max_bytes: int | None = Field(
         default=None,
         ge=RECORD_MIN_BYTES,
         le=RECORD_MAX_BYTES,
-        description="record_start: max file bytes (default 64 MiB, max 256 MiB).",
+        description="Max bytes, default 64 MiB (record_start).",
     )
     record_events: bool | None = Field(
         default=None,
-        description="record_start: write <stem>.events.jsonl timeline (default true).",
+        description="Write .events.jsonl timeline, default true (record_start).",
     )
     recording_id: str | None = Field(
         default=None,
-        description="record_stop: optional active recording id.",
+        description="Active recording id (record_stop).",
     )
 
     @field_validator("fps", "max_width", "timeout_s", "max_bytes", mode="before")

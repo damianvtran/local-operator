@@ -1579,21 +1579,15 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
     ),
     "computer": ToolDocNotes(
         ops=(
-            ToolDocOp(
-                op="status",
-                blurb="Read-only host status, permissions, displays, lease.",
-            ),
+            ToolDocOp(op="status", blurb="Host status, permissions, displays, lease."),
             ToolDocOp(
                 op="apps",
-                blurb="List apps/windows (pid, window_id, flags, bounds, title) or focus/launch.",
+                blurb="List apps/windows or focus/launch.",
                 fields=("operation", "app_id", "window_id", "app_ids", "cursor_scope"),
             ),
             ToolDocOp(
                 op="observe",
-                blurb=(
-                    "AX tree/diff (ax, ax_diff), Vision OCR (ocr), or screenshot "
-                    "(window_screenshot, screenshot; include_ocr=True)."
-                ),
+                blurb="AX (ax, ax_diff), Vision OCR (ocr), or screenshot (include_ocr=True).",
                 fields=(
                     "app_id",
                     "window_id",
@@ -1609,7 +1603,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ),
             ToolDocOp(
                 op="ground",
-                blurb="Locate target via Vision OCR first (fallback Jev/VLM); emits click_action.",
+                blurb="Locate target (Vision OCR, fallback Jev/VLM); emits click_action.",
                 fields=(
                     "target_description",
                     "observation_id",
@@ -1625,7 +1619,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ),
             ToolDocOp(
                 op="act",
-                blurb="Run one action (auto-acquires direct input lease).",
+                blurb="One action (auto-acquires input lease).",
                 fields=(
                     "app_id",
                     "window_id",
@@ -1638,7 +1632,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ),
             ToolDocOp(
                 op="batch",
-                blurb="Run ordered actions on one app; stops on failure.",
+                blurb="Ordered actions on one app; stops on failure.",
                 fields=(
                     "app_id",
                     "window_id",
@@ -1651,22 +1645,16 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ),
             ToolDocOp(
                 op="lease_acquire",
-                blurb="Acquire input, background (window_id), or stream lease.",
+                blurb="Acquire input, background, or stream lease.",
                 fields=("app_id", "window_id", "lease_mode", "ttl_s", "app_ids", "cursor_scope"),
             ),
+            ToolDocOp(op="lease_release", blurb="Release lease/stream.", fields=("lease_id",)),
             ToolDocOp(
-                op="lease_release",
-                blurb="Release lease and stop stream.",
-                fields=("lease_id",),
-            ),
-            ToolDocOp(
-                op="permissions_guide",
-                blurb="Read-only permission state/guide.",
-                fields=("permission",),
+                op="permissions_guide", blurb="Permission state/guide.", fields=("permission",)
             ),
             ToolDocOp(
                 op="record_start",
-                blurb="Start H.264 MP4 recording (window/display).",
+                blurb="Start H.264 MP4 recording.",
                 fields=(
                     "path",
                     "scope",
@@ -1681,18 +1669,11 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                     "app_ids",
                 ),
             ),
-            ToolDocOp(
-                op="record_stop",
-                blurb="Stop recording and finalize MP4.",
-                fields=("recording_id",),
-            ),
-            ToolDocOp(
-                op="record_status",
-                blurb="Read-only recording stats and auto-stop receipt.",
-            ),
+            ToolDocOp(op="record_stop", blurb="Stop and finalize MP4.", fields=("recording_id",)),
+            ToolDocOp(op="record_status", blurb="Recording stats/receipt."),
             ToolDocOp(
                 op="worker_start",
-                blurb="Start worker (defaults background; pass lease_mode='input' for foreground).",
+                blurb="Start worker (default background; lease_mode='input' for foreground).",
                 fields=(
                     "goal",
                     "app_id",
@@ -1701,34 +1682,36 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                     "max_steps",
                     "lease_mode",
                     "cursor_scope",
+                    "executive_session_id",
                 ),
             ),
             ToolDocOp(
                 op="worker_status",
-                blurb="Read worker state/trajectory.",
+                blurb="Worker state/trajectory.",
                 fields=("worker_id", "from_step", "to_step", "tail", "after_seq"),
             ),
             ToolDocOp(
                 op="worker_steer",
                 blurb="Steer worker (instruct/pause/resume/cancel).",
-                fields=("worker_id", "command", "instruction"),
+                fields=("worker_id", "command", "instruction", "escalation_id"),
             ),
             ToolDocOp(
-                op="worker_stop",
-                blurb="Cancel worker and release lease.",
-                fields=("worker_id",),
+                op="worker_stop", blurb="Cancel worker and release lease.", fields=("worker_id",)
+            ),
+            ToolDocOp(
+                op="ask_executive",
+                blurb="Worker-only: release lease and pause for Executive answer.",
+                fields=("question", "context_summary", "timeout_s"),
             ),
         ),
         notes=(
-            "Actions (1-line schemas):\n"
+            "Actions:\n"
             '- ax_action: {"kind":"ax_action","observation_id":"...","ref":"e1",'
             '"ax_op":"press"|"set_value"|"focus"|"show_menu"|"raise","value":"..."}\n'
-            '- click: {"kind":"click","observation_id":"...","frame_id":"...","x":int,"y":int}\n'
-            '- double_click: {"kind":"double_click","observation_id":"...",'
+            '- click/double_click: {"kind":"click"|"double_click","observation_id":"...",'
             '"frame_id":"...","x":int,"y":int}\n'
             '- type: {"kind":"type","observation_id":"...","text":"..."}\n'
-            '- key: {"kind":"key","observation_id":"...","keys":["meta","k"]} '
-            "(meta, never cmd/command)\n"
+            '- key: {"kind":"key","observation_id":"...","keys":["meta","k"]} (never cmd)\n'
             '- scroll: {"kind":"scroll","observation_id":"...","frame_id":"...",'
             '"x":int,"y":int,"delta_x":0,"delta_y":-3}\n'
             '- drag: {"kind":"drag","observation_id":"...","frame_id":"...",'
@@ -1737,15 +1720,14 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             '- wait_until: {"kind":"wait_until","observation_id":"...",'
             '"until":"ax_change"|"window_title"|"element_present"|"visual_change"|"motion_stop",'
             '"match":"..."}\n'
-            "Rules: Never bypass browser denials. Direct foreground calls auto-acquire an input "
-            "lease; with cursor_scope='desktop', focusing/acting on another allowed app switches "
-            "leases seamlessly. Background requires background_ax (AX press/set_value & waits "
-            "only; app-only; no auto-switch). Multi-app recording: record_start(scope='display', "
-            "record_events=True) -> drive apps with cursor_scope='desktop' -> record_stop(). "
-            "On window_off_space, focus the app or record_start(scope='display'). Blanket access "
-            "applies except user blocklist (`Settings -> Computer` / `lop computer blocklist`) "
-            "and hard deny-list (SecurityAgent, LocalAuthentication, Keychain, System Settings, "
-            "Passwords, password managers, TCC/UAC/polkit, secure fields). `app_ids` only narrows."
+            "Rules: Never bypass browser denials. Foreground calls auto-acquire input lease; "
+            "cursor_scope='desktop' switches apps seamlessly. Background needs background_ax "
+            "(AX press/set_value & waits only; app-only). Multi-app recording: "
+            "record_start(scope='display', record_events=True) -> drive with "
+            "cursor_scope='desktop' -> record_stop(). On window_off_space, focus app or "
+            "record_start(scope='display'). User blocklist (`Settings -> Computer` / "
+            "`lop computer blocklist`) and hard deny-list (SecurityAgent, Keychain, "
+            "System Settings, Passwords, TCC/UAC/polkit, secure fields) apply; `app_ids` narrows."
         ),
     ),
 }
