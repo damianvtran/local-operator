@@ -52,6 +52,7 @@ from typing import Any, Literal, TypedDict
 # why that package is neutral and why RUN_DIRNAME keeps its mobile-era name.
 from local_operator.harness.approval import (
     OPERATOR_CAP_BYTES,
+    approval_gate_spec,
     is_operator_key_id,
     is_wire_hex,
 )
@@ -1355,9 +1356,116 @@ class PendingRequest:
     #: sets them.
     taint_raised: bool = False
     bridge_latched: bool = False
+    #: Canonical gate descriptors from ``harness.approval.GATE_SPECS``.
+    #: ``person_only`` is the gate's INHERENT policy (``never_auto_approved``),
+    #: deliberately kept separate from ``bridge_latched`` (session-level latch)
+    #: so clients can distinguish natively person-only gates from ordinary tool
+    #: approvals temporarily latched by Team Bridge content.
+    person_only: bool = False
+    plain_text_detail: bool = False
+    detail_review_required: bool = False
+    #: Structured Team Bridge notice line when ``bridge_latched=True``. The
+    #: same line still prefixes ``detail`` for older clients (S-46), while
+    #: newer clients can strip or display it without breaking structured card
+    #: parsing (e.g. ``account profile save`` proposal headers).
+    bridge_notice: str = ""
 
     def to_json(self) -> dict[str, Any]:
-        return asdict(self)
+        # Emit the four additive gate-descriptor / bridge-notice keys sparsely
+        # (omit default-false booleans and empty strings) so ask cards and
+        # ordinary tool approvals preserve their historical projection wire
+        # shape without paying dead bytes on every frame.
+        data = asdict(self)
+        if not self.person_only:
+            data.pop("person_only", None)
+        if not self.plain_text_detail:
+            data.pop("plain_text_detail", None)
+        if not self.detail_review_required:
+            data.pop("detail_review_required", None)
+        if not self.bridge_notice:
+            data.pop("bridge_notice", None)
+        return data
+
+
+def approval_pending_request(
+    request_id: str,
+    title: str,
+    description: str,
+    *,
+    taint_raised: bool = False,
+    bridge_latched: bool = False,
+    bridge_notice: str = "",
+) -> PendingRequest:
+    """Build an approval ``PendingRequest`` stamped with canonical gate descriptors.
+
+    Shared by runtime-owned gates (``ServingSessionHandle``) and TUI-hosted
+    gates (``TuiSessionHandle``) so every publisher emits the same inherent
+    descriptors and structured ``bridge_notice`` while keeping the S-46 prefix
+    on ``detail`` for older clients.
+    """
+    spec = approval_gate_spec(title)
+    notice = bridge_notice if bridge_latched else ""
+    if notice and not description.startswith(f"{notice}\n"):
+        detail = f"{notice}\n{description}"
+    else:
+        detail = description
+    return PendingRequest(
+        request_id=request_id,
+        kind="approval",
+        title=title,
+        detail=detail,
+        taint_raised=bool(taint_raised),
+        bridge_latched=bool(bridge_latched),
+        person_only=spec.person_only,
+        plain_text_detail=spec.plain_text_detail,
+        detail_review_required=spec.detail_review,
+        bridge_notice=notice,
+    )
+
+
+def stamp_gate_payload(
+    pending: PendingRequest,
+    *,
+    approval_mode: str | None = None,
+    approval_provenance: str | None = None,
+    approval_global_mode: str | None = None,
+    session_name: str | None = None,
+) -> dict[str, Any]:
+    """Serialize ``pending`` for ``PendingGateState`` with canonical descriptors and policy.
+
+    One shared publication seam for ``ServingSessionHandle``,
+    ``TuiSessionHandle``, and ``RuntimeServer.set_pending``. Ensures approval
+    cards constructed directly via ``PendingRequest(...)`` (reduced hosts, test
+    doubles) still carry ``GATE_SPECS`` descriptors alongside policy provenance
+    and ``session_name``.
+    """
+    payload = pending.to_json()
+    if pending.kind == "approval":
+        spec = approval_gate_spec(pending.title)
+        payload["person_only"] = bool(payload.get("person_only")) or spec.person_only
+        payload["plain_text_detail"] = (
+            bool(payload.get("plain_text_detail")) or spec.plain_text_detail
+        )
+        payload["detail_review_required"] = (
+            bool(payload.get("detail_review_required")) or spec.detail_review
+        )
+    else:
+        # Keep the four PendingGateState fields present with their canonical
+        # defaults so FrontendStateStore.mutate compares dicts cleanly against
+        # PendingGateState.model_dump(mode="json") on no-op refreshes.
+        payload.setdefault("person_only", False)
+        payload.setdefault("plain_text_detail", False)
+        payload.setdefault("detail_review_required", False)
+    payload.setdefault("bridge_notice", "")
+    if approval_mode is not None:
+        payload["approval_mode"] = approval_mode
+    if approval_provenance is not None:
+        payload["approval_provenance"] = approval_provenance
+    if approval_global_mode is not None:
+        payload["approval_global_mode"] = approval_global_mode
+    if session_name is not None:
+        payload["session_name"] = session_name
+    return payload
 
 
 def _title_with_command(title: str, command: Any) -> str:

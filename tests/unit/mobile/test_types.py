@@ -231,10 +231,11 @@ def test_the_ask_wire_carries_every_field_the_picker_reads() -> None:
     assert wire["recommended"] == 0 and wire["recommended"] is not defaults["recommended"]
 
     # The APPROVAL half of the same contract. `ask_pending_request` does not
-    # populate the three policy keys (they are gate-only), so the ask census
-    # below cannot derive them; assert them NON-DEFAULT through the same
-    # projection, JSON and inbound-rebuild path here, which is where a field
-    # dropped by the `known_pending` filter would disappear.
+    # populate the policy keys, Team Bridge flags, or canonical gate descriptors
+    # (they are gate-only), so the ask census below cannot derive them; assert
+    # them NON-DEFAULT through the same projection, JSON and inbound-rebuild
+    # path here, which is where a field dropped by the `known_pending` filter
+    # or `_pending_request` enumeration would disappear.
     approval = PendingRequest(
         request_id="wire-approval",
         kind="approval",
@@ -244,6 +245,10 @@ def test_the_ask_wire_carries_every_field_the_picker_reads() -> None:
         approval_global_mode="auto",
         taint_raised=True,
         bridge_latched=True,
+        person_only=True,
+        plain_text_detail=True,
+        detail_review_required=True,
+        bridge_notice="Untrusted Team Bridge content",
     )
     approval_payload = SessionProjection(session_id="s1", pid=0, pending=approval).to_json()
     approval_received = _projection_from_json(approval_payload, _record())
@@ -252,22 +257,42 @@ def test_the_ask_wire_carries_every_field_the_picker_reads() -> None:
     assert approval_received.pending.approval_provenance == "session"
     assert approval_received.pending.approval_global_mode == "auto"
     assert approval_payload["pending"]["approval_global_mode"] == "auto"
-    # Team Bridge flags: host-set on a gate card only. A dropped
-    # ``bridge_latched`` would let a viewer offer allow-all on a card that must
-    # reach a person, so both rebuilds must carry them NON-DEFAULT.
+    # Team Bridge flags and canonical gate descriptors: host-set on a gate card
+    # only. A dropped ``bridge_latched`` or ``person_only`` would let a viewer
+    # offer allow-all on a card that must reach a person, so both rebuilds must
+    # carry them NON-DEFAULT.
     assert approval_received.pending.taint_raised is True
     assert approval_received.pending.bridge_latched is True
+    assert approval_received.pending.person_only is True
+    assert approval_received.pending.plain_text_detail is True
+    assert approval_received.pending.detail_review_required is True
+    assert approval_received.pending.bridge_notice == "Untrusted Team Bridge content"
+    assert approval_payload["pending"]["person_only"] is True
+    assert approval_payload["pending"]["plain_text_detail"] is True
+    assert approval_payload["pending"]["detail_review_required"] is True
+    assert approval_payload["pending"]["bridge_notice"] == "Untrusted Team Bridge content"
     approval_from_gate = _pending_request(PendingGateState(**approval_payload["pending"]))
     assert approval_from_gate is not None
     assert approval_from_gate.taint_raised is True
     assert approval_from_gate.bridge_latched is True
+    assert approval_from_gate.person_only is True
+    assert approval_from_gate.plain_text_detail is True
+    assert approval_from_gate.detail_review_required is True
+    assert approval_from_gate.bridge_notice == "Untrusted Team Bridge content"
 
     # The fields this question cannot exercise, each with why. `secret` and
     # `persist` are covered non-default by the secret test below, which is the
     # only shape the validator permits them on; `detail` is hardcoded empty by
-    # `ask_pending_request` for an ask, so nothing derives it. The three
-    # approval policy keys are gate-only and empty on an ask wire — asserted
-    # non-default through the approval round-trip immediately above.
+    # `ask_pending_request` for an ask, so nothing derives it. The approval
+    # policy keys, Team Bridge flags, and sparse approval-only descriptors are
+    # gate-only and never set on an ask wire — asserted non-default through
+    # both approval rebuilds immediately above.
+    sparse_approval_only = {
+        "person_only",
+        "plain_text_detail",
+        "detail_review_required",
+        "bridge_notice",
+    }
     not_derivable_here = {
         "secret",
         "persist",
@@ -279,6 +304,11 @@ def test_the_ask_wire_carries_every_field_the_picker_reads() -> None:
         # through both approval rebuilds above.
         "taint_raised",
         "bridge_latched",
+        # Canonical gate descriptors and structured Team Bridge notice:
+        # approval-only, omitted sparsely on ask/default wires by
+        # PendingRequest.to_json, and asserted non-default through both
+        # approval rebuilds above.
+        *sparse_approval_only,
     }
     assert set(derived) | not_derivable_here == set(defaults), (
         "a PendingRequest field is neither asserted with a derived value nor "
@@ -315,12 +345,19 @@ def test_the_ask_wire_carries_every_field_the_picker_reads() -> None:
     assert _ask_question_from_pending(from_gate).recommended == 0
 
     # A future field added to PendingRequest without a wire value fails here
-    # rather than in a user's terminal.
+    # rather than in a user's terminal. Sparsely-emitted approval-only keys are
+    # deliberately omitted on the ask wire when default-false/empty and are
+    # verified present on the non-default approval wire instead.
     carried = set(wire)
     expected = set(defaults)
-    assert carried == expected, (
-        "a PendingRequest field is not reaching the wire (or vice versa); "
-        "a new field needs a wire value AND a rebuild in _run_ask"
+    assert carried == expected - sparse_approval_only, (
+        "a PendingRequest field is not reaching the ask wire (or a sparsely "
+        "omitted approval-only field leaked onto it); a new field needs a wire "
+        "value AND a rebuild in _run_ask"
+    )
+    assert set(approval_payload["pending"]) == expected, (
+        "a PendingRequest field is not reaching the approval wire even when "
+        "populated non-default"
     )
 
     # And the harness side, which is where the defect actually lived: the
@@ -341,7 +378,7 @@ def test_the_ask_wire_carries_every_field_the_picker_reads() -> None:
     deliberately_dropped = {"id", "multi", "recommended_all", "command", "command_target"}
     # `question` is the one deliberate RENAME: AskQuestion.question is carried
     # as PendingRequest.title.
-    assert ask_fields - deliberately_dropped <= expected | {"question"}, (
+    assert ask_fields - deliberately_dropped <= carried | {"question"}, (
         "AskQuestion grew a field the ask wire does not carry; carry it or add "
         "it to deliberately_dropped with the reason"
     )
