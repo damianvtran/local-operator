@@ -60,7 +60,9 @@ from local_operator.mobile.projection import (
 from local_operator.mobile.types import (
     PendingRequest,
     SessionProjection,
+    approval_pending_request,
     ask_pending_request,
+    stamp_gate_payload,
 )
 from local_operator.session.runtime.server import (
     AckDetail,
@@ -1824,21 +1826,23 @@ class TuiSessionHandle(SessionHandle):
         # The Team Bridge flags and notice, exactly as a runtime-owned gate
         # projects them (``serving.py`` push_pending; review S-62). The TUI
         # paints its notice as a widget row, not in the description, so the
-        # follower detail gains the prefix here.
+        # follower detail gains the prefix here alongside structured
+        # ``bridge_notice`` and canonical gate descriptors.
         latched = getattr(card, "bridge_latched", False) is True
         description = str(getattr(card, "description", "") or "")
+        notice = ""
         if latched:
             from local_operator.harness.bridge_egress import bridge_card_notice
 
-            description = f"{bridge_card_notice(self._session())}\n{description}"
+            notice = bridge_card_notice(self._session())
         self._publish_pending_gate(
-            PendingRequest(
+            approval_pending_request(
                 request_id=request_id,
-                kind="approval",
                 title=str(getattr(card, "tool_name", "") or "tool approval"),
-                detail=description,
+                description=description,
                 taint_raised=getattr(card, "taint_raised", False) is True,
                 bridge_latched=latched,
+                bridge_notice=notice,
             )
         )
 
@@ -2007,8 +2011,10 @@ class TuiSessionHandle(SessionHandle):
             return
         if pending is None:
             pending = self._fold.projection.pending
-        payload = pending.to_json() if pending is not None else None
-        if payload is not None:
+        mode: str | None = None
+        provenance: str | None = None
+        global_mode: str | None = None
+        if pending is not None:
             # This handle publishes on the APP thread (it reads `_app._session`
             # above), so the app's own policy view is the authority for the two
             # keys — the same view the card paints, not a re-derivation here.
@@ -2017,16 +2023,43 @@ class TuiSessionHandle(SessionHandle):
                 # `getattr` because a test host / older app may expose a policy
                 # view without both fields; an absent half is "not stated".
                 view = policy()
-                payload["approval_mode"] = str(getattr(view, "mode", "") or "")
-                payload["approval_provenance"] = str(getattr(view, "provenance", "") or "")
+                mode = str(getattr(view, "mode", "") or "")
+                provenance = str(getattr(view, "provenance", "") or "")
                 # The FILE default this pane follows when no override exists;
                 # an attached phone needs both halves to say "session Ask;
                 # global Auto" without guessing the complement (U4).
                 default_auto = getattr(self._app, "_approvals_default_auto", None)
-                payload["approval_global_mode"] = (
+                global_mode = (
                     ("auto" if default_auto else "ask") if default_auto is not None else ""
                 )
-        store.mutate(pending_gate=payload)
+        payload = (
+            stamp_gate_payload(
+                pending,
+                approval_mode=mode,
+                approval_provenance=provenance,
+                approval_global_mode=global_mode,
+            )
+            if pending is not None
+            else None
+        )
+        # ``pending_gates`` holds ONLY real blocking gates (approvals or live
+        # ask pickers), never a queued-ask legacy mirror fronted on
+        # ``pending_gate`` for older clients.
+        is_blocking = False
+        if pending is not None:
+            if pending.kind == "approval":
+                is_blocking = True
+            elif pending.kind == "ask":
+                from local_operator.asks import store as ask_store
+
+                is_blocking = ask_store.parse_mirror_request_id(pending.request_id) is None
+        rows = [payload] if (is_blocking and payload is not None) else []
+        store.mutate(
+            pending_gate=payload,
+            pending_gates=rows,
+            pending_gates_total=len(rows),
+            pending_gates_truncated=None,
+        )
 
     def _request_id_for_card(self, card: Any) -> str | None:
         for request_id, pending_card in self._ask_pending.items():

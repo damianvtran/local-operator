@@ -4395,14 +4395,9 @@ class AttachedSession:
         # module-scope import here would make ``session`` depend on ``mobile``.
         from local_operator.mobile.attach_client import ACK_TIMEOUT_S, OwnerAckTimeout
 
-        pending = self.pending_gate
+        pending = self._gate_for_request(request_id)
         client = self._client
-        if (
-            pending is None
-            or pending.request_id != request_id
-            or client is None
-            or not client.connected
-        ):
+        if pending is None or client is None or not client.connected:
             raise ValueError("this question is no longer pending")
 
         def _remaining() -> float | None:
@@ -4481,6 +4476,26 @@ class AttachedSession:
             )
         return _settled_gate_receipt(pending, approved)
 
+    def _gate_for_request(self, request_id: str) -> Any:
+        """Resolve ``request_id`` against the live gate queue, with old-owner fallback.
+
+        When the owner publishes ``pending_gates``, any queued blocking gate
+        (head or tail) can be answered directly by ``request_id``; if not in
+        ``pending_gates``, fall back to ``pending_gate`` only when its
+        ``request_id`` matches (which preserves answering a legacy queued-ask
+        mirror fronted while ``pending_gates == ()``). Older owners that omit
+        ``pending_gates`` (``None``) keep the single-slot ``pending_gate`` match.
+        """
+        gates = self.pending_gates
+        if gates is not None:
+            for gate in gates:
+                if gate.request_id == request_id:
+                    return gate
+        head = self.pending_gate
+        if head is not None and head.request_id == request_id:
+            return head
+        return None
+
     def _gate_answer_still_pending(self, request_id: str, client: Any) -> bool:
         """Is ``request_id``'s gate still parked on this facade, over a live socket?
 
@@ -4488,14 +4503,14 @@ class AttachedSession:
         lost" and "the owner is genuinely not answering". It reads the folded
         state rather than the error: the settle travels as a pending-gate update
         on the same pump the lost ack would have used, so by the time the retry
-        has returned, a gate that settled is gone from ``pending_gate``. A gate
-        still holding the same id says the refusal was real.
+        has returned, a gate that settled is gone from ``pending_gates`` /
+        ``pending_gate`` (even if another gate remains head). A gate still
+        holding the same id says the refusal was real.
         """
         return (
             client is not None
             and client.connected
-            and self.pending_gate is not None
-            and self.pending_gate.request_id == request_id
+            and self._gate_for_request(request_id) is not None
         )
 
     async def ask_respond(
@@ -11352,6 +11367,17 @@ class AttachedSession:
         return self._frontend_store.pending_gate
 
     @property
+    def pending_gates(self) -> Any:
+        """The blocking pending-gate queue without cloning canonical state.
+
+        Returns ``None`` when an older owner does not publish ``pending_gates``,
+        or an immutable tuple of ``PendingGateState`` rows once published.
+        """
+        if self._frontend_store is None:
+            raise RuntimeError("frontend state has not synchronized")
+        return self._frontend_store.pending_gates
+
+    @property
     def queued_engine_live(self) -> bool:
         """Whether the owner runs the queued-ask engine; see the store's property.
 
@@ -13499,6 +13525,10 @@ def _pending_request(state: Any) -> PendingRequest | None:
         # raw value: anything truthy reads as latched (fail closed).
         taint_raised=bool(getattr(state, "taint_raised", False)),
         bridge_latched=bool(getattr(state, "bridge_latched", False)),
+        person_only=bool(getattr(state, "person_only", False)),
+        plain_text_detail=bool(getattr(state, "plain_text_detail", False)),
+        detail_review_required=bool(getattr(state, "detail_review_required", False)),
+        bridge_notice=str(getattr(state, "bridge_notice", "") or ""),
     )
 
 

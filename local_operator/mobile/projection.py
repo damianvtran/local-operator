@@ -5885,6 +5885,10 @@ class ProjectionFold:
         self.projection.todos = self._todo_phases(_as_phases(phases))
         self._bump()
 
+    def pending_requests(self) -> tuple[PendingRequest, ...]:
+        """Return the live blocking pending queue in FIFO order, excluding ask mirrors."""
+        return tuple(self._pending_queue)
+
     def set_pending(self, pending: PendingRequest | None) -> None:
         """Replace the whole pending queue with zero or one request.
 
@@ -5954,8 +5958,21 @@ class ProjectionFold:
         queue: list[PendingRequest] = []
         for req in self._pending_queue:
             if req.kind == "approval" and not req.bridge_latched:
-                detail = f"{notice}\n{req.detail}" if notice else req.detail
-                req = replace(req, bridge_latched=True, detail=detail)
+                # Preserve S-46 prefix on ``detail`` for older clients without
+                # double-prefixing if the notice line is already present.
+                if notice and not req.detail.startswith(f"{notice}\n"):
+                    detail = f"{notice}\n{req.detail}"
+                else:
+                    detail = req.detail
+                req = replace(
+                    req,
+                    bridge_latched=True,
+                    bridge_notice=notice,
+                    detail=detail,
+                )
+                changed = True
+            elif req.kind == "approval" and req.bridge_latched and notice and not req.bridge_notice:
+                req = replace(req, bridge_notice=notice)
                 changed = True
             queue.append(req)
         if changed:

@@ -67,7 +67,9 @@ import secrets
 import socket
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal, Union, cast
 
 logger = logging.getLogger(__name__)
@@ -329,17 +331,83 @@ CREDENTIAL_DELETE_GATE = "credential delete"
 #: dispatch. Unlike a person-only gate this follows the live conversation mode.
 MUSIC_UPLOAD_GATE = "music reference upload"
 
-#: Gates no auto mode may answer. A frozenset so a new member is one line.
-_PERSON_ONLY_GATES: frozenset[str] = frozenset(
+
+@dataclass(frozen=True)
+class ApprovalGateSpec:
+    """Canonical behavior and rendering descriptors for a named approval gate.
+
+    One table in ``harness/approval.py`` so auto-approval policy
+    (:func:`never_auto_approved`), TUI prompts, and wire publishers all read
+    the same truth instead of re-listing gate names in parallel.
+    """
+
+    name: str
+    person_only: bool = False
+    plain_text_detail: bool = False
+    detail_review: bool = False
+    one_shot: bool = False
+    profile_card: bool = False
+
+
+#: Canonical registry of all named non-tool approval gates.
+GATE_SPECS: Mapping[str, ApprovalGateSpec] = MappingProxyType(
     {
-        ACCOUNT_PROFILE_GATE,
-        COMMUNITY_POST_GATE,
-        CREDENTIAL_DELETE_GATE,
-        GOOGLE_WORKSPACE_CONSENT_GATE,
-        GUARD_CONSENT_GATE,
-        VAULT_SHARE_GATE,
-        PLUGIN_SEND_CONFIRM_GATE,
+        ACCOUNT_PROFILE_GATE: ApprovalGateSpec(
+            name=ACCOUNT_PROFILE_GATE,
+            person_only=True,
+            profile_card=True,
+        ),
+        COMMUNITY_POST_GATE: ApprovalGateSpec(
+            name=COMMUNITY_POST_GATE,
+            person_only=True,
+            plain_text_detail=True,
+            detail_review=True,
+        ),
+        CREDENTIAL_DELETE_GATE: ApprovalGateSpec(
+            name=CREDENTIAL_DELETE_GATE,
+            person_only=True,
+            plain_text_detail=True,
+            detail_review=True,
+        ),
+        GOOGLE_WORKSPACE_CONSENT_GATE: ApprovalGateSpec(
+            name=GOOGLE_WORKSPACE_CONSENT_GATE,
+            person_only=True,
+            plain_text_detail=True,
+            detail_review=True,
+        ),
+        VAULT_SHARE_GATE: ApprovalGateSpec(
+            name=VAULT_SHARE_GATE,
+            person_only=True,
+            plain_text_detail=True,
+        ),
+        PLUGIN_SEND_CONFIRM_GATE: ApprovalGateSpec(
+            name=PLUGIN_SEND_CONFIRM_GATE,
+            person_only=True,
+            plain_text_detail=True,
+        ),
+        GUARD_CONSENT_GATE: ApprovalGateSpec(
+            name=GUARD_CONSENT_GATE,
+            person_only=True,
+        ),
+        MUSIC_UPLOAD_GATE: ApprovalGateSpec(
+            name=MUSIC_UPLOAD_GATE,
+            person_only=False,
+            plain_text_detail=True,
+            detail_review=True,
+            one_shot=True,
+        ),
     }
+)
+
+
+def approval_gate_spec(title: str) -> ApprovalGateSpec:
+    """Return the canonical descriptor for ``title``, or a default tool spec."""
+    return GATE_SPECS.get(title, ApprovalGateSpec(name=title))
+
+
+#: Gates no auto mode may answer, derived from :data:`GATE_SPECS`.
+_PERSON_ONLY_GATES: frozenset[str] = frozenset(
+    name for name, spec in GATE_SPECS.items() if spec.person_only
 )
 
 
@@ -1893,8 +1961,10 @@ __all__ = [
     "AUTO_MODE_EFFECT",
     "AUTHORITY_OPS",
     "ApprovalGate",
+    "ApprovalGateSpec",
     "ApprovalUnavailableError",
     "Authority",
+    "GATE_SPECS",
     "admit_increasing",
     "LOOSENING_KEPT_BY_ASK_NOTICE",
     "LOOSENING_REFUSED_NOTICE",
@@ -1913,6 +1983,7 @@ __all__ = [
     "deliver_operator_cap_to",
     "open_supervisor_cap_channel",
     "OperatorCapHandoff",
+    "approval_gate_spec",
     "ask_approval",
     "frame_authority",
     "handshake_proof",

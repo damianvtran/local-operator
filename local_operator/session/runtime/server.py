@@ -13322,16 +13322,56 @@ class RuntimeServer:
         frontend = getattr(self._handle, "_frontend", None)
         mutate = getattr(frontend, "mutate", None)
         if callable(mutate):
-            payload = pending.to_json() if pending is not None else None
-            if payload is not None:
+            payload: dict[str, Any] | None = None
+            if pending is not None:
                 # Same stamp as `ServingSessionHandle._publish_pending_gate`,
                 # through the handle's own helper so the privacy gate cannot
                 # hold on one publication site and not the other. Reduced hosts
                 # reach the gate contract through here, and a desktop banner
                 # raised from one of them must be as triageable as any other.
                 namer = getattr(self._handle, "_notifiable_session_name", None)
-                payload["session_name"] = namer() if callable(namer) else ""
-            mutate(pending_gate=payload)
+                session_name = str(namer() or "") if callable(namer) else ""
+                from local_operator.mobile.types import PendingRequest, stamp_gate_payload
+
+                if isinstance(pending, PendingRequest):
+                    payload = stamp_gate_payload(pending, session_name=session_name)
+                else:
+                    raw = pending.to_json()
+                    if isinstance(raw, dict):
+                        stamped: dict[str, Any] = dict(raw)
+                        if stamped.get("kind") == "approval":
+                            from local_operator.harness.approval import approval_gate_spec
+
+                            spec = approval_gate_spec(str(stamped.get("title") or ""))
+                            stamped["person_only"] = (
+                                bool(stamped.get("person_only")) or spec.person_only
+                            )
+                            stamped["plain_text_detail"] = (
+                                bool(stamped.get("plain_text_detail")) or spec.plain_text_detail
+                            )
+                            stamped["detail_review_required"] = (
+                                bool(stamped.get("detail_review_required")) or spec.detail_review
+                            )
+                        stamped["session_name"] = session_name
+                        payload = stamped
+            is_blocking = False
+            if payload is not None:
+                if payload.get("kind") == "approval":
+                    is_blocking = True
+                elif payload.get("kind") == "ask":
+                    from local_operator.asks import store as ask_store
+
+                    is_blocking = (
+                        ask_store.parse_mirror_request_id(str(payload.get("request_id") or ""))
+                        is None
+                    )
+            rows = [payload] if (is_blocking and payload is not None) else []
+            mutate(
+                pending_gate=payload,
+                pending_gates=rows,
+                pending_gates_total=len(rows),
+                pending_gates_truncated=None,
+            )
         self._schedule_push()
 
 

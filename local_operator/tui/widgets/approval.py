@@ -1030,12 +1030,13 @@ def approval_question(
     from local_operator.harness.approval import (
         GOOGLE_WORKSPACE_CONSENT_GATE,
         MUSIC_UPLOAD_GATE,
-        never_auto_approved,
+        approval_gate_spec,
     )
     from local_operator.harness.types import AskOption, AskQuestion
 
+    spec = approval_gate_spec(tool_name)
     # Music follows Auto, but a review raised in Ask is still one-shot.
-    profile_save = never_auto_approved(tool_name) or tool_name == MUSIC_UPLOAD_GATE
+    profile_save = spec.person_only or spec.one_shot
     # Preserve the profile diff's rows; ordinary tool descriptions keep their
     # established single-paragraph formatting.
     detail = (
@@ -1312,13 +1313,14 @@ class ApprovalPrompt(AskPickerScreen):
             CREDENTIAL_DELETE_GATE,
             GOOGLE_WORKSPACE_CONSENT_GATE,
             MUSIC_UPLOAD_GATE,
-            never_auto_approved,
+            approval_gate_spec,
         )
 
+        spec = approval_gate_spec(tool_name)
         #: Drives the multi-line question layout and the one-shot options.
         #: An upload raised in Ask is one-shot without changing its Auto policy.
         self._music_upload = tool_name == MUSIC_UPLOAD_GATE
-        self._profile_save = never_auto_approved(tool_name) or self._music_upload
+        self._profile_save = spec.person_only or spec.one_shot
 
         # Clipping may hide the text to publish, the terms of a paid upload,
         # Google Workspace consent disclosures, or the only characters
@@ -1327,12 +1329,7 @@ class ApprovalPrompt(AskPickerScreen):
         self._community_post = tool_name == COMMUNITY_POST_GATE
         self._credential_delete = tool_name == CREDENTIAL_DELETE_GATE
         self._google_workspace_consent = tool_name == GOOGLE_WORKSPACE_CONSENT_GATE
-        self._detail_requires_review = (
-            self._community_post
-            or self._credential_delete
-            or self._music_upload
-            or self._google_workspace_consent
-        )
+        self._detail_requires_review = spec.detail_review
         self._detail_review: ApprovalDetailScreen | None = None
         self._reviewed_detail: str | None = None
         #: Drives the answer and setting refusals and the chrome (S-59): a
