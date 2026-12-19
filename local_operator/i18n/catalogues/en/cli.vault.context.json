@@ -273,5 +273,15 @@
     "role": "Vault native CLI / local receiver",
     "tone": "plain and direct; distinguish approval, sync and verification",
     "note": "Local browser receiver after it failed to send a reply. {command} is lop vault connect --sync, typeset as code; do not add backticks or HTML."
+  },
+  "cli.vault.transfer_sent_title": {
+    "role": "Notification inbox title (desktop, TUI, mobile)",
+    "tone": "plain, factual, past tense; no alarm",
+    "note": "Shown once after this agent published one copy of a stored credential to a teammate's agent at the owner's own request. Metadata only: the credential's value is never shown. Do not say the teammate received or saved it; their agent confirms that separately."
+  },
+  "cli.vault.transfer_sent_body": {
+    "role": "Notification inbox body (markdown)",
+    "tone": "plain, factual, past tense; no alarm",
+    "note": "{name} is the stored credential's identifier (for example OPENAI_API_KEY), kept verbatim inside the backticks; never translate it. {recipient} is the teammate's display name. The copy went to that person's AI agent, not to the person directly. Do not imply the teammate has saved it yet."
   }
 }

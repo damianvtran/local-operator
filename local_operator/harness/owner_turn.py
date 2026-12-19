@@ -41,11 +41,25 @@ merely mentioned, a negated request, a question or an instruction for a differen
 room cannot authorize the call. Other wording refuses and tells the operator
 the accepted command. The witness cites the matching row's stable entry id.
 
+TRANSFERS ALSO ACCEPT PLAIN LANGUAGE (``decide_transfer``). The operator asks
+"send Ben the OpenAI key", not a rigid command, and a credential transfer has
+no confirmation card. The exact ``send NAME to Label's agent`` row is still
+accepted first. Otherwise the same latest operator row is bound against a
+host snapshot (``TransferSnapshot``: the fresh team directory's display labels
+and the store's record names/descriptions, never a value): the row must be a
+direct imperative (no negation, condition, quote, relayed speech or second
+line), name exactly the chosen recipient in a recipient slot, and single out
+exactly the chosen credential. Anything short of that refuses; the model asks
+the operator to name the person and credential plainly. Every provenance and
+taint gate is ``decide``'s own, unchanged: plain language widens only WHAT the
+operator may say, never WHO may say it.
+
 """
 
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -61,6 +75,9 @@ REASON_LATER_TRIGGER = "later_trigger"  # a wake/monitor/injection arrived after
 REASON_NOT_NAMED = "not_named"  # no operator text of this run names the required text
 REASON_UNAVAILABLE = "unavailable"  # the host gave the tool no witness at all
 REASON_SUPERSEDED = "superseded"  # the captured command is no longer the latest admission
+# Transfer only: the latest row is not the exact command but could be a plain
+# request for it; still a refusal until checked against a host snapshot.
+REASON_PLAIN_UNVERIFIED = "plain_unverified"
 
 REASONS = frozenset(
     {
@@ -74,6 +91,7 @@ REASONS = frozenset(
         REASON_NOT_NAMED,
         REASON_UNAVAILABLE,
         REASON_SUPERSEDED,
+        REASON_PLAIN_UNVERIFIED,
     }
 )
 
@@ -109,6 +127,233 @@ _TRANSFER = re.compile(
 def transfer_command(text: str) -> tuple[str, str, str] | None:
     match = _TRANSFER.fullmatch(text)
     return ("transfer", match[1], match[2]) if match else None
+
+
+@dataclass(frozen=True)
+class TransferSnapshot:
+    """Host-read facts a plain-language transfer row is bound against.
+
+    ``labels`` holds EVERY directory member's display label, one entry per
+    member (disabled and invited members included): a homonym anywhere vetoes,
+    exactly like ``vault_agent.transfer._recipient``. ``secrets`` holds each
+    transferable (non-reserved) record's ``(name, description)``; ``reserved``
+    holds the reserved names, which can only veto. Metadata only, never a value.
+    """
+
+    name: str
+    recipient: str
+    labels: tuple[str, ...]
+    secrets: tuple[tuple[str, str], ...]
+    reserved: tuple[str, ...] = ()
+
+
+# --- Plain-language transfer binding --------------------------------------
+#
+# Every rule below can only REFUSE more. Each refusal is the closed reason
+# ``not_named``; no part of the typed row is reflected back to the model.
+
+# The row must open with the request itself: optional politeness, then a send
+# verb. This is what keeps "he said send ...", "did you send ..." and "should I
+# share ..." from reading as the operator's own instruction.
+_SEND_VERBS = ("send", "share", "give", "pass", "hand", "transfer", "forward")
+_VERB = "(?:" + "|".join(_SEND_VERBS) + ")"
+_FILLER = (
+    r"(?:please|pls|plz|kindly|hey|hi|ok|okay|yes|yeah|yep|sure|alright|now|also|then"
+    r"|and|just|go ahead and)"
+)
+_MODAL = r"(?:can|could|would|will) (?:you|u)"
+_IMPERATIVE = re.compile(rf"(?:(?:{_FILLER}|(?P<modal>{_MODAL}))[ ,.!:;-]+)*{_VERB}(?![\w'-])")
+# A slot keyword (or a send verb) is followed by who receives the credential.
+# A list continuation ("and", "or", a comma...) is a slot too: "send Ben and
+# Ola the key" names two people and must refuse, not quietly pick Ben.
+_SLOT = re.compile(rf"(?:(?<![\w'-])(?:to|with|for|and|or|plus|{_VERB}) +|[,&/+] *)@?")
+_POSSESSIVE_AGENT = re.compile(r"'s agents?(?![\w'-])")
+# Negation, cancellation, condition and deferral: a request that is not plainly
+# "do it now" must not move a credential without a card.
+_VETO_WORDS = frozenset(
+    {
+        "not", "no", "never", "nothing", "nobody", "none", "neither", "nor",
+        "dont", "doesnt", "didnt", "wont", "cant", "cannot", "shouldnt", "wouldnt",
+        "couldnt", "isnt", "arent", "wasnt", "stop", "cancel", "revoke", "undo",
+        "unless", "if", "when", "whenever", "once", "until", "till", "whether",
+        "without", "instead", "except", "maybe", "hypothetically", "after", "before",
+        "later", "tomorrow", "tonight", "eventually",
+    }
+)  # fmt: skip
+# A quoted or code-fenced span is someone else's words, not this request.
+_QUOTES = frozenset('"\u201c\u201d\u201e\u00ab\u00bb`')
+# Words too generic to single out a credential. Function words and the
+# request's own verbs are here so they never match a record's description.
+_STOP_TOKENS = frozenset(
+    {
+        "key", "keys", "api", "apis", "token", "tokens", "secret", "secrets",
+        "credential", "credentials", "cred", "creds", "vault", "password",
+        "passwords", "passphrase", "login", "access", "account", "value", "the",
+        "and", "for", "with", "from", "into", "onto", "over", "via", "this", "that",
+        "these", "those", "its", "his", "her", "hers", "him", "she", "they", "them",
+        "their", "our", "ours", "your", "yours", "you", "can", "could", "would",
+        "will", "please", "pls", "plz", "kindly", "hey", "okay", "sure", "yes",
+        "yeah", "yep", "alright", "now", "also", "then", "just", "ahead", "agent",
+        "agents", "thanks", "thank", "use", "used", "using", "new", "old", "one",
+        "all", "any", "here", "there", "what", "which", "who", "has", "have",
+        "had", "was", "were", "are", "but", "too", "out", "off", "own", "team",
+        "teammate", "copy", "same", "get", "got", "needs", "need", "wants", "want",
+        *_SEND_VERBS,
+    }
+)  # fmt: skip
+
+
+def _fold(text: str) -> str:
+    """Compare in one space: NFKC, casefold, ASCII apostrophe, single spaces.
+
+    Folding can only merge spellings, and a merge across two members or two
+    records is treated as ambiguity, so it vetoes rather than selects.
+    """
+    folded = unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", text).casefold())
+    return " ".join(folded.replace("\u2019", "'").replace("\u2018", "'").split())
+
+
+def _tokens(text: str) -> set[str]:
+    return {token for token in re.split(r"[\W_]+", _fold(text)) if len(token) >= 3}
+
+
+def _bounded(text: str, start: int, end: int) -> bool:
+    """Whether ``text[start:end]`` is a whole mention, optionally possessive."""
+
+    def word(char: str) -> bool:
+        return char.isalnum() or char in "_-'"
+
+    if start > 0 and word(text[start - 1]):
+        return False
+    if text[end : end + 1] == "'":
+        return text[end : end + 2] == "'s" and not word(text[end + 2 : end + 3] or " ")
+    return not word(text[end : end + 1] or " ")
+
+
+def _imperative(text: str, folded: str) -> bool:
+    """One direct, unconditional, single-line request opening with a send verb."""
+    if any(char in text.strip() for char in "\r\n") or any(q in folded for q in _QUOTES):
+        return False
+    words = re.findall(r"[^\W_]+(?:'[^\W_]+)*", folded)
+    if any(w.replace("'", "") in _VETO_WORDS or w.endswith("n't") for w in words):
+        return False
+    opened = _IMPERATIVE.match(folded)
+    if opened is None:
+        return False
+    # "Can you send Ben the key?" is a request; "send Ben the key?" or a
+    # second question inside the row is not.
+    asks = folded.count("?")
+    return not asks or (asks == 1 and folded.endswith("?") and bool(opened["modal"]))
+
+
+def _mentioned_members(folded: str, labels: Sequence[str]) -> set[int]:
+    """Every member a recipient slot of ``folded`` can refer to.
+
+    A slot follows ``to``/``with``/``for`` or a send verb, or precedes
+    ``'s agent``. A slot refers to a member by full display label, or by a
+    first name no other member shares. ALL candidates that fit a slot count,
+    not just the longest: if "Ben" and "Ben the" are both members, "send Ben the
+    key" names two people and refuses, so a teammate cannot capture a transfer
+    by choosing a display label that extends a colleague's name into the request.
+    """
+    candidates: dict[str, set[int]] = {}
+    first_names: dict[str, set[int]] = {}
+    for index, label in enumerate(labels):
+        key = _fold(label)
+        if not key:
+            continue
+        candidates.setdefault(key, set()).add(index)
+        first_names.setdefault(key.split(" ")[0], set()).add(index)
+    for first, members in first_names.items():
+        # Unique across ALL members, counting a single-word label as a first name.
+        if len(members) == 1 and len(first) >= 2 and first.isalpha():
+            candidates.setdefault(first, set()).update(members)
+    mentioned: set[int] = set()
+    for slot in _SLOT.finditer(folded):
+        start = slot.end()
+        for key, members in candidates.items():
+            if folded.startswith(key, start) and _bounded(folded, start, start + len(key)):
+                mentioned |= members
+    for agent in _POSSESSIVE_AGENT.finditer(folded):
+        end = agent.start()
+        for key, members in candidates.items():
+            start = end - len(key)
+            if start >= 0 and folded[start:end] == key and _bounded(folded, start, end):
+                mentioned |= members
+    return mentioned
+
+
+def _verbatim_name(text: str, folded: str, snapshot: TransferSnapshot) -> tuple[bool, str]:
+    """``(named, name)``: whether the row spells stored names, and the one it picks.
+
+    ``name`` is ``""`` when the row names none, or several distinct ones (one
+    typed row authorizes one transfer, so two named credentials cannot both be
+    honored and neither is guessed). Case variants of one name resolve only by
+    an exact-case spelling.
+    """
+    names = [name for name, _ in snapshot.secrets] + list(snapshot.reserved)
+
+    def spelled(name: str, haystack: str) -> bool:
+        return re.search(rf"(?<!\w){re.escape(name)}(?!\w)", haystack) is not None
+
+    found = [name for name in names if spelled(_fold(name), folded)]
+    if not found:
+        return False, ""
+    if len({_fold(name) for name in found}) != 1:
+        return True, ""
+    exact = [name for name in found if spelled(name, unicodedata.normalize("NFKC", text))]
+    if len(found) == 1:
+        return True, found[0]
+    return True, exact[0] if len(exact) == 1 else ""
+
+
+def _plain_candidate(text: str, recipient: str) -> bool:
+    """Local precondition for ``_plain_transfer``, before any directory read.
+
+    Necessary, never sufficient: the request shape holds and a recipient slot
+    names the chosen label (or its first word). With the full directory a
+    mention of the chosen member is one of these, so a row failing here can
+    never pass ``_plain_transfer``. A negated, relayed or unrelated row thus
+    refuses without a network call.
+    """
+    folded = _fold(text)
+    return (
+        bool(folded)
+        and _imperative(text, folded)
+        and bool(_mentioned_members(folded, (recipient,)))
+    )
+
+
+def _plain_transfer(text: str, snapshot: TransferSnapshot) -> bool:
+    """Whether ONE operator row plainly asks to send ``snapshot.name`` to ``snapshot.recipient``."""
+    folded = _fold(text)
+    if not folded or not _imperative(text, folded):
+        return False
+    # Recipient: the slots must name exactly the chosen member, and that
+    # member's label must be the exact one the caller passed.
+    mentioned = _mentioned_members(folded, snapshot.labels)
+    if len(mentioned) != 1 or snapshot.labels[next(iter(mentioned))] != snapshot.recipient:
+        return False
+    transferable = [name for name, _ in snapshot.secrets]
+    if snapshot.name not in transferable or transferable.count(snapshot.name) != 1:
+        return False
+    # Credential: a stored name spelled in the row is decisive...
+    named, name = _verbatim_name(text, folded, snapshot)
+    if named:
+        return name == snapshot.name
+    # ...otherwise one distinctive word must single out exactly this record.
+    # People's names are dropped first: they refer to the recipient, and a
+    # record mentioning a teammate must not turn the request ambiguous.
+    people: set[str] = set()
+    for label in snapshot.labels:
+        people |= _tokens(label)
+    wanted = _tokens(folded) - _STOP_TOKENS - people
+    matches = [
+        name
+        for name, description in snapshot.secrets
+        if (_tokens(name) | _tokens(description)) - _STOP_TOKENS & wanted
+    ]
+    return matches == [snapshot.name]
 
 
 _COMMAND = re.compile(rf"(?i:(?:please )?rename) ({_CONV_ID}) (?i:to) (.+)")
@@ -236,4 +481,70 @@ def decide(
     return OwnerTurnWitness(False, reason=REASON_NOT_NAMED)
 
 
-__all__ = ["REASON_EXTERNAL_READ_TAINT", "REASONS", "OwnerTurnWitness", "decide"]
+def decide_transfer(
+    *,
+    owner_host: bool,
+    is_subagent: bool,
+    operator_opened: bool,
+    owner_rows: Sequence[tuple[str, str]],
+    untrusted_input: bool,
+    last_trigger_typed: bool,
+    required_text: str,
+    snapshot: TransferSnapshot | None = None,
+    external_read_taint: bool = False,
+) -> OwnerTurnWitness:
+    """The witness for one transfer call: exact command first, then plain language.
+
+    ``decide`` runs unchanged first, so every provenance/taint refusal and the
+    exact ``send NAME to Label's agent`` row behave exactly as before. Only its
+    ``not_named`` refusal falls through to the plain-language binding, and only
+    when the host supplied a snapshot for the SAME name and recipient. It reads
+    ``owner_rows[-1]`` alone, for the same reason ``decide`` does: newer typed
+    steering supersedes an older request.
+    """
+    verdict = decide(
+        owner_host=owner_host,
+        is_subagent=is_subagent,
+        operator_opened=operator_opened,
+        owner_rows=owner_rows,
+        untrusted_input=untrusted_input,
+        last_trigger_typed=last_trigger_typed,
+        required_text=required_text,
+        external_read_taint=external_read_taint,
+    )
+    requested = transfer_command(required_text)
+    if requested is None:
+        return verdict if not verdict.ok else OwnerTurnWitness(False, reason=REASON_NOT_NAMED)
+    if verdict.ok or verdict.reason != REASON_NOT_NAMED:
+        return verdict
+    entry_id, text = owner_rows[-1]
+    if snapshot is None:
+        # Tell the caller a snapshot is worth fetching only when the row could
+        # possibly pass; anything else stays a plain ``not_named``.
+        if entry_id and _plain_candidate(text, requested[2]):
+            return OwnerTurnWitness(False, reason=REASON_PLAIN_UNVERIFIED)
+        return verdict
+    if (
+        not isinstance(snapshot, TransferSnapshot)
+        or (
+            "transfer",
+            snapshot.name,
+            snapshot.recipient,
+        )
+        != requested
+    ):
+        return OwnerTurnWitness(False, reason=REASON_NOT_NAMED)
+    if entry_id and _plain_transfer(text, snapshot):
+        return OwnerTurnWitness(True, entry_id=entry_id)
+    return OwnerTurnWitness(False, reason=REASON_NOT_NAMED)
+
+
+__all__ = [
+    "REASON_EXTERNAL_READ_TAINT",
+    "REASON_PLAIN_UNVERIFIED",
+    "REASONS",
+    "OwnerTurnWitness",
+    "TransferSnapshot",
+    "decide",
+    "decide_transfer",
+]

@@ -23416,7 +23416,7 @@ class Session:
             or getattr(getattr(self, "bridge_runtime", None), "run_external_read_tainted", False)
         )
 
-    def owner_turn_witness(self, required_text: str) -> Any:
+    def owner_turn_witness(self, required_text: str, transfer: Any = None) -> Any:
         """Host-only: did the operator's OWN typed turn in THIS run name ``required_text``?
 
         For tool ops that act AS the human owner (the bridge ``channel_rename``).
@@ -23428,13 +23428,23 @@ class Session:
         remote prompt, a wake, a monitor, a subagent, a tool result or an
         agent-opened workstream's brief can never stand in for the operator.
         Fails closed: an unreadable lineage is "not operator-opened".
+
+        ``transfer`` (a ``TransferSnapshot``) is only for an exact transfer
+        command: it lets ``decide_transfer`` bind a plain-language request to
+        the same latest operator row. It carries the host's own directory and
+        store metadata, never authority; every gate below still applies.
         """
         from local_operator.harness import owner_turn
 
+        is_transfer = owner_turn.transfer_command(required_text) is not None
+        if transfer is not None and not (
+            is_transfer and isinstance(transfer, owner_turn.TransferSnapshot)
+        ):
+            return owner_turn.OwnerTurnWitness(False, reason=owner_turn.REASON_NOT_NAMED)
         try:
             from local_operator.guardrails.provenance import session_lineage
 
-            if owner_turn.transfer_command(required_text):
+            if is_transfer:
                 # No second card for an exact transfer command. The default
                 # notification surface (including headless argv) is NOT evidence
                 # of a local person, nor is an old row in another run.
@@ -23460,7 +23470,7 @@ class Session:
         except Exception:  # noqa: BLE001 -- unknown lineage is not operator-opened
             logger.debug("owner_turn_witness: lineage unreadable", exc_info=True)
             operator_opened = False
-        verdict = owner_turn.decide(
+        facts: dict[str, Any] = dict(
             owner_host=self._owner_prompt_consent,
             is_subagent=bool(self._parent_session_id),
             operator_opened=operator_opened,
@@ -23469,6 +23479,11 @@ class Session:
             external_read_taint=self._has_external_read_taint(),
             last_trigger_typed=self._run_last_trigger == TRIGGER_TYPED,
             required_text=required_text,
+        )
+        verdict = (
+            owner_turn.decide_transfer(**facts, snapshot=transfer)
+            if is_transfer
+            else owner_turn.decide(**facts)
         )
         if not verdict.ok:
             return verdict
