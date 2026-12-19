@@ -957,3 +957,196 @@ def test_own_tree_still_holds_an_ignored_nested_repository(home: Path, mobile: P
     assert prov._own_tree_sheds(os.path.join(real, ".env")) is False  # unreadable/missing
     (tree / ".env").write_text("A=1\n")
     assert prov._own_tree_sheds(os.path.join(real, ".env")) is True
+
+
+def _classified_ignored_wt(home: Path, name: str, gitignore: str) -> tuple[Path, Path]:
+    """Fresh repo + linked worktree with controlled ``.gitignore`` rules."""
+    repo = home / f"repo-{name}"
+    repo.mkdir()
+    _git("init", "-q", "-b", "main", cwd=repo)
+    (repo / ".gitignore").write_text(f".worktrees/\n{gitignore}\n")
+    (repo / "README.md").write_text("hello\n")
+    _git("add", ".", cwd=repo)
+    _git("commit", "-qm", "init", cwd=repo)
+    wt = repo / ".worktrees" / name
+    _git("worktree", "add", "-q", "-b", f"feat/{name}", str(wt), cwd=repo)
+    return repo, wt
+
+
+def test_plain_ignored_hold_classifies_sensitive_files(home: Path) -> None:
+    """Sensitive ignored files (.env + prod.key) must emit structural sensitive
+    counts and NEVER claim non-sensitive or leak filenames/contents."""
+    _repo, wt = _classified_ignored_wt(home, "sensitive", ".env\n*.key")
+    (wt / ".env").write_text("API_KEY=super-secret-value\n")
+    (wt / "prod.key").write_text("PRIVATE-KEY-CONTENT\n")
+
+    inventory = prov.plain_cleanup_ignored_inventory(str(wt))
+    assert inventory is not None
+    assert inventory.unverified_ignored == 2
+    assert inventory.sensitive_ignored == 2
+    assert inventory.nested_repo_ignored == 0
+    assert inventory.unreadable_ignored == 0
+
+    verdict = classify_bash(
+        f"git worktree remove {wt}", cwd=str(home), env=_env(home), scratchpad=None, session_id=S2
+    )
+    assert verdict.risk is Risk.HIGH
+    reason = verdict.targets[0].reason
+    assert "2 ignored entries the guard cannot prove regenerable" in reason
+    assert "includes 2 sensitive files such as .env/key/pem/secret" in reason
+    assert "no sensitive files or nested repos detected" not in reason
+    assert "prod.key" not in reason
+    assert "super-secret-value" not in reason
+
+
+def test_plain_ignored_hold_classifies_nested_git_repository(home: Path) -> None:
+    """An ignored nested repository (normal .git or bare layout) reports
+    nested_repo_ignored and surfaces the nested-repo flag in classify_bash."""
+    _repo, wt = _classified_ignored_wt(home, "nested", "vendor-checkout/\nbare-mirror/")
+    nested = wt / "vendor-checkout"
+    nested.mkdir()
+    _git("init", "-q", str(nested), cwd=wt)
+
+    inventory = prov.plain_cleanup_ignored_inventory(str(wt))
+    assert inventory is not None
+    assert inventory.unverified_ignored == 1
+    assert inventory.nested_repo_ignored == 1
+    assert inventory.sensitive_ignored == 0
+    assert inventory.unreadable_ignored == 0
+
+    verdict = classify_bash(
+        f"git worktree remove {wt}", cwd=str(home), env=_env(home), scratchpad=None, session_id=S2
+    )
+    assert verdict.risk is Risk.HIGH
+    reason = verdict.targets[0].reason
+    assert "1 ignored entry the guard cannot prove regenerable" in reason
+    assert "includes 1 nested git repository" in reason
+    assert "no sensitive files or nested repos detected" not in reason
+
+    # Bare-repo markers (HEAD + objects + refs) also classify as nested_repo.
+    bare = wt / "bare-mirror"
+    (bare / "objects").mkdir(parents=True)
+    (bare / "refs").mkdir()
+    (bare / "HEAD").write_text("ref: refs/heads/main\n")
+    bare_inv = prov.plain_cleanup_ignored_inventory(str(wt))
+    assert bare_inv is not None
+    assert bare_inv.nested_repo_ignored == 2
+
+
+def test_plain_ignored_hold_classifies_non_sensitive_entries_when_held(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Held non-sensitive ignored entries emit the explicit non-sensitive
+    classification across both legacy and exact-plain-cleanup hold callers."""
+    repo, wt = _classified_ignored_wt(home, "nonsensitive", "local-cache/\nnext-env.d.ts")
+    (wt / "local-cache").mkdir()
+    (wt / "local-cache" / "artifact.bin").write_text("cache\n")
+
+    inventory = prov.plain_cleanup_ignored_inventory(str(wt))
+    assert inventory is not None
+    assert inventory.unverified_ignored == 1
+    assert inventory.sensitive_ignored == 0
+    assert inventory.nested_repo_ignored == 0
+    assert inventory.unreadable_ignored == 0
+
+    # Hold path 1 (legacy classify.py:3522): held while another owner runs.
+    monkeypatch.setattr(prov, "_running_owners", lambda real, sid: ("other-session",))
+    verdict = classify_bash(
+        f"git worktree remove {wt}", cwd=str(home), env=_env(home), scratchpad=None, session_id=S2
+    )
+    assert verdict.risk is Risk.HIGH
+    reason = verdict.targets[0].reason
+    assert "1 ignored entry the guard cannot prove regenerable" in reason
+    assert "(non-sensitive ignored entries; no sensitive files or nested repos detected)" in reason
+
+    # Hold path 2 (exact plain cleanup classify.py:4598): dirty tree + ignored entry.
+    monkeypatch.setattr(prov, "_running_owners", lambda real, sid: ())
+    (wt / "untracked.txt").write_text("work in progress\n")
+    exact_verdict = classify_bash(
+        f"git worktree remove {wt}",
+        cwd=str(repo),
+        env=_env(home),
+        scratchpad=None,
+        session_id=S2,
+    )
+    assert exact_verdict.risk is Risk.HIGH
+    exact_reason = exact_verdict.targets[0].reason
+    assert "1 ignored entry the guard cannot prove regenerable" in exact_reason
+    assert (
+        "(non-sensitive ignored entries; no sensitive files or nested repos detected)"
+        in exact_reason
+    )
+    assert "1 tracked or untracked change" in exact_reason
+
+
+def test_plain_ignored_hold_classifies_unreadable_and_overflow_entries(
+    home: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    """Unreadable directories and scan-limit overflows fail closed to
+    unreadable_ignored and NEVER claim non-sensitive."""
+    _repo, wt = _classified_ignored_wt(home, "unreadable", "big-cache/\nlocked-cache/")
+    big = wt / "big-cache"
+    big.mkdir()
+    for idx in range(5):
+        (big / f"item-{idx}.dat").write_text("x\n")
+
+    # Overflow past _PYCACHE_SCAN_LIMIT (works even under root).
+    monkeypatch.setattr(prov, "_PYCACHE_SCAN_LIMIT", 3)
+    overflow_inv = prov.plain_cleanup_ignored_inventory(str(wt))
+    assert overflow_inv is not None
+    assert overflow_inv.unverified_ignored == 1
+    assert overflow_inv.unreadable_ignored == 1
+    assert overflow_inv.sensitive_ignored == 0
+    assert overflow_inv.nested_repo_ignored == 0
+
+    overflow_verdict = classify_bash(
+        f"git worktree remove {wt}", cwd=str(home), env=_env(home), scratchpad=None, session_id=S2
+    )
+    assert overflow_verdict.risk is Risk.HIGH
+    overflow_reason = overflow_verdict.targets[0].reason
+    assert "includes 1 unreadable or oversized entry that could not be verified" in overflow_reason
+    assert "no sensitive files or nested repos detected" not in overflow_reason
+
+    # Unreadable directory (chmod 000).
+    monkeypatch.undo()
+    locked = wt / "locked-cache" / "opaque-box"
+    locked.mkdir(parents=True)
+    (locked / "data.txt").write_text("hidden\n")
+    locked.chmod(0)
+    request.addfinalizer(lambda: locked.chmod(0o755))
+    if not os.access(locked, os.R_OK):
+        unreadable_inv = prov.plain_cleanup_ignored_inventory(str(wt))
+        assert unreadable_inv is not None
+        assert unreadable_inv.unreadable_ignored >= 1
+        unreadable_verdict = classify_bash(
+            f"git worktree remove {wt}",
+            cwd=str(home),
+            env=_env(home),
+            scratchpad=None,
+            session_id=S2,
+        )
+        assert unreadable_verdict.risk is Risk.HIGH
+        assert (
+            "unreadable or oversized" in unreadable_verdict.targets[0].reason
+            and "no sensitive files or nested repos detected"
+            not in unreadable_verdict.targets[0].reason
+        )
+
+
+def test_spoofed_ds_store_directory_with_env_classifies_as_sensitive(home: Path) -> None:
+    """A spoofed directory named ``.DS_Store`` is in ``_REGENERABLE`` as a file
+    name, so it must still undergo sensitive scanning when it is a directory."""
+    _repo, wt = _classified_ignored_wt(home, "spoof-ds", ".DS_Store")
+    (wt / ".DS_Store").mkdir()
+    (wt / ".DS_Store" / ".env").write_text("TOKEN=secret\n")
+
+    inventory = prov.plain_cleanup_ignored_inventory(str(wt))
+    assert inventory is not None
+    assert inventory.unverified_ignored == 1
+    assert inventory.sensitive_ignored == 1
+    verdict = classify_bash(
+        f"git worktree remove {wt}", cwd=str(home), env=_env(home), scratchpad=None, session_id=S2
+    )
+    assert verdict.risk is Risk.HIGH
+    assert "includes 1 sensitive file such as .env/key/pem/secret" in verdict.targets[0].reason
+    assert "no sensitive files or nested repos detected" not in verdict.targets[0].reason

@@ -71,7 +71,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 from local_operator.guardrails import spawned
 
@@ -3639,6 +3639,15 @@ class IgnoredInventory:
     unverified_ignored: int
     #: Tracked or untracked status rows (the work plain Git itself refuses).
     changes: int
+    #: Unverified ignored entries matching :data:`_SENSITIVE_IGNORED_PATTERNS`
+    #: (or containing one below a non-regenerable directory).
+    sensitive_ignored: int = 0
+    #: Unverified ignored entries that are or contain a nested Git repository
+    #: (normal ``.git`` or bare-repository markers).
+    nested_repo_ignored: int = 0
+    #: Unverified ignored entries that could not be inspected (``OSError`` or
+    #: bounded-walk overflow), failing closed rather than claiming non-sensitive.
+    unreadable_ignored: int = 0
 
 
 #: Filename globs (case-insensitive) that plain ``git worktree remove`` never
@@ -4141,6 +4150,111 @@ def _plain_non_sensitive_sheds(real: str, entry: str) -> bool:
     return _no_sensitive_below(physical, in_terraform=_TERRAFORM_DATA_DIR in parts)
 
 
+def _scan_dir_kind(
+    physical: str,
+    *,
+    check_sensitive: bool,
+    in_terraform: bool,
+    limit: int,
+) -> Literal["nested_repo", "sensitive", "unreadable", "other"]:
+    """One bounded walk classifying an unverified ignored directory.
+
+    Fails closed to ``"unreadable"`` on any ``OSError`` or entry-count overflow
+    past ``limit`` so an uninspected directory is never classified as
+    non-sensitive. Never leaks file names or contents.
+    """
+    bare_markers = frozenset(marker.casefold() for marker in _BARE_REPO_MARKERS)
+    seen = 0
+    stack: list[tuple[str, bool]] = [
+        (physical, in_terraform or os.path.basename(physical) == _TERRAFORM_DATA_DIR)
+    ]
+    while stack:
+        current, cur_in_tf = stack.pop()
+        entries: list[os.DirEntry[str]] = []
+        try:
+            with os.scandir(current) as it:
+                for child in it:
+                    seen += 1
+                    if seen > limit:
+                        return "unreadable"
+                    entries.append(child)
+        except OSError:
+            return "unreadable"
+        folded_names = {child.name.casefold() for child in entries}
+        if ".git" in folded_names or bare_markers <= folded_names:
+            return "nested_repo"
+        for child in entries:
+            if check_sensitive and _is_sensitive_ignored_name(child.name, in_terraform=cur_in_tf):
+                return "sensitive"
+            try:
+                if child.is_dir(follow_symlinks=False):
+                    stack.append((child.path, cur_in_tf or child.name == _TERRAFORM_DATA_DIR))
+            except OSError:
+                return "unreadable"
+    return "other"
+
+
+def _classify_unverified_ignored(
+    real: str, entry: str
+) -> Literal["sensitive", "nested_repo", "unreadable", "other"]:
+    """Fail-closed structural classifier for one unverified ignored entry.
+
+    Called ONLY for entries that were not shed by
+    :func:`plain_cleanup_ignored_inventory`, so clean LOW removals pay zero
+    extra filesystem walks and no file names or contents enter the hold text.
+    """
+    trimmed = entry.rstrip("/")
+    parts = [p for p in trimmed.split("/") if p]
+    if _sensitive_ignored_parts(parts):
+        return "sensitive"
+    if any(p.casefold() == ".git" for p in parts):
+        return "nested_repo"
+    physical = os.path.join(real, trimmed)
+    try:
+        st = os.lstat(physical)
+    except OSError:
+        return "unreadable"
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            target = os.path.realpath(physical)
+            target_st = os.stat(target)
+        except FileNotFoundError:
+            return "other"
+        except (OSError, ValueError):
+            return "unreadable"
+        if stat.S_ISDIR(target_st.st_mode):
+            if os.path.basename(target).casefold() == ".git":
+                return "nested_repo"
+            return _scan_dir_kind(
+                target,
+                check_sensitive=False,
+                in_terraform=False,
+                limit=_MERGED_WALK_ENTRIES,
+            )
+        return "other"
+    if not stat.S_ISDIR(st.st_mode):
+        return "other"
+    name = os.path.basename(physical)
+    # Known regenerable build/cache dirs (node_modules, .venv, target, ...) can
+    # hold tens of thousands of package files (e.g. ``secret.py``), so only
+    # scan for nested repos and readability there (matching
+    # ``_plain_non_sensitive_sheds``). Exclude ``_OS_METADATA_FILES`` so a
+    # spoofed directory named ``.DS_Store`` still undergoes sensitive scanning.
+    if name in _REGENERABLE and name not in _OS_METADATA_FILES:
+        return _scan_dir_kind(
+            physical,
+            check_sensitive=False,
+            in_terraform=False,
+            limit=_MERGED_WALK_ENTRIES,
+        )
+    return _scan_dir_kind(
+        physical,
+        check_sensitive=True,
+        in_terraform=_TERRAFORM_DATA_DIR in parts,
+        limit=_PYCACHE_SCAN_LIMIT,
+    )
+
+
 def plain_cleanup_ignored_inventory(
     real: str,
     *,
@@ -4176,7 +4290,7 @@ def plain_cleanup_ignored_inventory(
     status = _strict_cleanup_status(real)
     if status is None:
         return None
-    unverified = changes = 0
+    unverified = changes = sensitive = nested_repo = unreadable = 0
     # A tracked edit cannot mask an independent ignored-data hold.
     for row in status.split("\0"):
         if not row:
@@ -4212,7 +4326,20 @@ def plain_cleanup_ignored_inventory(
         if plain_non_sensitive and _plain_non_sensitive_sheds(real, entry):
             continue
         unverified += 1
-    return IgnoredInventory(unverified, changes)
+        kind = _classify_unverified_ignored(real, entry)
+        if kind == "sensitive":
+            sensitive += 1
+        elif kind == "nested_repo":
+            nested_repo += 1
+        elif kind == "unreadable":
+            unreadable += 1
+    return IgnoredInventory(
+        unverified,
+        changes,
+        sensitive_ignored=sensitive,
+        nested_repo_ignored=nested_repo,
+        unreadable_ignored=unreadable,
+    )
 
 
 def plain_cleanup_ignored_preserved(real: str) -> bool | None:

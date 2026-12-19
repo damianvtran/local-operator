@@ -3520,7 +3520,13 @@ def _rank_target(
                     # judge/operator can review them normally; keep
                     # ``cleanup_hold=True`` for unreadable/barred/tracked-del.
                     return _plain_ignored_hold(
-                        target, inventory.unverified_ignored, inventory.changes
+                        target,
+                        inventory.unverified_ignored,
+                        inventory.changes,
+                        sensitive=inventory.sensitive_ignored,
+                        nested_repo=inventory.nested_repo_ignored,
+                        unreadable=inventory.unreadable_ignored,
+                        classified=True,
                     )
             idle = activity.pr_state == "none" and not activity.owners_running
             # OWN + CLEAN does not need the forge (operator escalation
@@ -4480,12 +4486,43 @@ def _with_recorded_creators(facts: str, path: str) -> str:
 
 
 def _plain_ignored_hold(
-    target: Target, ignored: int, changes: int, *, detail: str = ""
+    target: Target,
+    ignored: int,
+    changes: int,
+    *,
+    detail: str = "",
+    sensitive: int = 0,
+    nested_repo: int = 0,
+    unreadable: int = 0,
+    classified: bool = False,
 ) -> RankedTarget:
     reason = (
         f"{ignored} ignored {'entry' if ignored == 1 else 'entries'} the guard "
         "cannot prove regenerable"
     )
+    # Surface structural risk counts (without leaking filenames or contents) so
+    # System 1 and operators can distinguish harmless non-sensitive build/cache
+    # entries from sensitive files, nested repositories, or unverified walks.
+    flags: list[str] = []
+    if sensitive:
+        flags.append(
+            f"includes {sensitive} sensitive {'file' if sensitive == 1 else 'files'} "
+            "such as .env/key/pem/secret"
+        )
+    if nested_repo:
+        flags.append(
+            f"includes {nested_repo} nested git "
+            f"{'repository' if nested_repo == 1 else 'repositories'}"
+        )
+    if unreadable:
+        flags.append(
+            f"includes {unreadable} unreadable or oversized "
+            f"{'entry' if unreadable == 1 else 'entries'} that could not be verified"
+        )
+    if flags:
+        reason += f" ({'; '.join(flags)})"
+    elif classified:
+        reason += " (non-sensitive ignored entries; no sensitive files or nested repos detected)"
     conditions: tuple[str, ...] = (HOLD_IGNORED_UNVERIFIED,)
     if changes:
         reason += f"; {changes} tracked or untracked {'change' if changes == 1 else 'changes'}"
@@ -4600,6 +4637,10 @@ def _exact_plain_cleanup(
                 inventory.unverified_ignored,
                 inventory.changes,
                 detail=(f"; {ownership[0]}" if ownership is not None else "") + detail,
+                sensitive=inventory.sensitive_ignored,
+                nested_repo=inventory.nested_repo_ignored,
+                unreadable=inventory.unreadable_ignored,
+                classified=True,
             )
     if state == "sensitive ignored payload":
         # The disk proof stops at the first failing witness, so no full count
