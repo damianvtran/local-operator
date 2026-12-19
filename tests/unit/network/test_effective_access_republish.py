@@ -29,6 +29,7 @@ from local_operator.network.credentials.effective import (
 )
 from local_operator.network.credentials.types import BrokerError, Grant
 from local_operator.session.runtime.serving import ServingSessionHandle
+from tests.gc_passes import collect_until_released
 from tests.unit.network import test_credentials_consent as owner_rig
 from tests.unit.network.test_credentials_consent import (  # noqa: F401 — fixture by import
     rig,
@@ -460,7 +461,6 @@ async def test_disposing_session_directly_unsubscribes_handle_listeners(
     pinned in ``effective._listeners`` (and ``ConfigWatcher``), retaining the
     entire disposed handle, session, and transcript for the life of the process.
     """
-    import gc
     import weakref
 
     from local_operator.config_watch import ConfigWatcher
@@ -508,8 +508,12 @@ async def test_disposing_session_directly_unsubscribes_handle_listeners(
     # Dropping local references must now allow the handle to be collected.
     del handle
     del session
-    gc.collect()
-    assert handle_ref() is None
+    # Bounded passes, not one (see ``tests/gc_passes.py``). This test was NOT captured in CI
+    # (its shard was cancelled); it is treated as the same class as the test_comms survivor,
+    # whose cause (worker-thread reference or finaliser chain) is not established. A permanent
+    # holder survives every pass and still fails.
+    passes = collect_until_released(handle_ref)
+    assert handle_ref() is None, f"the disposed handle is still alive after {passes} gc passes"
 
 
 @pytest.mark.asyncio

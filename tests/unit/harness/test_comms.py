@@ -52,6 +52,7 @@ from local_operator.session.session import Session
 from local_operator.session.transcript import TRANSCRIPT_FILENAME, Transcript
 from local_operator.tools.builtin import execute_hub
 from local_operator.tools.registry import create_tools
+from tests.gc_passes import collect_until_released
 
 MODEL = ModelSpec(provider="test", model_id="m", context_window=100_000)
 
@@ -1819,7 +1820,6 @@ def make_parent(tmp_path, provider) -> Session:
 async def test_completed_nested_job_survives_manager_disposal_without_retaining_session(
     tmp_path, monkeypatch
 ):
-    import gc
     import weakref
 
     from local_operator.harness.jobs import AsyncJob
@@ -1859,8 +1859,13 @@ async def test_completed_nested_job_survives_manager_disposal_without_retaining_
     root.jobs.detach_child_manager("manager", [])
     await manager.dispose()
     del manager
-    gc.collect()
-    assert ref() is None
+    # Bounded passes, not one. CI captured a disposed Session that survived the first collect
+    # and died at the second ([1284, 387, 0]; no loop turn needed, no holder visible to
+    # gc.get_referrers; PR #5506 comment 7868166972). The mechanism is NOT established: a
+    # worker-thread reference (e.g. an executor work item) or a finaliser chain are both
+    # candidates (see tests/gc_passes.py). A permanent holder survives every pass and still fails.
+    passes = collect_until_released(ref)
+    assert ref() is None, f"the disposed manager Session is still alive after {passes} gc passes"
     assert manager_job.child_jobs is None
     assert comms.job("leaf") is leaf_job
     rows = FrontendStateStore._jobs(root)
