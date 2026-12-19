@@ -12,12 +12,16 @@ RED on base (recorded in the PR): (a) and (b) answered 409 ``attachment_on_peer`
 from __future__ import annotations
 
 import asyncio
+import collections
 import hashlib
 import io
 import json
+import linecache
 import math
 import os
 import struct
+import sys
+import threading
 import tracemalloc
 import wave
 from pathlib import Path
@@ -301,28 +305,21 @@ async def test_j_a_remote_wav_has_a_waveform(viewer: tuple[AsyncClient, Devices]
     assert (remote_cache.cache_root(Path(server_b.root)) / f"{digest}.peaks.json").exists()
 
 
-@pytest.mark.asyncio
-async def test_k_serving_a_64_mib_blob_keeps_ram_flat(
-    viewer: tuple[AsyncClient, Devices],
-) -> None:
-    """(k) I1-3: a 64 MiB peer blob is streamed; tracemalloc peak < 4 MiB.
+#: (k)'s RAM budget: the tracemalloc peak of one 64 MiB serve. The streaming path
+#: reads 64 KiB at a time, so what this bounds is the route's fixed per-request cost,
+#: never the blob.
+SERVE_PEAK_BUDGET = 4 * 1024 * 1024
 
-    The blob sits in B's own store (lookup step 1), which base ALSO serves for a
-    peer session — through ``AttachmentStore.get`` (bytes + base64 + decode), so
-    base's peak is several times the file (RED on base).
+
+async def _serve_over_asgi(app: Any, path: str) -> tuple[int, int, str]:
+    """GET ``path`` at the ASGI boundary: ``(status, body bytes, sha256 of the body)``.
+
+    Driven straight at the app, NOT through httpx's ASGITransport: that client
+    collects the whole body in memory, which would measure the test, not the route.
+    The body is hashed as it streams and never kept.
     """
-    client, (_server_a, server_b, *_rest) = viewer
-    payload = os.urandom(64 * 1024 * 1024)
-    ref = AttachmentStore(Path(server_b.root) / "attachments").put_bytes(payload, "video/mp4")
-    assert ref is not None
-    expected = hashlib.sha256(payload).hexdigest()
-    del payload
-    path = f"/v1/desktop/sessions/{SESSION}/attachments/{ref.digest}"
     received = hashlib.sha256()
     sizes = {"total": 0, "status": 0}
-
-    # Driven at the ASGI boundary, NOT through httpx's ASGITransport: that client
-    # collects the whole body in memory, which would measure the test, not the route.
     finished = asyncio.Event()
     asked = [0]
 
@@ -359,17 +356,129 @@ async def test_k_serving_a_64_mib_blob_keeps_ram_flat(
         "client": ("127.0.0.1", 1),
         "server": ("localhost", 80),
     }
+    await app(scope, receive, send)
+    return sizes["status"], sizes["total"], received.hexdigest()
+
+
+def _serve_peak_diagnostics(
+    *,
+    peak: int,
+    current: int,
+    snapshot: tracemalloc.Snapshot,
+    modules_before: set[str],
+    linecache_before: set[str],
+) -> str:
+    """What was in the window when the budget was exceeded, for the failure text.
+
+    WHY THIS EXISTS: this test read 4,692,325 B and 4,708,966 B on two CI runs
+    (Python 3.12) in a worker that had already served other files and so should have
+    been warm; why that process was cold is not established. The bare "buffered N
+    MiB" could not say WHICH allocation was over, so a recurrence has to be
+    attributable from the failure text alone. What separates the suspects is here:
+    a serve that buffers the blob is tens of MiB (``peak`` far above ``current``,
+    nothing new imported); a process that was cold when the window opened is
+    ~1-5 MiB made of newly imported modules and newly cached source files
+    (``linecache``), mostly still held at the end.
+
+    The snapshot is the heap at the END of the window, not at the instant of the
+    peak: it lists what the request left behind (imports, linecache, registries).
+    ``current`` beside ``peak`` says how much of the peak was still held then
+    (cold-load state) versus transient (a buffer that was freed).
+    """
+    new_modules = sorted(set(sys.modules) - modules_before)
+    new_sources = sorted(set(linecache.cache) - linecache_before)
+    top = snapshot.statistics("lineno")[:10]
+    named = collections.Counter(thread.name for thread in threading.enumerate())
+    threads = ", ".join(
+        f"{name} x{count}" if count > 1 else name for name, count in sorted(named.items())
+    )
+    lines = [
+        f"serving buffered {peak / 2**20:.1f} MiB (peak {peak:,} B, still held at the end "
+        f"{current:,} B, budget {SERVE_PEAK_BUDGET:,} B)",
+        "top 10 allocations still live at the end of the window:",
+        *(
+            f"  {stat.size / 1024:9.1f} KiB x{stat.count:<6} "
+            f"{stat.traceback[0].filename}:{stat.traceback[0].lineno}"
+            for stat in top
+        ),
+        f"modules first imported inside the window ({len(new_modules)}): "
+        + ", ".join(new_modules[:200])
+        + (f" ... +{len(new_modules) - 200} more" if len(new_modules) > 200 else ""),
+        f"linecache entries: {len(linecache.cache)} "
+        f"({len(new_sources)} first loaded inside the window: " + ", ".join(new_sources[:50]) + ")",
+        f"threading.active_count(): {threading.active_count()} ({threads})",
+    ]
+    return "\n".join(lines)
+
+
+@pytest.mark.asyncio
+async def test_k_serving_a_64_mib_blob_keeps_ram_flat(
+    viewer: tuple[AsyncClient, Devices],
+) -> None:
+    """(k) I1-3: a 64 MiB peer blob is streamed; tracemalloc peak < 4 MiB.
+
+    The blob sits in B's own store (lookup step 1), which base ALSO serves for a
+    peer session — through ``AttachmentStore.get`` (bytes + base64 + decode), so
+    base's peak is several times the file (RED on base).
+
+    The measurement is independent of the process's warm state. tracemalloc counts
+    EVERY allocation in the window, and the first request a process serves through
+    this route pays one-off costs that are not the streaming path: ``linecache``
+    loading the route module's source (FastAPI reads the endpoint source on first
+    use), ~20 lazy imports of the peer-file modules, and their ABC/dataclass
+    registries. Run alone with no warm-up that was 4.7-4.9 MiB, over the budget,
+    every time, so the verdict depended on what ran earlier in the process. A
+    small warm-up serve through the SAME app and route, before tracing starts,
+    takes those costs out of the window; the budget is unchanged.
+    """
+    client, (_server_a, server_b, *_rest) = viewer
+    store = AttachmentStore(Path(server_b.root) / "attachments")
     app = client._transport.app  # type: ignore[attr-defined]  # noqa: SLF001
+
+    # Warm-up: a DIFFERENT, small blob (> one 64 KiB chunk, so the chunked
+    # generator runs more than once) through the same route, awaited to completion.
+    warm_payload = os.urandom(1024 * 1024)
+    warm = store.put_bytes(warm_payload, "video/mp4")
+    assert warm is not None
+    status, total, digest = await _serve_over_asgi(
+        app, f"/v1/desktop/sessions/{SESSION}/attachments/{warm.digest}"
+    )
+    assert (status, total) == (200, len(warm_payload)), "the warm-up serve did not complete"
+    assert digest == hashlib.sha256(warm_payload).hexdigest()
+    del warm_payload
+
+    payload = os.urandom(64 * 1024 * 1024)
+    ref = store.put_bytes(payload, "video/mp4")
+    assert ref is not None
+    assert ref.digest != warm.digest
+    expected = hashlib.sha256(payload).hexdigest()
+    del payload
+    path = f"/v1/desktop/sessions/{SESSION}/attachments/{ref.digest}"
+
+    # Taken BEFORE tracing starts so these sets are not part of the measurement; they
+    # exist only to say, on a failure, what the window itself loaded.
+    modules_before = set(sys.modules)
+    linecache_before = set(linecache.cache)
+    diagnostics = ""
     tracemalloc.start()
     try:
-        await app(scope, receive, send)
-        _current, peak = tracemalloc.get_traced_memory()
+        status, total, digest = await _serve_over_asgi(app, path)
+        current, peak = tracemalloc.get_traced_memory()
+        # Read AFTER the peak above so building the report cannot move it, and only
+        # when the budget is blown: a pass prints nothing.
+        if peak >= SERVE_PEAK_BUDGET:
+            diagnostics = _serve_peak_diagnostics(
+                peak=peak,
+                current=current,
+                snapshot=tracemalloc.take_snapshot(),
+                modules_before=modules_before,
+                linecache_before=linecache_before,
+            )
     finally:
         tracemalloc.stop()
-    total = sizes["total"]
-    assert sizes["status"] == 200
-    assert total == 64 * 1024 * 1024 and received.hexdigest() == expected
-    assert peak < 4 * 1024 * 1024, f"serving buffered {peak / 2**20:.1f} MiB"
+    assert status == 200
+    assert total == 64 * 1024 * 1024 and digest == expected
+    assert peak < SERVE_PEAK_BUDGET, diagnostics
 
 
 @pytest.mark.asyncio
