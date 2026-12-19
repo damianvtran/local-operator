@@ -763,7 +763,17 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: tests/unit/guardrails/test_delete_review_context.py removed 1 `iterdir()`
 #: check on `Path(ctx.env["LOCAL_OPERATOR_SCRATCHPAD"])` when dropping
 #: `test_second_output_cannot_restore_generic_approval` (net -1, 2 -> 1).
-_UNSEEN_WALKS = 471
+#: 471 -> 478 after #5510 (35873ec4642, 2026-12-19):
+#: tests/unit/network/test_mesh_file_put.py:78,83,176,374 and
+#: tests/unit/network/test_mesh_file_put_guards.py:243,310,311 call `iterdir()`
+#: on the receiver's `files.staging_root(...)` and the sender's
+#: `network/staging/files-out` clone directory (78, 83, 310, 311), or on the
+#: session pad's `received/` directory (176, 374, 243). Every root hangs off
+#: `Path(server.root)`, which the `devices` fixture builds under the test's own
+#: `tmp_path` (`tmp_path/a` or `tmp_path/b`; `serve_shaped_relay` asserts
+#: `server.root == root`), never scanning product code. No other PR since #5464
+#: changed the count: the remaining walk-line moves are pure shifts of counted walks.
+_UNSEEN_WALKS = 478
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:
