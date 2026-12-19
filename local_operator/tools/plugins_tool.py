@@ -39,7 +39,15 @@ class PluginsParams(BaseModel):
         description="Connect a different account, only if the owner asks for another one.",
     )
     optional_bundles: list[
-        Literal["gmail_send", "mail_send", "calendar", "drive", "onedrive", "sharepoint"]
+        Literal[
+            "gmail_send",
+            "mail_send",
+            "calendar_readonly",
+            "calendar",
+            "drive",
+            "onedrive",
+            "sharepoint",
+        ]
     ] = Field(
         default_factory=list,
         description="Connect only: opt-in bundles from op=list. Omit for default mail access.",

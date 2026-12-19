@@ -894,7 +894,11 @@ MEASURED_TOKENS: dict[str, int] = {
     # ``limit`` parameters so agents (including Aida on first-run) can search the
     # curated catalog without mutating installs; deferred off-wire so start-context
     # budget is unchanged. Measured through this test's own printed table.
-    "plugins": 365,
+    # RE-MEASURED (feat/google-calendar-readonly): 365 -> 369 (+4) is the ONLY
+    # entry that moved — adds ``calendar_readonly`` to ``PluginsParams.optional_bundles``
+    # Literal for least-privilege Google Calendar opt-in; deferred off-wire so
+    # start-context budget is unchanged. Measured through this test's own printed table.
+    "plugins": 369,
     # RE-MEASURED 2026-10-20 (evidence-attachment discoverability): ``project``
     # 1098 -> 1143 is the ONLY entry that moved — the ``attach`` description now
     # names its occasion (frame/chart/log) and the copy-and-limit contract;

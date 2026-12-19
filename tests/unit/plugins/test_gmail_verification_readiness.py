@@ -64,6 +64,8 @@ from local_operator.plugins.oauth import (
     describe_google_consent_scopes,
     expand_scopes,
     get_valid_access_token,
+    infer_bundles_from_scopes,
+    render_google_launch_disclosure_html,
 )
 from local_operator.plugins.token_seal import (
     REF_FIELD,
@@ -869,6 +871,7 @@ def test_plugins_guide_documents_narrow_scopes_disclosure_and_deletion() -> None
     )
     text = guide_path.read_text(encoding="utf-8")
     assert "gmail_read_draft" in text
+    assert "calendar_readonly" in text
     assert "gmail.readonly" in text and "gmail.compose" in text
     assert GOOGLE_WORKSPACE_PRIVACY_POLICY_URL in text
     assert GOOGLE_API_USER_DATA_POLICY_URL in text
@@ -1247,3 +1250,286 @@ async def test_tui_google_consent_card_fits_80x24_and_reviews_when_clipped_at_60
             await pilot.press("y")
             await _settle(pilot)
             assert await asyncio.wait_for(pending, 3) is True
+
+
+# ---------------------------------------------------------------------------
+# 7. Least-privilege calendar_readonly Google Workspace bundle
+# ---------------------------------------------------------------------------
+
+
+def test_calendar_readonly_bundle_expansion_inference_and_disclosures() -> None:
+    assert GOOGLE_DEFAULT_BUNDLES == ("gmail_read_draft",)
+
+    bundles, scopes = expand_scopes("google-workspace", ["gmail_read_draft", "calendar_readonly"])
+    assert bundles == ["gmail_read_draft", "calendar_readonly"]
+    assert set(scopes) == {
+        *GOOGLE_BASE_SCOPES,
+        "https://www.googleapis.com/auth/gmail.readonly",
+        "https://www.googleapis.com/auth/gmail.compose",
+        "https://www.googleapis.com/auth/calendar.readonly",
+    }
+    assert "https://www.googleapis.com/auth/calendar.events" not in scopes
+    assert "https://www.googleapis.com/auth/calendar" not in scopes
+    assert "https://www.googleapis.com/auth/gmail.send" not in scopes
+
+    # infer_bundles_from_scopes: read-only only vs read+write / full calendar without duplication.
+    assert infer_bundles_from_scopes(
+        "google-workspace",
+        ["openid", "email", "https://www.googleapis.com/auth/calendar.readonly"],
+    ) == ["calendar_readonly"]
+    assert infer_bundles_from_scopes(
+        "google-workspace",
+        [
+            "openid",
+            "email",
+            "https://www.googleapis.com/auth/gmail.readonly",
+            "https://www.googleapis.com/auth/gmail.compose",
+            "https://www.googleapis.com/auth/calendar.readonly",
+        ],
+    ) == ["gmail_read_draft", "calendar_readonly"]
+    assert infer_bundles_from_scopes(
+        "google-workspace",
+        [
+            "https://www.googleapis.com/auth/calendar.readonly",
+            "https://www.googleapis.com/auth/calendar.events",
+        ],
+    ) == ["calendar"]
+    assert infer_bundles_from_scopes(
+        "google-workspace",
+        ["https://www.googleapis.com/auth/calendar"],
+    ) == ["calendar"]
+    assert infer_bundles_from_scopes(
+        "google-workspace",
+        [
+            "https://www.googleapis.com/auth/calendar.readonly",
+            "https://www.googleapis.com/auth/calendar",
+        ],
+    ) == ["calendar"]
+
+    # In-app consent disclosure recognizes calendar_readonly cleanly without snake_case jargon.
+    disclosure = build_google_consent_disclosure(["gmail_read_draft", "calendar_readonly"])
+    assert "read Gmail & save drafts" in disclosure
+    assert "read Google Calendar events" in disclosure
+    assert "read & manage Calendar" not in disclosure
+    assert "calendar_readonly" not in disclosure
+    assert "calendar readonly" not in disclosure
+
+    # Combining calendar_readonly + calendar collapses cleanly to full Calendar wording.
+    combined_disclosure = build_google_consent_disclosure(
+        ["gmail_read_draft", "calendar_readonly", "calendar"]
+    )
+    assert "read & manage Calendar" in combined_disclosure
+    assert "read Google Calendar events" not in combined_disclosure
+    assert "calendar_readonly" not in combined_disclosure
+
+    # /launch HTML disclosure renders read-only scope only and clean service badge.
+    page = render_google_launch_disclosure_html(
+        ["gmail_read_draft", "calendar_readonly"],
+        csrf_token="tok-cal-ro",
+    ).decode("utf-8")
+    assert "Gmail &amp; Calendar" in page
+    assert "Read Google Calendar events" in page
+    assert "https://www.googleapis.com/auth/<wbr>calendar.readonly" in page
+    assert "calendar.events" not in page
+    assert "Manage Google Calendar events" not in page
+    assert "calendar_readonly" not in page
+    assert "calendar readonly" not in page
+    assert 'value="tok-cal-ro"' in page
+
+
+@pytest.mark.asyncio
+async def test_plugins_tool_and_onboarding_calendar_readonly_validation(tmp_path: Path) -> None:
+    from pydantic import ValidationError
+
+    from local_operator.plugins import onboarding
+    from local_operator.tools.plugins_tool import PluginsParams
+
+    parsed = PluginsParams.model_validate(
+        {
+            "op": "connect",
+            "plugin": "google-workspace",
+            "optional_bundles": ["calendar_readonly"],
+        }
+    )
+    assert parsed.optional_bundles == ["calendar_readonly"]
+
+    with pytest.raises(ValidationError):
+        PluginsParams.model_validate(
+            {
+                "op": "connect",
+                "plugin": "google-workspace",
+                "optional_bundles": ["calendar_write"],
+            }
+        )
+
+    listed = {
+        row["plugin"]: row
+        for row in onboarding.list_native_plugins(tmp_path, lambda _p, _e: "available")
+    }
+    gw_opts = listed["google-workspace"]["optional_bundles"]
+    assert "calendar_readonly" in gw_opts
+    assert gw_opts.index("calendar_readonly") < gw_opts.index("calendar")
+    assert "calendar_readonly" not in listed["microsoft-365"]["optional_bundles"]
+
+    # Microsoft 365 rejects Google-only calendar_readonly bundle.
+    ms_invalid = await onboarding.setup_native_plugin(
+        "microsoft-365",
+        operation="connect",
+        config_root=tmp_path,
+        inspect_mcp=lambda _p, _e: "available",
+        optional_bundles=["calendar_readonly"],
+    )
+    assert ms_invalid["state"] == "invalid_request"
+
+    # Full Google Calendar grant satisfies calendar_readonly without false missing_bundles.
+    store = AuthStore(tmp_path / "auth.db", config_dir=tmp_path)
+    try:
+        future = int(time.time() * 1000) + 3_600_000
+        upsert_plugin_account(
+            GOOGLE_WORKSPACE_AUTH_PROVIDER,
+            {
+                "account_id": "sub-full-cal",
+                "email": "fullcal@acme.com",
+                "bundles": ["gmail_read_draft", "calendar"],
+                "scopes": [
+                    "openid",
+                    "email",
+                    "https://www.googleapis.com/auth/gmail.readonly",
+                    "https://www.googleapis.com/auth/gmail.compose",
+                    "https://www.googleapis.com/auth/calendar.readonly",
+                    "https://www.googleapis.com/auth/calendar.events",
+                ],
+                "access": "synthetic-fullcal-access",
+                "refresh": "synthetic-fullcal-refresh",
+                "expires": future,
+            },
+            config_root=tmp_path,
+            auth_store=store,
+        )
+    finally:
+        store.close()
+
+    satisfied = await onboarding.setup_native_plugin(
+        "google-workspace",
+        operation="connect",
+        config_root=tmp_path,
+        inspect_mcp=lambda _p, _e: "mounted",
+        optional_bundles=["calendar_readonly"],
+    )
+    assert satisfied["state"] == "connected"
+    assert satisfied["missing_bundles"] == []
+
+    # Conversely, a read-only Calendar grant still reports full calendar as missing.
+    ro_root = tmp_path / "ro-only"
+    ro_root.mkdir()
+    ro_store = AuthStore(ro_root / "auth.db", config_dir=ro_root)
+    try:
+        upsert_plugin_account(
+            GOOGLE_WORKSPACE_AUTH_PROVIDER,
+            {
+                "account_id": "sub-ro-cal",
+                "email": "rocal@acme.com",
+                "bundles": ["gmail_read_draft", "calendar_readonly"],
+                "scopes": [
+                    "openid",
+                    "email",
+                    "https://www.googleapis.com/auth/gmail.readonly",
+                    "https://www.googleapis.com/auth/gmail.compose",
+                    "https://www.googleapis.com/auth/calendar.readonly",
+                ],
+                "access": "synthetic-rocal-access",
+                "refresh": "synthetic-rocal-refresh",
+                "expires": int(time.time() * 1000) + 3_600_000,
+            },
+            config_root=ro_root,
+            auth_store=ro_store,
+        )
+    finally:
+        ro_store.close()
+
+    missing_write = await onboarding.setup_native_plugin(
+        "google-workspace",
+        operation="connect",
+        config_root=ro_root,
+        inspect_mcp=lambda _p, _e: "mounted",
+        optional_bundles=["calendar"],
+    )
+    assert missing_write["state"] == "connected"
+    assert missing_write["missing_bundles"] == ["calendar"]
+
+
+@pytest.mark.asyncio
+async def test_agent_session_connect_google_calendar_readonly_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.classification.plugin_setup import requested_plugin_setup
+    from local_operator.plugins import oauth as plugins_oauth
+    from local_operator.tools import plugins_tool
+
+    assert requested_plugin_setup("Connect my Gmail with calendar_readonly")[
+        "google-workspace"
+    ].bundles == frozenset({"calendar_readonly"})
+    assert requested_plugin_setup("Connect my Gmail with read-only calendar")[
+        "google-workspace"
+    ].bundles == frozenset({"calendar_readonly"})
+    assert requested_plugin_setup("Connect my Outlook with read-only calendar") == {}
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv(plugins_oauth.OAUTH_BROKER_URL_ENV, _BROKER)
+    monkeypatch.delenv(GOOGLE_OAUTH_CLIENT_ID_ENV, raising=False)
+    monkeypatch.delenv(GOOGLE_OAUTH_CLIENT_SECRET_ENV, raising=False)
+    monkeypatch.setattr(plugins_tool, "_browser_on_this_host", lambda: True)
+    clear_oauth_caches()
+
+    seen_gates: list[tuple[str, str]] = []
+
+    async def approve_and_record(tool_name: str, description: str) -> bool:
+        seen_gates.append((tool_name, description))
+        return True
+
+    fake = Provider(GOOGLE)
+    fake.install(monkeypatch)
+    async with owner_session(tmp_path, approval=approve_and_record) as (
+        session,
+        script,
+        _manager,
+        _hooks,
+    ):
+        # Negative control: owner asked for read-only calendar; widening to write bundle is refused.
+        script.calls.append(
+            (
+                "plugins",
+                {"op": "connect", "plugin": GOOGLE, "optional_bundles": ["calendar"]},
+            )
+        )
+        await session.prompt("Connect my Gmail with read-only calendar", input_surface="tui")
+        assert script.details()["state"] == "not_authorized"
+        assert not fake.browser_urls
+
+        # Real path: calendar_readonly requests gmail_read_draft + calendar.readonly only.
+        script.calls.append(
+            (
+                "plugins",
+                {"op": "connect", "plugin": GOOGLE, "optional_bundles": ["calendar_readonly"]},
+            )
+        )
+        await session.prompt("Connect my Gmail with read-only calendar", input_surface="tui")
+        details = script.details()
+        assert details["state"] == "connected", script.result().text
+        assert details["missing_bundles"] == []
+        consent_card = next(
+            desc for name, desc in seen_gates if name == GOOGLE_WORKSPACE_CONSENT_GATE
+        )
+        assert "read Google Calendar events" in consent_card
+        assert "read & manage Calendar" not in consent_card
+        requested_scopes = set(fake.params["scope"].split())
+        assert requested_scopes == {
+            *GOOGLE_BASE_SCOPES,
+            "https://www.googleapis.com/auth/gmail.readonly",
+            "https://www.googleapis.com/auth/gmail.compose",
+            "https://www.googleapis.com/auth/calendar.readonly",
+        }
+        assert "https://www.googleapis.com/auth/calendar.events" not in requested_scopes
+        accounts = list_accounts(GOOGLE, config_root=tmp_path / "config")
+        assert len(accounts) == 1
+        assert accounts[0].bundles == ["gmail_read_draft", "calendar_readonly"]
