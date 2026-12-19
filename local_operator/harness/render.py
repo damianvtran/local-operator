@@ -73,6 +73,7 @@ from local_operator.harness.message_types import (
     SESSION_MODEL_SWITCH_MESSAGE_TYPE,
     SESSION_SEND_NOTICE_MESSAGE_TYPE,
     TEAM_BRIDGE_MESSAGE_TYPE,
+    TEAM_BRIDGE_TRANSFER_NOTICE_MESSAGE_TYPE,
     TODO_REMINDER_MESSAGE_TYPE,
 )
 from local_operator.harness.rows import gate_timeout_subject, gate_waited_text
@@ -467,6 +468,10 @@ def _default_convert_to_llm(messages: list[AgentMessage]) -> list[Message]:
             JOB_RESULT_MESSAGE_TYPE,
             PEER_MESSAGE_MESSAGE_TYPE,
             TEAM_BRIDGE_MESSAGE_TYPE,
+            # The host's "credential received" notice: ``details['text']`` is
+            # the session's own re-render of the validated fields, so it reaches
+            # the model like any formatted delivery (live and on replay).
+            TEAM_BRIDGE_TRANSFER_NOTICE_MESSAGE_TYPE,
             MONITOR_PROMPT_MESSAGE_TYPE,
             # A RELAY'S SETTLE NOTE (#2520) rides the same "the sender formatted
             # ``details['text']``" shape: the watcher's model must learn in one

@@ -125,6 +125,7 @@ from .wake import (
     CLAIM_TTL_S,
     RoutedSessionGone,
     _producer_fence,
+    deliver_transfer_notice,
     deliver_wake,
     engagement_hold,
     notify_screening_infra_hold,
@@ -4896,14 +4897,28 @@ async def handle_conversation_available(
         nonlocal terminal, failure_phase
         guard()
         if delivery is not None:
-            # This lane owes no session a body. Do not route, wake, cache, or
-            # reserve anything for the model, including on signed recovery.
-            queued = await inbox.confirm(
+            # This lane owes no session a body. Do not route, cache, or reserve
+            # anything for the model, including on signed recovery.
+            queued, saved_name = await inbox.confirm(
                 transfer_inbox, delivery, client, access, ref, guard, allow_guard
             )
             if metadata.owner_released:
                 await _settle_release(store, owner, config_dir, designation, message_id, "deliver")
             terminal = True
+            if queued != "deleted":
+                # The ONE thing a session is told: a host-authored notice naming
+                # the saved copy, never the teammate's text. Sent on a replayed
+                # ``duplicate`` too (a crash may have fallen between save and
+                # notice); its deterministic id dedupes a second copy. Never
+                # raises, so the lane's answer below is unchanged.
+                await deliver_transfer_notice(
+                    owner,
+                    session_id=designation,
+                    config_dir=config_dir,
+                    client=client,
+                    delivery=delivery,
+                    saved_name=saved_name,
+                )
             return {
                 "action": "delivered" if queued == "queued" else "duplicate",
                 "message_id": message_id,

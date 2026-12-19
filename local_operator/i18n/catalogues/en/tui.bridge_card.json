@@ -21,5 +21,8 @@
   "tui.bridge_card.context.dm": "Direct message",
   "tui.bridge_card.context.channel": "Channel",
   "tui.bridge_card.context.group": "Group conversation",
-  "tui.bridge_card.context.thread_reply": "Thread reply"
+  "tui.bridge_card.context.thread_reply": "Thread reply",
+  "tui.bridge_card.transfer.received": "Credential received",
+  "tui.bridge_card.transfer.saved_as": "saved as {name}",
+  "tui.bridge_card.vault.item": "Vault item"
 }

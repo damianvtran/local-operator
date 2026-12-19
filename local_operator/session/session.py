@@ -158,6 +158,7 @@ from local_operator.harness.message_types import (
     SESSION_MODEL_SWITCH_MESSAGE_TYPE,
     SESSION_SEND_NOTICE_MESSAGE_TYPE,
     TEAM_BRIDGE_MESSAGE_TYPE,
+    TEAM_BRIDGE_TRANSFER_NOTICE_MESSAGE_TYPE,
     TODO_REMINDER_MESSAGE_TYPE,
 )
 from local_operator.harness.redaction import current_tool_source, set_shape_hit_reporter
@@ -16318,7 +16319,24 @@ class Session:
                 f"unknown peer custom_type {chosen!r}; refusing to stamp an "
                 "unverifiable provenance kind"
             )
-        if chosen == TEAM_BRIDGE_MESSAGE_TYPE:
+        transfer_fields: dict[str, Any] | None = None
+        if chosen == TEAM_BRIDGE_TRANSFER_NOTICE_MESSAGE_TYPE:
+            # A HOST notice (``team_bridge/transfer_notice.py``): only this
+            # machine's connector produces it, so a mesh/remote frame claiming
+            # the kind is refused outright, and the carried text is NEVER used —
+            # the closed field set is re-validated and the text re-rendered from
+            # it. That is why the wrap carries no untrusted-sender clause: no
+            # teammate-authored text can reach it.
+            from local_operator.team_bridge import transfer_notice as _tn
+
+            if sender.get("remote_origin") or sender.get("mesh_device_id"):
+                raise ValueError("a transfer notice is host-local; refusing a remote sender")
+            transfer_fields = _tn.validated_notice(sender.pop(_tn.NOTICE_KEY, None))
+            if transfer_fields is None:
+                raise ValueError("invalid transfer notice fields; refusing to stamp")
+            text = _tn.notice_text(transfer_fields)
+            wrapped = _tn.notice_envelope(transfer_fields)
+        elif chosen == TEAM_BRIDGE_MESSAGE_TYPE:
             # A dedicated provenance envelope for bridge wakes (§13.4): the
             # peer wrap's ``from_pid``/``conversation`` are misleading for an
             # org member (there is no local pid), and the model should read the
@@ -16471,6 +16489,15 @@ class Session:
             # byte-identical to what this function built before the carriage.
             peer_fields["id"] = entry_id
         details: dict[str, Any] = {"text": wrapped, "body": text, "sender": sender}
+        if transfer_fields is not None:
+            # Display facts for the TUI/desktop/phone rows, all from the
+            # validated set: the desktop paints ``sender_label`` (a name, never an
+            # id; bounded for its row) and ``status``. A notice exists only for a
+            # saved copy (queued or a replayed duplicate), so ``saved`` is a fact.
+            details["transfer_notice"] = transfer_fields
+            details["status"] = "saved"
+            if transfer_fields["sender_label"]:
+                details["sender_label"] = transfer_fields["sender_label"][:64].rstrip()
         if chosen == TEAM_BRIDGE_MESSAGE_TYPE and display_carriage:
             from local_operator.team_bridge.authority import authority_fence
             from local_operator.team_bridge.display_receipt import (

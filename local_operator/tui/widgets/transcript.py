@@ -1579,7 +1579,9 @@ _fork_t = display_tr("relay.fork_point")
 _t = display_tr("tui.transcript", technical_params=("pid",), technical_literals=("esc",))
 #: The inbound Team Bridge card's body copy (``tui.bridge_card``). ``m`` is the
 #: literal show-more key, kept an LTR island in every locale.
-_bt = display_tr("tui.bridge_card", technical_literals=("m",))
+# ``name`` (a transfer notice's ``inbox.<hex>`` handle) is a technical token:
+# an LTR island in RTL locales, never translated.
+_bt = display_tr("tui.bridge_card", technical_params=("name",), technical_literals=("m",))
 
 # Raw constants are layout inputs. Projection happens after each marker line is
 # wrapped, so a narrow frame can never cut through an isolate.
@@ -3871,9 +3873,14 @@ class TeamBridgeBlock(PeerMessageBlock):
         fold_width: int = 0,
         body_loader: Any = None,
         conversation: dict[str, Any] | None = None,
+        vault_items: Sequence[Any] = (),
     ) -> None:
         # Set BEFORE the base constructor: it builds the first frame, and that
         # build reads these.
+        #: Vault item pills the host-authored card names
+        #: (``bridge_card_body.card_vault_items``): ids only, painted as one
+        #: compact line each in the open card. Never a value or a grant.
+        self._vault_items = tuple(vault_items)
         #: Zero-arg coroutine factory answering the resolver's ``{v, items,
         #: more}`` (``tui.bridge_card_body``). ``None`` = no local journal to
         #: key on, so the card keeps today's copy exactly.
@@ -4281,7 +4288,17 @@ class TeamBridgeBlock(PeerMessageBlock):
         line_width = max(width - 2 - inset, self.MIN_BODY)
         resolved = self._resolved_rows(line_width) if self._expanded else None
         if resolved is None:
-            return super()._build_content(width)
+            row = super()._build_content(width)
+            if self._expanded and self._vault_items:
+                # No resolver (no local journal): the pills still belong on the
+                # open card, after the receipt line; nothing changes without them.
+                indent = self._detail_inset(width)[1]
+                accent = Style(color=theme_mod.semantic_color("accent"))
+                for pill in self._vault_items:
+                    for line in self._vault_pill_lines(pill, line_width):
+                        row.append("\n" + indent)
+                        row.append(line, style=accent)
+            return row
         original = self._text
         # Build the base card with NO body so its identity header and chrome
         # accounting stay exactly the base's, then append our region.
@@ -4306,6 +4323,12 @@ class TeamBridgeBlock(PeerMessageBlock):
             row.append("\n" + indent, style=dim)
             row.append(context, style=Style(color=theme_mod.semantic_color("muted")))
             self._chrome_rows += 1
+        accent = Style(color=theme_mod.semantic_color("accent"))
+        for pill in self._vault_items:
+            for line in self._vault_pill_lines(pill, line_width):
+                row.append("\n" + indent, style=dim)
+                row.append(line, style=accent)
+                self._chrome_rows += 1
         shown = resolved
         total = len(resolved)
         clamped = total > self.BODY_CLAMP_ROWS
@@ -4337,6 +4360,24 @@ class TeamBridgeBlock(PeerMessageBlock):
             row.append(label, style=Style(color=theme_mod.semantic_color("accent")))
             self._show_more_row = len(row.plain.splitlines()) - 1
         return row
+
+    @staticmethod
+    def _vault_pill_lines(pill: Any, width: int) -> list[str]:
+        """``Vault item · vit_…`` plus the console link when it fits.
+
+        The link is the human click target (the console shows metadata first and
+        the value only on a separate deliberate click). The wire carries no item
+        name, so a short item id is the identity. The full link (~110 cells)
+        rides the pill line when there is room, else its own line when THAT
+        fits, else it is omitted: a cut-off URL would not open.
+        """
+        from local_operator.tui.widgets.tool_card import truncate_cells
+
+        label = f"{_bt(tui_bridge_card.vault_item())} · {pill.item_id[:12]}…"
+        url = pill.console_url()
+        if cell_len(f"{label} · {url}") <= width:
+            return [f"{label} · {url}"]
+        return [truncate_cells(label, width), *([url] if cell_len(url) <= width else [])]
 
     def _context_line(self) -> str:
         """``<conversation>[ · thread reply][ · time]`` for an open card, or "".
@@ -4399,6 +4440,60 @@ class TeamBridgeBlock(PeerMessageBlock):
             return super()._sender_name()
         organization = _sanitize_sender_field(self._sender.get("organization"))
         return (f"{name} ({organization})" if organization else name), False
+
+
+class TransferNoticeBlock(PeerMessageBlock):
+    """The host's "credential received" notice, as one compact receipt row.
+
+    Collapsed: ``Credential received · <sender> · saved as inbox.<hex8>…`` — what
+    arrived, from whom, and the handle the agent uses, never a value. Open: the
+    whole host-authored notice (the use and confirm steps the agent was given).
+    Every fact comes from the row's VALIDATED field set
+    (``team_bridge.transfer_notice.validated_notice``), the same set the session
+    re-rendered the model text from; an invalid set shows the stored body only.
+    """
+
+    # EXPANDED_CLASS stays the base's ``peer-expanded``: the stylesheet's
+    # ``PeerMessageBlock.peer-expanded`` rule is what makes an open card
+    # content-sized (a new class name pinned the open card at one row).
+    tool_name = "vault"
+
+    def __init__(self, details: Any, *, fold_width: int = 0) -> None:
+        from local_operator.team_bridge import transfer_notice
+
+        details = details if isinstance(details, dict) else {}
+        self._notice = transfer_notice.validated_notice(details.get("transfer_notice"))
+        body = (
+            transfer_notice.notice_text(self._notice)
+            if self._notice is not None
+            else str(details.get("body") or "")
+        )
+        super().__init__(body, {}, fold_width=fold_width)
+        self.remove_class("peer-message-block")
+        self.add_class("transfer-notice-block")
+
+    def _summary(self) -> tuple[str, str]:
+        from local_operator.team_bridge import transfer_notice
+
+        self._summary_literals = ()
+        self._summary_source_locale = None
+        identity = _bt(tui_bridge_card.transfer_received())
+        if self._notice is None:
+            return identity, self._snippet
+        sender = _sanitize_sender_field(transfer_notice.sender_display(self._notice))
+        saved = _bt(
+            tui_bridge_card.transfer_saved_as(
+                name=transfer_notice.short_saved_name(self._notice["saved_name"])
+            )
+        )
+        return identity, " · ".join(part for part in (sender, saved) if part)
+
+    def _sender_name(self) -> tuple[str, bool]:
+        from local_operator.team_bridge import transfer_notice
+
+        if self._notice is None:
+            return "", False
+        return _sanitize_sender_field(transfer_notice.sender_display(self._notice)), False
 
 
 class HubMessageBlock(PeerMessageBlock):

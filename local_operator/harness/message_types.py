@@ -354,6 +354,20 @@ PEER_MESSAGE_MESSAGE_TYPE = "peer_message"
 #: deliberate list (``PEER_FAMILY_INPUT_TYPES``, below).
 TEAM_BRIDGE_MESSAGE_TYPE = "team_bridge_message"
 
+#: ``CustomMessage.custom_type`` of the HOST-AUTHORED notice a receiving
+#: machine's connector sends its designated chief-of-staff session after a
+#: teammate's credential transfer was verified and saved blind as
+#: ``inbox.<hex>`` (``team_bridge/transfer_notice.py``). A DEDICATED type, not a
+#: ``team_bridge_message``: no teammate text rides it, so it is wrapped WITHOUT
+#: the untrusted-sender clause, and the receiving session RE-RENDERS the text
+#: from a closed, validated field set rather than trusting the carried text, so
+#: a forged frame can at most name a different ``inbox.<hex>``. Refused from a
+#: mesh/remote sender. Deliberately NOT in ``PEER_FAMILY_INPUT_TYPES`` (a run it
+#: starts notifies the operator by the loud default: a credential landed in
+#: their store) and NOT a profile-benign input (``input_classifiers``), so a
+#: run it wakes cannot perform owner-only operations.
+TEAM_BRIDGE_TRANSFER_NOTICE_MESSAGE_TYPE = "team_bridge_transfer_notice"
+
 #: ``CustomMessage.custom_type`` of a hub message in either direction. The
 #: shared renderer renders it as a user message carrying ``details["text"]``
 #: (see ``_default_convert_to_llm``); persisted like any other message entry, so
@@ -390,7 +404,13 @@ PEER_FAMILY_INPUT_TYPES = frozenset(
 #: than a refused send. Distinct from ``PEER_FAMILY_INPUT_TYPES``: this set
 #: governs what may be STAMPED on delivery; that set governs what reaches the
 #: model as input.
-PEER_DELIVERABLE_CUSTOM_TYPES = frozenset({PEER_MESSAGE_MESSAGE_TYPE, TEAM_BRIDGE_MESSAGE_TYPE})
+PEER_DELIVERABLE_CUSTOM_TYPES = frozenset(
+    {
+        PEER_MESSAGE_MESSAGE_TYPE,
+        TEAM_BRIDGE_MESSAGE_TYPE,
+        TEAM_BRIDGE_TRANSFER_NOTICE_MESSAGE_TYPE,
+    }
+)
 
 #: The CLOSED key set of the internal ``bridge_meta`` locator (H5 F3; S-3/S-7
 #: binding): a bounded hint carried beside a bridge WAKE so the RECEIVER can
@@ -902,6 +922,7 @@ MODEL_VISIBLE_INJECTED_TYPES = frozenset(
         HUB_MESSAGE_TYPE,
         PEER_MESSAGE_MESSAGE_TYPE,
         TEAM_BRIDGE_MESSAGE_TYPE,
+        TEAM_BRIDGE_TRANSFER_NOTICE_MESSAGE_TYPE,
         ASK_RELAY_MESSAGE_TYPE,
         ASK_RESPONSE_MESSAGE_TYPE,
         ASK_TIMEOUT_MESSAGE_TYPE,

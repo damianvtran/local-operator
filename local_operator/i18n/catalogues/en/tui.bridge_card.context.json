@@ -113,5 +113,20 @@
     "note": "Same line as tui.bridge_card.context.dm: the message is a reply inside a thread, not a top-level post (e.g. '#general · Thread reply · 14:56'). Short label, sentence case.",
     "role": "card context: thread marker",
     "tone": "plain, terse"
+  },
+  "tui.bridge_card.transfer.received": {
+    "note": "Collapsed terminal transcript row: a teammate's agent sent this user's agent a credential (password, API key, token) over Team Bridge, and this machine verified it and stored it in the local encrypted secret store. The value is never shown. Followed by the sender's name.",
+    "role": "card summary label",
+    "tone": "plain, factual"
+  },
+  "tui.bridge_card.transfer.saved_as": {
+    "note": "Follows the 'Credential received' label: the stored name the credential was saved under in the local secret store. {name} is a technical identifier such as inbox.1a2b3c4d… and must stay verbatim.",
+    "role": "card summary detail",
+    "tone": "plain, terse"
+  },
+  "tui.bridge_card.vault.item": {
+    "note": "Label on one line of an opened Team Bridge message card: the message references an item in a Radient Vault (a shared credential store). Followed by a link to open it in the Radient console. No secret is shown.",
+    "role": "pill label",
+    "tone": "plain, terse"
   }
 }

@@ -59,19 +59,26 @@ class TransferDelivery:
         return hashlib.sha256(json.dumps(route, separators=(",", ":")).encode()).hexdigest()
 
 
+#: The lane outcome plus the saved ``inbox.<hex>`` name (see ``confirm``).
+TransferOutcome = tuple[Literal["queued", "duplicate", "deleted"], str]
+_SAVED_NAME = re.compile(r"inbox\.[0-9a-f]{64}")
+
+
 class VerifiedTransferInbox(Protocol):
     """Host assembly only. No setting or tool enables this here.
 
     Enqueue must atomically deduplicate exact deliveries across restarts, refuse
-    conflicting tuples and recheck local authority. No routing to a session;
-    this is an untrusted hint for independent host verification only.
+    conflicting tuples and recheck local authority. The delivery itself is an
+    untrusted hint for independent host verification only: no body or teammate
+    text is routed to a session. Only AFTER a verified save does the connector
+    send the designated session a host-authored notice naming the stored copy.
     """
 
     def verified_for(self, owner: OwnerSnapshot) -> bool: ...
 
     def enqueue(
         self, delivery: TransferDelivery
-    ) -> Literal["queued", "duplicate"] | Awaitable[Literal["queued", "duplicate"]]: ...
+    ) -> TransferOutcome | Awaitable[TransferOutcome]: ...
 
 
 async def confirm(
@@ -82,7 +89,14 @@ async def confirm(
     ref: ConversationFeedRef,
     guard: Callable[[], None],
     allow_guard: Callable[[], None],
-) -> Literal["queued", "duplicate"]:
+) -> TransferOutcome:
+    """Verify the admitted delivery, enqueue it, and return ``(state, saved_name)``.
+
+    ``state`` is ``queued`` (saved now), ``duplicate`` (saved before) or
+    ``deleted`` (saved before and since removed locally). The name is checked
+    against the store's ``inbox.<hex>`` shape so a receiver bug can never hand
+    the notice an arbitrary string.
+    """
     current, admitted = await read_delivery(
         client, delivery.owner, access, ref, delivery.sender_account_id, delivery.transfer, guard
     )
@@ -92,9 +106,15 @@ async def confirm(
     queued = receiver.enqueue(delivery)
     if isinstance(queued, Awaitable):
         queued = await queued
-    if queued not in ("queued", "duplicate"):
+    if (
+        not isinstance(queued, tuple)
+        or len(queued) != 2
+        or queued[0] not in ("queued", "duplicate", "deleted")
+        or not isinstance(queued[1], str)
+        or _SAVED_NAME.fullmatch(queued[1]) is None
+    ):
         raise StoreRefused("transfer_unavailable", "inbox did not confirm enqueue")
-    return queued
+    return queued[0], queued[1]
 
 
 def _ref(raw: Any) -> TransferRef | None:

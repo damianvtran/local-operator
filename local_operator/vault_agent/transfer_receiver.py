@@ -27,6 +27,11 @@ from . import crypto, inbox, wire
 from .transfer_client import Device, TransferClient
 from .transfer_wire import Delivery, Party, Route, Verifier, digest, require
 
+#: ``enqueue``'s answer: the lane outcome plus the stored ``inbox.<hex>`` name.
+#: ``deleted`` means the copy was saved once and the operator has since removed
+#: it, so the host must not announce (or invite use of) a name that is gone.
+Outcome = tuple[Literal["queued", "duplicate", "deleted"], str]
+
 
 @dataclass(frozen=True, repr=False)
 class TransferHost:
@@ -88,7 +93,7 @@ class Receiver:
             and self.host.registration._inbox_snapshot(self.base) is not None
         )
 
-    async def enqueue(self, delivery: TransferDelivery) -> Literal["queued", "duplicate"]:
+    async def enqueue(self, delivery: TransferDelivery) -> Outcome:
         try:
             require(self.verified_for(delivery.owner))
             return await self._consume(delivery)
@@ -97,7 +102,7 @@ class Receiver:
             # store or device diagnostic, even on an ambiguous HTTP outcome.
             raise StoreRefused("transfer_unavailable", "receiver unavailable") from None
 
-    async def _consume(self, hint: TransferDelivery) -> Literal["queued", "duplicate"]:
+    async def _consume(self, hint: TransferDelivery) -> Outcome:
         actor, verifier = self.actor, self.verifier
         registration = self.host.registration
         relay = TransferClient(self.client, self.host.device, self.allow_guard)
@@ -176,7 +181,14 @@ class Receiver:
             # The durable journal, not a second claim, recovers an interrupted
             # saved publication (including after deletion of the local copy).
             expected = entry
-            result: Literal["queued", "duplicate"] = "duplicate"
+            result: Literal["queued", "duplicate", "deleted"] = "duplicate"
+            # The receipt pins the name; whether the copy still exists is the
+            # journal's recovery answer (by record identity, never by name).
+            if (
+                await asyncio.to_thread(inbox.recover, self.base, registration, expected)
+                is ReceiptState.DELETED
+            ):
+                result = "deleted"
         else:
             delivery = replace(delivery, admit=entry.admit)
             key = crypto.p256_private_key_from_bytes(entry.key)
@@ -227,7 +239,11 @@ class Receiver:
                 guard=relay.check,
             )
             require(state in (ReceiptState.SAVED, ReceiptState.ALREADY_SAVED, ReceiptState.DELETED))
-            result = "queued" if state is ReceiptState.SAVED else "duplicate"
+            result = (
+                "queued"
+                if state is ReceiptState.SAVED
+                else "deleted" if state is ReceiptState.DELETED else "duplicate"
+            )
 
         async def publish(proof: bytes) -> _Saved:
             def before_saved() -> None:
@@ -253,4 +269,6 @@ class Receiver:
             self.base, registration, expected, publish=publish, guard=relay.check
         )
         require(published is ReceiptState.PUBLISHED)
-        return result
+        # The exact name ``journal._save`` stored (and ``_recover`` pins): a
+        # digest of verified identities only, never sender-controlled copy.
+        return result, expected._name()

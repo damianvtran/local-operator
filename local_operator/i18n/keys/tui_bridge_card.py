@@ -99,3 +99,15 @@ def header_offline() -> Msg:
 
 def header_open_to_load() -> Msg:
     return Msg("tui.bridge_card.header.open_to_load", {})
+
+
+def transfer_received() -> Msg:
+    return Msg("tui.bridge_card.transfer.received", {})
+
+
+def transfer_saved_as(*, name: str) -> Msg:
+    return Msg("tui.bridge_card.transfer.saved_as", {"name": name})
+
+
+def vault_item() -> Msg:
+    return Msg("tui.bridge_card.vault.item", {})

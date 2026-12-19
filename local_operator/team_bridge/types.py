@@ -92,8 +92,10 @@ __all__ = [
     "VAULT_ID_PATTERN",
     "VAULT_ITEM_ID_PATTERN",
     "VAULT_ITEMS_MAX_PER_MESSAGE",
+    "VAULT_CONSOLE_ORIGIN",
     "VaultItemPill",
     "validate_vault_items",
+    "vault_items_from_card",
     "parse_vault_item_pills",
     "format_vault_item_hints",
     "CROSSING_REQUEST_ID_PATTERN",
@@ -183,6 +185,48 @@ class VaultItemPill:
             "Vault reference only. If independently authorized and the tool offers it: "
             f'secret(op="vault_resolve", vault_id="{self.vault_id}", item_id="{self.item_id}")'
         )
+
+    def console_url(self) -> str:
+        """The human click target: the Radient console's item page.
+
+        Metadata first there; the value only on a separate deliberate click,
+        behind the console's own sign-in and access checks. Ids only, so the
+        link carries no secret.
+        """
+        return f"{VAULT_CONSOLE_ORIGIN}/dashboard/vaults/{self.vault_id}/items/{self.item_id}"
+
+
+#: The console that serves :meth:`VaultItemPill.console_url`.
+VAULT_CONSOLE_ORIGIN = "https://console.radienthq.com"
+#: One :meth:`VaultItemPill.agent_hint` line, anchored. The card text is
+#: host-authored by ``build_conversation_card`` and every free-text label on it
+#: is folded to one line behind its own key prefix, so only the hint itself can
+#: produce a full line in this grammar (the ``_THREAD_ROOT_LINE`` precedent).
+_VAULT_HINT_LINE = re.compile(
+    r"^Vault reference only\. If independently authorized and the tool offers it: "
+    r'secret\(op="vault_resolve", vault_id="(vlt_[0-9a-f]{24})", item_id="(vit_[0-9a-f]{24})"\)$',
+    re.MULTILINE,
+)
+
+
+def vault_items_from_card(card_text: Any) -> tuple[VaultItemPill, ...]:
+    """The vault pills a host-authored conversation card names, for display.
+
+    Display only (a pill is an id pair, never a grant): surfaces that hold the
+    card row but not its connector metadata render the same pills the agent
+    was told about. Deduplicated and bounded like :func:`parse_vault_item_pills`.
+    """
+
+    if not isinstance(card_text, str) or "vault_resolve" not in card_text:
+        return ()
+    pills: list[VaultItemPill] = []
+    for vault_id, item_id in _VAULT_HINT_LINE.findall(card_text):
+        pill = VaultItemPill(vault_id=vault_id, item_id=item_id)
+        if pill not in pills:
+            pills.append(pill)
+        if len(pills) >= VAULT_ITEMS_MAX_PER_MESSAGE:
+            break
+    return tuple(pills)
 
 
 def validate_vault_items(items: Any) -> list[dict[str, str]]:
