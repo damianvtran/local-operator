@@ -1032,6 +1032,7 @@ class ComputerHostClient:
         after_seq: int | None = None,
         window_ms: int | None = None,
         wait_ms: int | None = None,
+        include_ocr: bool | None = None,
         turn_id: str | None = None,
         worker_id: str | None = None,
         lease_id: str | None = None,
@@ -1069,6 +1070,8 @@ class ComputerHostClient:
             params["window_ms"] = int(window_ms)
         if wait_ms is not None:
             params["wait_ms"] = int(wait_ms)
+        if include_ocr is not None:
+            params["include_ocr"] = bool(include_ocr)
         raw = await self.call(
             "/observe",
             params,

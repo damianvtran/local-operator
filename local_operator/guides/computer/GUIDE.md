@@ -60,7 +60,9 @@ coordinating a background `ComputerUseWorker`.
 ## Choose the lease and cursor separately
 
 - **Background, one window:** use `op="apps", operation="list"` to find the
-  exact `app_id` and `window_id`. Observe that window with `mode="ax"` first.
+  exact `app_id` and `window_id` (the listing shows `pid`, `window_id`,
+  `[focused]`, `[main]`, `[off-space]`, `[minimized]`, `(x,y WxH)` bounds, and
+  `"title"`). Observe that window with `mode="ax"` first.
   Before acting, call `op="lease_acquire", lease_mode="background"` with both
   IDs. Requires `background_ax` on a supporting Mac or Windows helper. Only
   `ax_action` **press** and **set_value**, `wait` and `wait_until` are allowed.
@@ -68,16 +70,20 @@ coordinating a background `ComputerUseWorker`.
   helper won't activate the window; the app itself may open UI in response.
   If unsupported (including Linux or older helpers), stop and report it. Never
   retry as input or simulate the action another way.
-- **Foreground, one app:** when the task requires focus or physical-style input,
-  acquire `lease_mode="input"` (direct default). Leave `cursor_scope="app"`.
-  On supporting hosts the cursor stays within the exposed part of the target
-  window, even when unfocused. It hides if the window is covered or uncertain.
-- **Deliberately crossing apps:** set `cursor_scope="desktop"` on the first
-  observation or focus/launch and on each input lease or worker. This makes
-  feedback visible above windows, not the app itself. It's presentation only:
-  `app_ids` never selects it, and background leases always stay app-only.
-  Follow-up calls inherit scope. Release with `op="lease_release"` before
-  switching apps or windows; acquire and verify a separate lease for each.
+- **Foreground, one app:** direct sessions auto-acquire an `input` lease when
+  you call `apps(focus|launch)`, `act`, or `batch` on an allowed target, or you
+  can call `op="lease_acquire", lease_mode="input"` explicitly. Leave
+  `cursor_scope="app"`. On supporting hosts the cursor stays within the exposed
+  part of the target window, even when unfocused. It hides if the window is
+  covered or uncertain.
+- **Deliberately crossing apps (`cursor_scope="desktop"`):** set
+  `cursor_scope="desktop"` on the first foreground step (or lease/worker). In a
+  direct foreground `input` session, calling `apps(focus|launch)`, `act`, or
+  `batch` on another allowed app or window seamlessly releases the previous
+  lease and acquires a new `input` lease for the new target while preserving
+  `cursor_scope="desktop"` (never bypasses hard deny-list, user block list,
+  `app_ids` narrowing, `user_interrupted`, `background`, `stream`, or worker
+  scope). Workers and manual lease flows still release and reacquire explicitly.
   Release promptly when done or blocked.
 
 ## macOS: when control is denied
@@ -116,26 +122,58 @@ Agents must never run `tccutil reset`, trigger prompts or operate consent UI.
    at the first failure with a truthful partial receipt.
 3. **Event-driven waits (`wait_until`):** Prefer `wait_until`
    (`ax_change`, `window_title`, `element_present`) over blind `wait` sleeps.
-4. **Tier 1 — Single-shot window screenshot (`mode="window_screenshot"`) & System 1 grounding (`op="ground"`):**
-   Use ONLY when AX nodes are missing/canvas-only or to verify final visual
-   state. Call `op="ground"` with `target_description` to resolve calibrated
-   `ClickAction` coordinates in a single pass via Jev 1.14 (with fast-vision
-   fallback and strict `min_confidence` gating). Never starts a persistent
-   screen recording stream. Screenshots return as bounded inline images
-   (`ImageContent`), never raw base64 text.
+4. **Tier 1 — On-device Vision OCR (`mode="ocr"` / `include_ocr=True`), single-shot window screenshot (`mode="window_screenshot"`), & visual grounding (`op="ground"`):**
+   - Use `mode="ocr"` when you need visible text and clickable bounding boxes
+     with zero base64 screenshot payload (returns `frame_id` + `ocr_blocks` ready
+     for `ClickAction`), or pass `include_ocr=True` with `mode="window_screenshot"`
+     or `mode="screenshot"` to get both pixels and OCR boxes in one capture.
+   - Call `op="ground"` with `target_description` to locate a target: on hosts
+     advertising `vision_ocr`, `op="ground"` runs deterministic on-device Apple
+     Vision OCR matching FIRST (`$0.00`, `<400 ms`) and seamlessly falls back to
+     System 1 Jev / fast-vision on the already-captured frame for unlabeled icons
+     or visual targets, returning a ready-to-run `click_action` dict in both
+     `details["click_action"]` and the text summary.
+   - Never starts a persistent screen recording stream. Screenshots return as
+     bounded inline images (`ImageContent`), never raw base64 text. Secure Input
+     fails closed for both screenshots and OCR text.
 5. **Tier 2 — Opt-in bounded stream (`lease_mode="stream"`):** Explicit TTL
    (default 60 s, max 300 s), auto-released on turn end, cancel, pause, or
    human input.
 
-## Coordinates & canonical keys
+## Action schemas, coordinates, keys & error recovery
 
-- Every action carries `observation_id`; pointer actions (`click`,
-  `double_click`, `drag`, `scroll`) also carry `frame_id` with coordinates in
-  `0..model_visible.width-1` and `0..model_visible.height-1`.
-- Canonical key names: `meta`, `ctrl`, `alt`, `shift`, `enter`, `esc`, `tab`,
+Compact 1-line action schemas for `op="act"` (`action={...}`) and `op="batch"` (`actions=[...]`):
+
+- `ax_action`: `{"kind":"ax_action","observation_id":"...","ref":"e1","ax_op":"press"|"set_value"|"focus"|"show_menu"|"raise","value":"..."}`
+- `click`: `{"kind":"click","observation_id":"...","frame_id":"...","x":400,"y":150,"button":"left"}`
+- `double_click`: `{"kind":"double_click","observation_id":"...","frame_id":"...","x":400,"y":150}`
+- `type`: `{"kind":"type","observation_id":"...","text":"Hello"}`
+- `key`: `{"kind":"key","observation_id":"...","keys":["meta","k"]}` (shorthands `"key":"enter"` / `"keys":"meta+k"`, `"return"`→`"enter"`, `"escape"`→`"esc"` are normalized; never send `cmd`/`command`)
+- `scroll`: `{"kind":"scroll","observation_id":"...","frame_id":"...","x":400,"y":250,"delta_x":0,"delta_y":-3}`
+- `drag`: `{"kind":"drag","observation_id":"...","frame_id":"...","start_x":100,"start_y":100,"end_x":300,"end_y":220}`
+- `wait`: `{"kind":"wait","observation_id":"...","duration_ms":250}`
+- `wait_until`: `{"kind":"wait_until","observation_id":"...","until":"ax_change"|"window_title"|"element_present"|"visual_change"|"motion_stop","match":"...","timeout_ms":5000}`
+
+- **Coordinates & auto-fill:** Every action carries `observation_id` (auto-filled
+  from the latest cached observation for the target app on `type`/`key`/`wait`/
+  `wait_until`, or from a matching `frame_id` on pointer actions); pointer
+  actions (`click`, `double_click`, `drag`, `scroll`) carry `frame_id`
+  (auto-filled when `observation_id` resolves unambiguously to one frame) with
+  integer coordinates in `0..model_visible.width-1` and `0..model_visible.height-1`
+  (finite floats are rounded to `int`).
+- **Canonical key names:** `meta`, `ctrl`, `alt`, `shift`, `enter`, `esc`, `tab`,
   `space`, `backspace`, `delete`, `up`/`down`/`left`/`right`, `f1`–`f24`, and
   single printable ASCII. Never send `cmd` or `command` — use `meta` on macOS
   and `ctrl` on Windows/Linux.
+- **Recovering from `window_off_space` and `stale_observation`:**
+  - `window_off_space`: the target window is on another macOS Space or off-screen
+    (shown as `[off-space]` in `apps(list)`). Call
+    `computer(op="apps", operation="focus", app_id=...)` to bring it into view,
+    or use `record_start(scope="display")` for display-wide capture.
+  - `stale_observation`: inspect the structured diagnostics (`reason`,
+    `target_pid`, `frontmost_pid`, `occluder_owner`, `occluder_window_id`).
+    Focus the target app if unfocused or occluded, then call `op="observe"` to
+    obtain a fresh `observation_id` / `frame_id`.
 
 ## Screen recording (`record_start`, `record_stop`, `record_status`)
 
@@ -178,6 +216,18 @@ automation.
   `text_len`, `key` — never raw typed text or secrets). Use this timeline with
   `capture_bounds` and `backing_scale` in post-production to drive smooth zoom,
   pan, and callout cuts for product demos.
+- **Cold-start multi-app continuous screen recording recipe:**
+  1. `computer(op="record_start", scope="display", record_events=True)` (optionally
+     pass `path="demo.mp4"`, `fps=30`, `show_cursor=True`).
+  2. Drive App A: `computer(op="apps", operation="focus", app_id="com.example.AppA", cursor_scope="desktop")`
+     → `observe(app_id="com.example.AppA", mode="ax")` (or `mode="ocr"` / `op="ground"`)
+     → `act` / `batch`.
+  3. Switch seamlessly to App B: `computer(op="apps", operation="focus", app_id="com.example.AppB", cursor_scope="desktop")`
+     (automatically releases App A's lease and acquires App B's `input` lease
+     while keeping `cursor_scope="desktop"` and continuous display recording)
+     → `observe` → `act` / `batch`.
+  4. Finish cleanly: `computer(op="lease_release")` and `computer(op="record_stop")`
+     to finalize the `+faststart` MP4 and `.events.jsonl` sidecar.
 
 ## Steerable background workers (`worker_*`)
 

@@ -52,6 +52,7 @@ KNOWN_CAPABILITIES: frozenset[str] = frozenset(
         "stream_frames",
         "visual_wait",
         "jpeg_observe",
+        "vision_ocr",
     }
 )
 
