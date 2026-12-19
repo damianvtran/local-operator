@@ -993,3 +993,137 @@ def test_a_turn_aggregate_leaves_at_ms_to_its_components() -> None:
         1_700_000_000_000,
         1_700_000_060_000,
     ]
+
+
+@pytest.mark.parametrize("with_sibling", [False, True])
+def test_restore_live_projection_keeps_provider_login_out_of_tui_and_preserves_wire_seed(
+    with_sibling: bool,
+) -> None:
+    """Local TUI reconnect strips provider-login placements; wire viewers stay negotiated."""
+    import json
+
+    from local_operator.session.frontend_state import (
+        FrontendSessionState,
+        FrontendStateStore,
+        sync_wire_payload,
+    )
+
+    guidance = "Open Settings \u2192 Integrations to log in."
+    provider_fence = (
+        '```lop-ui\n{"type":"provider-login","target":{"kind":"mcp_plugin","id":"notion"}}\n```'
+    )
+    bar_fence = '```lop-ui\n{"type":"bar","title":"Checks","data":[["A",1]]}\n```'
+    source = (
+        f"Notion needs sign-in.\n\n{provider_fence}\nAfter.\n\n{bar_fence}\nDone.\n"
+        if with_sibling
+        else f"Notion needs sign-in.\n\n{provider_fence}\nDone.\n"
+    )
+
+    store = FrontendStateStore(
+        FrontendSessionState(session_id="s-prov", epoch="e-prov", streaming=True, generation=2)
+    )
+    message = Message.assistant()
+    message._inline_ui_source_version = 1
+    store._fold_live_event(MessageStartEvent(message=message))
+    store._fold_live_event(MessageUpdateEvent(message=message, delta=source))
+
+    # Local state._live_inline_ui stays base-only (no provider-login, no null tombstone).
+    state = store.state
+    if with_sibling:
+        assert state._live_inline_ui is not None
+        local_widgets = state._live_inline_ui["messages"][message.id]["widgets"]
+        assert [widget["payload"]["type"] for widget in local_widgets] == ["bar"]
+    else:
+        assert state._live_inline_ui is None
+
+    # Local TUI reconnect renders fallback guidance exactly once and stores no provider-login card.
+    controller, _session, app = _controller()
+    controller.restore_live_projection(state, set(), set())
+    overlay_msg_id, overlay = controller._assistant_inline_ui
+    assert overlay_msg_id == message.id
+    assert "provider-login" not in json.dumps(overlay)
+    if with_sibling:
+        assert isinstance(overlay, dict)
+        assert [
+            widget["payload"]["type"] for widget in overlay["messages"][message.id]["widgets"]
+        ] == ["bar"]
+    else:
+        assert overlay is None
+
+    deltas = [m for m in app.posted if isinstance(m, AssistantDelta)]
+    assert deltas
+    rendered = deltas[-1].text
+    assert rendered.count(guidance) == 1
+    if with_sibling:
+        assert "Checks" in rendered
+
+    # Wire sync_wire_payload keeps per-viewer capability separation without null tombstones.
+    sync = store.subscribe(lambda _: None).sync
+
+    capable_payload = sync_wire_payload(sync, inline_ui_capable=True, inline_ui_provider_login=True)
+    capable_update = capable_payload["snapshot"]["live_events"][-1]
+    capable_widgets = capable_update["inline_ui"]["messages"][message.id]["widgets"]
+    expected_capable = ["provider-login", "bar"] if with_sibling else ["provider-login"]
+    assert [widget["payload"]["type"] for widget in capable_widgets] == expected_capable
+
+    base_payload = sync_wire_payload(sync, inline_ui_capable=True, inline_ui_provider_login=False)
+    base_update = base_payload["snapshot"]["live_events"][-1]
+    assert "provider-login" not in json.dumps(base_update)
+    if with_sibling:
+        base_messages = base_update["inline_ui"]["messages"]
+        assert all(row is not None for row in base_messages.values())
+        assert [widget["payload"]["type"] for widget in base_messages[message.id]["widgets"]] == [
+            "bar"
+        ]
+    else:
+        assert "inline_ui" not in base_update
+
+    legacy_payload = sync_wire_payload(sync, inline_ui_capable=False)
+    assert "inline_ui" not in legacy_payload["snapshot"]["live_events"][-1]
+
+
+def test_restore_live_projection_filters_synthetic_provider_login_overlays() -> None:
+    """Defense in depth: even a synthetic state injecting provider-login cannot leak into TUI."""
+    import json
+
+    guidance = "Open Settings \u2192 Integrations to log in."
+    prose = f"Before.\n\n{guidance}\n"
+    provider_placement = {
+        "offset": len("Before.\n\n"),
+        "payload": {"type": "provider-login", "target": {"kind": "mcp_plugin", "id": "notion"}},
+    }
+    message = Message.assistant(prose)
+    message.id = "m-synth"
+    live_event = MessageUpdateEvent(message=message, delta=prose).model_dump(mode="json")
+    provider_envelope = {
+        "version": 1,
+        "messages": {
+            message.id: {"version": 1, "text": prose, "widgets": [provider_placement]},
+        },
+    }
+
+    # Case 1: injected via private _live_inline_ui on a synthetic state.
+    class _PrivateOverlayState:
+        streaming = True
+        generation = 4
+        live_events = [live_event]
+        _live_inline_ui = provider_envelope
+
+    controller, _session, app = _controller()
+    controller.restore_live_projection(_PrivateOverlayState(), set(), set())
+    assert controller._assistant_inline_ui == (message.id, None)
+    deltas = [m for m in app.posted if isinstance(m, AssistantDelta)]
+    assert deltas and deltas[-1].text.count(guidance) == 1
+
+    # Case 2: injected directly inside live_events[0]["inline_ui"] with no _live_inline_ui.
+    class _InlineEventState:
+        streaming = True
+        generation = 5
+        live_events = [{**live_event, "inline_ui": provider_envelope}]
+
+    controller2, _session2, app2 = _controller()
+    controller2.restore_live_projection(_InlineEventState(), set(), set())
+    assert "provider-login" not in json.dumps(controller2._assistant_inline_ui[1])
+    assert controller2._assistant_inline_ui == (message.id, None)
+    deltas2 = [m for m in app2.posted if isinstance(m, AssistantDelta)]
+    assert deltas2 and deltas2[-1].text.count(guidance) == 1

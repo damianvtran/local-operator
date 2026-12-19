@@ -786,6 +786,12 @@ def terminal_inline_ui_overlay(
                 widget := _validate_widget(item.get("payload"))
             ):
                 return text
+            if widget["payload"]["type"] == "provider-login":
+                # Provider guidance is already projected into ``basis`` for all
+                # viewers; re-inserting ``widget["terminal"]`` would duplicate it.
+                parts.append(wire[lower:upper].decode("utf-16-le"))
+                lower = upper
+                continue
             parts.extend(
                 (wire[lower:upper].decode("utf-16-le"), "\n\n", widget["terminal"], "\n\n")
             )

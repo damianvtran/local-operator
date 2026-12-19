@@ -612,3 +612,34 @@ async def test_authoritative_empty_final_removes_a_widget_only_terminal_row():
         assert "Requests by shift" in app.query_one(AssistantBlock).text()
         session.emit(MessageEndEvent(message=message))
         await wait_for(lambda: not list(app.query(AssistantBlock)), timeout=10)
+
+
+def test_terminal_inline_ui_overlay_never_duplicates_provider_login_guidance() -> None:
+    """Provider-login guidance is already in projected prose and must not render twice."""
+    from local_operator.session.inline_ui_text import terminal_inline_ui_overlay
+
+    guidance = "Open Settings \u2192 Integrations to log in."
+    lead = "Before.\n\n"
+    middle = f"{guidance}\nBetween.\n\n"
+    basis = f"{lead}{middle}After."
+    provider = {"offset": len(lead), "payload": _provider_payload("mcp_plugin")}
+    bar = {
+        "offset": len(lead + middle),
+        "payload": {"type": "bar", "title": "Sibling", "data": [["A", 1]]},
+    }
+
+    provider_only = {
+        "version": 1,
+        "messages": {"m1": {"version": 1, "text": basis, "widgets": [provider]}},
+    }
+    rendered_only = terminal_inline_ui_overlay(basis, "m1", provider_only)
+    assert rendered_only == basis
+    assert rendered_only.count(guidance) == 1
+
+    mixed = {
+        "version": 1,
+        "messages": {"m1": {"version": 1, "text": basis, "widgets": [provider, bar]}},
+    }
+    rendered_mixed = terminal_inline_ui_overlay(basis, "m1", mixed)
+    assert rendered_mixed.count(guidance) == 1
+    assert "Sibling" in rendered_mixed
