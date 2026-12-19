@@ -28,10 +28,15 @@ def test_dangerous_delete_instructions_cover_known_safe_developer_patterns() -> 
     assert "'source file.sh'" in instructions
     assert ': > "$VAR"' in instructions
     assert "single-file redirection cannot collapse a delete onto '/'" in instructions
-    # Compound post-merge worktree removal.
+    # Plain idle worktree removal with gitignored build/cache entries & compound post-merge.
+    assert "plain 'git worktree remove'" in instructions
+    assert "'ignored entries the guard cannot prove regenerable'" in instructions
     assert "gh pr merge ... && git worktree remove ..." in instructions
     assert "glab mr merge ... && git worktree remove ..." in instructions
-    # Real empty-expansion recursive delete invariant remains explicitly blocked.
+    # Worktree safety and real empty-expansion recursive delete invariants remain blocked.
+    assert "currently BUSY" in instructions
+    assert "uncommitted source work" in instructions
+    assert "unapproved credentials, secrets, or unique local databases" in instructions
     assert 'rm -rf "$UNSET/"' in instructions
     assert 'rm -rf "$UNSET"/*' in instructions
     assert "or leave no verifiable target" not in instructions
@@ -47,6 +52,7 @@ def test_dangerous_delete_verdict_and_empty_expansion_criteria_are_calibrated() 
     assert "sourced-script" in allow_criterion
     assert "single-file redirections" in allow_criterion
     assert "post-merge idle worktree removal" in allow_criterion
+    assert "plain git worktree remove with only gitignored build/cache entries" in allow_criterion
 
     assert "actual recursive delete" in block_criterion
     assert "unset variable" in block_criterion
