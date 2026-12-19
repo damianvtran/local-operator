@@ -1050,7 +1050,6 @@ async def _with_recorded_or_current_mode(
     body: Prompt,
     *,
     is_streaming: bool | None = None,
-    skip_recorded_check: bool = False,
 ) -> Prompt:
     """Pick ``body.mode``, keeping a retry's body the one its first attempt had.
 
@@ -1066,15 +1065,14 @@ async def _with_recorded_or_current_mode(
     falls through to the state's pick and is refused by the journal as it
     should be.
     """
-    if not skip_recorded_check:
-        recorded = await asyncio.to_thread(
-            receipts(request).recorded_fingerprint, f"{session_id}:{body.request_id}"
-        )
-        if recorded is not None:
-            for mode in ("prompt", "steer"):
-                candidate = body.model_copy(update={"mode": mode})
-                if recorded in DesktopReceipts.prompt_fingerprints(candidate.model_dump()):
-                    return candidate
+    recorded = await asyncio.to_thread(
+        receipts(request).recorded_fingerprint, f"{session_id}:{body.request_id}"
+    )
+    if recorded is not None:
+        for mode in ("prompt", "steer"):
+            candidate = body.model_copy(update={"mode": mode})
+            if recorded in DesktopReceipts.prompt_fingerprints(candidate.model_dump()):
+                return candidate
     if _has_active_computer_worker(session_id):
         return body.model_copy(update={"mode": "steer"})
     streaming = is_streaming if is_streaming is not None else await _streaming(request, session_id)
@@ -1091,7 +1089,6 @@ async def _admit(
     path: str | None,
     *,
     check_card: bool = False,
-    skip_recorded_check: bool = False,
 ) -> dict[str, Any]:
     """Admit ``text`` THROUGH the ``/messages`` handler itself (V5).
 
@@ -1151,7 +1148,6 @@ async def _admit(
                 session_id,
                 body,
                 is_streaming=streaming,
-                skip_recorded_check=skip_recorded_check,
             )
             admitted = await messages_route(session_id, body, request)
             return dict(admitted.result or {})
@@ -1492,7 +1488,6 @@ async def _admit_live(stream: _LiveStream, websocket: WebSocket, event: Any) -> 
             event.text.strip(),
             LIVE_TEXT_ORIGIN,
             check_card=True,
-            skip_recorded_check=True,
         )
     except HTTPException as refusal:
         detail = refusal.detail if isinstance(refusal.detail, dict) else {}

@@ -515,7 +515,11 @@ def _decode_frame_to_image_content(
     from local_operator.media import sniff_image
 
     info = sniff_image(raw)
-    if info is None or info.width <= 0 or info.height <= 0:
+    if (
+        info is None
+        or (info.width is not None and info.width <= 0)
+        or (info.height is not None and info.height <= 0)
+    ):
         return None, f"[screenshot error: unrecognized image bytes ({len(raw)} bytes)]", None, None
 
     max_edge = min(IMAGE_INGEST_MAX_EDGE, IMAGE_SCREEN_MAX_EDGE, IMAGE_MAX_EDGE)
@@ -527,17 +531,31 @@ def _decode_frame_to_image_content(
         return None, f"[screenshot error: cannot decode frame ({exc})]", None, None
 
     out_info = sniff_image(payload)
-    if out_info is None or out_info.width <= 0 or out_info.height <= 0:
+    out_w = out_info.width if out_info is not None else None
+    out_h = out_info.height if out_info is not None else None
+    if out_info is None or out_w is None or out_h is None or out_w <= 0 or out_h <= 0:
+        # Formats like HEIF omit dimensions from container headers (sniff_image
+        # returns width=None, height=None). Fall back to Pillow decode before
+        # refusing so we never raise TypeError comparing None <= 0.
+        try:
+            import io
+
+            from local_operator.imaging import pillow_image_module
+
+            pil_image = pillow_image_module()
+            if pil_image is not None:
+                with pil_image.open(io.BytesIO(payload)) as decoded:
+                    out_w, out_h = decoded.size
+        except Exception:  # noqa: BLE001
+            out_w, out_h = None, None
+    if out_w is None or out_h is None or out_w <= 0 or out_h <= 0:
         return None, "[screenshot error: resized frame has invalid image dimensions]", None, None
 
     synced_geometry = frame.geometry
-    if (
-        out_info.width != frame.geometry.model_visible.width
-        or out_info.height != frame.geometry.model_visible.height
-    ):
+    if out_w != frame.geometry.model_visible.width or out_h != frame.geometry.model_visible.height:
         synced_geometry = frame.geometry.model_copy(
             update={
-                "model_visible": CoordinateSpace(width=out_info.width, height=out_info.height),
+                "model_visible": CoordinateSpace(width=out_w, height=out_h),
             }
         )
 
@@ -550,8 +568,8 @@ def _decode_frame_to_image_content(
                 observation_id=observation_id or "obs",
                 raw_bytes=raw,
                 mime_type=info.mime_type,
-                width=info.width,
-                height=info.height,
+                width=info.width if info.width is not None else out_w,
+                height=info.height if info.height is not None else out_h,
             )
             if saved is not None:
                 artifact_ref = str(
@@ -1065,6 +1083,19 @@ class _OpContext:
         if required and params.lease_mode and params.lease_mode != required:
             return _error_result(ErrorCode.POLICY_DENIED.value, "Cannot change lease mode.")
         params.lease_mode = required or params.lease_mode
+        if params.lease_mode == "stream" or (lease is not None and lease.mode == "stream"):
+            # mode='stream' is strictly read-only for both active leases and
+            # unleased workers pinned to required_mode='stream'.
+            if params.op in ("act", "batch"):
+                return _error_result(
+                    ErrorCode.POLICY_DENIED.value,
+                    "mode='stream' is strictly read-only; acquire mode='input' to act.",
+                )
+            if params.op == "apps" and params.operation in ("launch", "focus"):
+                return _error_result(
+                    ErrorCode.POLICY_DENIED.value,
+                    "mode='stream' is strictly read-only; no focus or launch.",
+                )
         if self.background:
             if params.op == "apps" and params.operation in ("launch", "focus"):
                 return _error_result(
@@ -1194,6 +1225,11 @@ async def _op_apps(oc: _OpContext) -> ToolResult:
     operation = params.operation or "list"
     target: Target | None = None
     if operation in ("focus", "launch"):
+        if params.lease_mode == "stream" or (oc.lease is not None and oc.lease.mode == "stream"):
+            return _error_result(
+                ErrorCode.POLICY_DENIED.value,
+                "mode='stream' is strictly read-only; no focus or launch.",
+            )
         if not params.app_id:
             return _error_result(
                 ErrorCode.INVALID_REQUEST.value,
@@ -1388,25 +1424,25 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
     image_blocks: list[ImageContent] = []
 
     if observation.frame is not None:
-        raw_frame_bytes = await asyncio.to_thread(_decode_frame_raw_bytes, observation.frame)
+        obs_frame = observation.frame
+        raw_frame_bytes = await asyncio.to_thread(_decode_frame_raw_bytes, obs_frame)
         img_block, caption, synced_geo, artifact_ref = await asyncio.to_thread(
             _decode_frame_to_image_content,
-            observation.frame,
+            obs_frame,
             worker_record=oc.worker_record,
             observation_id=observation.observation_id,
             raw_bytes=raw_frame_bytes,
         )
-        if synced_geo is not None and synced_geo != observation.frame.geometry:
-            observation = observation.model_copy(
-                update={"frame": observation.frame.model_copy(update={"geometry": synced_geo})}
-            )
+        if synced_geo is not None and synced_geo != obs_frame.geometry:
+            obs_frame = obs_frame.model_copy(update={"geometry": synced_geo})
+            observation = observation.model_copy(update={"frame": obs_frame})
         if raw_frame_bytes:
             oc.controller.remember_frame(
                 observation_id=observation.observation_id,
-                frame_id=observation.frame.frame_id,
+                frame_id=obs_frame.frame_id,
                 image_bytes=raw_frame_bytes,
-                mime_type=observation.frame.mime_type or "image/png",
-                geometry=observation.frame.geometry,
+                mime_type=obs_frame.mime_type or "image/png",
+                geometry=obs_frame.geometry,
                 app_id=obs_app_id,
                 window_id=obs_window_id,
             )
@@ -1994,7 +2030,7 @@ async def _op_act(oc: _OpContext) -> ToolResult:
     except ValidationError as exc:
         return _error_result(ErrorCode.INVALID_REQUEST.value, str(exc))
 
-    if oc.lease is not None and oc.lease.mode == "stream":
+    if params.lease_mode == "stream" or (oc.lease is not None and oc.lease.mode == "stream"):
         return _error_result(
             ErrorCode.POLICY_DENIED.value,
             "mode='stream' leases are strictly read-only; acquire mode='input' to act.",
@@ -2093,7 +2129,7 @@ async def _op_batch(oc: _OpContext) -> ToolResult:
             "op='batch' requires a non-empty actions list.",
         )
 
-    if oc.lease is not None and oc.lease.mode == "stream":
+    if params.lease_mode == "stream" or (oc.lease is not None and oc.lease.mode == "stream"):
         return _error_result(
             ErrorCode.POLICY_DENIED.value,
             "mode='stream' leases are strictly read-only; acquire mode='input' to batch act.",

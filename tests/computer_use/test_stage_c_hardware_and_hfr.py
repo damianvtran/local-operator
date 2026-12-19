@@ -108,7 +108,9 @@ class _StubHostClient:
         self.act_calls.append(dict(kwargs))
         action = kwargs["action"]
         if isinstance(action, KeyAction):
-            from local_operator.computer_use.protocol import unsupported_keys_for_platform
+            from local_operator.computer_use.protocol import (
+                unsupported_keys_for_platform,
+            )
 
             bad = unsupported_keys_for_platform(action, self.platform)
             if bad:
@@ -205,9 +207,14 @@ async def test_secure_input_active_refuses_visual_frame_and_stream_frames(tmp_pa
         ),
     )
     res = await tool.execute(
-        "c1", {"op": "observe", "app_id": "com.apple.TextEdit", "mode": "window_screenshot"}, ctx
+        "c1",
+        {"op": "observe", "app_id": "com.apple.TextEdit", "mode": "window_screenshot"},
+        None,
+        None,
+        ctx,
     )
     assert res.is_error is True
+    assert res.details is not None
     assert res.details["code"] == ErrorCode.SECURE_INPUT_ACTIVE.value
     # Must NEVER cache the refused visual frame.
     assert controller.get_cached_observation("obs_sec1") is None
@@ -230,9 +237,14 @@ async def test_secure_input_active_refuses_visual_frame_and_stream_frames(tmp_pa
         ),
     )
     res2 = await tool.execute(
-        "c2", {"op": "observe", "app_id": "com.apple.TextEdit", "mode": "stream_frames"}, ctx
+        "c2",
+        {"op": "observe", "app_id": "com.apple.TextEdit", "mode": "stream_frames"},
+        None,
+        None,
+        ctx,
     )
     assert res2.is_error is True
+    assert res2.details is not None
     assert res2.details["code"] == ErrorCode.SECURE_INPUT_ACTIVE.value
     assert controller.get_cached_observation("obs_sec2") is None
 
@@ -283,6 +295,8 @@ async def test_observe_passes_jpeg_max_edge_syncs_geometry_and_records_truthful_
             "crop": {"x": 10, "y": 20, "width": 800, "height": 600},
             "jpeg_quality": 0.82,
         },
+        None,
+        None,
         ctx,
     )
     assert res.is_error is False
@@ -517,7 +531,7 @@ def test_key_phases_f21_f24_macos_refusal_and_drag_waypoints_receipt() -> None:
             start_y=1,
             end_x=10,
             end_y=10,
-            waypoints=tuple(Point(x=i, y=i) for i in range(33)),
+            waypoints=[Point(x=i, y=i) for i in range(33)],
         )
 
     receipt = Receipt(
@@ -609,6 +623,8 @@ async def test_f21_f24_macos_refusal_stream_frames_watch_and_act_lease_update_an
                 "ring_capacity": 24,
             },
         },
+        None,
+        None,
         ctx,
     )
     assert acq.is_error is False
@@ -617,6 +633,8 @@ async def test_f21_f24_macos_refusal_stream_frames_watch_and_act_lease_update_an
     upd = await tool.execute(
         "c11",
         {"op": "lease_update", "lease_action": "pause_stream"},
+        None,
+        None,
         ctx,
     )
     assert upd.is_error is False
@@ -625,6 +643,8 @@ async def test_f21_f24_macos_refusal_stream_frames_watch_and_act_lease_update_an
     upd2 = await tool.execute(
         "c12",
         {"op": "lease_update", "lease_action": "renew", "ttl_s": 300},
+        None,
+        None,
         ctx,
     )
     assert upd2.is_error is False
@@ -670,9 +690,12 @@ async def test_f21_f24_macos_refusal_stream_frames_watch_and_act_lease_update_an
             "window_ms": 200,
             "wait_ms": 100,
         },
+        None,
+        None,
         ctx,
     )
     assert burst.is_error is False
+    assert burst.details is not None
     assert len(burst.details["frames"]) == 2
     assert burst.details["frames"][0]["seq"] == 11
     assert burst.details["frames"][1]["seq"] == 12
@@ -686,12 +709,15 @@ async def test_f21_f24_macos_refusal_stream_frames_watch_and_act_lease_update_an
             "app_id": "com.apple.TextEdit",
             "action": {"kind": "key", "observation_id": "obs_stream1", "keys": ["f24"]},
         },
+        None,
+        None,
         ctx,
     )
     assert f24_res.is_error is True
+    assert f24_res.details is not None
     assert f24_res.details["code"] == ErrorCode.UNSUPPORTED_KEY.value
 
-    # 4) mode='stream' lease stays strictly read-only (refuses act & batch!)
+    # 4) mode='stream' lease stays strictly read-only (refuses act, batch, apps focus/launch!)
     worker_rec.lease = ComputerLease(
         lease_id="lease-ro",
         mode="stream",
@@ -706,9 +732,12 @@ async def test_f21_f24_macos_refusal_stream_frames_watch_and_act_lease_update_an
             "app_id": "com.apple.TextEdit",
             "action": {"kind": "key", "observation_id": "obs_stream1", "keys": ["enter"]},
         },
+        None,
+        None,
         ctx,
     )
     assert ro_act.is_error is True
+    assert ro_act.details is not None
     assert ro_act.details["code"] == ErrorCode.POLICY_DENIED.value
 
     ro_batch = await tool.execute(
@@ -718,7 +747,151 @@ async def test_f21_f24_macos_refusal_stream_frames_watch_and_act_lease_update_an
             "app_id": "com.apple.TextEdit",
             "actions": [{"kind": "key", "observation_id": "obs_stream1", "keys": ["enter"]}],
         },
+        None,
+        None,
         ctx,
     )
     assert ro_batch.is_error is True
+    assert ro_batch.details is not None
     assert ro_batch.details["code"] == ErrorCode.POLICY_DENIED.value
+
+    for op_name in ("focus", "launch"):
+        ro_app = await tool.execute(
+            f"c17-{op_name}",
+            {"op": "apps", "operation": op_name, "app_id": "com.apple.TextEdit"},
+            None,
+            None,
+            ctx,
+        )
+        assert ro_app.is_error is True
+        assert ro_app.details is not None
+        assert ro_app.details["code"] == ErrorCode.POLICY_DENIED.value
+
+
+@pytest.mark.asyncio
+async def test_r2_b2_unleased_required_mode_stream_refuses_mutations(tmp_path: Path) -> None:
+    """R2-B2: Unleased worker with required_mode='stream' refuses act/batch/apps(focus|launch)."""
+    stub = _StubHostClient(platform="darwin")
+    controller, worker_rec, ctx = _make_controller(tmp_path, stub)
+    worker_rec.lease = None
+    worker_rec.required_mode = "stream"
+    tool = build_computer_tool(
+        ctx,
+        worker_mode=True,
+        worker_record=worker_rec,
+        controller_override=controller,
+    )
+    assert tool is not None
+
+    act_res = await tool.execute(
+        "u1",
+        {
+            "op": "act",
+            "app_id": "com.apple.TextEdit",
+            "action": {"kind": "key", "observation_id": "obs_u1", "keys": ["enter"]},
+        },
+        None,
+        None,
+        ctx,
+    )
+    assert act_res.is_error is True
+    assert act_res.details is not None
+    assert act_res.details["code"] == ErrorCode.POLICY_DENIED.value
+
+    batch_res = await tool.execute(
+        "u2",
+        {
+            "op": "batch",
+            "app_id": "com.apple.TextEdit",
+            "actions": [{"kind": "key", "observation_id": "obs_u1", "keys": ["enter"]}],
+        },
+        None,
+        None,
+        ctx,
+    )
+    assert batch_res.is_error is True
+    assert batch_res.details is not None
+    assert batch_res.details["code"] == ErrorCode.POLICY_DENIED.value
+
+    for op_name in ("focus", "launch"):
+        app_res = await tool.execute(
+            f"u3-{op_name}",
+            {"op": "apps", "operation": op_name, "app_id": "com.apple.TextEdit"},
+            None,
+            None,
+            ctx,
+        )
+        assert app_res.is_error is True
+        assert app_res.details is not None
+        assert app_res.details["code"] == ErrorCode.POLICY_DENIED.value
+
+
+def test_r2_m4_validate_action_for_stream_frames_observation() -> None:
+    """R2-M4: Pointer validation resolves frame_id across HFR observation.frames."""
+    from local_operator.computer_use.protocol import ClickAction
+
+    sf1 = Frame(
+        frame_id="sf1",
+        mime_type="image/jpeg",
+        geometry=_sample_geometry(320, 240, 640, 480),
+        seq=1,
+    )
+    sf2 = Frame(
+        frame_id="sf2",
+        mime_type="image/jpeg",
+        geometry=_sample_geometry(400, 300, 800, 600),
+        seq=2,
+    )
+    obs = Observation(
+        observation_id="obs_hfr",
+        target=Target(app_id="com.apple.TextEdit"),
+        mode="stream_frames",
+        frame=None,
+        frames=(sf1, sf2),
+    )
+
+    # In-bounds click on sf2 succeeds.
+    validate_action_for_observation(
+        ClickAction(observation_id="obs_hfr", frame_id="sf2", x=100, y=100), obs
+    )
+    # Out-of-bounds click on sf2 (>400x300 model_visible) is rejected.
+    with pytest.raises(ValueError):
+        validate_action_for_observation(
+            ClickAction(observation_id="obs_hfr", frame_id="sf2", x=450, y=100), obs
+        )
+    # Unknown frame_id is rejected.
+    with pytest.raises(ValueError):
+        validate_action_for_observation(
+            ClickAction(observation_id="obs_hfr", frame_id="sf99", x=10, y=10), obs
+        )
+
+
+def test_r2_m6_decode_frame_handles_heif_none_dimensions_without_typeerror(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2-M6: HEIF ImageInfo(width=None, height=None) never raises TypeError in frame decode."""
+    from local_operator import media as media_mod
+    from local_operator.computer_use.tool import _decode_frame_to_image_content
+    from local_operator.media import ImageInfo
+
+    # Synthesize a minimal HEIF-like header that sniff_image classifies with
+    # width=None, height=None.
+    fake_heif = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic"
+    monkeypatch.setattr(
+        media_mod,
+        "sniff_image",
+        lambda _raw: ImageInfo(mime_type="image/heic", width=None, height=None),
+    )
+    frame = Frame(
+        frame_id="fr_heif",
+        mime_type="image/heic",
+        geometry=_sample_geometry(320, 240, 640, 480),
+    )
+    img_block, caption, synced_geo, artifact_ref = _decode_frame_to_image_content(
+        frame, raw_bytes=fake_heif
+    )
+    # Must never crash with TypeError; returns a clean structured screenshot error caption.
+    assert img_block is None
+    assert caption is not None and "[screenshot error:" in caption
+    assert synced_geo is None
+    assert artifact_ref is None

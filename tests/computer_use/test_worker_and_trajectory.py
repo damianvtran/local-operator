@@ -409,12 +409,14 @@ async def test_real_run_subagent_worker_lifecycle_steer_and_cancel(
     """B3: Exercise real run_subagent child surface, trajectory, steering, and cancel."""
     seen_tool_names: list[list[str]] = []
     seen_op_enums: list[list[str]] = []
+    seen_turn4_texts: list[str] = []
     turn_index = 0
+    tc3_yielded = False
     ready_to_steer = asyncio.Event()
     steer_done = asyncio.Event()
 
     async def stub_stream(request: ChatRequest, signal: Any):
-        nonlocal turn_index
+        nonlocal turn_index, tc3_yielded
         del signal
         turn_index += 1
         names = [t.name for t in request.tools]
@@ -456,9 +458,11 @@ async def test_real_run_subagent_worker_lifecycle_steer_and_cancel(
             return
 
         if turn_index == 3:
-            # Pause briefly so the test can issue a real mid-flight steer before this call runs!
+            # Park in-flight so mid-turn voice/typed steer preempts this LLM
+            # stream immediately via ``steer_superseded`` before tc-3 can fire.
             ready_to_steer.set()
             await asyncio.wait_for(steer_done.wait(), timeout=3.0)
+            tc3_yielded = True
             yield StreamToolCallDelta(index=0, id="tc-3", name="computer")
             yield StreamToolCallDelta(
                 index=0,
@@ -469,7 +473,8 @@ async def test_real_run_subagent_worker_lifecycle_steer_and_cancel(
             yield StreamEndEvent(stop_reason="toolUse")
             return
 
-        # Turn 4+: finish cleanly with a factual summary
+        # Turn 4+: receives the drained steer instruction and finishes cleanly.
+        seen_turn4_texts.extend(m.text for m in request.messages if m.role == "user")
         yield StreamTextDelta(delta="Completed Notes task after steering.")
         yield StreamEndEvent(stop_reason="stop")
 
@@ -531,7 +536,10 @@ async def test_real_run_subagent_worker_lifecycle_steer_and_cancel(
         ]
         assert labeled == [("/observe", record.worker_id, b"Checking available controls")]
 
-        # Verify settlement, trajectory recording, generation gate, and lease release!
+        # Verify settlement, in-stream voice steer preemption (tc-3 never ran),
+        # drained steering delivery on turn 4, trajectory recording, and lease release!
+        assert tc3_yielded is False
+        assert any("Wrap up now" in txt for txt in seen_turn4_texts)
         assert record.state == "completed"
         assert record.final_summary == "Completed Notes task after steering."
         assert mock_computer_host.active_lease is None
@@ -540,7 +548,7 @@ async def test_real_run_subagent_worker_lifecycle_steer_and_cancel(
         event_types = [e["event_type"] for e in snap["trajectory"]["events"]]
         assert "lease_acquired" in event_types
         assert "observe" in event_types
-        assert "stale_plan_dropped" in event_types
+        assert "steer" in event_types
         assert "worker_end" in event_types
 
         # Second worker: verify real cancel awaits jobs.cancel and releases lease!
@@ -586,6 +594,89 @@ async def test_real_run_subagent_worker_lifecycle_steer_and_cancel(
         assert mock_computer_host.active_lease is None
         assert rec2._watcher_task is not None
         await asyncio.wait_for(rec2._watcher_task, timeout=5.0)
+    finally:
+        await controller.dispose()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_real_worker_post_plan_generation_gate_drops_stale_tool_call(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+) -> None:
+    """R2-B5: Post-plan generation bump (no in-stream abort) drops stale tool calls at the gate."""
+    turn_index = 0
+    record_holder: list[ComputerUseWorkerRecord] = []
+
+    async def stub_stream(request: ChatRequest, signal: Any):
+        nonlocal turn_index
+        del request, signal
+        turn_index += 1
+        if turn_index == 1:
+            yield StreamToolCallDelta(index=0, id="gp-1", name="computer")
+            yield StreamToolCallDelta(
+                index=0,
+                argument_delta=json.dumps(
+                    {"op": "lease_acquire", "app_id": "com.example.Notes", "lease_mode": "input"}
+                ),
+            )
+            yield StreamEndEvent(stop_reason="toolUse")
+            return
+        if turn_index == 2:
+            # Emit a planned observe call and bump generation right after the
+            # stream finishes yielding (simulating a steer arriving between LLM
+            # plan completion and tool dispatch, without in-stream abort).
+            yield StreamToolCallDelta(index=0, id="gp-2", name="computer")
+            yield StreamToolCallDelta(
+                index=0,
+                argument_delta=json.dumps(
+                    {"op": "observe", "app_id": "com.example.Notes", "mode": "ax"}
+                ),
+            )
+            yield StreamEndEvent(stop_reason="toolUse")
+            if record_holder:
+                rec = record_holder[0]
+                rec.generation += 1
+                rec.latest_instruction = "Re-observe before acting"
+            return
+        yield StreamTextDelta(delta="Handled stale plan cleanly.")
+        yield StreamEndEvent(stop_reason="stop")
+
+    transcript_dir = tmp_path / "sess-post-plan-gate"
+    session = Session(
+        model=ModelSpec(provider="test", model_id="m", context_window=8192),
+        stream_fn=stub_stream,
+        tools=[],
+        transcript=Transcript(transcript_dir),
+        system_blocks_provider=lambda: [],
+        cwd=str(tmp_path),
+    )
+    controller = ComputerUseWorkerController(
+        session_id=session.session_id,
+        config_dir=mock_computer_host.config_root,
+        session_dir=transcript_dir,
+        parent_session=session,
+    )
+    try:
+        record = await controller.start(
+            goal="Verify post-plan generation gate",
+            app_ids=["com.example.Notes"],
+            lease_mode="input",
+            max_steps=10,
+        )
+        record_holder.append(record)
+        assert record._watcher_task is not None
+        await asyncio.wait_for(record._watcher_task, timeout=8.0)
+
+        assert record.state == "completed"
+        assert record.final_summary == "Handled stale plan cleanly."
+        # Stale observe call must have been blocked at the gate — zero /observe RPCs!
+        assert not any(req["path"] == "/observe" for req in mock_computer_host.requests)
+        snap = controller.status(record.worker_id)
+        event_types = [e["event_type"] for e in snap["trajectory"]["events"]]
+        assert "lease_acquired" in event_types
+        assert "stale_plan_dropped" in event_types
+        assert "worker_end" in event_types
     finally:
         await controller.dispose()
         await session.dispose()
@@ -1204,7 +1295,7 @@ async def test_worker_send_name_only_negative_matrix_and_numeric_name_collision(
                 if len(args) > 1 and isinstance(args[1], dict)
                 else ""
             )
-            text = res.content[0].text if getattr(res, "content", None) else ""
+            text = getattr(res.content[0], "text", "") if getattr(res, "content", None) else ""
             tool_results.append((target, bool(getattr(res, "is_error", False)), str(text)))
             return res
 

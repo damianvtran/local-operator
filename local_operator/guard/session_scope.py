@@ -153,16 +153,6 @@ def _has_entry_fail_closed(config_dir: Path | str, session_id: str, filename: st
         return None
 
 
-#: Bounded ``(config_dir, session_id) -> (dir_mtime_ns, dir_ino, sealed)``
-#: cache for :func:`is_session_sealed`. Avoids repeating the full root-walked
-#: descriptor traversal on every hot ``/messages`` / voice turn while still
-#: re-checking ``os.lstat(directory)`` so symlinks, deletions, and any file
-#: creation inside ``sessions/<session_id>`` (which bumps ``st_mtime_ns``)
-#: invalidate immediately.
-_SEALED_CACHE: dict[tuple[str, str], tuple[int, int, bool]] = {}
-_SEALED_CACHE_MAX = 512
-
-
 def is_session_sealed(config_dir: Path | str, session_id: str) -> bool:
     """True when ``.guard-sealed`` exists in ``sessions/<session_id>`` or root is unverifiable.
 
@@ -175,43 +165,20 @@ def is_session_sealed(config_dir: Path | str, session_id: str) -> bool:
     directory = _session_dir(config_dir, session_id)
     if directory is None:
         return False
-    cache_key = (str(config_dir), session_id)
     try:
         info = os.lstat(directory)
     except OSError as exc:
-        _SEALED_CACHE.pop(cache_key, None)
         return exc.errno != errno.ENOENT
     if stat.S_ISLNK(info.st_mode):
-        _SEALED_CACHE.pop(cache_key, None)
         # Symlinked session directory: fail closed (read-only).
         return True
     if not stat.S_ISDIR(info.st_mode):
-        _SEALED_CACHE.pop(cache_key, None)
         return False
-    # Check both directory mtime/inode AND fast lstat on the marker itself so
-    # filesystems with coarse mtime granularity still see `.guard-sealed`
-    # immediately upon creation.
-    marker_path = directory / GUARD_SEALED_FILENAME
-    try:
-        os.lstat(marker_path)
-        # Marker exists (or is a symlink/other entry) — always run fail-closed check.
-        _SEALED_CACHE.pop(cache_key, None)
-    except OSError as marker_exc:
-        if marker_exc.errno == errno.ENOENT:
-            cached = _SEALED_CACHE.get(cache_key)
-            if (
-                cached is not None
-                and cached[0] == info.st_mtime_ns
-                and cached[1] == info.st_ino
-                and not cached[2]
-            ):
-                return False
+    # Always run the root-walked O_NOFOLLOW check so a swapped/symlinked parent
+    # directory (e.g. ``sessions -> moved`` preserving child st_ino/st_mtime_ns)
+    # can never bypass fail-closed sealing via a cached entry.
     present = _has_entry_fail_closed(config_dir, session_id, GUARD_SEALED_FILENAME)
-    result = True if present is None else present
-    if len(_SEALED_CACHE) >= _SEALED_CACHE_MAX:
-        _SEALED_CACHE.clear()
-    _SEALED_CACHE[cache_key] = (info.st_mtime_ns, info.st_ino, result)
-    return result
+    return True if present is None else present
 
 
 def require_session_writable(config_dir: Path | str, session_id: str) -> None:

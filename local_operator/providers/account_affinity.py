@@ -561,7 +561,7 @@ class AccountAffinityStore:
             self._deadlines[(target_session_id, provider)] = deadline
             changed = True
         if changed:
-            self._cache[target_session_id] = target
+            self._receipts[target_session_id] = target
 
     def record(
         self,

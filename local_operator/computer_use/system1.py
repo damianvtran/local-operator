@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import json
 import logging
 import math
@@ -708,9 +709,11 @@ async def _resolve_provider_api_key(
         get_key = getattr(auth_store, "get_api_key", None)
         if callable(get_key):
             try:
-                stored_sticky = await get_key(provider_id, session_id, read_only=True)
+                raw_sticky = get_key(provider_id, session_id, read_only=True)
+                stored_sticky = await raw_sticky if inspect.isawaitable(raw_sticky) else raw_sticky
             except TypeError:
-                stored_sticky = await get_key(provider_id, session_id)
+                raw_sticky = get_key(provider_id, session_id)
+                stored_sticky = await raw_sticky if inspect.isawaitable(raw_sticky) else raw_sticky
             if stored_sticky:
                 return SecretStr(str(stored_sticky))
     stored = await auth_store_api_key(config_dir, provider_id)

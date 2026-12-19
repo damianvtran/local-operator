@@ -897,29 +897,38 @@ class DesktopReceipts:
                     # nothing behind, so its id must stay usable: withdraw the
                     # claim and hand the refusal back for rendering. See
                     # :class:`Unclaimed` for why this is not an ``_finish``.
-                    await run_interactive(
-                        self._executors,
-                        self._release,
-                        key,
-                        expected_identity=expected_identity,
-                    )
+                    if expected_identity is None:
+                        await run_interactive(self._executors, self._release, key)
+                    else:
+                        await run_interactive(
+                            self._executors,
+                            self._release,
+                            key,
+                            expected_identity=expected_identity,
+                        )
                     return unclaimed.result
                 if superseding:
-                    await run_interactive(
-                        self._executors,
-                        self._replace,
-                        key,
-                        result,
-                        expected_identity=expected_identity,
-                    )
+                    if expected_identity is None:
+                        await run_interactive(self._executors, self._replace, key, result)
+                    else:
+                        await run_interactive(
+                            self._executors,
+                            self._replace,
+                            key,
+                            result,
+                            expected_identity=expected_identity,
+                        )
                 else:
-                    await run_interactive(
-                        self._executors,
-                        self._finish,
-                        key,
-                        result,
-                        expected_identity=expected_identity,
-                    )
+                    if expected_identity is None:
+                        await run_interactive(self._executors, self._finish, key, result)
+                    else:
+                        await run_interactive(
+                            self._executors,
+                            self._finish,
+                            key,
+                            result,
+                            expected_identity=expected_identity,
+                        )
                 return result
         finally:
             # Include waiters in the count so removing an entry can never admit

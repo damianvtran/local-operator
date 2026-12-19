@@ -518,6 +518,10 @@ async def ensure_computer_session(
             # and reuse its cached root_key for <5ms warm hotkey probes.
             existing_pool = getattr(request.app.state, "desktop_sessions", None)
             if isinstance(existing_pool, DesktopSessions):
+                if session_registry.canonical_root(
+                    existing_pool.root
+                ) != session_registry.canonical_root(root):
+                    raise session_registry.SessionRegistryError("computer_session_owner_unknown")
                 _, pool_root_key = existing_pool.cached_root_key()
                 record, state = await asyncio.to_thread(
                     _probe_computer_session_sync,

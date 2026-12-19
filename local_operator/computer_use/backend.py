@@ -396,7 +396,7 @@ class ComputerHostClient:
         self._verified_health_identity: tuple[int, int, str, str] | None = None
         self._verified_health_until: float = 0.0
         self._cached_live_state: ComputerHostState | None = None
-        self._cached_state_stat: tuple[int, int] | None = None
+        self._cached_state_stat: tuple[int, int, int, int] | None = None
 
     async def __aenter__(self) -> "ComputerHostClient":
         return self
@@ -448,7 +448,7 @@ class ComputerHostClient:
         self._cached_live_state = current
         try:
             st = os.stat(state_store.state_path(self._root))
-            self._cached_state_stat = (st.st_mtime_ns, st.st_size)
+            self._cached_state_stat = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
         except OSError:
             self._cached_state_stat = None
 
@@ -673,8 +673,25 @@ class ComputerHostClient:
             and time.monotonic() < self._verified_health_until
             and self._verified_health_identity == _record_identity(cached)
         ):
-            if cached.proto == PROTO_VERSION:
+            stat_valid = False
+            if self._cached_state_stat is not None:
+                try:
+                    st = os.stat(state_store.state_path(self._root))
+                    stat_valid = (
+                        st.st_dev,
+                        st.st_ino,
+                        st.st_mtime_ns,
+                        st.st_size,
+                    ) == self._cached_state_stat
+                except OSError:
+                    stat_valid = False
+            else:
+                # In-memory test doubles may not write host.json; invalidate if
+                # a real host.json now exists on disk.
+                stat_valid = not state_store.state_path(self._root).exists()
+            if stat_valid and cached.proto == PROTO_VERSION:
                 return cached
+            self._invalidate_health_cache()
         live, current = state_store.liveness(self._root)
         if current is None or live is Liveness.ABSENT:
             self._invalidate_health_cache()

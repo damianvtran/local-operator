@@ -8,14 +8,12 @@ import asyncio
 import json
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
 
-from local_operator.computer_use.system1 import (
-    System1RouteBench,
-)
+from local_operator.computer_use.system1 import System1RouteBench
 from local_operator.computer_use.worker import (
     ComputerUseWorkerController,
     ComputerUseWorkerRecord,
@@ -26,6 +24,7 @@ from local_operator.computer_use.worker import (
 from local_operator.harness.loop import AgentLoop, LoopContext
 from local_operator.harness.types import (
     AbortSignal,
+    AgentMessage,
     AgentTool,
     ChatRequest,
     LoopConfig,
@@ -70,7 +69,7 @@ def _report_with(
     used: float,
     resets_at_ms: int | None = None,
     shared: bool = True,
-    tier: str | None = None,
+    tier: str = "",
 ) -> UsageReport:
     return UsageReport(
         provider="anthropic",
@@ -497,7 +496,7 @@ async def test_low3_fast_refusal_deferred_until_standard_retry_succeeds(tmp_path
             req,
             store,
             {},
-            lambda _p: client,
+            lambda _p: cast(Any, client),
             route_state=route,
         ):
             pass
@@ -516,7 +515,7 @@ async def test_turn_preserving_stream_preemption_zero_failover_penalty() -> None
     """interrupt_stream_for_steer cuts an obsolete non-tool LLM stream cleanly
     and immediately drains steering messages with zero error or failover penalty."""
     preempt_holder: list[AbortSignal | None] = []
-    steered_queue: list[Message] = []
+    steered_queue: list[AgentMessage] = []
     stream_calls: list[list[str]] = []
     first_chunk_sent = asyncio.Event()
 
@@ -533,7 +532,7 @@ async def test_turn_preserving_stream_preemption_zero_failover_penalty() -> None
             yield StreamTextDelta(delta="steered answer")
             yield StreamEndEvent(stop_reason="stop")
 
-    async def drain_steering():
+    async def drain_steering() -> list[AgentMessage]:
         items = list(steered_queue)
         steered_queue.clear()
         return items
@@ -632,7 +631,9 @@ async def test_active_worker_direct_steer_and_session_deleted_sse(tmp_path: Path
             request_id="req-steer-1",
         )
         assert ok is True
-        frame, _ = sub.queue.get_nowait()
+        queued = sub.queue.get_nowait()
+        assert queued is not None
+        frame, _ = queued
         assert frame["type"] == "computer_worker_steered"
         assert frame["payload"]["worker_id"] == "worker-1"
         assert frame["payload"]["generation"] == 2
@@ -668,3 +669,413 @@ def test_voice_slot_cache_invalidation(tmp_path: Path) -> None:
     # Disable unlinks slot -> cache invalidates cleanly.
     voice_slot.disable(tmp_path, "sess-1")
     assert voice_slot.read_slot(tmp_path) is None
+
+
+# ---------------------------------------------------------------------------
+# Round-2 Remediation Regression Tests (R2-B1, R2-B3, R2-B4, R2-M1, R2-M3)
+# ---------------------------------------------------------------------------
+
+
+def test_r2_b1_is_session_sealed_parent_symlink_fails_closed(tmp_path: Path) -> None:
+    """R2-B1: Moving sessions dir and replacing it with a symlink must fail closed."""
+    from local_operator.guard.session_scope import is_session_sealed
+
+    cfg = tmp_path / "cfg"
+    sid = "sess_symlink_parent"
+    sess_dir = cfg / "sessions" / sid
+    sess_dir.mkdir(parents=True)
+
+    # Cold check: genuine directory without .guard-sealed is writable (False).
+    assert is_session_sealed(cfg, sid) is False
+
+    # Move cfg/sessions -> moved and symlink cfg/sessions -> moved, preserving
+    # child st_ino and st_mtime_ns. Without a bypassable cache, O_NOFOLLOW fails closed.
+    moved = tmp_path / "moved_sessions"
+    (cfg / "sessions").rename(moved)
+    (cfg / "sessions").symlink_to(moved)
+    assert is_session_sealed(cfg, sid) is True
+
+
+@pytest.mark.asyncio
+async def test_r2_b3_background_sticky_usage_refresh_arms_primary_probe(tmp_path: Path) -> None:
+    """R2-B3: Background sticky usage refresh actually calls fetch_usage and arms primary probe."""
+    store = AuthStore(tmp_path / "auth.db")
+    store.upsert_credential("anthropic", _oauth("tok-ant-bg", "acct-ant-bg"))
+    store.upsert_credential("openai", _oauth("tok-oai-bg", "acct-oai-bg"))
+    settings = {
+        "retry": {
+            "usageAwareFallback": True,
+            "usageReservePercent": 10,
+            "fallbackChains": {"default": ["openai/gpt-5.4"]},
+        }
+    }
+    primary = ModelSpec(provider="anthropic", model_id="claude-opus-4-6")
+    stream = create_stream_fn(
+        store,
+        settings,
+        session_id="sess-bg-refresh",
+    )
+    fetch_calls = 0
+
+    async def fake_fetch_usage(_http: Any, provider: str, **_kw: Any) -> UsageReport | None:
+        nonlocal fetch_calls
+        fetch_calls += 1
+        if provider == "anthropic":
+            # Primary recovered with plenty of headroom (80% remaining > reserve + hysteresis).
+            return _report_with(used=20.0)
+        return _report_with(used=10.0)
+
+    try:
+        # Pin fallback on a quota verdict with a 1h reset cooldown (not yet due).
+        stream._primary_selector = "anthropic/claude-opus-4-6"
+        await stream._route_state.activate(
+            FallbackTarget("openai/gpt-5.4"),
+            "anthropic quota exhausted",
+            cooldown_ms=3_600_000,
+            quota=True,
+        )
+        assert stream._route_state.primary_probe_pending is False
+        assert stream._route_state.primary_retry_due() is False
+
+        stream.begin_message()
+        stream._in_stream_call_preflight = True
+        with patch("local_operator.providers.usage.fetch_usage", side_effect=fake_fetch_usage):
+            await stream.preflight_usage(primary)
+            bg_task = stream._bg_usage_refresh_task
+            assert bg_task is not None
+            await asyncio.wait_for(bg_task, timeout=2.0)
+
+        assert fetch_calls >= 1
+        assert stream._route_state.primary_probe_pending is True
+        assert stream._bg_usage_refresh_task is None
+    finally:
+        stream._in_stream_call_preflight = False
+        await stream.close()
+        assert stream._bg_usage_refresh_task is None
+        store.close()
+
+
+def test_r2_b4_account_affinity_copy_receipts_and_cold_auth_store_seed(tmp_path: Path) -> None:
+    """R2-B4: copy_session_receipts uses _receipts (no AttributeError) & cold AuthStore seeds."""
+    from local_operator.providers.account_affinity import (
+        AccountAffinityStore,
+        CacheAffinityHint,
+    )
+
+    auth_db = tmp_path / "auth.db"
+    writer = AuthStore(auth_db)
+    try:
+        row = writer.upsert_credential("anthropic", _oauth("tok-a", "acct-a"))
+        now_ms = int(time.time() * 1000)
+        sent_ms = row.created_at
+        assert sent_ms <= now_ms
+        sent_mono = max(0.0, time.monotonic() - 0.5)
+        req = ChatRequest(
+            model=ModelSpec(provider="anthropic", model_id="claude-opus-4-6"),
+            messages=[Message.user("hello")],
+        )
+        compat = request_compatibility(req)
+        hint = CacheAffinityHint(
+            endpoint_mode="anthropic:messages",
+            compatibility=compat,
+            ttl_ms=300_000,
+            ttl_source="explicit-wire",
+        )
+        affinity = AccountAffinityStore(auth_db)
+        recorded = affinity.record(
+            "parent-sess",
+            "anthropic",
+            row.id,
+            row.created_at,
+            "claude-opus-4-6",
+            hint,
+            sent_at_ms=sent_ms,
+            sent_monotonic=sent_mono,
+            completed_at_ms=now_ms,
+        )
+        assert recorded is True
+
+        # 1) Direct copy_session_receipts succeeds without AttributeError and isolates child.
+        affinity.copy_session_receipts("parent-sess", "child-direct")
+        direct_receipt = affinity.get(
+            "child-direct", "anthropic", "claude-opus-4-6", compat, now_ms=now_ms
+        )
+        assert direct_receipt is not None
+        assert direct_receipt.account_id == row.id
+        assert direct_receipt.session_id == "child-direct"
+        # Invalidating child must never disturb parent.
+        affinity.invalidate("child-direct", "anthropic")
+        assert (
+            affinity.get("parent-sess", "anthropic", "claude-opus-4-6", compat, now_ms=now_ms)
+            is not None
+        )
+    finally:
+        writer.close()
+
+    # 2) Brand-new cold AuthStore (without pre-warming _account_affinity) must load
+    #    on-disk parent receipts and seed the forked child.
+    cold_store = AuthStore(auth_db)
+    try:
+        assert getattr(cold_store, "_account_affinity", None) is None
+        cold_store.copy_warm_sticky_seed("parent-sess", "child-cold")
+        seeded = cold_store._account_affinity_store().get(
+            "child-cold",
+            "anthropic",
+            "claude-opus-4-6",
+            compat,
+            now_ms=int(time.time() * 1000),
+        )
+        assert seeded is not None
+        assert seeded.session_id == "child-cold"
+    finally:
+        cold_store.close()
+
+
+@pytest.mark.asyncio
+async def test_r2_m1_messages_steer_does_not_mutate_worker_on_failed_or_duplicate_admit(
+    tmp_path: Path,
+) -> None:
+    """R2-M1: Failed (503) or duplicate=True /messages steer never mutates worker or emits SSE."""
+    import uuid as _uuid
+    from types import SimpleNamespace
+
+    import httpx
+    from fastapi import FastAPI, HTTPException
+
+    from local_operator.computer_use.trajectory import TrajectoryStore
+    from local_operator.server.desktop import require_desktop
+    from local_operator.server.routes import desktop_sessions as desktop_sessions_route
+    from local_operator.server.utils.desktop_receipts import DesktopReceipts
+    from local_operator.server.utils.desktop_sessions import DesktopSessionBridge
+
+    root = tmp_path / "cfg"
+    sess_id = "c0ffee123456"
+    (root / "sessions" / sess_id).mkdir(parents=True)
+    (root / "sessions" / sess_id / "meta.json").write_text(
+        json.dumps({"id": sess_id, "name": "Computer", "cwd": str(root)}),
+        encoding="utf-8",
+    )
+
+    class _ScriptedRemote:
+        is_cold = False
+
+        def __init__(self) -> None:
+            self.is_streaming = True
+            self.mode: str = "fail_503"
+
+        async def attach_existing(self, **_kwargs: Any) -> bool:
+            return True
+
+        async def admit_prompt(self, text: str, **kwargs: Any) -> tuple[str, bool]:
+            del text, kwargs
+            if self.mode == "fail_503":
+                raise HTTPException(status_code=503, detail="owner unavailable")
+            if self.mode == "duplicate":
+                return ("already admitted", True)
+            return ("admitted", False)
+
+        async def refresh_watch(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        async def dispose(self) -> None:
+            return None
+
+    app = FastAPI()
+    app.dependency_overrides[require_desktop] = lambda: None
+    app.include_router(desktop_sessions_route.router)
+    app.state.config_manager = SimpleNamespace(config_dir=root)
+    pool = DesktopSessions(root)
+    receipts_store = DesktopReceipts(root / "desktop-receipts.db")
+    app.state.desktop_sessions = pool
+    app.state.desktop_receipts = receipts_store
+
+    remote = _ScriptedRemote()
+    bridge = DesktopSessionBridge(root, sess_id, cwd=str(root))
+    bridge.remote = cast(Any, remote)
+    bridge.users = 1
+    pool.bridges[sess_id] = bridge
+    sub = bridge.subscribe()
+
+    ctrl = ComputerUseWorkerController(config_dir=root, session_id=sess_id)
+    traj = TrajectoryStore(root / "sessions" / sess_id, "w-m1", sess_id)
+    wrec = ComputerUseWorkerRecord(
+        worker_id="w-m1",
+        session_id=sess_id,
+        goal="task",
+        trajectory=traj,
+        state="running",
+        generation=1,
+    )
+    ctrl._workers["w-m1"] = wrec
+    register_live_controller(ctrl)
+
+    def _drain_frames() -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        while not sub.queue.empty():
+            item = sub.queue.get_nowait()
+            if item is not None:
+                out.append(item[0])
+        return out
+
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://127.0.0.1",
+        ) as client:
+            # (a) 503 admission failure must NOT bump generation, mutate instruction, or emit SSE.
+            remote.mode = "fail_503"
+            r_fail = await client.post(
+                f"/v1/desktop/sessions/{sess_id}/messages",
+                json={
+                    "request_id": str(_uuid.uuid4()),
+                    "text": "should not steer on 503",
+                    "mode": "steer",
+                },
+            )
+            assert r_fail.status_code == 503
+            assert wrec.generation == 1
+            assert wrec.latest_instruction is None
+            assert not any(f.get("type") == "computer_worker_steered" for f in _drain_frames())
+
+            # (b) duplicate=True replay must NOT double-steer or emit SSE.
+            remote.mode = "duplicate"
+            r_dup = await client.post(
+                f"/v1/desktop/sessions/{sess_id}/messages",
+                json={
+                    "request_id": str(_uuid.uuid4()),
+                    "text": "duplicate replay",
+                    "mode": "steer",
+                },
+            )
+            assert r_dup.status_code == 200
+            assert wrec.generation == 1
+            assert wrec.latest_instruction is None
+            assert not any(f.get("type") == "computer_worker_steered" for f in _drain_frames())
+
+            # (c) Fresh successful admission DOES steer once and emits SSE.
+            remote.mode = "ok"
+            req_ok = str(_uuid.uuid4())
+            r_ok = await client.post(
+                f"/v1/desktop/sessions/{sess_id}/messages",
+                json={"request_id": req_ok, "text": "pivot now", "mode": "steer"},
+            )
+            assert r_ok.status_code == 200
+            assert wrec.generation == 2
+            assert wrec.latest_instruction == "pivot now"
+            frames = _drain_frames()
+            assert any(
+                f.get("type") == "computer_worker_steered"
+                and f.get("payload", {}).get("request_id") == req_ok
+                and f.get("payload", {}).get("generation") == 2
+                for f in frames
+            )
+    finally:
+        unregister_live_controller(ctrl)
+        bridge.remote = None
+        bridge.users = 0
+        await pool.close()
+        receipts_store.close()
+
+
+@pytest.mark.asyncio
+async def test_r2_m3_voice_admit_live_retry_reconciles_mode_across_idle_to_streaming_flip(
+    tmp_path: Path,
+) -> None:
+    """R2-M3: Retrying the same live voice request_id after idle->streaming flip replays cleanly."""
+    import uuid as _uuid
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from starlette.requests import Request
+
+    from local_operator.server.routes import desktop_voice
+    from local_operator.server.utils.desktop_receipts import DesktopReceipts
+    from local_operator.server.utils.desktop_sessions import DesktopSessionBridge
+
+    root = tmp_path / "cfg"
+    sess_id = "deadbeef0102"
+    (root / "sessions" / sess_id).mkdir(parents=True)
+    (root / "sessions" / sess_id / "meta.json").write_text(
+        json.dumps({"id": sess_id, "name": "Voice", "cwd": str(root)}),
+        encoding="utf-8",
+    )
+
+    class _FlipRemote:
+        is_cold = False
+
+        def __init__(self) -> None:
+            self.is_streaming = False
+            self.pending_gate = None
+            self.queued_engine_live = False
+            self.admit_calls = 0
+
+        async def attach_existing(self, **_kwargs: Any) -> bool:
+            return True
+
+        async def admit_prompt(self, text: str, **kwargs: Any) -> tuple[str, bool]:
+            del text, kwargs
+            self.admit_calls += 1
+            return ("ok", False)
+
+        async def refresh_watch(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        async def dispose(self) -> None:
+            return None
+
+    app = FastAPI()
+    app.state.config_manager = SimpleNamespace(config_dir=root)
+    pool = DesktopSessions(root)
+    receipts_store = DesktopReceipts(root / "desktop-receipts.db")
+    app.state.desktop_sessions = pool
+    app.state.desktop_receipts = receipts_store
+
+    remote = _FlipRemote()
+    bridge = DesktopSessionBridge(root, sess_id, cwd=str(root))
+    bridge.remote = cast(Any, remote)
+    bridge.users = 1
+    pool.bridges[sess_id] = bridge
+
+    req = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/desktop/voice/live",
+            "headers": [],
+            "app": app,
+        }
+    )
+    req_id = str(_uuid.uuid4())
+    try:
+        # 1) First attempt while idle -> admitted with mode='prompt'.
+        first = await desktop_voice._admit(
+            req,
+            sess_id,
+            req_id,
+            "open notes please",
+            desktop_voice.LIVE_TEXT_ORIGIN,
+            check_card=True,
+        )
+        assert first["status"] == "admitted"
+        assert remote.admit_calls == 1
+
+        # 2) Session flips to streaming; retry SAME request_id -> must reconcile
+        #    recorded mode='prompt' and replay idempotently (NOT raise HTTP 409!).
+        remote.is_streaming = True
+        replayed = await desktop_voice._admit(
+            req,
+            sess_id,
+            req_id,
+            "open notes please",
+            desktop_voice.LIVE_TEXT_ORIGIN,
+            check_card=True,
+        )
+        assert replayed["status"] == "admitted"
+        assert replayed.get("replayed") is True
+        assert remote.admit_calls == 1
+    finally:
+        bridge.remote = None
+        bridge.users = 0
+        await pool.close()
+        receipts_store.close()

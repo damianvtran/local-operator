@@ -370,6 +370,7 @@ async def _bench_voice_admission_and_steering(
     from local_operator.harness.loop import AgentLoop, LoopContext
     from local_operator.harness.types import (
         AbortSignal,
+        AgentMessage,
         ChatRequest,
         LoopConfig,
         Message,
@@ -377,7 +378,10 @@ async def _bench_voice_admission_and_steering(
         StreamEndEvent,
         StreamTextDelta,
     )
-    from local_operator.server.utils.desktop_sessions import DesktopSessionBridge, DesktopSessions
+    from local_operator.server.utils.desktop_sessions import (
+        DesktopSessionBridge,
+        DesktopSessions,
+    )
     from local_operator.voice import slot as voice_slot
 
     results: list[dict[str, Any]] = []
@@ -399,7 +403,9 @@ async def _bench_voice_admission_and_steering(
         assert slot is not None and slot.session_id == sess_id
         ok = await pool.announce_admission(sess_id, request_id=f"vreq-{i}", mode="steer")
         assert ok is True
-        frame, _ = sub.queue.get_nowait()
+        queued = sub.queue.get_nowait()
+        assert queued is not None
+        frame, _ = queued
         assert frame["payload"]["request_id"] == f"vreq-{i}"
         dt_ms = (time.perf_counter_ns() - t0) / 1e6
         if i >= warmup:
@@ -428,7 +434,9 @@ async def _bench_voice_admission_and_steering(
             await pool.announce_computer_worker_steered(
                 sess_id, worker_id="w-bench", generation=wrec.generation, request_id=f"ws-{i}"
             )
-            frame, _ = sub.queue.get_nowait()
+            queued = sub.queue.get_nowait()
+            assert queued is not None
+            frame, _ = queued
             assert frame["type"] == "computer_worker_steered"
             dt_ms = (time.perf_counter_ns() - t0) / 1e6
             if i >= warmup:
@@ -444,7 +452,7 @@ async def _bench_voice_admission_and_steering(
     samples = []
     for i in range(warmup + 20):
         preempt_holder: list[AbortSignal | None] = []
-        steered: list[Message] = []
+        steered: list[AgentMessage] = []
         started = asyncio.Event()
         calls = 0
 
@@ -460,7 +468,7 @@ async def _bench_voice_admission_and_steering(
                 yield StreamTextDelta(delta="new")
                 yield StreamEndEvent(stop_reason="stop")
 
-        async def _drain():
+        async def _drain() -> list[AgentMessage]:
             out = list(steered)
             steered.clear()
             return out
@@ -594,7 +602,9 @@ async def _bench_asgi_messages_routes(root: Path, warmup: int, n: int) -> list[d
                 assert r.status_code == 200, f"prompt status={r.status_code} body={r.text}"
                 body = r.json()["result"]
                 assert body["status"] == "admitted" and body["command_id"] == req_id
-                frame, _ = sub.queue.get_nowait()
+                queued = sub.queue.get_nowait()
+                assert queued is not None
+                frame, _ = queued
                 assert (
                     frame["type"] == ADMISSION_ACCEPTED_FRAME
                     and frame["payload"]["request_id"] == req_id
@@ -620,8 +630,10 @@ async def _bench_asgi_messages_routes(root: Path, warmup: int, n: int) -> list[d
                 assert wrec.generation == prev_gen + 1
                 frames = []
                 while not sub.queue.empty():
-                    f, _ = sub.queue.get_nowait()
-                    frames.append(f)
+                    queued = sub.queue.get_nowait()
+                    if queued is not None:
+                        f, _ = queued
+                        frames.append(f)
                 assert any(
                     f["type"] == ADMISSION_ACCEPTED_FRAME and f["payload"]["request_id"] == req_id
                     for f in frames
@@ -757,6 +769,8 @@ async def _bench_hardware_actions(root: Path, warmup: int, n: int) -> list[dict[
             "mode": "window_screenshot",
             "format": "jpeg",
         },
+        None,
+        None,
         ctx,
     )
     assert r0.is_error is False
@@ -1001,13 +1015,15 @@ async def _bench_hardware_actions(root: Path, warmup: int, n: int) -> list[dict[
                         "mode": "window_screenshot",
                         "format": "jpeg",
                     },
+                    None,
+                    None,
                     ctx,
                 )
             rss0, fd0 = _rss_mb(), _open_fd_count()
             samples: list[float] = []
             for i in range(warmup + count):
                 t0 = time.perf_counter_ns()
-                res = await tool.execute(f"{name}-{i}", args, ctx)
+                res = await tool.execute(f"{name}-{i}", args, None, None, ctx)
                 dt_ms = (time.perf_counter_ns() - t0) / 1e6
                 assert res.is_error is False, f"{name} failed: {res.details}"
                 if i >= warmup:

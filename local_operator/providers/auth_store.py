@@ -6230,15 +6230,14 @@ class AuthStore:
                     ]
         # Also copy any live AccountAffinityReceipt entries one-way so
         # wire-affinity providers (Anthropic/OpenAI/Google) hit the parent's
-        # prompt cache on the fork's very first turn.
-        affinity_store = getattr(self, "_account_affinity", None)
-        if affinity_store is not None:
-            copy_fn = getattr(affinity_store, "copy_session_receipts", None)
-            if callable(copy_fn):
-                try:
-                    copy_fn(parent_session_id, child_session_id)
-                except Exception:  # noqa: BLE001
-                    logger.debug("Affinity receipt seed copy failed", exc_info=True)
+        # prompt cache on the fork's very first turn, even on a cold AuthStore
+        # whose on-disk parent receipts have not been warmed into memory yet.
+        try:
+            self._account_affinity_store().copy_session_receipts(
+                parent_session_id, child_session_id
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("Affinity receipt seed copy failed", exc_info=True)
 
     @staticmethod
     def _uses_wire_affinity_lifetime(provider: str) -> bool:

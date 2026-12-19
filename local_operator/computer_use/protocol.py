@@ -859,8 +859,11 @@ def validate_action_for_observation(
             f"current observation {observation.observation_id!r}"
         )
     if isinstance(action, (ClickAction, DoubleClickAction, DragAction, ScrollAction)):
-        frame = observation.frame
-        if frame is None or frame.frame_id != action.frame_id:
+        candidate_frames = ([observation.frame] if observation.frame is not None else []) + list(
+            observation.frames or ()
+        )
+        frame = next((f for f in candidate_frames if f.frame_id == action.frame_id), None)
+        if frame is None:
             raise ValueError(
                 f"pointer action references frame_id {action.frame_id!r} not present in observation"
             )

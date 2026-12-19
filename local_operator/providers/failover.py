@@ -6082,7 +6082,7 @@ async def _stream_with_failover_events(
                 # cascade applies (`read_only`): a decorative call running beside
                 # a user's turn must not move that turn's routing, and restoring
                 # priority is as much a routing decision as removing it.
-                if route_state is not None and not failed_terminal:
+                if route_state is not None and not failed_terminal and not request.isolated:
                     now_settled = int(time.time() * 1000)
                     route_state.settled_verified = True
                     route_state.settled_at_ms = now_settled
@@ -6090,7 +6090,7 @@ async def _stream_with_failover_events(
                         route_state.route_epoch_ms = max(
                             route_state.route_epoch_ms + 1, now_settled
                         )
-                    if pending_fast_refusal is not None and not request.isolated:
+                    if pending_fast_refusal is not None:
                         await route_state.record_fast_refusal(*pending_fast_refusal)
                         pending_fast_refusal = None
                 if not request.isolated:

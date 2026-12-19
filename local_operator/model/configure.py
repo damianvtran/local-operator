@@ -105,7 +105,9 @@ from local_operator.model.registry import (
     unknown_model_info,
 )
 from local_operator.model.speed import supports_fast_mode
-from local_operator.providers.registry import env_secret_is_oauth as _env_secret_is_oauth
+from local_operator.providers.registry import (
+    env_secret_is_oauth as _env_secret_is_oauth,
+)
 from local_operator.session.request_observation import (
     RequestSubscriberHolder,
     build_request_final_observation,
@@ -6272,6 +6274,8 @@ class SessionStreamFn:
         primary after every tool result. Other pins require both that memo and
         the primary cooldown. Clock injection keeps the boundary deterministic.
         """
+        if self._reprobe_pending:
+            return False
         route = self._route_state
         if route.active is None:
             return False
@@ -7518,11 +7522,21 @@ class SessionStreamFn:
 
         async def _refresh() -> None:
             try:
-                await self.preflight_usage(model, consume_boundary=False, non_blocking_sticky=False)
+                if self._closed:
+                    return
+                await self.preflight_usage(
+                    model,
+                    consume_boundary=False,
+                    non_blocking_sticky=False,
+                    bypass_boundary=True,
+                )
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001
                 logger.debug("background usage refresh failed", exc_info=True)
+            finally:
+                if self._bg_usage_refresh_task is asyncio.current_task():
+                    self._bg_usage_refresh_task = None
 
         self._bg_usage_refresh_task = loop.create_task(_refresh())
 
@@ -7531,6 +7545,8 @@ class SessionStreamFn:
         model: ModelSpec,
         *,
         consume_boundary: bool = True,
+        non_blocking_sticky: bool = True,
+        bypass_boundary: bool = False,
     ) -> None:
         """Check reliable OAuth quota once per user-message boundary.
 
@@ -7564,11 +7580,16 @@ class SessionStreamFn:
         # A hub-requested re-probe (``request_reprobe``) opens the gate like a
         # message boundary for the QUOTA half only, and resets the memo so the
         # probe is not answered by the reading that placed the pin.
-        reprobe = self._reprobe_pending
+        reprobe = self._reprobe_pending and not bypass_boundary
         if reprobe:
             self._reprobe_pending = False
             self._usage_checked_at = 0.0
-        if not self._message_boundary_pending and not recheck_due and not reprobe:
+        if (
+            not bypass_boundary
+            and not self._message_boundary_pending
+            and not recheck_due
+            and not reprobe
+        ):
             return
         # The boundary token also gates effort CLASSIFICATION in ``__call__``;
         # a switch-time probe (``consume_boundary=False``) must not spend it,
@@ -7576,7 +7597,7 @@ class SessionStreamFn:
         # effort grading.
         if consume_boundary:
             self._message_boundary_pending = False
-        if recheck_due:
+        if recheck_due and not bypass_boundary:
             self._quota_recheck_for = None
         if self._route_state.active is not None:
             # A boundary re-check counts as the interval's probe, so a chatty
@@ -7591,7 +7612,8 @@ class SessionStreamFn:
         live_quota_reprobe = retry.usage_aware_fallback and self._route_state.quota_pinned
 
         if (
-            self._in_stream_call_preflight
+            non_blocking_sticky
+            and self._in_stream_call_preflight
             and live_quota_reprobe
             and not reprobe
             and self._route_state.active is not None

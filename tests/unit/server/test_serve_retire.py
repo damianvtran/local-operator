@@ -723,6 +723,7 @@ def test_the_create_route_does_not_call_every_failure_a_retirement(
             draft_id: Any = None,
             purpose: Any = None,
             temporary: Any = False,
+            shape: str | None = None,
         ) -> str:
             # ``model``, ``draft_id``, ``purpose`` and ``temporary`` because the
             # create route passes the birth selection, the pane's minted warm

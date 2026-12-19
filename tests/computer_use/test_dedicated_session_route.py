@@ -1131,8 +1131,9 @@ async def test_deleted_or_replaced_receipt_db_fails_closed_for_pending_and_finis
     """BLOCKER-2: Deleting or replacing desktop-receipts.db never mints a duplicate."""
     import sqlite3
 
+    real_create = DesktopSessions.create
+    real_write = registry.write_record
     if claim_kind == "pending":
-        real_create = DesktopSessions.create
 
         async def create_then_crash(self, *args, **kwargs):
             await real_create(self, *args, **kwargs)
@@ -1140,7 +1141,6 @@ async def test_deleted_or_replaced_receipt_db_fails_closed_for_pending_and_finis
 
         monkeypatch.setattr(DesktopSessions, "create", create_then_crash)
     else:
-        real_write = registry.write_record
 
         def crash_before_id_persist(root, record, *, replace=None):
             if record.session_id is not None:
@@ -1323,3 +1323,25 @@ async def test_computer_origin_allows_benign_metadata_and_rejects_foreign_owner(
         refusal = await client.post(ROUTE, json={"binding": "default", "create": False})
         assert refusal.status_code == 409, refusal.text
         assert refusal.json()["detail"]["code"] == "computer_session_origin"
+
+
+@pytest.mark.asyncio()
+async def test_probe_fast_path_rejects_mismatched_pool_root_409(
+    isolated_root: Path,
+    tmp_path: Path,
+) -> None:
+    """R2-M2: create=False fast probe checks canonical pool root and returns 409 on mismatch."""
+    other_root = tmp_path / "other-config-root"
+    other_root.mkdir()
+    foreign_pool = DesktopSessions(other_root)
+    try:
+        async with running_app(isolated_root) as (app, client):
+            app.state.desktop_sessions = foreign_pool
+            refusal = await client.post(ROUTE, json={"binding": "default", "create": False})
+            assert refusal.status_code == 409, refusal.text
+            assert refusal.json()["detail"] == {
+                "code": "computer_session_owner_unknown",
+                "retryable": False,
+            }
+    finally:
+        await foreign_pool.close()

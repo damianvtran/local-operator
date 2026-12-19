@@ -6078,6 +6078,7 @@ async def _construct_child_session(
         and effective_child_model.model_id == parent_session.model.model_id
     )
     child_primary_selector = f"{effective_child_model.provider}/{effective_child_model.model_id}"
+    child_stream: Any
     if callable(fork_stream):
         try:
             child_stream = fork_stream(
