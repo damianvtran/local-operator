@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "cli.services_status",
-  "history_sha256": "aaa6346dadd508df18d487e15e14d634d9fbef3aabc0b6ac3e9dd0bf626f16a6",
+  "history_sha256": "7281a9c622cc1b834e9fff4c05f11411f12067465c9f74676d31ad45cf5a2c27",
   "entries": [
     {
       "locale": "hi",
@@ -91,6 +91,33 @@
       },
       "status": "translated",
       "note": "Translator-only receipt, PR #5478 (fix/pipx-disk-build) at English head ce9282819. New keys translated: restart_inplace_no_build, install_inplace_no_build, serve_inplace_no_build, serve_inplace_drift, serve_inplace_advice. Removed keys restart_inplace_no_pointer, install_inplace_no_pointer, serve_inplace_no_pointer are absent from en and this locale. The other 14 keys are byte-identical to the last passed row's target. Placeholders ({kind}, {name}, {serving}, {installed}) and every backticked command preserved byte-for-byte (checked by script); pipx, uv, lop, serve and the 'install:' status label kept verbatim. The no_build sentences scope to serve daemons only, and restart_inplace_no_build keeps the sentence that supervised daemons are still restarted. Independent audit NOT completed: hi must not be treated as carrying an audited cli.services_status until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and i18n/style-guides/hi.md; terminology follows the audited PR #5470 rows in cli.services_status and cli.update_daemons. Hashes are of this checkout's committed-file bytes (worktree fix/pipx-disk-build), not the installed pipx runtime. No rendered, pseudo, RTL-visual or native-speaker audit claimed."
+    },
+    {
+      "locale": "hi",
+      "namespace": "cli.services_status",
+      "source_sha256": "83e4247efc83357b51478c3a063acdddbb6eaa8e7b07e00de47a5fe85b0cc009",
+      "context_sha256": "5a43c6daf9d7d4865205aa5b2e04820d9eca6bc9fd8995402574ca29caf54720",
+      "target_sha256": "8dd24726d69014083b413e4cea9eec036d6a5c18cb667b88cdc46ff633409ff0",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5478 translator-only pass; independent of the English author)",
+        "session": "401941cd57cd",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-19"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team, independent consolidated pass; did not author the translator bytes)",
+        "session": "6cb5bfefea23",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-19",
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "keys_audited": 5,
+      "note": "Independent consolidated i18n-auditor pass, PR #5478 (fix/pipx-disk-build) on translator head 64ba47796a; en source_sha256 83e4247efc83…, context 5a43c6daf9d7…. Scope: 5 new keys (restart_inplace_no_build, install_inplace_no_build, serve_inplace_no_build, serve_inplace_drift, serve_inplace_advice); the 3 removed *_inplace_no_pointer keys are absent from en and this locale (key set equals en); the other 14 keys are byte-identical to origin/main and to the last passed row. Read each value against i18n/glossary.md, i18n/style-guides/hi.md, the en context sidecar, the call sites in services.py (restart warning, status install line, serve action line, per-daemon drift warning, advice) and the audited PR #5470 rows. Mechanical, by script over all 5 keys: placeholders ({kind}, {name}, {serving}, {installed}) and every backticked command byte-identical to en; pipx/pip, lop, serve verbatim; no bidi control characters; final stop matches en (or the locale's own stop); install_inplace_no_build opens with the verbatim English 'install: ' label (kept, as ruled in #5470: it shares a slot with hardcoded English install: lines). Meaning: every no_build line is scoped to serve daemons, and restart_inplace_no_build keeps that `lop services restart` still restarts the supervised daemons; serve_inplace_advice reads as advice, not failure. Terminology matches the #5470 rows (generation pointer, build, serve daemon, supervised). Ruling: drift word order '{name} अभी {serving} पर है, लेकिन इंस्टॉल {installed} है' accepted — natural subject-first order, अभी separates the two Latin runs. 'सुपरवाइज़्ड डेमन' differs from the glossary cell निगरानी में but is the rendering the audited hi rows already use for the same phrase (cli.update_daemons.migrate_next_services, cli.services_help); kept for consistency, nit recorded. Restart already carries the emphasis with 'किसी भी'. Findings: 0 blocker / 0 major / 1 minor, FIXED by the auditor in place: drift 'उसे कोई सिग्नल' → 'उसे कोई भी सिग्नल' (NOTHING emphasis, matching the restart row and the ur fix). Correction applied by the auditor; that corrected string has no second independent audit. Translator session 401941cd57cd and this auditor session 6cb5bfefea23 are separate agent sessions on the same model id; no fallback observed. No rendered, pseudo-loc, RTL-visual or native-speaker check is claimed."
     }
   ]
 }
