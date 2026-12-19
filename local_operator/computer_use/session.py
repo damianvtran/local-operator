@@ -1227,6 +1227,7 @@ class ComputerSession(Session):
                 self._computer_turn_generation += 1
                 self._active_ledger = None
                 self._system2_computer_active = False
+                self._turn_reflex_abort = None
             await super().prompt(
                 text,
                 images,
@@ -1267,8 +1268,8 @@ class ComputerSession(Session):
         self._active_ledger = ledger
         escalation_gate = _EscalationGate(escalated=False)
         self._turn_visible_output_started = False
-        turn_reflex_abort = AbortSignal()
-        self._turn_reflex_abort = turn_reflex_abort
+        turn_reflex_abort: AbortSignal | None = None
+        self._turn_reflex_abort = None
         messages_before_turn = len(self._context.messages)
 
         try:
@@ -1391,7 +1392,12 @@ class ComputerSession(Session):
             else:
                 # Default (Fix #5): true parallel t=0 launch — start Lane 1 and
                 # System 2 concurrently with pre-output short-circuit enabled.
+                # Arm ``_turn_reflex_abort`` ONLY on this track so non-reflex
+                # tracks (``no_mini_ack``, ``headstart_220ms``, bypass turns)
+                # leave ``LoopConfig.reflex_preempt`` as ``None``.
                 ledger.reflex_outcome = "parallel_s2"
+                turn_reflex_abort = AbortSignal()
+                self._turn_reflex_abort = turn_reflex_abort
                 abort = AbortSignal()
                 self._reflex_abort = abort
                 self._reflex_task = asyncio.create_task(
@@ -1447,7 +1453,7 @@ class ComputerSession(Session):
                     ledger.reflex_completed_alone = True
                     await self._finalize_reflex_assistant_message(ledger.reflex_final_text)
         finally:
-            if self._turn_reflex_abort is turn_reflex_abort:
+            if turn_reflex_abort is not None and self._turn_reflex_abort is turn_reflex_abort:
                 self._turn_reflex_abort = None
             if self._computer_turn_generation == generation:
                 self._cancel_reflex_lane("turn_complete")

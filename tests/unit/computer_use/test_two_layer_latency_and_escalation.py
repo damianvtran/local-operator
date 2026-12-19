@@ -2586,3 +2586,242 @@ def test_worker_rolling_compaction_respects_signed_thinking_boundary() -> None:
     for i in (11, 12):
         assert not by_id[f"msg-sig-tool-{i}"].text.startswith("[compacted observation ")
         assert any(isinstance(b, ImageContent) for b in by_id[f"msg-sig-tool-{i}"].content)
+
+
+@pytest.mark.asyncio()
+async def test_reflex_preempt_scoped_strictly_to_parallel_computer_reflex_turns(
+    isolated_env: Path,
+) -> None:
+    """Ordinary Sessions & non-reflex ComputerSession turns keep reflex_preempt=None.
+
+    Regression test for Merge Gate 50515116344: allocating ``AbortSignal()``
+    unconditionally on base ``Session._run_turn`` set ``defer_message_start`` on
+    every ordinary session and subagent, breaking child-attribution progress
+    stamps and parked-wait steer wake before the first stream token arrived.
+    """
+    # 1. Ordinary Session: reflex_preempt is None, MessageStartEvent fires BEFORE
+    #    any stream token arrives, and _abort_active_turn() is a no-op.
+    ordinary_dir = isolated_env / "sessions" / "ordinary_no_reflex"
+    ordinary_dir.mkdir(parents=True)
+    stream_entered = asyncio.Event()
+    release_stream = asyncio.Event()
+    ordinary_preempts: list[Any] = []
+
+    async def _ordinary_stream(request: Any, signal: Any = None):
+        del request, signal
+        stream_entered.set()
+        await release_stream.wait()
+        yield StreamStartEvent()
+        yield StreamTextDelta(delta="Ordinary answer.")
+        yield StreamEndEvent(stop_reason="stop")
+
+    ordinary = Session(
+        transcript=Transcript(ordinary_dir),
+        model=build_model_spec("anthropic", "claude-opus-5-5"),
+        stream_fn=_ordinary_stream,
+        tools=[],
+        system_blocks_provider=lambda _m=None: ["System"],
+        cwd=str(isolated_env),
+    )
+    orig_ordinary_run = ordinary._loop.run
+
+    def _spy_ordinary_run(
+        initial_messages: Any,
+        context: Any,
+        config: Any,
+        signal: Any = None,
+        generation: int = 0,
+    ) -> Any:
+        ordinary_preempts.append(config.reflex_preempt)
+        return orig_ordinary_run(initial_messages, context, config, signal, generation)
+
+    ordinary._loop.run = _spy_ordinary_run  # type: ignore[method-assign]
+    ordinary_events: list[Any] = []
+    ordinary.subscribe(lambda ev: ordinary_events.append(ev))
+
+    try:
+        prompt_task = asyncio.create_task(ordinary.prompt("Hello ordinary session"))
+        await asyncio.wait_for(stream_entered.wait(), timeout=5.0)
+
+        # Zero stream tokens have been yielded yet, yet MessageStartEvent for the
+        # assistant row MUST already be emitted and reflex_preempt MUST be None.
+        assert ordinary_preempts == [None]
+        assert ordinary._turn_reflex_abort is None
+        assert ordinary._abort_active_turn("reflex_resolved") is False
+        pre_token_asst_starts = [
+            ev
+            for ev in ordinary_events
+            if isinstance(ev, MessageStartEvent)
+            and isinstance(ev.message, Message)
+            and ev.message.role == "assistant"
+        ]
+        assert len(pre_token_asst_starts) == 1
+
+        release_stream.set()
+        await asyncio.wait_for(prompt_task, timeout=5.0)
+        assert isinstance(ordinary._context.messages[-1], Message)
+        assert ordinary._context.messages[-1].text == "Ordinary answer."
+    finally:
+        release_stream.set()
+        await ordinary.dispose()
+
+    # 2. ComputerSession: no_mini_ack & bypass turns leave reflex_preempt=None
+    #    and emit MessageStartEvent pre-token; parallel t=0 reflex turns arm
+    #    reflex_preempt, suppress phantom S2 MessageStart/MessageEnd on
+    #    reflex_resolved, and clear _turn_reflex_abort cleanly in finally.
+    cs_dir = isolated_env / "sessions" / "computer_reflex_scope"
+    cs_dir.mkdir(parents=True)
+    cs_s2_entered = asyncio.Event()
+    cs_s2_release = asyncio.Event()
+    cs_preempts: list[Any] = []
+
+    async def _cs_stream(request: Any, signal: Any = None):
+        if getattr(request, "isolated", False):
+            # Wait until S2 has entered its provider stream so we specifically
+            # exercise mid-flight pre-output short-circuiting.
+            await asyncio.wait_for(cs_s2_entered.wait(), timeout=5.0)
+            body = {
+                "intent_class": "instant_answer",
+                "action_kind": "hud_answer",
+                "confidence": 0.99,
+                "needs_system2": False,
+                "hud_step": "Answering",
+                "hud_text": "Reflex 42.",
+                "speak": False,
+            }
+            yield StreamStartEvent()
+            yield StreamTextDelta(delta=json.dumps(body))
+            yield StreamEndEvent(stop_reason="stop")
+            return
+
+        cs_s2_entered.set()
+        # Wait until either explicitly released (non-reflex tracks) or aborted by reflex.
+        while not cs_s2_release.is_set():
+            if signal is not None and signal.aborted:
+                return
+            await asyncio.sleep(0.005)
+        yield StreamStartEvent()
+        yield StreamTextDelta(delta="System 2 answer.")
+        yield StreamEndEvent(stop_reason="stop")
+
+    cs = ComputerSession(
+        transcript=Transcript(cs_dir),
+        model=build_model_spec("anthropic", "claude-opus-5-5"),
+        stream_fn=_cs_stream,
+        tools=[],
+        system_blocks_provider=lambda _m=None: ["Head0", "Head1", "Tail"],
+        cwd=str(isolated_env),
+    )
+    orig_cs_run = cs._loop.run
+
+    def _spy_cs_run(
+        initial_messages: Any,
+        context: Any,
+        config: Any,
+        signal: Any = None,
+        generation: int = 0,
+    ) -> Any:
+        cs_preempts.append(config.reflex_preempt)
+        return orig_cs_run(initial_messages, context, config, signal, generation)
+
+    cs._loop.run = _spy_cs_run  # type: ignore[method-assign]
+    cs_events: list[Any] = []
+    cs.subscribe(lambda ev: cs_events.append(ev))
+
+    no_mini_tiers = ResolvedModelTiers(
+        large=TierTarget("anthropic", "claude-opus-5-5", source="session_default"),
+        mid=None,
+        mini=None,
+    )
+    parallel_tiers = ResolvedModelTiers(
+        large=TierTarget("anthropic", "claude-opus-5-5", source="session_default"),
+        mid=TierTarget("anthropic", "claude-sonnet-5-5", source="same_provider"),
+        mini=TierTarget("anthropic", "claude-haiku-4-5-20251001", source="same_provider"),
+    )
+    live_snap = FrontmostContextSnapshot(
+        captured_at_ms=int(time.time() * 1000),
+        focus_epoch=1,
+        app_id="com.apple.Notes",
+        app_name="Notes",
+        window_title="Scratch",
+        secure_input=False,
+        running_apps=(("com.apple.Notes", "Notes"),),
+        active_worker_id=None,
+        active_worker_goal=None,
+        aida_name="Aida",
+        companion_available=True,
+    )
+    assert cs._desktop_context_cache is not None
+    cs._desktop_context_cache.seed(live_snap)
+
+    try:
+        # 2a. no_mini_ack track: reflex_preempt is None and MessageStartEvent fires pre-token.
+        cs._tier_resolver.resolve = lambda *a, **kw: no_mini_tiers  # type: ignore[method-assign]
+        t_no_mini = asyncio.create_task(cs.prompt("No mini turn"))
+        await asyncio.wait_for(cs_s2_entered.wait(), timeout=5.0)
+        assert cs_preempts == [None]
+        assert cs._turn_reflex_abort is None
+        assert cs._abort_active_turn("reflex_resolved") is False
+        assert any(
+            isinstance(ev, MessageStartEvent)
+            and isinstance(ev.message, Message)
+            and ev.message.role == "assistant"
+            for ev in cs_events
+        )
+        cs_s2_release.set()
+        await asyncio.wait_for(t_no_mini, timeout=5.0)
+
+        # 2b. Bypass turn (harness_injected=True) with mini configured: still reflex_preempt=None.
+        cs._tier_resolver.resolve = lambda *a, **kw: parallel_tiers  # type: ignore[method-assign]
+        cs_events.clear()
+        cs_preempts.clear()
+        cs_s2_entered.clear()
+        cs_s2_release.clear()
+        t_bypass = asyncio.create_task(cs.prompt("Bypass turn", harness_injected=True))
+        await asyncio.wait_for(cs_s2_entered.wait(), timeout=5.0)
+        assert cs_preempts == [None]
+        assert cs._turn_reflex_abort is None
+        assert any(
+            isinstance(ev, MessageStartEvent)
+            and isinstance(ev.message, Message)
+            and ev.message.role == "assistant"
+            for ev in cs_events
+        )
+        cs_s2_release.set()
+        await asyncio.wait_for(t_bypass, timeout=5.0)
+
+        # 2c. Parallel t=0 reflex turn: reflex_preempt is armed, reflex_resolved
+        #     suppresses phantom S2 MessageStart/MessageEnd, and finally clears it.
+        cs_events.clear()
+        cs_preempts.clear()
+        cs_s2_entered.clear()
+        cs_s2_release.clear()
+        await asyncio.wait_for(cs.prompt("What is 6 times 7?"), timeout=5.0)
+
+        assert len(cs_preempts) == 1
+        assert cs_preempts[0] is not None
+        assert cs_preempts[0].aborted is True
+        assert cs._turn_reflex_abort is None
+
+        asst_starts = [
+            ev
+            for ev in cs_events
+            if isinstance(ev, MessageStartEvent)
+            and isinstance(ev.message, Message)
+            and ev.message.role == "assistant"
+        ]
+        asst_ends = [
+            ev
+            for ev in cs_events
+            if isinstance(ev, MessageEndEvent)
+            and isinstance(ev.message, Message)
+            and ev.message.role == "assistant"
+        ]
+        assert len(asst_starts) == 1 and len(asst_ends) == 1
+        assert isinstance(asst_starts[0].message, Message)
+        assert asst_starts[0].message.text == "Reflex 42."
+        assert isinstance(asst_ends[0].message, Message)
+        assert asst_ends[0].message.text == "Reflex 42."
+    finally:
+        cs_s2_release.set()
+        await cs.dispose()

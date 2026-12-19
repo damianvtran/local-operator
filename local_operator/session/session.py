@@ -15807,13 +15807,16 @@ class Session:
     def _abort_active_turn(self, reason: str = "reflex_resolved") -> bool:
         """Pre-output turn short-circuit signal (never marks user abort or failover failure).
 
+        Only fires when a parallel reflex turn has armed ``self._turn_reflex_abort``.
         Unlike :meth:`abort`, this never flips ``_abort_requested`` or
         ``self._signal``, so provider failover never records a failure and the
         loop closes the turn cleanly via ``stop_reason="reflex_resolved"``.
         """
-        fired = False
         reflex_abort = self._turn_reflex_abort
-        if reflex_abort is not None and not reflex_abort.aborted:
+        if reflex_abort is None:
+            return False
+        fired = False
+        if not reflex_abort.aborted:
             reflex_abort.abort(reason)
             fired = True
         preempt = self._active_stream_preempt
@@ -31112,10 +31115,13 @@ class Session:
         signal = AbortSignal()
         self._signal = signal
         self._turn_visible_output_started = False
-        _owned_reflex_abort = self._turn_reflex_abort is None
-        reflex_abort = AbortSignal() if _owned_reflex_abort else self._turn_reflex_abort
-        if _owned_reflex_abort:
-            self._turn_reflex_abort = reflex_abort
+        # Only ComputerSession parallel reflex turns arm ``_turn_reflex_abort``
+        # before invoking ``super().prompt(...)``. Ordinary sessions, subagents,
+        # and non-reflex turns MUST pass ``reflex_preempt=None`` so ``AgentLoop``
+        # emits the opening ``MessageStartEvent`` immediately before any tokens
+        # arrive (preserving child-attribution progress stamps and parked-wait
+        # steer wake semantics).
+        reflex_abort = self._turn_reflex_abort
         if self._abort_requested:
             # An abort that landed between the drop check above and here — a
             # Ctrl+C in the microseconds this turn took to start. Honour it on
@@ -32595,8 +32601,6 @@ class Session:
                 cancel_workers=_turn_aborted,
             )
             self._signal = None
-            if _owned_reflex_abort and self._turn_reflex_abort is reflex_abort:
-                self._turn_reflex_abort = None
             self._is_streaming = False
             # WAKE-DEFERRAL end stamp: only a turn that admitted an operator
             # message opens the quiet window. Set here (turn END), not at
