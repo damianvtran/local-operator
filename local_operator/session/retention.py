@@ -217,10 +217,11 @@ DESKTOP_PURPOSE_KEY = "purpose"
 DESKTOP_SHAPE_KEY = "shape"
 COMPUTER_SHAPE = "computer"
 
-#: Dedicated Computer sessions are born without an origin sidecar.  An empty
-#: origin is accepted for compatibility with an explicitly unmarked directory;
-#: every non-empty value is a different authority domain and fails closed.
-COMPUTER_ORIGIN_ALLOWLIST: frozenset[str] = frozenset({""})
+#: Dedicated Computer sessions are stamped with ``computer-copilot`` (and legacy
+#: PR #5447 sessions may carry an empty/missing origin until lazily migrated).
+#: Every other non-empty origin belongs to a different authority domain and
+#: fails closed.
+COMPUTER_ORIGIN_ALLOWLIST: frozenset[str] = frozenset({"", "computer-copilot"})
 
 
 class ComputerOriginError(ValueError):
@@ -299,7 +300,12 @@ def validate_computer_origin(session_dir: Path) -> None:
 def validate_computer_session_dir(session_dir: Path) -> None:
     """Apply Computer's origin/purpose boundary before any runtime shaping."""
 
-    if read_desktop_shape(session_dir) != COMPUTER_SHAPE:
+    from local_operator.resume import ORIGIN_COMPUTER_COPILOT, session_origin
+
+    if (
+        read_desktop_shape(session_dir) != COMPUTER_SHAPE
+        and session_origin(session_dir) != ORIGIN_COMPUTER_COPILOT
+    ):
         return
     validate_computer_origin(session_dir)
     if read_desktop_purpose(session_dir):

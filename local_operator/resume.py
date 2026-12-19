@@ -174,6 +174,16 @@ ORIGIN_AGENT_WORKSTREAM = "agent-workstream"
 #: a listing" — is one no existing value gives.
 ORIGIN_AGENT_CONFIG = "agent-config"
 
+#: Dedicated internal Local Operator Computer session origin.
+#:
+#: Deliberately ABSENT from :data:`USER_ORIGINS` (so it stays unlisted across
+#: Desktop sidebar, TUI ``/resume``, machine-wide ``desktop_feed``, mobile
+#: session list, first-run scan, and search) and ABSENT from
+#: ``cleanup.deletable_origins()`` (durable across restarts), while explicitly
+#: admitted by exact equality through :func:`_door_may_open` in
+#: :mod:`local_operator.server.utils.desktop_sessions`.
+ORIGIN_COMPUTER_COPILOT = "computer-copilot"
+
 #: Origins that are still the user's own conversation, so :func:`is_user_session`
 #: keeps listing them.
 #:
