@@ -85,7 +85,7 @@ MAX_FINISHER_CLAIM_CHARS = 1_500
 
 #: Tools always stripped from the Finisher's tool surface: coordination,
 #: delegation, scheduling, persistent profile/memory/config/secret writes,
-#: destructive admin deletes, and user prompts.
+#: destructive admin deletes, cross-session fleet status, and user prompts.
 FINISHER_EXCLUDED_TOOLS: frozenset[str] = frozenset(
     {
         "task",
@@ -97,6 +97,7 @@ FINISHER_EXCLUDED_TOOLS: frozenset[str] = frozenset(
         "notify",
         "send",
         "sessions",
+        "overview",
         "team",
         "team_delete",
         "agent",
