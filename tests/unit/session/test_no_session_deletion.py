@@ -5697,6 +5697,14 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "Atomically publishes an O_EXCL 0600 temp FILE onto sessions/.cleanup-log.jsonl, "
         "sessions/.compression-log.jsonl, or run/storage-hygiene.json; never a session dir.",
     ),
+    (
+        "local_operator/providers/usage_cache.py::UsageCacheStore._quarantine_corrupt_db",
+        "os.replace",
+        "Renames the regular FILE usage_cache.db (and its -wal/-shm sidecars) to a sibling "
+        ".corrupt-<ts> name after quick_check proved it damaged; refuses a non-file path, "
+        "never touches sessions/ or any directory.",
+        2,
+    ),
 )
 
 
