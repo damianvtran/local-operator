@@ -13,9 +13,9 @@
   "cli.services_status.supervision_unknown": "نگرانی نامعلوم: کوئی systemd یونٹ معلوم نہیں ہو سکا",
   "cli.services_status.unsupervised_scope": "نگرانی سے باہر: {scope}؛ systemd اسے دوبارہ شروع نہیں کر سکتا",
   "cli.services_status.unsupervised_unknown": "نگرانی سے باہر: کوئی systemd یونٹ نہیں ملا؛ systemd اسے دوبارہ شروع نہیں کر سکتا",
-  "cli.services_status.restart_inplace_no_build": "انتباہ: یہ جنریشن پوائنٹر کے بغیر {kind} انسٹالیشن ہے اور اس کا بلڈ پڑھا نہیں جا سکا، اس لیے کوئی serve ڈیمن نئے بلڈ پر منتقل نہیں ہو سکتا اور کسی serve ڈیمن کو سگنل نہیں بھیجا گیا۔ `lop services restart` پھر بھی زیرِ نگرانی ڈیمنز کو دوبارہ شروع کرتا ہے۔ `lop install migrate` اور پھر `lop services restart` چلائیں، یا ایپ اور اس کے ڈیمنز دوبارہ شروع کریں۔",
+  "cli.services_status.restart_inplace_no_build": "انتباہ: یہ جنریشن پوائنٹر کے بغیر {kind} انسٹالیشن ہے اور اس کا بلڈ پڑھا نہیں جا سکا، اس لیے کوئی serve ڈیمن نئے بلڈ پر منتقل نہیں ہو سکتا اور کسی بھی serve ڈیمن کو سگنل نہیں بھیجا گیا۔ `lop services restart` پھر بھی زیرِ نگرانی ڈیمنز کو دوبارہ شروع کرتا ہے۔ `lop install migrate` اور پھر `lop services restart` چلائیں، یا ایپ اور اس کے ڈیمنز دوبارہ شروع کریں۔",
   "cli.services_status.install_inplace_no_build": "install: جنریشن پوائنٹر کے بغیر {kind} انسٹالیشن، جس کا بلڈ پڑھا نہیں جا سکا، اس لیے اس سے serve ڈیمنز کا موازنہ نہیں کیا جا سکتا",
   "cli.services_status.serve_inplace_no_build": "کوئی جنریشن پوائنٹر نہیں اور بلڈ پڑھا نہیں جا سکا، اس لیے کوئی serve ڈیمن خودکار طور پر منتقل نہیں ہو سکتا؛ `lop install migrate` اور پھر `lop services restart` چلائیں، یا ایپ اور اس کے ڈیمنز دوبارہ شروع کریں",
-  "cli.services_status.serve_inplace_drift": "انتباہ: {name} ابھی {serving} پر ہے، مگر انسٹالیشن {installed} ہے؛ اسے کوئی سگنل نہیں بھیجا گیا",
+  "cli.services_status.serve_inplace_drift": "انتباہ: {name} ابھی {serving} پر ہے، مگر انسٹالیشن {installed} ہے؛ اسے کوئی بھی سگنل نہیں بھیجا گیا",
   "cli.services_status.serve_inplace_advice": "اس انسٹالیشن میں جنریشن پوائنٹر نہیں ہے، اس لیے `lop services restart` کسی serve ڈیمن کو نئے بلڈ پر منتقل نہیں کر سکتا۔ ایپ یا `lop serve` دوبارہ شروع کریں، یا `lop install migrate` اور پھر `lop services restart` چلائیں۔"
 }
