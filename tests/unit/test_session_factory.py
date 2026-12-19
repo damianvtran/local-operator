@@ -2539,12 +2539,15 @@ def test_marking_a_session_never_takes_the_run_down(tmp_path: Path, monkeypatch)
     take down a delegated task for a directory a retention sweep just removed
     or a volume that went read-only.
     """
+    from local_operator import atomic_files
+
     target = tmp_path / "sessions" / "child"
 
     def denied(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
         raise PermissionError("read-only volume")
 
     monkeypatch.setattr(Path, "write_text", denied)
+    monkeypatch.setattr(atomic_files.os, "open", denied)
     resume_mod.mark_session_origin(target, resume_mod.ORIGIN_SUBAGENT)
     monkeypatch.undo()
     assert resume_mod.is_user_session(target)
@@ -8084,6 +8087,7 @@ async def test_create_session_applies_only_the_computer_copilot_preamble(
     from local_operator.agents import AgentRegistry
     from local_operator.analytics.recorder import reset_recorder_for_test
     from local_operator.analytics.store import AnalyticsStore
+    from local_operator.computer_use.session import ComputerSession
     from local_operator.config import ConfigManager
     from local_operator.server.utils.desktop_sessions import write_desktop_marker
     from local_operator.session_factory import COMPUTER_COPILOT_PREAMBLE
@@ -8112,11 +8116,17 @@ async def test_create_session_applies_only_the_computer_copilot_preamble(
             ConfigManager(run_root),
             AgentRegistry(run_root),
         )
-        assert isinstance(ordinary, Session) and isinstance(computer, Session)
+        assert isinstance(ordinary, Session) and not isinstance(ordinary, ComputerSession)
+        assert isinstance(computer, ComputerSession)
         assert ordinary._goal_state.run_brief == ""
-        assert computer._goal_state.run_brief == COMPUTER_COPILOT_PREAMBLE
+        assert computer._goal_state.run_brief.startswith(COMPUTER_COPILOT_PREAMBLE)
+        assert "computer_hud" in computer._goal_state.run_brief
         assert computer._goal_state.run_brief_tag == "computer-copilot"
-        assert [tool.name for tool in computer._tools] == [tool.name for tool in ordinary._tools]
+        ordinary_names = [tool.name for tool in ordinary._tools]
+        computer_names = [tool.name for tool in computer._tools]
+        assert "computer_hud" not in ordinary_names
+        assert "computer_hud" in computer_names
+        assert [name for name in computer_names if name != "computer_hud"] == ordinary_names
         assert computer.model.model_dump() == ordinary.model.model_dump()
         for fragment in (
             "Answer simple questions directly.",
