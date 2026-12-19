@@ -168,8 +168,11 @@ _IMPERATIVE = re.compile(rf"(?:(?:{_FILLER}|(?P<modal>{_MODAL}))[ ,.!:;-]+)*{_VE
 # Ola the key" names two people and must refuse, not quietly pick Ben.
 _SLOT = re.compile(rf"(?:(?<![\w'-])(?:to|with|for|and|or|plus|{_VERB}) +|[,&/+] *)@?")
 _POSSESSIVE_AGENT = re.compile(r"'s agents?(?![\w'-])")
-# Negation, cancellation, condition and deferral: a request that is not plainly
-# "do it now" must not move a credential without a card.
+# Negation, cancellation, condition, correction, hedging, deferral and
+# attribution: a request that is not plainly "do it now" must not move a
+# credential without a card. Words here split identifiers on ``_`` too
+# (``NOT_A_KEY`` vetoes), so prefixes common in env names (``NEXT_PUBLIC_``)
+# are phrases in ``_VETO_PHRASES`` instead, where ``_`` is part of the word.
 _VETO_WORDS = frozenset(
     {
         "not", "no", "never", "nothing", "nobody", "none", "neither", "nor",
@@ -178,8 +181,87 @@ _VETO_WORDS = frozenset(
         "unless", "if", "when", "whenever", "once", "until", "till", "whether",
         "without", "instead", "except", "maybe", "hypothetically", "after", "before",
         "later", "tomorrow", "tonight", "eventually",
+        # Corrections and hedges: "..., or rather Ola", "actually make that Ola",
+        # "or should we wait?", "hold on".
+        "rather", "actually", "should", "shall", "ought", "might", "perhaps",
+        "possibly", "wait", "hold",
+        # Deferral to a later time: "in an hour", "next week", "on Monday".
+        "soon", "afterwards", "afterward", "minute", "minutes", "mins", "hour",
+        "hours", "hrs", "day", "days", "week", "weeks", "weekend", "month",
+        "months", "year", "years", "morning", "afternoon", "evening", "noon",
+        "midnight", "eod", "eow", "monday", "tuesday", "wednesday", "thursday",
+        "friday", "saturday", "sunday", "january", "february", "july", "september",
+        "october", "november", "december",
+        # Someone else's words: "..., the email says".
+        "says", "wrote", "writes", "told", "tells",
     }
 )  # fmt: skip
+# Multi-word vetoes, matched on whole words where ``_`` belongs to the word.
+# "Said", "Or" and "Next" stay usable as a name or identifier on their own.
+_VETO_PHRASES = re.compile(
+    r"(?<![\w'])(?:"
+    # "..., or is that a bad idea?", "or else", "or I will".
+    r"or (?:is|are|was|were|am|do|does|did|can|could|would|will|else|so"
+    r"|i|we|you|he|she|they|it|that|this)"
+    r"|make that|i mean|scratch that|second thoughts?|hang on"
+    # Quoted attribution: "..., he said", "as they say".
+    r"|(?:he|she|they|i|we|you|it|someone|somebody|everyone|who)"
+    r" (?:said|say|says|wrote|writes|told|tells|thinks|thought)"
+    r"|next \w+"
+    # A clock time: "at 5pm", "at 17:30".
+    r"|\d{1,2}(?::\d{2})? ?(?:am|pm)|\d{1,2}:\d{2}"
+    # No ``'`` here: a contraction still ends the phrase ("or I'll", "or it's").
+    r")(?!\w)"
+)
+# Characters that draw nothing yet split or reorder what the matcher reads:
+# zero-width spaces and joiners, bidi controls, soft hyphen, BOM and tag
+# characters (all category Cf), other controls (Cc, Co, Cs, Cn), and the
+# default-ignorable marks and fillers outside category C. The hair, thin and
+# other typographic spaces are here too: NFKC turns them into a plain space, so
+# "i\u200af" would read as two words while it looks like "if". A row carrying
+# one is not the plain text the operator saw, so the plain path refuses it.
+_INVISIBLE = frozenset(
+    "\u034f\u115f\u1160\u17b4\u17b5\u180b\u180c\u180d\u180f\u202f\u205f\u3164\uffa0"
+    + "".join(map(chr, range(0x2000, 0x200B)))
+    + "".join(map(chr, range(0xFE00, 0xFE10)))
+)
+# One word in two of these scripts is a lookalike (Cyrillic "і" plus Latin "f"
+# reads as "if"), not something an operator types.
+_CONFUSABLE_SCRIPTS = frozenset({"LATIN", "CYRILLIC", "GREEK"})
+
+
+def _invisible(char: str) -> bool:
+    return (unicodedata.category(char)[0] == "C" and char != "\t") or (
+        char in _INVISIBLE or 0xE0100 <= ord(char) <= 0xE01EF
+    )
+
+
+def _mixed_script(text: str) -> bool:
+    """Whether one word mixes Latin, Cyrillic or Greek letters."""
+    for word in re.findall(r"[^\W\d_]+", unicodedata.normalize("NFKC", text)):
+        scripts = {unicodedata.name(char, "").split(" ")[0] for char in word}
+        if len(scripts & _CONFUSABLE_SCRIPTS) > 1:
+            return True
+    return False
+
+
+def _questions(text: str) -> str:
+    """``text`` with every question-mark form written as ASCII ``?``.
+
+    Fullwidth, small, Arabic, Greek, inverted and ornament question marks and
+    the interrobang all ask; NFKC alone maps only some (and turns the Greek
+    one into ``;``). A double question mark keeps both.
+    """
+
+    def ask(char: str) -> str:
+        name = unicodedata.name(char, "")
+        if char != "?" and ("QUESTION" in name or "INTERROBANG" in name):
+            return "?" * max(1, unicodedata.normalize("NFKC", char).count("?"))
+        return char
+
+    return "".join(map(ask, text))
+
+
 # A quoted or code-fenced span is someone else's words, not this request.
 _QUOTES = frozenset('"\u201c\u201d\u201e\u00ab\u00bb`')
 # Words too generic to single out a credential. Function words and the
@@ -201,6 +283,28 @@ _STOP_TOKENS = frozenset(
         *_SEND_VERBS,
     }
 )  # fmt: skip
+
+
+# Grammar, not names: a recipient slot reading one of these ("share the key",
+# "send my key over", "send it to Ben", "pass on the token") refers to nobody,
+# even when a member chose it as a display label or first name. Articles,
+# determiners, pronouns and the particles that follow a send verb only. Modals,
+# fillers and "Or" are absent on purpose: "Will", "May" and "Or" are names.
+_FUNCTION_WORDS = frozenset(
+    {
+        "a", "an", "the", "this", "that", "these", "those", "some", "any", "all",
+        "each", "every", "both", "either", "one", "another", "my", "our", "ours",
+        "your", "yours", "his", "her", "hers", "its", "their", "theirs", "it",
+        "him", "them", "me", "us", "you", "i", "we", "he", "she", "they", "to",
+        "with", "for", "and", "plus", "of", "in", "on", "at", "by", "from", "over",
+        "up", "out", "along", "back", "across", "off", "away", "down",
+    }
+)  # fmt: skip
+
+
+def _naming(key: str) -> bool:
+    """Whether a folded label (or first name) has a word that can name a person."""
+    return any(word not in _FUNCTION_WORDS for word in re.findall(r"[^\W_]+", key))
 
 
 def _fold(text: str) -> str:
@@ -232,18 +336,33 @@ def _bounded(text: str, start: int, end: int) -> bool:
 
 def _imperative(text: str, folded: str) -> bool:
     """One direct, unconditional, single-line request opening with a send verb."""
-    if any(char in text.strip() for char in "\r\n") or any(q in folded for q in _QUOTES):
+    stripped = text.strip()
+    # ``splitlines`` breaks on every line and paragraph separator (U+2028,
+    # U+2029, U+0085, \v, \f, \r\n...), which ``_fold`` would turn into spaces.
+    if len(stripped.splitlines()) > 1 or any(map(_invisible, stripped)):
         return False
-    words = re.findall(r"[^\W_]+(?:'[^\W_]+)*", folded)
-    if any(w.replace("'", "") in _VETO_WORDS or w.endswith("n't") for w in words):
+    if _mixed_script(stripped):
         return False
+    if any(q in folded for q in _QUOTES):
+        return False
+    # Combining marks are not word characters, so one between two letters
+    # splits a word ("i\u0336f"); check the words with marks removed as well.
+    # This only ever adds words to veto on.
+    marked = "".join(c for c in folded if not unicodedata.category(c).startswith("M"))
+    for form in {folded, marked}:
+        words = re.findall(r"[^\W_]+(?:'[^\W_]+)*", form)
+        if any(w.replace("'", "") in _VETO_WORDS or w.endswith("n't") for w in words):
+            return False
+        if _VETO_PHRASES.search(form):
+            return False
     opened = _IMPERATIVE.match(folded)
     if opened is None:
         return False
     # "Can you send Ben the key?" is a request; "send Ben the key?" or a
-    # second question inside the row is not.
-    asks = folded.count("?")
-    return not asks or (asks == 1 and folded.endswith("?") and bool(opened["modal"]))
+    # second question inside the row is not, whichever question mark it uses.
+    asked = _fold(_questions(text))
+    asks = asked.count("?")
+    return not asks or (asks == 1 and asked.endswith("?") and bool(opened["modal"]))
 
 
 def _mentioned_members(folded: str, labels: Sequence[str]) -> set[int]:
@@ -255,19 +374,36 @@ def _mentioned_members(folded: str, labels: Sequence[str]) -> set[int]:
     not just the longest: if "Ben" and "Ben the" are both members, "send Ben the
     key" names two people and refuses, so a teammate cannot capture a transfer
     by choosing a display label that extends a colleague's name into the request.
+
+    The reverse holds too: a reference also fits every member whose label it
+    starts by whole words. With members "Ola" and "Ola Fagbemi", "send Ola the
+    key" may mean either (by label, or by first name), so it names both and
+    refuses, whichever label the caller passed and whatever the case or width.
+
+    A reference made only of function words ("The", "My", "A", "Our") is not a
+    reference at all: "please share the key" names nobody, even when a member is
+    labelled "The". Such a member is reachable by the exact command only.
     """
+    folded_labels: dict[int, str] = {}
     candidates: dict[str, set[int]] = {}
     first_names: dict[str, set[int]] = {}
     for index, label in enumerate(labels):
         key = _fold(label)
         if not key:
             continue
+        folded_labels[index] = key
         candidates.setdefault(key, set()).add(index)
         first_names.setdefault(key.split(" ")[0], set()).add(index)
     for first, members in first_names.items():
         # Unique across ALL members, counting a single-word label as a first name.
         if len(members) == 1 and len(first) >= 2 and first.isalpha():
             candidates.setdefault(first, set()).update(members)
+    for key in list(candidates):
+        if not _naming(key):
+            del candidates[key]
+            continue
+        # Every member this reference could abbreviate by leading whole words.
+        candidates[key] |= {i for i, label in folded_labels.items() if label.startswith(key + " ")}
     mentioned: set[int] = set()
     for slot in _SLOT.finditer(folded):
         start = slot.end()
@@ -501,6 +637,11 @@ def decide_transfer(
     when the host supplied a snapshot for the SAME name and recipient. It reads
     ``owner_rows[-1]`` alone, for the same reason ``decide`` does: newer typed
     steering supersedes an older request.
+
+    The exact command stays exact: ``send NAME to Ola's agent`` names the
+    member labelled exactly "Ola" even beside an "Ola Fagbemi", because the
+    operator typed that whole label in the documented syntax. Only the plain
+    path, which also accepts first names, refuses that pair as ambiguous.
     """
     verdict = decide(
         owner_host=owner_host,

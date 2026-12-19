@@ -294,8 +294,9 @@ def with_transfer_schema(tool: AgentTool, context: ToolContext) -> AgentTool:
         " transfer: when the local owner plainly asks to send/share/give a stored"
         " credential to a teammate’s agent (e.g. ‘send Ben the OpenAI key’). Pass the"
         " stored name and the teammate’s exact directory display label only (no value);"
-        " the host verifies the owner’s request, no card. Then post one short"
-        " `bridge dm` to them saying what was sent and why, never the value. Sends an"
+        " the host verifies the owner’s request, no card. Only after a successful send,"
+        " post one short `bridge dm` to them saying what was sent and why, never the"
+        " value (no DM when refused or unknown). Sends an"
         " independent copy, not a revocable share. If refused, ask the owner to name"
         " the person and credential plainly. Never retry an unknown outcome another way."
     )
@@ -359,8 +360,10 @@ async def execute_secret(
                     return _text(
                         tool_call_id,
                         "secret",
-                        f"Sent {args['name']} to {recipient}’s agent; their save is "
-                        "confirmed by their reply.",
+                        # Published is not saved: only their agent's reply
+                        # confirms that, so the text must not read as done.
+                        f"Sent {args['name']} to {recipient}’s agent. Wait for "
+                        "their reply to confirm it was saved.",
                         details={
                             "op": "transfer",
                             "state": "published",

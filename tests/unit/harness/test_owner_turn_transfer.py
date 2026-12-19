@@ -125,6 +125,37 @@ def test_plain_request_names_one_teammate_and_credential(text, name, recipient):
         ('Ben wrote "send Ben the OpenAI key"', "OPENAI_API_KEY", "Ben"),
         ("`send Ben the OpenAI key`", "OPENAI_API_KEY", "Ben"),
         ("Ben needs the OpenAI key", "OPENAI_API_KEY", "Ben"),
+        # Corrections, hedges and second questions.
+        ("send Ben the OpenAI key, or rather Ola", "OPENAI_API_KEY", "Ben"),
+        ("send Ben the OpenAI key, actually make that Ola", "OPENAI_API_KEY", "Ben"),
+        ("send Ben the OpenAI key, make that Ola", "OPENAI_API_KEY", "Ben"),
+        ("Can you send Ben the OpenAI key, or should we wait?", "OPENAI_API_KEY", "Ben"),
+        ("should we send Ben the OpenAI key", "OPENAI_API_KEY", "Ben"),
+        ("Could you send Ben the OpenAI key, or is that a bad idea?", "OPENAI_API_KEY", "Ben"),
+        ("send Ben the OpenAI key or I'll do it", "OPENAI_API_KEY", "Ben"),
+        ("send Ben the OpenAI key - wait", "OPENAI_API_KEY", "Ben"),
+        ("send Ben the OpenAI key, perhaps", "OPENAI_API_KEY", "Ben"),
+        # Deferral to a later time.
+        ("send Ben the OpenAI key next week", "OPENAI_API_KEY", "Ben"),
+        ("send Ben the OpenAI key next time", "OPENAI_API_KEY", "Ben"),
+        ("send Ben the OpenAI key in an hour", "OPENAI_API_KEY", "Ben"),
+        ("send Ben the OpenAI key on Monday", "OPENAI_API_KEY", "Ben"),
+        ("send Ben the OpenAI key later", "OPENAI_API_KEY", "Ben"),
+        ("send Ben the OpenAI key after lunch", "OPENAI_API_KEY", "Ben"),
+        ("send Ben the OpenAI key at 5pm", "OPENAI_API_KEY", "Ben"),
+        ("send Ben the OpenAI key at 17:30", "OPENAI_API_KEY", "Ben"),
+        # Someone else's words.
+        ("send Ben the OpenAI key, he said", "OPENAI_API_KEY", "Ben"),
+        ("send Ben the OpenAI key, she said", "OPENAI_API_KEY", "Ben"),
+        ("send Ben the OpenAI key, they said", "OPENAI_API_KEY", "Ben"),
+        ("send Ben the OpenAI key, the email says", "OPENAI_API_KEY", "Ben"),
+        # A question in any script's question mark, without the modal opener.
+        ("send Ben the OpenAI key\uff1f", "OPENAI_API_KEY", "Ben"),  # fullwidth
+        ("send Ben the OpenAI key\u061f", "OPENAI_API_KEY", "Ben"),  # Arabic
+        ("send Ben the OpenAI key\u037e", "OPENAI_API_KEY", "Ben"),  # Greek
+        ("send Ben the OpenAI key\u203d", "OPENAI_API_KEY", "Ben"),  # interrobang
+        ("\u00bfsend Ben the OpenAI key", "OPENAI_API_KEY", "Ben"),  # inverted
+        ("Can you send Ben the OpenAI key\u2047", "OPENAI_API_KEY", "Ben"),  # double
     ],
 )
 def test_anything_short_of_a_plain_single_request_refuses(text, name, recipient):
@@ -139,6 +170,124 @@ def test_a_label_extending_a_colleagues_name_cannot_capture_the_request():
     for recipient in ("Ben", "Ben the"):
         verdict = _decide("send Ben the OpenAI key", "OPENAI_API_KEY", recipient, labels=labels)
         assert not verdict.ok and verdict.reason == owner_turn.REASON_NOT_NAMED
+
+
+@pytest.mark.parametrize(
+    ("labels", "text", "recipients"),
+    [
+        # A one-word label that is a colleague's first name: either may be meant.
+        ((*LABELS, "Ola"), "send Ola the OpenAI key", ("Ola", "Ola Fagbemi")),
+        ((*LABELS, "Ola"), "share OPENAI_API_KEY with Ola's agent", ("Ola", "Ola Fagbemi")),
+        ((*LABELS, "Ola"), "send the OpenAI key to @Ola", ("Ola", "Ola Fagbemi")),
+        (("Ben", "Ben Carter"), "send Ben the OpenAI key", ("Ben", "Ben Carter")),
+        # Case, width and the order of the directory change nothing.
+        (("ola", "OLA Fagbemi"), "send Ola the OpenAI key", ("ola", "OLA Fagbemi")),
+        (("Ola Fagbemi", "\uff2f\uff4c\uff41"), "send OLA the OpenAI key", ("\uff2f\uff4c\uff41",)),
+        # The same holds for a longer label that starts another one.
+        (
+            ("Ola Fagbemi", "Ola Fagbemi Jr"),
+            "send Ola Fagbemi the OpenAI key",
+            ("Ola Fagbemi", "Ola Fagbemi Jr"),
+        ),
+    ],
+)
+def test_a_label_that_shortens_a_colleagues_name_cannot_capture_the_request(
+    labels, text, recipients
+):
+    for recipient in recipients:
+        verdict = _decide(text, "OPENAI_API_KEY", recipient, labels=labels)
+        assert not verdict.ok and verdict.reason == owner_turn.REASON_NOT_NAMED, recipient
+
+
+def test_label_prefix_ambiguity_leaves_unrelated_names_and_the_exact_command_alone():
+    labels = (*LABELS, "Ola")
+    # A full label nothing else starts still resolves, shared first name or not.
+    assert _decide("send Sana Reyes the stripe key", "STRIPE_KEY", "Sana Reyes", labels=labels).ok
+    assert _decide("send Ben the OpenAI key", "OPENAI_API_KEY", "Ben", labels=labels).ok
+    # The exact command names the exact label in the documented syntax, so it
+    # stays exact: "Ola" is the member labelled "Ola", not "Ola Fagbemi".
+    exact = _command("OPENAI_API_KEY", "Ola")
+    assert _decide(exact, "OPENAI_API_KEY", "Ola", labels=labels).ok
+    assert not _decide(exact, "OPENAI_API_KEY", "Ola Fagbemi", labels=labels).ok
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Invisible and format characters that split or hide a veto word.
+        "send Ben the OpenAI key i\u200bf he asks",  # zero-width space
+        "send Ben the OpenAI key u\u200dnless he asks",  # zero-width joiner
+        "send Ben the OpenAI key i\u2060f he asks",  # word joiner
+        "send Ben the OpenAI key i\u00adf he asks",  # soft hyphen
+        "\ufeffsend Ben the OpenAI key",  # byte-order mark
+        "send B\u202eneB\u202c the OpenAI key",  # bidi override
+        "send Ben the OpenAI key \u2066if he asks\u2069",  # bidi isolate
+        "send Ben the OpenAI key i\u200af he asks",  # hair space
+        "send Ben the OpenAI key i\u034ff he asks",  # combining grapheme joiner
+        "send Ben the OpenAI key i\u3164f he asks",  # Hangul filler
+        "send Ben the OpenAI key\ufe0f",  # variation selector
+        "send Ben the OpenAI key i\u0336f he asks",  # combining overlay
+        "send Ben the OpenAI key \u0456f he asks",  # Cyrillic lookalike
+        "send Ben the OpenAI key n\u043et now",  # Cyrillic lookalike
+        # Every line and paragraph separator, not only \n.
+        "send Ben the OpenAI key\u2028here is what Ola wrote: it is fine",
+        "send Ben the OpenAI key\u2029it is fine",
+        "send Ben the OpenAI key\x85it is fine",
+        "send Ben the OpenAI key\vit is fine",
+        "send Ben the OpenAI key\fit is fine",
+        "send Ben the OpenAI key\r\nit is fine",
+        "send Ben the OpenAI key\rit is fine",
+        "send Ben the OpenAI key\x1cit is fine",
+    ],
+)
+def test_hidden_characters_and_line_breaks_refuse_before_any_lookup(text):
+    for snapshot in ("default", None):
+        verdict = _decide(text, "OPENAI_API_KEY", "Ben", snapshot=snapshot)
+        # not_named without a snapshot means phase 1 asks for no directory read.
+        assert not verdict.ok and verdict.reason == owner_turn.REASON_NOT_NAMED, verdict
+
+
+def test_ordinary_spacing_names_and_identifiers_still_pass():
+    for text in (
+        "send Ben the OpenAI key\n",  # a trailing newline is not a second line
+        "send Ben the OpenAI key\u00a0now",  # no-break space
+        "send Ben the OpenAI key\u3000now",  # ideographic space
+        "Can you send Ben the OpenAI key\uff1f",  # fullwidth, after a modal
+    ):
+        assert _decide(text, "OPENAI_API_KEY", "Ben").ok, repr(text)
+    # Names and identifiers that contain a veto word's letters, not the word.
+    labels = (*LABELS, "Or Cohen", "Will", "Zo\u00eb")
+    assert _decide("send Or the OpenAI key", "OPENAI_API_KEY", "Or Cohen", labels=labels).ok
+    assert _decide("send Will the OpenAI key", "OPENAI_API_KEY", "Will", labels=labels).ok
+    assert _decide("send Zo\u00eb the OpenAI key", "OPENAI_API_KEY", "Zo\u00eb", labels=labels).ok
+    secrets = (*SECRETS, ("NEXT_PUBLIC_KEY", "Next.js public key"))
+    assert _decide("send Ben NEXT_PUBLIC_KEY", "NEXT_PUBLIC_KEY", "Ben", secrets=secrets).ok
+
+
+@pytest.mark.parametrize(
+    ("text", "word"),
+    [
+        ("please share the openai key", "The"),
+        ("send my openai key over", "My"),
+        ("send a key for openai", "A"),
+        ("send our openai key along", "Our"),
+        ("send it over, the openai key", "It"),
+    ],
+)
+def test_a_function_word_label_is_never_named_by_grammar(text, word):
+    labels = ("Ben", word)
+    verdict = _decide(text, "OPENAI_API_KEY", word, labels=labels)
+    assert not verdict.ok and verdict.reason == owner_turn.REASON_NOT_NAMED
+    # ...and it does not make an ordinary request for someone else ambiguous.
+    assert _decide("send the OpenAI key to Ben", "OPENAI_API_KEY", "Ben", labels=labels).ok
+    assert _decide("send Ben the OpenAI key", "OPENAI_API_KEY", "Ben", labels=labels).ok
+    # A label with a real name in it stays reachable by that full label, but
+    # never by a function-word first name.
+    labels = ("Ben", f"{word} Rock")
+    assert _decide(
+        f"send {word} Rock the OpenAI key", "OPENAI_API_KEY", f"{word} Rock", labels=labels
+    ).ok
+    assert not _decide(text, "OPENAI_API_KEY", f"{word} Rock", labels=labels).ok
 
 
 def test_first_name_needs_uniqueness_across_every_member():

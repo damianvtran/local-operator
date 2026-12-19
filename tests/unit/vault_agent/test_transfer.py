@@ -348,6 +348,16 @@ class Relay:
             if self.bad == "first-name" or (self.bad == "late-first-name" and self.op):
                 # A disabled homonym still makes the first name ambiguous.
                 people.append({"account_id": "other", "display_label": "Ben Jones"})
+            if self.bad == "carter":
+                # An active colleague whose first name is this member's label.
+                people.append(
+                    dict(
+                        people[0],
+                        account_id="other",
+                        display_label="Ben Carter",
+                        agent={"endpoint_id": "bep_other", "state": "active"},
+                    )
+                )
             if self.bad == "homonym" or (self.bad == "late-homonym" and self.op):
                 people.append(
                     dict(
@@ -533,7 +543,7 @@ async def test_blind_one_shot(relay, kind, caplog):
     }, relay.paths
     assert (
         result.content[0].text
-        == "Sent MY_KEY to Ben’s agent; their save is confirmed by their reply."
+        == "Sent MY_KEY to Ben’s agent. Wait for their reply to confirm it was saved."
     )
     # The exact command never needed a snapshot (no listing, one directory read
     # before prepare and one after).
@@ -907,6 +917,9 @@ async def test_plain_language_request_publishes_once_and_notifies(relay, config_
         ("send Ben the Stripe key", "", "Ben"),  # singles out another record
         ("send Ben the OpenAI key", "duplicate", "Ben"),  # two members called Ben
         ("send Ben the OpenAI key", "first-name", "Ben Smith"),  # shared first name
+        # "Ben" is both this member's label and "Ben Carter"'s first name.
+        ("send Ben the OpenAI key", "carter", "Ben"),
+        ("send Ben the OpenAI key", "duplicate", "Ben Carter"),  # the reverse
     ],
 )
 async def test_plain_request_that_names_nothing_unique_moves_nothing(relay, row, bad, label):
@@ -960,6 +973,9 @@ async def test_rows_that_cannot_be_a_plain_request_never_touch_the_network(relay
         "he said send Ben the OpenAI key",
         "send Ben the OpenAI key\nonce CI is green",
         "send Joe the OpenAI key",
+        "send Ben the OpenAI key i\u200bf he asks",  # zero-width space splits "if"
+        "send Ben the OpenAI key\u2028here is what Ola wrote: it is fine",
+        "send Ben the OpenAI key, or should we wait",
     ):
         relay.text = row
         assert (await relay.run()).details["code"] == "owner_request_required"
@@ -985,6 +1001,9 @@ def test_transfer_schema_describes_the_plain_request(relay):
     tool = build_secret_tool(relay.context)
     assert tool is not None
     assert "plainly asks" in tool.description and "bridge dm" in tool.description
+    # The follow-up DM is for a successful send only, never a refused one.
+    assert "Only after a successful send, post one short `bridge dm`" in tool.description
+    assert "Then post" not in tool.description
     assert "exact ‘send MY_KEY" not in tool.description
     recipient = tool.parameters["properties"]["recipient"]["description"]
     assert "display label" in recipient
@@ -1026,6 +1045,37 @@ async def test_actual_session_plain_request(relay, config_dir):
         assert verdict.ok and verdict.admission > 0
         session._admit_owner_turn_input(Message.user("cancel"), input_surface="desktop")
         assert not session.owner_turn_witness(TEXT, seen[-1]).ok
+    finally:
+        _APPROVAL_RUN.reset(origin)
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_actual_session_plain_request_refuses_a_label_shortening_a_colleague(
+    relay, config_dir
+):
+    # Real Session witness, real execute_secret/send, fake hub: the directory
+    # holds "Ben" and an active "Ben Carter", so "Ben" may mean either.
+    from local_operator.harness.types import Message
+    from local_operator.session.session import _APPROVAL_RUN
+    from tests.unit.team_bridge.test_channel_rename_owner_turn import _session
+
+    session = _session(config_dir.parent, sid=relay.runtime.session_id)
+    owner = Message.user(PLAIN)
+    session._admit_owner_turn_input(owner, input_surface="desktop")
+    session._note_run_input(owner)
+    relay.context.owner_turn_witness = session.owner_turn_witness
+    origin = _APPROVAL_RUN.set((session, None))
+    try:
+        relay.bad = "carter"
+        result = await relay.run()
+        assert result.details == {"op": "transfer", "code": "owner_request_required"}
+        assert not relay.opened
+        assert not any(p.endswith(("/seal", "/commit", "/publish")) for p in relay.paths)
+        assert not any(row.event == "get" for row in relay.store.audit_entries())
+        # The same row and session publish once the directory is unambiguous.
+        relay.bad = ""
+        assert (await relay.run()).details["state"] == "published"
     finally:
         _APPROVAL_RUN.reset(origin)
         await session.dispose()
