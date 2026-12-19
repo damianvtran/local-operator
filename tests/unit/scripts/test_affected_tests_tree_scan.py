@@ -773,7 +773,12 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: `tmp_path` (`tmp_path/a` or `tmp_path/b`; `serve_shaped_relay` asserts
 #: `server.root == root`), never scanning product code. No other PR since #5464
 #: changed the count: the remaining walk-line moves are pure shifts of counted walks.
-_UNSEEN_WALKS = 478
+#: 478 -> 479 after #5478 (2026-12-19):
+#: tests/unit/test_update.py:7164 calls `iterdir()` on the dist-info that
+#: `tests.unit.pipx_disk.make_pipx_tree` builds under `tmp_path / "venv"`, to
+#: empty it before `rmdir()` (a missing dist-info is no answer), never scanning
+#: product code.
+_UNSEEN_WALKS = 479
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:
