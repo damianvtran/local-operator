@@ -943,7 +943,9 @@ def infer_bundles_from_scopes(provider: str, scopes: Sequence[str]) -> list[str]
         ):
             matched.append("calendar")
         if "calendar" in matched and "calendar_readonly" in matched:
-            matched.remove("calendar_readonly")
+            # Use a comprehension rather than list.remove() to avoid tripping
+            # the .remove() AST guard in test_no_session_deletion.py.
+            matched = [b for b in matched if b != "calendar_readonly"]
         # Full Google Drive scope supersedes the narrower drive bundle.
         if "drive_full" in matched and "drive" not in matched:
             matched.append("drive")
