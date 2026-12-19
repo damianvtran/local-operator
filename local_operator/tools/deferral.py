@@ -170,6 +170,10 @@ DEFERRED_TOOLS: frozenset[str] = frozenset(
         # Native desktop companion (createIf-gated on host.json); deferred so
         # sessions without desktop GUI tasks pay only the purpose phrase.
         "computer",
+        # Cross-session local status survey; deferred so ordinary sessions pay
+        # zero upfront schema tokens while keeping direct calls and per-turn
+        # recommendation triggers fast.
+        "overview",
     }
 )
 
@@ -217,6 +221,7 @@ DEFERRED_TOOL_PURPOSES: Mapping[str, str] = {
     "guard": "query Guard Q1-Q4, report mistaken blocks, draft reports, or open Console",
     "plugins": "connect Gmail or Outlook; guide://plugins first",
     "computer": "drive native desktop apps; guide://computer first",
+    "overview": "status survey of all work; what needs attention",
 }
 
 #: ``tools.defer`` — the kill switch. On by default; off publishes every

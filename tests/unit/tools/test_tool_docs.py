@@ -896,6 +896,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # ``_NOTIFY_DESCRIPTION`` and ``NotifyParams.{key,priority}`` to the actionable
     # inbox contract and badge-silent ``low`` semantics.
     "notify": 251,
+    # NEW (cross-session overview tool): deferred read-only local status survey;
+    # measured via this test's printed table (0 upfront wire schema tokens).
+    "overview": 725,
     "patience": 330,
     # Deferred native setup; measured by this test's printed table.
     # RE-MEASURED (PR #5255, plugins op='catalog'): 241 -> 365 (+124) is the ONLY
@@ -917,7 +920,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # documenting atomic ``progress`` + ``attach`` on ``op='milestone'`` while
     # wire schema size dropped (-17 chars). Re-measured through this test's own
     # printed table.
-    "project": 1174,
+    # RE-MEASURED (op='list' status filter & live-first ordering): 1174 -> 1224
+    # (+50 on-demand doc tokens in TOOL_NOTES["project"]; 0 upfront wire tokens).
+    "project": 1224,
     "project_delete": 91,
     # NEW (profile proposals, PR #3704): the deferred list/show/apply/reject
     # tool for Agents proposals; 116 tokens through this test's printed table.

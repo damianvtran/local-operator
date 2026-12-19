@@ -148,16 +148,18 @@ QUIET_CLAUSE = (
 #: nudge and quiet-day tip. The seed carries the full operating policy; leave
 #: room here for those clauses so the ordinary wake writer can still arm it.
 CADENCE_MESSAGE = (
-    "Configured cadence check-in. Review sessions, projects, wakes, usage and "
-    "your unfinished work. Prioritize open tracked PRs/MRs: verify ownership, "
-    "live policy, review/CI and holds. Have the owning session finish delivery "
-    "or legitimately close work, record evidence and milestones, and withdraw its "
-    "own moot asks. Diagnose stale, stuck or circular work; verify blockers, "
-    "route dependencies and escalate real operator gates. Never answer for the "
-    "operator, change policy, bypass controls or close someone else's work. "
-    "Report ONLY what needs the operator's action. Lead with one short notification "
-    "sentence (about 120 characters). If nothing is actionable, give the quiet-day "
-    f'tip below if present; otherwise reply with exactly "{QUIET_REPLY}". '
+    "Configured cadence check-in. Start with overview() to survey asks, live "
+    "projects, sessions, wakes, and cached PRs. Review sessions, projects, "
+    "wakes, usage and your unfinished work. Prioritize open tracked PRs/MRs: "
+    "verify ownership, live policy, review/CI and holds. Have the owning "
+    "session finish delivery or legitimately close work, record evidence and "
+    "milestones, and withdraw its own moot asks. Diagnose stale, stuck or "
+    "circular work; verify blockers, route dependencies and escalate real "
+    "operator gates. Never answer for the operator, change policy, bypass "
+    "controls or close someone else's work. Report ONLY what needs the "
+    "operator's action. Lead with one short notification sentence (about 120 "
+    "characters). If nothing is actionable, give the quiet-day tip below if "
+    f'present; otherwise reply with exactly "{QUIET_REPLY}". '
     "Schedule follow-ups through your escalation tray, not direct wakes."
 )
 

@@ -40,6 +40,7 @@ from local_operator.tools.music_tool import (
     build_music_status_tool,
     build_upload_music_reference_tool,
 )
+from local_operator.tools.overview_tool import build_overview_tool
 from local_operator.tools.profile_proposal_tool import build_profile_proposal_tool
 from local_operator.tools.project_tool import (
     build_project_delete_tool,
@@ -272,6 +273,10 @@ TOOL_BUILDERS: dict[str, Callable[[ToolContext], AgentTool | None]] = {
     # (FRESH or STALE-alive). Deferred and appended at END so existing provider
     # schema prefixes remain untouched.
     "computer": lambda context: builtin.build_computer_tool(context),
+    # createIf: read-only cross-session status aggregator over local stores.
+    # Deferred and appended at END so existing provider schema prefixes remain
+    # untouched and sessions never pay upfront schema tokens for it.
+    "overview": lambda context: build_overview_tool(context),
 }
 
 #: Tool set used when the session does not restrict the names. Kept explicit
@@ -345,6 +350,7 @@ DEFAULT_TOOL_NAMES: list[str] = [
     "plugins",
     "upload_music_reference",
     "computer",
+    "overview",
 ]
 
 
