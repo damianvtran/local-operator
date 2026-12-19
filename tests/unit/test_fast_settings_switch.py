@@ -535,3 +535,232 @@ async def test_intent_store_skips_fsync_on_transient_states(tmp_path: Path) -> N
         assert fsync_calls <= 2, f"expected <= 2 fsyncs, got {fsync_calls}"
     finally:
         await applier.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. Disk-only cached_model_info_stale_ok enrichment & completeness gate
+# ---------------------------------------------------------------------------
+
+
+def _plant_cache_doc(cache: Path, stem: str, payload: dict[str, Any], *, age_s: float = 10) -> None:
+    cache.mkdir(parents=True, exist_ok=True)
+    (cache / f"{stem}.json").write_text(
+        json.dumps({"fetched_at": time.time() - age_s, "payload": payload}),
+        encoding="utf-8",
+    )
+
+
+def test_cached_model_info_stale_ok_enriches_vertex_and_ai_studio_gemini_helium_disk_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Disk-cached Vertex & AI Studio listings + models.dev enrich
+    ``gemini-helium`` to 1M context, canonical display names, prices, audio
+    input, 5-rung effort ladder, and Gemini 4+ sampling omission with zero HTTP."""
+    from local_operator.model import prices
+
+    configure.invalidate_model_info_cache()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    cache = tmp_path / ".local-operator" / "cache"
+
+    # Vertex AI publisherModels listing carries bare model ids only.
+    _plant_cache_doc(
+        cache,
+        "google-vertex.listing",
+        {
+            "capture": discovery.listing_capture_version("google-vertex"),
+            "models": [{"id": "gemini-helium", "name": "gemini-helium"}],
+        },
+    )
+    # AI Studio listing with echo name and no prices.
+    _plant_cache_doc(
+        cache,
+        "google.listing",
+        {
+            "capture": discovery.listing_capture_version("google"),
+            "models": [{"id": "gemini-helium", "name": "models/gemini-helium"}],
+        },
+    )
+    helium_entry = {
+        "id": "gemini-helium",
+        "name": "Gemini Helium",
+        "cost": {"input": 1.5, "output": 7.5, "cache_read": 0.15},
+        "limit": {"context": 1_048_576, "output": 65_536},
+        "modalities": {"input": ["text", "image", "audio"], "output": ["text"]},
+        "reasoning_options": [
+            {"type": "effort", "values": ["minimal", "low", "medium", "high", "xhigh"]}
+        ],
+    }
+    _plant_cache_doc(
+        cache,
+        prices.PRICE_CATALOGUE_KEY,
+        prices.project(
+            {
+                "google-vertex": {"id": "google-vertex", "models": {"gemini-helium": helium_entry}},
+                "google": {"id": "google", "models": {"gemini-helium": helium_entry}},
+            },
+            '"v-helium"',
+        ),
+    )
+
+    def forbidden_http(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("cached_model_info_stale_ok must perform zero HTTP")
+
+    monkeypatch.setattr("httpx.get", forbidden_http)
+    monkeypatch.setattr("httpx.Client.send", forbidden_http)
+
+    v_info = configure.cached_model_info_stale_ok("google-vertex", "gemini-helium", base=tmp_path)
+    assert v_info is not None
+    assert v_info.context_window == 1_048_576
+    assert v_info.max_tokens == 65_536
+    assert v_info.name == "Gemini Helium"
+    assert v_info.input_price == 1.5
+    assert v_info.output_price == 7.5
+    assert v_info.supports_audio_input is True
+    assert v_info.supports_prompt_cache is True
+
+    v_spec = configure.build_model_spec("google-vertex", "gemini-helium", v_info)
+    assert v_spec.context_window == 1_048_576
+    assert v_spec.display_name == "Vertex Gemini Helium"
+    assert v_spec.reasoning_efforts == ("minimal", "low", "medium", "high", "xhigh")
+    assert v_spec.supports_sampling_params is False
+
+    g_info = configure.cached_model_info_stale_ok("google", "gemini-helium", base=tmp_path)
+    assert g_info is not None
+    assert g_info.context_window == 1_048_576
+    assert g_info.max_tokens == 65_536
+    assert g_info.name == "Gemini Helium"
+    assert g_info.input_price == 1.5
+    assert g_info.output_price == 7.5
+    assert g_info.supports_audio_input is True
+    assert g_info.supports_prompt_cache is True
+
+    g_spec = configure.build_model_spec("google", "gemini-helium", g_info)
+    assert g_spec.context_window == 1_048_576
+    assert g_spec.display_name == "Gemini Helium"
+    assert g_spec.reasoning_efforts == ("minimal", "low", "medium", "high", "xhigh")
+    assert g_spec.supports_sampling_params is False
+
+
+def test_cached_model_info_stale_ok_refuses_bare_google_rows_when_models_dev_is_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When ``models-dev.listing.json`` lacks ``gemini-helium``, refuse to hand
+    back a 128k/nameless placeholder so live ``resolve_model_info`` refetches."""
+    from local_operator.model import prices
+
+    configure.invalidate_model_info_cache()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    cache = tmp_path / ".local-operator" / "cache"
+
+    # Bare windowless Vertex row + stale models.dev lacking gemini-helium.
+    _plant_cache_doc(
+        cache,
+        "google-vertex.listing",
+        {
+            "capture": discovery.listing_capture_version("google-vertex"),
+            "models": [{"id": "gemini-helium", "name": "gemini-helium", "context_window": 0}],
+        },
+    )
+    # Bare windowless AI Studio row.
+    _plant_cache_doc(
+        cache,
+        "google.listing",
+        {
+            "capture": discovery.listing_capture_version("google"),
+            "models": [{"id": "gemini-helium", "name": "gemini-helium", "context_window": 0}],
+        },
+    )
+    _plant_cache_doc(
+        cache,
+        prices.PRICE_CATALOGUE_KEY,
+        prices.project({"google": {"id": "google", "models": {}}}, '"stale"'),
+    )
+
+    assert (
+        configure.cached_model_info_stale_ok("google-vertex", "gemini-helium", base=tmp_path)
+        is None
+    )
+    assert configure.cached_model_info_stale_ok("google", "gemini-helium", base=tmp_path) is None
+
+    # Even with a real context_window, an unpriced nameless echo row for a
+    # price-catalogue provider still defers to live resolution.
+    _plant_cache_doc(
+        cache,
+        "google.listing",
+        {
+            "capture": discovery.listing_capture_version("google"),
+            "models": [
+                {"id": "gemini-helium", "name": "gemini-helium", "context_window": 1_048_576}
+            ],
+        },
+    )
+    assert configure.cached_model_info_stale_ok("google", "gemini-helium", base=tmp_path) is None
+
+
+def test_cached_model_info_stale_ok_preserves_openai_oauth_context_window_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Disk-only enrichment must never overwrite OAuth OpenAI's account-scoped
+    context windows with ``models.dev``'s public API window."""
+    from local_operator.model import prices
+
+    configure.invalidate_model_info_cache()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    cache = tmp_path / ".local-operator" / "cache"
+
+    acct = "acct-oauth-iso"
+    cache_key = discovery._cache_key(
+        "openai", account_scoped=True, account_id=acct, host_scoped=True
+    )
+    _plant_cache_doc(
+        cache,
+        cache_key,
+        {
+            "capture": discovery.listing_capture_version("openai"),
+            "models": [
+                {
+                    "id": "gpt-oauth-unshipped",
+                    "name": "gpt-oauth-unshipped",
+                    "context_window": 272_000,
+                    "default_context_window": 272_000,
+                    "max_context_window": 272_000,
+                }
+            ],
+        },
+    )
+    _plant_cache_doc(
+        cache,
+        prices.PRICE_CATALOGUE_KEY,
+        prices.project(
+            {
+                "openai": {
+                    "id": "openai",
+                    "models": {
+                        "gpt-oauth-unshipped": {
+                            "id": "gpt-oauth-unshipped",
+                            "name": "GPT OAuth Unshipped",
+                            "cost": {"input": 5.0, "output": 20.0},
+                            "limit": {"context": 1_000_000, "output": 128_000},
+                        }
+                    },
+                }
+            },
+            '"openai-etag"',
+        ),
+    )
+
+    monkeypatch.setattr(
+        configure, "_catalogue_credential", lambda provider, *, base=None: ("oauth-tok", True, acct)
+    )
+    monkeypatch.setattr(shared_catalogue, "source", lambda base, **kw: None)
+    monkeypatch.setattr(shared_catalogue, "approved", lambda base: False)
+
+    info = configure.cached_model_info_stale_ok("openai", "gpt-oauth-unshipped", base=tmp_path)
+    assert info is not None
+    assert info.context_window == 272_000
+    assert info.default_context_window == 272_000
+    assert info.max_context_window == 272_000
+    assert info.name == "GPT OAuth Unshipped"

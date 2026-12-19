@@ -325,6 +325,9 @@ _KIMI_K3 = EffortSupport(("low", "high", "max"))
 _GOOGLE_NATIVE_HOSTINGS = frozenset({"google", "google-vertex"})
 _GEMINI_3_PLUS = EffortSupport(("low", "medium", "high"), hostings=_GOOGLE_NATIVE_HOSTINGS)
 _GEMINI_4_NEON = EffortSupport(("low", "medium", "high", "xhigh"), hostings=_GOOGLE_NATIVE_HOSTINGS)
+_GEMINI_HELIUM = EffortSupport(
+    ("minimal", "low", "medium", "high", "xhigh"), hostings=_GOOGLE_NATIVE_HOSTINGS
+)
 
 # Together AI's hosted DeepSeek V4.1 Flash checkpoints accept none/low/high/xhigh/max
 # (default high) and reject minimal/medium with HTTP 400 (measured in Radient's
@@ -419,7 +422,10 @@ _EFFORT_TABLE: tuple[tuple[re.Pattern[str], EffortSupport], ...] = (
         re.compile(r"(?:^|/)(?:kimi-for-coding|(?:kimi-)?k3(?:[.:-]|$))"),
         _KIMI_K3,
     ),
-    # The wider ladder is model-specific; don't give other Gemini models xhigh.
+    # The wider ladders are model-specific; don't give other Gemini models
+    # minimal/xhigh. Keep Gemini Helium's documented 5-rung ladder available
+    # offline before models.dev lands on disk.
+    (re.compile(r"(?:^|/)gemini-helium(?:$|[-:@])"), _GEMINI_HELIUM),
     (re.compile(r"(?:^|/)gemini-4-neon$"), _GEMINI_4_NEON),
     # Gemini generation 3 and above, forward-reading so ``gemini-5-*`` works the
     # day it ships. ``(?:^|/)`` anchors on the id (bare, ``models/``-prefixed,

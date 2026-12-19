@@ -16,7 +16,10 @@ from local_operator.clients.openrouter import OpenRouterClient
 from local_operator.clients.radient import RadientClient
 from local_operator.config import ConfigManager
 from local_operator.env import EnvConfig
-from local_operator.model.configure import info_from_discovered_model
+from local_operator.model.configure import (
+    info_from_discovered_model,
+    invalidate_model_info_cache,
+)
 from local_operator.model.discovery import _has_audio_input, available_models
 from local_operator.model.registry import (
     ProviderDetail,
@@ -27,11 +30,11 @@ from local_operator.model.registry import (
     bedrock_models,
     deepseek_models,
     glm_models,
-    google_models,
     kimi_models,
     mistral_models,
     openai_models,
     qwen_models,
+    static_models,
     together_models,
     xai_models,
 )
@@ -40,6 +43,7 @@ from local_operator.providers.controller import (
     PICKER_TTL_S,
     ProviderController,
     _enrich_prices,
+    _refresh_price_catalogue_for_rows,
 )
 from local_operator.providers.local import (
     LOCAL_PROVIDER_IDS,
@@ -77,7 +81,6 @@ PROVIDER_PROBE_TIMEOUT_S = 15.0
 def _static_provider_entries(provider_id: str) -> List[ModelEntry] | None:
     """Return static registry entries for I/O-free providers, or ``None``."""
     table: dict[str, ModelInfo] | None = {
-        "google": google_models,
         "kimi": kimi_models,
         "mistral": mistral_models,
         "alibaba": qwen_models,
@@ -96,6 +99,15 @@ def _static_provider_entries(provider_id: str) -> List[ModelEntry] | None:
         )
         for model_name, model_info in table.items()
     ]
+
+
+async def _google_listing_credential(store: AuthStore) -> str | None:
+    """API key for Google AI Studio's live model listing, or ``None``."""
+    try:
+        stored = await store.get_api_key("google", read_only=True)
+    except Exception:  # noqa: BLE001 — a store read error just falls back to env/static
+        stored = None
+    return stored or resolve_env_key("google")
 
 
 async def _vertex_listing_credential(
@@ -412,44 +424,65 @@ async def list_models(
                     ModelEntry(id=row.id, name=row.name, provider=provider_id, info=row)
                     for row in google_ai_ultra_models.values()
                 )
-            elif provider_id == "google-vertex":
-                # Share Vertex AI's live publisher listing + models.dev price
-                # enrichment with the TUI/desktop picker so newly released
-                # Gemini models appear on `/v1/models?provider=google-vertex`
-                # with real limits and pricing rather than a static snapshot.
-                # Read the credential straight from the store, like the
+            elif provider_id in ("google", "google-vertex"):
+                # Share AI Studio and Vertex AI's live listings + models.dev
+                # freshness & enrichment with the TUI/desktop picker so newly
+                # released Gemini models appear on `/v1/models?provider=google`
+                # and `/v1/models?provider=google-vertex` with real limits,
+                # canonical names, and pricing rather than a static snapshot.
+                # Read credentials straight from the store, like the
                 # anthropic/deepseek branches above: a ProviderController here
                 # was constructed per request and never closed.
-                api_key, is_oauth, project_id = await _vertex_listing_credential(
-                    provider_auth_store
-                )
-                rows, _ = await run_interactive(
-                    request.app,
-                    available_models,
-                    "google-vertex",
-                    api_key=api_key,
-                    is_oauth=is_oauth,
-                    account_id=project_id,
-                    ttl_s=PICKER_TTL_S,
-                )
-                vertex_def = get_provider_definition("google-vertex")
-                if vertex_def is not None:
-                    enriched_map = await run_interactive(
-                        request.app, _enrich_prices, [(vertex_def, rows)]
+                if provider_id == "google-vertex":
+                    api_key, is_oauth, project_id = await _vertex_listing_credential(
+                        provider_auth_store
                     )
-                    rows = enriched_map.get("google-vertex", rows)
+                    rows, _ = await run_interactive(
+                        request.app,
+                        available_models,
+                        "google-vertex",
+                        api_key=api_key,
+                        is_oauth=is_oauth,
+                        account_id=project_id,
+                        ttl_s=PICKER_TTL_S,
+                    )
+                    default_desc = "Model listed by Google Vertex AI"
+                else:
+                    api_key = await _google_listing_credential(provider_auth_store)
+                    rows, _ = await run_interactive(
+                        request.app,
+                        available_models,
+                        "google",
+                        api_key=api_key,
+                        ttl_s=PICKER_TTL_S,
+                    )
+                    default_desc = "Model listed by Google AI Studio"
+                provider_def = get_provider_definition(provider_id)
+                if provider_def is not None:
+                    refreshed = await run_interactive(
+                        request.app,
+                        _refresh_price_catalogue_for_rows,
+                        [(provider_def, rows)],
+                    )
+                    if refreshed:
+                        invalidate_model_info_cache()
+                    enriched_map = await run_interactive(
+                        request.app, _enrich_prices, [(provider_def, rows)]
+                    )
+                    rows = enriched_map.get(provider_id, rows)
+                static_map = static_models(provider_id)
                 for row in rows:
-                    fallback = google_models.get(row.id) or ModelInfo(
+                    fallback = static_map.get(row.id) or ModelInfo(
                         id=row.id,
                         name=row.name or row.id,
-                        description="Model listed by Google Vertex AI",
+                        description=default_desc,
                     )
-                    info = info_from_discovered_model("google-vertex", row.id, row, fallback)
+                    info = info_from_discovered_model(provider_id, row.id, row, fallback)
                     entries.append(
                         ModelEntry(
                             id=row.id,
                             name=info.name,
-                            provider="google-vertex",
+                            provider=provider_id,
                             info=info,
                         )
                     )

@@ -87,9 +87,11 @@ def test_get_model_info() -> None:
     model_info = get_model_info("anthropic", "claude-3-5-sonnet-20241022")
     assert model_info.max_tokens == 8192
 
-    # Test Google
+    # Test Google and Google Vertex AI canonical static naming
     model_info = get_model_info("google", "gemini-2.0-flash-001")
     assert model_info.context_window == 1_048_576
+    assert get_model_info("google", "gemini-4-neon").name == "Gemini 4 Neon"
+    assert get_model_info("google-vertex", "gemini-4-neon").name == "Vertex Gemini 4 Neon"
 
     # Test OpenAI
     model_info = get_model_info("openai", "gpt-4o")
