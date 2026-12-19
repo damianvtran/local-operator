@@ -229,24 +229,36 @@ automation.
   4. Finish cleanly: `computer(op="lease_release")` and `computer(op="record_stop")`
      to finalize the `+faststart` MP4 and `.events.jsonl` sidecar.
 
-## Steerable background workers (`worker_*`)
+## Steerable background workers (`worker_*`) & Executive Escalation
 
-For multi-step desktop tasks that benefit from dedicated execution and live
-monitoring:
+For multi-step desktop tasks, delegate on-screen UI loops to a fast
+`ComputerUseWorker` (automatically launched on the fast `mid` tier for any
+session, with rolling observation compaction) rather than driving slow
+step-by-step UI turns from the executive session:
 
 - `op="worker_start"`: give a `goal`, `app_id`, optional `window_id`, narrowing
-  `app_ids` and `max_steps`. A single-app worker defaults to `background` and
-  can discover its window before acquiring. For foreground work choose
+  `app_ids`, `max_steps`, and optional `executive_session_id` (defaults to the
+  calling session). A single-app worker defaults to `background` and can
+  discover its window before acquiring. For foreground work choose
   `lease_mode="input"` explicitly. For multi-app work specify the relevant
   `app_ids` and `cursor_scope="desktop"` at start. A worker cannot widen its
   assignment by releasing or replacing a lease.
-- `op="worker_status"`: peer live state (`running`, `paused`, `interrupted`,
-  `completed`, ...) and redacted trajectory events (`from_step`, `to_step`,
-  `tail`, `after_seq`).
+- `op="worker_status"`: peer live state (`running`, `paused`,
+  `waiting_executive`, `interrupted`, `completed`, ...) and redacted trajectory
+  events (`from_step`, `to_step`, `tail`, `after_seq`), plus any pending
+  escalation question.
 - `op="worker_steer"`: mid-flight `command="instruct"|"pause"|"resume"|"cancel"`
-  with monotonic generation checking so stale plans drop immediately.
-  `pause` immediately releases the desktop lease.
+  (and optional `escalation_id`) with monotonic generation checking so stale
+  plans drop immediately. `pause` immediately releases the desktop lease.
 - `op="worker_stop"`: cancel the worker and release its lease.
+- **Bidirectional escalation (`ask_executive`):** When a running worker needs
+  conversation context, background tool lookups, or a decision, it calls
+  `computer(op="ask_executive", question="...", context_summary="...")`, which
+  releases its desktop lease first, enters `waiting_executive`, and pings its
+  Executive session (`[computer-use escalation ...]`). Resolve the question with
+  your tools/history and answer via
+  `computer(op="worker_steer", worker_id="...", command="resume", instruction="...")`
+  (or `command="cancel"`). Do not repeat actions the worker already executed.
 
 ## Safety & on-screen feedback
 

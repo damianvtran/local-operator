@@ -50,6 +50,7 @@ import re
 import string
 import sys
 import tempfile
+import threading
 import time
 import uuid
 import weakref
@@ -5589,6 +5590,47 @@ def _team_follow_in_memory(session: Any) -> bool:
     ) is not None
 
 
+#: Process-local weakref registry of live Session instances keyed by session_id.
+#: Used by cross-session ComputerUseWorker escalation delivery so a worker with
+#: an explicit ``executive_session_id`` can reach its executive session without
+#: creating any strong reference cycle (disposed sessions collect cleanly).
+_LIVE_SESSIONS_LOCK = threading.Lock()
+_LIVE_SESSIONS: dict[str, "weakref.ref[Session]"] = {}
+
+
+def _register_live_session(session: "Session") -> None:
+    sid = getattr(session, "_session_id", "")
+    if not sid:
+        return
+    with _LIVE_SESSIONS_LOCK:
+        _LIVE_SESSIONS[sid] = weakref.ref(session)
+
+
+def _unregister_live_session(session: "Session") -> None:
+    sid = getattr(session, "_session_id", "")
+    if not sid:
+        return
+    with _LIVE_SESSIONS_LOCK:
+        ref = _LIVE_SESSIONS.get(sid)
+        if ref is not None and (ref() is None or ref() is session):
+            _LIVE_SESSIONS.pop(sid, None)
+
+
+def find_live_session(session_id: str) -> "Session | None":
+    """Return the live in-process ``Session`` matching ``session_id``, or ``None``."""
+    if not session_id:
+        return None
+    with _LIVE_SESSIONS_LOCK:
+        ref = _LIVE_SESSIONS.get(session_id)
+        if ref is None:
+            return None
+        inst = ref()
+        if inst is None:
+            _LIVE_SESSIONS.pop(session_id, None)
+            return None
+        return inst
+
+
 class Session:
     """The session facade. Satisfies ``SessionProtocol``."""
 
@@ -7662,6 +7704,14 @@ class Session:
         # Narrow stream-only preemption signal registered by AgentLoop while
         # streaming a model response (cleared before tool execution starts).
         self._active_stream_preempt: AbortSignal | None = None
+        # Per-turn pre-output visible-output latch & short-circuit signal for
+        # ComputerSession parallel t=0 reflex resolution (arch spec §2 Fix #5).
+        self._turn_visible_output_started: bool = False
+        self._turn_reflex_abort: AbortSignal | None = None
+        # Optional pure request-only transform hook from ChildSurface (Fix #6).
+        self._surface_transform_context: Callable[[list[Any]], list[Any]] | None = None
+        # Lazily constructed ProviderModelTierResolver for fast worker tier resolution.
+        self._computer_tier_resolver_cache: Any = None
         self._in_turn_keepalive_task: asyncio.Task[None] | None = None
         self._in_turn_keepalive_signal: AbortSignal | None = None
         # Monotonic timestamp anchoring the active turn's cache-TTL clock
@@ -8165,6 +8215,9 @@ class Session:
         from local_operator.paths import config_dir as _resolve_session_root
 
         self._config_dir = _resolve_session_root()
+        # Apply subclass model policy (e.g. ComputerSession responsive effort cap)
+        # once _config_dir is bound and before FrontendStateStore / turns read _model.
+        self._model = self._apply_model_policy(self._model)
         #: The composition root attaches its owned store after construction.
         #: Incident evidence reads it but never closes it; dispose owns that.
         self._auth_store: Any | None = None
@@ -8552,6 +8605,7 @@ class Session:
             if self._has_ui
             else FrontendStateStore.from_checkpoint(self)
         )
+        _register_live_session(self)
 
     def _render_history(
         self,
@@ -11567,6 +11621,15 @@ class Session:
         self.request_route_reprobe(withdraw=False)
         return True
 
+    def _apply_model_policy(self, model: ModelSpec) -> ModelSpec:
+        """Subclass hook to adjust a newly bound ``ModelSpec`` without mutating provenance.
+
+        Identity on base :class:`Session`. :class:`ComputerSession` overrides
+        this to honor ``computer.model_effort`` or cap heavy global efforts
+        (``high``/``xhigh``/``max``) to ``low`` at init and on ``set_model``.
+        """
+        return model
+
     def set_model(
         self,
         model: ModelSpec,
@@ -11635,6 +11698,7 @@ class Session:
             model_only = self._chosen_effort is None and at_subscription_effort_default(model)
             if model_only != model.reasoning_effort_model_only:
                 model = model.model_copy(update={"reasoning_effort_model_only": model_only})
+        model = self._apply_model_policy(model)
         self._model = model
         if (previous.provider, previous.model_id, previous.reasoning_effort) != (
             model.provider,
@@ -15709,6 +15773,28 @@ class Session:
             return False
         preempt.abort(reason)
         return True
+
+    def _abort_active_turn(self, reason: str = "reflex_resolved") -> bool:
+        """Pre-output turn short-circuit signal (never marks user abort or failover failure).
+
+        Unlike :meth:`abort`, this never flips ``_abort_requested`` or
+        ``self._signal``, so provider failover never records a failure and the
+        loop closes the turn cleanly via ``stop_reason="reflex_resolved"``.
+        """
+        fired = False
+        reflex_abort = self._turn_reflex_abort
+        if reflex_abort is not None and not reflex_abort.aborted:
+            reflex_abort.abort(reason)
+            fired = True
+        preempt = self._active_stream_preempt
+        if preempt is not None and not self._in_turn_active_tools and not preempt.aborted:
+            preempt.abort(reason)
+            fired = True
+        return fired
+
+    def _pop_reflex_assistant_message(self) -> AgentMessage | None:
+        """Optional subclass hook supplying the single assistant row on reflex short-circuit."""
+        return None
 
     def steer_message(self, message: Message, delivery: BusyDelivery | str | None = None) -> None:
         """Queue a caller-built steering message, sharing the caller's object.
@@ -26873,6 +26959,127 @@ class Session:
         except Exception:  # noqa: BLE001 - discovery never breaks session turns
             return False
 
+    def _computer_tier_resolver(self) -> Any:
+        """Return a lazily cached zero-I/O ``ProviderModelTierResolver`` for this session.
+
+        Captures ``self._stream_fn`` rather than ``self`` in ``settings_getter``
+        so the resolver never creates a strong reference cycle with the session.
+        """
+        resolver = getattr(self, "_computer_tier_resolver_cache", None)
+        if resolver is None:
+            from local_operator.providers.model_tiers import ProviderModelTierResolver
+
+            stream_fn = self._stream_fn
+            resolver = ProviderModelTierResolver(
+                config_dir=self._config_dir,
+                auth_store=getattr(stream_fn, "_auth_store", None),
+                settings_getter=lambda _sf=stream_fn: getattr(_sf, "routing_settings", {}),
+            )
+            self._computer_tier_resolver_cache = resolver
+        return resolver
+
+    def resolve_model_tiers(self) -> Any:
+        """Resolve ``mini`` / ``mid`` / ``large`` model tiers with zero network I/O."""
+        return self._computer_tier_resolver().resolve(self._model, session_id=self._session_id)
+
+    def resolve_worker_mid_tier(self) -> Any:
+        """Return the fast target tier for ``ComputerUseWorkerController`` children.
+
+        Defaults to the resolved ``mid`` tier; honors ``computer.worker_tier="mini"``
+        when configured and a ``mini`` target is available.
+        """
+        tiers = self.resolve_model_tiers()
+        worker_tier_pref = "mid"
+        try:
+            from local_operator.config import read_config_values
+
+            values = read_config_values(self._config_dir)
+            if isinstance(values, Mapping):
+                comp = values.get("computer")
+                if isinstance(comp, Mapping):
+                    raw = str(comp.get("worker_tier") or "mid").strip().lower()
+                    if raw in ("mid", "mini"):
+                        worker_tier_pref = raw
+        except Exception:  # noqa: BLE001
+            worker_tier_pref = "mid"
+        if worker_tier_pref == "mini" and tiers.mini is not None:
+            return tiers.mini
+        return tiers.mid
+
+    async def deliver_computer_escalation(
+        self, escalation: Any
+    ) -> Literal["steered", "woke", "unavailable"]:
+        """Deliver a worker ``ask_executive`` ping via the unified steering path.
+
+        Uses ``self.steer(..., harness_injected=True)`` so:
+        - A busy executive receives the ping at the next tool/turn boundary
+          (and ``ComputerSession.steer`` skips user-preemption when
+          ``harness_injected=True``).
+        - An idle executive spawns a single guarded wake turn via
+          ``_ensure_steering_wake()`` with zero re-entrancy deadlock or duplicate
+          empty calls.
+        """
+        if self._disposed:
+            return "unavailable"
+        from local_operator.guard.session_scope import require_session_writable
+
+        try:
+            require_session_writable(self._config_dir, self._session_id)
+        except Exception:  # noqa: BLE001
+            return "unavailable"
+
+        from local_operator.computer_use.session import scrub_computer_text
+
+        eid = str(getattr(escalation, "escalation_id", "") or "")
+        wid = str(getattr(escalation, "worker_id", "") or "")
+        gen = int(getattr(escalation, "generation", 0) or 0)
+        question = scrub_computer_text(
+            str(getattr(escalation, "question", "") or ""),
+            variables=getattr(self, "_variables", None),
+            max_chars=700,
+        )
+        context_summary = scrub_computer_text(
+            str(getattr(escalation, "context_summary", "") or ""),
+            variables=getattr(self, "_variables", None),
+            max_chars=450,
+        )
+        app_id = getattr(escalation, "current_app_id", None)
+        tail = getattr(escalation, "trajectory_tail", ()) or ()
+
+        lines = [
+            f"[computer-use escalation {eid} · worker {wid} · gen {gen}]",
+            f"Question: {question}",
+        ]
+        if context_summary:
+            lines.append(f"Context: {context_summary}")  # i18n: ignore model-facing escalation ping
+        if app_id:
+            lines.append(f"App: {app_id}")  # i18n: ignore model-facing escalation ping
+        if tail:
+            traj_parts: list[str] = []
+            for entry in list(tail)[-4:]:
+                if isinstance(entry, Mapping):
+                    s = scrub_computer_text(
+                        str(entry.get("summary") or ""),
+                        variables=getattr(self, "_variables", None),
+                        max_chars=90,
+                    )
+                    if s:
+                        traj_parts.append(s)
+            if traj_parts:
+                lines.append(  # i18n: ignore model-facing escalation ping
+                    "Trajectory: " + " | ".join(traj_parts)
+                )
+        lines.append(  # i18n: ignore model-facing escalation ping
+            "Resolve using your tools/history, then call "
+            f'computer(op="worker_steer", worker_id="{wid}", command="resume", '
+            'instruction="<answer or updated plan>") '
+            '(or command="cancel" if work is done). Do not repeat the worker\'s action.'
+        )
+        ping_text = "\n".join(lines)[:1800]
+        was_streaming = bool(self._is_streaming or self._turn_lock.locked())
+        self.steer(ping_text, harness_injected=True, producer_command_id=None)
+        return "steered" if was_streaming else "woke"
+
     def _ensure_computer_worker(self) -> Any:
         """Return the session-owned ComputerUseWorkerController (created lazily)."""
         if self._computer_worker is None:
@@ -30145,12 +30352,16 @@ class Session:
         """The loop's one ``transform_context`` for live, request-only context."""
         frame = self._pending_body_turn
         bridge = getattr(self, "bridge_runtime", None) is not None
+        surface_fn = getattr(self, "_surface_transform_context", None)
 
         def transform(messages: list[Any]) -> list[Any]:
             shaped = self._bridge_history_transform(messages) if bridge else messages
             if frame is not None:
                 shaped = frame.transform(shaped)
-            return self._with_voice_note(self._with_gcloud_setup_hint(shaped))
+            shaped = self._with_voice_note(self._with_gcloud_setup_hint(shaped))
+            if surface_fn is not None:
+                shaped = surface_fn(shaped)
+            return shaped
 
         return transform
 
@@ -30558,6 +30769,11 @@ class Session:
         self._last_activity_ms = int(time.time() * 1000)
         signal = AbortSignal()
         self._signal = signal
+        self._turn_visible_output_started = False
+        _owned_reflex_abort = self._turn_reflex_abort is None
+        reflex_abort = AbortSignal() if _owned_reflex_abort else self._turn_reflex_abort
+        if _owned_reflex_abort:
+            self._turn_reflex_abort = reflex_abort
         if self._abort_requested:
             # An abort that landed between the drop check above and here — a
             # Ctrl+C in the microseconds this turn took to start. Honour it on
@@ -30995,6 +31211,12 @@ class Session:
                         mark_dispatch()
                     try:
                         async for event in inner:
+                            if reflex_abort is not None and reflex_abort.aborted:
+                                return
+                            if isinstance(event, StreamToolCallDelta) or (
+                                isinstance(event, StreamTextDelta) and bool(event.delta)
+                            ):
+                                self._turn_visible_output_started = True
                             if not provider_responded:
                                 if isinstance(
                                     event,
@@ -31219,6 +31441,8 @@ class Session:
                 get_native_replay_floor=lambda: self._inline_ui_replay_floor,
                 get_steering_messages=self._drain_steering,
                 register_stream_preempt=self._set_active_stream_preempt,
+                reflex_preempt=reflex_abort,
+                get_reflex_assistant_message=self._pop_reflex_assistant_message,
                 has_steering_messages=lambda: not self._steering_queue.empty(),
                 drain_steering_on_open=drain_steering_on_open,
                 opening_drain_held_input=self._opening_drain_held_input,
@@ -31391,6 +31615,15 @@ class Session:
             ):
                 if isinstance(event, (MessageStartEvent, MessageUpdateEvent, MessageEndEvent)):
                     _friction.changed(self, streaming=not isinstance(event, MessageEndEvent))
+                if (
+                    isinstance(event, MessageStartEvent)
+                    and isinstance(event.message, Message)
+                    and event.message.role == "assistant"
+                    and (bool(event.message.text) or bool(event.message.tool_calls))
+                ):
+                    self._turn_visible_output_started = True
+                elif isinstance(event, ToolExecutionStartEvent):
+                    self._turn_visible_output_started = True
                 if isinstance(event, RetryStartEvent):
                     _guard_last_retry_error = str(getattr(event, "error", "") or "")
                 elif isinstance(event, RetryEndEvent):
@@ -32003,6 +32236,8 @@ class Session:
                 cancel_workers=_turn_aborted,
             )
             self._signal = None
+            if _owned_reflex_abort and self._turn_reflex_abort is reflex_abort:
+                self._turn_reflex_abort = None
             self._is_streaming = False
             # WAKE-DEFERRAL end stamp: only a turn that admitted an operator
             # message opens the quiet window. Set here (turn END), not at
@@ -55394,6 +55629,10 @@ class Session:
                 # The manager can outlive this session (a borrowed parent
                 # manager, the server host): drop its ledger. Never raises.
                 self._forget_mcp_seen_urls()
+                _unregister_live_session(self)
+                self._computer_tier_resolver_cache = None
+                self._surface_transform_context = None
+                self._turn_reflex_abort = None
             # ``finally``: host-owned resources must be released even when the
             # session's own teardown blew up part way through.
             for hook in self._dispose_hooks:

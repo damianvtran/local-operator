@@ -2370,10 +2370,11 @@ def thinking_binds_prefix(model: ModelSpec) -> bool:
     The SAME rule as :func:`_reasoning_effort` (which decides whether
     ``body["thinking"]`` is written), stated on the model so a caller that has
     no request yet (the session's inline-UI head latch) asks the identical
-    question the body builder will.
+    question the body builder will. ``"none"`` explicitly opts out of thinking
+    so it never binds the prefix.
     """
     level = model.reasoning_effort
-    return bool(level) and level in model.reasoning_efforts
+    return bool(level) and level != "none" and level in model.reasoning_efforts
 
 
 def inline_ui_hint_binds_head(model: ModelSpec) -> bool:
@@ -8902,7 +8903,7 @@ class AnthropicClient:
                 "required": {"type": "any"},
             }.get(request.tool_choice, {"type": "auto"})
         effort = _reasoning_effort(request)
-        if effort is not None:
+        if effort is not None and effort != "none":
             # `output_config`, NOT a `thinking` budget: Anthropic's effort
             # parameter covers ALL tokens in the response — text, tool calls and
             # thinking — and needs no beta header, where a thinking budget only

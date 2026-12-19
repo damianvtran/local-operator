@@ -1417,6 +1417,11 @@ class ChildSurface:
     #: warm host affinity) when a non-pinned child stays on the parent's provider
     #: (e.g. a ``ComputerUseWorker`` running the same provider's ``mid`` tier).
     share_provider_lineage: bool = False
+    #: Optional pure request-only context transform chained inside
+    #: ``Session._compose_transform_context`` (e.g. rolling observation
+    #: compaction for ``ComputerUseWorker`` children without mutating stored
+    #: transcript rows).
+    transform_context: Callable[[list[Any]], list[Any]] | None = None
 
     @property
     def host_tool_names(self) -> frozenset[str]:
@@ -6291,6 +6296,8 @@ async def _construct_child_session(
             else None
         ),
     )
+    if surface is not None and surface.transform_context is not None:
+        child._surface_transform_context = surface.transform_context
     cleanup.push_async_callback(child.dispose)
     # Link the two latches for the child's life (review R1, S-67): a parent
     # that latches after this spawn can still write into the child (``hub``
