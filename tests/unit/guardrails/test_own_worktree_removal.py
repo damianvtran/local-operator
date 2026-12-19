@@ -1329,3 +1329,342 @@ def test_classify_unverified_ignored_fails_closed_on_escaping_parent_symlink(
     (wt / "escape").symlink_to(outside)
 
     assert prov._classify_unverified_ignored(str(wt), "escape/child.txt") == "unreadable"
+
+
+# --- Unpacked Helm chart caches (field case 2026-12-19, session 8f6197669681) ---
+
+
+def _merged_helm_wt(
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    gitignore: str = "charts/\n",
+) -> tuple[Path, Path]:
+    """Fresh repo with local bare ``origin``, merged feature branch, and idle
+    linked worktree reproducing the session ``8f6197669681`` topology."""
+    monkeypatch.setattr(prov, "_running_owners", lambda real, sid, **_kw: ())
+    origin = home / f"origin-{name}.git"
+    _git("init", "-q", "--bare", "-b", "main", str(origin), cwd=home)
+    repo = home / f"repo-{name}"
+    _git("init", "-q", "-b", "main", str(repo), cwd=home)
+    (repo / ".gitignore").write_text(f".worktrees/\n{gitignore}")
+    (repo / "README.md").write_text("argo-cd\n")
+    _git("add", ".", cwd=repo)
+    _git("commit", "-qm", "init", cwd=repo)
+    _git("remote", "add", "origin", str(origin), cwd=repo)
+    _git("push", "-q", "origin", "main", cwd=repo)
+    wt = repo / ".worktrees" / name
+    branch = f"feat/{name}"
+    _git("worktree", "add", "-q", "-b", branch, str(wt), "origin/main", cwd=repo)
+    (wt / "change.txt").write_text("done\n")
+    _git("add", ".", cwd=wt)
+    _git("commit", "-qm", f"feat {name}", cwd=wt)
+    _git("merge", "-q", "--ff-only", branch, cwd=repo)
+    _git("push", "-q", "origin", "main", cwd=repo)
+    _git("fetch", "-q", "origin", cwd=repo)
+    return repo, wt
+
+
+def _populate_verified_helm_charts(charts_dir: Path) -> None:
+    """Populate a verified Helm ``charts/`` cache combining kustomize
+    version-wrapper charts, nested subcharts, direct charts, and ``.tgz``."""
+    # Version-wrapper layout (``kustomize build --enable-helm``):
+    loki = charts_dir / "loki-6.46.0" / "loki"
+    (loki / "templates").mkdir(parents=True)
+    (loki / "Chart.yaml").write_text("apiVersion: v2\nname: loki\nversion: 6.46.0\n")
+    (loki / "templates" / "secret.yaml").write_text("kind: Secret\n")
+    # Nested subchart inside loki:
+    minio = loki / "charts" / "minio"
+    (minio / "templates").mkdir(parents=True)
+    (minio / "Chart.yaml").write_text("apiVersion: v2\nname: minio\nversion: 5.0.0\n")
+    (minio / "templates" / "secrets.yaml").write_text("kind: Secret\n")
+    # Direct chart directory (``helm dependency update`` unpacked):
+    grafana = charts_dir / "grafana"
+    (grafana / "templates").mkdir(parents=True)
+    (grafana / "Chart.yaml").write_text("apiVersion: v2\nname: grafana\nversion: 10.5.15\n")
+    (grafana / "templates" / "configSecret.yaml").write_text("kind: Secret\n")
+    # Packed chart archive:
+    (charts_dir / "redis-1.0.tgz").write_bytes(b"fake-tgz")
+
+
+def test_helm_chart_cache_field_case_allows_plain_worktree_remove(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Field case (session 8f6197669681): a clean, merged, idle worktree with
+    gitignored verified Helm ``charts/`` caches under
+    ``apps/observability/overlays/{mgmt,prod-2,qa}/charts/`` classifies
+    ``Risk.LOW`` and ``preview_tool_call`` reports ``allow`` on plain
+    ``git worktree remove`` (both exact-plain and legacy-plain routes)."""
+    repo, wt = _merged_helm_wt(home, monkeypatch, "helm-field")
+    for env_name in ("mgmt", "prod-2", "qa"):
+        _populate_verified_helm_charts(
+            wt / "apps" / "observability" / "overlays" / env_name / "charts"
+        )
+
+    # Exact-plain route (cwd=repo, relative ``.worktrees/<wt>`` -> registered_plain_payload).
+    exact_cmd = f"git worktree remove .worktrees/{wt.name}"
+    exact_verdict = classify_bash(
+        exact_cmd, cwd=str(repo), env=_env(home), scratchpad=None, session_id=S2
+    )
+    assert exact_verdict.risk is Risk.LOW, [t.reason for t in exact_verdict.targets]
+    exact_preview = preview_tool_call(
+        "bash",
+        {"command": exact_cmd},
+        CallContext(cwd=str(repo), env=_env(home), scratchpad=None, session_id=S2),
+    )
+    assert exact_preview.action == "allow"
+    assert exact_preview.builtin_effect == BUILTIN_PASS
+
+    # Legacy-plain route (cwd=home -> _merged_tree_sheds / _plain_non_sensitive_sheds).
+    legacy_cmd = f"git worktree remove {wt}"
+    legacy_verdict = classify_bash(
+        legacy_cmd, cwd=str(home), env=_env(home), scratchpad=None, session_id=S2
+    )
+    assert legacy_verdict.risk is Risk.LOW, [t.reason for t in legacy_verdict.targets]
+    legacy_preview = preview_tool_call(
+        "bash",
+        {"command": legacy_cmd},
+        CallContext(cwd=str(home), env=_env(home), scratchpad=None, session_id=S2),
+    )
+    assert legacy_preview.action == "allow"
+    assert legacy_preview.builtin_effect == BUILTIN_PASS
+
+    # Individual-file ignored entry inside verified ``charts/`` also classifies non-sensitive.
+    real = os.path.realpath(wt)
+    secret_entry = "apps/observability/overlays/mgmt/charts/loki-6.46.0/loki/templates/secret.yaml"
+    parts = secret_entry.split("/")
+    assert not prov._sensitive_ignored_parts(parts, real=real)
+    # Without ``real`` (fail-closed default), ``_sensitive_ignored_parts`` stays strict.
+    assert prov._sensitive_ignored_parts(parts)
+    assert prov._plain_non_sensitive_sheds(real, secret_entry)
+    assert prov._merged_tree_sheds(real, secret_entry)
+    assert prov._classify_unverified_ignored(real, secret_entry) == "other"
+    # Unverified classifier agrees on directory-collapsed verified ``charts/`` (e.g. dirty tree).
+    assert (
+        prov._classify_unverified_ignored(real, "apps/observability/overlays/mgmt/charts/")
+        == "other"
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_file",
+    [
+        "grafana/templates/.env",
+        "grafana/templates/tls.key",
+        "grafana/templates/ca.pem",
+        "grafana/templates/credentials.json",
+        "grafana/templates/id_rsa",
+        "loki-6.46.0/loki/templates/terraform.tfstate",
+    ],
+)
+def test_helm_chart_cache_still_blocks_non_secret_sensitive_files(
+    home: Path, monkeypatch: pytest.MonkeyPatch, bad_file: str
+) -> None:
+    """Only ``*secret*`` is relaxed inside verified ``charts/``: every other
+    sensitive pattern (``.env*``, ``*.key``, ``*.pem``, ``*credentials*.json``,
+    SSH keys, Terraform state) MUST stay ``Risk.HIGH`` (sensitive ignored payload)."""
+    repo, wt = _merged_helm_wt(
+        home, monkeypatch, f"helm-sens-{Path(bad_file).name.replace('.', '-')}"
+    )
+    charts = wt / "apps" / "observability" / "overlays" / "qa" / "charts"
+    _populate_verified_helm_charts(charts)
+    (charts / bad_file).write_text("SYNTHETIC-SENSITIVE\n")
+
+    exact = classify_bash(
+        f"git worktree remove .worktrees/{wt.name}",
+        cwd=str(repo),
+        env=_env(home),
+        scratchpad=None,
+        session_id=S2,
+    )
+    assert exact.risk is Risk.HIGH
+    assert "sensitive ignored payload" in exact.targets[0].reason
+
+    legacy = classify_bash(
+        f"git worktree remove {wt}", cwd=str(home), env=_env(home), scratchpad=None, session_id=S2
+    )
+    assert legacy.risk is Risk.HIGH
+    assert "sensitive file" in legacy.targets[0].reason
+    assert (
+        prov._classify_unverified_ignored(
+            os.path.realpath(wt), "apps/observability/overlays/qa/charts/"
+        )
+        == "sensitive"
+    )
+
+
+def test_helm_chart_cache_still_blocks_nested_git_repository(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A nested ``.git`` repository inside a verified ``charts/`` directory MUST
+    still block as ``Risk.HIGH`` (nested git repository) on every plain route."""
+    repo, wt = _merged_helm_wt(home, monkeypatch, "helm-nested-git")
+    charts = wt / "apps" / "observability" / "overlays" / "mgmt" / "charts"
+    _populate_verified_helm_charts(charts)
+    nested = charts / "grafana" / "vendor-repo"
+    nested.mkdir()
+    _git("init", "-q", str(nested), cwd=wt)
+
+    exact = classify_bash(
+        f"git worktree remove .worktrees/{wt.name}",
+        cwd=str(repo),
+        env=_env(home),
+        scratchpad=None,
+        session_id=S2,
+    )
+    assert exact.risk is Risk.HIGH
+    assert "nested Git repository" in exact.targets[0].reason
+
+    legacy = classify_bash(
+        f"git worktree remove {wt}", cwd=str(home), env=_env(home), scratchpad=None, session_id=S2
+    )
+    assert legacy.risk is Risk.HIGH
+    assert "nested git repository" in legacy.targets[0].reason
+    assert (
+        prov._classify_unverified_ignored(
+            os.path.realpath(wt), "apps/observability/overlays/mgmt/charts/"
+        )
+        == "nested_repo"
+    )
+
+
+def test_fake_or_symlinked_helm_charts_dirs_fail_closed(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unverified ``charts/`` directories (missing ``Chart.yaml``, stray files at
+    top or wrapper level, empty dirs, wrong case, symlinked ``Chart.yaml`` or
+    symlinked ``charts/``) MUST fail closed and stay ``Risk.HIGH``."""
+    # 1) Missing Chart.yaml: ``charts/my-secret.yaml``.
+    repo1, wt1 = _merged_helm_wt(home, monkeypatch, "helm-fake-missing")
+    (wt1 / "charts").mkdir()
+    (wt1 / "charts" / "my-secret.yaml").write_text("secret: value\n")
+    assert not prov._is_helm_chart_cache_dir(str(wt1 / "charts"))
+    for cmd, cwd in (
+        (f"git worktree remove .worktrees/{wt1.name}", str(repo1)),
+        (f"git worktree remove {wt1}", str(home)),
+    ):
+        v = classify_bash(cmd, cwd=cwd, env=_env(home), scratchpad=None, session_id=S2)
+        assert v.risk is Risk.HIGH
+        assert "sensitive" in v.targets[0].reason
+
+    # 2) Stray file inside version-wrapper dir alongside valid ``loki/Chart.yaml``.
+    repo2, wt2 = _merged_helm_wt(home, monkeypatch, "helm-fake-stray")
+    charts2 = wt2 / "charts"
+    _populate_verified_helm_charts(charts2)
+    (charts2 / "loki-6.46.0" / "stray.txt").write_text("not a chart\n")
+    assert not prov._is_helm_chart_cache_dir(str(charts2))
+    for cmd, cwd in (
+        (f"git worktree remove .worktrees/{wt2.name}", str(repo2)),
+        (f"git worktree remove {wt2}", str(home)),
+    ):
+        v = classify_bash(cmd, cwd=cwd, env=_env(home), scratchpad=None, session_id=S2)
+        assert v.risk is Risk.HIGH
+        assert "sensitive" in v.targets[0].reason
+
+    # 3) Symlinked ``Chart.yaml`` inside ``charts/grafana/`` must not satisfy witness.
+    repo3, wt3 = _merged_helm_wt(home, monkeypatch, "helm-fake-symlink-chart")
+    real_chart_yaml = tmp_path / "external-Chart.yaml"
+    real_chart_yaml.write_text("apiVersion: v2\nname: grafana\nversion: 1.0.0\n")
+    (wt3 / "charts" / "grafana" / "templates").mkdir(parents=True)
+    (wt3 / "charts" / "grafana" / "Chart.yaml").symlink_to(real_chart_yaml)
+    (wt3 / "charts" / "grafana" / "templates" / "secret.yaml").write_text("kind: Secret\n")
+    assert not prov._is_helm_chart_dir(str(wt3 / "charts" / "grafana"))
+    assert not prov._is_helm_chart_cache_dir(str(wt3 / "charts"))
+    for cmd, cwd in (
+        (f"git worktree remove .worktrees/{wt3.name}", str(repo3)),
+        (f"git worktree remove {wt3}", str(home)),
+    ):
+        v = classify_bash(cmd, cwd=cwd, env=_env(home), scratchpad=None, session_id=S2)
+        assert v.risk is Risk.HIGH
+        assert "sensitive" in v.targets[0].reason
+
+    # 4) Symlinked ``charts/`` directory must never satisfy witness and stays HIGH on exact-plain.
+    repo4, wt4 = _merged_helm_wt(home, monkeypatch, "helm-fake-symlink-dir", gitignore="charts\n")
+    outside_charts = tmp_path / "outside-charts"
+    _populate_verified_helm_charts(outside_charts)
+    (wt4 / "charts").symlink_to(outside_charts)
+    assert not prov._is_helm_chart_cache_dir(str(wt4 / "charts"))
+    assert not prov._is_helm_chart_cache_dir(f"{wt4 / 'charts'}{os.sep}")
+    assert prov._sensitive_ignored_parts(
+        ["charts", "grafana", "templates", "configSecret.yaml"], real=os.path.realpath(wt4)
+    )
+    v4 = classify_bash(
+        f"git worktree remove .worktrees/{wt4.name}",
+        cwd=str(repo4),
+        env=_env(home),
+        scratchpad=None,
+        session_id=S2,
+    )
+    assert v4.risk is Risk.HIGH
+
+    # 5) Direct witness edge cases: empty dir, wrong case, literal ``.tgz``, empty wrapper, bounds.
+    empty_charts = tmp_path / "empty" / "charts"
+    empty_charts.mkdir(parents=True)
+    assert not prov._is_helm_chart_cache_dir(str(empty_charts))
+    wrong_case = tmp_path / "case" / "Charts"
+    _populate_verified_helm_charts(wrong_case)
+    assert not prov._is_helm_chart_cache_dir(str(wrong_case))
+    bad_archive = tmp_path / "bad-tgz" / "charts"
+    bad_archive.mkdir(parents=True)
+    (bad_archive / ".tgz").write_bytes(b"x")
+    assert not prov._is_helm_chart_cache_dir(str(bad_archive))
+    empty_wrapper = tmp_path / "empty-wrap" / "charts"
+    (empty_wrapper / "loki-6.46.0").mkdir(parents=True)
+    assert not prov._is_helm_chart_cache_dir(str(empty_wrapper))
+    bounded_charts = tmp_path / "bounded" / "charts"
+    _populate_verified_helm_charts(bounded_charts)
+    assert prov._is_helm_chart_cache_dir(str(bounded_charts))
+    monkeypatch.setattr(prov, "_HELM_CHARTS_MAX_TOP_ENTRIES", 1)
+    assert not prov._is_helm_chart_cache_dir(str(bounded_charts))
+
+
+def test_sensitive_ancestor_above_verified_helm_charts_stays_blocked(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sensitive ancestor ABOVE a verified ``charts/`` cache (e.g.
+    ``secrets/charts/grafana/Chart.yaml``) MUST still block as ``Risk.HIGH``."""
+    repo, wt = _merged_helm_wt(home, monkeypatch, "helm-sens-ancestor", gitignore="secrets/\n")
+    _populate_verified_helm_charts(wt / "secrets" / "charts")
+
+    real = os.path.realpath(wt)
+    assert prov._sensitive_ignored_parts(["secrets", "charts", "grafana", "Chart.yaml"], real=real)
+    assert not prov._plain_non_sensitive_sheds(real, "secrets/")
+    assert not prov._merged_tree_sheds(real, "secrets/")
+    assert prov._classify_unverified_ignored(real, "secrets/") == "sensitive"
+
+    for cmd, cwd in (
+        (f"git worktree remove .worktrees/{wt.name}", str(repo)),
+        (f"git worktree remove {wt}", str(home)),
+    ):
+        v = classify_bash(cmd, cwd=cwd, env=_env(home), scratchpad=None, session_id=S2)
+        assert v.risk is Risk.HIGH
+        assert "sensitive" in v.targets[0].reason
+
+
+def test_force_worktree_remove_does_not_auto_shed_helm_charts(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--force`` removal MUST NOT auto-shed verified ``charts/`` caches
+    (neither via ``_merged_force_payload`` on a merged tree nor on an unmerged tree)."""
+    repo, wt = _merged_helm_wt(home, monkeypatch, "helm-force")
+    _populate_verified_helm_charts(wt / "apps" / "observability" / "overlays" / "prod-2" / "charts")
+
+    real = os.path.realpath(wt)
+    assert not prov._merged_tree_sheds(
+        real, "apps/observability/overlays/prod-2/charts/", tool_shaped=True
+    )
+
+    for cmd, cwd in (
+        (f"git worktree remove --force .worktrees/{wt.name}", str(repo)),
+        (f"git -C {repo} worktree remove --force {wt}", str(home)),
+    ):
+        v = classify_bash(cmd, cwd=cwd, env=_env(home), scratchpad=None, session_id=S2)
+        assert v.risk is Risk.HIGH, [t.reason for t in v.targets]
+        assert "worktree owners could not be verified" not in v.targets[0].reason
+        assert "preservation check failed" in v.targets[0].reason or "dirty" in v.targets[0].reason
+        p = preview_tool_call(
+            "bash",
+            {"command": cmd},
+            CallContext(cwd=cwd, env=_env(home), scratchpad=None, session_id=S2),
+        )
+        assert p.action != "allow"

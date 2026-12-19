@@ -1948,7 +1948,11 @@ def _merged_tree_sheds(real: str, entry: str, *, tool_shaped: bool = False) -> b
     ``--force`` never reaches this function."""
     parts = [p for p in entry.rstrip("/").split("/") if p]
     # Path-aware (2026-12-16): inside ``.terraform/`` only the base patterns count.
-    if _sensitive_ignored_parts(parts):
+    # Helm chart caches (2026-12-19): only plain removal (``not tool_shaped``)
+    # relaxes ``*secret*`` inside witness-verified ``charts/`` dirs; ``--force``
+    # (``tool_shaped=True``) never auto-sheds them.
+    allow_helm_charts = not tool_shaped
+    if _sensitive_ignored_parts(parts, real=real if allow_helm_charts else None):
         return False
     physical = os.path.join(real, entry.rstrip("/"))
     try:
@@ -1998,7 +2002,12 @@ def _merged_tree_sheds(real: str, entry: str, *, tool_shaped: bool = False) -> b
             return False
         if name in _REGENERABLE:
             return True
-        return _no_sensitive_below(physical, in_terraform=_TERRAFORM_DATA_DIR in parts)
+        return _no_sensitive_below(
+            physical,
+            in_terraform=_TERRAFORM_DATA_DIR in parts,
+            in_helm_charts=allow_helm_charts and _in_verified_helm_charts_path(real, parts),
+            allow_nested_helm_charts=allow_helm_charts,
+        )
     return stat.S_ISREG(st.st_mode)
 
 
@@ -3701,67 +3710,241 @@ _SENSITIVE_IGNORED_PATTERNS: tuple[str, ...] = (
     *_SENSITIVE_BASE_PATTERNS,
     *_SENSITIVE_LOCAL_STATE_PATTERNS,
 )
+#: Inside a witness-verified Helm ``charts/`` cache directory (2026-12-19,
+#: session 8f6197669681), upstream chart templates routinely carry filenames
+#: such as ``templates/secret.yaml``, ``secrets.yaml``, ``configSecret.yaml``,
+#: or ``local-image-pullsecrets-values.yaml``. Only ``*secret*`` is relaxed
+#: there; every other credential/key/state pattern remains active.
+_SENSITIVE_HELM_CHARTS_PATTERNS: tuple[str, ...] = tuple(
+    pat for pat in _SENSITIVE_IGNORED_PATTERNS if pat != "*secret*"
+)
+_SENSITIVE_TERRAFORM_HELM_PATTERNS: tuple[str, ...] = tuple(
+    pat for pat in _SENSITIVE_BASE_PATTERNS if pat != "*secret*"
+)
 
 #: Terraform's per-directory data dir: providers, modules and the backend
 #: pointer, all rebuilt by ``terraform init``. Exact name, never casefolded,
 #: so the exemption cannot widen to look-alikes.
 _TERRAFORM_DATA_DIR = ".terraform"
 
+#: Unpacked third-party Helm chart cache directory (``kustomize build
+#: --enable-helm`` / ``helm dependency update``). Exact case-sensitive name,
+#: never casefolded, and ALWAYS witness-verified via
+#: :func:`_is_helm_chart_cache_dir` before ``*secret*`` is relaxed.
+_HELM_CHARTS_DIR = "charts"
+_HELM_CHARTS_MAX_TOP_ENTRIES = 256
+_HELM_CHARTS_MAX_WRAPPER_ENTRIES = 64
 
-def _is_sensitive_ignored_name(name: str, *, in_terraform: bool = False) -> bool:
+
+def _is_helm_archive_name(name: str) -> bool:
+    """True when ``name`` is a non-trivial ``.tgz`` or ``.tar.gz`` archive name."""
+    return (name.endswith(".tgz") and len(name) > 4) or (name.endswith(".tar.gz") and len(name) > 7)
+
+
+def _is_helm_chart_dir(path: str) -> bool:
+    """True iff ``path`` is a real non-symlink directory (not ``.git``)
+    containing a regular non-symlink ``Chart.yaml`` file (checked via
+    ``os.lstat`` so symlinks never satisfy the witness)."""
+    trimmed = path.rstrip(os.sep)
+    if not trimmed or os.path.basename(trimmed).casefold() == ".git":
+        return False
+    try:
+        st = os.lstat(trimmed)
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+        chart_st = os.lstat(os.path.join(trimmed, "Chart.yaml"))
+    except OSError:
+        return False
+    return stat.S_ISREG(chart_st.st_mode)
+
+
+def _is_helm_chart_cache_dir(physical: str) -> bool:
+    """Fail-closed witness proving ``physical`` is an unpacked Helm chart cache.
+
+    Requires exact case-sensitive basename ``"charts"``, a real non-symlink
+    directory, and a non-empty bounded direct entry list where EVERY entry is:
+    (a) a regular non-symlink ``.tgz``/``.tar.gz`` chart archive,
+    (b) a real non-symlink chart directory satisfying :func:`_is_helm_chart_dir`,
+    or (c) a real non-symlink version-wrapper directory (``kustomize build
+    --enable-helm`` layout: ``charts/<name>-<ver>/<name>/Chart.yaml``) whose
+    non-empty bounded direct entries are all (a) or (b). Any stray file,
+    symlink, empty directory, overflow, or ``OSError`` fails closed.
+    """
+    trimmed = physical.rstrip(os.sep)
+    if os.path.basename(trimmed) != _HELM_CHARTS_DIR:
+        return False
+    try:
+        st = os.lstat(trimmed)
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+        top_count = 0
+        with os.scandir(trimmed) as it:
+            for child in it:
+                top_count += 1
+                if top_count > _HELM_CHARTS_MAX_TOP_ENTRIES:
+                    return False
+                child_st = os.lstat(child.path)
+                if stat.S_ISREG(child_st.st_mode):
+                    if not _is_helm_archive_name(child.name):
+                        return False
+                    continue
+                if not stat.S_ISDIR(child_st.st_mode) or child.name.casefold() == ".git":
+                    return False
+                if _is_helm_chart_dir(child.path):
+                    continue
+                # Version-wrapper dir (e.g. ``charts/loki-6.46.0/loki/Chart.yaml``).
+                wrapper_count = 0
+                with os.scandir(child.path) as wit:
+                    for sub in wit:
+                        wrapper_count += 1
+                        if wrapper_count > _HELM_CHARTS_MAX_WRAPPER_ENTRIES:
+                            return False
+                        sub_st = os.lstat(sub.path)
+                        if stat.S_ISREG(sub_st.st_mode):
+                            if not _is_helm_archive_name(sub.name):
+                                return False
+                            continue
+                        if not stat.S_ISDIR(sub_st.st_mode) or not _is_helm_chart_dir(sub.path):
+                            return False
+                if wrapper_count == 0:
+                    return False
+    except OSError:
+        return False
+    return top_count > 0
+
+
+def _in_verified_helm_charts_path(real: str, parts: Sequence[str]) -> bool:
+    """True iff ``parts`` (checkout-relative components) is at or below a real
+    non-symlink ``charts/`` directory under ``real`` that satisfies
+    :func:`_is_helm_chart_cache_dir`, with no symlink or path-traversal
+    component above it."""
+    if _HELM_CHARTS_DIR not in parts:
+        return False
+    cur = real
+    for part in parts:
+        if part in (".", "..") or os.sep in part or (os.altsep and os.altsep in part):
+            return False
+        cur = os.path.join(cur, part)
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return False
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+        if part == _HELM_CHARTS_DIR and _is_helm_chart_cache_dir(cur):
+            return True
+    return False
+
+
+def _is_sensitive_ignored_name(
+    name: str,
+    *,
+    in_terraform: bool = False,
+    in_helm_charts: bool = False,
+) -> bool:
     """True when a basename matches :data:`_SENSITIVE_IGNORED_PATTERNS`;
     with ``in_terraform`` (below a ``.terraform`` component) only
-    :data:`_SENSITIVE_BASE_PATTERNS` count."""
+    :data:`_SENSITIVE_BASE_PATTERNS` count; with ``in_helm_charts`` (below a
+    witness-verified Helm ``charts/`` cache directory) ``*secret*`` is skipped
+    while every other sensitive pattern remains active."""
     low = name.lower()
-    patterns = _SENSITIVE_BASE_PATTERNS if in_terraform else _SENSITIVE_IGNORED_PATTERNS
+    if in_terraform and in_helm_charts:
+        patterns = _SENSITIVE_TERRAFORM_HELM_PATTERNS
+    elif in_terraform:
+        patterns = _SENSITIVE_BASE_PATTERNS
+    elif in_helm_charts:
+        patterns = _SENSITIVE_HELM_CHARTS_PATTERNS
+    else:
+        patterns = _SENSITIVE_IGNORED_PATTERNS
     return any(fnmatch.fnmatchcase(low, pat) for pat in patterns)
 
 
-def _sensitive_ignored_parts(parts: Sequence[str]) -> bool:
+def _sensitive_ignored_parts(parts: Sequence[str], *, real: str | None = None) -> bool:
     """Is a checkout-relative path (its components, root first) sensitive?
 
     Any component matching :data:`_SENSITIVE_IGNORED_PATTERNS` makes it so;
     below a :data:`_TERRAFORM_DATA_DIR` component only
     :data:`_SENSITIVE_BASE_PATTERNS` do (2026-12-16, see the pattern lists).
-    A sensitive component ABOVE ``.terraform`` (``secrets/.terraform/...``)
-    still counts.
+    Below a :data:`_HELM_CHARTS_DIR` component whose on-disk directory under
+    ``real`` passes :func:`_is_helm_chart_cache_dir` (with no symlink or
+    traversal component above it), ``*secret*`` is skipped while every other
+    sensitive pattern remains active; when ``real`` is ``None`` no Helm chart
+    exemption applies (fail closed). A sensitive component ABOVE ``.terraform``
+    or ``charts`` (``secrets/.terraform/...``, ``secrets/charts/...``) still
+    counts.
     """
     in_terraform = False
+    in_helm_charts = False
+    cur_path: str | None = real if (real is not None and _HELM_CHARTS_DIR in parts) else None
     for part in parts:
-        if _is_sensitive_ignored_name(part, in_terraform=in_terraform):
+        if _is_sensitive_ignored_name(
+            part, in_terraform=in_terraform, in_helm_charts=in_helm_charts
+        ):
             return True
-        in_terraform = in_terraform or part == _TERRAFORM_DATA_DIR
+        if part == _TERRAFORM_DATA_DIR:
+            in_terraform = True
+        if cur_path is not None and not in_helm_charts:
+            if part in (".", "..") or os.sep in part or (os.altsep and os.altsep in part):
+                cur_path = None
+            else:
+                cur_path = os.path.join(cur_path, part)
+                try:
+                    st = os.lstat(cur_path)
+                except OSError:
+                    cur_path = None
+                else:
+                    if not stat.S_ISDIR(st.st_mode):
+                        cur_path = None
+                    elif part == _HELM_CHARTS_DIR and _is_helm_chart_cache_dir(cur_path):
+                        in_helm_charts = True
     return False
 
 
-def _no_sensitive_below(physical: str, *, in_terraform: bool = False) -> bool:
+def _no_sensitive_below(
+    physical: str,
+    *,
+    in_terraform: bool = False,
+    in_helm_charts: bool = False,
+    allow_nested_helm_charts: bool = True,
+) -> bool:
     """Bounded walk: ``False`` if any descendant dir/file matches
     :data:`_SENSITIVE_IGNORED_PATTERNS`, or on read error / scan overflow.
     Below a ``.terraform`` directory (or everywhere, with ``in_terraform``:
     ``physical`` is at or inside one) only :data:`_SENSITIVE_BASE_PATTERNS`
-    count, as in :func:`_sensitive_ignored_parts`."""
+    count, as in :func:`_sensitive_ignored_parts`. Below a witness-verified
+    Helm ``charts/`` cache directory (``in_helm_charts`` already proven by the
+    caller, or a directory verified by :func:`_is_helm_chart_cache_dir` when
+    ``allow_nested_helm_charts`` is ``True``) ``*secret*`` is skipped while
+    every other sensitive pattern remains active."""
     seen = 0
-
-    def _fail(err: OSError) -> None:
-        raise err
-
+    trimmed = physical.rstrip(os.sep)
+    root_in_tf = in_terraform or os.path.basename(trimmed) == _TERRAFORM_DATA_DIR
+    root_in_helm = in_helm_charts or (
+        allow_nested_helm_charts
+        and os.path.basename(trimmed) == _HELM_CHARTS_DIR
+        and _is_helm_chart_cache_dir(trimmed)
+    )
+    stack: list[tuple[str, bool, bool]] = [(physical, root_in_tf, root_in_helm)]
     try:
-        for root, dirs, files in os.walk(physical, onerror=_fail):
-            terraform = in_terraform or (
-                _TERRAFORM_DATA_DIR in os.path.relpath(root, physical).split(os.sep)
-            )
-            for dname in dirs:
-                seen += 1
-                if seen > _PYCACHE_SCAN_LIMIT or _is_sensitive_ignored_name(
-                    dname, in_terraform=terraform
-                ):
-                    return False
-            for fname in files:
-                seen += 1
-                if seen > _PYCACHE_SCAN_LIMIT or _is_sensitive_ignored_name(
-                    fname, in_terraform=terraform
-                ):
-                    return False
+        while stack:
+            current, cur_in_tf, cur_in_helm = stack.pop()
+            with os.scandir(current) as it:
+                for child in it:
+                    seen += 1
+                    if seen > _PYCACHE_SCAN_LIMIT or _is_sensitive_ignored_name(
+                        child.name,
+                        in_terraform=cur_in_tf,
+                        in_helm_charts=cur_in_helm,
+                    ):
+                        return False
+                    if child.is_dir(follow_symlinks=False):
+                        child_in_tf = cur_in_tf or child.name == _TERRAFORM_DATA_DIR
+                        child_in_helm = cur_in_helm or (
+                            allow_nested_helm_charts
+                            and child.name == _HELM_CHARTS_DIR
+                            and _is_helm_chart_cache_dir(child.path)
+                        )
+                        stack.append((child.path, child_in_tf, child_in_helm))
     except OSError:
         return False
     return True
@@ -3961,13 +4144,22 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
     pending_bins: set[str] = set()
     package_dirs: set[str] = set()
     sensitive_ignored = False
-    stack: list[tuple[str, str, bool, bool, str | None]] = [(real, "", False, False, None)]
+    stack: list[tuple[str, str, bool, bool, str | None, bool]] = [
+        (real, "", False, False, None, False)
+    ]
     off_list_counts: dict[str, int] = {}
     seen = 0
     try:
         dev = os.lstat(real).st_dev
         while stack:
-            current, relative, sensitive_parent, regenerable_parent, off_list_root = stack.pop()
+            (
+                current,
+                relative,
+                sensitive_parent,
+                regenerable_parent,
+                off_list_root,
+                in_helm_charts,
+            ) = stack.pop()
             # Inside ``.terraform/`` only the base patterns are sensitive
             # (``_sensitive_ignored_parts``).
             terraform = _TERRAFORM_DATA_DIR in relative.split("/")
@@ -3995,7 +4187,7 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                         markers.add(name)
                     key = os.path.join(relative, child.name)
                     sensitive = sensitive_parent or _is_sensitive_ignored_name(
-                        name, in_terraform=terraform
+                        name, in_terraform=terraform, in_helm_charts=in_helm_charts
                     )
                     if child.is_symlink() and key not in tracked:
                         if _shared_dependencies_link(real, key, own=own):
@@ -4067,7 +4259,17 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                         if child_root is None and ignored and not regenerable:
                             child_root = key
                             off_list_counts[key] = 0
-                        subtree = (child.path, key, sensitive, regenerable, child_root)
+                        child_helm_charts = in_helm_charts or (
+                            child.name == _HELM_CHARTS_DIR and _is_helm_chart_cache_dir(child.path)
+                        )
+                        subtree = (
+                            child.path,
+                            key,
+                            sensitive,
+                            regenerable,
+                            child_root,
+                            child_helm_charts,
+                        )
                         if child.name == ".bin" and os.path.basename(relative) == "node_modules":
                             bin_dir = subtree
                         else:
@@ -4124,7 +4326,8 @@ def _plain_non_sensitive_sheds(real: str, entry: str) -> bool:
     """
     parts = [p for p in entry.rstrip("/").split("/") if p]
     # Path-aware (2026-12-16): inside ``.terraform/`` only the base patterns count.
-    if _sensitive_ignored_parts(parts):
+    # Witness-verified Helm ``charts/`` caches (2026-12-19) skip only ``*secret*``.
+    if _sensitive_ignored_parts(parts, real=real):
         return False
     physical = os.path.join(real, entry.rstrip("/"))
     try:
@@ -4153,7 +4356,11 @@ def _plain_non_sensitive_sheds(real: str, entry: str) -> bool:
     # ``secret.py``) and were already checked for nested repos & readability above.
     if name in _REGENERABLE:
         return True
-    return _no_sensitive_below(physical, in_terraform=_TERRAFORM_DATA_DIR in parts)
+    return _no_sensitive_below(
+        physical,
+        in_terraform=_TERRAFORM_DATA_DIR in parts,
+        in_helm_charts=_in_verified_helm_charts_path(real, parts),
+    )
 
 
 def _scan_dir_kind(
@@ -4161,6 +4368,7 @@ def _scan_dir_kind(
     *,
     check_sensitive: bool,
     in_terraform: bool,
+    in_helm_charts: bool = False,
     limit: int,
 ) -> Literal["nested_repo", "sensitive", "unreadable", "other"]:
     """One bounded walk classifying an unverified ignored directory.
@@ -4171,11 +4379,16 @@ def _scan_dir_kind(
     """
     bare_markers = frozenset(marker.casefold() for marker in _BARE_REPO_MARKERS)
     seen = 0
-    stack: list[tuple[str, bool]] = [
-        (physical, in_terraform or os.path.basename(physical) == _TERRAFORM_DATA_DIR)
-    ]
+    trimmed = physical.rstrip(os.sep)
+    root_in_tf = in_terraform or os.path.basename(trimmed) == _TERRAFORM_DATA_DIR
+    root_in_helm = in_helm_charts or (
+        check_sensitive
+        and os.path.basename(trimmed) == _HELM_CHARTS_DIR
+        and _is_helm_chart_cache_dir(trimmed)
+    )
+    stack: list[tuple[str, bool, bool]] = [(physical, root_in_tf, root_in_helm)]
     while stack:
-        current, cur_in_tf = stack.pop()
+        current, cur_in_tf, cur_in_helm = stack.pop()
         entries: list[os.DirEntry[str]] = []
         try:
             with os.scandir(current) as it:
@@ -4190,11 +4403,19 @@ def _scan_dir_kind(
         if ".git" in folded_names or bare_markers <= folded_names:
             return "nested_repo"
         for child in entries:
-            if check_sensitive and _is_sensitive_ignored_name(child.name, in_terraform=cur_in_tf):
+            if check_sensitive and _is_sensitive_ignored_name(
+                child.name, in_terraform=cur_in_tf, in_helm_charts=cur_in_helm
+            ):
                 return "sensitive"
             try:
                 if child.is_dir(follow_symlinks=False):
-                    stack.append((child.path, cur_in_tf or child.name == _TERRAFORM_DATA_DIR))
+                    child_in_tf = cur_in_tf or child.name == _TERRAFORM_DATA_DIR
+                    child_in_helm = cur_in_helm or (
+                        check_sensitive
+                        and child.name == _HELM_CHARTS_DIR
+                        and _is_helm_chart_cache_dir(child.path)
+                    )
+                    stack.append((child.path, child_in_tf, child_in_helm))
             except OSError:
                 return "unreadable"
     return "other"
@@ -4224,7 +4445,7 @@ def _classify_unverified_ignored(
     root_prefix = real_root.rstrip(os.sep) + os.sep
     if parent != real_root and not parent.startswith(root_prefix):
         return "unreadable"
-    if _sensitive_ignored_parts(parts):
+    if _sensitive_ignored_parts(parts, real=real):
         return "sensitive"
     if any(p.casefold() == ".git" for p in parts):
         return "nested_repo"
@@ -4258,6 +4479,7 @@ def _classify_unverified_ignored(
         if type_bound and not stat.S_ISREG(st.st_mode):
             return "unreadable"
         return "other"
+    in_helm_charts = _in_verified_helm_charts_path(real, parts)
     if type_bound:
         # A spoofed directory under a type-bound file name (e.g. ``.DS_Store/``
         # or ``next-env.d.ts/``) still scans for sensitive files and nested
@@ -4267,6 +4489,7 @@ def _classify_unverified_ignored(
             physical,
             check_sensitive=True,
             in_terraform=_TERRAFORM_DATA_DIR in parts,
+            in_helm_charts=in_helm_charts,
             limit=_PYCACHE_SCAN_LIMIT,
         )
         return "unreadable" if kind == "other" else kind
@@ -4288,12 +4511,14 @@ def _classify_unverified_ignored(
             physical,
             check_sensitive=True,
             in_terraform=_TERRAFORM_DATA_DIR in parts,
+            in_helm_charts=in_helm_charts,
             limit=_MERGED_WALK_ENTRIES,
         )
     return _scan_dir_kind(
         physical,
         check_sensitive=True,
         in_terraform=_TERRAFORM_DATA_DIR in parts,
+        in_helm_charts=in_helm_charts,
         limit=_PYCACHE_SCAN_LIMIT,
     )
 
