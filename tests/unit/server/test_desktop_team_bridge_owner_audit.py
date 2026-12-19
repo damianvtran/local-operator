@@ -169,6 +169,11 @@ THREAD = {
     "has_more": False,
 }
 
+MESSAGE_LOOKUP = {
+    "root": PAGE["messages"][2],
+    "message": THREAD["replies"][0],
+}
+
 
 @pytest.fixture
 def proxy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -206,6 +211,8 @@ def proxy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                 result = state["override"]
             elif path.endswith("/replies"):
                 result = THREAD
+            elif "/messages/" in path:
+                result = MESSAGE_LOOKUP
             elif path.endswith("/messages"):
                 result = PAGE
             else:
@@ -281,6 +288,7 @@ def _q(extra: str = "") -> str:
     [
         (BASE, "owner_audit_conversations"),
         (f"{BASE}/{CID}/messages", "owner_audit_messages"),
+        (f"{BASE}/{CID}/messages/{MID}", "owner_audit_message"),
         (f"{BASE}/{CID}/messages/{ROOT}/replies", "owner_audit_replies"),
         (
             f"{BASE}/{CID}/messages/{MID}/attachments/{AID}",
@@ -572,6 +580,7 @@ def test_an_attachment_type_outside_the_closed_map_is_refused(proxy, served):
     "path,code",
     [
         (f"{BASE}/{CID}/messages", "conversation_not_found"),
+        (f"{BASE}/{CID}/messages/{MID}", "message_not_found"),
         (f"{BASE}/{CID}/messages/{ROOT}/replies", "conversation_not_found"),
         (f"{BASE}/{CID}/messages/{MID}/attachments/{AID}", "attachment_not_found"),
     ],
@@ -600,6 +609,8 @@ def test_the_hubs_uniform_404_passes_through_with_no_store(proxy, path, code):
         (f"{BASE}/{CID}/messages", "&limit=ten"),
         (f"{BASE}/{CID}/messages", "&tenant_id=org-b"),  # repeated name
         (f"{BASE}/{CID}/messages/{ROOT}/replies", "&before_seq=0"),
+        (f"{BASE}/{CID}/messages/{MID}", "&endpoint_id=bep-a"),
+        (f"{BASE}/{CID}/messages/{MID}", "&limit=10"),
         (BASE, "&cursor=a&cursor=b"),
         (f"{BASE}/{CID}/messages/{MID}/attachments/{AID}", "&endpoint_id=bep-a"),
     ],
@@ -617,6 +628,7 @@ def test_the_closed_query_table_refuses_before_any_hub_call(proxy, path, query):
     [
         BASE,
         f"{BASE}/{CID}/messages",
+        f"{BASE}/{CID}/messages/{MID}",
         f"{BASE}/{CID}/messages/{ROOT}/replies",
         f"{BASE}/{CID}/messages/{MID}/attachments/{AID}",
     ],
@@ -637,6 +649,7 @@ def test_the_captured_owner_receipt_is_required_and_enforced(proxy, path):
     "path",
     [
         f"{BASE}/bcv_x%2F../messages",
+        f"{BASE}/{CID}/messages/not_a_message",
         f"{BASE}/{CID}/messages/not_a_message/replies",
         f"{BASE}/{CID}/messages/{MID}/attachments/not_an_id",
     ],
@@ -682,6 +695,7 @@ def test_auditing_persists_nothing_locally(proxy):
     for path in (
         BASE,
         f"{BASE}/{CID}/messages",
+        f"{BASE}/{CID}/messages/{MID}",
         f"{BASE}/{CID}/messages/{ROOT}/replies",
         f"{BASE}/{CID}/messages/{MID}/attachments/{AID}",
     ):
@@ -715,6 +729,7 @@ def test_the_contract_types_are_published_in_openapi() -> None:
         "OwnerAuditAgent",
         "OwnerAuditViewer",
         "OwnerAuditMessagePage",
+        "OwnerAuditMessageLookup",
         "OwnerAuditMessage",
         "OwnerAuditThread",
         "OwnerAuditAttachment",
@@ -724,6 +739,7 @@ def test_the_contract_types_are_published_in_openapi() -> None:
     assert "agent_delivery_status" in message and "body" in message
     paths = set(schema["paths"])
     assert BASE in paths and f"{BASE}/{{conversation_id}}/messages" in paths
+    assert f"{BASE}/{{conversation_id}}/messages/{{message_id}}" in paths
 
 
 @pytest.mark.parametrize("family", ["member", "owner"])
