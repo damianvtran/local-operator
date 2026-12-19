@@ -1631,24 +1631,37 @@ def test_side_snapshot_admission_checks_both_durable_classifiers(tmp_path: Path)
 
 
 def test_side_origin_write_failure_leaves_no_orphan(tmp_path: Path, monkeypatch) -> None:
+    from local_operator import atomic_files, resume
     from local_operator.resume import ORIGIN_NAME
     from local_operator.session.side_conversations import SideSnapshot
 
     parent = _seed_parent(tmp_path)
     write = Path.write_text
+    atomic_write = atomic_files.atomic_write_text
 
     def fail_origin(path, *args, **kwargs):
-        if path.name == ORIGIN_NAME:
+        if Path(path).name == ORIGIN_NAME:
             raise OSError("origin unavailable")
         return write(path, *args, **kwargs)
 
+    def fail_atomic_origin(path, *args, **kwargs):
+        if Path(path).name == ORIGIN_NAME:
+            raise OSError("origin unavailable")
+        return atomic_write(path, *args, **kwargs)
+
+    # mark_session_origin writes origin.json via atomic_write_text (imported
+    # both at module level and inside mark_session_origin), so intercept both
+    # atomic_write_text bindings alongside Path.write_text.
     monkeypatch.setattr(Path, "write_text", fail_origin)
+    monkeypatch.setattr(atomic_files, "atomic_write_text", fail_atomic_origin)
+    monkeypatch.setattr(resume, "atomic_write_text", fail_atomic_origin)
     with pytest.raises(ForkError, match="side conversation origin"):
         fork_session(tmp_path, parent.name, side=SideSnapshot(require_approval=False))
     assert list(parent.parent.iterdir()) == [parent]
     # Ordinary forks deliberately keep the longstanding best-effort contract.
     ordinary = parent.parent / fork_session(tmp_path, parent.name)
     assert (ordinary / TRANSCRIPT_NAME).read_bytes() == (parent / TRANSCRIPT_NAME).read_bytes()
+    assert not (ordinary / ORIGIN_NAME).exists()
 
 
 def test_side_promotion_never_moves_a_directory_or_symlink(tmp_path: Path) -> None:
