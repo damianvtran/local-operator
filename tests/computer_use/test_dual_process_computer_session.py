@@ -28,7 +28,7 @@ import asyncio
 import json
 import os
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -1831,3 +1831,218 @@ async def test_wave1_m3_m5_sealed_disposed_reflex_lifecycle_escalation_and_ledge
     # 4. Disposed session refuses prompt BEFORE running Lane 1!
     with pytest.raises(RuntimeError, match="disposed"):
         await cs.prompt("After dispose")
+
+
+@pytest.mark.asyncio()
+async def test_wave2_computer_turn_generation_isolated_and_headstart_cancel_cleanup(
+    isolated_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """W2-BLOCKER-1 + W2-MINOR-1: isolate _computer_turn_generation & headstart cancel cleanup."""
+    from local_operator.computer_use import session as computer_session_mod
+    from local_operator.harness.types import (
+        AgentEndEvent,
+        AgentStartEvent,
+        StreamToolCallDelta,
+    )
+
+    sdir = isolated_env / "sessions" / "comp-w2-0001"
+    sdir.mkdir(parents=True)
+    resume.mark_session_origin(sdir, resume.ORIGIN_COMPUTER_COPILOT)
+
+    # Seed a live companion snapshot so Turn-2 Lane-1 scroll passes safety cleanly.
+    live_snap = FrontmostContextSnapshot(
+        captured_at_ms=int(time.time() * 1000),
+        focus_epoch=1,
+        app_id="com.apple.Notes",
+        app_name="Notes",
+        window_title="Scratchpad",
+        secure_input=False,
+        running_apps=(("com.apple.Notes", "Notes"),),
+        active_worker_id=None,
+        active_worker_goal=None,
+        aida_name=None,
+        companion_available=True,
+    )
+
+    lane1_acts: list[dict[str, Any]] = []
+    lane1_done_evt = asyncio.Event()
+
+    async def _fake_exec_reflex(**kwargs: Any) -> tuple[bool, str | None, str | None]:
+        lane1_acts.append(
+            {
+                "action_kind": kwargs["decision"].action_kind,
+                "app": kwargs["normalized_app_id"],
+            }
+        )
+        lane1_done_evt.set()
+        return True, None, None
+
+    monkeypatch.setattr(computer_session_mod, "execute_safe_reflex_action", _fake_exec_reflex)
+
+    raw_s2_scrolls: list[dict[str, Any]] = []
+
+    async def _raw_comp_exec(tc_id: str, params: dict[str, Any], *a: Any, **kw: Any) -> ToolResult:
+        del a, kw
+        raw_s2_scrolls.append(dict(params))
+        return ToolResult(
+            tool_call_id=tc_id,
+            content=[TextContent(text='{"ok": true}')],
+            is_error=False,
+        )
+
+    comp_tool = AgentTool(
+        name="computer",
+        label="Computer",
+        description="Stub computer tool",
+        parameters={"type": "object", "properties": {}},
+        execute=_raw_comp_exec,
+    )
+
+    turn_phase = {"stage": "t1_reflex"}
+    s2_saw_ledger = {"value": False}
+    s2_round = {"n": 0}
+    headstart_started = asyncio.Event()
+
+    async def _stream_fn(req: Any, _abort: Any = None) -> Any:
+        if getattr(req, "purpose", None) == "computer_reflex":
+            if turn_phase["stage"] == "t1_reflex":
+                yield StreamStartEvent()
+                yield StreamTextDelta(
+                    delta=json.dumps(
+                        {
+                            "intent_class": "instant_answer",
+                            "action_kind": "hud_answer",
+                            "confidence": 0.99,
+                            "needs_system2": False,
+                            "hud_step": "Done",
+                            "hud_text": "Turn 1 instant answer.",
+                            "speak": False,
+                        }
+                    )
+                )
+                yield StreamEndEvent(stop_reason="stop")
+                return
+            if turn_phase["stage"] == "t2_parallel":
+                yield StreamStartEvent()
+                yield StreamTextDelta(
+                    delta=json.dumps(
+                        {
+                            "intent_class": "safe_immediate_action",
+                            "action_kind": "scroll",
+                            "confidence": 0.96,
+                            "needs_system2": True,
+                            "hud_step": "Scrolling Notes",
+                            "hud_text": "Scrolled Notes down.",
+                            "target_app_id": "com.apple.Notes",
+                            "scroll_dx": 0,
+                            "scroll_dy": -200,
+                        }
+                    )
+                )
+                yield StreamEndEvent(stop_reason="stop")
+                return
+            # Turn 3: slow headstart so caller can cancel mid-wait.
+            headstart_started.set()
+            await asyncio.sleep(5.0)
+            yield StreamStartEvent()
+            yield StreamEndEvent(stop_reason="stop")
+            return
+
+        # System-2 turn (Turn 2): let Lane 1 finish its scroll before round 1 inspects
+        # or before round 2 confirms ledger injection after dedup tool call!
+        s2_round["n"] += 1
+        if s2_round["n"] == 1:
+            await asyncio.wait_for(lane1_done_evt.wait(), timeout=2.0)
+            # Round 1 issues a duplicate scroll tool call to test dedup under System-2 turn!
+            for msg in getattr(req, "messages", ()):
+                if "Computer Dual-Process Ledger" in str(getattr(msg, "content", "")):
+                    s2_saw_ledger["value"] = True
+            yield StreamStartEvent()
+            yield StreamToolCallDelta(
+                index=0,
+                id="tc-s2-scroll",
+                name="computer",
+                argument_delta=json.dumps(
+                    {
+                        "op": "act",
+                        "target": {"app_id": "com.apple.Notes"},
+                        "action": {"kind": "scroll", "dx": 0, "dy": -200},
+                    }
+                ),
+            )
+            yield StreamEndEvent(stop_reason="tool_use")
+            return
+
+        # Round 2 sees the dedup tool result AND the transient TurnActionLedger!
+        for msg in getattr(req, "messages", ()):
+            if "Computer Dual-Process Ledger" in str(getattr(msg, "content", "")):
+                s2_saw_ledger["value"] = True
+        yield StreamStartEvent()
+        yield StreamTextDelta(delta="Notes scrolled and reviewed.")
+        yield StreamEndEvent(stop_reason="stop")
+
+    cs = ComputerSession(
+        transcript=Transcript(sdir),
+        model=ModelSpec(provider="anthropic", model_id="claude-opus-5-5"),
+        stream_fn=_stream_fn,
+        tools=[comp_tool],
+        system_blocks_provider=lambda _m=None: ["Head0", "Head1", "Tail"],
+        cwd=str(isolated_env),
+    )
+    cs._desktop_context_cache.seed(live_snap)
+    fixed = ResolvedModelTiers(
+        large=TierTarget("anthropic", "claude-opus-5-5", source="session_default"),
+        mid=TierTarget("anthropic", "claude-sonnet-5-5", source="same_provider"),
+        mini=TierTarget("anthropic", "claude-haiku-5-5", source="same_provider"),
+    )
+    cs._tier_resolver.resolve = lambda *a, **kw: fixed  # type: ignore[method-assign]
+
+    seen_events: list[Any] = []
+    cs.subscribe(lambda ev: seen_events.append(ev))
+
+    try:
+        # --- Turn 1: reflex_only stamps matching monotonic generation on Start/End/Frontend ---
+        await cs.prompt("What time is it?")
+        starts = [ev for ev in seen_events if isinstance(ev, AgentStartEvent)]
+        ends = [ev for ev in seen_events if isinstance(ev, AgentEndEvent)]
+        assert len(starts) == 1 and len(ends) == 1
+        assert starts[0].generation >= 1
+        assert starts[0].generation == ends[0].generation
+        assert cs.frontend_state.generation == starts[0].generation
+        assert cs._turn_generation == starts[0].generation
+        assert cs.turn_generation == 1
+
+        # --- Turn 2: parallel_s2 with Lane-1 scroll + System-2 duplicate scroll ---
+        seen_events.clear()
+        turn_phase["stage"] = "t2_parallel"
+        await cs.prompt("Scroll Notes down and summarize what you see in the document")
+        assert len(lane1_acts) == 1
+        assert len(raw_s2_scrolls) == 0  # Deduplicated cleanly; zero duplicate RPCs!
+        assert s2_saw_ledger["value"] is True  # System 2 saw Turn-2's live ledger!
+        assert cs.turn_generation == 2  # Never clobbered by Session._turn_generation!
+        assert any(
+            isinstance(ev, ComputerHudDisplayEvent)
+            and ev.source == "system1"
+            and ev.generation == 2
+            for ev in seen_events
+        )
+        assert cs.active_ledger is None
+
+        # --- Turn 3: cancel mid-headstart_220ms cleans up reflex task & _active_ledger ---
+        turn_phase["stage"] = "t3_cancel"
+        prompt_task = asyncio.create_task(cs.prompt("Ping"))
+        await asyncio.wait_for(headstart_started.wait(), timeout=2.0)
+        reflex_task = cs._reflex_task
+        reflex_abort = cs._reflex_abort
+        prompt_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await prompt_task
+        assert cs.active_ledger is None
+        assert reflex_abort is not None and reflex_abort.aborted is True
+        if reflex_task is not None:
+            with suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait_for(reflex_task, timeout=1.0)
+            assert reflex_task.done()
+    finally:
+        await cs.dispose()
