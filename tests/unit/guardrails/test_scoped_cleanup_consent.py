@@ -495,7 +495,10 @@ async def test_actual_guard_scope_negative_controls(fixture, monkeypatch, barrie
             "parent": str(wt.parent),
             "glob": str(wt.parent / "*"),
             "mixed": f"{wt} {home / 'other'}",
-            "symlink": str(repo / "alias"),
+            # POSIX `rm -rf alias` only unlinks the symlink entry; the trailing
+            # slash dereferences into the worktree and must stay blocked and
+            # ineligible for scoped cleanup consent.
+            "symlink": f"{repo / 'alias'}/",
             "protected": str(home / ".local-operator"),
         }[barrier]
         if barrier == "symlink":

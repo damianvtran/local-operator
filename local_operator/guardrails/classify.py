@@ -1778,8 +1778,14 @@ def _high_reason(path: str, target: Target, prot: _Protected, *, link: bool = Fa
         if os.path.dirname(path) == home and not os.path.isfile(path):
             return "a top-level directory of the home directory"
     try:
+        # ``link`` comes from ``link_entry``: POSIX ``rm``/``unlink`` on a bare
+        # symlink removes only the symlink entry and never touches the pointed-to
+        # git repository or ``.git`` directory. Trailing slashes (``rm -rf link/``),
+        # globs (``rm -rf link/*``), ``/.``, ``mv``, ``shred``, ``find``, and
+        # opaque expansions have ``link=False`` and keep git repository protection.
         if (
-            os.path.isdir(path)
+            not link
+            and os.path.isdir(path)
             and os.path.exists(os.path.join(path, ".git"))
             and not _removed_worktree_remnant(path)
         ):
@@ -1788,7 +1794,7 @@ def _high_reason(path: str, target: Target, prot: _Protected, *, link: bool = Fa
         # unpushed commit, stash and linked-worktree record just as deleting
         # the root does, so it ranks with the root. Only a git DIRECTORY (a
         # linked worktree's ``.git`` is a one-line pointer file).
-        if _is_git_dir(path):
+        if not link and _is_git_dir(path):
             return _GIT_DIR_REASON
     except (OSError, ValueError):
         return "an unreadable path"
@@ -3774,7 +3780,7 @@ def _rank_target(
             and _pattern_matches_regenerable_cache(
                 target, ordered, prot, env, globstar=globstar, pure_only=False
             )
-            and _foreign_reason(target, path, foreign) is None
+            and _foreign_reason(target, path, foreign, link=link) is None
         ):
             return RankedTarget(target, Risk.LOW, "regenerable cache or build artifact")
         return RankedTarget(target, Risk.HIGH, "; ".join([reason, *notes]))
@@ -3839,9 +3845,10 @@ def _rank_target(
                         ]
                     ),
                 )
-    foreign_reason = _foreign_reason(target, path, foreign)
+    foreign_reason = _foreign_reason(target, path, foreign, link=link)
     if (
         foreign_reason is not None
+        and link is None
         and foreign_reason.startswith("created by another session (")
         and ", worktree, " in foreign_reason
         and _removed_worktree_remnant(path)
@@ -3861,7 +3868,11 @@ def _rank_target(
     if worktree_note:
         # Never discard the worktree state the branch above recorded.
         return RankedTarget(target, Risk.LOW, f"ordinary path; {worktree_note}")
-    proof = _remnant_proof(path) if target.op in _DESTROYING_OPS and os.path.isdir(path) else None
+    proof = (
+        _remnant_proof(path)
+        if link is None and target.op in _DESTROYING_OPS and os.path.isdir(path)
+        else None
+    )
     if proof == PROOF_LOSSLESS:
         # Named, so ``check`` can tell a LOSSLESS LOW from an ordinary one:
         # an unanswered ask about this path protects nothing (see
@@ -5093,7 +5104,13 @@ def _clear_finished(rows: ForeignCreations | None, root: str, finished: Finished
 _FOREIGN_GLOB_MATCHES = 256
 
 
-def _foreign_reason(target: Target, path: str, foreign: ForeignCreations | None) -> str | None:
+def _foreign_reason(
+    target: Target,
+    path: str,
+    foreign: ForeignCreations | None,
+    *,
+    link: str | None = None,
+) -> str | None:
     """Name the other session whose created directory ``target`` destroys, if any.
 
     At, under or above: deleting the recorded directory, something inside it,
@@ -5102,24 +5119,37 @@ def _foreign_reason(target: Target, path: str, foreign: ForeignCreations | None)
     """
     if foreign is None:
         return None
-    candidates = [path]
-    if target.pattern is not None:
-        import glob as _glob
+    if link is not None:
+        # ``link_entry`` proved only the symlink entry is removed, never its
+        # pointee: match the link entry's own location (parent resolved and
+        # re-cased on disk, leaf kept) against foreign-created directories so a
+        # symlink inside another session's directory stays HIGH while a symlink
+        # elsewhere pointing into a foreign directory is not misattributed.
+        parent, name = os.path.split(link)
+        cased_parent = _on_disk_case(parent)
+        link_candidates = [link]
+        if cased_parent is not None:
+            link_candidates.append(os.path.join(cased_parent, name))
+        hit = foreign.match(link_candidates, follow_symlinks=False)
+    else:
+        candidates = [path]
+        if target.pattern is not None:
+            import glob as _glob
 
-        try:
-            matches = _glob.glob(target.pattern)
-        except (OSError, ValueError):
-            matches = []
-        if 0 < len(matches) <= _FOREIGN_GLOB_MATCHES:
-            candidates = matches
-    # m2 (review of PR #3835): on case-insensitive APFS ``~/WORKTREES/x`` IS
-    # ``~/worktrees/x``, but ``realpath`` keeps the caller's case; ledger rows
-    # hold the on-disk spelling, so match that too.
-    reals = [r for c in candidates if (r := _safe_realpath(c)) is not None]
-    if not reals:
-        return None
-    cased = [c for c in map(_on_disk_case, reals) if c is not None]
-    hit = foreign.match([*reals, *cased])
+            try:
+                matches = _glob.glob(target.pattern)
+            except (OSError, ValueError):
+                matches = []
+            if 0 < len(matches) <= _FOREIGN_GLOB_MATCHES:
+                candidates = matches
+        # m2 (review of PR #3835): on case-insensitive APFS ``~/WORKTREES/x`` IS
+        # ``~/worktrees/x``, but ``realpath`` keeps the caller's case; ledger rows
+        # hold the on-disk spelling, so match that too.
+        reals = [r for c in candidates if (r := _safe_realpath(c)) is not None]
+        if not reals:
+            return None
+        cased = [c for c in map(_on_disk_case, reals) if c is not None]
+        hit = foreign.match([*reals, *cased])
     if hit is None:
         return None
     rec = hit.record
