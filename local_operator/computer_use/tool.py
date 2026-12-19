@@ -121,6 +121,7 @@ from local_operator.computer_use.worker import (
     ComputerLease,
     ComputerUseWorkerController,
     ComputerUseWorkerRecord,
+    ExecutiveAuthorizationError,
     StaleEscalationError,
     find_live_worker,
 )
@@ -3663,7 +3664,7 @@ def _resolve_authorized_worker_controller(
     local = oc.controller.get_record(worker_id)
     if local is not None:
         return oc.controller, None
-    found = find_live_worker(worker_id)
+    found = find_live_worker(worker_id, config_dir=oc.controller.config_dir)
     if found is None:
         return oc.controller, None
     target_ctrl, target_rec = found
@@ -3694,18 +3695,21 @@ async def _op_worker_start(oc: _OpContext) -> ToolResult:
         )
         if not decision.allowed:
             return _policy_denied_result(decision, session_id=oc.session_id)
-    record = await oc.controller.start(
-        goal=params.goal,
-        target=target,
-        # The enclosing tool's allowlist is a ceiling, not a multi-app worker request.
-        app_ids=(
-            [target.app_id] if target and params.app_ids is None else oc.effective_allowed_apps
-        ),
-        lease_mode=params.lease_mode,
-        cursor_scope=params.cursor_scope or "app",
-        max_steps=params.max_steps or DEFAULT_WORKER_MAX_STEPS,
-        executive_session_id=params.executive_session_id,
-    )
+    try:
+        record = await oc.controller.start(
+            goal=params.goal,
+            target=target,
+            # The enclosing tool's allowlist is a ceiling, not a multi-app worker request.
+            app_ids=(
+                [target.app_id] if target and params.app_ids is None else oc.effective_allowed_apps
+            ),
+            lease_mode=params.lease_mode,
+            cursor_scope=params.cursor_scope or "app",
+            max_steps=params.max_steps or DEFAULT_WORKER_MAX_STEPS,
+            executive_session_id=params.executive_session_id,
+        )
+    except ExecutiveAuthorizationError as exc:
+        return _error_result(ErrorCode.PERMISSION_DENIED.value, str(exc))
     snap = record.snapshot()
     return _ok_result(
         content=[

@@ -696,18 +696,11 @@ def _has_local_auth_store_credential(
             if getattr(cred, "credential_type", None) != "oauth":
                 continue
             project = data.get("project_id")
-            token = (
-                data.get("access")
-                or data.get("access_token")
-                or data.get("refresh")
-                or data.get("refresh_token")
+            has_token = any(
+                isinstance(data.get(k), str) and str(data.get(k)).strip()
+                for k in ("access", "access_token", "refresh", "refresh_token")
             )
-            if (
-                isinstance(project, str)
-                and project.strip()
-                and isinstance(token, str)
-                and token.strip()
-            ):
+            if isinstance(project, str) and project.strip() and has_token:
                 return True
         else:
             if credential_has_secret(data):

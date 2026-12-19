@@ -106,6 +106,7 @@ WORKER_ALLOWED_COMPUTER_OPS: frozenset[str] = frozenset(
 )
 
 DEFAULT_ESCALATION_TIMEOUT_S: float = 300.0
+ESCALATION_DELIVERY_RETRY_DELAY_S: float = 0.25
 WORKER_HUD_RATE_LIMIT_S: float = 0.400
 _COMPACT_OBS_KEEP_LATEST: int = 2
 _COMPACT_OBS_MIN_TOTAL: int = 5
@@ -117,6 +118,18 @@ _MODE_RE = re.compile(r"\bmode=([a-z_]+)")
 
 class EscalationCancelled(Exception):
     """Raised internally on ``record._escalation_future`` when a waiting worker is cancelled."""
+
+
+class EscalationDeliveryError(Exception):
+    """Raised internally when escalation delivery to the executive fails permanently."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class ExecutiveAuthorizationError(ValueError):
+    """Raised when ``worker_start`` requests an unauthorized ``executive_session_id``."""
 
 
 class StaleEscalationError(ValueError):
@@ -212,6 +225,38 @@ def _summarize_computer_tool_result(msg: Any) -> str:
     return line[:_COMPACT_OBS_MAX_LINE]
 
 
+def _message_carries_signed_thinking(msg: Any) -> bool:
+    """Return True when an assistant message carries prefix-bound signed thinking.
+
+    Anthropic thinking signatures bind every preceding message in the wire prefix,
+    so rolling observation compaction MUST NOT rewrite tool results at or before
+    any assistant turn holding signed thinking blocks.
+    """
+    if getattr(msg, "role", None) != "assistant":
+        return False
+    pp = getattr(msg, "provider_payload", None)
+    if isinstance(pp, Mapping):
+        native = pp.get("native_replay")
+        if isinstance(native, Mapping):
+            if str(native.get("protocol") or "") == "anthropic-messages":
+                return True
+            for seq_key in ("items", "blocks"):
+                seq = native.get(seq_key)
+                if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes)):
+                    for item in seq:
+                        if isinstance(item, Mapping) and (
+                            item.get("type") in ("thinking", "redacted_thinking")
+                            or bool(item.get("signature"))
+                        ):
+                            return True
+    for block in getattr(msg, "content", ()) or ():
+        if getattr(block, "type", None) in ("thinking", "redacted_thinking"):
+            return True
+        if getattr(block, "signature", None):
+            return True
+    return False
+
+
 def compact_worker_observations(
     messages: list[Any],
     *,
@@ -222,11 +267,19 @@ def compact_worker_observations(
 
     Keeps the latest ``keep_latest`` ``computer`` tool results verbatim (with images
     intact) and folds older ``computer`` tool results into <=240-char summaries once
-    total ``computer`` tool results reach ``min_total`` (>4). Preserves message
+    total eligible ``computer`` tool results reach ``min_total`` (>4). Preserves message
     ordering, ``tool_call_id``, ``id``, non-computer messages, and assistant
-    thinking blocks without mutating stored messages.
+    thinking blocks without mutating stored messages. Never rewrites tool results at
+    or before the last assistant message carrying prefix-bound signed thinking.
     """
     from local_operator.harness.types import Message, TextContent
+
+    # Identify the latest prefix-bound signed thinking boundary so compaction
+    # never invalidates an upstream Anthropic thinking signature.
+    last_signed_idx = max(
+        (idx for idx, msg in enumerate(messages) if _message_carries_signed_thinking(msg)),
+        default=-1,
+    )
 
     # Map assistant tool_call_id -> tool_name so we identify `computer` tool results
     # strictly by tool pairing (falling back to observation text only when unpaired).
@@ -241,6 +294,8 @@ def compact_worker_observations(
 
     computer_indices: list[int] = []
     for idx, msg in enumerate(messages):
+        if idx <= last_signed_idx:
+            continue
         if getattr(msg, "role", None) != "tool":
             continue
         tc_id = getattr(msg, "tool_call_id", None)
@@ -350,8 +405,20 @@ _LIVE_CONTROLLERS_LOCK = threading.Lock()
 _LIVE_CONTROLLERS: dict[str, "weakref.ref[ComputerUseWorkerController]"] = {}
 
 
+def _same_config_dir(a: Path | None, b: Path | None) -> bool:
+    """Return True when two config roots resolve to the same directory."""
+    if a is None or b is None:
+        return a is None and b is None
+    try:
+        return Path(a).resolve() == Path(b).resolve()
+    except OSError:
+        return Path(a) == Path(b)
+
+
 def find_active_workers_for_session(
     session_id: str,
+    *,
+    config_dir: Path | None = None,
 ) -> list[tuple["ComputerUseWorkerController", "ComputerUseWorkerRecord"]]:
     """Return all live non-terminal ComputerUseWorker records owned by ``session_id``.
 
@@ -362,7 +429,7 @@ def find_active_workers_for_session(
     if not session_id:
         return []
     matches: list[tuple[ComputerUseWorkerController, ComputerUseWorkerRecord]] = []
-    for controller in list_live_controllers():
+    for controller in list_live_controllers(config_dir=config_dir):
         if controller.session_id != session_id:
             continue
         for record in list(controller._workers.values()):
@@ -387,7 +454,7 @@ def unregister_live_controller(controller: "ComputerUseWorkerController") -> Non
             _LIVE_CONTROLLERS.pop(controller.session_id, None)
 
 
-def list_live_controllers() -> list["ComputerUseWorkerController"]:
+def list_live_controllers(*, config_dir: Path | None = None) -> list["ComputerUseWorkerController"]:
     out: list[ComputerUseWorkerController] = []
     dead: list[str] = []
     with _LIVE_CONTROLLERS_LOCK:
@@ -396,6 +463,8 @@ def list_live_controllers() -> list["ComputerUseWorkerController"]:
             if inst is None:
                 dead.append(sid)
             else:
+                if config_dir is not None and not _same_config_dir(inst.config_dir, config_dir):
+                    continue
                 out.append(inst)
         for sid in dead:
             _LIVE_CONTROLLERS.pop(sid, None)
@@ -403,10 +472,13 @@ def list_live_controllers() -> list["ComputerUseWorkerController"]:
 
 
 def find_live_worker(
-    worker_id: str, *, session_id: str | None = None
+    worker_id: str,
+    *,
+    session_id: str | None = None,
+    config_dir: Path | None = None,
 ) -> tuple["ComputerUseWorkerController", "ComputerUseWorkerRecord"] | None:
     """Locate a live worker record across registered controllers."""
-    for controller in list_live_controllers():
+    for controller in list_live_controllers(config_dir=config_dir):
         if session_id is not None and controller.session_id != session_id:
             continue
         record = controller.get_record(worker_id)
@@ -566,13 +638,19 @@ class ComputerUseWorkerController:
         direct_trajectory: TrajectoryStore | None = None,
     ) -> None:
         self.session_id = session_id
-        self._config_dir = config_dir
+        self._config_dir = (
+            config_dir
+            if config_dir is not None
+            else (
+                getattr(parent_session, "_config_dir", None) if parent_session is not None else None
+            )
+        )
         self._session_dir = session_dir
         self._parent_session_ref: weakref.ref[Session] | None = (
             weakref.ref(parent_session) if parent_session is not None else None
         )
-        self._client = client or ComputerHostClient(config_dir)
-        self._policy_store = policy_store or ComputerPolicyStore(config_dir)
+        self._client = client or ComputerHostClient(self._config_dir)
+        self._policy_store = policy_store or ComputerPolicyStore(self._config_dir)
         self._runner_factory = runner_factory
         self._system1_adapter = system1_adapter
         self._owns_system1_adapter = system1_adapter is None
@@ -591,6 +669,10 @@ class ComputerUseWorkerController:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._lock = asyncio.Lock()
         register_live_controller(self)
+
+    @property
+    def config_dir(self) -> Path | None:
+        return self._config_dir
 
     @property
     def client(self) -> ComputerHostClient:
@@ -907,8 +989,48 @@ class ComputerUseWorkerController:
             pass
         return {}
 
+    def _is_authorized_executive_session_id(self, candidate_sid: str) -> bool:
+        """Authorize an executive session strictly within the caller's trust boundary.
+
+        Allows ONLY:
+        1. ``self.session_id`` or ``parent.session_id``;
+        2. ``parent._parent_session_id`` (when set and sharing ``config_dir`` if live);
+        3. an explicitly configured ``computer.executive_session_id`` in ``config_dir``
+           whose live session shares the SAME resolved ``config_dir``.
+        """
+        sid = candidate_sid.strip()
+        if not sid:
+            return False
+        parent = self._parent_session()
+        if sid == self.session_id or (
+            parent is not None and sid == getattr(parent, "session_id", None)
+        ):
+            return True
+
+        from local_operator.session.session import find_live_session
+
+        if parent is not None:
+            parent_of_parent = getattr(parent, "_parent_session_id", None)
+            if isinstance(parent_of_parent, str) and parent_of_parent.strip() == sid:
+                live = find_live_session(sid)
+                if live is not None and self._config_dir is not None:
+                    return _same_config_dir(self._config_dir, getattr(live, "_config_dir", None))
+                return True
+
+        cfg_exec_sid = str(
+            self._read_config_computer_section().get("executive_session_id") or ""
+        ).strip()
+        if cfg_exec_sid and sid == cfg_exec_sid:
+            live = find_live_session(sid)
+            if live is None:
+                return False
+            return _same_config_dir(self._config_dir, getattr(live, "_config_dir", None))
+        return False
+
     def _resolve_executive_session(self, session_id: str | None) -> Any:
         target_sid = (session_id or "").strip() or self.session_id
+        if not target_sid or not self._is_authorized_executive_session_id(target_sid):
+            return None
         parent = self._parent_session()
         if parent is not None and getattr(parent, "session_id", None) == target_sid:
             return parent
@@ -916,10 +1038,31 @@ class ComputerUseWorkerController:
 
         found = find_live_session(target_sid)
         if found is not None:
+            if self._config_dir is not None and not _same_config_dir(
+                self._config_dir, getattr(found, "_config_dir", None)
+            ):
+                return None
             return found
         if parent is not None and target_sid == self.session_id:
             return parent
         return None
+
+    def _emit_escalation_event(self, executive_sid: str, event: Any) -> None:
+        """Emit an escalation lifecycle event on parent and (when distinct) executive."""
+        parent = self._parent_session()
+        emitted_ids: set[int] = set()
+        if parent is not None and hasattr(parent, "_emit_nowait"):
+            emitted_ids.add(id(parent))
+            with contextlib.suppress(Exception):
+                parent._emit_nowait(event)
+        executive = self._resolve_executive_session(executive_sid)
+        if (
+            executive is not None
+            and id(executive) not in emitted_ids
+            and hasattr(executive, "_emit_nowait")
+        ):
+            with contextlib.suppress(Exception):
+                executive._emit_nowait(event)
 
     async def ask_executive(
         self,
@@ -995,6 +1138,28 @@ class ComputerUseWorkerController:
         executive_sid = (record.executive_session_id or self.session_id or "session").strip()
         escalation_id = f"ce-{uuid.uuid4().hex[:12]}"
 
+        # Fast-reject terminal/duplicate escalations before touching the lease.
+        async with self._lock:
+            if record.is_terminal():
+                return {
+                    "ok": False,
+                    "error": "escalation_cancelled",
+                    "message": f"worker is already terminal ({record.state})",
+                }
+            if (
+                record.pending_escalation is not None
+                and record.pending_escalation.status == "pending"
+            ):
+                return {
+                    "ok": False,
+                    "error": "escalation_already_pending",
+                    "escalation_id": record.pending_escalation.escalation_id,
+                }
+
+        # 1. Release any held desktop lease BEFORE mutating record.state so
+        #    cancellation during lease_release can never orphan waiting_executive.
+        await self._release_worker_lease_best_effort(record)
+
         loop = asyncio.get_running_loop()
         async with self._lock:
             if record.is_terminal():
@@ -1024,85 +1189,157 @@ class ComputerUseWorkerController:
                 created_at=time.time(),
             )
             future: asyncio.Future[tuple[str, int]] = loop.create_future()
+            # Retrieve any exception set after the waiter has exited so dispose/cancel
+            # never emits "Future exception was never retrieved".
+            future.add_done_callback(
+                lambda f: f.exception() if (not f.cancelled() and f.done()) else None
+            )
             record.state = "waiting_executive"
             record._pause_event.clear()
             record.pending_escalation = escalation
             record._escalation_future = future
             record.updated_at = time.time()
 
-        # 1. Release any held desktop lease FIRST so the Mac is never locked while waiting.
-        await self._release_worker_lease_best_effort(record)
+        delivery_task: asyncio.Task[None] | None = None
+        try:
+            # Belt-and-braces lease release inside try in case a lease landed between
+            # pre-release and the lock above.
+            if record.lease is not None:
+                await self._release_worker_lease_best_effort(record)
 
-        # 2. Record redacted trajectory event (step_delta=0 so max_steps is not burned).
-        record.trajectory.append(
-            "worker_escalation",
-            step_delta=0,
-            generation=escalation.generation,
-            target_app_id=current_app_id,
-            summary=f"Escalation {escalation_id}: {scrubbed_question[:120]}",
-            data={
-                "escalation_id": escalation_id,
-                "question": scrubbed_question,
-                "context_summary": scrubbed_context,
-                "current_app_id": current_app_id,
-                "generation": escalation.generation,
-                "trajectory_tail": list(tail_rows),
-            },
-        )
+            # 2. Record redacted trajectory event (step_delta=0 so max_steps is not burned).
+            record.trajectory.append(
+                "worker_escalation",
+                step_delta=0,
+                generation=escalation.generation,
+                target_app_id=current_app_id,
+                summary=f"Escalation {escalation_id}: {scrubbed_question[:120]}",
+                data={
+                    "escalation_id": escalation_id,
+                    "question": scrubbed_question,
+                    "context_summary": scrubbed_context,
+                    "current_app_id": current_app_id,
+                    "generation": escalation.generation,
+                    "trajectory_tail": list(tail_rows),
+                },
+            )
 
-        # 3. Emit live ephemeral event + subtle HUD cue on ComputerSession.
-        if parent is not None and hasattr(parent, "_emit_nowait"):
-            with contextlib.suppress(Exception):
-                parent._emit_nowait(
-                    ComputerWorkerEscalationEvent(
-                        escalation_id=escalation_id,
-                        worker_id=record.worker_id,
-                        session_id=executive_sid,
-                        generation=escalation.generation,
-                        question=scrubbed_question,
-                        context_summary=scrubbed_context,
-                        current_app_id=current_app_id,
-                    )
-                )
-        self._emit_worker_hud_cue(record, "Waiting for your input…", state="ack", force=True)
+            # 3. Emit live ephemeral event on parent + distinct executive + subtle HUD cue.
+            self._emit_escalation_event(
+                executive_sid,
+                ComputerWorkerEscalationEvent(
+                    escalation_id=escalation_id,
+                    worker_id=record.worker_id,
+                    session_id=executive_sid,
+                    generation=escalation.generation,
+                    question=scrubbed_question,
+                    context_summary=scrubbed_context,
+                    current_app_id=current_app_id,
+                ),
+            )
+            self._emit_worker_hud_cue(record, "Waiting for your input…", state="ack", force=True)
 
-        # 4. CAS single-delivery guard: schedule exactly one delivery to Layer-2 executive.
-        async def _deliver_once() -> None:
-            async with self._lock:
-                if (
-                    record.pending_escalation is not escalation
-                    or escalation.status != "pending"
-                    or escalation.delivery is not None
-                ):
+            def _fail_delivery_locked(code: str, message: str) -> None:
+                if record.pending_escalation is escalation and escalation.status == "pending":
+                    escalation.status = "cancelled"
+                    escalation.resolved_at = time.time()
+                    record.escalation_history.append(escalation)
+                    if len(record.escalation_history) > 8:
+                        record.escalation_history = record.escalation_history[-8:]
+                    record.pending_escalation = None
+                if record._escalation_future is future:
+                    record._escalation_future = None
+                if record.state == "waiting_executive":
+                    record.state = "paused"
+                record.updated_at = time.time()
+                if not future.done():
+                    future.set_exception(EscalationDeliveryError(code, message))
+
+            # 4. CAS single-delivery guard: fail fast on unavailable executive and retry
+            #    transient delivery errors once after a short bounded backoff.
+            async def _deliver_once() -> None:
+                async with self._lock:
+                    if (
+                        record.pending_escalation is not escalation
+                        or escalation.status != "pending"
+                        or escalation.delivery is not None
+                    ):
+                        return
+                    # Reserve delivery atomically before awaiting deliver_computer_escalation.
+                    escalation.delivery = "steered"
+                executive = self._resolve_executive_session(executive_sid)
+                if executive is None or not hasattr(executive, "deliver_computer_escalation"):
+                    async with self._lock:
+                        if escalation.status == "pending":
+                            escalation.delivery = "unavailable"
+                            _fail_delivery_locked(
+                                "executive_unavailable",
+                                f"executive session {executive_sid!r} is unavailable",
+                            )
                     return
-                # Reserve delivery atomically before awaiting deliver_computer_escalation.
-                escalation.delivery = "steered"
-            executive = self._resolve_executive_session(executive_sid)
-            if executive is None or not hasattr(executive, "deliver_computer_escalation"):
+
+                last_exc: Exception | None = None
+                for attempt in range(2):
+                    try:
+                        outcome = await executive.deliver_computer_escalation(escalation)
+                        if outcome == "unavailable":
+                            async with self._lock:
+                                if escalation.status == "pending":
+                                    escalation.delivery = "unavailable"
+                                    _fail_delivery_locked(
+                                        "executive_unavailable",
+                                        f"executive session {executive_sid!r} is unavailable",
+                                    )
+                            return
+                        async with self._lock:
+                            if escalation.status == "pending":
+                                escalation.delivery = outcome
+                        return
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 — bounded single retry
+                        last_exc = exc
+                        logger.debug(
+                            "computer escalation delivery attempt %d failed",
+                            attempt + 1,
+                            exc_info=True,
+                        )
+                        if attempt == 0:
+                            async with self._lock:
+                                if (
+                                    record.pending_escalation is not escalation
+                                    or escalation.status != "pending"
+                                ):
+                                    return
+                            await asyncio.sleep(ESCALATION_DELIVERY_RETRY_DELAY_S)
+                            async with self._lock:
+                                if (
+                                    record.pending_escalation is not escalation
+                                    or escalation.status != "pending"
+                                ):
+                                    return
+
                 async with self._lock:
                     if escalation.status == "pending":
                         escalation.delivery = "unavailable"
-                return
-            try:
-                outcome = await executive.deliver_computer_escalation(escalation)
-                async with self._lock:
-                    if escalation.status == "pending":
-                        escalation.delivery = outcome
-            except Exception:  # noqa: BLE001 — leave delivery=None for one retry on next check
-                logger.debug("computer escalation delivery failed", exc_info=True)
-                async with self._lock:
-                    if escalation.status == "pending":
-                        escalation.delivery = None
+                        _fail_delivery_locked(
+                            "executive_delivery_failed",
+                            f"failed to deliver escalation to {executive_sid!r}: {last_exc}",
+                        )
 
-        delivery_task = loop.create_task(_deliver_once())
-        self._bg_tasks.add(delivery_task)
-        delivery_task.add_done_callback(self._bg_tasks.discard)
+            delivery_task = loop.create_task(_deliver_once())
+            self._bg_tasks.add(delivery_task)
+            delivery_task.add_done_callback(self._bg_tasks.discard)
 
-        # 5. Await executive resolution via worker_steer(resume/instruct) or cancel/timeout.
-        try:
+            # 5. Await executive resolution via worker_steer(resume/instruct) or cancel/timeout.
             answer, new_gen = await asyncio.wait_for(
                 asyncio.shield(future), timeout=effective_timeout
             )
+            # Advance observed_generation to the resolved escalation generation so the
+            # worker's very next tool call succeeds without a false stale_plan_dropped,
+            # while any newer post-resolution steer (generation > new_gen) still triggers it.
+            async with self._lock:
+                record.observed_generation = max(record.observed_generation, new_gen)
             return {
                 "ok": True,
                 "escalation_id": escalation_id,
@@ -1111,6 +1348,15 @@ class ComputerUseWorkerController:
             }
         except asyncio.TimeoutError:
             async with self._lock:
+                if future.done() and not future.cancelled() and future.exception() is None:
+                    answer, new_gen = future.result()
+                    record.observed_generation = max(record.observed_generation, new_gen)
+                    return {
+                        "ok": True,
+                        "escalation_id": escalation_id,
+                        "answer": answer,
+                        "generation": new_gen,
+                    }
                 if record.pending_escalation is escalation and escalation.status == "pending":
                     escalation.status = "expired"
                     escalation.resolved_at = time.time()
@@ -1120,6 +1366,8 @@ class ComputerUseWorkerController:
                     record.pending_escalation = None
                     if record._escalation_future is future:
                         record._escalation_future = None
+                    if not future.done():
+                        future.cancel()
                     if not record.is_terminal():
                         record.state = "paused"
                     record.updated_at = time.time()
@@ -1131,23 +1379,22 @@ class ComputerUseWorkerController:
                 summary=f"Escalation {escalation_id} timed out after {int(effective_timeout)}s",
                 data={"escalation_id": escalation_id, "timeout_s": effective_timeout},
             )
-            if parent is not None and hasattr(parent, "_emit_nowait"):
-                with contextlib.suppress(Exception):
-                    parent._emit_nowait(
-                        ComputerWorkerEscalationResolvedEvent(
-                            escalation_id=escalation_id,
-                            worker_id=record.worker_id,
-                            session_id=executive_sid,
-                            generation=record.generation,
-                            status="expired",
-                        )
-                    )
+            self._emit_escalation_event(
+                executive_sid,
+                ComputerWorkerEscalationResolvedEvent(
+                    escalation_id=escalation_id,
+                    worker_id=record.worker_id,
+                    session_id=executive_sid,
+                    generation=record.generation,
+                    status="expired",
+                ),
+            )
             return {
                 "ok": False,
                 "error": "escalation_timeout",
                 "escalation_id": escalation_id,
             }
-        except (EscalationCancelled, asyncio.CancelledError):
+        except EscalationDeliveryError as exc:
             async with self._lock:
                 if record.pending_escalation is escalation and escalation.status == "pending":
                     escalation.status = "cancelled"
@@ -1156,17 +1403,89 @@ class ComputerUseWorkerController:
                     if len(record.escalation_history) > 8:
                         record.escalation_history = record.escalation_history[-8:]
                     record.pending_escalation = None
-                    if record._escalation_future is future:
-                        record._escalation_future = None
-                    if not record.is_terminal():
-                        record.state = "cancelled"
-                    record.updated_at = time.time()
+                if record._escalation_future is future:
+                    record._escalation_future = None
+                if record.state == "waiting_executive":
+                    record.state = "paused"
+                record.updated_at = time.time()
+            record.trajectory.append(
+                "worker_escalation_delivery_failed",
+                step_delta=0,
+                generation=record.generation,
+                target_app_id=current_app_id,
+                summary=f"Escalation {escalation_id} delivery failed ({exc.code})",
+                data={"escalation_id": escalation_id, "error": exc.code, "message": str(exc)},
+            )
+            self._emit_escalation_event(
+                executive_sid,
+                ComputerWorkerEscalationResolvedEvent(
+                    escalation_id=escalation_id,
+                    worker_id=record.worker_id,
+                    session_id=executive_sid,
+                    generation=record.generation,
+                    status="cancelled",
+                ),
+            )
+            return {
+                "ok": False,
+                "error": exc.code,
+                "escalation_id": escalation_id,
+                "message": str(exc),
+            }
+        except EscalationCancelled:
+            async with self._lock:
+                if record.pending_escalation is escalation and escalation.status == "pending":
+                    escalation.status = "cancelled"
+                    escalation.resolved_at = time.time()
+                    record.escalation_history.append(escalation)
+                    if len(record.escalation_history) > 8:
+                        record.escalation_history = record.escalation_history[-8:]
+                    record.pending_escalation = None
+                if record._escalation_future is future:
+                    record._escalation_future = None
+                # Only move to cancelled if still waiting_executive; preserve "paused"
+                # when steer(command="pause") cancelled the escalation.
+                if record.state == "waiting_executive":
+                    record.state = "cancelled"
+                record.updated_at = time.time()
             await self._release_worker_lease_best_effort(record)
             return {
                 "ok": False,
                 "error": "escalation_cancelled",
                 "escalation_id": escalation_id,
             }
+        except asyncio.CancelledError:
+            # Cooperative task cancellation MUST propagate after cleaning up state
+            # so job cancellation and controller.dispose() never stall.
+            def _sync_cancel_cleanup() -> None:
+                if record.pending_escalation is escalation and escalation.status == "pending":
+                    escalation.status = "cancelled"
+                    escalation.resolved_at = time.time()
+                    record.escalation_history.append(escalation)
+                    if len(record.escalation_history) > 8:
+                        record.escalation_history = record.escalation_history[-8:]
+                    record.pending_escalation = None
+                if record._escalation_future is future:
+                    record._escalation_future = None
+                if not future.done():
+                    future.cancel()
+                if record.state == "waiting_executive":
+                    record.state = "cancelled"
+                record.updated_at = time.time()
+
+            async def _shielded_cancel_cleanup() -> None:
+                async with self._lock:
+                    _sync_cancel_cleanup()
+                await self._release_worker_lease_best_effort(record)
+
+            try:
+                await asyncio.shield(_shielded_cancel_cleanup())
+            except asyncio.CancelledError:
+                _sync_cancel_cleanup()
+            raise
+        finally:
+            if delivery_task is not None and not delivery_task.done():
+                delivery_task.cancel()
 
     async def start(
         self,
@@ -1220,12 +1539,18 @@ class ComputerUseWorkerController:
         cfg_exec_sid = str(
             self._read_config_computer_section().get("executive_session_id") or ""
         ).strip()
+        explicit_exec_sid = (executive_session_id or "").strip()
         resolved_exec_sid = (
-            (executive_session_id or "").strip()
+            explicit_exec_sid
             or cfg_exec_sid
             or (getattr(parent, "session_id", None) if parent is not None else None)
             or self.session_id
         )
+        if resolved_exec_sid and not self._is_authorized_executive_session_id(resolved_exec_sid):
+            raise ExecutiveAuthorizationError(
+                f"executive_session_id {resolved_exec_sid!r} is not authorized for "
+                f"session {self.session_id!r}"
+            )
         hud_enabled = parent is not None and callable(getattr(parent, "emit_worker_hud", None))
         hud_token = int(getattr(parent, "turn_generation", 0) or 0) if hud_enabled else 0
         hud_turn_id = str(getattr(parent, "current_turn_id", "") or "") if hud_enabled else ""
@@ -1626,7 +1951,7 @@ class ComputerUseWorkerController:
         return snap
 
     def _fail_pending_escalation_locked(self, record: ComputerUseWorkerRecord, reason: str) -> None:
-        """Cancel any pending escalation future when a worker ends/cancels/disposes."""
+        """Cancel any pending escalation future when a worker ends/pauses/cancels/disposes."""
         esc = record.pending_escalation
         fut = record._escalation_future
         record._escalation_future = None
@@ -1638,6 +1963,9 @@ class ComputerUseWorkerController:
                 record.escalation_history = record.escalation_history[-8:]
             record.pending_escalation = None
         if fut is not None and not fut.done():
+            fut.add_done_callback(
+                lambda f: f.exception() if (not f.cancelled() and f.done()) else None
+            )
             fut.set_exception(EscalationCancelled(reason))
 
     async def steer(
@@ -1662,7 +1990,10 @@ class ComputerUseWorkerController:
         if record is None:
             raise KeyError(f"unknown computer-use worker: {worker_id}")
 
-        if command == "instruct" and (not instruction or not instruction.strip()):
+        clean_instruction = (
+            instruction.strip() if isinstance(instruction, str) and instruction.strip() else None
+        )
+        if command == "instruct" and clean_instruction is None:
             raise ValueError("command='instruct' requires a non-empty instruction")
 
         async with self._lock:
@@ -1677,13 +2008,17 @@ class ComputerUseWorkerController:
                         f"escalation {escalation_id!r} is no longer pending on worker {worker_id}"
                     )
 
+            has_pending_escalation = (
+                pending is not None and pending.status == "pending"
+            ) or record.state == "waiting_executive"
+            if has_pending_escalation and command == "resume" and clean_instruction is None:
+                raise ValueError(
+                    "command='resume' requires a non-empty instruction while answering "
+                    "a pending escalation"
+                )
+
             record.generation += 1
             gen = record.generation
-            clean_instruction = (
-                instruction.strip()
-                if isinstance(instruction, str) and instruction.strip()
-                else None
-            )
             if clean_instruction is not None:
                 record.latest_instruction = clean_instruction
             record.updated_at = time.time()
@@ -1747,24 +2082,50 @@ class ComputerUseWorkerController:
                         "generation": gen,
                     },
                 )
-                if parent is not None and hasattr(parent, "_emit_nowait"):
-                    with contextlib.suppress(Exception):
-                        parent._emit_nowait(
-                            ComputerWorkerEscalationResolvedEvent(
-                                escalation_id=pending.escalation_id,
-                                worker_id=record.worker_id,
-                                session_id=pending.session_id,
-                                generation=gen,
-                                status="answered",
-                            )
-                        )
+                self._emit_escalation_event(
+                    pending.session_id,
+                    ComputerWorkerEscalationResolvedEvent(
+                        escalation_id=pending.escalation_id,
+                        worker_id=record.worker_id,
+                        session_id=pending.session_id,
+                        generation=gen,
+                        status="answered",
+                    ),
+                )
                 self._emit_worker_hud_cue(record, "Continuing…", state="acting", force=True)
                 return record.snapshot()
 
             if command == "pause":
+                had_pending = pending is not None and pending.status == "pending"
                 if not record.is_terminal():
                     record.state = "paused"
                     record._pause_event.clear()
+                self._fail_pending_escalation_locked(record, "worker paused")
+                if had_pending and pending is not None:
+                    record.trajectory.append(
+                        "worker_escalation_resolved",
+                        step_delta=0,
+                        generation=gen,
+                        target_app_id=record.target.app_id if record.target else None,
+                        summary=(
+                            f"Escalation {pending.escalation_id} cancelled by pause (gen={gen})"
+                        ),
+                        data={
+                            "escalation_id": pending.escalation_id,
+                            "status": "cancelled",
+                            "generation": gen,
+                        },
+                    )
+                    self._emit_escalation_event(
+                        pending.session_id,
+                        ComputerWorkerEscalationResolvedEvent(
+                            escalation_id=pending.escalation_id,
+                            worker_id=record.worker_id,
+                            session_id=pending.session_id,
+                            generation=gen,
+                            status="cancelled",
+                        ),
+                    )
                 await self._release_worker_lease_best_effort(record)
                 try:
                     await _deliver_steer(
@@ -1803,22 +2164,17 @@ class ComputerUseWorkerController:
             elif command == "cancel":
                 had_pending = pending is not None and pending.status == "pending"
                 self._fail_pending_escalation_locked(record, "worker cancelled")
-                if (
-                    had_pending
-                    and pending is not None
-                    and parent is not None
-                    and hasattr(parent, "_emit_nowait")
-                ):
-                    with contextlib.suppress(Exception):
-                        parent._emit_nowait(
-                            ComputerWorkerEscalationResolvedEvent(
-                                escalation_id=pending.escalation_id,
-                                worker_id=record.worker_id,
-                                session_id=pending.session_id,
-                                generation=gen,
-                                status="cancelled",
-                            )
-                        )
+                if had_pending and pending is not None:
+                    self._emit_escalation_event(
+                        pending.session_id,
+                        ComputerWorkerEscalationResolvedEvent(
+                            escalation_id=pending.escalation_id,
+                            worker_id=record.worker_id,
+                            session_id=pending.session_id,
+                            generation=gen,
+                            status="cancelled",
+                        ),
+                    )
                 record.state = "cancelled"
                 record._pause_event.set()
                 record.ended_at = time.time()
@@ -1917,6 +2273,7 @@ __all__ = [
     "COMPUTER_WORKER_SYSTEM_INSTRUCTIONS",
     "DEFAULT_ESCALATION_TIMEOUT_S",
     "DEFAULT_WORKER_MAX_STEPS",
+    "ESCALATION_DELIVERY_RETRY_DELAY_S",
     "MAX_WORKER_MAX_STEPS",
     "TERMINAL_WORKER_STATES",
     "WORKER_ALLOWED_COMPUTER_OPS",
@@ -1926,6 +2283,8 @@ __all__ = [
     "ComputerUseWorkerController",
     "ComputerUseWorkerRecord",
     "EscalationCancelled",
+    "EscalationDeliveryError",
+    "ExecutiveAuthorizationError",
     "StaleEscalationError",
     "SteerCommand",
     "WorkerRunnerFactory",

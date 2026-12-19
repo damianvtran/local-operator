@@ -1176,11 +1176,13 @@ async def approve_and_guide_computer_permissions(
 
 @router.get("/v1/desktop/computer/workers", response_model=CRUDResponse[dict[str, Any]])
 async def list_computer_workers(
+    request: Request,
     session_id: str | None = Query(default=None),
 ) -> CRUDResponse[dict[str, Any]]:
-    """List live computer-use workers across active sessions."""
+    """List live computer-use workers scoped to this daemon's config root."""
+    root = _config_root(request)
     workers: list[dict[str, Any]] = []
-    for controller in list_live_controllers():
+    for controller in list_live_controllers(config_dir=root):
         if session_id is not None and controller.session_id != session_id:
             continue
         workers.extend(controller.list_workers())
@@ -1195,13 +1197,16 @@ async def list_computer_workers(
 @router.get("/v1/desktop/computer/workers/{worker_id}", response_model=CRUDResponse[dict[str, Any]])
 async def get_computer_worker(
     worker_id: str,
+    request: Request,
+    session_id: str | None = Query(default=None),
     from_step: int | None = Query(default=None, ge=0),
     to_step: int | None = Query(default=None, ge=0),
     tail: int | None = Query(default=None, ge=0, le=500),
     after_seq: int | None = Query(default=None, ge=0),
 ) -> CRUDResponse[dict[str, Any]]:
     """Inspect a live computer-use worker and query its redacted trajectory."""
-    found = find_live_worker(worker_id)
+    root = _config_root(request)
+    found = find_live_worker(worker_id, session_id=session_id, config_dir=root)
     if found is None:
         raise HTTPException(
             status_code=404,
@@ -1229,9 +1234,12 @@ async def get_computer_worker(
 async def steer_computer_worker(
     worker_id: str,
     body: WorkerSteerBody,
+    request: Request,
+    session_id: str | None = Query(default=None),
 ) -> CRUDResponse[dict[str, Any]]:
     """Steer a running computer-use worker mid-flight."""
-    found = find_live_worker(worker_id)
+    root = _config_root(request)
+    found = find_live_worker(worker_id, session_id=session_id, config_dir=root)
     if found is None:
         raise HTTPException(
             status_code=404,
@@ -1260,9 +1268,14 @@ async def steer_computer_worker(
     "/v1/desktop/computer/workers/{worker_id}/stop",
     response_model=CRUDResponse[dict[str, Any]],
 )
-async def stop_computer_worker(worker_id: str) -> CRUDResponse[dict[str, Any]]:
+async def stop_computer_worker(
+    worker_id: str,
+    request: Request,
+    session_id: str | None = Query(default=None),
+) -> CRUDResponse[dict[str, Any]]:
     """Cancel a computer-use worker and immediately release its desktop lease."""
-    found = find_live_worker(worker_id)
+    root = _config_root(request)
+    found = find_live_worker(worker_id, session_id=session_id, config_dir=root)
     if found is None:
         raise HTTPException(
             status_code=404,

@@ -831,15 +831,21 @@ class DesktopContextCache:
             self._maybe_schedule_apps_refresh(time.monotonic())
             return refreshed
         except Exception:  # noqa: BLE001 — fail closed with companion_available=False
+            # Invalidate the cached status timestamp and downgrade any cached snapshot
+            # so an immediate non-forced snapshot() inside TTL cannot return stale
+            # companion_available=True after a live probe failure.
+            self._status_mono = 0.0
             self._maybe_schedule_apps_refresh(time.monotonic())
             if cached is not None:
-                return replace(
+                downgraded = replace(
                     cached,
                     active_worker_id=active_worker_id,
                     active_worker_goal=active_worker_goal,
                     aida_name=aida_name or cached.aida_name,
                     companion_available=False,
                 )
+                self._status_snapshot = downgraded
+                return downgraded
             return FrontmostContextSnapshot(
                 captured_at_ms=int(time.time() * 1000),
                 focus_epoch=focus_epoch,

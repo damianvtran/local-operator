@@ -2192,9 +2192,11 @@ class DesktopSessionBridge:
         remote_row: SessionRow | None = None,
         draft: _Draft | None = None,
         attention_coordinator: AttentionCoordinator | None = None,
+        on_computer_escalation: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.root, self.session_id, self.cwd = root, session_id, cwd
         self._attention_coordinator: AttentionCoordinator | None = attention_coordinator
+        self._on_computer_escalation = on_computer_escalation
         self._refresh_watch_task: asyncio.Task[None] | None = None
         self._refresh_watch_pending: bool = False
         #: A ``resume.SessionRow`` when ANOTHER DEVICE holds this conversation,
@@ -4159,12 +4161,21 @@ class DesktopSessionBridge:
             payload = event.model_dump(mode="json")
         # Same-session subscribers see ephemeral events live, but a later cursor
         # must not recover stale HUD chrome or team-restore refusals from replay.
-        ephemeral_event = payload.get("type") in {
+        event_type = payload.get("type")
+        ephemeral_event = event_type in {
             "computer_hud_display",
             "computer_worker_escalation",
             "computer_worker_escalation_resolved",
-        } or (payload.get("type") == "notice" and payload.get("code") in TEAM_RESTORE_NOTICE_CODES)
+        } or (event_type == "notice" and payload.get("code") in TEAM_RESTORE_NOTICE_CODES)
         self.publish("event", payload, replay=not ephemeral_event)
+        if (
+            event_type in {"computer_worker_escalation", "computer_worker_escalation_resolved"}
+            and self._on_computer_escalation is not None
+        ):
+            try:
+                self._on_computer_escalation(payload)
+            except Exception:  # noqa: BLE001 — never disrupt session event stream
+                logger.debug("computer escalation announce hook failed", exc_info=True)
 
     @property
     def watched_trajectory_jobs(self) -> frozenset[str]:
@@ -13442,6 +13453,78 @@ class DesktopSessions:
         )
         return True
 
+    async def announce_computer_worker_escalation_resolved(
+        self,
+        session_id: str,
+        *,
+        escalation_id: str,
+        worker_id: str,
+        generation: int,
+        status: str,
+    ) -> bool:
+        """Emit live SSE notification when a pending ComputerUseWorker escalation resolves."""
+        bridge = await self._resident_bridge(session_id)
+        if bridge is None:
+            return False
+        bridge.publish(
+            "computer_worker_escalation_resolved",
+            {
+                "type": "computer_worker_escalation_resolved",
+                "escalation_id": escalation_id,
+                "worker_id": worker_id,
+                "session_id": session_id,
+                "generation": generation,
+                "status": status,
+            },
+            replay=False,
+        )
+        return True
+
+    def _schedule_computer_escalation_announce(self, payload: dict[str, Any]) -> None:
+        """Forward live escalation lifecycle events through ``announce_computer_worker_*``."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        sid = str(payload.get("session_id") or "")
+        eid = str(payload.get("escalation_id") or "")
+        wid = str(payload.get("worker_id") or "")
+        gen = int(payload.get("generation") or 0)
+        if not sid or not eid or not wid:
+            return
+        ev_type = payload.get("type")
+        if ev_type == "computer_worker_escalation":
+            coro = self.announce_computer_worker_escalation(
+                sid,
+                escalation_id=eid,
+                worker_id=wid,
+                generation=gen,
+                question=str(payload.get("question") or ""),
+                context_summary=str(payload.get("context_summary") or ""),
+                current_app_id=(
+                    str(payload["current_app_id"])
+                    if payload.get("current_app_id") is not None
+                    else None
+                ),
+            )
+        elif ev_type == "computer_worker_escalation_resolved":
+            coro = self.announce_computer_worker_escalation_resolved(
+                sid,
+                escalation_id=eid,
+                worker_id=wid,
+                generation=gen,
+                status=str(payload.get("status") or "answered"),
+            )
+        else:
+            return
+        task = loop.create_task(coro)
+        bg = getattr(self, "_escalation_announce_tasks", None)
+        if bg is None:
+            bg = set()
+            self._escalation_announce_tasks = bg
+        bg.add(task)
+        task.add_done_callback(bg.discard)
+
     async def announce_admission_failure(
         self, session_id: str, *, request_id: str, mode: str, detail: str
     ) -> bool:
@@ -13802,6 +13885,7 @@ class DesktopSessions:
                         retiring=self.retiring_probe,
                         draft=draft,
                         attention_coordinator=self.attention_coordinator,
+                        on_computer_escalation=self._schedule_computer_escalation_announce,
                     )
                     self.bridges[session_id] = bridge
                 else:
@@ -13922,6 +14006,7 @@ class DesktopSessions:
                                 cwd_unconfirmed=unconfirmed,
                                 remote_row=located.remote_row,
                                 attention_coordinator=self.attention_coordinator,
+                                on_computer_escalation=self._schedule_computer_escalation_announce,
                             )
                             self.bridges[session_id] = bridge
             assert bridge is not None  # resolved above: either found or built

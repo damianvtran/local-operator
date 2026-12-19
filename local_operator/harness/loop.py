@@ -6303,7 +6303,15 @@ class AgentLoop:
                 degenerate=None,
             )
             return
-        yield MessageStartEvent(message=assistant)
+        # When parallel System-1 reflex pre-output short-circuit is active,
+        # defer the placeholder MessageStartEvent until S2 actually emits
+        # visible text, reasoning, or tool-call output so a pre-output
+        # reflex_resolved cut never publishes a phantom empty S2 message pair.
+        defer_message_start = reflex_cut is not None
+        message_start_emitted = False
+        if not defer_message_start:
+            yield MessageStartEvent(message=assistant)
+            message_start_emitted = True
 
         # Resolve every live session setting at the LAST safe point after
         # step-start handlers have run, BEFORE ``try:`` so fatal standing-prefix
@@ -6378,6 +6386,9 @@ class AgentLoop:
                     # hosts, so provider metadata cannot bypass this seam.
                     event = _one_turn_scrub_stream_event(request, event)
                 if update := prose.feed(event):
+                    if not message_start_emitted:
+                        message_start_emitted = True
+                        yield MessageStartEvent(message=assistant)
                     yield update
                 if isinstance(event, StreamModelEvent):
                     model = event.model
@@ -6426,6 +6437,9 @@ class AgentLoop:
                     # re-emits ``reasoning_delta`` under the same id (see
                     # ``providers/failover._RETRY_SAFE_STREAM_EVENTS``).
                     if not secret_active:
+                        if not message_start_emitted:
+                            message_start_emitted = True
+                            yield MessageStartEvent(message=assistant)
                         yield ReasoningDeltaEvent(message_id=assistant.id, delta=event.delta)
                     if degenerate is None and (trip := reasoning_guard.feed(event.delta)):
                         degenerate = trip
@@ -6562,6 +6576,9 @@ class AgentLoop:
                             state["key"] = state["id"]
                             state["placeholder"] = False
                             if not secret_active:
+                                if not message_start_emitted:
+                                    message_start_emitted = True
+                                    yield MessageStartEvent(message=assistant)
                                 yield ToolCallComposeEvent(
                                     tool_call_id=state["key"],
                                     tool_name=state["name"],
@@ -6580,6 +6597,9 @@ class AgentLoop:
                         if first or now - state["announced"] >= COMPOSE_NOTICE_INTERVAL_S:
                             state["announced"] = now
                             if not secret_active:
+                                if not message_start_emitted:
+                                    message_start_emitted = True
+                                    yield MessageStartEvent(message=assistant)
                                 yield ToolCallComposeEvent(
                                     tool_call_id=state["key"],
                                     tool_name=state["name"],
@@ -6672,6 +6692,9 @@ class AgentLoop:
                         # be told it ended), and this block is the call's last
                         # word in this stream, so nothing reads a stamp from it.
                         if not secret_active:
+                            if not message_start_emitted:
+                                message_start_emitted = True
+                                yield MessageStartEvent(message=assistant)
                             yield ToolCallComposeEvent(
                                 tool_call_id=state["key"] or "compose:0",
                                 tool_name=state["name"],
@@ -7045,7 +7068,17 @@ class AgentLoop:
             )
         if config.file_provenance is not None:
             await config.file_provenance("assistant", assistant, None)
-        yield MessageEndEvent(message=assistant)
+        suppress_reflex_placeholder = (
+            stop_reason == "reflex_resolved"
+            and not message_start_emitted
+            and not assistant.text
+            and not assistant.tool_calls
+        )
+        if not suppress_reflex_placeholder:
+            if not message_start_emitted:
+                message_start_emitted = True
+                yield MessageStartEvent(message=assistant)
+            yield MessageEndEvent(message=assistant)
         yield _ModelTurnResult(
             message=executing,
             photo_check=photo_check,

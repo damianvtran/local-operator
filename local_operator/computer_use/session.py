@@ -101,21 +101,23 @@ def scrub_computer_text(
     text = raw or ""
     if not text:
         return ""
+    if callable(redact_fn):
+        try:
+            redacted = redact_fn(text)
+            if isinstance(redacted, str):
+                text = redacted
+        except Exception:  # noqa: BLE001
+            pass
     if variables is not None:
-        if callable(redact_fn):
-            try:
-                redacted = redact_fn(text)
-                if isinstance(redacted, str):
-                    text = redacted
-            except Exception:  # noqa: BLE001
-                pass
         secret_values: list[str] = []
-        for attr in ("secret_values", "values_to_redact"):
+        # Check VariableStore.redaction_values() first (real production API),
+        # keeping legacy fallbacks for lightweight test doubles.
+        for attr in ("redaction_values", "secret_values", "values_to_redact"):
             getter = getattr(variables, attr, None)
             if callable(getter):
                 try:
                     vals = getter()
-                    if isinstance(vals, Sequence):
+                    if isinstance(vals, Sequence) and not isinstance(vals, (str, bytes)):
                         secret_values.extend(str(v) for v in vals if v)
                 except Exception:  # noqa: BLE001
                     pass
@@ -250,27 +252,51 @@ class ComputerSession(Session):
         self._hud_seq += 1
         return self._hud_seq
 
-    # -- Responsive effort policy (Fix #7) -----------------------------------
+    # -- Cached config section & responsive effort policy (Fix #7 / M8) -----
+
+    def _computer_config_section(self) -> Mapping[str, Any]:
+        """Return ``values.computer`` with an mtime/size stat cache.
+
+        Avoids synchronous YAML reads before launching parallel ``t=0`` lanes
+        while still picking up config edits immediately.
+        """
+        cfg_dir = getattr(self, "_config_dir", None)
+        if cfg_dir is None:
+            return {}
+        cfg_path = cfg_dir / "config.yml"
+        try:
+            st = cfg_path.stat()
+            stat_key: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            stat_key = None
+        cache = getattr(self, "_computer_cfg_cache", None)
+        if isinstance(cache, tuple) and len(cache) == 2 and cache[0] == stat_key:
+            return cache[1]
+        comp: Mapping[str, Any] = {}
+        if stat_key is not None:
+            try:
+                from local_operator.config import read_config_values
+
+                values = read_config_values(cfg_dir)
+                if isinstance(values, Mapping):
+                    raw_comp = values.get("computer")
+                    if isinstance(raw_comp, Mapping):
+                        comp = dict(raw_comp)
+            except Exception:  # noqa: BLE001
+                comp = {}
+        self._computer_cfg_cache = (stat_key, comp)
+        return comp
 
     def _apply_model_policy(self, model: ModelSpec) -> ModelSpec:
         """Apply ComputerSession's responsive effort policy without altering provenance.
 
         Honors explicit ``computer.model_effort`` when valid on ``model.reasoning_efforts``.
         Otherwise caps heavy global efforts (``high``/``xhigh``/``max``) to ``low`` when
-        ``"low"`` sits on the model ladder. Applied only at init and ``set_model()`` so
-        ``prompt_cache_key``, provider, model_id, and sticky account stay stable across turns.
+        ``"low"`` sits on the model ladder. Applied only at init, resume, and ``set_model()``
+        so ``prompt_cache_key``, provider, model_id, and sticky account stay stable across turns.
         """
-        cfg_effort = ""
-        try:
-            from local_operator.config import read_config_values
-
-            values = read_config_values(self._config_dir)
-            if isinstance(values, Mapping):
-                comp = values.get("computer")
-                if isinstance(comp, Mapping):
-                    cfg_effort = str(comp.get("model_effort") or "").strip().lower()
-        except Exception:  # noqa: BLE001
-            cfg_effort = ""
+        comp = self._computer_config_section()
+        cfg_effort = str(comp.get("model_effort") or "").strip().lower()
 
         if cfg_effort and cfg_effort in model.reasoning_efforts:
             if model.reasoning_effort == cfg_effort:
@@ -282,17 +308,7 @@ class ComputerSession(Session):
         return model
 
     def _read_serial_headstart_flag(self) -> bool:
-        try:
-            from local_operator.config import read_config_values
-
-            values = read_config_values(self._config_dir)
-            if isinstance(values, Mapping):
-                comp = values.get("computer")
-                if isinstance(comp, Mapping):
-                    return bool(comp.get("serial_headstart", False))
-        except Exception:  # noqa: BLE001
-            return False
-        return False
+        return bool(self._computer_config_section().get("serial_headstart", False))
 
     def _schedule_context_prewarm(self) -> None:
         """Kick off a non-blocking background prewarm of DesktopContextCache."""
@@ -675,17 +691,7 @@ class ComputerSession(Session):
 
     def _computer_cache_keepalive_opted_in(self) -> bool:
         """Return True when ``computer.cache_keepalive`` is explicitly enabled in config."""
-        try:
-            from local_operator.config import read_config_values
-
-            values = read_config_values(self._config_dir)
-            if isinstance(values, Mapping):
-                computer_cfg = values.get("computer")
-                if isinstance(computer_cfg, Mapping) and bool(computer_cfg.get("cache_keepalive")):
-                    return True
-        except Exception:  # noqa: BLE001 — fail closed on unreadable config
-            return False
-        return False
+        return bool(self._computer_config_section().get("cache_keepalive", False))
 
     def _keepalive_settings(self) -> Any | None:
         """Honor explicit ``computer.cache_keepalive=True`` even when global mode is ``off``."""
