@@ -1587,6 +1587,21 @@ AGENTS_CONFIG_TOOL_OPS: dict[str, tuple[str, ...]] = {
 #: from the declaration is explained rather than looked like a bug. The exclusion
 #: is nevertheless ENFORCED by the inventory and not by these sentences -- a
 #: prompt is a statement, and the declaration is the mechanism.
+# Model-facing English by design; this adds no user-facing copy.
+COMPUTER_COPILOT_PREAMBLE = (
+    "This session is a COMPUTER COPILOT. Answer simple questions directly.\n"
+    "For a bounded desktop action, immediately call computer(op='worker_start') "
+    "with a concise goal and narrow app scope.\n"
+    "Use AX observations first; use System 1 grounding only when AX is missing, "
+    "ambiguous, or visual-only.\n"
+    "Think through ambiguous or multi-step work normally in this session; emit only "
+    "concise public progress and final text.\n"
+    "For handoff to an existing local session, use send(target='...', message='...').\n"
+    "Never expose private reasoning, raw trajectories, or private tool arguments "
+    "as public answer text."
+)
+
+
 AGENTS_CONFIG_PREAMBLE = """This session is a CONFIGURATION RUN: the operator started it from the
 Agents page to author reusable agents, teams and skills by conversation. It is
 not their conversation with you -- they watch this run on that page, and nothing
@@ -1713,6 +1728,25 @@ def apply_config_run_shape(session: Any) -> bool:
     # whose declaration does not name it. A name subset, so this cannot rescue
     # any other capability tool the declaration already dropped.
     session._merge_capability_tools(("skill",))
+    return True
+
+
+def apply_computer_copilot_shape(session: Any) -> bool:
+    """Apply only the short Computer preamble when the durable marker names it.
+
+    The normal tool inventory, model selection and provider failover are left
+    untouched. Ordinary markers and absent markers return False without writing
+    anything; configuration runs are excluded by the composition root so their
+    existing bounded inventory and preamble remain authoritative.
+    """
+    directory = getattr(getattr(session, "transcript", None), "directory", None)
+    if not directory:
+        return False
+    from local_operator.session.retention import COMPUTER_SHAPE, read_desktop_shape
+
+    if read_desktop_shape(Path(directory)) != COMPUTER_SHAPE:
+        return False
+    session.set_run_preamble(COMPUTER_COPILOT_PREAMBLE, tag="computer-copilot")
     return True
 
 
@@ -5345,6 +5379,11 @@ def _make_system_blocks_provider(
             goal_state is not None and goal_state.agent_name.casefold() in COORDINATOR_ROLES
         )
         run_brief = goal_state.run_brief if goal_state is not None else ""
+        run_brief_tag = (
+            getattr(goal_state, "run_brief_tag", "configuration-run")
+            if goal_state is not None
+            else "configuration-run"
+        )
         names = (
             variable_store.credential_names()
             if variable_store is not None and hasattr(variable_store, "credential_names")
@@ -5401,6 +5440,7 @@ def _make_system_blocks_provider(
             agent_brief,
             coordinator,
             run_brief,
+            run_brief_tag,
             tuple(names),
             model_label,
             interactive,
@@ -5446,6 +5486,7 @@ def _make_system_blocks_provider(
             agent_brief=agent_brief,
             coordinator=coordinator,
             run_brief=run_brief,
+            run_brief_tag=run_brief_tag,
             model_label=model_label,
             # Read LIVE, at turn start. Absent a runtime probe this is ``None``
             # and the block is omitted, which is the byte-shape every host that
@@ -6325,6 +6366,13 @@ async def _prepare(
     birth_fast = bool(getattr(args, "birth_fast", False))
 
     transcript_dir, agent_id, is_new = _transcript_dir_and_agent_id(agent, args, agent_registry)
+
+    # A Computer marker is a server-owned authority boundary. Reject a foreign
+    # origin or purpose before leasing, constructing tools, or applying either
+    # runtime preamble; the dedicated ASGI route applies the same check.
+    from local_operator.session.retention import validate_computer_session_dir
+
+    validate_computer_session_dir(transcript_dir)
 
     # Whether no conversation existed at this path before this call, read from
     # the frame that resolves the id — `_transcript_dir_and_agent_id`'s own
@@ -8502,16 +8550,14 @@ async def create_session(
     # have known (agent review round 1, PR #1863).
     session.set_knowledge_hooks(plan.knowledge_hooks)
 
-    # THE SERVER-OWNED SHAPE OF A CONFIGURATION RUN, applied here rather than passed
-    # in by the caller that asked for one: `purpose` is a fact about the SESSION
-    # (it is in the marker), and this is the one place every front end's session is
-    # built, so a run cannot be created without its shape however it was launched.
-    # Before the seams below, deliberately: the tool declaration must be in force
-    # BEFORE MCP wiring can merge anything into the inventory (the wiring happens
-    # at the bottom of this function and re-filters through the declaration
-    # anyway), and the preamble must be on the volatile tail before the first
-    # frozen prefix is taken. See `apply_config_run_shape` for what it reads.
-    apply_config_run_shape(session)
+    # SERVER-OWNED SHAPES are applied here rather than passed by the caller:
+    # purpose/shape are facts about the SESSION in its marker, and this is the
+    # one place every front end builds it. Before the seams below, deliberately:
+    # any tool declaration must precede MCP wiring, and the preamble must be on
+    # the volatile tail before the first frozen prefix is taken. Configuration
+    # runs win the exclusive preamble slot; Computer changes no tools or model.
+    if not apply_config_run_shape(session):
+        apply_computer_copilot_shape(session)
 
     # Completion verification policy: for workspace sessions where config.yml
     # does NOT explicitly override ``completion_verification``, default to

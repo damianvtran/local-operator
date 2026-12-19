@@ -655,7 +655,11 @@ MEASURED_TOKENS: dict[str, int] = {
     # 1580 -> 1911 (+331 deferred tokens for record_start, record_stop,
     # record_status and their 9 parameters in tool://computer; deferred so
     # start-of-session wire context budget is unchanged).
-    "computer": 1911,
+    # RE-MEASURED 2026-12-18 via this ledger (Stage C hardware/HFR params):
+    # 1911 -> 1946 (+35 net deferred tokens in tool://computer after tightening
+    # verbose parameter prose to keep combined #5494 + #5447 docs under the
+    # 8 KiB soft cap; 0 upfront prompt tokens; no other tool moved).
+    "computer": 1946,
     "console": 1228,
     # The ordered-hunks and anchor-line descriptions were shortened without
     # changing their contract; this is the measured tool://edit cost (347 -> 326).

@@ -19713,6 +19713,17 @@ async def execute_send(
     except ValidationError as exc:
         return _validation_error(tool_call_id, "send", exc)
 
+    # This bit comes only from host ToolContext/ChildSurface, never SendParams.
+    # Keep the defense here as well as the worker gate so a direct execution
+    # cannot re-enable pid/session/remote addressing.
+    name_only = bool(getattr(context, "send_name_only", False))
+    if name_only and (params.peer.strip() or params.pid is not None or params.session is not None):
+        return _error(
+            tool_call_id,
+            "send",
+            "ComputerUseWorker send accepts only target=<conversation name> and message",
+        )
+
     if params.peer.strip():
         # A MESH send rides the network CLI's pilot act, not the loopback
         # substrate — a different trust boundary and a different receipt, so it
@@ -19795,6 +19806,7 @@ async def execute_send(
         role_words=role_words,
         exact_ignored=exact_ignored,
         exact_field=exact_field,
+        name_only=name_only,
     )
     if candidates:
         # ``pid=<n>`` rather than ``pid <n>``: the reader is a model that has to
@@ -19805,11 +19817,18 @@ async def execute_send(
         # edit a model makes to its previous call is to keep `target` and add
         # `pid`, and that pair is now refused as an ambiguous recipient. The
         # instruction must name the removal explicitly or it teaches the error.
-        lines = [
-            f"{len(candidates)} sessions match; drop `target` and retry with pid=<n> "
-            f"instead (passing both is refused):"
-        ]
-        lines.extend(candidate_lines(candidates, indent="  ", prefix="pid="))
+        if name_only:
+            lines = [
+                f"{len(candidates)} sessions match; retry with a more specific "
+                "conversation name:"
+            ]
+            lines.extend(f"  {rec.conversation_name or '(unnamed)'}" for rec in candidates)
+        else:
+            lines = [
+                f"{len(candidates)} sessions match; drop `target` and retry with pid=<n> "
+                f"instead (passing both is refused):"
+            ]
+            lines.extend(candidate_lines(candidates, indent="  ", prefix="pid="))
         return _error(tool_call_id, "send", "\n".join(lines))
     cold_session_id = ""
     if record is None and params.pid is not None and pid_not_on_this_device(error or ""):
@@ -19890,7 +19909,10 @@ async def execute_send(
         )
 
         stored_id, stored_candidates, stored_error = await asyncio.to_thread(
-            resolve_stored_target, params.target, role_words=role_words
+            resolve_stored_target,
+            params.target,
+            role_words=role_words,
+            name_only=name_only,
         )
         # ``stored_error`` is read here, unlike a plain no-match (which returns
         # "" by contract, because the refusal for THAT is composed below from
@@ -19898,11 +19920,22 @@ async def execute_send(
         # never having been engaged comes back as its own refusal, and printing
         # "no session matches" over it would be false (review round 1, F-4).
         if stored_candidates:
-            lines = [
-                f"{len(stored_candidates)} stored sessions match; drop `target` and "
-                "retry with session=<id> instead (passing both is refused):"
-            ]
-            lines.extend(stored_candidate_lines(stored_candidates, indent="  ", prefix="session="))
+            if name_only:
+                lines = [
+                    f"{len(stored_candidates)} stored sessions match; retry with a more "
+                    "specific conversation name:"
+                ]
+                lines.extend(
+                    f"  {rec.conversation_name or '(unnamed)'}" for rec in stored_candidates
+                )
+            else:
+                lines = [
+                    f"{len(stored_candidates)} stored sessions match; drop `target` and "
+                    "retry with session=<id> instead (passing both is refused):"
+                ]
+                lines.extend(
+                    stored_candidate_lines(stored_candidates, indent="  ", prefix="session=")
+                )
             return _error(tool_call_id, "send", "\n".join(lines))
         if stored_id:
             cold_session_id = stored_id
@@ -19933,8 +19966,12 @@ async def execute_send(
                 return await _execute_send_routed(tool_call_id, params, holders[0], context)
             routed_refusal = _peer_holders_sentence(params.session.strip(), holders, context)
             return _error(tool_call_id, "send", routed_refusal or error or "no target resolved")
-        hint = await _peer_holder_hint(
-            params.session or "", params.target or "", error or "", context
+        hint = (
+            None
+            if name_only
+            else await _peer_holder_hint(
+                params.session or "", params.target or "", error or "", context
+            )
         )
         if hint:
             error = hint

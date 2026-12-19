@@ -1859,6 +1859,19 @@ class SubagentComms:
         if record.reply_in_flight is not record.ask:
             self._fail_ask(record, "the subagent finished before answering")
 
+    def child_session(self, job_id: str | None) -> ChildSession | None:
+        """Return the attached live child, or ``None`` for unknown/settled jobs.
+
+        This is the narrow public read for harness observers that must act on
+        the live child without reaching into the private record registry.
+        """
+        if job_id is None:
+            return None
+        record = self._record(job_id)
+        if record is None or record.settled:
+            return None
+        return record.child
+
     def is_child(self, job_id: str | None) -> bool:
         """Whether ``job_id`` names a child of this session.
 
@@ -3441,6 +3454,15 @@ class SubagentComms:
         # Copied from the row ``_to_child_message`` already marked.
         steer_message._delegated_input = message._delegated_input
         record.child.steer_message(steer_message)
+        # Preempt an obsolete non-tool LLM stream in <20ms so a voice/typed
+        # steer reaches a running child (e.g. ComputerUseWorker) without
+        # waiting for the stale completion to finish streaming.
+        preempt_fn = getattr(record.child, "interrupt_stream_for_steer", None)
+        if callable(preempt_fn):
+            try:
+                preempt_fn("voice_steer_superseded")
+            except Exception:  # noqa: BLE001 - preemption is strictly best-effort
+                logger.debug("child stream steer preemption skipped", exc_info=True)
         # A steer is a new instruction, so it is also a re-probe boundary: the
         # child's next call re-checks a quota-pinned fallback exactly as a new
         # user message would. Without this a running child never met a

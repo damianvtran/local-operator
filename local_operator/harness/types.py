@@ -2625,6 +2625,9 @@ class ToolContext(BaseModel):
     #: not opted into confirmed send reuse; never infer a turn from a call id
     #: or the session's lifetime. Hosts create a fresh context/scope per turn.
     send_turn_id: str | None = Field(default=None, frozen=True)
+    #: Server-owned worker boundary: resolve target only as a conversation
+    #: name. This is host context, never a SendParams/tool-wire field.
+    send_name_only: bool = Field(default=False, exclude=True, repr=False)
     #: Only confirmed local deliveries live here, never in process-global or
     #: persistent storage. Off wire and isolated from another attention turn.
     #: Key: turn, sender SID, resolved target SID, exact body, mode, wake, patience.
@@ -4702,6 +4705,13 @@ class LoopConfig(BaseModel):
     # Steering (CONSUMING) interrupts tool batches; peek (non-consuming) is
     # polled between calls. Asides never interrupt.
     get_steering_messages: Callable[[], Awaitable[list[AgentMessage]]] | None = Field(
+        default=None, exclude=True
+    )
+    #: Registers the current model-call stream preemption signal while an LLM
+    #: response is streaming (cleared in ``finally``). Used by
+    #: ``Session.interrupt_stream_for_steer()`` to abort an obsolete non-tool
+    #: stream in <20ms without marking the turn aborted or penalizing failover.
+    register_stream_preempt: Callable[[AbortSignal | None], None] | None = Field(
         default=None, exclude=True
     )
     has_steering_messages: Callable[[], bool] | None = Field(default=None, exclude=True)

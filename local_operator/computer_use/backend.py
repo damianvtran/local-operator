@@ -45,17 +45,23 @@ from local_operator.computer_use.protocol import (
     HEADER_CONTROL_KEY,
     HEADER_INSTANCE_ID,
     HEADER_SESSION_KEY,
+    MAX_LEASE_TTL_S,
     PROTO_VERSION,
+    CaptureStreamConfig,
     ComputerAction,
     CursorMode,
     CursorScope,
     CursorStateParams,
+    DragAction,
     ErrorCode,
     HealthResponse,
     HostStatusResult,
+    KeyAction,
     LeaseInfo,
     LeaseMode,
+    LeaseUpdateAction,
     Observation,
+    ObserveFormat,
     ObserveMode,
     PermissionName,
     Receipt,
@@ -63,12 +69,14 @@ from local_operator.computer_use.protocol import (
     RecordStartResult,
     RecordStatusResult,
     RecordStopResult,
+    Rect,
     RpcSuccessResponse,
     SettleMode,
     Target,
     encode_strict_json,
     parse_health_bytes,
     parse_response_bytes,
+    unsupported_keys_for_platform,
 )
 from local_operator.computer_use.recording import (
     RECORD_DEFAULT_FPS,
@@ -382,9 +390,13 @@ class ComputerHostClient:
         self._http_client: httpx.AsyncClient | None = None
         self._http_client_loop: asyncio.AbstractEventLoop | None = None
         self._http_client_identity: tuple[int, int, str, str] | None = None
-        # TTL cache for verified GET /health on the pinned host identity.
+        # TTL cache for verified GET /health AND ComputerHostState on the
+        # pinned host identity — eliminates per-RPC sync host.json disk reads
+        # while invalidating immediately on connect/401/409/timeout/TTL expiry.
         self._verified_health_identity: tuple[int, int, str, str] | None = None
         self._verified_health_until: float = 0.0
+        self._cached_live_state: ComputerHostState | None = None
+        self._cached_state_stat: tuple[int, int, int, int] | None = None
 
     async def __aenter__(self) -> "ComputerHostClient":
         return self
@@ -417,6 +429,8 @@ class ComputerHostClient:
     def _invalidate_health_cache(self) -> None:
         self._verified_health_identity = None
         self._verified_health_until = 0.0
+        self._cached_live_state = None
+        self._cached_state_stat = None
 
     def _is_health_cached(self, current: ComputerHostState) -> bool:
         if self._health_cache_ttl_s <= 0.0:
@@ -431,6 +445,12 @@ class ComputerHostClient:
             return
         self._verified_health_identity = _record_identity(current)
         self._verified_health_until = time.monotonic() + self._health_cache_ttl_s
+        self._cached_live_state = current
+        try:
+            st = os.stat(state_store.state_path(self._root))
+            self._cached_state_stat = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            self._cached_state_stat = None
 
     async def _reset_pooled_client(self) -> None:
         client = self._http_client
@@ -643,8 +663,38 @@ class ComputerHostClient:
         auto_start: bool,
         deadline: float,
     ) -> ComputerHostState:
+        # Fast path: reuse verified ComputerHostState within the 5s health TTL
+        # with zero sync host.json opens/reads per RPC (invalidated on any
+        # connect/401/409/timeout/instance error or TTL expiry).
+        cached = self._cached_live_state
+        if (
+            cached is not None
+            and self._health_cache_ttl_s > 0.0
+            and time.monotonic() < self._verified_health_until
+            and self._verified_health_identity == _record_identity(cached)
+        ):
+            stat_valid = False
+            if self._cached_state_stat is not None:
+                try:
+                    st = os.stat(state_store.state_path(self._root))
+                    stat_valid = (
+                        st.st_dev,
+                        st.st_ino,
+                        st.st_mtime_ns,
+                        st.st_size,
+                    ) == self._cached_state_stat
+                except OSError:
+                    stat_valid = False
+            else:
+                # In-memory test doubles may not write host.json; invalidate if
+                # a real host.json now exists on disk.
+                stat_valid = not state_store.state_path(self._root).exists()
+            if stat_valid and cached.proto == PROTO_VERSION:
+                return cached
+            self._invalidate_health_cache()
         live, current = state_store.liveness(self._root)
         if current is None or live is Liveness.ABSENT:
+            self._invalidate_health_cache()
             if auto_start:
                 remaining = max(1.0, deadline - asyncio.get_running_loop().time())
                 return await self.launch_verified_companion(
@@ -663,6 +713,44 @@ class ComputerHostClient:
                 http_status=426,
             )
         return current
+
+    def _validate_actions_for_host(
+        self,
+        actions: Sequence[ComputerAction],
+    ) -> None:
+        """Fail fast on macOS unsupported keys (f21-f24) or missing live capabilities."""
+        host = self._cached_live_state or self._read_state()
+        platform = host.platform if host is not None else sys.platform
+        caps = set(host.capabilities) if (host is not None and host.capabilities) else None
+        for action in actions:
+            if isinstance(action, KeyAction):
+                bad_keys = unsupported_keys_for_platform(action, platform)
+                if bad_keys:
+                    raise ComputerHostError(
+                        ErrorCode.UNSUPPORTED_KEY.value,
+                        f"Unsupported key(s) on {platform}: {', '.join(bad_keys)}",
+                        retryable=False,
+                        details={"keys": list(bad_keys), "platform": platform},
+                        http_status=400,
+                    )
+                if action.phase != "press" and caps is not None and "key_phases" not in caps:
+                    raise ComputerHostError(
+                        ErrorCode.CAPABILITY_UNSUPPORTED.value,
+                        "Host does not advertise 'key_phases' capability for KeyAction.phase.",
+                        retryable=False,
+                        details={"capability": "key_phases", "phase": action.phase},
+                        http_status=400,
+                    )
+            elif isinstance(action, DragAction):
+                if action.waypoints and caps is not None and "drag_waypoints" not in caps:
+                    raise ComputerHostError(
+                        ErrorCode.CAPABILITY_UNSUPPORTED.value,
+                        "Host does not advertise 'drag_waypoints' capability for "
+                        "DragAction.waypoints.",
+                        retryable=False,
+                        details={"capability": "drag_waypoints"},
+                        http_status=400,
+                    )
 
     async def call(
         self,
@@ -935,6 +1023,15 @@ class ComputerHostClient:
         max_depth: int | None = None,
         line_budget: int | None = None,
         scale: float | None = None,
+        display_id: str | None = None,
+        crop: Rect | Mapping[str, Any] | None = None,
+        format: ObserveFormat | None = None,
+        jpeg_quality: float | None = None,
+        max_edge: int | None = None,
+        count: int | None = None,
+        after_seq: int | None = None,
+        window_ms: int | None = None,
+        wait_ms: int | None = None,
         turn_id: str | None = None,
         worker_id: str | None = None,
         lease_id: str | None = None,
@@ -953,6 +1050,25 @@ class ComputerHostClient:
             params["line_budget"] = line_budget
         if scale is not None:
             params["scale"] = scale
+        if display_id is not None:
+            params["display_id"] = display_id
+        if crop is not None:
+            crop_obj = crop if isinstance(crop, Rect) else Rect.model_validate(crop)
+            params["crop"] = crop_obj.model_dump(mode="json")
+        if format is not None:
+            params["format"] = format
+        if jpeg_quality is not None:
+            params["jpeg_quality"] = float(jpeg_quality)
+        if max_edge is not None:
+            params["max_edge"] = int(max_edge)
+        if count is not None:
+            params["count"] = int(count)
+        if after_seq is not None:
+            params["after_seq"] = int(after_seq)
+        if window_ms is not None:
+            params["window_ms"] = int(window_ms)
+        if wait_ms is not None:
+            params["wait_ms"] = int(wait_ms)
         raw = await self.call(
             "/observe",
             params,
@@ -983,6 +1099,7 @@ class ComputerHostClient:
         auto_start: bool = False,
         timeout_s: float = DEFAULT_CALL_TIMEOUT_S,
     ) -> Receipt:
+        self._validate_actions_for_host([action])
         params: dict[str, Any] = {
             "action": action.model_dump(mode="json", exclude_none=True),
             "settle": settle,
@@ -1021,6 +1138,7 @@ class ComputerHostClient:
         auto_start: bool = False,
         timeout_s: float = 60.0,
     ) -> dict[str, Any]:
+        self._validate_actions_for_host(actions)
         params: dict[str, Any] = {
             "actions": [a.model_dump(mode="json", exclude_none=True) for a in actions],
             "settle": settle,
@@ -1050,6 +1168,7 @@ class ComputerHostClient:
         cursor_scope: CursorScope = "app",
         session_id: str,
         ttl_s: int | None = None,
+        capture_stream: CaptureStreamConfig | Mapping[str, Any] | None = None,
         turn_id: str | None = None,
         worker_id: str | None = None,
         auto_start: bool = False,
@@ -1057,13 +1176,24 @@ class ComputerHostClient:
     ) -> dict[str, Any]:
         if mode not in ("input", "stream", "background"):
             raise ValueError("Invalid lease mode.")
+        if ttl_s is not None and (ttl_s < 5 or ttl_s > MAX_LEASE_TTL_S):
+            raise ValueError(f"ttl_s must be between 5 and {MAX_LEASE_TTL_S}")
+        if capture_stream is not None and mode == "background":
+            raise ValueError("capture_stream is not supported on mode='background' leases.")
         params: dict[str, Any] = {
             "operation": "acquire",
             "mode": mode,
             "target": target.model_dump(mode="json", exclude_none=True),
         }
         if ttl_s is not None:
-            params["ttl_s"] = ttl_s
+            params["ttl_s"] = int(ttl_s)
+        if capture_stream is not None:
+            cfg = (
+                capture_stream
+                if isinstance(capture_stream, CaptureStreamConfig)
+                else CaptureStreamConfig.model_validate(capture_stream)
+            )
+            params["capture_stream"] = cfg.model_dump(mode="json", exclude_none=True)
         instance = None
         if mode == "background":
             if not (target.window_id or "").strip():
@@ -1143,6 +1273,38 @@ class ComputerHostClient:
                     "Host did not confirm the requested background lease and target.",
                 )
         return result
+
+    async def lease_update(
+        self,
+        *,
+        lease_id: str,
+        action: LeaseUpdateAction,
+        session_id: str,
+        ttl_s: int | None = None,
+        turn_id: str | None = None,
+        worker_id: str | None = None,
+        timeout_s: float = 10.0,
+    ) -> dict[str, Any]:
+        """Renew an active lease or pause/resume its HFR capture stream (300s hard cap)."""
+        if action not in ("renew", "pause_stream", "resume_stream"):
+            raise ValueError(f"Unsupported lease_update action: {action!r}")
+        if ttl_s is not None and (ttl_s < 5 or ttl_s > MAX_LEASE_TTL_S):
+            raise ValueError(f"ttl_s must be between 5 and {MAX_LEASE_TTL_S}")
+        params: dict[str, Any] = {
+            "operation": "update",
+            "action": action,
+        }
+        if ttl_s is not None:
+            params["ttl_s"] = int(ttl_s)
+        return await self.call(
+            "/lease",
+            params,
+            lease_id=lease_id,
+            session_id=session_id,
+            turn_id=turn_id,
+            worker_id=worker_id,
+            timeout_s=timeout_s,
+        )
 
     async def lease_renew(
         self,

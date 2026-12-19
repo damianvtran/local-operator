@@ -881,7 +881,7 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
     # not taken. The fields BESIDE them are what a renderer branches on
     # (``warming``/``admitted``/``model.applied``), never these sentences, which is the
     # same rule the relay's own audit record follows.
-    ("local_operator/server/routes/desktop_sessions.py", "create_session", "detail"): (
+    ("local_operator/server/routes/desktop_sessions.py", "_create_session_impl", "detail"): (
         2,
         "the peer's own sentences, carried as declared reply fields",
     ),

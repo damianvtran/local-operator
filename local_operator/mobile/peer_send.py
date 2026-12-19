@@ -577,13 +577,17 @@ def exact_ignored_clause(count: int, field: str = "name") -> str:
     return f"; {count} other match{'es' if count != 1 else ''} ignored (exact {field} matched)"
 
 
-def _address_fields(rec: Any) -> "list[str]":
+def _address_fields(rec: Any, *, name_only: bool = False) -> "list[str]":
     """The three fields the name path matches against, in precedence order.
 
     ``conversation_name`` -> ``session_id`` -> cwd basename. The order is load-
     bearing: it is both the substring tier's field order and the exact tier's
     rank, so a name match outranks an id match outranks a cwd match everywhere.
     """
+    if name_only:
+        # Worker addressing never falls back to process, session-id, or cwd
+        # identity fields. Identity is read later only for delivery/self-send.
+        return [rec.conversation_name or ""]
     return [
         rec.conversation_name or "",
         rec.session_id or "",
@@ -591,11 +595,11 @@ def _address_fields(rec: Any) -> "list[str]":
     ]
 
 
-def _address_fields_lower(rec: Any) -> "list[str]":
-    return [field.lower() for field in _address_fields(rec)]
+def _address_fields_lower(rec: Any, *, name_only: bool = False) -> "list[str]":
+    return [field.lower() for field in _address_fields(rec, name_only=name_only)]
 
 
-def _address_contains(rec: Any, needle: str) -> bool:
+def _address_contains(rec: Any, needle: str, *, name_only: bool = False) -> bool:
     """Whether ``needle`` is a SUBSTRING of any addressed field.
 
     Distinct from membership: ``needle in _address_fields_lower(rec)`` would
@@ -603,17 +607,17 @@ def _address_contains(rec: Any, needle: str) -> bool:
     silent-namesake confusion this module is fixing. ``needle`` arrives
     lowercased by the caller.
     """
-    return any(needle in field for field in _address_fields_lower(rec))
+    return any(needle in field for field in _address_fields_lower(rec, name_only=name_only))
 
 
-def _exact_field_rank(rec: Any, needle: str) -> "int | None":
+def _exact_field_rank(rec: Any, needle: str, *, name_only: bool = False) -> "int | None":
     """The precedence rank of the first field that EQUALS ``needle``, else None.
 
     Whole-value equality, not containment: ``manager`` must not be an exact
     match for ``Article-search campaigns: manager``. ``needle`` arrives already
     lowercased by the caller.
     """
-    for rank, field in enumerate(_address_fields_lower(rec)):
+    for rank, field in enumerate(_address_fields_lower(rec, name_only=name_only)):
         if field == needle:
             return rank
     return None
@@ -769,6 +773,7 @@ def resolve_peer_target(
     # always claiming "name".
     exact_ignored: "list[Any] | None" = None,
     exact_field: "list[str] | None" = None,
+    name_only: bool = False,
 ) -> "tuple[Any | None, list[Any], str]":
     """Resolve a peer-send target to one live :class:`SessionRecord`.
 
@@ -881,6 +886,8 @@ def resolve_peer_target(
     """
     # Before any scan: a conflicting address is refused while the call is still
     # inert, so no registry read and no dial can happen on an ambiguous request.
+    if name_only and (pid is not None or session is not None):
+        return None, [], "pass only a conversation name in target; pid/session are forbidden"
     if pid is not None and session:
         return None, [], f"pass either {pid_hint} or {session_hint}, not both"
     if (pid is not None or session) and (target or "").strip():
@@ -967,7 +974,7 @@ def resolve_peer_target(
             f"no target given (pass a name/substring, {pid_hint}, or {session_hint})",
         )
 
-    if needle_source.isdigit():
+    if needle_source.isdigit() and not name_only:
         as_pid = int(needle_source)
         if any(rec.pid == as_pid for rec, _state in scanned):
             return resolve_scanned_pid(as_pid)
@@ -993,7 +1000,7 @@ def resolve_peer_target(
         (rank, order, rec)
         for order, (rec, _state) in enumerate(live)
         if (not require_started or getattr(rec, "started", True))
-        and (rank := _exact_field_rank(rec, needle)) is not None
+        and (rank := _exact_field_rank(rec, needle, name_only=name_only)) is not None
     ]
     if len(exact_ranked) > 1:
         # More than one record matched EXACTLY. Surfacing them is the whole
@@ -1018,13 +1025,16 @@ def resolve_peer_target(
         # through to the substring tier, which surfaces the ambiguity in the
         # candidate list exactly as the base did. The pinned `ingest` case is a
         # sole match, so it keeps resolving.
-        sole = sum(1 for rec, _state in live if _address_contains(rec, needle)) == 1
+        sole = (
+            sum(1 for rec, _state in live if _address_contains(rec, needle, name_only=name_only))
+            == 1
+        )
         if rank < _EXACT_WEAK_RANK or sole:
             if exact_ignored is not None:
                 exact_ignored.extend(
                     rec
                     for rec, _state in live
-                    if rec is not winner and _address_contains(rec, needle)
+                    if rec is not winner and _address_contains(rec, needle, name_only=name_only)
                 )
             if exact_field is not None:
                 # ``[:]`` fills the CALLER's list rather than rebinding the name,
@@ -1039,7 +1049,7 @@ def resolve_peer_target(
     # :func:`live_scan_found_nothing` stays False on the refusal, which is what
     # keeps the stored half shut (see :func:`role_refusal`).
     if needle in role_vocabulary:
-        near = sum(1 for rec, _state in live if _address_contains(rec, needle))
+        near = sum(1 for rec, _state in live if _address_contains(rec, needle, name_only=name_only))
         return (
             None,
             [],
@@ -1070,7 +1080,7 @@ def resolve_peer_target(
         # preserved) — see the mixed-version note there. That is exactly why the
         # receive-side gate exists: an older SENDER resolves such a record and
         # dials it, and only the receiver can refuse.
-        if not _address_contains(rec, needle):
+        if not _address_contains(rec, needle, name_only=name_only):
             continue
         if require_started and not getattr(rec, "started", True):
             unengaged.append(rec)
@@ -1086,7 +1096,12 @@ def resolve_peer_target(
             # (BLOCKER-1). A batch states its own count in the label so the
             # sentence's tail can agree with it (design round 1, D3).
             if len(unengaged) == 1:
-                label = f"the only live match for {needle_source!r} (pid {unengaged[0].pid})"
+                label = (
+                    f"the only live match for {needle_source!r} "
+                    f"({unengaged[0].conversation_name or 'unnamed'})"
+                    if name_only
+                    else f"the only live match for {needle_source!r} (pid {unengaged[0].pid})"
+                )
             else:
                 label = f"{len(unengaged)} live matches for {needle_source!r}"
             return (
@@ -1100,20 +1115,29 @@ def resolve_peer_target(
             rec
             for rec, state in scanned
             if state not in eligible
-            and needle
-            in (
-                f"{rec.conversation_name or ''} {rec.session_id or ''} "
-                f"{os.path.basename(rec.cwd or '')}"
-            ).lower()
+            and (
+                _address_contains(rec, needle, name_only=True)
+                if name_only
+                else needle
+                in (
+                    f"{rec.conversation_name or ''} {rec.session_id or ''} "
+                    f"{os.path.basename(rec.cwd or '')}"
+                ).lower()
+            )
         ]
         if wedged:
             return (
                 None,
                 [],
-                _not_dialable(
-                    f"the only match for {needle_source!r} (pid {wedged[0].pid})",
-                    wedged[0],
-                    "wedged",
+                (
+                    f"the only match for {needle_source!r} "
+                    f"({wedged[0].conversation_name or 'unnamed'}) is not dialable (wedged)"
+                    if name_only
+                    else _not_dialable(
+                        f"the only match for {needle_source!r} (pid {wedged[0].pid})",
+                        wedged[0],
+                        "wedged",
+                    )
                 ),
             )
         return None, [], f"no live session matches {needle_source!r}"
@@ -1352,16 +1376,17 @@ def remote_pid_decision(
     )
 
 
-def _exact_needle_matches_stored(needle_folded: str, candidate: StoredCandidate) -> bool:
+def _exact_needle_matches_stored(
+    needle_folded: str, candidate: StoredCandidate, *, name_only: bool = False
+) -> bool:
     """Whole-value equality of a stored row's name or session id.
 
     The stored twin of :func:`_exact_field_rank`. A stored session has no cwd in
     its address (see :class:`StoredCandidate`), so the fields are name then id;
     ``needle_folded`` arrives already lowercased.
     """
-    return (
-        candidate.conversation_name.lower() == needle_folded
-        or candidate.session_id.lower() == needle_folded
+    return candidate.conversation_name.lower() == needle_folded or (
+        not name_only and candidate.session_id.lower() == needle_folded
     )
 
 
@@ -1384,6 +1409,7 @@ def resolve_stored_target(
     # 1, NIT-1) instead of the resolver's defaults.
     pid_hint: str = "an exact pid",
     session_hint: str = "a session id",
+    name_only: bool = False,
 ) -> "tuple[str | None, list[StoredCandidate], str]":
     """Match a substring against STORED sessions the live scan did not claim.
 
@@ -1468,7 +1494,7 @@ def resolve_stored_target(
         if row.id in excluded:
             continue
         candidate = StoredCandidate(session_id=row.id, conversation_name=row.name)
-        if _exact_needle_matches_stored(needle_folded, candidate):
+        if _exact_needle_matches_stored(needle_folded, candidate, name_only=name_only):
             # An exact name/id that has no history is refused, not skipped: the
             # caller named it exactly, so the honest answer is the cold
             # unengaged refusal, not a fall-through to a substring namesake.
@@ -1477,7 +1503,11 @@ def resolve_stored_target(
                 continue
             exact.append(candidate)
             continue
-        haystacks = [candidate.conversation_name, candidate.session_id]
+        haystacks = (
+            [candidate.conversation_name]
+            if name_only
+            else [candidate.conversation_name, candidate.session_id]
+        )
         if any(needle_folded in field.lower() for field in haystacks):
             # Hold back the never-engaged row instead of resolving onto it: a
             # broadcast must not be able to reach a conversation nobody started

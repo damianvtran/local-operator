@@ -181,7 +181,9 @@ from local_operator.session.restored_rows import record_field
 from local_operator.session.retention import (
     DESKTOP_MARKER_NAME,
     DESKTOP_PURPOSE_KEY,
+    DESKTOP_SHAPE_KEY,
     read_desktop_purpose,
+    read_desktop_shape,
     session_activity,
 )
 from local_operator.session.row_clip import (
@@ -1339,6 +1341,7 @@ def write_desktop_marker(
     *,
     model: dict[str, Any] | None = None,
     purpose: str | None = None,
+    shape: str | None = None,
 ) -> None:
     """Write the desktop draft marker in the session directory ``path``.
 
@@ -1384,6 +1387,11 @@ def write_desktop_marker(
         # a successor daemon, is shaped identically without anyone having to
         # remember to pass a flag.
         payload[DESKTOP_PURPOSE_KEY] = purpose
+    if shape is not None:
+        # Additive and independent of purpose: omitting shape retains the exact
+        # ordinary-session document, while Computer's ensure route can publish
+        # its copilot shape without claiming the agent-config origin semantics.
+        payload[DESKTOP_SHAPE_KEY] = shape
     # ATOMIC, and the mode is applied BEFORE publication (review R2). The old
     # ``write_text`` then ``chmod`` truncated the authoritative file in place,
     # so a failure between the two left a world-readable marker and a crash
@@ -1618,6 +1626,7 @@ async def _settle_unconfirmed_move(
                 marker_dir,
                 Path(owner),
                 model=stored_draft_model(read_desktop_marker(marker_dir)),
+                shape=read_desktop_shape(marker_dir) or None,
             )
         except OSError as error:
             logger.error(
@@ -1833,6 +1842,7 @@ async def _move_session(bridge: DesktopSessionBridge, requested: str) -> MoveRec
         lambda: stored_draft_model(read_desktop_marker(marker_dir))
     )
     previous_purpose = await asyncio.to_thread(read_desktop_purpose, marker_dir)
+    previous_shape = await asyncio.to_thread(read_desktop_shape, marker_dir)
     previous_marker = await asyncio.to_thread(read_marker)
     try:
         await asyncio.to_thread(
@@ -1841,6 +1851,7 @@ async def _move_session(bridge: DesktopSessionBridge, requested: str) -> MoveRec
             directory,
             model=previous_model,
             purpose=previous_purpose or None,
+            shape=previous_shape or None,
         )
     except OSError as error:
         # THE FIRST MUTATION REFUSES WITH ITS REAL CAUSE, and there is nothing
@@ -3574,15 +3585,28 @@ class DesktopSessionBridge:
             self.attention_refresh = None
         self.attention_served_stale = False
 
-    async def close(self) -> None:
+    async def close(self, *, terminal_frame: tuple[str, dict[str, Any]] | None = None) -> None:
         self._closing = True
         self._order_pending.clear()
         if self._order_correction is not None:
             self._order_correction.cancel()
         if self._source_wait_task is not None:
             self._source_wait_task.cancel()
+        encoded_terminal: PreEncodedFrame | None = None
+        if terminal_frame is not None:
+            kind, payload = terminal_frame
+            self.sequence += 1
+            encoded_terminal = PreEncodedFrame(
+                {
+                    "session_id": self.session_id,
+                    "epoch": self.epoch,
+                    "seq": self.sequence,
+                    "type": kind,
+                    "payload": payload,
+                }
+            )
         for sub in self.subscribers.values():
-            self._disconnect(sub)
+            self._disconnect(sub, terminal=encoded_terminal)
         self._cancel_dwells()
         async with self.lock:
             await self._detach()
@@ -3635,12 +3659,16 @@ class DesktopSessionBridge:
             self.subscribers.pop(sub_id, None)
         self._cancel_passive_dwell()
 
-    def _disconnect(self, sub: DesktopSubscription) -> None:
+    def _disconnect(
+        self, sub: DesktopSubscription, *, terminal: PreEncodedFrame | None = None
+    ) -> None:
         sub.overflow = True
         sub.visible = sub.can_notify = False
         while not sub.queue.empty():
             sub.queue.get_nowait()
         sub.queued_bytes = 0
+        if terminal is not None:
+            sub.queue.put_nowait((terminal, terminal.byte_len))
         sub.queue.put_nowait(None)
 
     def _evict_oldest(self, sub: DesktopSubscription) -> None:
@@ -10608,6 +10636,8 @@ class DesktopSessions:
     ) -> None:
         self.root = root
         self._executors = executors
+        # Cached (canonical_root, root_key) for hot Computer session probes.
+        self._canonical_root_key: tuple[Path, str] | None = None
         self.bridges: dict[str, DesktopSessionBridge] = {}
         self.lock = asyncio.Lock()
         #: Single shared 1 Hz attention coordinator for all local bridges in
@@ -11189,7 +11219,13 @@ class DesktopSessions:
         # must find the id gone. What a close that fails costs is one resident
         # bridge until the next delete or restart, which the log line names.
         try:
-            await self.forget(session_id)
+            await self.forget(
+                session_id,
+                terminal_frame=(
+                    "session_deleted",
+                    {"type": "session_deleted", "session_id": session_id},
+                ),
+            )
         except Exception:
             logger.exception("desktop pool could not drop the deleted session %s", session_id)
         return result
@@ -11921,6 +11957,7 @@ class DesktopSessions:
         draft_id: str | None = None,
         purpose: str | None = None,
         temporary: bool = False,
+        shape: str | None = None,
     ) -> str:
         """Create a draft session's record, optionally materialising a warm draft.
 
@@ -12061,7 +12098,11 @@ class DesktopSessions:
                 marked = write_mark(self.root, session_id, True, by="desktop")
                 if not marked.ok:
                     raise TemporaryRefusal(marked.code, session_id)
-            write_desktop_marker(path, directory, model=model, purpose=purpose)
+            if shape is None:
+                # Keep the ordinary call and its bytes exactly as they were.
+                write_desktop_marker(path, directory, model=model, purpose=purpose)
+            else:
+                write_desktop_marker(path, directory, model=model, purpose=purpose, shape=shape)
 
         try:
             await run_interactive(self._executors, persist)
@@ -13277,6 +13318,42 @@ class DesktopSessions:
             dedupe_key=f"accepted:{request_id}",
         )
 
+    def cached_root_key(self) -> tuple[Path, str]:
+        """Return cached ``(canonical_root, root_key)`` avoiding repeat resolve+SHA256."""
+        cached = self._canonical_root_key
+        if cached is not None:
+            return cached
+        from local_operator.computer_use import session_registry
+
+        canonical = self.root.resolve()
+        key = session_registry.root_key(canonical)
+        self._canonical_root_key = (canonical, key)
+        return self._canonical_root_key
+
+    async def announce_computer_worker_steered(
+        self,
+        session_id: str,
+        *,
+        worker_id: str,
+        generation: int,
+        request_id: str,
+    ) -> bool:
+        """Emit live SSE notification when an active ComputerUseWorker is steered."""
+        bridge = await self._resident_bridge(session_id)
+        if bridge is None:
+            return False
+        bridge.publish(
+            "computer_worker_steered",
+            {
+                "type": "computer_worker_steered",
+                "worker_id": worker_id,
+                "generation": generation,
+                "request_id": request_id,
+            },
+            replay=False,
+        )
+        return True
+
     async def announce_admission_failure(
         self, session_id: str, *, request_id: str, mode: str, detail: str
     ) -> bool:
@@ -13893,7 +13970,12 @@ class DesktopSessions:
             }
         return await transcript_index.checkpoints_view(self.root, session_id)
 
-    async def forget(self, session_id: str) -> bool:
+    async def forget(
+        self,
+        session_id: str,
+        *,
+        terminal_frame: tuple[str, dict[str, Any]] | None = None,
+    ) -> bool:
         """Drop a removed conversation's resident bridge; True if one existed.
 
         WHY A SESSION EVER HAS TO BE FORGOTTEN (desktop QA round 2, PR #390):
@@ -13925,7 +14007,7 @@ class DesktopSessions:
         self.bump_list_epoch()
         if bridge is None:
             return False
-        await bridge.close()
+        await bridge.close(terminal_frame=terminal_frame)
         return True
 
     async def _refuse_deleted_temporary(self, session_id: str) -> None:

@@ -1386,6 +1386,9 @@ class ChildSurface:
     #: mutations in real time without parsing transcripts.
     on_tool_result: Callable[[str, dict[str, Any], list[Any], bool], None] | None = None
     tool_gate: ChildToolGate | None = None
+    #: Server-owned addressing restriction for a bounded worker. It is not a
+    #: model argument and is copied into the child's host ToolContext.
+    send_name_only: bool = False
     #: Host tool names explicitly exempted from BOTH :attr:`tool_gate` and the
     #: child loop's scoped ``LoopConfig.tool_gate`` (e.g. Critic v5's terminal
     #: ``submit_verdict`` tool, which must always be callable on the final answer
@@ -6066,9 +6069,27 @@ async def _construct_child_session(
     fork_stream = getattr(parent_stream, "fork", None)
     # Transport pooling is shared infrastructure; routing, callbacks, effort,
     # usage attribution and cache identity belong to this conversation.
-    child_stream: Any = (
-        fork_stream(transcript.directory.name) if callable(fork_stream) else parent_stream
+    # Inherit-model children (no explicit launch pin, running parent's primary
+    # model) receive a snapshot copy of parent's sticky failover route state so
+    # spawned workers never cold-hit a dead primary or benched intermediate hop.
+    effective_child_model = model_spec if model_spec is not None else parent_session.model
+    inherit_route = not pin_model and (
+        effective_child_model.provider == parent_session.model.provider
+        and effective_child_model.model_id == parent_session.model.model_id
     )
+    child_primary_selector = f"{effective_child_model.provider}/{effective_child_model.model_id}"
+    child_stream: Any
+    if callable(fork_stream):
+        try:
+            child_stream = fork_stream(
+                transcript.directory.name,
+                inherit_route_state=inherit_route,
+                primary_selector=child_primary_selector,
+            )
+        except TypeError:
+            child_stream = fork_stream(transcript.directory.name)
+    else:
+        child_stream = parent_stream
     subagent_budget: Any | None = None
     uninstall_subagent_budget: Callable[[], None] | None = None
     parent_subagent_max = getattr(parent_session, "_subagent_max_requests", None)
@@ -6527,6 +6548,8 @@ async def _construct_child_session(
     child._saver_agent_pin_value = agent_pin
     if surface is not None and surface.stop_when is not None:
         child._loop_stop_when = surface.stop_when
+    if surface is not None and surface.send_name_only:
+        child._loop_send_name_only = True
     if surface is not None and surface.tool_gate is not None:
         # Stashed alongside ``_loop_stop_when`` / ``_loop_ungated_tools`` so
         # ``Session`` can compose ``ChildSurface.tool_gate`` into pre-execution

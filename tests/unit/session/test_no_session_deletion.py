@@ -5706,6 +5706,13 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "never touches sessions/ or any directory.",
         2,
     ),
+    (
+        "local_operator/computer_use/session_registry.py::clear_record",
+        "<path>.unlink",
+        "Unlinks only <config>/computer-use/session-registry/<validated-binding>.json, "
+        "outside sessions/; read_record proves the expected empty record, _file rejects "
+        "symlinks/non-regular files, and the post-unlink read proves removal.",
+    ),
 )
 
 

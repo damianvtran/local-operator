@@ -174,6 +174,9 @@ def is_session_sealed(config_dir: Path | str, session_id: str) -> bool:
         return True
     if not stat.S_ISDIR(info.st_mode):
         return False
+    # Always run the root-walked O_NOFOLLOW check so a swapped/symlinked parent
+    # directory (e.g. ``sessions -> moved`` preserving child st_ino/st_mtime_ns)
+    # can never bypass fail-closed sealing via a cached entry.
     present = _has_entry_fail_closed(config_dir, session_id, GUARD_SEALED_FILENAME)
     return True if present is None else present
 

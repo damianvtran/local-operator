@@ -6214,6 +6214,7 @@ class Session:
         # ``ungated_host_tools``).
         self._loop_stop_when: Callable[[], bool] | None = None
         self._loop_surface_tool_gate: ToolGate | None = None
+        self._loop_send_name_only: bool = False
         self._loop_ungated_tools: frozenset[str] = frozenset()
         # Discretionary turn-end EOQ economic compaction assumes an unbounded
         # multi-turn chat horizon; single-run autonomous sessions opt out via
@@ -7657,6 +7658,9 @@ class Session:
         # while tools are running and are aborted/joined before the next model
         # turn dispatches.
         self._in_turn_active_tools: set[str] = set()
+        # Narrow stream-only preemption signal registered by AgentLoop while
+        # streaming a model response (cleared before tool execution starts).
+        self._active_stream_preempt: AbortSignal | None = None
         self._in_turn_keepalive_task: asyncio.Task[None] | None = None
         self._in_turn_keepalive_signal: AbortSignal | None = None
         # Monotonic timestamp anchoring the active turn's cache-TTL clock
@@ -11543,6 +11547,16 @@ class Session:
         if callable(request):
             request(withdraw=withdraw)
 
+    def request_route_reprobe_if_due(
+        self, *, now_ms: int | None = None, monotonic_s: float | None = None
+    ) -> bool:
+        """Arm one non-withdrawing re-probe when the stream's public due-check passes."""
+        due = getattr(self._stream_fn, "route_reprobe_due", None)
+        if not callable(due) or not due(now_ms=now_ms, monotonic_s=monotonic_s):
+            return False
+        self.request_route_reprobe(withdraw=False)
+        return True
+
     def set_model(
         self,
         model: ModelSpec,
@@ -14178,30 +14192,38 @@ class Session:
         self.refresh_frontend_state()
         return display_name
 
-    def set_run_preamble(self, text: str) -> None:
-        """Install the SERVER-OWNED preamble of a configuration run.
+    def set_run_preamble(
+        self,
+        text: str,
+        *,
+        tag: Literal["configuration-run", "computer-copilot"] = "configuration-run",
+    ) -> None:
+        """Install a SERVER-OWNED preamble on the volatile tail.
 
         The counterpart of :meth:`attach_agent_profile` for text that has no
         profile behind it: the run's boundary and remit are written by the
         composition root that created the run (see
-        ``session_factory.AGENTS_CONFIG_PREAMBLE``), not by the operator and not
-        by the model, and they describe authority rather than a persona.
+        ``session_factory.AGENTS_CONFIG_PREAMBLE`` and
+        ``COMPUTER_COPILOT_PREAMBLE``), not by the operator and not by the model,
+        and they describe authority rather than a persona. ``tag`` selects the
+        additive model-facing section without changing the default run's bytes.
 
         RIDES THE VOLATILE TAIL, not the frozen prefix, exactly as the two
         briefs beside it do — so the session that reads it is told at every turn
         rather than once at birth, and so a session that was already running
         when the preamble arrived is not made to re-send a whole cached prompt.
 
-        DELIBERATELY NOT PERSISTED, and that half is load-bearing: a
-        configuration run's remit is a property of the run's ORIGIN, and the
-        composition root re-applies it on every boot that finds that origin in
-        the marker (``retention.read_desktop_purpose``). Journalling it into
+        DELIBERATELY NOT PERSISTED, and that half is load-bearing: a special
+        run's remit is a property of its durable marker, and the composition
+        root re-applies it on every boot through the shared retention reader.
+        Journalling it into
         ``attachment.json`` the way an attached profile is journalled would make
         it look like the operator's own choice — the file's schema has one
         ``agent`` slot and it means a resolvable profile name — and a later
         manual edit of that file could then drop the boundary.
         """
         self._goal_state.run_brief = text
+        self._goal_state.run_brief_tag = tag
         self.refresh_frontend_state()
 
     @property
@@ -15661,6 +15683,22 @@ class Session:
         for message in snapshot:
             self._steering_queue.put_nowait(message)
         return snapshot
+
+    def _set_active_stream_preempt(self, signal: AbortSignal | None) -> None:
+        self._active_stream_preempt = signal
+
+    def interrupt_stream_for_steer(self, reason: str = "voice_steer_superseded") -> bool:
+        """Preempt an obsolete non-tool LLM stream so a mid-turn steer lands in <20ms.
+
+        Only fires when a model response is actively streaming AND no tool calls
+        are executing (``_in_turn_active_tools`` is empty). Never sets the
+        turn-level abort signal and never penalizes provider failover state.
+        """
+        preempt = self._active_stream_preempt
+        if preempt is None or self._in_turn_active_tools:
+            return False
+        preempt.abort(reason)
+        return True
 
     def steer_message(self, message: Message, delivery: BusyDelivery | str | None = None) -> None:
         """Queue a caller-built steering message, sharing the caller's object.
@@ -31170,6 +31208,7 @@ class Session:
                 ),
                 get_native_replay_floor=lambda: self._inline_ui_replay_floor,
                 get_steering_messages=self._drain_steering,
+                register_stream_preempt=self._set_active_stream_preempt,
                 has_steering_messages=lambda: not self._steering_queue.empty(),
                 drain_steering_on_open=drain_steering_on_open,
                 opening_drain_held_input=self._opening_drain_held_input,
@@ -31588,6 +31627,10 @@ class Session:
                     if not event.is_error:
                         self._record_project_sync_tool_end(event.tool_name, tool_args, details)
                 if isinstance(event, TurnEndEvent):
+                    # GAP-F4: Metered recovery re-probe between long parent tool
+                    # batches (not only in ComputerUseWorker) so multi-step
+                    # direct turns recover to primary after cooldown expires.
+                    self.request_route_reprobe_if_due()
                     # Defense-in-depth boundary: an unmatched ToolExecutionStartEvent
                     # must never leave ``_in_turn_active_tools`` populated or a
                     # keep-alive task alive across model turns.
@@ -33046,6 +33089,9 @@ class Session:
             # sessions. Repeated provider/tool batches share this one context;
             # the next attention turn gets an empty receipt scope and new id.
             send_turn_id=uuid.uuid4().hex,
+            # Set only by a server-owned ChildSurface (Computer worker), never
+            # by tool arguments or provider-controlled configuration.
+            send_name_only=getattr(self, "_loop_send_name_only", False),
             # The session's confinement root, when it has one: every local
             # tool's enforcement point reads this single answer (see
             # ``local_operator.tools.confinement``).

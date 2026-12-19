@@ -228,7 +228,15 @@ _USAGE_LIMIT_MARKERS = (
 #: `rate limit or quota exceeded (HTTP 403)` — sending the user to wait out a
 #: problem only a re-login or a scope change clears. So on a status that is
 #: ITSELF about the bearer (401/403), only the unambiguous set counts.
-_WEAK_USAGE_LIMIT_MARKERS = ("usage", "insufficient")
+_WEAK_USAGE_LIMIT_MARKERS = (
+    "usage limit",
+    "usage_limit",
+    "insufficient quota",
+    "insufficient_quota",
+    "insufficient balance",
+    "insufficient credits",
+    "insufficient funds",
+)
 
 #: The provider's own STRUCTURED ``error.code``/``error.type`` (the value
 #: ``clients._extract_error_code`` hands :class:`ProviderError`) that type a
@@ -993,6 +1001,10 @@ def _is_usage_limit(
     if status is not None and 400 <= status < 500 and not caller_standing:
         return False
     lowered = message.lower()
+    if status is None and (
+        is_input_refusal(message) or is_context_overflow(message) or is_request_too_large(message)
+    ):
+        return False
     if any(marker in lowered for marker in _USAGE_LIMIT_MARKERS):
         return True
     if status in (401, 403):
@@ -4009,6 +4021,13 @@ class FailoverRouteState:
     #: notice and to switching its own dial off, so the band stops asserting
     #: ``fast`` over requests that are being served standard.
     on_fast_refused: Callable[[str, str], Awaitable[None] | None] | None = None
+    #: Monotonic route-epoch metadata used to validate worker->parent route
+    #: mirroring without letting stale or request-level child faults overwrite
+    #: a newer parent route or primary recovery.
+    route_epoch_ms: int = 0
+    settled_at_ms: int = 0
+    settled_fault_kind: str | None = None
+    settled_verified: bool = False
 
     def fast_refused_for(self, selector: str) -> bool:
         return selector in self.fast_refused
@@ -4121,7 +4140,12 @@ class FailoverRouteState:
             )
         self.quota_pinned = quota
         self.active = target
-        self.activated_at_ms = int(time.time() * 1000)
+        now_ms = int(time.time() * 1000)
+        self.activated_at_ms = now_ms
+        self.route_epoch_ms = max(self.route_epoch_ms + 1, now_ms)
+        self.settled_at_ms = now_ms
+        self.settled_fault_kind = "quota" if quota else "server"
+        self.settled_verified = False
         if self.on_change is not None:
             result = self.on_change(target, reason)
             if inspect.isawaitable(result):
@@ -4170,6 +4194,11 @@ class FailoverRouteState:
         self.primary_retry_at_ms = 0
         self.quota_pinned = False
         self.activated_at_ms = 0
+        now_ms = int(time.time() * 1000)
+        self.route_epoch_ms = max(self.route_epoch_ms + 1, now_ms)
+        self.settled_at_ms = now_ms
+        self.settled_fault_kind = None
+        self.settled_verified = False
         self.cancel_primary_probe()
 
     async def clear_settled(self, reason: str) -> None:
@@ -4182,6 +4211,8 @@ class FailoverRouteState:
         was_fallback = self.active is not None
         self.clear()
         if was_fallback:
+            self.settled_at_ms = self.route_epoch_ms
+            self.settled_verified = True
             await self._settle(None, reason)
 
     async def _settle(self, target: FallbackTarget | None, reason: str) -> None:
@@ -5575,7 +5606,18 @@ async def _stream_with_failover_events(
             and target != primary_target
             and not (request.purpose != "turn" and route_state.active == target)
         ):
-            cooldown_ms = max(60_000, reported.retry_after_ms or 0) if reported else 60_000
+            if (
+                reported is not None
+                and reported.kind == "quota"
+                and reported.retry_after_ms is not None
+                and 0 < reported.retry_after_ms <= 15_000
+            ):
+                # Short burst RPM/TPM 429s advertise a brief retry window;
+                # size outer fallback cooldown proportionately instead of a
+                # full 60s pin that busts prompt cache over a 2-second burst.
+                cooldown_ms = max(15_000, reported.retry_after_ms)
+            else:
+                cooldown_ms = max(60_000, reported.retry_after_ms or 0) if reported else 60_000
             # When resuming the already-pinned fallback after a failed primary
             # probe, pass the primary probe's own quota flag so a fallback hop's
             # ``reported`` error during loop-back cannot re-set ``quota_pinned``.
@@ -5593,6 +5635,8 @@ async def _stream_with_failover_events(
                 cooldown_ms=cooldown_ms,
                 quota=pin_quota,
             )
+            if reported is not None:
+                route_state.settled_fault_kind = reported.kind
         state = AuthRetryKeyState()
         error: BaseException | None = None
         access: "OAuthAccess | None" = None  # credential record for this attempt
@@ -5613,6 +5657,10 @@ async def _stream_with_failover_events(
         # the credential (rotation does not reset it) and not the turn.
         model_flap_retries = 0
         retry_same_key = False
+        # Deferred fast-mode refusal for plain 429s: only latch after standard
+        # speed actually serves cleanly so a true account-wide 429 does not
+        # permanently flip the user's fast dial off.
+        pending_fast_refusal: tuple[str, str] | None = None
         # Requests aimed at THIS target's provider that came back a server-side
         # fault, counted across every credential it rotates through.
         #
@@ -6034,6 +6082,17 @@ async def _stream_with_failover_events(
                 # cascade applies (`read_only`): a decorative call running beside
                 # a user's turn must not move that turn's routing, and restoring
                 # priority is as much a routing decision as removing it.
+                if route_state is not None and not failed_terminal and not request.isolated:
+                    now_settled = int(time.time() * 1000)
+                    route_state.settled_verified = True
+                    route_state.settled_at_ms = now_settled
+                    if target == primary_target:
+                        route_state.route_epoch_ms = max(
+                            route_state.route_epoch_ms + 1, now_settled
+                        )
+                    if pending_fast_refusal is not None:
+                        await route_state.record_fast_refusal(*pending_fast_refusal)
+                        pending_fast_refusal = None
                 if not request.isolated:
                     _clear_demotion(auth, provider, access)
                     if failed_terminal:
@@ -6061,6 +6120,18 @@ async def _stream_with_failover_events(
                         except Exception:
                             # Local bookkeeping must never replay a served turn.
                             logger.warning("Account affinity receipt could not be retained")
+                    warm_sticky = getattr(auth, "record_warm_sticky_success", None)
+                    if (
+                        successful_terminal
+                        and not failed_terminal
+                        and access is not None
+                        and access.credential_id > 0
+                        and callable(warm_sticky)
+                    ):
+                        try:
+                            warm_sticky(provider, session_id, access.credential_id)
+                        except Exception:
+                            logger.debug("Warm sticky timestamp update failed", exc_info=True)
                 if buffered is None:
                     return  # clean completion; a buffered stream flushes below
             except asyncio.CancelledError:
@@ -6136,9 +6207,14 @@ async def _stream_with_failover_events(
                         # Isolated errands (naming, compaction) must not move
                         # session state — the same rule the cascade applies to
                         # them everywhere else — so the latch and the notice
-                        # are the turn's to record. An errand that hits the
-                        # refusal simply retries at standard speed silently.
-                        await route_state.record_fast_refusal(refused_selector, exc.message)
+                        # are the turn's to record. Explicit refusal markers
+                        # latch immediately; plain 429s wait for the standard-
+                        # speed retry to succeed so an account-wide 429 does
+                        # not falsely switch fast mode off.
+                        if is_fast_mode_refusal(exc.status, exc.message):
+                            await route_state.record_fast_refusal(refused_selector, exc.message)
+                        else:
+                            pending_fast_refusal = (refused_selector, exc.message)
                     retry_same_key = True
                     continue
                 if (
