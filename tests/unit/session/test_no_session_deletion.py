@@ -5072,6 +5072,36 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "<path>.unlink",
         "Removes only <config>/vault/local_stop.json on local resume or disconnect",
     ),
+    # -- Radient Vault Transfer Inbox device metadata -------------------------
+    # ``vault_agent/transfer_runtime.py`` persists non-secret Transfer Inbox v1
+    # device bindings solely at the fixed config path
+    # ``<config>/vault/transfer_devices.json`` (never a session ID or transcript).
+    # The listener callback cleanup removes only an in-memory function object
+    # from ``_PUBLISH_LISTENERS``, never a filesystem entry.
+    (
+        "local_operator/vault_agent/transfer_runtime.py::"
+        "register_transfer_device_listener.unsubscribe",
+        "<path>.remove",
+        "In-memory list.remove(listener) on _PUBLISH_LISTENERS; never touches the filesystem",
+    ),
+    (
+        "local_operator/vault_agent/transfer_runtime.py::_write_transfer_devices_file",
+        "os.replace",
+        "Atomic swap of a per-writer O_EXCL .transfer_devices.json.<pid>.<hex>.tmp FILE "
+        "onto the fixed <config>/vault/transfer_devices.json path; never a session path",
+    ),
+    (
+        "local_operator/vault_agent/transfer_runtime.py::_write_transfer_devices_file",
+        "<path>.unlink",
+        "Clears only this call's own O_EXCL .transfer_devices.json.<pid>.<hex>.tmp FILE "
+        "on write failure; never a session path or directory",
+    ),
+    (
+        "local_operator/vault_agent/transfer_runtime.py::_wipe_transfer_devices_file_unlocked",
+        "<path>.unlink",
+        "Unlinks only the fixed <config>/vault/transfer_devices.json regular FILE under "
+        "_STATE_FILE_LOCK (computed from transfer_devices_path(root)); never a session path",
+    ),
     (
         "local_operator/hub_sync/skill_bundle.py::extract_archive",
         "shutil.rmtree",

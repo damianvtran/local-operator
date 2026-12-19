@@ -211,6 +211,9 @@ def bridge_runtime_for_session(
             # different row and needs explicit rebinding (store docstring).
             credential_id=owner.credential_id,
         )
+        from local_operator.vault_agent.transfer_runtime import load_transfer_device
+
+        transfer_device = load_transfer_device(config_dir, owner)
         return BridgeRuntime(
             client=client,
             config_dir=config_dir,
@@ -218,6 +221,7 @@ def bridge_runtime_for_session(
             owner=owner,
             session_id=session_id,
             session_agent_display=session_agent_display,
+            transfer_device=transfer_device,
         )
     except (StoreRefused, sqlite3.Error):
         return None

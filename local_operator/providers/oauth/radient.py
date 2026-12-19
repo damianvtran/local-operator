@@ -9,12 +9,14 @@ as they remain active.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import logging
 import os
 import time
 import urllib.parse
 from copy import deepcopy
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, SupportsIndex
 
 import httpx
@@ -340,14 +342,24 @@ class RadientOAuthFlow(OAuthCallbackFlow):
                 # never forward the code, token, labels or token-response fields.
                 deadline = result._deadline
                 remaining = min(_IDENTITY_TIMEOUT, pending[1].expires_at - time.time())
+                bind_session: Callable[[str], contextlib.AbstractContextManager[Any]] | None = (
+                    getattr(self._transfer.backchannel, "_bind_native_session", None)
+                )
+                session_cm: contextlib.AbstractContextManager[Any] = (
+                    bind_session(access_token)
+                    if callable(bind_session)
+                    else contextlib.nullcontext()
+                )
                 async with asyncio.timeout(remaining):
-                    result._transfer_commit = await self._transfer._finish(
-                        pending[1],
-                        hashlib.sha256(code.encode("utf-8")).digest(),
-                        verifier.encode("ascii"),
-                        account_id,
-                        lambda: self._native(attempt, redirect_uri) and time.monotonic() < deadline,
-                    )
+                    with session_cm:
+                        result._transfer_commit = await self._transfer._finish(
+                            pending[1],
+                            hashlib.sha256(code.encode("utf-8")).digest(),
+                            verifier.encode("ascii"),
+                            account_id,
+                            lambda: self._native(attempt, redirect_uri)
+                            and time.monotonic() < deadline,
+                        )
             except Exception:  # noqa: BLE001 - never retry or expose private failure details
                 logger.debug("Native transfer pairing unavailable")
             if self._signal is not None and self._signal.aborted:
@@ -556,13 +568,33 @@ async def login_radient(
     signal: AbortSignal | None = None,
     open_browser: Callable[[str], None] | None = None,
     manual_input_only: bool = False,
+    config_dir: Path | None = None,
+    transfer_signin: TransferSignIn | None = None,
 ) -> dict[str, Any]:
     """Interactive Radient login via browser OAuth 2.0 PKCE."""
+    if transfer_signin is None:
+        from local_operator.paths import config_dir as default_config_dir
+        from local_operator.vault_agent import transfer_wire
+        from local_operator.vault_agent.transfer_runtime import build_transfer_signin
+        from local_operator.vault_agent.transfer_signin import NATIVE_CLIENT
+
+        pin = transfer_wire.BRIDGE_PIN
+        api_base = canonical_hub_for_token_url(TOKEN_URL)
+        if (
+            pin is not None
+            and api_base is not None
+            and api_base == pin.api_base
+            and AUTHORIZE_URL == _NATIVE_AUTHORIZE_URL
+            and CLIENT_ID == NATIVE_CLIENT
+        ):
+            root = Path(config_dir) if config_dir is not None else default_config_dir()
+            transfer_signin = build_transfer_signin(root, http_client=http_client)
     flow = RadientOAuthFlow(
         callbacks,
         open_browser=open_browser,
         signal=signal,
         manual_input_only=manual_input_only,
         http_client=http_client,
+        transfer_signin=transfer_signin,
     )
     return await flow.run()
