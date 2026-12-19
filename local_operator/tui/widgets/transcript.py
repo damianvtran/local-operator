@@ -2225,7 +2225,7 @@ class NoticeBlock(TranscriptBlock):
         not against ``_text``."""
         return self._text
 
-    def restate(self, text: str, kind: NoticeKind) -> None:
+    def restate(self, text: str, kind: NoticeKind, *, accent: str | None = None) -> None:
         """Replace what this notice SAYS, after it was already finalized.
 
         The one notice that outlives its own truth is a PENDING one. A waiting
@@ -2248,6 +2248,8 @@ class NoticeBlock(TranscriptBlock):
         own reference to the block they are settling; nothing here looks one up.
         """
         self._text = text
+        if accent is not None:
+            self._accent = accent
         self.notice_kind = kind
         self._token = self._KIND_TOKENS.get(kind, "dim")
         self._glyph = NOTICE_GLYPHS.get(kind, "·")

@@ -722,6 +722,134 @@ async def _read_voice_profile_sample_upload(
         await form.close()
 
 
+async def _read_transcription_session_chunk_upload(
+    request: Request,
+) -> tuple[
+    tuple[dict[str, str], str, bytes, str] | None,
+    tuple[int, str, dict[str, Any]] | None,
+]:
+    """Read one chunked transcription session upload strictly in bounded RAM.
+
+    Enforces :data:`STT_MAX_UPLOAD_BYTES` via declared ``Content-Length``,
+    counted streaming, and :class:`_BoundedMemoryFile` (zero ``/tmp`` rollover).
+    Accepts either ``audio`` (Mobile Web) or ``file`` (Native Mobile) as the
+    multipart upload part name, validates MIME against :data:`STT_MIME_ALLOWLIST`,
+    and returns ``(fields, filename, payload, media_type)``.
+    """
+    from starlette.datastructures import UploadFile as StarletteUploadFile
+    from starlette.formparsers import MultiPartException, MultiPartParser
+
+    max_bytes = STT_MAX_UPLOAD_BYTES
+    limit = max_bytes + VOICE_PROFILE_MULTIPART_SLACK
+
+    def _too_large() -> tuple[int, str, dict[str, Any]]:
+        return 413, "payload_too_large", {"error": STT_TOO_LARGE_ERROR, "code": "payload_too_large"}
+
+    declared = (request.headers.get("content-length") or "").strip()
+    if declared.isascii() and declared.isdigit() and int(declared) > limit:
+        return None, _too_large()
+    if not request.headers.get("content-type", "").lower().startswith("multipart/form-data"):
+        return None, (
+            422,
+            "invalid_multipart",
+            {
+                "error": "Request Content-Type must be multipart/form-data.",
+                "code": "invalid_multipart",
+            },
+        )
+
+    async def counted():  # type: ignore[no-untyped-def]
+        size = 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > limit:
+                raise _VoiceProfileBodyTooLarge
+            yield chunk
+
+    class _InMemorySessionChunkParser(MultiPartParser):
+        spool_max_size = max_bytes + 1
+
+        def on_headers_finished(self) -> None:
+            super().on_headers_finished()
+            upload = self._current_part.file
+            if upload is not None:
+                old_file = upload.file
+                bounded = _BoundedMemoryFile(max_bytes)
+                upload.file = bounded  # type: ignore[assignment]
+                upload._max_mem_size = 0
+                if self._files_to_close_on_error and self._files_to_close_on_error[-1] is old_file:
+                    self._files_to_close_on_error[-1] = bounded  # type: ignore[assignment]
+                else:
+                    self._files_to_close_on_error.append(bounded)  # type: ignore[arg-type]
+                old_file.close()
+
+    parser = _InMemorySessionChunkParser(
+        request.headers,
+        counted(),
+        max_files=1,
+        max_fields=16,
+        max_part_size=65536,
+    )
+    try:
+        form = await parser.parse()
+    except _VoiceProfileBodyTooLarge:
+        for open_file in getattr(parser, "_files_to_close_on_error", ()):
+            with contextlib.suppress(Exception):
+                open_file.close()
+        return None, _too_large()
+    except MultiPartException as exc:
+        return None, (
+            422,
+            "invalid_multipart",
+            {
+                "error": str(exc) or "Malformed multipart upload.",
+                "code": "invalid_multipart",
+            },
+        )
+
+    try:
+        fields: dict[str, str] = {}
+        upload: StarletteUploadFile | None = None
+        for key, value in form.multi_items():
+            if isinstance(value, StarletteUploadFile):
+                if upload is None and key in ("audio", "file"):
+                    upload = value
+            else:
+                fields[key] = str(value)
+
+        if upload is None:
+            return None, (
+                422,
+                "audio_missing",
+                {"error": "audio file is required", "code": "audio_missing"},
+            )
+        payload = await upload.read(max_bytes + 1)
+        if len(payload) > max_bytes:
+            return None, _too_large()
+        if not payload:
+            return None, (
+                422,
+                "audio_empty",
+                {"error": "audio file is empty", "code": "audio_empty"},
+            )
+        media_type = str(upload.content_type or "").split(";", 1)[0].strip().lower()
+        if media_type not in STT_MIME_ALLOWLIST:
+            return None, (
+                422,
+                "unsupported_media_type",
+                {
+                    "error": f"Unsupported audio format: {media_type or 'unknown'}.",
+                    "code": "unsupported_media_type",
+                },
+            )
+        raw_name = os.path.basename((upload.filename or "").replace("\\", "/"))
+        default_name = f"chunk{_VOICE_PROFILE_DEFAULT_EXT_BY_MIME.get(media_type, '.webm')}"
+        filename = raw_name if raw_name and raw_name not in (".", "..") else default_name
+        return (fields, filename, payload, media_type), None
+    finally:
+        await form.close()
+
+
 #: The client classes the transcribe log line may name. The web client and the
 #: phone app declare themselves with a multipart ``client`` field; anything else
 #: (an older client, a probe, a hand-rolled curl) is classified coarsely from
@@ -995,6 +1123,10 @@ class SessionEntry:
         return project_live_inline_ui(projection, self._live_inline_ui)
 
     def remember_inline_ui(self, messages: dict[str, LiveInlineUiEnvelope | None]) -> bool:
+        from local_operator.mobile.projection import base_inline_ui_envelope
+
+        # No provider superset enters the durable cache or any later fan-out.
+        messages = base_inline_ui_envelope({"version": 1, "messages": messages}).get("messages", {})
         overlay = self._live_inline_ui
         changed = False
         for row_id, envelope in messages.items():
@@ -5757,6 +5889,7 @@ def _range_window(header: str, size: int) -> tuple[int, int] | Literal["unsatisf
 
 
 def _inline_ui_frame(frame: dict[str, Any], entry: SessionEntry) -> dict[str, Any]:
+    from local_operator.mobile.projection import base_inline_ui_envelope
     from local_operator.session.runtime.inline_ui_egress import _MAX_SIDECAR_BYTES
 
     messages = entry.live_inline_ui()
@@ -5764,7 +5897,7 @@ def _inline_ui_frame(frame: dict[str, Any], entry: SessionEntry) -> dict[str, An
         return frame
     # As with the durable page, bound the optional data without clipping its
     # exact text or widget offsets. Prefer the visible tail when both won't fit.
-    visible: dict[str, LiveInlineUiEnvelope] = {}
+    visible: dict[str, dict[str, Any]] = {}
     envelope = {"version": 1, "messages": visible}
     used = len(json.dumps(envelope, separators=(",", ":")))
     for row in reversed(frame["transcript"]):
@@ -5775,10 +5908,14 @@ def _inline_ui_frame(frame: dict[str, Any], entry: SessionEntry) -> dict[str, An
         # join an overlay to a different revision of the same prose row.
         if row["text"].strip() != messages[row_id]["text"].strip():
             continue
-        size = len(json.dumps({row_id: messages[row_id]}, separators=(",", ":"))) - 2
+        filtered = base_inline_ui_envelope({"version": 1, "messages": {row_id: messages[row_id]}})
+        row_envelope = filtered.get("messages", {}).get(row_id)
+        if not isinstance(row_envelope, dict):
+            continue
+        size = len(json.dumps({row_id: row_envelope}, separators=(",", ":"))) - 2
         size += bool(visible)  # comma between entries
         if used + size <= _MAX_SIDECAR_BYTES:
-            visible[row_id] = messages[row_id]
+            visible[row_id] = row_envelope
             used += size
     return {**frame, "inline_ui": envelope} if visible else frame
 
@@ -9102,6 +9239,15 @@ def build_app(daemon: MobileDaemon):
                 # clients can inspect Voice Lock profiles and upload phone
                 # microphone calibration samples without probing older relays.
                 "voice_profiles": 1,
+                # Relay capability advertising ``/api/transcribe/sessions*`` for
+                # chunked long-form dictation backed by Radient transcription
+                # sessions. Absent on older relays so clients keep single-shot
+                # ``/api/transcribe`` cleanly without probing a 404.
+                "stt_sessions": {
+                    "available": True,
+                    "max_chunk_bytes": STT_MAX_UPLOAD_BYTES,
+                    "chunk_rotation_s": 30,
+                },
                 # A RELAY capability, like ``i18n``: it says this build actually
                 # serves ``GET /api/tags`` and ``PUT /api/sessions/{id}/tags``,
                 # so a client may render assignment controls only when the
@@ -14157,6 +14303,7 @@ def build_app(daemon: MobileDaemon):
         from local_operator.clients._http import APIError
         from local_operator.clients.stt import SttBackendUnavailable
         from local_operator.mobile.stt import (
+            FallbackSttAPIError,
             describe_stt_failure,
             path_provider_label,
             stt_availability,
@@ -14200,11 +14347,12 @@ def build_app(daemon: MobileDaemon):
         # provider label and the dispatch both use is the SAME read (the module
         # caches anyway; passing it makes the route's view internally coherent).
         answer = await stt_availability()
-        provider = path_provider_label(
+        dispatch_path: str | None = (
             "provider_stt_radient"
             if effective_voice_lock.mode == "voiceprint"
-            else answer.get("path")
+            else (str(answer.get("path")) if answer.get("path") else None)
         )
+        provider = path_provider_label(dispatch_path)
         transcribe_kwargs: dict[str, Any] = {
             "language": _optional_field("language"),
             "prompt": _optional_field("prompt"),
@@ -14244,21 +14392,32 @@ def build_app(daemon: MobileDaemon):
                 upstream=type(exc).__name__,
             )
         except APIError as exc:
-            status, body = (
-                describe_stt_failure(exc, provider=provider, voiceprint=True)
-                if effective_voice_lock.mode == "voiceprint"
-                else describe_stt_failure(exc, provider=provider)
+            if isinstance(exc, FallbackSttAPIError):
+                dispatch_path = exc.fallback_path
+                provider = path_provider_label(dispatch_path)
+                use_voiceprint = False
+                source_exc = exc.original
+            else:
+                use_voiceprint = effective_voice_lock.mode == "voiceprint"
+                source_exc = exc
+            status, body = describe_stt_failure(
+                source_exc,
+                provider=provider,
+                voiceprint=use_voiceprint,
+                path=dispatch_path,
             )
             # A transport failure (no status) never reached the upstream: its own
             # sentence is the diagnostic and carries no body. A statused refusal
             # is named by the NUMBER only — its body can carry an account name.
-            transport = exc.status_code is None
+            transport = source_exc.status_code is None
             return refusal(
                 status,
                 str(body.get("code") or "stt_upstream"),
                 body,
-                upstream=str(exc.status_code) if not transport else type(exc).__name__,
-                detail=str(exc) if transport else "",
+                upstream=(
+                    str(source_exc.status_code) if not transport else type(source_exc).__name__
+                ),
+                detail=str(source_exc) if transport else "",
             )
         except ValueError as exc:
             # A pre-admission refusal from the client's own validators (prompt
@@ -14310,6 +14469,522 @@ def build_app(daemon: MobileDaemon):
         if speaker_isolation is not None:
             response_body["speaker_isolation"] = speaker_isolation.to_dict()
         return JSONResponse(response_body)
+
+    def _session_proxy_error(
+        request: Request,
+        *,
+        action: str,
+        status: int,
+        code: str,
+        message: str,
+        upstream: str = "-",
+        extra_log: str = "",
+    ) -> Response:
+        safe_code = _stt_log_text(code, limit=80) or "transcription_session_upstream"
+        note_reason(request.scope, safe_code)
+        logger.warning(
+            "mobile transcription session %s refused: status=%s code=%s upstream=%s%s",
+            action,
+            status,
+            safe_code,
+            upstream,
+            f" {extra_log}" if extra_log else "",
+        )
+        return JSONResponse(
+            {"error": message, "code": safe_code},
+            status_code=status,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    def _validated_chat_session_ref(raw: Any) -> str | None:
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        from local_operator.session.attention import _SESSION_ID_RE
+
+        candidate = raw.strip()
+        return candidate if _SESSION_ID_RE.fullmatch(candidate) else None
+
+    async def api_transcribe_session_create(request: Request) -> Response:
+        """Start a long-form chunked transcription session via Radient."""
+        denied = gate(request)
+        if denied is not None:
+            return denied
+
+        max_create_body = 16 * 1024
+        declared = (request.headers.get("content-length") or "").strip()
+        if declared.isascii() and declared.isdigit() and int(declared) > max_create_body:
+            return _session_proxy_error(
+                request,
+                action="create",
+                status=413,
+                code="payload_too_large",
+                message="Request body exceeds the 16 KiB limit.",
+            )
+        raw_chunks = bytearray()
+        async for chunk in request.stream():
+            raw_chunks += chunk
+            if len(raw_chunks) > max_create_body:
+                return _session_proxy_error(
+                    request,
+                    action="create",
+                    status=413,
+                    code="payload_too_large",
+                    message="Request body exceeds the 16 KiB limit.",
+                )
+        raw_body = bytes(raw_chunks)
+        if not raw_body.strip():
+            payload: dict[str, Any] = {}
+        else:
+            try:
+                parsed = json.loads(raw_body)
+            except ValueError:
+                return _session_proxy_error(
+                    request,
+                    action="create",
+                    status=400,
+                    code="invalid_json",
+                    message="Request body must be valid JSON.",
+                )
+            if not isinstance(parsed, dict):
+                return _session_proxy_error(
+                    request,
+                    action="create",
+                    status=400,
+                    code="invalid_request",
+                    message="Request body must be a JSON object.",
+                )
+            payload = parsed
+
+        from local_operator.clients._http import APIError
+        from local_operator.paths import config_dir
+        from local_operator.stt import sessions as stt_sessions
+        from local_operator.stt.cleanup import InvalidCleanupMode, configured_cleanup
+
+        cfg_dir = config_dir()
+        try:
+            client = await stt_sessions.resolve_radient_session_client(cfg_dir)
+        except stt_sessions.TranscriptionSessionUnavailableError as exc:
+            return _session_proxy_error(
+                request,
+                action="create",
+                status=exc.status_code,
+                code=exc.code,
+                message=exc.message,
+            )
+
+        requested_cleanup = payload.get("cleanup")
+        remove_disfluencies = payload.get("remove_disfluencies")
+        include_audio_events = payload.get("include_audio_events")
+        effective_cleanup: str | None = (
+            requested_cleanup.strip()
+            if isinstance(requested_cleanup, str) and requested_cleanup.strip()
+            else None
+        )
+        if (
+            effective_cleanup is None
+            and remove_disfluencies is None
+            and include_audio_events is None
+        ):
+            effective_cleanup = await asyncio.to_thread(configured_cleanup, cfg_dir)
+
+        header_idem = (request.headers.get("idempotency-key") or "").strip() or None
+        body_idem = payload.get("idempotency_key")
+        idempotency_key = (
+            body_idem.strip() if isinstance(body_idem, str) and body_idem.strip() else header_idem
+        )
+        chat_session_id = _validated_chat_session_ref(
+            payload.get("session_id") or payload.get("chat_session_id")
+        )
+
+        try:
+            raw_provider = payload.get("provider")
+            raw_model = payload.get("model")
+            raw_language = payload.get("language")
+            raw_vad_mode = payload.get("vad_mode")
+            result = await stt_sessions.create_session(
+                client,
+                provider=raw_provider if isinstance(raw_provider, str) else None,
+                model=raw_model if isinstance(raw_model, str) else None,
+                language=raw_language if isinstance(raw_language, str) else None,
+                vad_mode=raw_vad_mode if isinstance(raw_vad_mode, str) else None,
+                cleanup=effective_cleanup,
+                remove_disfluencies=remove_disfluencies,
+                include_audio_events=include_audio_events,
+                idempotency_key=idempotency_key,
+                session_id=chat_session_id,
+            )
+        except (InvalidCleanupMode, ValueError) as exc:
+            return _session_proxy_error(
+                request,
+                action="create",
+                status=400,
+                code="invalid_request",
+                message=str(exc),
+                upstream=type(exc).__name__,
+            )
+        except APIError as exc:
+            status, code, message = stt_sessions.map_session_api_error(exc)
+            return _session_proxy_error(
+                request,
+                action="create",
+                status=status,
+                code=code,
+                message=message,
+                upstream=(
+                    str(exc.status_code) if exc.status_code is not None else type(exc).__name__
+                ),
+            )
+        except Exception:  # noqa: BLE001 — unforeseen faults stay structured 500s
+            logger.exception("mobile transcription session create failed unexpectedly")
+            return _session_proxy_error(
+                request,
+                action="create",
+                status=500,
+                code="transcription_session_internal",
+                message="Failed to start transcription session.",
+            )
+
+        status_code = 200 if result.get("idempotent") is True else 201
+        return JSONResponse(result, status_code=status_code, headers={"Cache-Control": "no-store"})
+
+    async def api_transcribe_session_chunk(request: Request) -> Response:
+        """Append one complete container audio chunk to a Radient transcription session."""
+        denied = gate(request)
+        if denied is not None:
+            return denied
+
+        from local_operator.clients._http import APIError
+        from local_operator.paths import config_dir
+        from local_operator.stt import sessions as stt_sessions
+
+        raw_session_id = str(request.path_params.get("session_id") or "")
+        try:
+            valid_id = stt_sessions.validate_transcription_session_id(raw_session_id)
+        except ValueError as exc:
+            return _session_proxy_error(
+                request,
+                action="chunk",
+                status=400,
+                code="invalid_session_id",
+                message=str(exc),
+            )
+
+        upload_result, upload_refusal = await _read_transcription_session_chunk_upload(request)
+        if upload_refusal is not None or upload_result is None:
+            status, code, body = upload_refusal or (
+                422,
+                "audio_missing",
+                {"error": "audio file is required", "code": "audio_missing"},
+            )
+            return _session_proxy_error(
+                request,
+                action="chunk",
+                status=status,
+                code=code,
+                message=str(body.get("error") or "Invalid chunk upload."),
+            )
+
+        fields, filename, audio_bytes, media_type = upload_result
+        raw_chunk_index = fields.get("chunk_index", "").strip()
+        if not raw_chunk_index.isascii() or not raw_chunk_index.isdigit():
+            return _session_proxy_error(
+                request,
+                action="chunk",
+                status=422,
+                code="invalid_request",
+                message="chunk_index must be a non-negative integer.",
+            )
+        chunk_index = int(raw_chunk_index)
+
+        idempotency_key = (
+            fields.get("idempotency_key", "").strip()
+            or (request.headers.get("idempotency-key") or "").strip()
+        )
+        if not idempotency_key:
+            return _session_proxy_error(
+                request,
+                action="chunk",
+                status=422,
+                code="invalid_request",
+                message="idempotency_key is required.",
+            )
+
+        chat_session_id = _validated_chat_session_ref(
+            fields.get("chat_session_id") or fields.get("session_id")
+        )
+
+        cfg_dir = config_dir()
+        try:
+            client = await stt_sessions.resolve_radient_session_client(cfg_dir)
+        except stt_sessions.TranscriptionSessionUnavailableError as exc:
+            return _session_proxy_error(
+                request,
+                action="chunk",
+                status=exc.status_code,
+                code=exc.code,
+                message=exc.message,
+            )
+
+        transport = getattr(request.state, "radient_stt", None)
+        try:
+            result = await stt_sessions.append_chunk(
+                client,
+                valid_id,
+                file_path=filename,
+                audio_bytes=audio_bytes,
+                chunk_index=chunk_index,
+                idempotency_key=idempotency_key,
+                content_type=media_type,
+                session_id=chat_session_id,
+                post=transport.post if transport is not None else None,
+            )
+        except ValueError as exc:
+            return _session_proxy_error(
+                request,
+                action="chunk",
+                status=400,
+                code="invalid_request",
+                message=str(exc),
+                upstream=type(exc).__name__,
+            )
+        except APIError as exc:
+            status, code, message = stt_sessions.map_session_api_error(exc)
+            return _session_proxy_error(
+                request,
+                action="chunk",
+                status=status,
+                code=code,
+                message=message,
+                upstream=(
+                    str(exc.status_code) if exc.status_code is not None else type(exc).__name__
+                ),
+                extra_log=f"chunk_index={chunk_index} bytes={len(audio_bytes)} media={media_type}",
+            )
+        except Exception:  # noqa: BLE001 — unforeseen faults stay structured 500s
+            logger.exception("mobile transcription session chunk failed unexpectedly")
+            return _session_proxy_error(
+                request,
+                action="chunk",
+                status=500,
+                code="transcription_session_internal",
+                message="Failed to upload transcription chunk.",
+            )
+
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    async def api_transcribe_session_complete(request: Request) -> Response:
+        """Finalize a chunked transcription session and flush buffered trailing speech."""
+        denied = gate(request)
+        if denied is not None:
+            return denied
+
+        from local_operator.clients._http import APIError
+        from local_operator.paths import config_dir
+        from local_operator.stt import sessions as stt_sessions
+
+        raw_session_id = str(request.path_params.get("session_id") or "")
+        try:
+            valid_id = stt_sessions.validate_transcription_session_id(raw_session_id)
+        except ValueError as exc:
+            return _session_proxy_error(
+                request,
+                action="complete",
+                status=400,
+                code="invalid_session_id",
+                message=str(exc),
+            )
+
+        chat_session_id = _validated_chat_session_ref(
+            request.query_params.get("chat_session_id") or request.query_params.get("session_id")
+        )
+        cfg_dir = config_dir()
+        try:
+            client = await stt_sessions.resolve_radient_session_client(cfg_dir)
+        except stt_sessions.TranscriptionSessionUnavailableError as exc:
+            return _session_proxy_error(
+                request,
+                action="complete",
+                status=exc.status_code,
+                code=exc.code,
+                message=exc.message,
+            )
+
+        try:
+            result = await stt_sessions.complete_session(
+                client,
+                valid_id,
+                session_id=chat_session_id,
+            )
+        except ValueError as exc:
+            return _session_proxy_error(
+                request,
+                action="complete",
+                status=400,
+                code="invalid_request",
+                message=str(exc),
+                upstream=type(exc).__name__,
+            )
+        except APIError as exc:
+            status, code, message = stt_sessions.map_session_api_error(exc)
+            return _session_proxy_error(
+                request,
+                action="complete",
+                status=status,
+                code=code,
+                message=message,
+                upstream=(
+                    str(exc.status_code) if exc.status_code is not None else type(exc).__name__
+                ),
+            )
+        except Exception:  # noqa: BLE001 — unforeseen faults stay structured 500s
+            logger.exception("mobile transcription session complete failed unexpectedly")
+            return _session_proxy_error(
+                request,
+                action="complete",
+                status=500,
+                code="transcription_session_internal",
+                message="Failed to complete transcription session.",
+            )
+
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    async def api_transcribe_session_get(request: Request) -> Response:
+        """Retrieve the current state and accumulated metadata of a transcription session."""
+        denied = gate(request)
+        if denied is not None:
+            return denied
+
+        from local_operator.clients._http import APIError
+        from local_operator.paths import config_dir
+        from local_operator.stt import sessions as stt_sessions
+
+        raw_session_id = str(request.path_params.get("session_id") or "")
+        try:
+            valid_id = stt_sessions.validate_transcription_session_id(raw_session_id)
+        except ValueError as exc:
+            return _session_proxy_error(
+                request,
+                action="get",
+                status=400,
+                code="invalid_session_id",
+                message=str(exc),
+            )
+
+        cfg_dir = config_dir()
+        try:
+            client = await stt_sessions.resolve_radient_session_client(cfg_dir)
+        except stt_sessions.TranscriptionSessionUnavailableError as exc:
+            return _session_proxy_error(
+                request,
+                action="get",
+                status=exc.status_code,
+                code=exc.code,
+                message=exc.message,
+            )
+
+        try:
+            result = await stt_sessions.get_session(client, valid_id)
+        except ValueError as exc:
+            return _session_proxy_error(
+                request,
+                action="get",
+                status=400,
+                code="invalid_request",
+                message=str(exc),
+                upstream=type(exc).__name__,
+            )
+        except APIError as exc:
+            status, code, message = stt_sessions.map_session_api_error(exc)
+            return _session_proxy_error(
+                request,
+                action="get",
+                status=status,
+                code=code,
+                message=message,
+                upstream=(
+                    str(exc.status_code) if exc.status_code is not None else type(exc).__name__
+                ),
+            )
+        except Exception:  # noqa: BLE001 — unforeseen faults stay structured 500s
+            logger.exception("mobile transcription session get failed unexpectedly")
+            return _session_proxy_error(
+                request,
+                action="get",
+                status=500,
+                code="transcription_session_internal",
+                message="Failed to get transcription session.",
+            )
+
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    async def api_transcribe_session_cancel(request: Request) -> Response:
+        """Cancel a chunked transcription session and release upstream buffers."""
+        denied = gate(request)
+        if denied is not None:
+            return denied
+
+        from local_operator.clients._http import APIError
+        from local_operator.paths import config_dir
+        from local_operator.stt import sessions as stt_sessions
+
+        raw_session_id = str(request.path_params.get("session_id") or "")
+        try:
+            valid_id = stt_sessions.validate_transcription_session_id(raw_session_id)
+        except ValueError as exc:
+            return _session_proxy_error(
+                request,
+                action="cancel",
+                status=400,
+                code="invalid_session_id",
+                message=str(exc),
+            )
+
+        cfg_dir = config_dir()
+        try:
+            client = await stt_sessions.resolve_radient_session_client(cfg_dir)
+        except stt_sessions.TranscriptionSessionUnavailableError as exc:
+            return _session_proxy_error(
+                request,
+                action="cancel",
+                status=exc.status_code,
+                code=exc.code,
+                message=exc.message,
+            )
+
+        try:
+            result = await stt_sessions.cancel_session(client, valid_id)
+        except ValueError as exc:
+            return _session_proxy_error(
+                request,
+                action="cancel",
+                status=400,
+                code="invalid_request",
+                message=str(exc),
+                upstream=type(exc).__name__,
+            )
+        except APIError as exc:
+            status, code, message = stt_sessions.map_session_api_error(exc)
+            return _session_proxy_error(
+                request,
+                action="cancel",
+                status=status,
+                code=code,
+                message=message,
+                upstream=(
+                    str(exc.status_code) if exc.status_code is not None else type(exc).__name__
+                ),
+            )
+        except Exception:  # noqa: BLE001 — unforeseen faults stay structured 500s
+            logger.exception("mobile transcription session cancel failed unexpectedly")
+            return _session_proxy_error(
+                request,
+                action="cancel",
+                status=500,
+                code="transcription_session_internal",
+                message="Failed to cancel transcription session.",
+            )
+
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     async def api_voice_profiles_list(request: Request) -> Response:
         """List enrolled Radient Voice Lock profiles alongside live ``stt.voice_lock.*`` state.
@@ -15605,6 +16280,23 @@ def build_app(daemon: MobileDaemon):
         Route("/api/settings/account-routing", api_account_routing, methods=["GET", "PATCH"]),
         Route("/api/settings/phone-away-after", api_phone_away_after, methods=["GET", "PATCH"]),
         Route("/api/transcribe", api_transcribe, methods=["POST"]),
+        Route("/api/transcribe/sessions", api_transcribe_session_create, methods=["POST"]),
+        Route(
+            "/api/transcribe/sessions/{session_id}/chunks",
+            api_transcribe_session_chunk,
+            methods=["POST"],
+        ),
+        Route(
+            "/api/transcribe/sessions/{session_id}/complete",
+            api_transcribe_session_complete,
+            methods=["POST"],
+        ),
+        Route("/api/transcribe/sessions/{session_id}", api_transcribe_session_get, methods=["GET"]),
+        Route(
+            "/api/transcribe/sessions/{session_id}",
+            api_transcribe_session_cancel,
+            methods=["DELETE"],
+        ),
         Route("/api/voice-profiles", api_voice_profiles_list),
         Route(
             "/api/voice-profiles/{profile_id}/samples",

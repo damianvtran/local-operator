@@ -424,6 +424,9 @@ def _consumer_defaults() -> dict[str, object]:
         "retry.usageAwareAccountPick": retry.usage_aware_account_pick,
         "retry.accountSelectionPolicy": retry.account_selection_policy,
         "retry.fallbackChains": dict(retry.fallback_chains),
+        "retry.recoveryProbeEnabled": retry.recovery_probe_enabled,
+        "retry.recoveryProbeInitialDelayMs": retry.recovery_probe_initial_delay_ms,
+        "retry.recoveryProbeIntervalMs": retry.recovery_probe_interval_ms,
         "retry.pinnedFallback": DEFAULT_PINNED_FALLBACK,
         # Empty means "auto-resolve" (bash on PATH, else /bin/sh) rather than
         # an interpreter, so the consumer's constant is the empty string too.

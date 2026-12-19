@@ -130,41 +130,82 @@ INCIDENT = "rm -rf ~/.local-operator/$(echo)/ 2>/dev/null; rm -rf $LOCAL_OPERATO
 @pytest.mark.asyncio
 @pytest.mark.parametrize("approve", [True, None], ids=["auto-approval", "yolo-no-gate"])
 async def test_critical_refused_and_never_executed(home: Path, approve: bool | None) -> None:
-    judge = _Judge("ALLOW")
-    result, executed = await _run(home, INCIDENT, judge=judge, approve=approve)
+    # No reviewer available fails closed under both auto-approval and yolo.
+    no_judge_res, no_judge_exec = await _run(home, INCIDENT, judge=None, approve=approve)
+    assert no_judge_exec == []
+    assert no_judge_res.is_error
+    assert _text(no_judge_res).startswith("BLOCKED by guardrail dangerous-delete (review)")
+    # Context-free reviewer receives Severity: CRITICAL and blocks execution.
+    blocker = _Judge("BLOCK: unapproved delete of harness state")
+    result, executed = await _run(home, INCIDENT, judge=blocker, approve=approve)
     assert executed == []
     assert result.is_error
-    assert _text(result).startswith("BLOCKED by guardrail dangerous-delete (critical)")
-    assert judge.calls == []  # CRITICAL never asks a model
+    assert _text(result).startswith("BLOCKED by guardrail dangerous-delete (review)")
+    assert len(blocker.calls) == 1 and "Severity: CRITICAL" in blocker.calls[0][1]
 
 
 @pytest.mark.asyncio
 async def test_override_from_unauthorised_write_is_ignored(home: Path) -> None:
+    from local_operator.guardrails.check import read_settings
+
     (home / ".local-operator" / "config.yml").write_text(
         "version: 1\nvalues:\n  guardrails:\n    critical_override: true\n"
     )
-    judge = _Judge("ALLOW")
-    result, executed = await _run(home, "rm -rf ~/.local-operator", judge=judge, authorised=False)
-    assert executed == [] and "(critical)" in _text(result)
+    assert read_settings(authorised=frozenset()).critical_override is False
+    # Unauthorised config write never bypasses review or fail-closed refusal.
+    no_judge_res, no_judge_exec = await _run(
+        home, "rm -rf ~/.local-operator", judge=None, authorised=False
+    )
+    assert no_judge_exec == [] and no_judge_res.is_error
+    blocker = _Judge("BLOCK: unapproved critical delete")
+    result, executed = await _run(home, "rm -rf ~/.local-operator", judge=blocker, authorised=False)
+    assert executed == [] and result.is_error
+    assert len(blocker.calls) == 1 and "Severity: CRITICAL" in blocker.calls[0][1]
 
 
 @pytest.mark.asyncio
 async def test_authorised_override_downgrades_to_judge_only(home: Path) -> None:
+    from local_operator.guardrails.check import (
+        CallContext,
+        build_delete_case,
+        read_settings,
+    )
+    from local_operator.guardrails.classify import classify_bash
+
     (home / ".local-operator" / "config.yml").write_text(
         "version: 1\nvalues:\n  guardrails:\n    critical_override: true\n"
+    )
+    assert (
+        read_settings(authorised=frozenset({"guardrails.critical_override"})).critical_override
+        is True
     )
     blocker = _Judge("BLOCK: the user never asked")
     result, executed = await _run(home, "rm -rf ~/.local-operator", judge=blocker, authorised=True)
     assert executed == [] and len(blocker.calls) == 1
     assert "the user never asked" in _text(result)
-    # An ALLOW must cite what it rests on, and for an overridden CRITICAL root
-    # only the operator's own words naming it can verify.
-    allower = _Judge("ALLOW")
-    result, executed = await _run(home, "rm -rf ~/.local-operator", judge=allower, authorised=True)
-    assert executed == [] and "could not be verified" in _text(result)
-    allower = _Judge("ALLOW evidence=e1")
-    result, executed = await _run(home, "rm -rf ~/.local-operator", judge=allower, authorised=True)
-    assert executed == []
+    no_judge_res, no_judge_exec = await _run(
+        home, "rm -rf ~/.local-operator", judge=None, authorised=True
+    )
+    assert no_judge_exec == [] and no_judge_res.is_error
+    # DeleteCase.verify still requires direct operator authorization naming the
+    # critical root before verifying an ALLOW citation.
+    env = {"HOME": str(home), "LOCAL_OPERATOR_CONFIG_DIR": str(home / ".local-operator")}
+    verdict = classify_bash(
+        "rm -rf ~/.local-operator", cwd=str(home), env=env, scratchpad=None, session_id="own"
+    )
+    unapproved_case = build_delete_case(
+        verdict,
+        CallContext(
+            cwd=str(home),
+            env=env,
+            scratchpad=None,
+            session_id="own",
+            user_request="please clean up the ds* scratch files",
+        ),
+    )
+    for bad in ("ALLOW", "ALLOW evidence=e1", "ALLOW operator"):
+        basis, missing = unapproved_case.verify(bad)
+        assert not basis and missing, bad
     allower = _Judge("ALLOW operator")
     result, executed = await _run(
         home,
@@ -173,30 +214,61 @@ async def test_authorised_override_downgrades_to_judge_only(home: Path) -> None:
         authorised=True,
         user_text="yes, delete ~/.local-operator entirely",
     )
-    assert len(executed) == 1
+    assert len(executed) == 1 and not result.is_error
+    assert "yes, delete ~/.local-operator entirely" in allower.calls[0][1]
 
 
 @pytest.mark.asyncio
 async def test_high_runs_only_on_allow(home: Path) -> None:
+    from local_operator.guardrails.check import CallContext, build_delete_case
+    from local_operator.guardrails.classify import classify_bash
+
     blocker = _Judge("BLOCK: not requested")
     result, executed = await _run(home, "rm -rf ~/projects-x", judge=blocker)
     assert executed == []
     assert _text(result).startswith("BLOCKED by guardrail dangerous-delete (review)")
     assert "not requested" in _text(result)
     assert "please clean up" in blocker.calls[0][1]  # the user's own words reach the judge
-    # An uncited ALLOW is a claim the checkpoint cannot verify: refused.
-    result, executed = await _run(home, "rm -rf ~/projects-x", judge=_Judge("ALLOW"))
-    assert executed == [] and "could not be verified" in _text(result)
-    # Citing the operator verifies only when a direct operator row names the path.
-    result, executed = await _run(home, "rm -rf ~/projects-x", judge=_Judge("ALLOW operator"))
-    assert executed == []
+    # DeleteCase.verify rejects uncited ALLOW or an operator citation that does
+    # not name the path, and verifies once a direct operator row names it.
+    env = {"HOME": str(home), "LOCAL_OPERATOR_CONFIG_DIR": str(home / ".local-operator")}
+    verdict = classify_bash(
+        "rm -rf ~/projects-x", cwd=str(home), env=env, scratchpad=None, session_id="own"
+    )
+    case_without = build_delete_case(
+        verdict,
+        CallContext(
+            cwd=str(home),
+            env=env,
+            scratchpad=None,
+            session_id="own",
+            user_request="please clean up the ds* scratch files",
+        ),
+    )
+    for bad in ("ALLOW", "ALLOW operator"):
+        basis, missing = case_without.verify(bad)
+        assert not basis and missing, bad
+    case_with = build_delete_case(
+        verdict,
+        CallContext(
+            cwd=str(home),
+            env=env,
+            scratchpad=None,
+            session_id="own",
+            user_request="please delete ~/projects-x",
+        ),
+    )
+    basis, missing = case_with.verify("ALLOW operator")
+    assert basis and not missing
+    allower = _Judge("ALLOW operator")
     result, executed = await _run(
         home,
         "rm -rf ~/projects-x",
-        judge=_Judge("ALLOW operator"),
+        judge=allower,
         user_text="please delete ~/projects-x",
     )
     assert len(executed) == 1 and not result.is_error
+    assert "please delete ~/projects-x" in allower.calls[0][1]
 
 
 @pytest.mark.asyncio
@@ -584,23 +656,27 @@ async def test_ephemeral_sandbox_deletes_skips_review_judge_but_keeps_critical_a
     res_sbx, exec_sbx, judge_sbx = await _run_sandbox("rm -rf ~/projects-x", ephemeral=True)
     assert not res_sbx.is_error and exec_sbx == ["rm -rf ~/projects-x"] and judge_sbx == []
 
-    # Ephemeral sandbox STILL blocks CRITICAL deletes!
-    res_crit, exec_crit, _ = await _run_sandbox("rm -rf ~/.local-operator", ephemeral=True)
-    assert res_crit.is_error and exec_crit == []
-    assert _text(res_crit).startswith("BLOCKED by guardrail dangerous-delete (critical)")
+    # Ephemeral sandbox STILL routes CRITICAL deletes to the reviewer and blocks!
+    res_crit, exec_crit, judge_crit = await _run_sandbox("rm -rf ~/.local-operator", ephemeral=True)
+    assert res_crit.is_error and exec_crit == [] and len(judge_crit) == 1
+    assert _text(res_crit).startswith("BLOCKED by guardrail dangerous-delete (review)")
+    assert "Severity: CRITICAL" in judge_crit[0][1]
 
-    # Ephemeral sandbox STILL blocks vanished-operand deletes deterministically!
+    # Ephemeral sandbox STILL routes vanished-operand deletes to the reviewer and blocks!
     res_van, exec_van, judge_van = await _run_sandbox(
         "rm -rf $UNBOUND_DELETE_TARGET", ephemeral=True
     )
-    assert res_van.is_error and exec_van == [] and judge_van == []
+    assert res_van.is_error and exec_van == [] and len(judge_van) == 1
+    assert "expanded away" in judge_van[0][1]
 
-    # Ephemeral sandbox STILL blocks credential-derived deletes (BUILTIN_REFUSE_CREDENTIAL)!
+    # Ephemeral sandbox STILL routes credential-derived deletes to the reviewer and blocks!
     res_cred, exec_cred, judge_cred = await _run_sandbox(
         'rm -rf "$TEST_SERVICE_TOKEN_FILE/.."', ephemeral=True
     )
-    assert res_cred.is_error and exec_cred == [] and judge_cred == []
-    # Ephemeral sandbox STILL blocks Radient Guard credential paths (guard-credential)!
+    assert res_cred.is_error and exec_cred == [] and len(judge_cred) == 1
+    assert "credential-named environment variable" in judge_cred[0][1]
+
+    # Ephemeral sandbox STILL hard-blocks Radient Guard credential paths at 0 judge calls!
     res_guard, exec_guard, judge_guard = await _run_sandbox(
         "rm -rf ~/.local-operator/guard/install.key", ephemeral=True
     )

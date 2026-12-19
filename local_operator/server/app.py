@@ -1087,6 +1087,13 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             except Exception:  # noqa: BLE001 — teardown of receipt handle never raises
                 logger.debug("desktop receipts close failed at shutdown", exc_info=True)
             app.state.desktop_receipts = None
+        computer_host_client = getattr(app.state, "computer_host_client", None)
+        if computer_host_client is not None:
+            try:
+                await computer_host_client.aclose()
+            except Exception:  # noqa: BLE001 — teardown never raises
+                logger.debug("computer host client close failed at shutdown", exc_info=True)
+            app.state.computer_host_client = None
         # Close the hub pool even when the teardown above raised: a socket left
         # open past the loop's exit can never be closed. Never raises.
         try:
@@ -1343,6 +1350,7 @@ _LEGACY_GATED_PREFIXES = (
     "/v1/schedules",
     "/v1/sse/jobs",
     "/v1/sse/messages",
+    "/v1/stt/sessions",
     "/v1/stt/voice-profiles",
     "/v1/teams",
 )

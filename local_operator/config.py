@@ -973,6 +973,9 @@ DEFAULT_CONFIG = Config(
                 "usageReservePercent": 10,
                 "accountSelectionPolicy": DEFAULT_ACCOUNT_SELECTION_POLICY,
                 "fallbackChains": {},
+                "recoveryProbeEnabled": True,
+                "recoveryProbeInitialDelayMs": 900_000,
+                "recoveryProbeIntervalMs": 1_800_000,
             },
             # Search is useful on first run without a credential: DuckDuckGo
             # and Tavily keyless are both bounded fallbacks, so the default

@@ -1,0 +1,1077 @@
+{
+  "provenance": {
+    "kind": "synthetic",
+    "relay_ref": "local-operator 2815331c2",
+    "modelled_on": "the ask-revamp design spec (sections 1-3, 5, 6) and the operator rulings of 2026-12-17 (no auto-open, banner and count; urgent then nearest deadline then oldest; timed-out asks do not count; late answers marked late; haptic on, never a sound); ask rows follow `PendingAsk` in src/contracts/types.gen.ts, and `answered_by.surface` labels follow local_operator/asks/surfaces.py at that ref (desktop, terminal, tui, remote)",
+    "why": "behaviour rules have no wire to capture: they are decisions over rows, so the cases are built by hand. Two shared implementations (this app and the relay web page) run the SAME file, which is what keeps the two surfaces from drifting. Ask ids and conversation ids are invented (a-3f07, a-9a2c, s-71c4 ...); none is a live ask.",
+    "how": "hand-built; generated once from a script that only lays out the rows and writes the expectations out literally (no expectation is computed by the functions under test)"
+  },
+  "version": 1,
+  "conventions": {
+    "clock": "every time is epoch milliseconds on one synthetic client clock; `now` and the ask times are on that clock",
+    "ask_rows": "count/order/advance rows carry only ask_id, created_at, expires_at (0 = no deadline), urgent, status; arrival rows add session_id, session_name, question",
+    "expect_match": "for arrival cues, `expect.cue` is null (no cue) or an object whose listed keys must equal the cue's; unlisted keys are ignored. `noKeys` lists keys the cue must NOT have. Every other `expect` is compared in full",
+    "arrival_steps": "the steps of one case run in order, threading the returned state from the previous step (start from {cue: null, since: 0})",
+    "functions": {
+      "arrival": "stepArrival(state, {prev, next, foreground, typing, now, currentSessionId})",
+      "waiting_count": "waitingCount(asks) and askSheetTitle(asks)",
+      "order": "waitingAsks(asks).map(ask_id)",
+      "advance": "advanceAfterSettle(asks, settled)",
+      "state": "askStateReading(row, {now, answeredHere, notSent})",
+      "stall": "streamLiveness({now, lastFrameAt, connection, lastRefreshAt})"
+    },
+    "arrival_keying": "the cue is keyed on NEW ASK IDS in the open list, not on the bare count rising: an ask answered in the same read as another arrives still cues for the arrival, and an ask already in `prev` never cues twice. This is intentional; a port that compares counts is wrong",
+    "count_unit": "the waiting count is ASKS (the number `asks_open` carries), never the questions inside them; extra row fields such as `question_count` are ignored by every function"
+  },
+  "arrival": [
+    {
+      "name": "one ask arrives in the conversation on screen: banner, light buzz, hides itself",
+      "steps": [
+        {
+          "prev": [],
+          "next": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"}
+          ],
+          "foreground": true,
+          "typing": false,
+          "now": 1000000,
+          "currentSessionId": "s-71c4",
+          "expect": {
+            "cue": {
+              "titleKey": "one",
+              "count": 1,
+              "askIds": ["a-3f07"],
+              "sessionName": "Release notes",
+              "question": "Which sequencing do you want?",
+              "urgent": false,
+              "sameConversation": true,
+              "haptic": "light",
+              "announce": "polite",
+              "autoHideMs": 8000,
+              "merged": false
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "the two-asks-in-a-row scenario: a-3f07 then a-9a2c 2 s later share ONE banner, no second buzz",
+      "steps": [
+        {
+          "prev": [],
+          "next": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"}
+          ],
+          "foreground": true,
+          "typing": false,
+          "now": 1000000,
+          "currentSessionId": "s-71c4",
+          "expect": {
+            "cue": {"titleKey": "one", "count": 1, "haptic": "light", "merged": false}
+          }
+        },
+        {
+          "prev": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"}
+          ],
+          "next": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"},
+            {"ask_id": "a-9a2c", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 1002000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Ship it now or wait?"}
+          ],
+          "foreground": true,
+          "typing": false,
+          "now": 1002000,
+          "currentSessionId": "s-71c4",
+          "expect": {
+            "cue": {
+              "titleKey": "many_same",
+              "count": 2,
+              "askIds": ["a-3f07", "a-9a2c"],
+              "sessionName": "Release notes",
+              "sessionIds": ["s-71c4"],
+              "haptic": "none",
+              "merged": true,
+              "sameConversation": true,
+              "question": "Which sequencing do you want?"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "the merge window is 3 s inclusive: an ask exactly 3000 ms after the first still merges",
+      "steps": [
+        {
+          "prev": [],
+          "next": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"}
+          ],
+          "foreground": true,
+          "typing": false,
+          "now": 1000000,
+          "currentSessionId": "s-71c4",
+          "expect": {
+            "cue": {"count": 1}
+          }
+        },
+        {
+          "prev": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"}
+          ],
+          "next": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"},
+            {"ask_id": "a-9a2c", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 1002000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Ship it now or wait?"}
+          ],
+          "foreground": true,
+          "typing": false,
+          "now": 1003000,
+          "currentSessionId": "s-71c4",
+          "expect": {
+            "cue": {"titleKey": "many_same", "count": 2, "merged": true, "haptic": "none"}
+          }
+        }
+      ]
+    },
+    {
+      "name": "an ask 3001 ms after the first is a NEW banner with its own buzz",
+      "steps": [
+        {
+          "prev": [],
+          "next": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"}
+          ],
+          "foreground": true,
+          "typing": false,
+          "now": 1000000,
+          "currentSessionId": "s-71c4",
+          "expect": {
+            "cue": {"count": 1}
+          }
+        },
+        {
+          "prev": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"}
+          ],
+          "next": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"},
+            {"ask_id": "a-9a2c", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 1002000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Ship it now or wait?"}
+          ],
+          "foreground": true,
+          "typing": false,
+          "now": 1003001,
+          "currentSessionId": "s-71c4",
+          "expect": {
+            "cue": {"titleKey": "one", "count": 1, "askIds": ["a-9a2c"], "question": "Ship it now or wait?", "haptic": "light", "merged": false}
+          }
+        }
+      ]
+    },
+    {
+      "name": "an ask from another conversation names that conversation and is not 'here'",
+      "steps": [
+        {
+          "prev": [],
+          "next": [
+            {"ask_id": "a-9a2c", "session_id": "s-b02e", "session_name": "Docs site", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Publish the docs?"}
+          ],
+          "foreground": true,
+          "typing": false,
+          "now": 1000000,
+          "currentSessionId": "s-71c4",
+          "expect": {
+            "cue": {"titleKey": "one", "count": 1, "sessionName": "Docs site", "sessionIds": ["s-b02e"], "sameConversation": false, "haptic": "light"}
+          }
+        }
+      ]
+    },
+    {
+      "name": "two asks from different conversations inside 3 s: '2 new questions', no single name",
+      "steps": [
+        {
+          "prev": [],
+          "next": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"}
+          ],
+          "foreground": true,
+          "typing": false,
+          "now": 1000000,
+          "currentSessionId": "s-71c4",
+          "expect": {
+            "cue": {"count": 1}
+          }
+        },
+        {
+          "prev": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"}
+          ],
+          "next": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"},
+            {"ask_id": "a-9a2c", "session_id": "s-b02e", "session_name": "Docs site", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Question for a-9a2c?"}
+          ],
+          "foreground": true,
+          "typing": false,
+          "now": 1001000,
+          "currentSessionId": "s-71c4",
+          "expect": {
+            "cue": {"titleKey": "many_mixed", "count": 2, "sessionName": null, "sessionIds": ["s-71c4", "s-b02e"], "sameConversation": false, "merged": true}
+          }
+        }
+      ]
+    },
+    {
+      "name": "typing: the banner still shows but there is NO haptic",
+      "steps": [
+        {
+          "prev": [],
+          "next": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"}
+          ],
+          "foreground": true,
+          "typing": true,
+          "now": 1000000,
+          "currentSessionId": "s-71c4",
+          "expect": {
+            "cue": {"titleKey": "one", "count": 1, "haptic": "none", "urgent": false, "autoHideMs": 8000}
+          }
+        }
+      ]
+    },
+    {
+      "name": "urgent: warning buzz, assertive announcement, banner stays until acted on",
+      "steps": [
+        {
+          "prev": [],
+          "next": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": true, "status": "open", "question": "Question for a-3f07?"}
+          ],
+          "foreground": true,
+          "typing": false,
+          "now": 1000000,
+          "currentSessionId": "s-71c4",
+          "expect": {
+            "cue": {"urgent": true, "haptic": "warning", "announce": "assertive", "autoHideMs": null}
+          }
+        }
+      ]
+    },
+    {
+      "name": "urgent while typing: still no haptic, still assertive and sticky",
+      "steps": [
+        {
+          "prev": [],
+          "next": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": true, "status": "open", "question": "Question for a-3f07?"}
+          ],
+          "foreground": true,
+          "typing": true,
+          "now": 1000000,
+          "currentSessionId": "s-71c4",
+          "expect": {
+            "cue": {"urgent": true, "haptic": "none", "announce": "assertive", "autoHideMs": null}
+          }
+        }
+      ]
+    },
+    {
+      "name": "an urgent ask merging into a calm banner upgrades it and earns the stronger buzz",
+      "steps": [
+        {
+          "prev": [],
+          "next": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"}
+          ],
+          "foreground": true,
+          "typing": false,
+          "now": 1000000,
+          "currentSessionId": "s-71c4",
+          "expect": {
+            "cue": {"urgent": false, "haptic": "light"}
+          }
+        },
+        {
+          "prev": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"}
+          ],
+          "next": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"},
+            {"ask_id": "a-9a2c", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": true, "status": "open", "question": "Question for a-9a2c?"}
+          ],
+          "foreground": true,
+          "typing": false,
+          "now": 1001000,
+          "currentSessionId": "s-71c4",
+          "expect": {
+            "cue": {"urgent": true, "count": 2, "haptic": "warning", "announce": "assertive", "autoHideMs": null, "merged": true}
+          }
+        }
+      ]
+    },
+    {
+      "name": "an ask already in the previous list never cues again (refresh re-delivers the same rows)",
+      "steps": [
+        {
+          "prev": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"}
+          ],
+          "next": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"}
+          ],
+          "foreground": true,
+          "typing": false,
+          "now": 1000000,
+          "currentSessionId": "s-71c4",
+          "expect": {"cue": null}
+        }
+      ]
+    },
+    {
+      "name": "reconnect: the list dropped to empty and the same ask comes back - that IS a rise, so it cues",
+      "steps": [
+        {
+          "prev": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"}
+          ],
+          "next": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"}
+          ],
+          "foreground": true,
+          "typing": false,
+          "now": 1000000,
+          "currentSessionId": "s-71c4",
+          "expect": {"cue": null}
+        },
+        {
+          "prev": [],
+          "next": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"}
+          ],
+          "foreground": true,
+          "typing": false,
+          "now": 1060000,
+          "currentSessionId": "s-71c4",
+          "expect": {
+            "cue": {"titleKey": "one", "count": 1, "haptic": "light", "merged": false}
+          }
+        }
+      ]
+    },
+    {
+      "name": "not in front: no cue, whatever arrived",
+      "steps": [
+        {
+          "prev": [],
+          "next": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"}
+          ],
+          "foreground": false,
+          "typing": false,
+          "now": 1000000,
+          "currentSessionId": "s-71c4",
+          "expect": {"cue": null}
+        }
+      ]
+    },
+    {
+      "name": "no baseline yet (first read after launch): nothing can have arrived",
+      "steps": [
+        {
+          "prev": null,
+          "next": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"}
+          ],
+          "foreground": true,
+          "typing": false,
+          "now": 1000000,
+          "currentSessionId": "s-71c4",
+          "expect": {"cue": null}
+        }
+      ]
+    },
+    {
+      "name": "one timing out while open: the count falls, no cue",
+      "steps": [
+        {
+          "prev": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"}
+          ],
+          "next": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "timed_out", "question": "Question for a-3f07?"}
+          ],
+          "foreground": true,
+          "typing": false,
+          "now": 3460000,
+          "currentSessionId": "s-71c4",
+          "expect": {"cue": null}
+        }
+      ]
+    },
+    {
+      "name": "a timed-out row appearing for the first time is not a new waiting ask",
+      "steps": [
+        {
+          "prev": [],
+          "next": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "timed_out", "question": "Question for a-3f07?"}
+          ],
+          "foreground": true,
+          "typing": false,
+          "now": 1000000,
+          "currentSessionId": "s-71c4",
+          "expect": {"cue": null}
+        }
+      ]
+    },
+    {
+      "name": "one withdrawn while open: no cue",
+      "steps": [
+        {
+          "prev": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"}
+          ],
+          "next": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "withdrawn", "question": "Question for a-3f07?"}
+          ],
+          "foreground": true,
+          "typing": false,
+          "now": 1005000,
+          "currentSessionId": "s-71c4",
+          "expect": {"cue": null}
+        }
+      ]
+    },
+    {
+      "name": "one answered on the desktop: no cue",
+      "steps": [
+        {
+          "prev": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"}
+          ],
+          "next": [
+            {
+              "ask_id": "a-3f07",
+              "session_id": "s-71c4",
+              "session_name": "Release notes",
+              "created_at": 700000,
+              "expires_at": 3460000,
+              "urgent": false,
+              "status": "answered",
+              "question": "Question for a-3f07?",
+              "delivered": true,
+              "answered_by": {"surface": "desktop"}
+            }
+          ],
+          "foreground": true,
+          "typing": false,
+          "now": 1005000,
+          "currentSessionId": "s-71c4",
+          "expect": {"cue": null}
+        }
+      ]
+    },
+    {
+      "name": "a new ask arriving in the same read that another is answered still cues (keyed on ids, not the bare count)",
+      "steps": [
+        {
+          "prev": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"}
+          ],
+          "next": [
+            {
+              "ask_id": "a-3f07",
+              "session_id": "s-71c4",
+              "session_name": "Release notes",
+              "created_at": 700000,
+              "expires_at": 3460000,
+              "urgent": false,
+              "status": "answered",
+              "question": "Question for a-3f07?",
+              "delivered": true,
+              "answered_by": {"surface": "desktop"}
+            },
+            {
+              "ask_id": "a-9a2c",
+              "session_id": "s-71c4",
+              "session_name": "Release notes",
+              "created_at": 1002000,
+              "expires_at": 3460000,
+              "urgent": false,
+              "status": "open",
+              "question": "Ship it now or wait?"
+            }
+          ],
+          "foreground": true,
+          "typing": false,
+          "now": 1005000,
+          "currentSessionId": "s-71c4",
+          "expect": {
+            "cue": {"titleKey": "one", "count": 1, "askIds": ["a-9a2c"], "haptic": "light"}
+          }
+        }
+      ]
+    },
+    {
+      "name": "the sheet is never opened by a cue: no verdict about opening exists in the output",
+      "steps": [
+        {
+          "prev": [],
+          "next": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Which sequencing do you want?"}
+          ],
+          "foreground": true,
+          "typing": false,
+          "now": 1000000,
+          "currentSessionId": "s-71c4",
+          "expect": {
+            "cue": {"count": 1},
+            "noKeys": ["open", "openSheet", "autoOpen"]
+          }
+        }
+      ]
+    },
+    {
+      "name": "urgent first, calm second inside 3 s: the merged banner stays urgent and sticky, with the FIRST ask's question and the conversation's name",
+      "steps": [
+        {
+          "prev": [],
+          "next": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": true, "status": "open", "question": "Which sequencing do you want?"}
+          ],
+          "foreground": true,
+          "typing": false,
+          "now": 1000000,
+          "currentSessionId": "s-71c4",
+          "expect": {
+            "cue": {"urgent": true, "haptic": "warning", "autoHideMs": null}
+          }
+        },
+        {
+          "prev": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": true, "status": "open", "question": "Which sequencing do you want?"}
+          ],
+          "next": [
+            {"ask_id": "a-3f07", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": true, "status": "open", "question": "Which sequencing do you want?"},
+            {"ask_id": "a-9a2c", "session_id": "s-71c4", "session_name": "Release notes", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question": "Ship it now or wait?", "created": 1002000}
+          ],
+          "foreground": true,
+          "typing": false,
+          "now": 1002000,
+          "currentSessionId": "s-71c4",
+          "expect": {
+            "cue": {
+              "titleKey": "many_same",
+              "count": 2,
+              "urgent": true,
+              "announce": "assertive",
+              "autoHideMs": null,
+              "haptic": "none",
+              "merged": true,
+              "question": "Which sequencing do you want?",
+              "sessionName": "Release notes",
+              "askIds": ["a-3f07", "a-9a2c"]
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "waiting_count": [
+    {
+      "name": "two open asks wait; one answered, one timed out, one withdrawn do not",
+      "asks": [
+        {"ask_id": "a-3f07", "created_at": 400000, "expires_at": 1720000, "urgent": false, "status": "open"},
+        {"ask_id": "a-9a2c", "created_at": 400000, "expires_at": 3460000, "urgent": false, "status": "open"},
+        {"ask_id": "a-1111", "created_at": 400000, "expires_at": 2800000, "urgent": false, "status": "answered"},
+        {"ask_id": "a-2222", "created_at": 400000, "expires_at": 2800000, "urgent": false, "status": "timed_out"},
+        {"ask_id": "a-3333", "created_at": 400000, "expires_at": 2800000, "urgent": false, "status": "withdrawn"}
+      ],
+      "expect": {
+        "count": 2,
+        "title": {"key": "waiting", "count": 2}
+      }
+    },
+    {
+      "name": "timed-out asks never count (the operator ruling)",
+      "asks": [
+        {"ask_id": "a-2222", "created_at": 400000, "expires_at": 2800000, "urgent": false, "status": "timed_out"}
+      ],
+      "expect": {
+        "count": 0,
+        "title": {"key": "caught_up"}
+      }
+    },
+    {
+      "name": "mobile #326: eight timed-out asks over answered rows reads all caught up, not '8 timed out'",
+      "asks": [
+        {"ask_id": "a-t0", "created_at": 400000, "expires_at": 2800000, "urgent": false, "status": "timed_out"},
+        {"ask_id": "a-t1", "created_at": 400000, "expires_at": 2800000, "urgent": false, "status": "timed_out"},
+        {"ask_id": "a-t2", "created_at": 400000, "expires_at": 2800000, "urgent": false, "status": "timed_out"},
+        {"ask_id": "a-t3", "created_at": 400000, "expires_at": 2800000, "urgent": false, "status": "timed_out"},
+        {"ask_id": "a-t4", "created_at": 400000, "expires_at": 2800000, "urgent": false, "status": "timed_out"},
+        {"ask_id": "a-t5", "created_at": 400000, "expires_at": 2800000, "urgent": false, "status": "timed_out"},
+        {"ask_id": "a-t6", "created_at": 400000, "expires_at": 2800000, "urgent": false, "status": "timed_out"},
+        {"ask_id": "a-t7", "created_at": 400000, "expires_at": 2800000, "urgent": false, "status": "timed_out"},
+        {"ask_id": "a-1111", "created_at": 400000, "expires_at": 2800000, "urgent": false, "status": "answered"},
+        {"ask_id": "a-1112", "created_at": 400000, "expires_at": 2800000, "urgent": false, "status": "answered"}
+      ],
+      "expect": {
+        "count": 0,
+        "title": {"key": "caught_up"}
+      }
+    },
+    {
+      "name": "an empty queue is all caught up",
+      "asks": [],
+      "expect": {
+        "count": 0,
+        "title": {"key": "caught_up"}
+      }
+    },
+    {
+      "name": "late and dismissed and declined and expired do not wait",
+      "asks": [
+        {"ask_id": "a-1", "created_at": 400000, "expires_at": 2800000, "urgent": false, "status": "late"},
+        {"ask_id": "a-2", "created_at": 400000, "expires_at": 2800000, "urgent": false, "status": "dismissed"},
+        {"ask_id": "a-3", "created_at": 400000, "expires_at": 2800000, "urgent": false, "status": "declined"},
+        {"ask_id": "a-4", "created_at": 400000, "expires_at": 2800000, "urgent": false, "status": "expired"}
+      ],
+      "expect": {
+        "count": 0,
+        "title": {"key": "caught_up"}
+      }
+    },
+    {
+      "name": "a status from a newer runtime does not wait",
+      "asks": [
+        {"ask_id": "a-1", "created_at": 400000, "expires_at": 2800000, "urgent": false, "status": "paused_by_agent"}
+      ],
+      "expect": {
+        "count": 0,
+        "title": {"key": "caught_up"}
+      }
+    },
+    {
+      "name": "the unit is the ASK: one waiting ask holding three questions counts 1, and a timed-out ask beside it counts 0",
+      "asks": [
+        {"ask_id": "a-3f07", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "open", "question_count": 3},
+        {"ask_id": "a-9a2c", "created_at": 700000, "expires_at": 3460000, "urgent": false, "status": "timed_out", "question_count": 2}
+      ],
+      "expect": {
+        "count": 1,
+        "title": {"key": "waiting", "count": 1}
+      }
+    }
+  ],
+  "order": [
+    {
+      "name": "nearest deadline before arrival order (a-3f07 in 12 m before a-9a2c in 41 m, whatever the wire order)",
+      "asks": [
+        {"ask_id": "a-9a2c", "created_at": 400000, "expires_at": 3460000, "urgent": false, "status": "open"},
+        {"ask_id": "a-3f07", "created_at": 400000, "expires_at": 1720000, "urgent": false, "status": "open"}
+      ],
+      "expect": ["a-3f07", "a-9a2c"]
+    },
+    {
+      "name": "urgent first, even when newer and later",
+      "asks": [
+        {"ask_id": "a-calm", "created_at": -800000, "expires_at": 1300000, "urgent": false, "status": "open"},
+        {"ask_id": "a-urgent", "created_at": 940000, "expires_at": 6400000, "urgent": true, "status": "open"}
+      ],
+      "expect": ["a-urgent", "a-calm"]
+    },
+    {
+      "name": "two urgent asks order by deadline",
+      "asks": [
+        {"ask_id": "a-b", "created_at": 400000, "expires_at": 2200000, "urgent": true, "status": "open"},
+        {"ask_id": "a-a", "created_at": 400000, "expires_at": 1600000, "urgent": true, "status": "open"}
+      ],
+      "expect": ["a-a", "a-b"]
+    },
+    {
+      "name": "same deadline: oldest first",
+      "asks": [
+        {"ask_id": "a-new", "created_at": 940000, "expires_at": 1540000, "urgent": false, "status": "open"},
+        {"ask_id": "a-old", "created_at": -200000, "expires_at": 1540000, "urgent": false, "status": "open"}
+      ],
+      "expect": ["a-old", "a-new"]
+    },
+    {
+      "name": "same deadline and age: ask_id breaks the tie, so every surface agrees",
+      "asks": [
+        {"ask_id": "a-b", "created_at": 940000, "expires_at": 1540000, "urgent": false, "status": "open"},
+        {"ask_id": "a-a", "created_at": 940000, "expires_at": 1540000, "urgent": false, "status": "open"}
+      ],
+      "expect": ["a-a", "a-b"]
+    },
+    {
+      "name": "no deadline (expires_at 0) sorts after every dated ask",
+      "asks": [
+        {"ask_id": "a-none", "created_at": -2600000, "expires_at": 0, "urgent": false, "status": "open"},
+        {"ask_id": "a-dated", "created_at": 940000, "expires_at": 31000000, "urgent": false, "status": "open"}
+      ],
+      "expect": ["a-dated", "a-none"]
+    },
+    {
+      "name": "only waiting asks are ordered: timed-out, withdrawn and answered are left out",
+      "asks": [
+        {"ask_id": "a-t", "created_at": 400000, "expires_at": 940000, "urgent": false, "status": "timed_out"},
+        {"ask_id": "a-w", "created_at": 400000, "expires_at": 2800000, "urgent": false, "status": "withdrawn"},
+        {"ask_id": "a-9a2c", "created_at": 400000, "expires_at": 3460000, "urgent": false, "status": "open"},
+        {"ask_id": "a-x", "created_at": 400000, "expires_at": 2800000, "urgent": false, "status": "answered"},
+        {"ask_id": "a-3f07", "created_at": 400000, "expires_at": 1720000, "urgent": false, "status": "open"}
+      ],
+      "expect": ["a-3f07", "a-9a2c"]
+    },
+    {
+      "name": "a deadline already past on an open row still sorts by its date, first",
+      "asks": [
+        {"ask_id": "a-3f07", "created_at": 400000, "expires_at": 1720000, "urgent": false, "status": "open"},
+        {"ask_id": "a-over", "created_at": 400000, "expires_at": 940000, "urgent": false, "status": "open"}
+      ],
+      "expect": ["a-over", "a-3f07"]
+    },
+    {
+      "name": "no deadline sorts after a dated ask whichever way round the rows arrive (dated first)",
+      "asks": [
+        {"ask_id": "a-3f07", "created_at": 700000, "expires_at": 1720000, "urgent": false, "status": "open"},
+        {"ask_id": "a-9a2c", "created_at": 700000, "expires_at": 0, "urgent": false, "status": "open"}
+      ],
+      "expect": ["a-3f07", "a-9a2c"]
+    },
+    {
+      "name": "no deadline sorts after a dated ask whichever way round the rows arrive (undated first)",
+      "asks": [
+        {"ask_id": "a-9a2c", "created_at": 700000, "expires_at": 0, "urgent": false, "status": "open"},
+        {"ask_id": "a-3f07", "created_at": 700000, "expires_at": 1720000, "urgent": false, "status": "open"}
+      ],
+      "expect": ["a-3f07", "a-9a2c"]
+    }
+  ],
+  "advance": [
+    {
+      "name": "the two-asks-in-a-row scenario: settle a-3f07, the sheet moves on to a-9a2c",
+      "asks": [
+        {"ask_id": "a-3f07", "created_at": 400000, "expires_at": 1720000, "urgent": false, "status": "open"},
+        {"ask_id": "a-9a2c", "created_at": 400000, "expires_at": 3460000, "urgent": false, "status": "open"}
+      ],
+      "settled": "a-3f07",
+      "expect": {"kind": "next", "askId": "a-9a2c", "remaining": 1}
+    },
+    {
+      "name": "settle the last in order: wrap to the first still waiting",
+      "asks": [
+        {"ask_id": "a-3f07", "created_at": 400000, "expires_at": 1720000, "urgent": false, "status": "open"},
+        {"ask_id": "a-9a2c", "created_at": 400000, "expires_at": 3460000, "urgent": false, "status": "open"}
+      ],
+      "settled": "a-9a2c",
+      "expect": {"kind": "next", "askId": "a-3f07", "remaining": 1}
+    },
+    {
+      "name": "the settled row may already read answered in the list passed in",
+      "asks": [
+        {"ask_id": "a-3f07", "created_at": 400000, "expires_at": 1720000, "urgent": false, "status": "answered"},
+        {"ask_id": "a-9a2c", "created_at": 400000, "expires_at": 3460000, "urgent": false, "status": "open"}
+      ],
+      "settled": "a-3f07",
+      "expect": {"kind": "next", "askId": "a-9a2c", "remaining": 1}
+    },
+    {
+      "name": "the settled row keeps its place by its own deadline when the list is already updated",
+      "asks": [
+        {"ask_id": "a-3f07", "created_at": 400000, "expires_at": 1720000, "urgent": false, "status": "open"},
+        {"ask_id": "a-9a2c", "created_at": 400000, "expires_at": 3460000, "urgent": false, "status": "answered"},
+        {"ask_id": "a-c", "created_at": 400000, "expires_at": 4600000, "urgent": false, "status": "open"}
+      ],
+      "settled": "a-9a2c",
+      "expect": {"kind": "next", "askId": "a-c", "remaining": 2}
+    },
+    {
+      "name": "nothing else waiting: all caught up",
+      "asks": [
+        {"ask_id": "a-3f07", "created_at": 400000, "expires_at": 1720000, "urgent": false, "status": "answered"}
+      ],
+      "settled": "a-3f07",
+      "expect": {"kind": "caught_up"}
+    },
+    {
+      "name": "others are timed out or withdrawn: they are not next, so all caught up",
+      "asks": [
+        {"ask_id": "a-3f07", "created_at": 400000, "expires_at": 1720000, "urgent": false, "status": "open"},
+        {"ask_id": "a-t", "created_at": 400000, "expires_at": 2800000, "urgent": false, "status": "timed_out"},
+        {"ask_id": "a-w", "created_at": 400000, "expires_at": 2800000, "urgent": false, "status": "withdrawn"}
+      ],
+      "settled": "a-3f07",
+      "expect": {"kind": "caught_up"}
+    },
+    {
+      "name": "an ask withdrawn while the answer was in flight is skipped",
+      "asks": [
+        {"ask_id": "a-3f07", "created_at": 400000, "expires_at": 1720000, "urgent": false, "status": "open"},
+        {"ask_id": "a-9a2c", "created_at": 400000, "expires_at": 3460000, "urgent": false, "status": "withdrawn"},
+        {"ask_id": "a-c", "created_at": 400000, "expires_at": 6400000, "urgent": false, "status": "open"}
+      ],
+      "settled": "a-3f07",
+      "expect": {"kind": "next", "askId": "a-c", "remaining": 1}
+    },
+    {
+      "name": "urgent ask raised meanwhile is next even if later in time",
+      "asks": [
+        {"ask_id": "a-3f07", "created_at": 400000, "expires_at": 1720000, "urgent": false, "status": "open"},
+        {"ask_id": "a-9a2c", "created_at": 400000, "expires_at": 3460000, "urgent": false, "status": "open"},
+        {"ask_id": "a-urgent", "created_at": 400000, "expires_at": 6940000, "urgent": true, "status": "open"}
+      ],
+      "settled": "a-3f07",
+      "expect": {"kind": "next", "askId": "a-9a2c", "remaining": 2}
+    },
+    {
+      "name": "three waiting: settling the middle goes to the one after it",
+      "asks": [
+        {"ask_id": "a-5d10", "created_at": 700000, "expires_at": 1600000, "urgent": false, "status": "open"},
+        {"ask_id": "a-6e21", "created_at": 700000, "expires_at": 2200000, "urgent": false, "status": "open"},
+        {"ask_id": "a-7f32", "created_at": 700000, "expires_at": 2800000, "urgent": false, "status": "open"}
+      ],
+      "settled": "a-6e21",
+      "expect": {"kind": "next", "askId": "a-7f32", "remaining": 2}
+    },
+    {
+      "name": "three waiting: settling the last wraps to the FIRST waiting, not the second",
+      "asks": [
+        {"ask_id": "a-5d10", "created_at": 700000, "expires_at": 1600000, "urgent": false, "status": "open"},
+        {"ask_id": "a-6e21", "created_at": 700000, "expires_at": 2200000, "urgent": false, "status": "open"},
+        {"ask_id": "a-7f32", "created_at": 700000, "expires_at": 2800000, "urgent": false, "status": "open"}
+      ],
+      "settled": "a-7f32",
+      "expect": {"kind": "next", "askId": "a-5d10", "remaining": 2}
+    },
+    {
+      "name": "the first in order is already answered: settling the last wraps to the first STILL WAITING",
+      "asks": [
+        {"ask_id": "a-5d10", "created_at": 700000, "expires_at": 1600000, "urgent": false, "status": "answered"},
+        {"ask_id": "a-6e21", "created_at": 700000, "expires_at": 2200000, "urgent": false, "status": "open"},
+        {"ask_id": "a-7f32", "created_at": 700000, "expires_at": 2800000, "urgent": false, "status": "open"}
+      ],
+      "settled": "a-7f32",
+      "expect": {"kind": "next", "askId": "a-6e21", "remaining": 1}
+    }
+  ],
+  "state": [
+    {
+      "name": "open with a deadline: green dot, time left",
+      "row": {"status": "open", "expires_at": 3460000},
+      "now": 1000000,
+      "expect": {"icon": "dot", "tone": "green", "state": "open", "remainingMs": 2460000}
+    },
+    {
+      "name": "open with no deadline: plain open",
+      "row": {"status": "open", "expires_at": 0},
+      "now": 1000000,
+      "expect": {"icon": "dot", "tone": "green", "state": "open", "remainingMs": null}
+    },
+    {
+      "name": "open past its deadline on the client clock (runtime not folded yet): amber, still open",
+      "row": {"status": "open", "expires_at": 999000},
+      "now": 1000000,
+      "expect": {"icon": "timer", "tone": "amber", "state": "open_overdue", "remainingMs": -1000}
+    },
+    {
+      "name": "answered but not yet delivered: delivering, whoever answered",
+      "row": {
+        "status": "answered",
+        "delivered": false,
+        "answered_by": {"surface": "desktop"}
+      },
+      "now": 1000000,
+      "expect": {"icon": "spinner", "tone": "green", "state": "delivering", "remainingMs": null}
+    },
+    {
+      "name": "answered and delivered, with no surface named",
+      "row": {"status": "answered", "delivered": true},
+      "now": 1000000,
+      "expect": {"icon": "check", "tone": "green", "state": "answered", "remainingMs": null}
+    },
+    {
+      "name": "answered on this phone",
+      "row": {
+        "status": "answered",
+        "delivered": true,
+        "answered_by": {"surface": "remote"}
+      },
+      "now": 1000000,
+      "expect": {"icon": "check", "tone": "green", "state": "answered", "remainingMs": null},
+      "answeredHere": true
+    },
+    {
+      "name": "answered on the desktop",
+      "row": {
+        "status": "answered",
+        "delivered": true,
+        "answered_by": {"surface": "desktop"}
+      },
+      "now": 1000000,
+      "expect": {"icon": "check_device", "tone": "green", "state": "answered_desktop", "remainingMs": null}
+    },
+    {
+      "name": "answered in the terminal",
+      "row": {
+        "status": "answered",
+        "delivered": true,
+        "answered_by": {"surface": "terminal"}
+      },
+      "now": 1000000,
+      "expect": {"icon": "check_device", "tone": "green", "state": "answered_terminal", "remainingMs": null}
+    },
+    {
+      "name": "answered in the terminal UI",
+      "row": {
+        "status": "answered",
+        "delivered": true,
+        "answered_by": {"surface": "tui"}
+      },
+      "now": 1000000,
+      "expect": {"icon": "check_device", "tone": "green", "state": "answered_terminal", "remainingMs": null}
+    },
+    {
+      "name": "answered by another phone or the web (the wire cannot tell: both are 'remote')",
+      "row": {
+        "status": "answered",
+        "delivered": true,
+        "answered_by": {"surface": "remote"}
+      },
+      "now": 1000000,
+      "expect": {"icon": "check_device", "tone": "green", "state": "answered_remote", "remainingMs": null}
+    },
+    {
+      "name": "answered with an unverified label: just answered",
+      "row": {
+        "status": "answered",
+        "delivered": true,
+        "answered_by": {"surface": "unverified"}
+      },
+      "now": 1000000,
+      "expect": {"icon": "check", "tone": "green", "state": "answered", "remainingMs": null}
+    },
+    {
+      "name": "answered late: marked late, amber (the operator ruling)",
+      "row": {"status": "late", "delivered": true},
+      "now": 1000000,
+      "expect": {"icon": "timer", "tone": "amber", "state": "late", "remainingMs": null}
+    },
+    {
+      "name": "timed out: amber",
+      "row": {"status": "timed_out", "expires_at": 940000},
+      "now": 1000000,
+      "expect": {"icon": "timer", "tone": "amber", "state": "timed_out", "remainingMs": null}
+    },
+    {
+      "name": "declined: grey",
+      "row": {"status": "declined", "delivered": true},
+      "now": 1000000,
+      "expect": {"icon": "blocked", "tone": "grey", "state": "declined", "remainingMs": null}
+    },
+    {
+      "name": "dismissed: grey",
+      "row": {"status": "dismissed"},
+      "now": 1000000,
+      "expect": {"icon": "blocked", "tone": "grey", "state": "dismissed", "remainingMs": null}
+    },
+    {
+      "name": "withdrawn by the agent: grey",
+      "row": {"status": "withdrawn"},
+      "now": 1000000,
+      "expect": {"icon": "undo", "tone": "grey", "state": "withdrawn", "remainingMs": null}
+    },
+    {
+      "name": "expired (too old to answer): grey timer",
+      "row": {"status": "expired"},
+      "now": 1000000,
+      "expect": {"icon": "timer", "tone": "grey", "state": "expired", "remainingMs": null}
+    },
+    {
+      "name": "an answer that failed to leave the device: red, outranks the wire status",
+      "row": {"status": "open", "expires_at": 1060000},
+      "now": 1000000,
+      "expect": {"icon": "alert", "tone": "red", "state": "not_sent", "remainingMs": null},
+      "notSent": true
+    },
+    {
+      "name": "a status from a newer runtime: unknown, grey, never mistaken for a known state",
+      "row": {"status": "paused_by_agent"},
+      "now": 1000000,
+      "expect": {"icon": "dot", "tone": "grey", "state": "unknown", "remainingMs": null}
+    },
+    {
+      "name": "a missing status reads as open",
+      "row": {"expires_at": 1060000},
+      "now": 1000000,
+      "expect": {"icon": "dot", "tone": "green", "state": "open", "remainingMs": 60000}
+    },
+    {
+      "name": "open with the deadline at exactly now: overdue (the boundary is the deadline, remaining 0)",
+      "row": {"status": "open", "expires_at": 1000000},
+      "now": 1000000,
+      "expect": {"icon": "timer", "tone": "amber", "state": "open_overdue", "remainingMs": 0}
+    },
+    {
+      "name": "open one millisecond before the deadline: still open, 1 ms left",
+      "row": {"status": "open", "expires_at": 1000001},
+      "now": 1000000,
+      "expect": {"icon": "dot", "tone": "green", "state": "open", "remainingMs": 1}
+    }
+  ],
+  "stall": [
+    {
+      "name": "connected and heard from 1 s ago: live",
+      "input": {"now": 1000000, "lastFrameAt": 999000, "connection": "connected"},
+      "expect": "live"
+    },
+    {
+      "name": "29.999 s of silence: still live",
+      "input": {"now": 1000000, "lastFrameAt": 970001, "connection": "connected"},
+      "expect": "live"
+    },
+    {
+      "name": "exactly 30 s of silence on a connected stream: refresh now (the stall with no signal)",
+      "input": {"now": 1000000, "lastFrameAt": 970000, "connection": "connected"},
+      "expect": "refresh-now"
+    },
+    {
+      "name": "disconnected for 10 s: stale (the 'Not live' pill)",
+      "input": {"now": 1000000, "lastFrameAt": 990000, "connection": "disconnected"},
+      "expect": "stale"
+    },
+    {
+      "name": "reconnecting for 5 s: stale",
+      "input": {"now": 1000000, "lastFrameAt": 995000, "connection": "reconnecting"},
+      "expect": "stale"
+    },
+    {
+      "name": "disconnected for 30 s: refresh now - a poll still finds new asks",
+      "input": {"now": 1000000, "lastFrameAt": 970000, "connection": "disconnected"},
+      "expect": "refresh-now"
+    },
+    {
+      "name": "a refresh attempt 5 s ago restarts the clock: no repeat poll",
+      "input": {"now": 1000000, "lastFrameAt": 910000, "connection": "connected", "lastRefreshAt": 995000},
+      "expect": "live"
+    },
+    {
+      "name": "a refresh attempt 5 s ago while disconnected: stale, not another poll",
+      "input": {"now": 1000000, "lastFrameAt": 910000, "connection": "disconnected", "lastRefreshAt": 995000},
+      "expect": "stale"
+    },
+    {
+      "name": "a refresh attempt 30 s ago that found nothing: poll again",
+      "input": {"now": 1000000, "lastFrameAt": 910000, "connection": "connected", "lastRefreshAt": 970000},
+      "expect": "refresh-now"
+    },
+    {
+      "name": "connected, no frame yet: live (the seed read owns that wait)",
+      "input": {"now": 1000000, "lastFrameAt": null, "connection": "connected"},
+      "expect": "live"
+    },
+    {
+      "name": "disconnected, no frame ever: stale",
+      "input": {"now": 1000000, "lastFrameAt": null, "connection": "disconnected"},
+      "expect": "stale"
+    }
+  ]
+}

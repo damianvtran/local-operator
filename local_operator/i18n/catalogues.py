@@ -148,6 +148,10 @@ DEFERRED_NAMESPACES: dict[str, str] = {
     "wire.settings.heavy_jobs_scope": (
         "bash heavy-job memory scope switch rendered in-process by settings_io._t as plain strings"
     ),
+    "wire.settings.recovery_probe": (
+        "failover recovery probe settings labels/help and choice descriptions "
+        "rendered in-process by settings_io._t as plain strings"
+    ),
     "wire.console": "console section title/description and row labels rendered by settings_io._t",
     "wire.memory": "memory section rows rendered by settings_io._t as plain label/help strings",
     "wire.host_speed": "host-speed threshold label/help rendered by settings_io._t",

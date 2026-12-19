@@ -8,14 +8,23 @@ import { describe, expect, it } from "vitest";
 import {
 	annotationForSend,
 	applyEdit,
+	CHUNK_ROTATION_MS,
 	computeEdit,
 	emptyProvenance,
+	extractCompleteSessionFlushText,
 	formatDuration,
 	joinDraft,
+	LONG_TRANSCRIPT_COLLAPSE_CHARS,
+	MAX_RECORDING_MS,
+	MAX_SESSION_RECORDING_MS,
 	noteDictation,
 	pickRecorderMime,
 	RECORDER_MIME_CANDIDATES,
+	resolveChunkRotationMs,
+	shouldFallbackFromSessionError,
+	summarizeLongTranscript,
 } from "./dictation";
+import { HttpError } from "../api";
 
 describe("joinDraft", () => {
 	it("appends to an empty draft with no leading space", () => {
@@ -77,11 +86,120 @@ describe("pickRecorderMime", () => {
 });
 
 describe("formatDuration", () => {
-	it("renders m:ss", () => {
+	it("renders m:ss under one hour and h:mm:ss at or above one hour", () => {
 		expect(formatDuration(0)).toBe("0:00");
 		expect(formatDuration(7)).toBe("0:07");
 		expect(formatDuration(61)).toBe("1:01");
 		expect(formatDuration(120)).toBe("2:00");
+		expect(formatDuration(3599)).toBe("59:59");
+		expect(formatDuration(3600)).toBe("1:00:00");
+		expect(formatDuration(3665)).toBe("1:01:05");
+		expect(formatDuration(7322)).toBe("2:02:02");
+	});
+});
+
+describe("long-dictation helpers", () => {
+	it("exports legacy and long-session timing constants", () => {
+		expect(MAX_RECORDING_MS).toBe(120_000);
+		expect(CHUNK_ROTATION_MS).toBe(30_000);
+		expect(MAX_SESSION_RECORDING_MS).toBe(4 * 60 * 60 * 1000);
+		expect(LONG_TRANSCRIPT_COLLAPSE_CHARS).toBe(2_000);
+	});
+
+	it("summarizes short vs long transcripts accurately", () => {
+		const short = summarizeLongTranscript("  hello   world  ");
+		expect(short).toEqual({
+			isLong: false,
+			wordCount: 2,
+			charCount: 13,
+			preview: "hello   world",
+		});
+
+		const words = Array.from({ length: 420 }, (_, i) => `word${i}`).join(" ");
+		expect(words.length).toBeGreaterThan(LONG_TRANSCRIPT_COLLAPSE_CHARS);
+		const long = summarizeLongTranscript(words);
+		expect(long.isLong).toBe(true);
+		expect(long.wordCount).toBe(420);
+		expect(long.charCount).toBe(words.length);
+		expect(long.preview.endsWith("…")).toBe(true);
+		expect(long.preview.length).toBeLessThanOrEqual(181);
+	});
+
+	it("detects 501 / 404 / transcription_sessions_disabled as single-shot fallbacks", () => {
+		expect(shouldFallbackFromSessionError(new HttpError(501, "Disabled", "transcription_sessions_disabled"))).toBe(true);
+		expect(shouldFallbackFromSessionError(new HttpError(404, "Not found"))).toBe(true);
+		expect(shouldFallbackFromSessionError(new HttpError(400, "Disabled", "transcription_sessions_disabled"))).toBe(true);
+		expect(shouldFallbackFromSessionError(new HttpError(402, "No credits", "insufficient_credits"))).toBe(false);
+		expect(shouldFallbackFromSessionError(new HttpError(503, "Unavailable"))).toBe(false);
+		expect(shouldFallbackFromSessionError(new TypeError("offline"))).toBe(false);
+		expect(shouldFallbackFromSessionError(null)).toBe(false);
+	});
+
+	it("clamps server-advertised chunk_rotation_s safely into [5s, 120s] with 30s default", () => {
+		expect(resolveChunkRotationMs(undefined)).toBe(30_000);
+		expect(resolveChunkRotationMs(0)).toBe(30_000);
+		expect(resolveChunkRotationMs(-10)).toBe(30_000);
+		expect(resolveChunkRotationMs(Number.NaN)).toBe(30_000);
+		expect(resolveChunkRotationMs(2)).toBe(5_000);
+		expect(resolveChunkRotationMs(15)).toBe(15_000);
+		expect(resolveChunkRotationMs(30)).toBe(30_000);
+		expect(resolveChunkRotationMs(300)).toBe(120_000);
+	});
+
+	it("extracts ONLY unemitted/flush text from PR #782 /complete payloads without duplicating chunks", () => {
+		// Real PR #782 payload with trailing flush chunk: only flush text returned.
+		expect(
+			extractCompleteSessionFlushText(
+				{
+					text: "Chunk zero. Chunk one. Trailing flush.",
+					chunks: [
+						{ chunk_index: 0, is_flush: false, text: "Chunk zero." },
+						{ chunk_index: 1, is_flush: false, text: "Chunk one." },
+						{ chunk_index: 2, is_flush: true, text: "Trailing flush." },
+					],
+				},
+				new Set([0, 1]),
+				"Chunk zero. Chunk one.",
+			),
+		).toBe("Trailing flush.");
+
+		// Real PR #782 payload with NO trailing flush: returns empty string (zero duplication).
+		expect(
+			extractCompleteSessionFlushText(
+				{
+					text: "Chunk zero. Chunk one.",
+					chunks: [
+						{ chunk_index: 0, is_flush: false, text: "Chunk zero." },
+						{ chunk_index: 1, is_flush: false, text: "Chunk one." },
+					],
+				},
+				new Set([0, 1]),
+				"Chunk zero. Chunk one.",
+			),
+		).toBe("");
+
+		// Fallback when chunks absent: emits full text only if nothing emitted yet,
+		// or strict non-overlapping suffix when emitted text is a prefix.
+		expect(
+			extractCompleteSessionFlushText({ text: "Only buffered flush." }, new Set(), ""),
+		).toBe("Only buffered flush.");
+		expect(
+			extractCompleteSessionFlushText({ text: "Chunk zero." }, new Set([0]), "Chunk zero."),
+		).toBe("");
+		expect(
+			extractCompleteSessionFlushText(
+				{ text: "Chunk zero. Trailing suffix." },
+				new Set([0]),
+				"Chunk zero.",
+			),
+		).toBe("Trailing suffix.");
+		expect(
+			extractCompleteSessionFlushText(
+				{ text: "Chunk zero, repunctuated." },
+				new Set([0]),
+				"Chunk zero.",
+			),
+		).toBe("");
 	});
 });
 

@@ -1205,6 +1205,12 @@ def _param(form: str, env: Mapping[str, str], home: str, out: Expanded, depth: i
         inner = form[2:-1]
     else:
         inner = form[1:]
+    if inner == "$":
+        # POSIX ``$$`` (current shell PID) always expands to non-empty ASCII
+        # digits: it can never contain ``/``, ``..``, whitespace, or expand
+        # empty, and cannot be reassigned or unset in any POSIX shell.
+        out.opaque = True
+        return OPAQUE_MARK
     if _NAME_RE.fullmatch(inner):
         value = env.get(inner)
         if value is None or value == "":
@@ -1579,6 +1585,25 @@ def _is_mktemp(body: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class MoveRelation:
+    """Resolved source -> destination relation for a ``mv`` target.
+
+    ``mv`` preserves data unless it clobbers an existing destination or moves a
+    protected path out of place. Recording the resolved landing path and
+    clobber state lets the pre-filter allow safe non-clobbering moves at LOW
+    with zero model calls while giving System 1 explicit move facts whenever a
+    move touches a protected path or clobbers an existing destination.
+    """
+
+    source_path: str | None
+    destination_path: str | None
+    landed_path: str | None
+    destination_exists: bool | None
+    clobber: bool | None
+    resolved: bool = False
+
+
 @dataclass
 class Target:
     """A path a command would remove, move away, or overwrite."""
@@ -1723,6 +1748,8 @@ class Target:
     #: ``ditto``, an archive, a checkout, ``--parents``/``--relative`` with an
     #: unknowable first component, or a destination that will BE the copy).
     bulk_names: tuple[str, ...] | None = None
+    #: Resolved source -> destination relation for ``op == "move"`` (``mv``).
+    move_relation: MoveRelation | None = None
 
 
 @dataclass(frozen=True)
@@ -8452,7 +8479,46 @@ class _Walker:
 
     def _ln(self, args: list[Expanded]) -> None:
         operands, flags = _operands(args, frozenset({"-t", "--target-directory"}))
-        if not (_has_short(flags, "s") or "--symbolic" in flags) or len(operands) < 2:
+        if not (_has_short(flags, "s") or "--symbolic" in flags):
+            return
+        target_dirs = _cluster_value(args, "t", "--target-directory")
+        if target_dirs:
+            # ``ln -s -t DIR TARGET...`` creates ``DIR/<basename(TARGET)> -> TARGET``;
+            # record the link in ``linked``/``link_targets`` so later commands
+            # (e.g. ``mv a DIR/TARGET/file``) resolve through it, without
+            # calling ``_create`` (provenance only records plain 2-operand form).
+            dest_dir = target_dirs[-1]
+            if dest_dir.opaque or OPAQUE_MARK in dest_dir.text:
+                return
+            dest_text = dest_dir.text
+            if dest_text.startswith("~"):
+                dest_text, tilde_opaque = _tilde(dest_text, self.state.home)
+                if tilde_opaque:
+                    return
+            dir_abs, _ = _absolute(dest_text, self.state.cwd)
+            if dir_abs is None:
+                return
+            for pointee in operands:
+                if pointee.opaque or OPAQUE_MARK in pointee.text or not pointee.text:
+                    self.linked.add(dir_abs.rstrip("/") or "/")
+                    continue
+                base = os.path.basename(pointee.text.rstrip("/"))
+                if not base or base in (".", ".."):
+                    self.linked.add(dir_abs.rstrip("/") or "/")
+                    continue
+                link_path = os.path.join(dir_abs, base)
+                self.linked.add(link_path.rstrip("/"))
+                self._name(link_path)
+                if (
+                    pointee.pattern is None
+                    and not pointee.empty
+                    and not _credential_paths_in(pointee, self.state.credential_paths)
+                ):
+                    key = self._landing(link_path)
+                    if key is not None:
+                        self._set_link(key, pointee.text)
+            return
+        if len(operands) < 2:
             return
         for link, pointee in self._loop_links(operands[-1], operands[0]):
             self._ln_one(link, pointee, args, operands, flags)
@@ -8582,29 +8648,197 @@ class _Walker:
         for w in roots:
             self._add(w, "delete", "find", selected=selected)
 
+    def _build_move_relation(
+        self,
+        src: Expanded,
+        dest: Expanded | None,
+        *,
+        force_dir: bool,
+        no_target_dir: bool,
+        no_clobber: bool,
+        invalid: bool = False,
+    ) -> MoveRelation:
+        """Compute the per-source landing path and clobber state for ``mv``."""
+        st = self.state
+        src_opaque = src.opaque or OPAQUE_MARK in src.text or CREDENTIAL_MARK in src.text
+        dst_opaque = (
+            dest is None or dest.opaque or OPAQUE_MARK in dest.text or CREDENTIAL_MARK in dest.text
+        )
+        src_path = _absolute(src.text, st.cwd)[0] if not src_opaque else None
+        dst_path = _absolute(dest.text, st.cwd)[0] if dest is not None and not dst_opaque else None
+        if (
+            invalid
+            or dest is None
+            or src_opaque
+            or dst_opaque
+            or src.pattern is not None
+            or dest.pattern is not None
+            or src.empty
+            or dest.empty
+            or src.vanished
+            or dest.vanished
+            or ".." in src.text.split("/")
+            or ".." in dest.text.split("/")
+            or st.cwd_fan
+            or st.cwd_later_unknown
+            or (st.private_cwd and (not src.text.startswith("/") or not dest.text.startswith("/")))
+        ):
+            return MoveRelation(
+                source_path=src_path,
+                destination_path=dst_path,
+                landed_path=None,
+                destination_exists=None,
+                clobber=None,
+                resolved=False,
+            )
+        src_abs, src_unk = _absolute(src.text, st.cwd)
+        dst_abs, dst_unk = _absolute(dest.text, st.cwd)
+        if src_unk or dst_unk or src_abs is None or dst_abs is None:
+            return MoveRelation(
+                source_path=src_abs,
+                destination_path=dst_abs,
+                landed_path=None,
+                destination_exists=None,
+                clobber=None,
+                resolved=False,
+            )
+        dst_stripped = dst_abs.rstrip("/") or "/"
+        # Any opaque link created earlier in this command covering ``dst_abs``
+        # (or any covering same-command link whose pointee is not known in
+        # ``link_targets``) leaves the landed destination unknown -> fail closed.
+        for prefix in self.opaque_linked:
+            if dst_stripped == prefix or dst_stripped.startswith(prefix.rstrip("/") + "/"):
+                return MoveRelation(
+                    source_path=src_abs,
+                    destination_path=dst_abs,
+                    landed_path=None,
+                    destination_exists=None,
+                    clobber=None,
+                    resolved=False,
+                )
+        covering = [
+            ln
+            for ln in self.linked
+            if dst_stripped == ln or dst_stripped.startswith(ln.rstrip("/") + "/")
+        ]
+        if any(self._landing(ln) not in self.link_targets for ln in covering):
+            return MoveRelation(
+                source_path=src_abs,
+                destination_path=dst_abs,
+                landed_path=None,
+                destination_exists=None,
+                clobber=None,
+                resolved=False,
+            )
+        # Resolve both ``follow_last=True`` (for directory-mode detection and
+        # joining into a symlinked directory) and ``follow_last=False`` (for
+        # non-directory destinations whose parent components may traverse
+        # pre-existing or same-command symlinks).
+        dst_landing_follow = self._landing(dst_abs, follow_last=True)
+        dst_landing_parent = self._landing(dst_abs, follow_last=False)
+        if dst_landing_follow is None or dst_landing_parent is None:
+            return MoveRelation(
+                source_path=src_abs,
+                destination_path=dst_abs,
+                landed_path=None,
+                destination_exists=None,
+                clobber=None,
+                resolved=False,
+            )
+        try:
+            dst_is_dir = bool(
+                force_dir
+                or (
+                    not no_target_dir
+                    and (dest.text.endswith("/") or os.path.isdir(dst_landing_follow))
+                )
+            )
+        except OSError:
+            return MoveRelation(
+                source_path=src_abs,
+                destination_path=dst_abs,
+                landed_path=None,
+                destination_exists=None,
+                clobber=None,
+                resolved=False,
+            )
+        if dst_is_dir:
+            base = os.path.basename(src_abs.rstrip("/"))
+            if not base or base in (".", ".."):
+                return MoveRelation(
+                    source_path=src_abs,
+                    destination_path=dst_abs,
+                    landed_path=None,
+                    destination_exists=None,
+                    clobber=None,
+                    resolved=False,
+                )
+            landed = os.path.normpath(os.path.join(dst_landing_follow, base))
+        else:
+            landed = os.path.normpath(dst_landing_parent)
+        try:
+            dest_exists = os.path.lexists(landed) or landed in self.link_targets
+        except OSError:
+            return MoveRelation(
+                source_path=src_abs,
+                destination_path=dst_abs,
+                landed_path=landed,
+                destination_exists=None,
+                clobber=None,
+                resolved=False,
+            )
+        clobber = bool(dest_exists and not no_clobber)
+        return MoveRelation(
+            source_path=src_abs,
+            destination_path=dst_abs,
+            landed_path=landed,
+            destination_exists=dest_exists,
+            clobber=clobber,
+            resolved=True,
+        )
+
     def _mv(self, args: list[Expanded], stdin_fed: bool) -> None:
-        operands, flags = _operands(args, _MV_VALUE_FLAGS)
-        target_dir = None
-        for k, w in enumerate(args):
-            if w.text in ("-t", "--target-directory") and k + 1 < len(args):
-                target_dir = args[k + 1]
-            elif w.text.startswith("--target-directory="):
-                target_dir = w
+        operands, flags, target_dir, no_clobber, no_target_dir, exchange = _parse_mv_args(
+            args, home=self.state.home
+        )
         if stdin_fed:
             self._add_stdin("mv")
+        dest_word: Expanded | None = None
+        dest_is_dir = False
         if target_dir is not None:
             sources = operands
-            if target_dir.text.startswith("--target-directory="):
-                value = target_dir.text.split("=", 1)[1]
-                target_dir = None if target_dir.opaque else Expanded(text=value)
-            if target_dir is not None:
-                self._add_into_dir(target_dir, "mv", sources)
+            dest_word = target_dir
+            dest_is_dir = True
         else:
             sources = operands[:-1]
             if len(operands) >= 2:
-                self._add_overwrite_dest(operands[-1], "mv", sources, flags)
-        for w in sources:
-            self._add(w, "move", "mv")
+                dest_word = operands[-1]
+                # Multiple sources require directory mode even when the
+                # destination directory does not yet exist on disk (e.g.
+                # ``mkdir new_dir && mv a b new_dir``).
+                if len(sources) > 1 and not no_target_dir:
+                    dest_is_dir = True
+        invalid_mode = exchange or (no_target_dir and (target_dir is not None or len(sources) > 1))
+        # Compute MoveRelation before destination link/name updates mutate
+        # walker state, so destination_exists reflects check-time disk state.
+        relations = [
+            self._build_move_relation(
+                w,
+                dest_word,
+                force_dir=dest_is_dir,
+                no_target_dir=no_target_dir,
+                no_clobber=no_clobber,
+                invalid=invalid_mode,
+            )
+            for w in sources
+        ]
+        if dest_is_dir:
+            if dest_word is not None:
+                self._add_into_dir(dest_word, "mv", sources)
+        elif dest_word is not None:
+            self._add_overwrite_dest(dest_word, "mv", sources, flags)
+        for w, relation in zip(sources, relations, strict=True):
+            self._add(w, "move", "mv", move_relation=relation)
 
     def _rsync(self, args: list[Expanded]) -> None:
         operands, flags = _operands(args, _RSYNC_VALUE_FLAGS)
@@ -9354,7 +9588,15 @@ class _Walker:
                     self.state.cwd = saved
 
     # -- recording ---------------------------------------------------------------
-    def _add(self, exp: Expanded, op: str, program: str, *, selected: bool = False) -> None:
+    def _add(
+        self,
+        exp: Expanded,
+        op: str,
+        program: str,
+        *,
+        selected: bool = False,
+        move_relation: MoveRelation | None = None,
+    ) -> None:
         if exp.vanished and not exp.empty:
             return
         pinned = (
@@ -9371,6 +9613,7 @@ class _Walker:
             return
         target = _target(exp, op, program, self.state)
         target.selected = selected
+        target.move_relation = move_relation
         self._unpin_relinked(target, exp.text)
         self._through_new_link(target)
         self.result.targets.append(target)
@@ -9384,7 +9627,27 @@ class _Walker:
             # never truncated (review R1-B1).
             target.opaque = True
             target.opaque_contained = False
+            if target.move_relation is not None:
+                target.move_relation = MoveRelation(
+                    source_path=target.move_relation.source_path,
+                    destination_path=target.move_relation.destination_path,
+                    landed_path=None,
+                    destination_exists=None,
+                    clobber=None,
+                    resolved=False,
+                )
             return
+        if iterations and target.move_relation is not None:
+            # Fanned loop iterations have per-iteration sources/landings; do not
+            # carry iteration-1's resolved non-clobbering relation across them.
+            target.move_relation = MoveRelation(
+                source_path=target.move_relation.source_path,
+                destination_path=target.move_relation.destination_path,
+                landed_path=None,
+                destination_exists=None,
+                clobber=None,
+                resolved=False,
+            )
         for _roots, values in iterations:
             fanned = _fan_out(exp, values)
             extra = _target(fanned, op, program, self.state)
@@ -9844,7 +10107,10 @@ class _Walker:
         if exp.opaque or exp.pattern is not None:
             return
         path, _ = _absolute(exp.text, self.state.cwd)
-        no_target_dir = _has_short(flags or [], "T") or "--no-target-directory" in (flags or [])
+        spec = _MV_FLAGS if program in ("mv", "gmv") else _CP_FLAGS
+        no_target_dir = any(
+            f == "--no-target-directory" or _short_has(f, "T", spec) for f in (flags or [])
+        )
         # A destination this command itself made a link to an existing
         # directory stays that link: the move lands INSIDE it (review R3-1).
         resolved = None if path is None else self._landing(path, follow_last=True)
@@ -11518,7 +11784,13 @@ def _write_surface(
         # Sources and a literal destination are resolver targets; a GLOB
         # destination is not (``_add_overwrite_dest`` skips patterns), so name
         # it here too (review R6-MAJOR-2: ``mv f <state>/s[e]ssions/…``).
-        return _copy_dest(args, _MV_FLAGS), _flags_known(args, _MV_FLAGS)
+        mv_operands, _mv_flags, mv_target_dir, _nc, _ntd, _exch = _parse_mv_args(args, home=home)
+        mv_dests = (
+            [mv_target_dir]
+            if mv_target_dir is not None
+            else (mv_operands[-1:] if len(mv_operands) >= 2 else [])
+        )
+        return mv_dests, _flags_known(args, _MV_FLAGS)
     if name in ("tee",):
         return [], _flags_known(args, _TEE_FLAGS)  # resolver targets
     if name == "curl":
@@ -11653,26 +11925,157 @@ def _cluster_value(args: list[Expanded], letter: str, long: str) -> list[Expande
     return out
 
 
+def _mv_flag_path(word: Expanded, value: str, home: str) -> Expanded:
+    """Build an :class:`Expanded` path extracted from a glued ``-t``/``--target-directory=``."""
+    if not value:
+        return Expanded(text="", empty=["missing target-directory value"], opaque=True)
+    if value.startswith("~"):
+        expanded, tilde_opaque = _tilde(value, home)
+        sliced = _sliced_expanded(word, expanded)
+        if tilde_opaque:
+            sliced.opaque = True
+            sliced.opaque_contained = False
+        return sliced
+    return _sliced_expanded(word, value)
+
+
+def _parse_mv_args(
+    args: list[Expanded], *, home: str
+) -> tuple[list[Expanded], list[str], Expanded | None, bool, bool, bool]:
+    """Parse ``mv`` argv in order (stopping flags at ``--``).
+
+    Returns ``(operands, flags, target_dir, no_clobber, no_target_dir, exchange)``:
+    * Last-flag-wins across ``-n``/``-f``/``-i``/``-u`` and long equivalents
+      (``--no-clobber``, ``--force``, ``--interactive``, ``--update``), both
+      standalone and inside combined short clusters (``-nf``, ``-fn``, ``-ftDIR``).
+    * Handles glued ``-t<dir>``, clustered ``-ft<dir>``, ``-t <dir>``,
+      ``--target-directory=<dir>``, ``--target-directory <dir>`` (and GNU
+      unambiguous ``--t…`` prefixes) plus ``-S``/``--suffix`` and ``--backup``.
+    * Any opaque argument forces ``no_clobber=False`` (fail closed).
+    """
+    operands: list[Expanded] = []
+    flags: list[str] = []
+    target_dir: Expanded | None = None
+    no_clobber = False
+    no_target_dir = False
+    exchange = False
+    has_opaque_arg = False
+    ended = False
+    i = 0
+    while i < len(args):
+        w = args[i]
+        i += 1
+        t = w.text
+        if w.opaque or OPAQUE_MARK in t:
+            has_opaque_arg = True
+            if not w.vanished:
+                operands.append(w)
+            continue
+        if not ended and t == "--":
+            ended = True
+            continue
+        if not ended and t.startswith("--") and len(t) > 2:
+            flags.append(t)
+            key, eq, value = t.partition("=")
+            if len(key) >= 3 and "--target-directory".startswith(key):
+                if eq:
+                    target_dir = _mv_flag_path(w, value, home)
+                elif i < len(args):
+                    target_dir = args[i]
+                    i += 1
+                else:
+                    target_dir = Expanded(
+                        text="", empty=["missing --target-directory value"], opaque=True
+                    )
+            elif len(key) >= 4 and "--suffix".startswith(key):
+                if not eq and i < len(args):
+                    i += 1
+            elif key == "--no-clobber":
+                no_clobber = True
+            elif key == "--update" and eq and value in ("none", "none-fail"):
+                no_clobber = True
+            elif len(key) >= 3 and any(
+                opt.startswith(key) for opt in ("--force", "--interactive", "--update")
+            ):
+                no_clobber = False
+            elif len(key) >= 5 and "--no-target-directory".startswith(key):
+                no_target_dir = True
+            elif len(key) >= 3 and "--exchange".startswith(key):
+                exchange = True
+                no_clobber = False
+            elif key not in (
+                "--backup",
+                "--verbose",
+                "--strip-trailing-slashes",
+                "--debug",
+                "--context",
+            ):
+                # Unknown long flag: never assume no-clobber remains active.
+                no_clobber = False
+            continue
+        if not ended and t.startswith("-") and len(t) > 1:
+            flags.append(t)
+            for idx, ch in enumerate(t[1:], start=1):
+                if ch == "n":
+                    no_clobber = True
+                elif ch in ("f", "i", "u"):
+                    no_clobber = False
+                elif ch == "T":
+                    no_target_dir = True
+                elif ch == "t":
+                    rest = t[idx + 1 :]
+                    if rest:
+                        target_dir = _mv_flag_path(w, rest, home)
+                    elif i < len(args):
+                        target_dir = args[i]
+                        i += 1
+                    else:
+                        target_dir = Expanded(text="", empty=["missing -t value"], opaque=True)
+                    break
+                elif ch == "S":
+                    rest = t[idx + 1 :]
+                    if not rest and i < len(args):
+                        i += 1
+                    break
+                elif ch not in "vbZh":
+                    no_clobber = False
+            continue
+        if w.vanished:
+            continue
+        operands.append(w)
+    if has_opaque_arg:
+        no_clobber = False
+    return operands, flags, target_dir, no_clobber, no_target_dir, exchange
+
+
 def _no_clobber_new(dest: Expanded, flags: list[str], cwd: str | None) -> bool:
     """``cp -n``/``--no-clobber``/``--update=none`` onto a path that does not exist.
 
     Only then is the destination a pure creation. Any flag that can force a
-    replacement (``-f``, ``-i`` — which may be answered yes —, ``--remove-
-    destination``, another ``--update``) keeps it an overwrite, and so does an
-    existing entry (a dangling symlink included), a directory (``cp`` writes
-    INTO it), an opaque or globbed word, or an unknown cwd.
+    replacement (``-f``, ``-i`` — which may be answered yes —, ``-u``,
+    ``--remove-destination``, another ``--update``) keeps it an overwrite, and
+    so does an existing entry (a dangling symlink included), a directory
+    (``cp`` writes INTO it), an opaque or globbed word, or an unknown cwd.
     """
     no_clobber = False
     for flag in flags:
-        if flag in ("--no-clobber", "--update=none"):
+        if flag in ("--no-clobber", "--update=none", "--update=none-fail"):
             no_clobber = True
         elif flag.startswith("--"):
-            if flag.startswith(("--force", "--remove-destination", "--update", "--interactive")):
+            key = flag.partition("=")[0]
+            if len(key) >= 3 and any(
+                opt.startswith(key)
+                for opt in ("--force", "--remove-destination", "--update", "--interactive")
+            ):
                 return False
-        elif any(c in flag[1:] for c in "fi"):
-            return False
-        elif _short_has(flag, "n", _CP_FLAGS):
-            no_clobber = True
+        elif flag.startswith("-") and len(flag) > 1:
+            for ch in flag[1:]:
+                if ch in "fiu":
+                    return False
+                if ch == "n":
+                    no_clobber = True
+                if f"-{ch}" in _CP_FLAGS.values:
+                    break
     if not no_clobber or dest.opaque or dest.pattern is not None or not dest.text:
         return False
     path, _ = _absolute(dest.text, cwd)

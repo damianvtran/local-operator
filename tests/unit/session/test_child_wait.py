@@ -93,6 +93,25 @@ async def test_a_coder_child_holds_wait_but_not_task_or_wake(tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
+async def test_child_session_accessor_returns_only_the_attached_live_child(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
+    parent = _parent(tmp_path)
+    assert parent.subagent_comms.child_session("unknown") is None
+    assert parent.subagent_comms.child_session(None) is None
+    child = await _coder_child(parent, "job-coder")
+    try:
+        assert parent.subagent_comms.child_session("job-coder") is child
+        parent.subagent_comms.detach("job-coder")
+        assert parent.subagent_comms.child_session("job-coder") is None
+        assert parent.subagent_comms.child_session("unknown") is None
+    finally:
+        await child.dispose()
+        await parent.dispose()
+
+
+@pytest.mark.asyncio
 async def test_a_hub_note_wakes_the_childs_wait_on_its_own_background_job(
     tmp_path, monkeypatch
 ) -> None:

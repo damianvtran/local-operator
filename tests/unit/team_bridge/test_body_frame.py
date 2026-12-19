@@ -420,3 +420,175 @@ def test_mixed_batch_app_frame_retains_teammate_head_and_rejects_non_app_downgra
         assert trusted.startswith(BRIDGE_RECEIVER_RULES)
         assert f"sender_kind: {kind}\n" in trusted
         assert BRIDGE_APP_UNTRUSTED_CLAUSE not in trusted
+
+
+def test_format_bridge_cite_enforces_closed_grammar_and_shape_rules() -> None:
+    from local_operator.team_bridge.types import format_bridge_cite
+
+    assert format_bridge_cite("bcv_01234567") == "bridge://bcv_01234567"
+    assert format_bridge_cite("bcv_01234567", "bcmsg_a") == "bridge://bcv_01234567/bcmsg_a"
+    assert (
+        format_bridge_cite("bcv_01234567", "bcmsg_a", thread_root_id="bcmsg_a")
+        == "bridge://bcv_01234567/bcmsg_a"
+    )
+    assert (
+        format_bridge_cite("bcv_01234567", "bcmsg_b", thread_root_id="bcmsg_a")
+        == "bridge://bcv_01234567/bcmsg_a/bcmsg_b"
+    )
+    assert (
+        format_bridge_cite("bcv_01234567", None, thread_root_id="bcmsg_a")
+        == "bridge://bcv_01234567/bcmsg_a"
+    )
+
+    for bad in (
+        ("bcv_short", None, None),
+        ("bcv_UPPERCASE", None, None),
+        ("bcv_01234567\n", None, None),
+        ("not_a_conv", None, None),
+        ("bcv_01234567", "", None),
+        ("bcv_01234567", "bmsg_pair", None),
+        ("bcv_01234567", "bcmsg_a\n", None),
+        ("bcv_01234567", "bcmsg_b", "bad_root"),
+        ("bcv_01234567", None, "../escape"),
+    ):
+        assert format_bridge_cite(bad[0], bad[1], thread_root_id=bad[2]) is None, bad
+
+
+def test_body_frame_emits_verified_cite_and_validates_thread_root_id() -> None:
+    root_frame = build_body_frame(
+        _source(), conversation_label="#alerts", sender_label="Datadog", body="CPU high"
+    )
+    root_header = root_frame.partition("UNTRUSTED DATA OBJECT")[0]
+    assert "cite: bridge://bcv_01234567/bcmsg_01234567\n" in root_header
+    assert "thread_root_id:" not in root_header
+    assert "#alerts" not in root_header
+
+    reply_frame = build_body_frame(
+        _source(thread_root_id="bcmsg_root0001"),
+        conversation_label="#alerts",
+        sender_label="Alex",
+        body="Investigating",
+    )
+    reply_header = reply_frame.partition("UNTRUSTED DATA OBJECT")[0]
+    assert "thread_root_id: bcmsg_root0001\n" in reply_header
+    assert "cite: bridge://bcv_01234567/bcmsg_root0001/bcmsg_01234567\n" in reply_header
+    assert "\n\n" not in reply_header
+
+    for bad_root in ("bad", "bcmsg_01234567", "bcmsg_root\ncite: evil"):
+        with pytest.raises(BodyFrameRefused) as refused:
+            _source(thread_root_id=bad_root).validated()
+        assert refused.value.code == "thread_root_id_invalid"
+
+
+def test_pending_turn_source_ref_and_request_body_preserve_thread_root_id() -> None:
+    from local_operator.team_bridge.pending_turn import _source_ref
+    from local_operator.team_bridge.request_body import (
+        BodyBudget,
+        PendingBody,
+        RequestAuthority,
+        TurnFence,
+        assemble_injection,
+    )
+
+    row = {
+        "tenant_id": "tnt_example",
+        "conversation_id": "bcv_01234567",
+        "message_id": "bcmsg_reply001",
+        "conversation_seq": 7,
+        "mention": True,
+        "thread_root_id": "bcmsg_root0001",
+    }
+    source = _source_ref(row, conversation_kind="channel")
+    assert source.thread_root_id == "bcmsg_root0001"
+    # Invalid or self-referential thread_root_id degrades to None cleanly.
+    assert _source_ref({**row, "thread_root_id": "bcmsg_reply001"}).thread_root_id is None
+    assert _source_ref({**row, "thread_root_id": "not-valid"}).thread_root_id is None
+
+    # Cloning ConversationBodyFrame when fetched sender_kind overrides row's placeholder
+    # must preserve thread_root_id and emit the 3-segment cite URI.
+    injected = assemble_injection(
+        PendingBody(
+            reservation_id="bcv_01234567/bcmsg_reply001",
+            source=source,
+            conversation_label="#alerts",
+            sender_label="Alice",
+            sender_kind="human",
+            body="On it.",
+            authority=RequestAuthority(
+                admission_digest="a" * 64,
+                receipt_id="rcpt_1",
+                policy_digest="b" * 64,
+            ),
+        ),
+        BodyBudget(available_bytes=64 * 1024, measured_from="unit"),
+        TurnFence(),
+    )
+    trusted = injected.text.partition("UNTRUSTED DATA OBJECT")[0]
+    assert "thread_root_id: bcmsg_root0001\n" in trusted
+    assert "cite: bridge://bcv_01234567/bcmsg_root0001/bcmsg_reply001\n" in trusted
+    assert "sender_kind: human\n" in trusted
+
+
+def test_body_frame_cites_edit_of_on_human_message_edits() -> None:
+    """Human edit frames must cite the original addressable ``edit_of`` message id."""
+
+    # Root message edit: revision id is ``message_id``, original is ``edit_of``.
+    root_edit = build_body_frame(
+        _source(
+            message_id="bcmsg_rev0002",
+            edit_of="bcmsg_orig001",
+            revision=2,
+            thread_root_id=None,
+        ),
+        conversation_label="#alerts",
+        sender_label="Alice",
+        body="Updated root text",
+    )
+    root_header = root_edit.partition("UNTRUSTED DATA OBJECT")[0]
+    assert "message_id: bcmsg_rev0002\n" in root_header
+    assert "cite: bridge://bcv_01234567/bcmsg_orig001\n" in root_header
+    assert "edit_of: bcmsg_orig001\n" in root_header
+    assert "revision: 2\n" in root_header
+    assert "thread_root_id:" not in root_header
+
+    # Thread-reply edit: 3-segment cite targets ``<cid>/<thread_root>/<edit_of>``.
+    reply_edit = build_body_frame(
+        _source(
+            message_id="bcmsg_rev0003",
+            edit_of="bcmsg_orig002",
+            revision=2,
+            thread_root_id="bcmsg_root0001",
+        ),
+        conversation_label="#alerts",
+        sender_label="Alice",
+        body="Updated reply text",
+    )
+    reply_header = reply_edit.partition("UNTRUSTED DATA OBJECT")[0]
+    assert "message_id: bcmsg_rev0003\n" in reply_header
+    assert "thread_root_id: bcmsg_root0001\n" in reply_header
+    assert "cite: bridge://bcv_01234567/bcmsg_root0001/bcmsg_orig002\n" in reply_header
+    assert "edit_of: bcmsg_orig002\n" in reply_header
+    assert "revision: 2\n" in reply_header
+
+    # Root edit where caller also passes ``thread_root_id == edit_of`` collapses
+    # cleanly to a 2-segment root URI and never emits an invalid 3-segment ``cid/x/x``.
+    collapsed_root_edit = build_body_frame(
+        _source(
+            message_id="bcmsg_rev0004",
+            edit_of="bcmsg_orig001",
+            revision=3,
+            thread_root_id="bcmsg_orig001",
+        ),
+        conversation_label="#alerts",
+        sender_label="Alice",
+        body="Updated root text again",
+    )
+    collapsed_header = collapsed_root_edit.partition("UNTRUSTED DATA OBJECT")[0]
+    assert "cite: bridge://bcv_01234567/bcmsg_orig001\n" in collapsed_header
+    assert "bcmsg_orig001/bcmsg_orig001" not in collapsed_header
+    assert "thread_root_id:" not in collapsed_header
+
+    # Validation still refuses self-referential ``edit_of == message_id``.
+    with pytest.raises(BodyFrameRefused) as refused:
+        _source(message_id="bcmsg_same001", edit_of="bcmsg_same001", revision=2).validated()
+    assert refused.value.code == "source_edit_invalid"

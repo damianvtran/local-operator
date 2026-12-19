@@ -224,7 +224,7 @@ def test_assignment_dedup_recursion_budget_never_certifies_unexamined_effects(
     elif kind != "literal" and nesting <= 2:
         assert result.targets
         assert report.builtin_risk == "CRITICAL"
-        assert report.builtin_effect == "refuse-critical"
+        assert report.builtin_effect == "judge"
     else:
         assert "nested shell too deep to resolve" in result.opaque_reasons
         assert report.builtin_risk == "HIGH"

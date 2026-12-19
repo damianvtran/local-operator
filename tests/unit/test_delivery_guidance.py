@@ -175,7 +175,14 @@ def test_delivery_authority_keeps_cost_and_safety_controls_together():
     flat = " ".join(policy.split())
     assert "review/QA/design/UX are `task` subagents, on mesh nodes too" in flat
     assert "`guide://sessions`" in flat
-    assert "authorized release owner" in flat
+    assert "Top-session managers own features end-to-end through release full-auto" in flat
+    assert "Never hunt for feature/service/domain/security/platform owners" in flat
+    assert "seek peer permission" in flat
+    assert "Give each slice one driving session (stable session ID)" in flat
+    assert "root-cause/transition table" in flat
+    assert 'never hunt for an external "owner"' in flat
+    assert "authorized release owner" not in flat
+    assert "one owner (stable session ID)" not in flat
     assert "distinct verified root-cause build/config fixes" in flat
 
 
@@ -673,3 +680,84 @@ def test_agents_md_admits_exactly_one_more_freshness_exception():
         "`guide://delivery`",
     ):
         assert required in policy, required
+
+
+def test_seeds_and_guides_eliminate_owner_permission_gates_and_keep_release_batching():
+    """Built-in manager/aida seeds, coordination guides, and AGENTS.md state
+    full-auto feature ownership without owner-hunting or permission gates, while
+    keeping release-window aggregation clearly scoped to release batching."""
+    manager = load_seed("manager")
+    assert manager is not None
+    manager_flat = " ".join(manager.instructions.split())
+    for required in (
+        "your team owns its features end-to-end through release full-auto",
+        "Never hunt for or wait on feature/service/domain/security/platform owners",
+        "seek peer permission",
+        "collaborate directly with peers on overlapping PRs/sessions without taking over edits",
+        "one driving session (stable session ID)",
+    ):
+        assert required.replace("/ ", "/") in manager_flat.replace("/ ", "/"), required
+    assert "authorized release owner" not in manager_flat
+    assert "naming apps/service accounts/owners" not in manager_flat
+    assert "one stable session ID owner" not in manager_flat
+
+    aida = load_seed("aida")
+    assert aida is not None
+    aida_flat = " ".join(aida.instructions.split())
+    for required in (
+        "Driving managers/sessions own their features end-to-end through release full-auto",
+        'Never message humans or teammates to ask "who owns X"',
+        "seek peer permission",
+        "Check active driving sessions/PRs; send active sessions deltas",
+        "driving session ID",
+        "triage unclaimed active alerts directly without waiting for an assignee",
+        "have the driving session deliver with evidence",
+        "have driving sessions record evidence",
+        "withdraw moot asks via the driving session",
+        "(done, in flight, blocked, driving session)",
+    ):
+        assert required in aida_flat, required
+    for forbidden in (
+        "authorized release owners",
+        "Check ownership; send owners deltas",
+        "owner session ID",
+        "Report who owns it now",
+        "even without an owner",
+        "link the owner/thread",
+        "have the owner deliver",
+        "withdraw moot asks via owner",
+    ):
+        assert forbidden not in aida_flat, forbidden
+
+    bridge = " ".join(
+        (ROOT / "local_operator/guides/team-bridge/GUIDE.md").read_text().replace("**", "").split()
+    )
+    assert 'Never reach out to humans or peers to ask "who owns X"' in bridge
+    assert "Agents own their features end-to-end through release" in bridge
+    assert "Only the local operator and the harness's own approval path" in bridge
+    assert "Only the owner and the harness's own approval path" not in bridge
+    assert "your own organization's admin about the policy" in bridge
+    assert "admin or owner" not in bridge
+
+    peer_msg = " ".join(
+        (ROOT / "local_operator/guides/peer-messaging/GUIDE.md").read_text().split()
+    )
+    assert "verify the target session's actual job/session state" in peer_msg
+    assert "never to seek permission to do your own work or hunt for feature owners" in peer_msg
+    assert "verify the owner's actual job/session state" not in peer_msg
+
+    teams_guide = " ".join((ROOT / "local_operator/guides/teams/GUIDE.md").read_text().split())
+    assert "existing team and its manager session." in teams_guide
+    assert "existing team and its owner." not in teams_guide
+
+    agents_guide = " ".join((ROOT / "local_operator/guides/agents/GUIDE.md").read_text().split())
+    assert "Check actual target session/job state before handing off." in agents_guide
+    assert "completed/paused/failed sessions need explicit" in agents_guide
+    assert "Check actual owner/job state" not in agents_guide
+
+    agents_md = " ".join((ROOT / "AGENTS.md").read_text().replace("**", "").split())
+    assert "Every entry must name a tracking PR or session" in agents_md
+    assert "### One release owner per window" in agents_md
+    assert "Release batching only — not a feature-ownership or permission gate." in agents_md
+    assert "never hunt for feature/service/domain/security/platform owners" in agents_md
+    assert "chore(release): claim release window" in agents_md

@@ -43,5 +43,6 @@
   "tui.notices.temporary_refused": "this chat cannot be made temporary: {reason}",
   "tui.notices.plugin_oauth_waiting_desktop": "{provider}: Finish sign-in in your browser. To cancel, select Stop here.",
   "tui.notices.plugin_oauth_waiting_tui": "{provider}: Finish sign-in in your browser. Press Ctrl+C here to cancel.",
-  "tui.notices.plugin_oauth_not_completed": "Sign-in could not be completed. Close this tab and return to Local Operator."
+  "tui.notices.plugin_oauth_not_completed": "Sign-in could not be completed. Close this tab and return to Local Operator.",
+  "tui.notices.provider_switch_hint": "Switch models with /model."
 }

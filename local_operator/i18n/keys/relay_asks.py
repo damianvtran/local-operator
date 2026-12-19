@@ -9,6 +9,42 @@ from __future__ import annotations
 from ..messages import Msg
 
 
+def arrival_announce(*, title: str, question: str) -> Msg:
+    return Msg("relay.asks.arrival.announce", {"title": title, "question": question})
+
+
+def arrival_answer() -> Msg:
+    return Msg("relay.asks.arrival.answer", {})
+
+
+def arrival_close() -> Msg:
+    return Msg("relay.asks.arrival.close", {})
+
+
+def arrival_many_mixed(*, count: int | float) -> Msg:
+    return Msg("relay.asks.arrival.many_mixed", {"count": count})
+
+
+def arrival_many_same(*, count: int | float, name: str) -> Msg:
+    return Msg("relay.asks.arrival.many_same", {"count": count, "name": name})
+
+
+def arrival_one(*, name: str) -> Msg:
+    return Msg("relay.asks.arrival.one", {"name": name})
+
+
+def arrival_one_unnamed() -> Msg:
+    return Msg("relay.asks.arrival.one_unnamed", {})
+
+
+def arrival_urgent() -> Msg:
+    return Msg("relay.asks.arrival.urgent", {})
+
+
+def bell_waiting(*, count: int | float) -> Msg:
+    return Msg("relay.asks.bell.waiting", {"count": count})
+
+
 def card_choose_any() -> Msg:
     return Msg("relay.asks.card.choose_any", {})
 
@@ -159,6 +195,10 @@ def disclosure_answer_first() -> Msg:
 
 def disclosure_held_shut() -> Msg:
     return Msg("relay.asks.disclosure.held_shut", {})
+
+
+def dock_out_of_date() -> Msg:
+    return Msg("relay.asks.dock.out_of_date", {})
 
 
 def dock_timed_out(*, count: int | float) -> Msg:
@@ -327,6 +367,66 @@ def pending_remember() -> Msg:
 
 def pending_send() -> Msg:
     return Msg("relay.asks.pending.send", {})
+
+
+def queue_arrived(*, count: int | float) -> Msg:
+    return Msg("relay.asks.queue.arrived", {"count": count})
+
+
+def queue_caught_up() -> Msg:
+    return Msg("relay.asks.queue.caught_up", {})
+
+
+def queue_done() -> Msg:
+    return Msg("relay.asks.queue.done", {})
+
+
+def queue_next() -> Msg:
+    return Msg("relay.asks.queue.next", {})
+
+
+def queue_position(*, current: str, total: str) -> Msg:
+    return Msg("relay.asks.queue.position", {"current": current, "total": total})
+
+
+def queue_position_label(*, current: str, total: str) -> Msg:
+    return Msg("relay.asks.queue.position_label", {"current": current, "total": total})
+
+
+def queue_position_short(*, current: str, total: str) -> Msg:
+    return Msg("relay.asks.queue.position_short", {"current": current, "total": total})
+
+
+def queue_previous() -> Msg:
+    return Msg("relay.asks.queue.previous", {})
+
+
+def queue_sent(*, done: str, total: str) -> Msg:
+    return Msg("relay.asks.queue.sent", {"done": done, "total": total})
+
+
+def queue_sent_next(*, done: str, total: str, id: str) -> Msg:
+    return Msg("relay.asks.queue.sent_next", {"done": done, "total": total, "id": id})
+
+
+def queue_show() -> Msg:
+    return Msg("relay.asks.queue.show", {})
+
+
+def queue_timed_out() -> Msg:
+    return Msg("relay.asks.queue.timed_out", {})
+
+
+def queue_view_label() -> Msg:
+    return Msg("relay.asks.queue.view_label", {})
+
+
+def queue_view_list() -> Msg:
+    return Msg("relay.asks.queue.view_list", {})
+
+
+def queue_view_step() -> Msg:
+    return Msg("relay.asks.queue.view_step", {})
 
 
 def row_told() -> Msg:

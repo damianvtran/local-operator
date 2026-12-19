@@ -269,6 +269,11 @@ class DueWake(BaseModel):
     occurrence: int  # 1-based = fired_count + 1 at fire time
     planned_total: int | None = None
     final: bool = False
+    #: Additional occurrences skipped since the load-time catch-up snapshot.
+    #: Load already reports its own count, so repeating that total here would
+    #: deliver the same missed occurrences twice.  This is delivery metadata,
+    #: not schedule or ledger state, and defaults to the legacy punctual shape.
+    skipped_occurrences: int = 0
 
 
 __all__ = [

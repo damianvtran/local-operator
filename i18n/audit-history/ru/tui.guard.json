@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ru",
   "namespace": "tui.guard",
-  "history_sha256": "03d087f290c2034f2baf2cf7a36dc14405e4f69f098df2ffa071d0d867f726c0",
+  "history_sha256": "132de9238fb9e8d5ddfbe6f3151a43420f234f2137e8c999af57baee8d79258d",
   "entries": [
     {
       "locale": "ru",
@@ -418,6 +418,139 @@
       },
       "status": "passed",
       "note": "Independent audit of 20 new safety-signals keys + byte-identity check of 94 pre-existing keys vs 6a35abaf1b passed: idiomatic вы register, accurate consent/privacy disclosures, ё/guillemets/одобрения/учётные данные/сессий compliant, check.py clean. Target ru/tui.guard.json sha256 72c1ffab000acb7df4263f0cb51227724c7c5d6864827454fc59ac59cd52f155."
+    },
+    {
+      "auditor": {
+        "actual_model_source": "Task execution receipts and agent disclosure",
+        "agent": "i18n-auditor",
+        "audit_instance": "first-independent",
+        "date": "2026-12-15",
+        "fallback": "None observed; model history shown in model field.",
+        "findings": 0,
+        "independence": "Distinct translator and auditor session IDs; independent reports supplied by manager.",
+        "independent_from_translator_session": "3149b34dd38c",
+        "model": "anthropic/claude-sonnet-5-5 (initial); openai/gpt-6.3-astra (resumed final)",
+        "result": "passed",
+        "session": "fd093f2c9331",
+        "unresolved_blocker_major": 0
+      },
+      "locale": "ru",
+      "namespace": "tui.guard",
+      "note": "i18n/audits/evidence/ru/tui.guard/gfp1a/record.json Consent A: 29 changes / 143 keys. Consent withdrawal and neutral participation clarified; accept synonymous private/on-off terms and concise status.",
+      "record": "i18n/audits/evidence/ru/tui.guard/gfp1a/record.json",
+      "source_sha256": "bb7f2ee04cceceeb426d7c3ecd1de54c640b28835600e0e7e7d3b61d633d04f0",
+      "status": "passed",
+      "target_sha256": "6f339e203b927de280c53bf6b9e21946f91a674de6bcd7f8ba0e130c6bde1853",
+      "translator": {
+        "actual_model_source": "Task execution receipts and agent disclosure",
+        "agent": "i18n-translator",
+        "date": "2026-12-15",
+        "fallback": "None observed; model history shown in model field.",
+        "model": "anthropic/claude-sonnet-5-5 (initial); openai/gpt-6.3-astra (resumed final)",
+        "scope": "27 original fp_* translations, 16 refinements and 2 grant-status additions on resume; prior 114 unchanged.",
+        "session": "3149b34dd38c"
+      }
+    },
+    {
+      "auditor": {
+        "actual_model_source": "Task execution receipts and agent disclosure",
+        "agent": "i18n-auditor",
+        "audit_instance": "second-independent",
+        "date": "2026-12-15",
+        "fallback": "None observed; model history shown in model field.",
+        "findings": 0,
+        "independence": "Distinct translator and auditor session IDs; independent reports supplied by manager.",
+        "independent_from_first_auditor_session": "fd093f2c9331",
+        "independent_from_translator_session": "3149b34dd38c",
+        "model": "openai/gpt-6.3-astra",
+        "result": "passed",
+        "session": "528c13fd7537",
+        "unresolved_blocker_major": 0
+      },
+      "locale": "ru",
+      "namespace": "tui.guard",
+      "note": "i18n/audits/evidence/ru/tui.guard/gfp1b/record.json Consent B: 29 changes / 143 keys. Minor fp_check delivery ambiguity accepted with explicit pending-choice context. Team/command distinct.",
+      "previous_record": "i18n/audits/evidence/ru/tui.guard/gfp1a/record.json",
+      "record": "i18n/audits/evidence/ru/tui.guard/gfp1b/record.json",
+      "source_sha256": "bb7f2ee04cceceeb426d7c3ecd1de54c640b28835600e0e7e7d3b61d633d04f0",
+      "status": "passed",
+      "target_sha256": "6f339e203b927de280c53bf6b9e21946f91a674de6bcd7f8ba0e130c6bde1853",
+      "translator": {
+        "actual_model_source": "Task execution receipts and agent disclosure",
+        "agent": "i18n-translator",
+        "date": "2026-12-15",
+        "fallback": "None observed; model history shown in model field.",
+        "model": "anthropic/claude-sonnet-5-5 (initial); openai/gpt-6.3-astra (resumed final)",
+        "scope": "27 original fp_* translations, 16 refinements and 2 grant-status additions on resume; prior 114 unchanged.",
+        "session": "3149b34dd38c"
+      }
+    },
+    {
+      "auditor": {
+        "actual_model_source": "Task resume receipt and agent disclosure for PR #5333 remediation",
+        "agent": "i18n-auditor",
+        "audit_instance": "first-independent",
+        "date": "2026-12-15",
+        "fallback": "None observed on this remediation.",
+        "findings": 0,
+        "independence": "Distinct translator and auditor session IDs; independent reports supplied by manager.",
+        "independent_from_translator_session": "3149b34dd38c",
+        "model": "openai/gpt-6.3-astra",
+        "result": "passed",
+        "session": "fd093f2c9331",
+        "unresolved_blocker_major": 0
+      },
+      "locale": "ru",
+      "namespace": "tui.guard",
+      "note": "i18n/audits/evidence/ru/tui.guard/gfp2a/record.json PR #5333 audit A, 3 fp_usage_* / 146; 143 unchanged. “Передача отключена” versus “Не передавались”; natural aspect and explicit “только чтение”.",
+      "previous_record": "i18n/audits/evidence/ru/tui.guard/gfp1b/record.json",
+      "record": "i18n/audits/evidence/ru/tui.guard/gfp2a/record.json",
+      "source_sha256": "fc4b64cb2c87b65fe26f5a0ac3bb5fcb0763149e5f90648acac995470c69f32b",
+      "status": "passed",
+      "target_sha256": "97a1f8cac1659b64aff7e356af0ba08dc8b12fdf899df6c170d674a37e1c921a",
+      "translator": {
+        "actual_model_source": "Task resume receipt and agent disclosure for PR #5333 remediation",
+        "agent": "i18n-translator",
+        "date": "2026-12-15",
+        "fallback": "None observed on this remediation.",
+        "model": "openai/gpt-6.3-astra",
+        "scope": "3 fp_usage_* additions only; the previous 143 keys are unchanged.",
+        "session": "3149b34dd38c"
+      }
+    },
+    {
+      "auditor": {
+        "actual_model_source": "Task resume receipt and agent disclosure for PR #5333 remediation",
+        "agent": "i18n-auditor",
+        "audit_instance": "second-independent",
+        "date": "2026-12-15",
+        "fallback": "None observed on this remediation.",
+        "findings": 0,
+        "independence": "Distinct translator and auditor session IDs; independent reports supplied by manager.",
+        "independent_from_first_auditor_session": "fd093f2c9331",
+        "independent_from_translator_session": "3149b34dd38c",
+        "model": "openai/gpt-6.3-astra",
+        "result": "passed",
+        "session": "528c13fd7537",
+        "unresolved_blocker_major": 0
+      },
+      "locale": "ru",
+      "namespace": "tui.guard",
+      "note": "i18n/audits/evidence/ru/tui.guard/gfp2b/record.json PR #5333 audit B, 3 fp_usage_* / 146; 143 unchanged. “Передача отключена” versus “Не передавались” is precise; read-only clearly attached to session.",
+      "previous_record": "i18n/audits/evidence/ru/tui.guard/gfp2a/record.json",
+      "record": "i18n/audits/evidence/ru/tui.guard/gfp2b/record.json",
+      "source_sha256": "fc4b64cb2c87b65fe26f5a0ac3bb5fcb0763149e5f90648acac995470c69f32b",
+      "status": "passed",
+      "target_sha256": "97a1f8cac1659b64aff7e356af0ba08dc8b12fdf899df6c170d674a37e1c921a",
+      "translator": {
+        "actual_model_source": "Task resume receipt and agent disclosure for PR #5333 remediation",
+        "agent": "i18n-translator",
+        "date": "2026-12-15",
+        "fallback": "None observed on this remediation.",
+        "model": "openai/gpt-6.3-astra",
+        "scope": "3 fp_usage_* additions only; the previous 143 keys are unchanged.",
+        "session": "3149b34dd38c"
+      }
     }
   ]
 }

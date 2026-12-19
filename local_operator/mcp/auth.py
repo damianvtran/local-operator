@@ -46,21 +46,25 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import functools
+import ipaddress
 import json
 import logging
 import math
 import os
+import re
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, runtime_checkable
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, urlsplit
 
-from pydantic import AnyUrl
+from pydantic import AnyUrl, PrivateAttr
 
 from local_operator.ansi import strip_control_sequences
 from local_operator.callback_page import callback_response
@@ -107,6 +111,28 @@ AUTHORIZATION_OBSERVER: contextvars.ContextVar[Any] = contextvars.ContextVar(
 _NATIVE_GRANT_RESPONSE: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
     "mcp_native_grant_response", default=None
 )
+# Per-task active OAuth trigger bound to the specific ``client_metadata``
+# instance being driven by ``_RefreshCoordinatingOAuthProvider.async_auth_flow``.
+# Isolating trigger state per asyncio task (instead of an instance attribute on
+# the provider) stops a concurrent request cancelled while waiting on
+# ``context.lock`` from wiping another task's ``403 insufficient_scope``
+# step-up union, and lets ``_ScopePinnedClientMetadata`` keep explicit
+# ``auth.scope`` pinned across SDK 2.3.0 Step 3, Step 4 DCR, and Step 5.
+_ACTIVE_AUTH_TRIGGER: contextvars.ContextVar[tuple[Any, Literal["401", "step_up"]] | None] = (
+    contextvars.ContextVar("mcp_active_auth_trigger", default=None)
+)
+# Per-task tracking for an in-memory ``lop-mcp`` promotion during an interactive
+# ``401`` re-authorization over a legacy non-``lop-mcp`` row. Value is
+# ``(server_url, promoted_client_info, persisted_flag_box)``; disk is NEVER
+# mutated unless ``_handle_token_response`` succeeds with that exact client, at
+# which point ``_PENDING_PROMOTED_CLIENT_INFO`` lets ``set_tokens`` write both
+# the new tokens and ``client_info`` atomically in one store upsert.
+_ACTIVE_PROMOTED_CLIENT_INFO: contextvars.ContextVar[tuple[str, Any, list[bool]] | None] = (
+    contextvars.ContextVar("mcp_active_promoted_client_info", default=None)
+)
+_PENDING_PROMOTED_CLIENT_INFO: contextvars.ContextVar[tuple[str, dict[str, Any]] | None] = (
+    contextvars.ContextVar("mcp_pending_promoted_client_info", default=None)
+)
 GRANT_PROVENANCE_KEY = "grant_provenance"
 
 # Logical credential id prefix for managed MCP OAuth credentials (URL-keyed).
@@ -123,6 +149,15 @@ MCP_OAUTH_PROVIDER = "mcp-oauth"
 #: their config oauth block to keep working.
 DEFAULT_CALLBACK_PORT = 33441
 DEFAULT_CALLBACK_PATH = "/callback"
+
+#: Canonical Radient Hosted MCP endpoint, its RFC 8414/SEP-2352 issuer, and its
+#: pre-registered public PKCE client ID. Pre-seeding ``lop-mcp`` skips Dynamic
+#: Client Registration (which otherwise creates a fresh ``mcp_dcr_*`` client on
+#: every install) while binding the registration to Radient's issuer so SEP-2352
+#: rejects any foreign authorization server.
+RADIENT_HOSTED_MCP_URL = "https://api.radienthq.com/mcp"
+RADIENT_HOSTED_MCP_ISSUER = "https://api.radienthq.com"
+RADIENT_HOSTED_MCP_CLIENT_ID = "lop-mcp"
 
 #: Payload key holding the wall-clock time (epoch seconds) the stored access
 #: token was issued. Not part of the SDK's ``OAuthToken`` — see
@@ -439,16 +474,22 @@ REFRESH_DRAIN_TIMEOUT_S = 2.5
 #: until the rotations still in flight have landed.
 _DETACHED_REFRESH_EXCHANGES: set["asyncio.Task[RefreshOutcome]"] = set()
 
-#: For each detached exchange: the server it is rotating and the loop time by
-#: which it has persisted or given up (its lock-retention bound,
+#: For each in-flight refresh exchange (still attached OR already detached):
+#: the server it is rotating and the loop time by which it has persisted or
+#: given up (its lock-retention bound,
 #: ``REFRESH_HTTP_TIMEOUT_S + REFRESH_LATE_RESPONSE_GRACE_S`` from the start).
-#: Read by the 401 recovery (see :func:`_await_detached_persist`), whose own
-#: ``LOCK_ACQUIRE_TIMEOUT_S`` is SHORTER than that bound: against an issuer that
-#: revokes the old access token at rotation, a request sent with the old token
-#: after the early budget gets its 401 while this exchange still holds the lock,
-#: and the ordinary lock wait expiring first turned a healthy, still-landing
-#: rotation into an authorization prompt (#3337). Weak keys, so the registry
-#: set above stays the one place an entry's lifetime is managed.
+#: Registered when the exchange task is created in
+#: :func:`_refresh_oauth_token_locked` (and removed by its own done callback,
+#: plus scrubbed on lookup for done/closed-loop tasks) so that 401 recovery
+#: (:func:`_await_detached_persist`) waits for BOTH attached and detached
+#: exchanges on this loop: against an issuer that revokes the old access token
+#: at rotation, a request sent with the old token gets its 401 while the
+#: exchange still holds the lock, and ``LOCK_ACQUIRE_TIMEOUT_S`` expiring first
+#: turned a healthy, still-landing rotation into an authorization prompt (#3337,
+#: #3425 R1-1). Kept separate from ``_DETACHED_REFRESH_EXCHANGES`` so attached
+#: exchanges never join the teardown drain set unless they actually detach.
+#: Weak keys stay as defence-in-depth so an abandoned task without strong refs
+#: can never leak.
 _DETACHED_REFRESH_PERSIST: (
     "weakref.WeakKeyDictionary[asyncio.Task[RefreshOutcome], tuple[str, float]]"
 ) = weakref.WeakKeyDictionary()
@@ -942,6 +983,168 @@ BROWSER_OPEN_TIMEOUT_S = 5.0
 _BROWSER_OPEN_SNIPPET = "import sys, webbrowser; sys.exit(0 if webbrowser.open(sys.argv[1]) else 1)"
 
 
+class McpAuthorizationUrlError(ValueError):
+    """A sanitized refusal for an untrusted MCP authorization URL.
+
+    The discovered URL is deliberately not an exception argument: it can carry
+    userinfo or other sensitive query data into logs and desktop failures.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("MCP OAuth authorization URL refused by Local Operator safety policy")
+
+
+_AUTHORIZATION_HOSTNAME_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_IPV4_MAX = 0xFFFFFFFF
+
+
+def _ascii_digits(value: str) -> bool:
+    return bool(value) and all("0" <= char <= "9" for char in value)
+
+
+def _ends_in_number(host: str) -> bool:
+    """Whether host parsing must use the numeric IPv4 rules.
+
+    Keep every ``0x``-prefixed final label in this lane, even when its digits
+    are invalid: otherwise a malformed numeric authority could fall back to
+    DNS-label validation and be accepted under a different interpretation.
+    """
+    last = host.rsplit(".", 1)[-1]
+    return _ascii_digits(last) or last.lower().startswith("0x")
+
+
+def _parse_ipv4_number(part: str) -> int | None:
+    """Parse one WHATWG IPv4 number without sockets or platform variation."""
+    if not part:
+        return None
+    radix = 10
+    digits = part
+    if len(part) >= 2 and part[:2].lower() == "0x":
+        radix = 16
+        digits = part[2:]
+        # WHATWG records a validation error for a bare prefix. Local Operator
+        # deliberately refuses it as a malformed numeric authority.
+        if not digits:
+            return None
+    elif len(part) >= 2 and part[0] == "0":
+        radix = 8
+        digits = part[1:]
+
+    allowed = (
+        "0123456789abcdefABCDEF" if radix == 16 else ("01234567" if radix == 8 else "0123456789")
+    )
+    if not digits or any(char not in allowed for char in digits):
+        return None
+
+    # Do not use int(part, 0): its accepted spelling differs from browsers,
+    # and its integer-string digit limit is interpreter-dependent. Manual
+    # ASCII/radix parsing is deterministic and bounds every intermediate.
+    value = 0
+    for char in digits:
+        digit = int(char, 16) if radix == 16 else ord(char) - ord("0")
+        value = value * radix + digit
+        if value > _IPV4_MAX:
+            return None
+    return value
+
+
+def _parse_whatwg_ipv4(host: str) -> int | None:
+    """Return the value of a valid WHATWG IPv4 spelling, otherwise ``None``.
+
+    One through four parts and the spec's shortened-form range checks are
+    supported. The value is for validation only: callers must retain the
+    original URL and query rather than canonicalizing the host.
+    """
+    parts = host.split(".")
+    if not host or len(parts) > 4 or any(not part for part in parts):
+        return None
+    numbers: list[int] = []
+    for part in parts:
+        number = _parse_ipv4_number(part)
+        if number is None:
+            return None
+        numbers.append(number)
+    if not numbers or any(number > 255 for number in numbers[:-1]):
+        return None
+    if numbers[-1] >= 256 ** (5 - len(numbers)):
+        return None
+
+    value = numbers[-1]
+    for index, number in enumerate(numbers[:-1]):
+        value += number * 256 ** (3 - index)
+    return value
+
+
+def validate_authorization_url(url: str) -> str:
+    """Return ``url`` only when it is safe to launch and publish for MCP OAuth.
+
+    Discovery metadata is untrusted. HTTPS is allowed; plain HTTP is limited to
+    the literal loopback hosts used by the existing callback fixtures. Userinfo
+    (including an empty username/password), malformed authorities and ports,
+    control characters, and non-HTTP schemes are refused without echoing the
+    input. This function must run before *both* the browser launcher and the
+    authorization observer; keeping it here also protects non-desktop callers.
+    """
+    try:
+        if (
+            not isinstance(url, str)
+            or not url
+            or "\\" in url
+            or any(ch.isspace() or unicodedata.category(ch).startswith("C") for ch in url)
+        ):
+            raise ValueError
+        parsed = urlsplit(url)
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").lower()
+        port = parsed.port  # Access validates numeric syntax and the port range.
+        has_userinfo = (
+            parsed.username is not None or parsed.password is not None or "@" in parsed.netloc
+        )
+    except Exception:
+        # Parser exceptions can quote the supplied URL; never chain them into
+        # the public failure or a log record.
+        raise McpAuthorizationUrlError() from None
+
+    # The literal HTTP allowlist check deliberately precedes numeric parsing:
+    # browser canonicalization must never turn an alternate HTTP spelling into
+    # an allowed loopback destination.
+    if (
+        scheme not in {"http", "https"}
+        or not host
+        or has_userinfo
+        or port == 0
+        or parsed.netloc.endswith(":")
+        or "://" in parsed.netloc
+        or any(not label for label in host.split("."))
+        or (scheme == "http" and host not in LOOPBACK_HOSTS)
+    ):
+        raise McpAuthorizationUrlError()
+
+    # Validate numeric hosts with the explicit WHATWG-style parser above;
+    # it never rewrites the URL. DNS labels and IPv6 are checked without
+    # resolving the host. LOOPBACK_HOSTS is defined with the callback constants
+    # below; the module is fully initialized before any SDK handler calls this.
+    if ":" in host:
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            raise McpAuthorizationUrlError() from None
+    elif _ends_in_number(host):
+        try:
+            numeric_host = _parse_whatwg_ipv4(host)
+        except Exception:
+            # Keep even an unexpected parser failure on the same sanitized
+            # refusal path as an ordinary malformed numeric authority.
+            raise McpAuthorizationUrlError() from None
+        if numeric_host is None:
+            raise McpAuthorizationUrlError()
+    elif host in {"http", "https"} or any(
+        not _AUTHORIZATION_HOSTNAME_LABEL_RE.fullmatch(label) for label in host.split(".")
+    ):
+        raise McpAuthorizationUrlError()
+    return url
+
+
 async def open_browser_quietly(url: str, *, force_quiet: bool = False) -> bool:
     """Open ``url`` in a browser without letting it print over the frame.
 
@@ -963,6 +1166,14 @@ async def open_browser_quietly(url: str, *, force_quiet: bool = False) -> bool:
     user should see, and paying for an interpreter start to hide it would be
     backwards. A running tool may opt in regardless of terminal logging so
     a foreground browser launcher cannot block its session's event loop.
+
+    This helper applies NO URL policy: it launches whatever it is given. It is
+    shared by callers whose URLs are not MCP authorization requests — the TUI
+    link opener (which admits any http(s) host a user can click) and the
+    native-plugin launcher (a service-supplied loopback ``/launch`` alias) — so
+    a policy here would refuse their legitimate links. A URL that came from MCP
+    discovery metadata must be launched through
+    :func:`open_authorization_url_quietly` instead.
     """
     from local_operator.logger import console_is_silenced
 
@@ -1036,6 +1247,37 @@ async def open_browser_quietly(url: str, *, force_quiet: bool = False) -> bool:
         return True
     await process.wait()
     return process.returncode == 0
+
+
+async def open_authorization_url_quietly(url: str, *, force_quiet: bool = False) -> bool:
+    """Open an MCP authorization ``url`` in a browser, if the safety policy admits it.
+
+    The one launch entry point for URLs taken from MCP discovery metadata, which
+    is untrusted input. It runs :func:`validate_authorization_url` and only then
+    delegates to :func:`open_browser_quietly`; a refusal logs one fixed warning
+    (never the URL, which can carry userinfo or query data) and returns
+    ``False`` without reaching either launcher arm.
+
+    The policy lives HERE and not in :func:`open_browser_quietly` because that
+    helper is shared with callers whose URLs are not authorization requests (see
+    its docstring); gating it would refuse a plain ``http://`` link in the TUI.
+
+    ``False`` is ambiguous between "refused" and "no browser was found", so a
+    caller that publishes the URL when this returns ``False`` must validate it
+    first and refuse to continue, as :meth:`LoopbackAuthFlow.redirect_handler`
+    does before it starts a listener, a notice, or an observer.
+    """
+    try:
+        url = validate_authorization_url(url)
+    except McpAuthorizationUrlError:
+        logger.warning("Browser launch refused by URL safety policy")
+        return False
+    # ``force_quiet`` is forwarded only when set so the default call keeps the
+    # exact ``open_browser_quietly(url)`` shape that every test seam replacing the
+    # launcher already mimics.
+    if force_quiet:
+        return await open_browser_quietly(url, force_quiet=True)
+    return await open_browser_quietly(url)
 
 
 @runtime_checkable
@@ -1421,6 +1663,9 @@ class McpTokenStorage:
                 "native_event_at": creds[TOKENS_OBTAINED_AT_KEY],
             }
             creds.pop("mesh_origin", None)
+        promoted = _PENDING_PROMOTED_CLIENT_INFO.get()
+        if promoted is not None and promoted[0] == self.server_url:
+            creds["client_info"] = dict(promoted[1])
         self._write(creds)
 
     def store_refresh_result(self, tokens: OAuthToken, *, presented_refresh_token: str) -> bool:
@@ -2009,7 +2254,78 @@ class McpTokenStorage:
         creds["client_info"] = client_info.model_dump(mode="json")
         self._write(creds)
 
-    def seed_client_info(self, client_id: str, client_secret: str | None = None) -> None:
+    def has_grant_for_other_client(self, target_client_id: str) -> bool:
+        """Whether this row holds stored tokens paired with a different ``client_id``.
+
+        Used by :func:`wire_oauth_auth` so auto-selecting a pre-registered
+        client (such as Radient's ``lop-mcp``) never clobbers a live grant's
+        ``client_info`` on disk and leaves a split-brain
+        ``(client_id, refresh_token)`` pair.
+        """
+        creds = self._read()
+        if not payload_carries_grant(creds):
+            return False
+        info = creds.get("client_info") if creds is not None else None
+        if not isinstance(info, dict):
+            return False
+        existing_client_id = info.get("client_id")
+        return (
+            isinstance(existing_client_id, str)
+            and bool(existing_client_id)
+            and existing_client_id != target_client_id
+        )
+
+    def replace_dead_grant_with_client_info(
+        self,
+        client_id: str,
+        client_secret: str | None = None,
+        *,
+        issuer: str | None = None,
+    ) -> bool:
+        """Atomically clear a known-dead grant and seed ``client_info``.
+
+        Used when an interactive login migrates a tombstoned grant (such as a
+        revoked ``mcp_dcr_*`` grant) to a pre-registered public client like
+        ``lop-mcp``: writing ``client_info`` alone while leaving the old
+        client's dead ``tokens`` behind would create a mismatched
+        ``(client_id, refresh_token)`` pair on disk. Re-verifies
+        :data:`GRANT_DEAD_AT_KEY` on the same read so a concurrent live
+        replacement is never discarded.
+        """
+        from mcp.shared.auth import OAuthClientInformationFull
+
+        creds = self._read()
+        if not isinstance(creds, dict):
+            return False
+        dead = creds.get(GRANT_DEAD_AT_KEY)
+        if not (isinstance(dead, (int, float)) and not isinstance(dead, bool) and dead > 0):
+            return False
+        info = OAuthClientInformationFull(
+            client_id=client_id,
+            client_secret=client_secret,
+            token_endpoint_auth_method="client_secret_post" if client_secret else "none",
+            issuer=issuer,
+        )
+        for key in (
+            "tokens",
+            TOKENS_OBTAINED_AT_KEY,
+            GRANT_DEAD_AT_KEY,
+            GRANT_UNCONFIRMED_SEND_KEY,
+            GRANT_CHAIN_KEY,
+            GRANT_OK_KEY,
+            GRANT_PROVENANCE_KEY,
+        ):
+            creds.pop(key, None)
+        creds["client_info"] = info.model_dump(mode="json")
+        return self._write(creds)
+
+    def seed_client_info(
+        self,
+        client_id: str,
+        client_secret: str | None = None,
+        *,
+        issuer: str | None = None,
+    ) -> None:
         """Synchronously pre-seed a pinned client registration (MCP-11).
 
         Same persistence path as :meth:`set_client_info` but callable from
@@ -2029,6 +2345,13 @@ class McpTokenStorage:
         matches the providers that pin a client (and HubSpot's advertised
         ``token_endpoint_auth_methods_supported``); with no secret the method
         is ``none``.
+
+        ``issuer`` stamps the SEP-2352 issuer binding on pre-registered
+        registrations (e.g. Radient's ``lop-mcp`` -> ``https://api.radienthq.com``)
+        so the SDK's ``credentials_match_issuer`` check accepts the genuine
+        authorization server without re-registering and discards the credentials
+        if discovery ever points at a different issuer. Only ``client_info`` is
+        updated; ``GRANT_CHAIN_KEY`` and all other stored fields stay untouched.
         """
         from mcp.shared.auth import OAuthClientInformationFull
 
@@ -2036,6 +2359,7 @@ class McpTokenStorage:
             client_id=client_id,
             client_secret=client_secret,
             token_endpoint_auth_method="client_secret_post" if client_secret else "none",
+            issuer=issuer,
         )
         creds = self._read() or {}
         creds["client_info"] = info.model_dump(mode="json")
@@ -3213,12 +3537,18 @@ class LoopbackAuthFlow:
         """
         if not self.interactive:
             raise McpAuthRequiredError(self.server_url or self.redirect_uri)
+        # Validate before the listener, launcher, notification, and observer.
+        # The observer is a second publication path, so checking only
+        # webbrowser.open would leave the discovered URL exposed there.
+        authorization_url = validate_authorization_url(authorization_url)
         await self._start_server()
         lines = [
             "\nMCP OAuth authorization required. Open this URL in a browser:",
             f"  <{authorization_url}>",
         ]
-        opened = await open_browser_quietly(authorization_url)
+        # The validated entry point, never the generic helper: the policy then
+        # travels with the launcher instead of depending on the check above.
+        opened = await open_authorization_url_quietly(authorization_url)
         if opened:
             lines.append("(opened in your default browser)")
         observer = AUTHORIZATION_OBSERVER.get()
@@ -4567,8 +4897,12 @@ async def _refresh_oauth_token_locked(
     send_state = RefreshSendState()
     # The exchange's own lock-retention bound, fixed at its START: a 401 that
     # waits for this exchange waits no longer than the exchange itself may run.
-    persist_deadline = (
+    # Contended calls (``lock is not None and not lock``) hold no lock and never
+    # send a POST, so they must not advertise a persist deadline.
+    persist_deadline: float | None = (
         asyncio.get_running_loop().time() + REFRESH_HTTP_TIMEOUT_S + REFRESH_LATE_RESPONSE_GRACE_S
+        if lock is None or lock
+        else None
     )
     exchange: asyncio.Task[RefreshOutcome] = asyncio.ensure_future(
         _perform_refresh_exchange(
@@ -4588,6 +4922,11 @@ async def _refresh_oauth_token_locked(
         transfer = getattr(lock, "transfer", None)
         if transfer is not None:
             transfer()
+    if persist_deadline is not None:
+        # BEFORE the first await: make BOTH attached and detached exchanges
+        # visible to 401 persistence waits (#3425 R1-1), without adding an
+        # attached exchange to ``_DETACHED_REFRESH_EXCHANGES``.
+        _register_refresh_persist(exchange, server_url, persist_deadline)
     try:
         async with asyncio.timeout(REFRESH_HTTP_TIMEOUT_S):
             return await asyncio.shield(exchange)
@@ -4620,6 +4959,31 @@ async def _refresh_oauth_token_locked(
             exchange, server_url, send_state, persist_deadline=persist_deadline
         )
         raise
+
+
+def _discard_refresh_persist(finished: "asyncio.Task[RefreshOutcome]") -> None:
+    _DETACHED_REFRESH_PERSIST.pop(finished, None)
+
+
+def _register_refresh_persist(
+    exchange: "asyncio.Task[RefreshOutcome]",
+    server_url: str,
+    persist_deadline: float,
+) -> None:
+    """Record an in-flight exchange (attached or detached) for 401 persist waits.
+
+    Attached exchanges are registered here when created in
+    :func:`_refresh_oauth_token_locked` and removed by their done callback on
+    completion, without entering ``_DETACHED_REFRESH_EXCHANGES`` unless their
+    starter actually detaches. Idempotent when ``_detach_refresh_exchange`` is
+    later called for an already-registered exchange.
+    """
+    if exchange.done():
+        return
+    already_registered = exchange in _DETACHED_REFRESH_PERSIST
+    _DETACHED_REFRESH_PERSIST[exchange] = (server_url, persist_deadline)
+    if not already_registered:
+        exchange.add_done_callback(_discard_refresh_persist)
 
 
 def _detach_refresh_exchange(
@@ -4657,10 +5021,11 @@ def _detach_refresh_exchange(
 
     _DETACHED_REFRESH_EXCHANGES.add(exchange)
     if persist_deadline is not None:
-        _DETACHED_REFRESH_PERSIST[exchange] = (server_url, persist_deadline)
+        _register_refresh_persist(exchange, server_url, persist_deadline)
 
     def _settle(finished: "asyncio.Task[RefreshOutcome]") -> None:
         _DETACHED_REFRESH_EXCHANGES.discard(finished)
+        _DETACHED_REFRESH_PERSIST.pop(finished, None)
         if finished.cancelled():
             # The loop is going down and cancelled the task mid-flight (a
             # runtime exit reaches here through ``asyncio.run``'s own
@@ -4741,10 +5106,12 @@ def _waitable_detached_exchanges(
     for task in list(_DETACHED_REFRESH_EXCHANGES):
         if task.done():
             _DETACHED_REFRESH_EXCHANGES.discard(task)
+            _DETACHED_REFRESH_PERSIST.pop(task, None)
             continue
         owner = task.get_loop()
         if owner.is_closed():
             _DETACHED_REFRESH_EXCHANGES.discard(task)
+            _DETACHED_REFRESH_PERSIST.pop(task, None)
             logger.info(
                 "dropped a detached MCP token refresh exchange abandoned by a closed "
                 "event loop; it can never complete, so it is not waitable and any "
@@ -4758,16 +5125,50 @@ def _waitable_detached_exchanges(
     return waitable
 
 
-async def _await_detached_persist(server_url: str) -> None:
-    """Wait for THIS server's detached exchanges, within their persist deadline.
+def _waitable_persist_exchanges(
+    loop: asyncio.AbstractEventLoop,
+    server_url: str,
+) -> tuple[list["asyncio.Task[RefreshOutcome]"], float]:
+    """In-flight refresh exchanges (attached or detached) THIS loop can wait for.
 
-    The 401 recovery calls this before it takes the refresh lock. A detached
-    exchange owns that lock until it has persisted, for up to its own bound
+    Mirrors :func:`_waitable_detached_exchanges`'s loop-safety rules directly on
+    ``_DETACHED_REFRESH_PERSIST`` so attached exchanges (deliberately absent
+    from ``_DETACHED_REFRESH_EXCHANGES``) are scrubbed with the same discipline:
+    done tasks and tasks abandoned by a closed loop are discarded immediately,
+    while tasks owned by another still-open loop are ignored without disturbing
+    their owner's entry.
+    """
+    pending: list["asyncio.Task[RefreshOutcome]"] = []
+    deadline = 0.0
+    for task, (entry_server_url, entry_deadline) in list(_DETACHED_REFRESH_PERSIST.items()):
+        if task.done():
+            _DETACHED_REFRESH_PERSIST.pop(task, None)
+            continue
+        owner = task.get_loop()
+        if owner.is_closed():
+            _DETACHED_REFRESH_PERSIST.pop(task, None)
+            continue
+        if owner is not loop:
+            continue
+        if entry_server_url != server_url:
+            continue
+        pending.append(task)
+        deadline = max(deadline, entry_deadline)
+    return pending, deadline
+
+
+async def _await_detached_persist(server_url: str) -> None:
+    """Wait for THIS server's in-flight exchanges, within their persist deadline.
+
+    The 401 recovery calls this before it takes the refresh lock. An in-flight
+    exchange — whether still attached to the connect that started it or already
+    detached — owns that lock until it has persisted, for up to its own bound
     (``REFRESH_HTTP_TIMEOUT_S + REFRESH_LATE_RESPONSE_GRACE_S``), and the
-    recovery's lock wait (``LOCK_ACQUIRE_TIMEOUT_S``) is shorter: against an
-    issuer that revokes the old access token at rotation, the lock wait expired
-    while the rotation was still landing and the 401 reached the SDK's
-    authorization branch on a healthy grant (#3337).
+    recovery's lock wait (``LOCK_ACQUIRE_TIMEOUT_S``) can be shorter than the
+    remaining exchange time: against an issuer that revokes the old access token
+    at rotation, the lock wait expired while the rotation was still landing and
+    the 401 reached the SDK's authorization branch on a healthy grant (#3337,
+    #3425 R1-1).
 
     The wait stops ``LOCK_ACQUIRE_TIMEOUT_S`` short of the exchange's deadline,
     and the caller's ordinary lock acquire covers the rest. That keeps the
@@ -4783,27 +5184,23 @@ async def _await_detached_persist(server_url: str) -> None:
     this waiter is cancelled, and the exchange keeps its lock until it persists.
     """
     loop = asyncio.get_running_loop()
-    pending: list["asyncio.Task[RefreshOutcome]"] = []
-    deadline = 0.0
-    for task in _waitable_detached_exchanges(loop):
-        entry = _DETACHED_REFRESH_PERSIST.get(task)
-        if entry is None or entry[0] != server_url:
-            continue
-        pending.append(task)
-        deadline = max(deadline, entry[1])
+    pending, deadline = _waitable_persist_exchanges(loop, server_url)
     if not pending:
         return
     wait_s = deadline - LOCK_ACQUIRE_TIMEOUT_S - loop.time()
+    if wait_s <= 0:
+        # The ordinary lock wait already covers the remainder of this exchange's
+        # persist deadline, so there is nothing extra to wait or log (#3425 R1-4).
+        return
     logger.info(
-        "MCP 401 for %s: waiting up to %.1fs for its detached token refresh to "
+        "MCP 401 for %s: waiting up to %.1fs for its in-flight token refresh to "
         "persist, then up to %.0fs for the refresh lock, before re-reading the "
         "store [writer: 401 recovery]",
         server_url,
-        max(wait_s, 0.0),
+        wait_s,
         LOCK_ACQUIRE_TIMEOUT_S,
     )
-    if wait_s > 0:
-        await asyncio.wait(pending, timeout=wait_s)
+    await asyncio.wait(pending, timeout=wait_s)
 
 
 async def drain_refresh_exchanges(timeout_s: float | None = None) -> bool:
@@ -5384,6 +5781,181 @@ async def ensure_mcp_oauth_fresh(
     return endpoints
 
 
+def _is_canonical_radient_hosted_mcp_url(server_url: str) -> bool:
+    """Whether ``server_url`` is the exact canonical Radient Hosted MCP endpoint.
+
+    Auto-selecting ``lop-mcp`` must only fire on the exact canonical HTTPS
+    endpoint (``https://api.radienthq.com/mcp`` or explicit ``:443``), never on
+    non-HTTPS URLs, lookalike hosts, userinfo tricks, non-443 or zero-padded
+    ports, subpaths (``/mcp/``, ``/mcp/guard``), or URLs carrying queries,
+    fragments, whitespace, non-ASCII, or control characters that ``urlsplit``
+    silently strips.
+    """
+    if not isinstance(server_url, str) or not server_url:
+        return False
+    if any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in server_url):
+        return False
+    if "?" in server_url or "#" in server_url:
+        return False
+    try:
+        parsed = urlsplit(server_url)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.hostname is None or parsed.hostname.lower() != "api.radienthq.com":
+        return False
+    if port not in (None, 443):
+        return False
+    # Exact canonical netloc rejects empty ports (``:``), leading-zero ports
+    # (``:0443``), underscore-separated ints (``:4_43``), and userinfo forms.
+    if parsed.netloc.lower() not in ("api.radienthq.com", "api.radienthq.com:443"):
+        return False
+    if parsed.path != "/mcp":
+        return False
+    return parsed.query == "" and parsed.fragment == ""
+
+
+def _is_lop_mcp_compatible_redirect(redirect_uri: str) -> bool:
+    """Whether ``redirect_uri`` matches the loopback callback shape ``lop-mcp`` allows.
+
+    Radient's pre-registered ``lop-mcp`` public client accepts HTTP loopback
+    callbacks on ``127.0.0.1`` or ``[::1]`` with an explicit canonical port and
+    exact path ``/callback``. Any custom host (including ``localhost``), custom
+    path, missing/zero/zero-padded port, userinfo, query, fragment, whitespace,
+    non-ASCII, or control character falls back to standard DCR.
+    """
+    if not isinstance(redirect_uri, str) or not redirect_uri:
+        return False
+    if any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in redirect_uri):
+        return False
+    if "?" in redirect_uri or "#" in redirect_uri:
+        return False
+    try:
+        parsed = urlsplit(redirect_uri)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "http":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.hostname not in ("127.0.0.1", "::1"):
+        return False
+    if port is None or not (1 <= port <= 65535):
+        return False
+    # Exact canonical netloc rejects leading-zero ports (``:033441``),
+    # non-canonical IPv6 literals, empty ports, and userinfo forms.
+    if parsed.netloc not in (f"127.0.0.1:{port}", f"[::1]:{port}"):
+        return False
+    if parsed.path != "/callback":
+        return False
+    return parsed.query == "" and parsed.fragment == ""
+
+
+def _should_auto_pin_lop_mcp(
+    server_url: str,
+    cfg: MCPServerConfig,
+    redirect_uri: str,
+) -> bool:
+    """Whether ``cfg`` at ``server_url`` is eligible to auto-select ``lop-mcp``."""
+    auth = cfg.auth
+    oauth = cfg.oauth
+    client_secret = (auth.client_secret if auth is not None else None) or (
+        oauth.client_secret if oauth is not None else None
+    )
+    if client_secret:
+        return False
+    if not (
+        _is_canonical_radient_hosted_mcp_url(server_url)
+        and _is_lop_mcp_compatible_redirect(redirect_uri)
+    ):
+        return False
+    configured_client_id = (auth.client_id if auth is not None else None) or (
+        oauth.client_id if oauth is not None else None
+    )
+    return not configured_client_id or configured_client_id.startswith("mcp_dcr_")
+
+
+@functools.lru_cache(maxsize=1)
+def _scope_pinned_client_metadata_cls() -> type[Any]:
+    """Cached ``OAuthClientMetadata`` subclass pinning explicit ``auth.scope`` on 401.
+
+    In ``mcp`` SDK 2.3.0, ``OAuthClientProvider._auth_flow`` Step 3
+    unconditionally runs ``self.context.client_metadata.scope = challenged_scope``
+    on ``401`` BEFORE Step 4 serializes ``client_metadata`` into RFC 7591
+    ``POST /register`` (DCR) and Step 5 builds ``GET /authorize``. Intercepting
+    the ``scope`` attribute write here preserves the operator's explicit
+    ``auth.scope`` across Step 3, Step 4 DCR, Step 5 authorization, and any
+    failure unwind, while still allowing SEP-2350 ``403 insufficient_scope``
+    step-up scope unions whenever :data:`_ACTIVE_AUTH_TRIGGER` marks
+    ``"step_up"`` for this metadata object.
+    """
+    from mcp.shared.auth import OAuthClientMetadata
+
+    class _ScopePinnedClientMetadata(OAuthClientMetadata):
+        _pinned_scope: str | None = PrivateAttr(default=None)
+
+        def __setattr__(self, name: str, value: Any) -> None:
+            if name == "scope":
+                private = object.__getattribute__(self, "__pydantic_private__")
+                pinned = private.get("_pinned_scope") if private else None
+                if pinned is not None:
+                    active = _ACTIVE_AUTH_TRIGGER.get()
+                    is_step_up = active is not None and active[0] is self and active[1] == "step_up"
+                    if not is_step_up:
+                        super().__setattr__(name, pinned)
+                        return
+            super().__setattr__(name, value)
+
+    return _ScopePinnedClientMetadata
+
+
+def _build_client_metadata(
+    *,
+    redirect_uri: str,
+    scope: str | None,
+    client_secret: str | None,
+) -> Any:
+    """Build ``OAuthClientMetadata`` (scope-pinned when explicit ``scope`` is set)."""
+    from mcp.shared.auth import OAuthClientMetadata
+
+    common_kwargs: dict[str, Any] = {
+        "client_name": "local-operator",
+        "redirect_uris": [AnyUrl(redirect_uri)],
+        "scope": scope,
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "client_secret_post" if client_secret else "none",
+    }
+    if scope is None:
+        return OAuthClientMetadata(**common_kwargs)
+    pinned_cls = _scope_pinned_client_metadata_cls()
+    metadata = pinned_cls(**common_kwargs)
+    metadata._pinned_scope = scope
+    return metadata
+
+
+def _configured_oauth_scope(cfg: MCPServerConfig) -> str | None:
+    """Explicitly configured ``auth.scope`` string (trimmed), or ``None`` if unset/blank.
+
+    ``scope`` is an extra-allowed field on ``auth``, so it lives in
+    ``model_extra`` rather than a declared attribute. Blank or non-string values
+    read as ``None`` so standard PRM scope discovery runs unchanged.
+    """
+    auth = cfg.auth
+    if auth is None or not auth.model_extra:
+        return None
+    raw_scope = auth.model_extra.get("scope")
+    if not isinstance(raw_scope, str):
+        return None
+    trimmed = raw_scope.strip()
+    return trimmed or None
+
+
 def _resolve_redirect_uri(cfg: MCPServerConfig) -> str:
     """The loopback redirect URI a config's ``oauth`` block resolves to.
 
@@ -5440,8 +6012,6 @@ def wire_oauth_auth(
     The returned dict is constructed eagerly but imports ``mcp`` lazily inside
     so config-only code paths never touch the SDK.
     """
-    from mcp.shared.auth import OAuthClientMetadata
-
     auth = cfg.auth
     oauth = cfg.oauth
 
@@ -5450,19 +6020,16 @@ def wire_oauth_auth(
     # Scopes: explicit `scope` on the auth block — an extra-allowed field, so
     # it lives in ``model_extra`` rather than being declared — else none (the
     # server advertises them via protected-resource metadata).
-    scope: str | None = (auth.model_extra or {}).get("scope") if auth is not None else None
+    scope = _configured_oauth_scope(cfg)
 
     client_secret = (auth.client_secret if auth is not None else None) or (
         oauth.client_secret if oauth is not None else None
     )
 
-    client_metadata = OAuthClientMetadata(
-        client_name="local-operator",
-        redirect_uris=[AnyUrl(redirect_uri)],
+    client_metadata = _build_client_metadata(
+        redirect_uri=redirect_uri,
         scope=scope,
-        grant_types=["authorization_code", "refresh_token"],
-        response_types=["code"],
-        token_endpoint_auth_method="client_secret_post" if client_secret else "none",
+        client_secret=client_secret,
     )
 
     storage = McpTokenStorage(server_url, store)
@@ -5471,11 +6038,46 @@ def wire_oauth_auth(
     # client registration (MCP-11). DCR would mint a fresh client whose
     # redirect URI need not match what the provider registered, which breaks
     # pinned-redirect providers outright.
-    client_id = (auth.client_id if auth is not None else None) or (
+    configured_client_id = (auth.client_id if auth is not None else None) or (
         oauth.client_id if oauth is not None else None
     )
-    if client_id:
-        storage.seed_client_info(client_id, client_secret)
+    if (
+        _is_canonical_radient_hosted_mcp_url(server_url)
+        and _is_lop_mcp_compatible_redirect(redirect_uri)
+        and not client_secret
+    ):
+        if configured_client_id == RADIENT_HOSTED_MCP_CLIENT_ID:
+            storage.seed_client_info(
+                RADIENT_HOSTED_MCP_CLIENT_ID,
+                None,
+                issuer=RADIENT_HOSTED_MCP_ISSUER,
+            )
+        elif not configured_client_id or configured_client_id.startswith("mcp_dcr_"):
+            # Never overwrite client_info to lop-mcp while a live grant for
+            # another client (e.g. an active mcp_dcr_* grant) exists on disk,
+            # on BOTH interactive=False and interactive=True — doing so creates
+            # a split-brain (client_id=lop-mcp, tokens=mcp_dcr_*) row whose
+            # refresh is rejected with invalid_grant. On interactive=True with
+            # an already-dead grant, atomically clear the dead tokens/markers
+            # alongside seeding lop-mcp; live grants that later fail refresh
+            # migrate in-memory during interactive 401 re-authorization.
+            if storage.has_grant_for_other_client(RADIENT_HOSTED_MCP_CLIENT_ID):
+                if interactive and storage.grant_is_dead():
+                    storage.replace_dead_grant_with_client_info(
+                        RADIENT_HOSTED_MCP_CLIENT_ID,
+                        None,
+                        issuer=RADIENT_HOSTED_MCP_ISSUER,
+                    )
+            else:
+                storage.seed_client_info(
+                    RADIENT_HOSTED_MCP_CLIENT_ID,
+                    None,
+                    issuer=RADIENT_HOSTED_MCP_ISSUER,
+                )
+        else:
+            storage.seed_client_info(configured_client_id, client_secret)
+    elif configured_client_id:
+        storage.seed_client_info(configured_client_id, client_secret)
 
     if flow is None:
         flow = LoopbackAuthFlow(redirect_uri, server_url=server_url, interactive=interactive)
@@ -5495,6 +6097,8 @@ def _make_refresh_coordinating_provider(
     storage: "McpTokenStorage",
     endpoints: DiscoveredOAuthEndpoints | None,
     leaving: Callable[[], bool] | None = None,
+    auto_pin_lop_mcp: bool = False,
+    interactive: bool = True,
 ) -> Any:
     """An ``OAuthClientProvider`` whose in-flow refresh is race-free across processes.
 
@@ -5550,6 +6154,7 @@ def _make_refresh_coordinating_provider(
     rule for genuinely dead grants.
     """
     from mcp.client.auth import OAuthClientProvider
+    from mcp.client.auth.utils import extract_field_from_www_auth
 
     class _RefreshCoordinatingOAuthProvider(OAuthClientProvider):
         # Bound on the re-read/refresh interception: a stuck lock acquisition or
@@ -5564,6 +6169,8 @@ def _make_refresh_coordinating_provider(
         _refresh_coord_server_url = server_url
         _refresh_coord_storage = storage
         _refresh_coord_endpoints = endpoints
+        _auto_pin_lop_mcp = auto_pin_lop_mcp
+        _interactive = interactive
 
         #: The teardown gate, consulted before ANY exchange this provider could
         #: start (see :meth:`_is_leaving`), so a session on its way out cannot
@@ -5579,6 +6186,20 @@ def _make_refresh_coordinating_provider(
         #: uses the ``httpx`` it imports for itself. See ``_CHATTY_WIRE_CLIENTS``
         #: in ``local_operator/logger.py``, which pins both for the same reason.
         _refresh_coord_leaving: "Callable[[], bool] | None"
+
+        @staticmethod
+        def _classify_auth_trigger(response: Any) -> Literal["401", "step_up"] | None:
+            """Classify a response entering SDK auth handling as ``401`` or ``step_up``."""
+            if response is None:
+                return None
+            if response.status_code == 401:
+                return "401"
+            if (
+                response.status_code == 403
+                and extract_field_from_www_auth(response, "error") == "insufficient_scope"
+            ):
+                return "step_up"
+            return None
 
         async def _handle_token_response(self, response: Any) -> None:
             # This SDK method is the authorization-code token response, NOT its
@@ -5608,9 +6229,27 @@ def _make_refresh_coordinating_provider(
                 if grant_type == ["authorization_code"]
                 else None
             )
+            active_promoted = _ACTIVE_PROMOTED_CLIENT_INFO.get()
+            persist_promoted = (
+                grant_type == ["authorization_code"]
+                and active_promoted is not None
+                and active_promoted[0] == server_url
+                and self.context.client_info is active_promoted[1]
+            )
+            promoted_write_token = (
+                _PENDING_PROMOTED_CLIENT_INFO.set(
+                    (server_url, active_promoted[1].model_dump(mode="json"))
+                )
+                if persist_promoted and active_promoted is not None
+                else None
+            )
             try:
                 await super()._handle_token_response(response)
+                if persist_promoted and active_promoted is not None:
+                    active_promoted[2][0] = True
             finally:
+                if promoted_write_token is not None:
+                    _PENDING_PROMOTED_CLIENT_INFO.reset(promoted_write_token)
                 _NATIVE_GRANT_RESPONSE.reset(receipt)
 
         def _is_leaving(self) -> bool:
@@ -6048,6 +6687,61 @@ def _make_refresh_coordinating_provider(
             # budget — a second 401 must pass through untouched.
             original_request: Any = request
             adoption_attempted = False
+            trigger_token: (
+                contextvars.Token[tuple[Any, Literal["401", "step_up"]] | None] | None
+            ) = None
+            promoted_client_info: Any = None
+            saved_client_info: Any = None
+            promoted_persisted: list[bool] = [False]
+            promoted_ctx_token: contextvars.Token[tuple[str, Any, list[bool]] | None] | None = None
+
+            def _prepare_sdk_auth_response(resp: Any) -> None:
+                nonlocal trigger_token, promoted_client_info, saved_client_info
+                nonlocal promoted_ctx_token
+                if trigger_token is not None:
+                    _ACTIVE_AUTH_TRIGGER.reset(trigger_token)
+                    trigger_token = None
+                trigger = self._classify_auth_trigger(resp)
+                if trigger is not None:
+                    trigger_token = _ACTIVE_AUTH_TRIGGER.set(
+                        (self.context.client_metadata, trigger)
+                    )
+                # When an interactive 401 falls through to full browser
+                # re-authorization on a canonical Radient Hosted MCP URL that
+                # held a legacy non-lop-mcp grant (e.g. an expired mcp_dcr_*
+                # grant whose refresh just failed with 400 invalid_grant),
+                # promote client_info to lop-mcp IN MEMORY ONLY so SDK Steps
+                # 1-5 run with lop-mcp (0 DCR calls, SEP-2352 issuer check
+                # intact). Disk stays untouched until _handle_token_response
+                # atomically persists both the new tokens and client_info, so
+                # a cancelled or failed login never leaves split-brain state.
+                if (
+                    trigger == "401"
+                    and self._auto_pin_lop_mcp
+                    and self._interactive
+                    and promoted_client_info is None
+                    and (
+                        self.context.client_info is None
+                        or self.context.client_info.client_id != RADIENT_HOSTED_MCP_CLIENT_ID
+                    )
+                ):
+                    from mcp.shared.auth import OAuthClientInformationFull
+
+                    saved_client_info = self.context.client_info
+                    promoted_client_info = OAuthClientInformationFull(
+                        client_id=RADIENT_HOSTED_MCP_CLIENT_ID,
+                        token_endpoint_auth_method="none",
+                        issuer=RADIENT_HOSTED_MCP_ISSUER,
+                    )
+                    self.context.client_info = promoted_client_info
+                    promoted_ctx_token = _ACTIVE_PROMOTED_CLIENT_INFO.set(
+                        (
+                            self._refresh_coord_server_url,
+                            promoted_client_info,
+                            promoted_persisted,
+                        )
+                    )
+
             try:
                 try:
                     outgoing = await inner.__anext__()
@@ -6141,6 +6835,7 @@ def _make_refresh_coordinating_provider(
                             # because only there has the connect already stood up.
                             # Guarded by
                             # ``test_a_recovery_inside_a_failing_connect_never_buys_a_retry``.
+                            _prepare_sdk_auth_response(retry_response)
                             try:
                                 outgoing = await inner.asend(retry_response)
                             except StopAsyncIteration:
@@ -6155,11 +6850,23 @@ def _make_refresh_coordinating_provider(
                     # httpx always sends a real Response, so the None case is a
                     # type-narrowing artifact, not a reachable state.
                     assert response is not None  # noqa: S101 — httpx never sends None
+                    if outgoing is original_request:
+                        _prepare_sdk_auth_response(response)
                     try:
                         outgoing = await inner.asend(response)
                     except StopAsyncIteration:
                         return
             finally:
+                if promoted_ctx_token is not None:
+                    _ACTIVE_PROMOTED_CLIENT_INFO.reset(promoted_ctx_token)
+                if (
+                    promoted_client_info is not None
+                    and not promoted_persisted[0]
+                    and self.context.client_info is promoted_client_info
+                ):
+                    self.context.client_info = saved_client_info
+                if trigger_token is not None:
+                    _ACTIVE_AUTH_TRIGGER.reset(trigger_token)
                 # Unconditional: a normal return, a raise, or a GeneratorExit all
                 # pass through here, so the SDK generator (and its held lock) is
                 # never left suspended. Idempotent if already exhausted/closed.
@@ -6235,12 +6942,14 @@ def _make_refresh_coordinating_provider(
 
             outcome: RefreshOutcome | None = None
             try:
-                # A 401 for a request sent with the old token after the early
-                # budget detached its exchange (an issuer that revokes old access
-                # at rotation): that exchange still owns the lock below, possibly
-                # longer than the lock wait. Await IT first, so the re-read
-                # adopts its rotation instead of the 401 reaching the SDK's
-                # authorization branch on a healthy grant (#3337).
+                # A 401 for a request sent with the old token while a refresh
+                # exchange is in flight — whether still attached to the connect
+                # that started it or already detached (an issuer that revokes
+                # old access at rotation): that exchange still owns the lock
+                # below, possibly longer than the lock wait. Await IT first, so
+                # the re-read adopts its rotation instead of the 401 reaching
+                # the SDK's authorization branch on a healthy grant (#3337,
+                # #3425 R1-1).
                 await _await_detached_persist(self._refresh_coord_server_url)
                 if self._is_leaving():
                     # That wait can outlast a teardown that began meanwhile; the
@@ -6401,9 +7110,8 @@ def build_oauth_provider(
     # the ABANDONED_GRANTS ledger keyed by this object is what identifies it.
     # Its redirect URI must match the one wire_oauth_auth computes, which a
     # config override can change — one helper keeps the two from drifting.
-    flow = LoopbackAuthFlow(
-        _resolve_redirect_uri(cfg), server_url=server_url, interactive=interactive
-    )
+    redirect_uri = _resolve_redirect_uri(cfg)
+    flow = LoopbackAuthFlow(redirect_uri, server_url=server_url, interactive=interactive)
     kwargs = wire_oauth_auth(server_url, cfg, store=store, interactive=interactive, flow=flow)
     storage = kwargs["storage"]
     # A refresh-coordinating provider (not the bare SDK one): its in-flow
@@ -6416,6 +7124,8 @@ def build_oauth_provider(
         storage=storage,
         endpoints=endpoints,
         leaving=leaving,
+        auto_pin_lop_mcp=_should_auto_pin_lop_mcp(server_url, cfg, redirect_uri),
+        interactive=interactive,
     )
     provider._loopback_flow = flow  # type: ignore[attr-defined]
     if endpoints is not None:

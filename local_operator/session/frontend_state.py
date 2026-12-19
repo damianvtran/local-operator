@@ -89,7 +89,12 @@ from local_operator.session.channel_spend import (
     combine,
 )
 from local_operator.session.history_window import DisplayHistoryWindow
-from local_operator.session.runtime.inline_ui_egress import InlineUiEvents
+from local_operator.session.runtime.inline_ui_egress import (
+    InlineUiEvents,
+    filter_provider_carrier,
+    fit_provider_carrier,
+    strip_null_inline_ui_rows,
+)
 from local_operator.session.runtime.types import RUNNING_SUBAGENT_STATUSES
 from local_operator.session.spend import (
     SessionSpend,
@@ -4216,13 +4221,26 @@ def _resume_live_text(live: list[dict[str, Any]], message_id: str) -> _LiveText 
     return None
 
 
+def _base_live_inline_ui(sidecar: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Keep local ``_live_inline_ui`` free of provider-login placements and null-only rows."""
+    if sidecar is None:
+        return None
+    filtered = filter_provider_carrier({"inline_ui": sidecar}, capable=False)
+    return strip_null_inline_ui_rows(filtered.get("inline_ui"))
+
+
 class FrontendSessionState(BaseModel):
     """Versioned JSON-safe source of truth for one standard terminal UI."""
 
     model_config = ConfigDict(extra="allow")
 
     # Owned by the same immutable cut as live_events; never in a generic dump.
+    # ``_live_inline_ui`` is base-only (no ``provider-login`` placements or
+    # null-only rows) for local consumers such as TUI reconnect seeds;
+    # ``_live_inline_ui_provider`` keeps the full provider-bearing seed for
+    # :func:`sync_wire_payload` when serving negotiated wire viewers.
     _live_inline_ui: dict[str, Any] | None = PrivateAttr(default=None)
+    _live_inline_ui_provider: dict[str, Any] | None = PrivateAttr(default=None)
     _live_text: _LiveText | None = PrivateAttr(default=None)
     _live_ordinal: int = PrivateAttr(default=0)
 
@@ -5187,7 +5205,11 @@ def job_trajectory_wire_value(rows: Any) -> list[dict[str, Any]]:
 
 
 def sync_wire_payload(
-    sync: FrontendSync, *, inline_ui_capable: bool = False, desktop: bool = False
+    sync: FrontendSync,
+    *,
+    inline_ui_capable: bool = False,
+    inline_ui_provider_login: bool = False,
+    desktop: bool = False,
 ) -> dict[str, Any]:
     """Serialize one attach snapshot with job trajectories left OUT.
 
@@ -5312,11 +5334,23 @@ def sync_wire_payload(
         # remote ask instead of the Asks panel.
         _bound_usage_diagnostics_in_place(payload, snapshot)
         _yield_asks_when_the_frame_has_no_room(snapshot, payload)
+        wire_sidecar = (
+            sync.snapshot._live_inline_ui_provider
+            if sync.snapshot._live_inline_ui_provider is not None
+            else sync.snapshot._live_inline_ui
+        )
         # Only desktop treats a body as a replacement. Other consumers append
         # the delta even on rebind, so their seed must not change underneath them.
         if desktop and sync.snapshot._live_text is not None:
             _restore_desktop_text(
-                payload, snapshot, sync.snapshot._live_text, sync.snapshot._live_inline_ui
+                payload,
+                snapshot,
+                sync.snapshot._live_text,
+                (
+                    wire_sidecar
+                    if inline_ui_capable and inline_ui_provider_login
+                    else sync.snapshot._live_inline_ui
+                ),
             )
         # The inline UI sidecar attaches LAST, after every yield above: it is
         # an optional enrichment of a live row whose prose already rides the
@@ -5324,9 +5358,13 @@ def sync_wire_payload(
         # before the ask yield would let a widget payload push an ask the user
         # must answer off the frame. If it does not fit, it is dropped and the
         # client renders the prose fallback until the final message carries it.
-        sidecar = sync.snapshot._live_inline_ui if inline_ui_capable else None
+        sidecar = wire_sidecar if inline_ui_capable else None
         if sidecar:
-            for event in snapshot.get("live_events", []):
+            candidate = payload
+            candidate_snapshot = candidate.get("snapshot", {})
+            message_id = ""
+            attached = False
+            for event in candidate_snapshot.get("live_events", []):
                 if (
                     isinstance(event, dict)
                     and event.get("type") == "message_update"
@@ -5335,9 +5373,37 @@ def sync_wire_payload(
                     and message_id in sidecar["messages"]
                 ):
                     event["inline_ui"] = copy.deepcopy(sidecar)
-                    if _frame_line_bytes(payload) > _MODEL_CATALOGUE_LINE_LIMIT:
-                        event.pop("inline_ui")
+                    attached = True
                     break
+            if attached:
+
+                def fit_base(base: dict[str, Any]) -> dict[str, Any]:
+                    # This is exactly the old base-only attachment rule, with
+                    # null-only rows stripped so a provider-only live seed never
+                    # ships a synthetic ``{msg_id: None}`` tombstone to base
+                    # viewers. Only after base fits may a provider spend the
+                    # remaining room.
+                    for event in base.get("snapshot", {}).get("live_events", []):
+                        if not isinstance(event, dict) or event.get("type") != "message_update":
+                            continue
+                        message = event.get("message") or {}
+                        if message.get("id") == message_id:
+                            cleaned = strip_null_inline_ui_rows(event.get("inline_ui"))
+                            if cleaned is None:
+                                event.pop("inline_ui", None)
+                            else:
+                                event["inline_ui"] = cleaned
+                                if _frame_line_bytes(base) > _MODEL_CATALOGUE_LINE_LIMIT:
+                                    event.pop("inline_ui", None)
+                            break
+                    return base
+
+                payload = fit_provider_carrier(
+                    candidate,
+                    capable=inline_ui_capable and inline_ui_provider_login,
+                    fit_base=fit_base,
+                    fits=lambda frame: (_frame_line_bytes(frame) <= _MODEL_CATALOGUE_LINE_LIMIT),
+                )
     return payload
 
 
@@ -7696,7 +7762,7 @@ class FrontendStateStore:
         # of a large session, where this copy-and-freeze of a 2,000-job roster
         # was ~0.5 s held on the serving loop (PR #4012, QA round 1, Q1).
         self._state = frozen if frozen is not None else freeze_new_store_state(state)
-        self._inline_ui_seed = InlineUiEvents(sidecars=True)
+        self._inline_ui_seed = InlineUiEvents(sidecars=True, provider_login=True)
         self._peer_display_fold: Any = None
         self._peer_display_pending: list[dict[str, Any]] = []
         self._subscribers: list[Callable[[FrontendUpdate], None]] = []
@@ -7852,6 +7918,7 @@ class FrontendStateStore:
         if retained:
             state._live_text = previous._live_text
             state._live_inline_ui = previous._live_inline_ui
+            state._live_inline_ui_provider = previous._live_inline_ui_provider
         return state
 
     def live_events_copy(self) -> list[Any]:
@@ -8171,6 +8238,7 @@ class FrontendStateStore:
         if not state.live_events and self._state.live_events:
             state._live_text = None
             state._live_inline_ui = None
+            state._live_inline_ui_provider = None
         self._bump_revisions(self._state, state)
         with self._publish_lock:
             self._state = state
@@ -10595,7 +10663,12 @@ class FrontendStateStore:
             # the mark on the event itself until its (possibly late) relay.
             state._live_ordinal = self._state._live_ordinal + 1
             event._live_ordinal = state._live_ordinal
-            state._live_inline_ui = sidecar if kind == "message_update" else None
+            if kind == "message_update":
+                state._live_inline_ui = _base_live_inline_ui(sidecar)
+                state._live_inline_ui_provider = sidecar
+            else:
+                state._live_inline_ui = None
+                state._live_inline_ui_provider = None
         self._install(state)
 
     def _refuse_peer_cycle_display(

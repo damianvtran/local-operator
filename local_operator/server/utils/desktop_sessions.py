@@ -144,7 +144,10 @@ from local_operator.session.frontend_state import (
     job_trajectory_wire_value,
     sync_wire_payload,
 )
-from local_operator.session.inline_ui import inline_ui_opt_in
+from local_operator.session.inline_ui import (
+    inline_ui_opt_in,
+    inline_ui_provider_login_opt_in,
+)
 from local_operator.session.last_user import last_user_at
 from local_operator.session.model_selection import session_uses_test_hosting
 from local_operator.session.open_frame import (
@@ -178,7 +181,9 @@ from local_operator.session.restored_rows import record_field
 from local_operator.session.retention import (
     DESKTOP_MARKER_NAME,
     DESKTOP_PURPOSE_KEY,
+    DESKTOP_SHAPE_KEY,
     read_desktop_purpose,
+    read_desktop_shape,
     session_activity,
 )
 from local_operator.session.row_clip import (
@@ -195,7 +200,12 @@ from local_operator.session.runtime.inline_ui_egress import (
 from local_operator.session.runtime.inline_ui_egress import (
     InlineUiEvents,
     attach_journal_inline_ui,
+    filter_desktop_provider_login,
+    filter_provider_carrier,
+    fit_provider_carrier,
     journal_inline_ui,
+    restore_provider_carrier,
+    strip_durable_inline_ui_nulls,
     without_desktop_inline_ui,
 )
 from local_operator.session.runtime.types import JOURNAL_ORDER_EVENT
@@ -1331,6 +1341,7 @@ def write_desktop_marker(
     *,
     model: dict[str, Any] | None = None,
     purpose: str | None = None,
+    shape: str | None = None,
 ) -> None:
     """Write the desktop draft marker in the session directory ``path``.
 
@@ -1376,6 +1387,11 @@ def write_desktop_marker(
         # a successor daemon, is shaped identically without anyone having to
         # remember to pass a flag.
         payload[DESKTOP_PURPOSE_KEY] = purpose
+    if shape is not None:
+        # Additive and independent of purpose: omitting shape retains the exact
+        # ordinary-session document, while Computer's ensure route can publish
+        # its copilot shape without claiming the agent-config origin semantics.
+        payload[DESKTOP_SHAPE_KEY] = shape
     # ATOMIC, and the mode is applied BEFORE publication (review R2). The old
     # ``write_text`` then ``chmod`` truncated the authoritative file in place,
     # so a failure between the two left a world-readable marker and a crash
@@ -1610,6 +1626,7 @@ async def _settle_unconfirmed_move(
                 marker_dir,
                 Path(owner),
                 model=stored_draft_model(read_desktop_marker(marker_dir)),
+                shape=read_desktop_shape(marker_dir) or None,
             )
         except OSError as error:
             logger.error(
@@ -1825,6 +1842,7 @@ async def _move_session(bridge: DesktopSessionBridge, requested: str) -> MoveRec
         lambda: stored_draft_model(read_desktop_marker(marker_dir))
     )
     previous_purpose = await asyncio.to_thread(read_desktop_purpose, marker_dir)
+    previous_shape = await asyncio.to_thread(read_desktop_shape, marker_dir)
     previous_marker = await asyncio.to_thread(read_marker)
     try:
         await asyncio.to_thread(
@@ -1833,6 +1851,7 @@ async def _move_session(bridge: DesktopSessionBridge, requested: str) -> MoveRec
             directory,
             model=previous_model,
             purpose=previous_purpose or None,
+            shape=previous_shape or None,
         )
     except OSError as error:
         # THE FIRST MUTATION REFUSES WITH ITS REAL CAUSE, and there is nothing
@@ -1981,7 +2000,14 @@ class PreEncodedFrame(dict[str, Any]):
     subscriber.
     """
 
-    __slots__ = ("encoded_json", "sse_chunk", "byte_len", "_without_inline_ui")
+    __slots__ = (
+        "encoded_json",
+        "sse_chunk",
+        "byte_len",
+        "_without_inline_ui",
+        "_without_provider_login",
+        "_with_provider_login",
+    )
 
     def __init__(self, frame: Mapping[str, Any]) -> None:
         super().__init__(frame)
@@ -1993,6 +2019,8 @@ class PreEncodedFrame(dict[str, Any]):
         # byte length on the wire.
         self.byte_len: int = len(encoded)
         self._without_inline_ui: PreEncodedFrame | None = None
+        self._without_provider_login: PreEncodedFrame | None = None
+        self._with_provider_login: PreEncodedFrame | None = None
 
     def without_inline_ui(self) -> PreEncodedFrame:
         """Return a lazily cached frame with desktop ``inline_ui`` stripped."""
@@ -2005,6 +2033,19 @@ class PreEncodedFrame(dict[str, Any]):
         else:
             self._without_inline_ui = PreEncodedFrame(stripped)
         return self._without_inline_ui
+
+    def with_provider_login(self, capable: bool) -> PreEncodedFrame:
+        """Return the independently encoded variant for one viewer capability."""
+        cached = self._with_provider_login if capable else self._without_provider_login
+        if cached is not None:
+            return cached
+        filtered = filter_desktop_provider_login(self, capable=capable)
+        variant = self if filtered is self else PreEncodedFrame(filtered)
+        if capable:
+            self._with_provider_login = variant
+        else:
+            self._without_provider_login = variant
+        return variant
 
     def __copy__(self) -> dict[str, Any]:
         return dict(self)
@@ -2046,6 +2087,13 @@ class DesktopSubscription:
     #: ``journal_order`` without it and must never meet a wake for a peer
     #: session whose complete read it never declared.
     peer_journal_source: bool = False
+    #: Base inline UI and the authenticated provider capability are selected
+    #: before queue admission, so each subscriber pays only for its own wire form.
+    inline_ui: bool = False
+    inline_ui_provider_login: bool = False
+    #: Raw viewer request, retained so a cold attach can be revalidated before
+    #: the first replay/snapshot admission. None preserves reduced test callers.
+    inline_ui_provider_login_requested: bool | None = None
     expires: float = 0.0
     overflow: bool = False
     #: False until ``events`` has finished the OPEN handshake -- i.e. until the
@@ -2077,6 +2125,21 @@ class DesktopSubscription:
     #: published before ``events`` dequeues it, because the snapshot it triggers
     #: is captured only then -- so further markers would only repeat that work.
     resync_pending: bool = False
+
+
+def _inline_ui_frame_for_subscription(
+    frame: dict[str, Any],
+    sub: DesktopSubscription,
+    *,
+    provider_login_capable: bool | None = None,
+) -> PreEncodedFrame:
+    encoded = frame if isinstance(frame, PreEncodedFrame) else PreEncodedFrame(frame)
+    if not sub.inline_ui:
+        return encoded.without_inline_ui()
+    capable = (
+        sub.inline_ui_provider_login if provider_login_capable is None else provider_login_capable
+    )
+    return encoded.with_provider_login(capable)
 
 
 def _json_copy(value: Any) -> Any:
@@ -3522,18 +3585,53 @@ class DesktopSessionBridge:
             self.attention_refresh = None
         self.attention_served_stale = False
 
-    async def close(self) -> None:
+    async def close(self, *, terminal_frame: tuple[str, dict[str, Any]] | None = None) -> None:
         self._closing = True
         self._order_pending.clear()
         if self._order_correction is not None:
             self._order_correction.cancel()
         if self._source_wait_task is not None:
             self._source_wait_task.cancel()
+        encoded_terminal: PreEncodedFrame | None = None
+        if terminal_frame is not None:
+            kind, payload = terminal_frame
+            self.sequence += 1
+            encoded_terminal = PreEncodedFrame(
+                {
+                    "session_id": self.session_id,
+                    "epoch": self.epoch,
+                    "seq": self.sequence,
+                    "type": kind,
+                    "payload": payload,
+                }
+            )
         for sub in self.subscribers.values():
-            self._disconnect(sub)
+            self._disconnect(sub, terminal=encoded_terminal)
         self._cancel_dwells()
         async with self.lock:
             await self._detach()
+
+    @property
+    def inline_ui_provider_login_capable(self) -> bool:
+        """Whether the authenticated owner accepted base AND provider reads."""
+        remote = self.remote
+        return bool(remote and getattr(remote, "inline_ui_provider_login_capable", False))
+
+    def _sub_provider_login_capable(self, sub: DesktopSubscription) -> bool:
+        """Resolve a subscriber's effective provider-login capability live.
+
+        Route-created subscriptions retain ``inline_ui_provider_login_requested``
+        so cold-to-warm runtime attaches upgrade live delivery and capable-to-
+        uncapable owner transitions revoke it immediately. Direct unit callers
+        leave ``requested`` as ``None`` and keep their explicit flag.
+        """
+        if sub.inline_ui_provider_login_requested is not None:
+            return bool(
+                sub.inline_ui
+                and sub.inline_ui_provider_login_requested
+                and self.inline_ui_provider_login_capable
+            )
+        return bool(sub.inline_ui and sub.inline_ui_provider_login)
 
     @property
     def dwelling(self) -> bool:
@@ -3561,12 +3659,16 @@ class DesktopSessionBridge:
             self.subscribers.pop(sub_id, None)
         self._cancel_passive_dwell()
 
-    def _disconnect(self, sub: DesktopSubscription) -> None:
+    def _disconnect(
+        self, sub: DesktopSubscription, *, terminal: PreEncodedFrame | None = None
+    ) -> None:
         sub.overflow = True
         sub.visible = sub.can_notify = False
         while not sub.queue.empty():
             sub.queue.get_nowait()
         sub.queued_bytes = 0
+        if terminal is not None:
+            sub.queue.put_nowait((terminal, terminal.byte_len))
         sub.queue.put_nowait(None)
 
     def _evict_oldest(self, sub: DesktopSubscription) -> None:
@@ -3750,8 +3852,10 @@ class DesktopSessionBridge:
                 "payload": payload,
             }
         )
-        size = cast(PreEncodedFrame, frame).byte_len
-        if replay and size > REPLAY_BYTES:
+        # Replay retention is charged to the base form first. Optional provider
+        # bytes cannot evict a sibling frame that an old viewer could replay.
+        replay_size = cast(PreEncodedFrame, frame).with_provider_login(False).byte_len
+        if replay and replay_size > REPLAY_BYTES:
             # A FRAME LARGER THAN THE WHOLE REPLAY BUDGET IS NEVER RETAINED.
             # Appending it evicted every retained frame and then itself, so the
             # observable result was already an empty replay; this states it
@@ -3762,8 +3866,8 @@ class DesktopSessionBridge:
             self.replay.clear()
             self.replay_bytes = 0
         elif replay:
-            self.replay.append((frame, size))
-            self.replay_bytes += size
+            self.replay.append((frame, replay_size))
+            self.replay_bytes += replay_size
             while self.replay and (
                 len(self.replay) > REPLAY_COUNT or self.replay_bytes > REPLAY_BYTES
             ):
@@ -3775,7 +3879,6 @@ class DesktopSessionBridge:
         # the family existed. Built at most ONCE per frame for the whole
         # fan-out, and only a frame that actually carries a key pays for it.
         stripped_frame: PreEncodedFrame | None = None
-        stripped_size = 0
         for sub in self.subscribers.values():
             if sub.overflow or sub.dwelling:
                 continue
@@ -3804,12 +3907,17 @@ class DesktopSessionBridge:
                 and frame.get("payload", {}).get("peer_source") is True
             ):
                 continue
-            wire_frame, wire_size = frame, size
+            wire_frame = frame
             if not sub.peer_journal_source and history_delta_family_frame(frame):
                 if stripped_frame is None:
                     stripped_frame = PreEncodedFrame(strip_history_delta_family(frame))
-                    stripped_size = stripped_frame.byte_len
-                wire_frame, wire_size = stripped_frame, stripped_size
+                wire_frame = stripped_frame
+            wire_frame = _inline_ui_frame_for_subscription(
+                wire_frame,
+                sub,
+                provider_login_capable=self._sub_provider_login_capable(sub),
+            )
+            wire_size = wire_frame.byte_len
             if wire_size > REPLAY_BYTES:
                 # No queue can ever hold this frame, so it is never queued and
                 # never cuts the stream: the subscriber resyncs in band instead
@@ -3941,6 +4049,11 @@ class DesktopSessionBridge:
                 "payload": payload,
             }
         )
+        frame = _inline_ui_frame_for_subscription(
+            frame,
+            sub,
+            provider_login_capable=self._sub_provider_login_capable(sub),
+        )
         size = frame.byte_len
         if sub.queue.full() or sub.queued_bytes + size > REPLAY_BYTES:
             # The SAME relief valve every other publication in this file uses,
@@ -4000,7 +4113,11 @@ class DesktopSessionBridge:
         if isinstance(event, HistoryDeltaEvent):
             # The facade can synthesize a catch-up delta from the journal in
             # this process, bypassing the owner's already projected event relay.
-            payload = InlineUiEvents(sidecars=True).dump(event)
+            # Gate provider-login projection on the authenticated owner here;
+            # ``publish`` still filters per subscriber before queue admission.
+            payload = InlineUiEvents(
+                sidecars=True, provider_login=self.inline_ui_provider_login_capable
+            ).dump(event)
             raw_msgs = payload.get("messages")
             if isinstance(raw_msgs, list):
                 # Catch-up can come from an older owner. Filter only the human
@@ -5108,6 +5225,7 @@ class DesktopSessionBridge:
         diff_bindings: bool = False,
         on_capture: Callable[[int], None] | None = None,
         inline_ui: bool = False,
+        inline_ui_provider_login: bool = False,
         trace_open_id: str | None = None,
     ) -> dict[str, Any]:
         """The authoritative snapshot frame.
@@ -5189,6 +5307,7 @@ class DesktopSessionBridge:
                 deadline=started + OPEN_FRAME_SNAPSHOT_BUDGET_S,
                 _opening_cut=opening_cut,
                 **inline_ui_opt_in(inline_ui),
+                **inline_ui_provider_login_opt_in(inline_ui_provider_login),
             )
             return page, (time.monotonic() - started) * 1000
 
@@ -5287,6 +5406,7 @@ class DesktopSessionBridge:
                         supplements=supplements,
                         diff_bindings=diff_bindings,
                         inline_ui=inline_ui,
+                        inline_ui_provider_login=inline_ui_provider_login,
                     )
                     if spliced is None:
                         opening_cut.appended_size = None
@@ -5370,7 +5490,9 @@ class DesktopSessionBridge:
                 **cold_fields,
             },
         }
-        return frame if inline_ui else without_desktop_inline_ui(frame)
+        if not inline_ui:
+            return without_desktop_inline_ui(frame)
+        return filter_desktop_provider_login(frame, capable=inline_ui_provider_login)
 
     async def _stored_title_fallback(self) -> str:
         """The persisted title, for a frame whose state carries none; else ``""``.
@@ -5438,6 +5560,7 @@ class DesktopSessionBridge:
         supplements: bool,
         diff_bindings: bool,
         inline_ui: bool,
+        inline_ui_provider_login: bool,
     ) -> dict[str, Any] | None:
         """Project and append same-inode tail entries, or return ``None`` to fail closed."""
         if not new_entries:
@@ -5568,7 +5691,9 @@ class DesktopSessionBridge:
                 for row in fresh
                 if isinstance(row.get("id"), str) and not row.get("truncated")
             }
-            new_sidecar = journal_inline_ui(new_entries, fresh_ids)
+            new_sidecar = journal_inline_ui(
+                new_entries, fresh_ids, provider_login=inline_ui_provider_login
+            )
             if new_sidecar:
                 prev_sidecar = history.get("inline_ui")
                 if isinstance(prev_sidecar, Mapping):
@@ -5582,18 +5707,38 @@ class DesktopSessionBridge:
                         or prev_ver != new_ver
                     ):
                         return None
-                    merged_sidecar = {
+                    updated["inline_ui"] = {
                         "version": new_ver,
                         "messages": {**prev_msgs, **new_msgs},
                     }
-                    if (
-                        len(json.dumps(merged_sidecar, separators=(",", ":")))
-                        > _MAX_INLINE_UI_SIDECAR_BYTES
-                    ):
-                        return None
-                    updated["inline_ui"] = merged_sidecar
                 else:
                     updated["inline_ui"] = new_sidecar
+        if inline_ui:
+            # Fit the merged base sidecar first. A reread is required only when
+            # the base itself is too large, never just because a provider is big.
+            # Strip synthetic null rows so durable history never emits tombstones.
+            base_updated = strip_durable_inline_ui_nulls(
+                filter_provider_carrier(updated, capable=False)
+            )
+            base_sidecar = base_updated.get("inline_ui")
+            if (
+                base_sidecar is not None
+                and len(json.dumps(base_sidecar, separators=(",", ":")))
+                > _MAX_INLINE_UI_SIDECAR_BYTES
+            ):
+                return None
+            return strip_durable_inline_ui_nulls(
+                restore_provider_carrier(
+                    base_updated,
+                    updated,
+                    capable=inline_ui_provider_login,
+                    fits=lambda candidate: (
+                        candidate.get("inline_ui") is None
+                        or len(json.dumps(candidate.get("inline_ui"), separators=(",", ":")))
+                        <= _MAX_INLINE_UI_SIDECAR_BYTES
+                    ),
+                )
+            )
         return updated
 
     def _cold_runtime_is_busy(self) -> bool:
@@ -5663,6 +5808,7 @@ class DesktopSessionBridge:
         supplements: bool,
         diff_bindings: bool,
         inline_ui: bool,
+        inline_ui_provider_login: bool = False,
         snapshot_budget: bool,
         opening_cut: _OpeningHistoryCut | None,
     ) -> dict[str, Any]:
@@ -5707,6 +5853,7 @@ class DesktopSessionBridge:
             supplements=self._can_paint_supplements(supplements),
             diff_bindings=diff_bindings,
             inline_ui=inline_ui,
+            inline_ui_provider_login=inline_ui_provider_login,
             snapshot_budget=snapshot_budget,
             max_wire_bytes=budget,
         )
@@ -5802,6 +5949,7 @@ class DesktopSessionBridge:
         supplements: bool = False,
         diff_bindings: bool = False,
         inline_ui: bool = False,
+        inline_ui_provider_login: bool = False,
     ) -> dict[str, Any]:
         """Bounded forward slice of raw rows in ``[from_id..to_id]`` for lazy bar expand."""
         if self.remote_row is not None:
@@ -5819,6 +5967,7 @@ class DesktopSessionBridge:
             supplements=self._can_paint_supplements(supplements),
             diff_bindings=diff_bindings,
             inline_ui=inline_ui,
+            inline_ui_provider_login=inline_ui_provider_login,
         )
         answer: dict[str, Any] = {
             "entries": result.entries,
@@ -5858,6 +6007,7 @@ class DesktopSessionBridge:
         diff_bindings: bool = False,
         deadline: float | None = None,
         inline_ui: bool = False,
+        inline_ui_provider_login: bool = False,
         _opening_cut: _OpeningHistoryCut | None = None,
     ) -> dict[str, Any]:
         """One page of the durable journal.
@@ -5984,6 +6134,7 @@ class DesktopSessionBridge:
                     diff_bindings=diff_bindings,
                     deadline=deadline,
                     inline_ui=inline_ui,
+                    inline_ui_provider_login=inline_ui_provider_login,
                 )
                 return {**fallback_page, "condensed": False, "condensed_state": "unsupported"}
             return await self._condensed_history(
@@ -5998,6 +6149,7 @@ class DesktopSessionBridge:
                 supplements=supplements,
                 diff_bindings=diff_bindings,
                 inline_ui=inline_ui,
+                inline_ui_provider_login=inline_ui_provider_login,
                 snapshot_budget=snapshot_budget,
                 opening_cut=_opening_cut,
             )
@@ -6056,6 +6208,7 @@ class DesktopSessionBridge:
                     entry_times=entry_times,
                     **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
                     **inline_ui_opt_in(inline_ui),
+                    **inline_ui_provider_login_opt_in(inline_ui_provider_login),
                 )
                 return {**page, "runs": [], "runs_state": "unsupported", "head_cut": False}
             frame = await self._open_frame_history(
@@ -6074,6 +6227,7 @@ class DesktopSessionBridge:
                 # declaration is the only input.
                 diff_bindings=diff_bindings,
                 inline_ui=inline_ui,
+                inline_ui_provider_login=inline_ui_provider_login,
                 opening_cut=_opening_cut,
                 # ONLY A CALLER-SUPPLIED DEADLINE bounds the display-only proof
                 # join: that is the snapshot's first frame. A standalone
@@ -6168,7 +6322,7 @@ class DesktopSessionBridge:
             "has_newer": True if capped_newer else page.has_newer,
         }
         if inline_ui:
-            attach_journal_inline_ui(answer, page.entries)
+            attach_journal_inline_ui(answer, page.entries, provider_login=inline_ui_provider_login)
         answer = await self._with_peer_cycle_records(answer, [page])
         return (
             await self._journal_order_page(answer, [page], order_ids or [])
@@ -6231,6 +6385,7 @@ class DesktopSessionBridge:
         diff_bindings: bool = False,
         paint_deadline: float | None = None,
         inline_ui: bool = False,
+        inline_ui_provider_login: bool = False,
         opening_cut: _OpeningHistoryCut | None = None,
     ) -> dict[str, Any]:
         """The paint-only, run-aligned page of ``docs/DESKTOP_API.md`` §"The open frame".
@@ -6337,7 +6492,18 @@ class DesktopSessionBridge:
             )
             answer = self._frame_answer(result)
             if inline_ui:
-                attach_journal_inline_ui(answer, page.entries)
+                attach_journal_inline_ui(
+                    answer, page.entries, provider_login=inline_ui_provider_login
+                )
+                answer = strip_durable_inline_ui_nulls(
+                    fit_provider_carrier(
+                        answer,
+                        capable=inline_ui_provider_login,
+                        fit_base=strip_durable_inline_ui_nulls,
+                        fits=lambda candidate: len(json.dumps(candidate, separators=(",", ":")))
+                        <= OPEN_FRAME_MAX_BYTES,
+                    )
+                )
             # ONLY the older side (review round 3, F15): a cut on the newer side
             # leaves older rows untouched, so folding it here made ``has_more``
             # true on a page whose oldest row is the journal's first.
@@ -6589,7 +6755,18 @@ class DesktopSessionBridge:
         answer = self._frame_answer(result)
         if inline_ui:
             attach_journal_inline_ui(
-                answer, (entry for page in order_pages for entry in page.entries)
+                answer,
+                (entry for page in order_pages for entry in page.entries),
+                provider_login=inline_ui_provider_login,
+            )
+            answer = strip_durable_inline_ui_nulls(
+                fit_provider_carrier(
+                    answer,
+                    capable=inline_ui_provider_login,
+                    fit_base=strip_durable_inline_ui_nulls,
+                    fits=lambda candidate: len(json.dumps(candidate, separators=(",", ":")))
+                    <= OPEN_FRAME_MAX_BYTES,
+                )
             )
         # A cut that DROPPED rows the read had already fetched still owes the
         # client a "there is more above this page": ``has_more`` describes the
@@ -8972,6 +9149,9 @@ class DesktopSessionBridge:
         diff_bindings: bool = False,
         journal_order: bool = False,
         peer_journal_source: bool = False,
+        inline_ui: bool = False,
+        inline_ui_provider_login: bool = False,
+        inline_ui_provider_login_requested: bool | None = None,
     ) -> DesktopSubscription:
         """Register one event subscriber.
 
@@ -9003,6 +9183,9 @@ class DesktopSessionBridge:
             diff_bindings=diff_bindings,
             journal_order=journal_order,
             peer_journal_source=peer_journal_source,
+            inline_ui=inline_ui,
+            inline_ui_provider_login=inline_ui_provider_login,
+            inline_ui_provider_login_requested=inline_ui_provider_login_requested,
         )
         self.subscribers[sub.id] = sub
         return sub
@@ -9031,30 +9214,41 @@ class DesktopSessionBridge:
             cutoff = self.sequence
             first = self.replay[0][0]["seq"] if self.replay else cutoff + 1
             gap = epoch != self.epoch or after_seq < first - 1 or after_seq > cutoff
-            replay = (
-                [
-                    (
-                        strip_history_delta_family(f)
-                        if not sub.peer_journal_source and history_delta_family_frame(f)
-                        else f
+            replay: list[dict[str, Any]] = []
+            if not gap:
+                for retained, _base_size in self.replay:
+                    if not (
+                        after_seq < retained["seq"] <= cutoff
+                        and (sub.supplements or not supplement_event_frame(retained))
+                        and (
+                            sub.journal_order
+                            or retained.get("type") != "event"
+                            or retained.get("payload", {}).get("type") != JOURNAL_ORDER_EVENT
+                        )
+                        and (
+                            sub.peer_journal_source
+                            or retained.get("type") != "event"
+                            or retained.get("payload", {}).get("peer_source") is not True
+                        )
+                    ):
+                        continue
+                    candidate = (
+                        strip_history_delta_family(retained)
+                        if not sub.peer_journal_source and history_delta_family_frame(retained)
+                        else retained
                     )
-                    for f, _ in self.replay
-                    if after_seq < f["seq"] <= cutoff
-                    and (sub.supplements or not supplement_event_frame(f))
-                    and (
-                        sub.journal_order
-                        or f.get("type") != "event"
-                        or f.get("payload", {}).get("type") != JOURNAL_ORDER_EVENT
+                    variant = _inline_ui_frame_for_subscription(
+                        candidate,
+                        sub,
+                        provider_login_capable=self._sub_provider_login_capable(sub),
                     )
-                    and (
-                        sub.peer_journal_source
-                        or f.get("type") != "event"
-                        or f.get("payload", {}).get("peer_source") is not True
-                    )
-                ]
-                if not gap
-                else []
-            )
+                    if variant.byte_len > REPLAY_BYTES:
+                        # Only this subscriber resyncs. The base-form replay
+                        # retention above remains valid for every other viewer.
+                        gap = True
+                        replay = []
+                        break
+                    replay.append(variant)
             disconnected = False
             # NOT `pending`: `events`'s `finally` uses that name for the
             # exception still propagating through it (main's C5 diagnostic), and
@@ -9123,6 +9317,7 @@ class DesktopSessionBridge:
                     peer_journal_source=peer_journal_source,
                     **supplement_read_options(sub.supplements),
                     **inline_ui_opt_in(inline_ui),
+                    **inline_ui_provider_login_opt_in(self._sub_provider_login_capable(sub)),
                     **cast(
                         "DiffBindingReadOptions",
                         {"diff_bindings": True} if sub.diff_bindings else {},
@@ -9250,7 +9445,11 @@ class DesktopSessionBridge:
                 while outbox:
                     frame = outbox.popleft()
                     if frame.get("type") != RESYNC_MARKER:
-                        yield frame
+                        yield _inline_ui_frame_for_subscription(
+                            frame,
+                            sub,
+                            provider_login_capable=self._sub_provider_login_capable(sub),
+                        )
                         continue
                     # IN-BAND RESYNC (see ``RESYNC_MARKER``): a frame no queue
                     # could carry was published here. Mark the break, then cut a
@@ -9483,6 +9682,12 @@ class PeerSessionUnreachable(Exception):
         self.row = row
 
 
+class PeerSessionOwnerChanged(Exception):
+    """A resident remote bridge is not bound to the newly resolved placement."""
+
+    code = "session_owner_changed"
+
+
 class PeerAttachmentUnavailable(Exception):
     """A row references an attachment that lives on the PEER's disk.
 
@@ -9636,7 +9841,9 @@ async def peer_blob(
     )
 
 
-def peer_row(root: Path, session_id: str, *, owner: str = "") -> SessionRow:
+def peer_row(
+    root: Path, session_id: str, *, owner: str = "", silence_owner: str = ""
+) -> SessionRow:
     """The owner's row for a peer session whose bytes are NOT on this device. Blocking.
 
     Called only after :func:`local_peer_blob` missed: the row is what a PULL needs,
@@ -9644,18 +9851,18 @@ def peer_row(root: Path, session_id: str, *, owner: str = "") -> SessionRow:
     holds the id (the ordinary 404). When the read missed and a device stayed
     SILENT, the owner may simply be asleep — its sessions drop out of the listing —
     so the answer is the retryable 504, never a "not found" this device cannot
-    support (#3872 Q3-1/Q3-2). ``owner`` (the Library's indexed origin device)
-    narrows that silence to the device that holds it: an owner that answered
-    without the session no longer has it.
+    support (#3872 Q3-1/Q3-2). An indexed asset occurrence can bind ``owner``:
+    a different holder of the same id is not that asset's origin. An ID-only
+    caller's last-seen index entry can narrow the silence, not pick a holder.
     """
     from local_operator.resume import UNNAMED_DEVICE
     from local_operator.session.remote_open import remote_row_and_silence
 
-    row, silent = remote_row_and_silence(session_id, root)
+    row, silent = remote_row_and_silence(session_id, root, owner_device=owner)
     if row is not None:
         return row
-    if owner:
-        silent = tuple(peer for peer in silent if peer.device_id == owner)
+    if silence_owner:
+        silent = tuple(peer for peer in silent if peer.device_id == silence_owner)
     if not silent:
         raise KeyError("Unknown session")
     names = dict.fromkeys(peer.name or UNNAMED_DEVICE for peer in silent)
@@ -9708,7 +9915,7 @@ async def local_peer_blob(
         blob = await asyncio.to_thread(remote_cache.lookup, root, replicas, digest)
         if blob is not None:
             return blob, None
-    row = await asyncio.to_thread(peer_row, root, session_id, owner=known)
+    row = await asyncio.to_thread(peer_row, root, session_id, owner=owner, silence_owner=known)
     return await peer_blob(root, session_id, row, digest, member_id=member_id), row
 
 
@@ -10429,6 +10636,8 @@ class DesktopSessions:
     ) -> None:
         self.root = root
         self._executors = executors
+        # Cached (canonical_root, root_key) for hot Computer session probes.
+        self._canonical_root_key: tuple[Path, str] | None = None
         self.bridges: dict[str, DesktopSessionBridge] = {}
         self.lock = asyncio.Lock()
         #: Single shared 1 Hz attention coordinator for all local bridges in
@@ -11010,7 +11219,13 @@ class DesktopSessions:
         # must find the id gone. What a close that fails costs is one resident
         # bridge until the next delete or restart, which the log line names.
         try:
-            await self.forget(session_id)
+            await self.forget(
+                session_id,
+                terminal_frame=(
+                    "session_deleted",
+                    {"type": "session_deleted", "session_id": session_id},
+                ),
+            )
         except Exception:
             logger.exception("desktop pool could not drop the deleted session %s", session_id)
         return result
@@ -11742,6 +11957,7 @@ class DesktopSessions:
         draft_id: str | None = None,
         purpose: str | None = None,
         temporary: bool = False,
+        shape: str | None = None,
     ) -> str:
         """Create a draft session's record, optionally materialising a warm draft.
 
@@ -11882,7 +12098,11 @@ class DesktopSessions:
                 marked = write_mark(self.root, session_id, True, by="desktop")
                 if not marked.ok:
                     raise TemporaryRefusal(marked.code, session_id)
-            write_desktop_marker(path, directory, model=model, purpose=purpose)
+            if shape is None:
+                # Keep the ordinary call and its bytes exactly as they were.
+                write_desktop_marker(path, directory, model=model, purpose=purpose)
+            else:
+                write_desktop_marker(path, directory, model=model, purpose=purpose, shape=shape)
 
         try:
             await run_interactive(self._executors, persist)
@@ -12766,7 +12986,7 @@ class DesktopSessions:
         else:
             self._handouts.pop(session_id, None)
 
-    def _evictable(self, bridge: DesktopSessionBridge) -> bool:
+    def _evictable(self, bridge: DesktopSessionBridge, *, own_handout: int = 0) -> bool:
         """Whether eviction may take ``bridge`` — asked with the pool lock held.
 
         ``users == 0`` alone is not enough once the slow halves run outside the
@@ -12774,7 +12994,8 @@ class DesktopSessions:
         ``users == 0``, and evicting it hands the next request for that session a
         SECOND bridge, since the pool no longer holds the first one. The handout
         count is that window, and asking here keeps the reservation explicit
-        instead of leaving it implied by lock ownership.
+        instead of leaving it implied by lock ownership. An admission replacing
+        its own obsolete binding may discount only its own handout.
 
         A DWELLING BRIDGE IS NOT EVICTABLE, and without that term the dwell leaks
         in the shape ``_handouts`` exists to prevent: such a bridge has
@@ -12785,7 +13006,9 @@ class DesktopSessions:
         deliberately, and taking it ends its dwell rather than leaking it.
         """
         return (
-            bridge.users == 0 and not bridge.dwelling and not self._handouts.get(bridge.session_id)
+            bridge.users == 0
+            and not bridge.dwelling
+            and self._handouts.get(bridge.session_id, 0) == own_handout
         )
 
     def _evict_one(self) -> DesktopSessionBridge | None:
@@ -12876,8 +13099,8 @@ class DesktopSessions:
         session's own durability asks for (a conversation moved home
         has a directory HERE, and the peer cache can still hold a
         listing for it for one TTL). ``remote_row_for`` is
-        cache-first, so the row the sidebar's poll already read is a
-        tuple scan, and a miss pays ONE cached projection read —
+        cache-first, so a fresh row the sidebar's poll already read is a
+        tuple scan. Expiry or a miss pays ONE bounded projection read —
         which is the read the route in front of this method used to
         make on EVERY snapshot call, including the local ones. On a
         machine in no network it answers ``None`` without opening a
@@ -13094,6 +13317,42 @@ class DesktopSessions:
             {"request_id": request_id, "mode": mode},
             dedupe_key=f"accepted:{request_id}",
         )
+
+    def cached_root_key(self) -> tuple[Path, str]:
+        """Return cached ``(canonical_root, root_key)`` avoiding repeat resolve+SHA256."""
+        cached = self._canonical_root_key
+        if cached is not None:
+            return cached
+        from local_operator.computer_use import session_registry
+
+        canonical = self.root.resolve()
+        key = session_registry.root_key(canonical)
+        self._canonical_root_key = (canonical, key)
+        return self._canonical_root_key
+
+    async def announce_computer_worker_steered(
+        self,
+        session_id: str,
+        *,
+        worker_id: str,
+        generation: int,
+        request_id: str,
+    ) -> bool:
+        """Emit live SSE notification when an active ComputerUseWorker is steered."""
+        bridge = await self._resident_bridge(session_id)
+        if bridge is None:
+            return False
+        bridge.publish(
+            "computer_worker_steered",
+            {
+                "type": "computer_worker_steered",
+                "worker_id": worker_id,
+                "generation": generation,
+                "request_id": request_id,
+            },
+            replay=False,
+        )
+        return True
 
     async def announce_admission_failure(
         self, session_id: str, *, request_id: str, mode: str, detail: str
@@ -13426,6 +13685,12 @@ class DesktopSessions:
                     # is a cache of the same door, so without this a refusal would be
                     # one a client could walk past by never having gone cold.
                     self.assert_admitting()
+                    if bridge.remote_row is not None:
+                        # This is a new ID-only admission, not a continuation
+                        # of the stream already bound to the resident bridge.
+                        flight = self._locate_flight(
+                            session_id, functools.partial(self._locate, session_id)
+                        )
                 elif draft is not None:
                     # THE DRAFT'S OWN BUILD, under the pool lock and with no I/O
                     # at all: mint writes no directory, and once the engage has
@@ -13489,7 +13754,26 @@ class DesktopSessions:
                 # answer true. A FOLLOWER therefore stops here: no second lookup,
                 # no second confirmation read, no lock at all. Sharing the flight
                 # is what buys that; sharing the lock never could.
+                resident = bridge
                 bridge = self.bridges.get(session_id)
+                if resident is not None:
+                    if bridge is not resident:
+                        raise KeyError("Unknown session")  # Explicitly forgotten while resolving.
+                    assert resident.remote_row is not None
+                    row = located.remote_row
+                    if row is None or row.owner_device != resident.remote_row.owner_device:
+                        # A unique new placement is not evidence of two holders,
+                        # nor permission to return the previous owner's bridge.
+                        # Retire an idle binding for the next retry only; active
+                        # users, other handouts and reconnect grace are untouched.
+                        async with self.lock:
+                            if (
+                                self.bridges.get(session_id) is resident
+                                and self._evictable(resident, own_handout=1)
+                                and not resident._within_stream_grace()
+                            ):
+                                evicted = self.bridges.pop(session_id)
+                        raise PeerSessionOwnerChanged
                 if bridge is None:
                     # Reconstructed from the durable evidence BEFORE the bridge can
                     # be handed out, so the doubt survives the eviction and restart
@@ -13686,7 +13970,12 @@ class DesktopSessions:
             }
         return await transcript_index.checkpoints_view(self.root, session_id)
 
-    async def forget(self, session_id: str) -> bool:
+    async def forget(
+        self,
+        session_id: str,
+        *,
+        terminal_frame: tuple[str, dict[str, Any]] | None = None,
+    ) -> bool:
         """Drop a removed conversation's resident bridge; True if one existed.
 
         WHY A SESSION EVER HAS TO BE FORGOTTEN (desktop QA round 2, PR #390):
@@ -13718,7 +14007,7 @@ class DesktopSessions:
         self.bump_list_epoch()
         if bridge is None:
             return False
-        await bridge.close()
+        await bridge.close(terminal_frame=terminal_frame)
         return True
 
     async def _refuse_deleted_temporary(self, session_id: str) -> None:

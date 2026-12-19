@@ -43,5 +43,6 @@
   "tui.notices.temporary_refused": "cuộc trò chuyện này không thể chuyển thành tạm thời: {reason}",
   "tui.notices.plugin_oauth_waiting_desktop": "{provider}: Hoàn tất đăng nhập trên trình duyệt. Để hủy, chọn “Dừng” tại đây.",
   "tui.notices.plugin_oauth_waiting_tui": "{provider}: Hoàn tất đăng nhập trên trình duyệt. Nhấn Ctrl+C tại đây để hủy.",
-  "tui.notices.plugin_oauth_not_completed": "Không thể hoàn tất đăng nhập. Đóng thẻ này và quay lại Local Operator."
+  "tui.notices.plugin_oauth_not_completed": "Không thể hoàn tất đăng nhập. Đóng thẻ này và quay lại Local Operator.",
+  "tui.notices.provider_switch_hint": "Đổi mô hình bằng /model."
 }

@@ -5700,6 +5700,22 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "Atomically publishes an O_EXCL 0600 temp FILE onto sessions/.cleanup-log.jsonl, "
         "sessions/.compression-log.jsonl, or run/storage-hygiene.json; never a session dir.",
     ),
+    (
+        "local_operator/providers/usage_cache.py::UsageCacheStore._quarantine_corrupt_db",
+        "<path>.unlink",
+        "Unlinks the regular FILE usage_cache.db (and its -wal/-shm sidecars) only AFTER "
+        "copying all three to a sibling .corrupt-<ts> name and quick_check proved it damaged "
+        "(the other call removes that tool's own just-made copies); refuses a non-file path, "
+        "never touches sessions/ or any directory.",
+        2,
+    ),
+    (
+        "local_operator/computer_use/session_registry.py::clear_record",
+        "<path>.unlink",
+        "Unlinks only <config>/computer-use/session-registry/<validated-binding>.json, "
+        "outside sessions/; read_record proves the expected empty record, _file rejects "
+        "symlinks/non-regular files, and the post-unlink read proves removal.",
+    ),
 )
 
 

@@ -20,5 +20,20 @@
   "relay.composer.inline_reply.optional": "补充说明（选填）",
   "relay.composer.inline_reply.choose_one": "请选择一项",
   "relay.composer.inline_reply.desktop": "仅限桌面端",
-  "relay.composer.inline_reply.sent": "已发送"
+  "relay.composer.inline_reply.sent": "已发送",
+  "relay.composer.dictation.pause": "暂停",
+  "relay.composer.dictation.resume": "继续",
+  "relay.composer.dictation.stop": "停止",
+  "relay.composer.dictation.finish": "完成",
+  "relay.composer.dictation.discard": "丢弃",
+  "relay.composer.dictation.paused": "已暂停{duration}",
+  "relay.composer.dictation.silence_saved": "已跳过{seconds, number}秒静音",
+  "relay.composer.dictation.long_transcript_words": "{count, plural, other {已听写#个词}}",
+  "relay.composer.dictation.expand": "展开",
+  "relay.composer.dictation.collapse": "折叠",
+  "relay.composer.dictation.chunk_failed": "有一个片段转写失败。请继续听写，或停止后检查。",
+  "relay.composer.dictation.pause_aria": "暂停录音",
+  "relay.composer.dictation.resume_aria": "继续录音",
+  "relay.composer.dictation.finish_aria": "完成录音",
+  "relay.composer.dictation.discard_aria": "丢弃录音"
 }

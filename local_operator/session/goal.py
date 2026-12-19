@@ -567,10 +567,10 @@ class GoalState:
     #: previous agent brief, and it must never eat the roster a running
     #: ``/team`` manager is still coordinating (nor vice versa).
     agent_brief: str = ""
-    #: The SERVER-OWNED preamble of a configuration run ("this session authors
-    #: agents and teams; here is what it may not do"), empty for every other
-    #: session. Its OWN field rather than a suffix of ``agent_brief`` because the
-    #: two have different authors and lifetimes: ``agent_brief`` is stamped by the
+    #: The SERVER-OWNED preamble of a special run (configuration or Computer
+    #: copilot), empty for every ordinary session. Its OWN field rather than a
+    #: suffix of ``agent_brief`` because the two have different authors and
+    #: lifetimes: ``agent_brief`` is stamped by the
     #: operator's ``/agent`` (or their team's manager resolution) and is replaced
     #: by the next one, where this is written by the composition root that built
     #: the run and must survive anything the run's own turns do — a run that could
@@ -581,6 +581,10 @@ class GoalState:
     #: reason (see ``prompts_api.build_system_blocks``): it is per-session text and
     #: must not sit in the frozen prefix.
     run_brief: str = ""
+    #: The model-facing element name for ``run_brief``. The default preserves
+    #: every configuration-run byte; Computer uses its own additive section so
+    #: the two server-owned shapes never claim one another's semantics.
+    run_brief_tag: str = "configuration-run"
     #: The DISPLAY NAME of the profile ``agent_brief`` was stamped from ("" when
     #: none). Kept beside the brief rather than derived from it because the band
     #: needs to NAME the active profile (U2), and the brief is an opaque
@@ -651,6 +655,11 @@ class GoalState:
     #: SETTLED goals, newest FIRST (see :meth:`_record` for why the order is
     #: storage rather than a view concern).
     history: list[GoalHistoryEntry] = field(default_factory=list)
+    # The history pane is deliberately lossy. A consumer requiring complete
+    # input coverage cannot treat a correction, deletion or clipped input as
+    # evidence that no previous objective existed. Keep only that fact, never
+    # the removed text, and do not change the persisted goal format.
+    unrecorded_input: bool = field(default=False, init=False, repr=False, compare=False)
     #: Minted per ARMING. The judge captures it before its call and drops a
     #: verdict whose token has moved: the identity `text` cannot provide, because
     #: the user may set the SAME text twice and the second arming is new work
@@ -777,11 +786,18 @@ class GoalState:
         """Store a trimmed, length-capped goal and return what was stored."""
         cleaned = (text or "").strip()
         if len(cleaned) > MAX_GOAL_CHARS:
+            self.unrecorded_input = True
             cleaned = cleaned[:MAX_GOAL_CHARS]
+        if self.text and self.text != cleaned:
+            # arm() records the outgoing objective first. A plain replacement
+            # without that entry cannot establish what was in the earlier turn.
+            if not self.history or self.history[0].text != self.text:
+                self.unrecorded_input = True
         self.text = cleaned
         return self.text
 
     def clear(self) -> None:
+        self.unrecorded_input |= bool(self.text)
         self.text = ""
 
     def is_set(self) -> bool:
@@ -835,6 +851,7 @@ class GoalState:
             return False
         cleaned = _goal_objective(text)
         if cleaned != self.text or not self.status:
+            self.unrecorded_input |= cleaned != self.text
             self.status = "active"
             self.text = cleaned
             self.token = _new_id()
@@ -915,6 +932,7 @@ class GoalState:
         because it belongs to the goal that just left.
         """
         went = self.text
+        self.unrecorded_input |= bool(went) and self.status != "done"
         self.vacant_revision = _new_id()
         self.text = ""
         self.status = ""

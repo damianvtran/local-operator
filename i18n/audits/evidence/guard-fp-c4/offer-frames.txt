@@ -1,0 +1,803 @@
+Synthetic localization QA · ec7208ce721be70cfa2e2a7da06411e14db079aa + working delta · 2026-12-15
+Bidi isolates shown as <U+2066> (LRI), <U+2067> (RLI), <U+2068> (FSI), <U+2069> (PDI). Original SHA-256: e10a84d0933fd75a375988cc85f7a5256922253a52cd6109ced471b11855c815
+
+GuardWorkScreen • uncommitted offer • base ec7208ce721be70cfa2e2a7da06411e14db079aa
+OperatorApp dark production CSS / Textual 8.2.8, env -i, isolated HOME/config/cwd; application session mount/unmount and transcript resize suppressed. Synthetic Acme QA offer (static _load_work; can_answer=True to show actual offer, no button/key actions or service access). Product disclosure(org) used.
+Local resolver shipped.json before fixture: ('en',); HEAD shipped.json substituted in process only. Not production eligibility evidence.
+Scope: 27 original fp_* catalogue keys; rendered fp_label, fp_terms, fp_accept, fp_cancel only. No pending-status QA. Logical terminal cells; no device shaping/bidi claim.
+SHA256: raw tui.guard.json at start / at finish (= if identical) / four rendered entries as sorted compact UTF-8 JSON, full keys.
+en bb7f2ee04cceceeb426d7c3ecd1de54c640b28835600e0e7e7d3b61d633d04f0 = d5f02d763572a58be70ea90688a1ba24a6f2d760815799e63b7265690922baf4
+es 39821df83966bfb03bb3ab6746645b08870c5af6f3028fd1cc8e6b1c28323125 = a87795b0263c70734156d2438656dabe4d6368597850f1eac2d689a5c8908a65
+fr 995a1bd1126283bf1bdcfcc459240105519d257e43d30c9edcd86547099731fb = 911a2dc84f35c3b70e367ea621cb87e8be8b27241c9e6c7acedf2a79c98077f6
+hi 4489fa0f3bbb791975177a2df71d795076c1d186a03ad067e3dc89a9e53fa7ba = aee04ba519454f9518e51579273efdbd3c0a9d4de8e886399c9ccee8a137d312
+ru 6f339e203b927de280c53bf6b9e21946f91a674de6bcd7f8ba0e130c6bde1853 = 656275d556efdf0fcf210967c25c975551106201c01d019b632b49f49f1ec3d9
+ur f5a34fb34325de2a4bd457f7cfa926a0f0327d83268739a9bdf678b0eb92272e = c2d3d56561b19c9636d76809dbb0fb5335a6e6f36de81533e3da7ec9fa7e0b7a
+vi c9cf6d9466b4c0453042904bba881881805a281f8f4bb8011edc5746a428d450 = d407334e8733d6115175de44174ddc1479d078293e95e6aecea03a337d3ecad2
+zh-CN a985f9b5cc0015aa282be050f5c0247d4f41143dda493194237375a3087066fe = daad2b48b56eb14c22494d8b60ea76f4ad35ca2c9239a3fd46653591b511ad3b
+Text/background contrast across letter-bearing segments (dark, truecolor): 12.56:1, 11.30:1, 7.89:1
+Urdu logical text: RLI wrapped, LRI/PDI around Guard (2x) and Acme QA. Spanish narrow title check includes both wrapped lines.
+Rows 1-based. Labels: [row]:used/content cells. Keep off focused and pinned. Text compares all viewport slices, stripping whitespace and bidi isolates. Top/end repeated settled frames checked. Right padding omitted.
+en-80x24       view=69x11 terms=12 extraEN=0 scroll=5 title=[4] accept=[15]:21/67 keep=[19]:8/14 text=True fit=True
+en-60x20       view=50x8 terms=16 extraEN=0 scroll=12 title=[4] accept=[12]:21/48 keep=[16]:8/14 text=True fit=True
+es-80x24       view=69x11 terms=14 extraEN=13 scroll=21 title=[4] accept=[15]:31/67 keep=[19]:20/22 text=True fit=True
+es-60x20       view=50x7 terms=19 extraEN=17 scroll=34 title=[4, 5] accept=[12]:31/48 keep=[16]:20/22 text=True fit=True
+fr-80x24       view=69x11 terms=15 extraEN=13 scroll=22 title=[4] accept=[15]:35/67 keep=[19]:17/19 text=True fit=True
+fr-60x20       view=50x8 terms=22 extraEN=17 scroll=36 title=[4] accept=[12]:35/48 keep=[16]:17/19 text=True fit=True
+hi-80x24       view=69x11 terms=9 extraEN=13 scroll=16 title=[4] accept=[15]:14/67 keep=[19]:5/14 text=True fit=True
+hi-60x20       view=50x8 terms=12 extraEN=17 scroll=26 title=[4] accept=[12]:14/48 keep=[16]:5/14 text=True fit=True
+ru-80x24       view=69x11 terms=14 extraEN=13 scroll=21 title=[4] accept=[15]:23/67 keep=[19]:20/22 text=True fit=True
+ru-60x20       view=50x8 terms=20 extraEN=17 scroll=34 title=[4] accept=[12]:23/48 keep=[16]:20/22 text=True fit=True
+ur-80x24       view=69x11 terms=12 extraEN=13 scroll=19 title=[4] accept=[15]:22/67 keep=[19]:9/14 text=True fit=True
+ur-60x20       view=50x8 terms=16 extraEN=17 scroll=30 title=[4] accept=[12]:22/48 keep=[16]:9/14 text=True fit=True
+vi-80x24       view=69x11 terms=13 extraEN=13 scroll=20 title=[4] accept=[15]:24/67 keep=[19]:20/22 text=True fit=True
+vi-60x20       view=50x8 terms=18 extraEN=17 scroll=32 title=[4] accept=[12]:24/48 keep=[16]:20/22 text=True fit=True
+zh-CN-80x24    view=69x11 terms=8 extraEN=13 scroll=15 title=[4] accept=[15]:14/67 keep=[19]:8/14 text=True fit=True
+zh-CN-60x20    view=50x8 terms=11 extraEN=17 scroll=25 title=[4] accept=[12]:14/48 keep=[16]:8/14 text=True fit=True
+
+en-80x24 top scroll=0 focus=guard-fp-cancel
+01|
+02|
+03|
+04|     Let agents report mistaken blocks
+05|
+06|     On this computer, agents can report mistaken Guard blocks to Acme QA
+07|     for your selected work teams. They can report on their own or when
+08|     you ask, without asking for confirmation each time. Reports can be
+09|     sent immediately, before you finish the session. Guard checks the
+10|     conversation and its delegated work on this computer first. The check
+11|     sends no content. Admins see each agent report’s category and day,
+12|     even if only one person contributes. The report doesn’t show your
+13|     name, team, command or chat, but admins may guess who was involved in▃
+14|     a small group. Reports are kept for up to 180 days after the
+15|     reporting day. Making a session private, pausing sharing or turning
+16|     this off stops new reports but can’t recall reports already sent or
+17|
+18|                                                           ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+19|                                                           ▊   Keep off   ▎
+20|                                                           ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+21|
+22|
+23|
+24|
+
+en-80x24 end scroll=5 focus=guard-fp-cancel
+01|
+02|
+03|
+04|     Let agents report mistaken blocks
+05|
+06|     sends no content. Admins see each agent report’s category and day,
+07|     even if only one person contributes. The report doesn’t show your
+08|     name, team, command or chat, but admins may guess who was involved in
+09|     a small group. Reports are kept for up to 180 days after the         ▅
+10|     reporting day. Making a session private, pausing sharing or turning
+11|     this off stops new reports but can’t recall reports already sent or
+12|     in transit.
+13|
+14|     ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+15|     ▊                       Turn on agent reports                       ▎
+16|     ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+17|
+18|                                                           ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+19|                                                           ▊   Keep off   ▎
+20|                                                           ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+21|
+22|
+23|
+24|
+
+en-60x20 top scroll=0 focus=guard-fp-cancel
+01|
+02|
+03|
+04|    Let agents report mistaken blocks
+05|
+06|    On this computer, agents can report mistaken Guard
+07|    blocks to Acme QA for your selected work teams.
+08|    They can report on their own or when you ask,
+09|    without asking for confirmation each time. Reports▆
+10|    can be sent immediately, before you finish the
+11|    session. Guard checks the conversation and its
+12|    delegated work on this computer first. The check
+13|    sends no content. Admins see each agent report’s
+14|
+15|                                       ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+16|                                       ▊   Keep off   ▎
+17|                                       ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+18|
+19|
+20|
+
+en-60x20 end scroll=12 focus=guard-fp-cancel
+01|
+02|
+03|
+04|    Let agents report mistaken blocks
+05|
+06|    for up to 180 days after the reporting day. Making
+07|    a session private, pausing sharing or turning this
+08|    off stops new reports but can’t recall reports
+09|    already sent or in transit.
+10|                                                      ▂
+11|    ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+12|    ▊             Turn on agent reports              ▎
+13|    ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+14|
+15|                                       ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+16|                                       ▊   Keep off   ▎
+17|                                       ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+18|
+19|
+20|
+
+es-80x24 top scroll=0 focus=guard-fp-cancel
+01|
+02|
+03|
+04|     Permitir que los agentes informen de bloqueos erróneos
+05|
+06|     En esta máquina, los agentes pueden informar a Acme QA de los
+07|     bloqueos erróneos de Guard en los equipos de trabajo que
+08|     seleccionaste. Pueden hacerlo por su cuenta o cuando se lo pidas, sin
+09|     pedir confirmación cada vez. Los informes pueden enviarse de         ▁
+10|     inmediato, antes de que termines la sesión. Antes, Guard revisa en
+11|     esta máquina la conversación y el trabajo delegado. Esa revisión no
+12|     envía ningún contenido. Los administradores ven la categoría y el día
+13|     de cada informe de agente, aunque solo participe una persona. El
+14|     informe no muestra tu nombre, equipo, comando ni chat, pero los
+15|     administradores podrían deducir quién estuvo implicado en un grupo
+16|     pequeño. Los informes se conservan hasta 180 días después del día del
+17|
+18|                                                   ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+19|                                                   ▊ Mantener desactivado ▎
+20|                                                   ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+21|
+22|
+23|
+24|
+
+es-80x24 end scroll=21 focus=guard-fp-cancel
+01|
+02|
+03|
+04|     Permitir que los agentes informen de bloqueos erróneos
+05|
+06|     sends no content. Admins see each agent report’s category and day,
+07|     even if only one person contributes. The report doesn’t show your
+08|     name, team, command or chat, but admins may guess who was involved in
+09|     a small group. Reports are kept for up to 180 days after the
+10|     reporting day. Making a session private, pausing sharing or turning
+11|     this off stops new reports but can’t recall reports already sent or
+12|     in transit.
+13|                                                                          ▇
+14|     ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+15|     ▊                  Activar los informes de agentes                  ▎
+16|     ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+17|
+18|                                                   ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+19|                                                   ▊ Mantener desactivado ▎
+20|                                                   ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+21|
+22|
+23|
+24|
+
+es-60x20 top scroll=0 focus=guard-fp-cancel
+01|
+02|
+03|
+04|    Permitir que los agentes informen de bloqueos
+05|    erróneos
+06|
+07|    En esta máquina, los agentes pueden informar a
+08|    Acme QA de los bloqueos erróneos de Guard en los  ▆
+09|    equipos de trabajo que seleccionaste. Pueden
+10|    hacerlo por su cuenta o cuando se lo pidas, sin
+11|    pedir confirmación cada vez. Los informes pueden
+12|    enviarse de inmediato, antes de que termines la
+13|    sesión. Antes, Guard revisa en esta máquina la
+14|
+15|                               ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+16|                               ▊ Mantener desactivado ▎
+17|                               ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+18|
+19|
+20|
+
+es-60x20 end scroll=34 focus=guard-fp-cancel
+01|
+02|
+03|
+04|    Permitir que los agentes informen de bloqueos
+05|    erróneos
+06|
+07|    a session private, pausing sharing or turning this
+08|    off stops new reports but can’t recall reports
+09|    already sent or in transit.
+10|
+11|    ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+12|    ▊        Activar los informes de agentes         ▎▂
+13|    ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+14|
+15|                               ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+16|                               ▊ Mantener desactivado ▎
+17|                               ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+18|
+19|
+20|
+
+fr-80x24 top scroll=0 focus=guard-fp-cancel
+01|
+02|
+03|
+04|     Laisser les agents signaler les blocages erronés
+05|
+06|     Sur cet ordinateur, les agents peuvent signaler à Acme QA les
+07|     blocages erronés de Guard pour les équipes de travail que vous avez
+08|     sélectionnées. Ils peuvent le faire d’eux-mêmes ou à votre demande,
+09|     sans demander de confirmation à chaque fois. Les signalements peuvent▂
+10|     être envoyés immédiatement, avant la fin de la session. Guard vérifie
+11|     d’abord la conversation et le travail délégué sur cet ordinateur.
+12|     Cette vérification n’envoie aucun contenu. Les administrateurs voient
+13|     la catégorie et le jour de chaque signalement d’agent, même si une
+14|     seule personne y contribue. Le signalement n’affiche ni votre nom, ni
+15|     votre équipe, ni votre commande, ni votre chat, mais les
+16|     administrateurs peuvent deviner qui était concerné dans un petit
+17|
+18|                                                      ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+19|                                                      ▊ Laisser désactivé ▎
+20|                                                      ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+21|
+22|
+23|
+24|
+
+fr-80x24 end scroll=22 focus=guard-fp-cancel
+01|
+02|
+03|
+04|     Laisser les agents signaler les blocages erronés
+05|
+06|     sends no content. Admins see each agent report’s category and day,
+07|     even if only one person contributes. The report doesn’t show your
+08|     name, team, command or chat, but admins may guess who was involved in
+09|     a small group. Reports are kept for up to 180 days after the
+10|     reporting day. Making a session private, pausing sharing or turning
+11|     this off stops new reports but can’t recall reports already sent or
+12|     in transit.
+13|                                                                          ▆
+14|     ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+15|     ▊                Activer les signalements des agents                ▎
+16|     ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+17|
+18|                                                      ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+19|                                                      ▊ Laisser désactivé ▎
+20|                                                      ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+21|
+22|
+23|
+24|
+
+fr-60x20 top scroll=0 focus=guard-fp-cancel
+01|
+02|
+03|
+04|    Laisser les agents signaler les blocages erronés
+05|
+06|    Sur cet ordinateur, les agents peuvent signaler à
+07|    Acme QA les blocages erronés de Guard pour les    ▄
+08|    équipes de travail que vous avez sélectionnées.
+09|    Ils peuvent le faire d’eux-mêmes ou à votre
+10|    demande, sans demander de confirmation à chaque
+11|    fois. Les signalements peuvent être envoyés
+12|    immédiatement, avant la fin de la session. Guard
+13|    vérifie d’abord la conversation et le travail
+14|
+15|                                  ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+16|                                  ▊ Laisser désactivé ▎
+17|                                  ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+18|
+19|
+20|
+
+fr-60x20 end scroll=36 focus=guard-fp-cancel
+01|
+02|
+03|
+04|    Laisser les agents signaler les blocages erronés
+05|
+06|    for up to 180 days after the reporting day. Making
+07|    a session private, pausing sharing or turning this
+08|    off stops new reports but can’t recall reports
+09|    already sent or in transit.
+10|
+11|    ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+12|    ▊      Activer les signalements des agents       ▎▄
+13|    ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+14|
+15|                                  ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+16|                                  ▊ Laisser désactivé ▎
+17|                                  ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+18|
+19|
+20|
+
+hi-80x24 top scroll=0 focus=guard-fp-cancel
+01|
+02|
+03|
+04|     एजेंटों को ग़लत रोक की रिपोर्ट करने दें
+05|
+06|     इस कंप्यूटर पर एजेंट, आपकी चुनी हुई कार्य टीमों के लिए, Guard की ग़लत रोक की रिपोर्ट Acme QA
+07|     को भेज सकते हैं। वे अपने आप या आपके कहने पर रिपोर्ट कर सकते हैं, हर बार पुष्टि माँगे बिना।
+08|     रिपोर्ट तुरंत भेजी जा सकती हैं, आपके सत्र पूरा करने से पहले। Guard पहले इस कंप्यूटर पर बातचीत
+09|     और उसमें सौंपे गए काम की जाँच करता है। इस जाँच में कोई सामग्री नहीं भेजी जाती। एडमिन हर एजेंट
+10|     रिपोर्ट की श्रेणी और दिन देखते हैं, भले ही योगदान सिर्फ़ एक व्यक्ति का हो। रिपोर्ट में आपका नाम, टीम,▄
+11|     कमांड या चैट नहीं दिखता, लेकिन छोटे समूह में एडमिन अंदाज़ा लगा सकते हैं कि कौन शामिल था। रिपोर्ट,
+12|     रिपोर्ट वाले दिन के बाद अधिकतम 180 दिन तक रखी जाती हैं। सत्र को निजी करना, शेयरिंग रोकना या इसे
+13|     बंद करना नई रिपोर्ट भेजना बंद कर देता है, लेकिन पहले से भेजी गई या रास्ते में मौजूद रिपोर्ट वापस
+14|     नहीं ली जा सकतीं।
+15|
+16|     Let agents report mistaken blocks
+17|
+18|                                                           ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+19|                                                           ▊    बंद रखें     ▎
+20|                                                           ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+21|
+22|
+23|
+24|
+
+hi-80x24 end scroll=16 focus=guard-fp-cancel
+01|
+02|
+03|
+04|     एजेंटों को ग़लत रोक की रिपोर्ट करने दें
+05|
+06|     sends no content. Admins see each agent report’s category and day,
+07|     even if only one person contributes. The report doesn’t show your
+08|     name, team, command or chat, but admins may guess who was involved in
+09|     a small group. Reports are kept for up to 180 days after the
+10|     reporting day. Making a session private, pausing sharing or turning
+11|     this off stops new reports but can’t recall reports already sent or
+12|     in transit.                                                          ▄
+13|
+14|     ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+15|     ▊                          एजेंट रिपोर्ट चालू करें                           ▎
+16|     ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+17|
+18|                                                           ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+19|                                                           ▊    बंद रखें     ▎
+20|                                                           ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+21|
+22|
+23|
+24|
+
+hi-60x20 top scroll=0 focus=guard-fp-cancel
+01|
+02|
+03|
+04|    एजेंटों को ग़लत रोक की रिपोर्ट करने दें
+05|
+06|    इस कंप्यूटर पर एजेंट, आपकी चुनी हुई कार्य टीमों के लिए, Guard की
+07|    ग़लत रोक की रिपोर्ट Acme QA को भेज सकते हैं। वे अपने आप या आपके
+08|    कहने पर रिपोर्ट कर सकते हैं, हर बार पुष्टि माँगे बिना। रिपोर्ट तुरंत भेजी
+09|    जा सकती हैं, आपके सत्र पूरा करने से पहले। Guard पहले इस कंप्यूटर
+10|    पर बातचीत और उसमें सौंपे गए काम की जाँच करता है। इस जाँच में कोई
+11|    सामग्री नहीं भेजी जाती। एडमिन हर एजेंट रिपोर्ट की श्रेणी और दिन देखते हैं,
+12|    भले ही योगदान सिर्फ़ एक व्यक्ति का हो। रिपोर्ट में आपका नाम, टीम, कमांड
+13|    या चैट नहीं दिखता, लेकिन छोटे समूह में एडमिन अंदाज़ा लगा सकते हैं कि कौन
+14|
+15|                                       ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+16|                                       ▊    बंद रखें     ▎
+17|                                       ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+18|
+19|
+20|
+
+hi-60x20 end scroll=26 focus=guard-fp-cancel
+01|
+02|
+03|
+04|    एजेंटों को ग़लत रोक की रिपोर्ट करने दें
+05|
+06|    for up to 180 days after the reporting day. Making
+07|    a session private, pausing sharing or turning this
+08|    off stops new reports but can’t recall reports
+09|    already sent or in transit.
+10|
+11|    ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+12|    ▊                 एजेंट रिपोर्ट चालू करें                 ▎
+13|    ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+14|
+15|                                       ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+16|                                       ▊    बंद रखें     ▎
+17|                                       ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+18|
+19|
+20|
+
+ru-80x24 top scroll=0 focus=guard-fp-cancel
+01|
+02|
+03|
+04|     Разрешить агентам сообщать об ошибочных блокировках
+05|
+06|     На этом компьютере агенты могут сообщать в Acme QA об ошибочных
+07|     блокировках Guard для выбранных вами рабочих команд. Они могут делать
+08|     это самостоятельно или по вашей просьбе, не запрашивая подтверждение
+09|     каждый раз. Отчёты могут отправляться сразу, до завершения сессии.   ▁
+10|     Сначала Guard проверяет чат и делегированную работу на этом
+11|     компьютере. Эта проверка не отправляет никакого содержимого.
+12|     Администраторы видят категорию и день каждого отчёта агента, даже
+13|     если его отправляет только один человек. В отчёте не показаны ваше
+14|     имя, рабочая команда, введённая команда и чат, но в небольшой группе
+15|     администраторы могут догадаться, кто участвовал в работе. Отчёты
+16|     хранятся до 180 дней после дня отчёта. Если вы сделаете сессию
+17|
+18|                                                   ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+19|                                                   ▊ Оставить выключенным ▎
+20|                                                   ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+21|
+22|
+23|
+24|
+
+ru-80x24 end scroll=21 focus=guard-fp-cancel
+01|
+02|
+03|
+04|     Разрешить агентам сообщать об ошибочных блокировках
+05|
+06|     sends no content. Admins see each agent report’s category and day,
+07|     even if only one person contributes. The report doesn’t show your
+08|     name, team, command or chat, but admins may guess who was involved in
+09|     a small group. Reports are kept for up to 180 days after the
+10|     reporting day. Making a session private, pausing sharing or turning
+11|     this off stops new reports but can’t recall reports already sent or
+12|     in transit.
+13|                                                                          ▇
+14|     ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+15|     ▊                      Включить отчёты агентов                      ▎
+16|     ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+17|
+18|                                                   ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+19|                                                   ▊ Оставить выключенным ▎
+20|                                                   ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+21|
+22|
+23|
+24|
+
+ru-60x20 top scroll=0 focus=guard-fp-cancel
+01|
+02|
+03|
+04|    Разрешить агентам сообщать об ошибочных блокировках
+05|
+06|    На этом компьютере агенты могут сообщать в Acme QA
+07|    об ошибочных блокировках Guard для выбранных вами ▃
+08|    рабочих команд. Они могут делать это
+09|    самостоятельно или по вашей просьбе, не запрашивая
+10|    подтверждение каждый раз. Отчёты могут
+11|    отправляться сразу, до завершения сессии. Сначала
+12|    Guard проверяет чат и делегированную работу на
+13|    этом компьютере. Эта проверка не отправляет
+14|
+15|                               ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+16|                               ▊ Оставить выключенным ▎
+17|                               ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+18|
+19|
+20|
+
+ru-60x20 end scroll=34 focus=guard-fp-cancel
+01|
+02|
+03|
+04|    Разрешить агентам сообщать об ошибочных блокировках
+05|
+06|    for up to 180 days after the reporting day. Making
+07|    a session private, pausing sharing or turning this
+08|    off stops new reports but can’t recall reports
+09|    already sent or in transit.
+10|
+11|    ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+12|    ▊            Включить отчёты агентов             ▎▅
+13|    ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+14|
+15|                               ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+16|                               ▊ Оставить выключенным ▎
+17|                               ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+18|
+19|
+20|
+
+ur-80x24 top scroll=0 focus=guard-fp-cancel
+01|
+02|
+03|
+04|     <U+2067>ایجنٹس کو غلط روک کی رپورٹ کرنے دیں<U+2069>
+05|
+06|     <U+2067>اس کمپیوٹر پر ایجنٹس آپ کی منتخب کردہ کام کی ٹیموں کے لیے <U+2066>Guard<U+2069> کی
+07|     غلط روک کی رپورٹ <U+2066>Acme QA<U+2069> کو بھیج سکتے ہیں۔ وہ خود یا آپ کے کہنے پر
+08|     رپورٹ کر سکتے ہیں، ہر بار تصدیق مانگے بغیر۔ رپورٹس فوراً بھیجی جا سکتی
+09|     ہیں، آپ کے سیشن ختم کرنے سے پہلے۔ <U+2066>Guard<U+2069> پہلے اس کمپیوٹر پر گفتگو اور
+10|     اس دوران دوسروں کو سونپے گئے کام کی جانچ کرتا ہے۔ اس جانچ میں کوئی   ▇
+11|     مواد نہیں بھیجا جاتا۔ منتظمین ہر ایجنٹ رپورٹ کی قسم اور دن دیکھتے
+12|     ہیں، چاہے حصہ ڈالنے والا صرف ایک شخص ہو۔ رپورٹ میں آپ کا نام، ٹیم،
+13|     کمانڈ یا چیٹ نظر نہیں آتا، لیکن چھوٹے گروپ میں منتظمین اندازہ لگا
+14|     سکتے ہیں کہ کون شامل تھا۔ رپورٹس رپورٹ کے دن کے بعد زیادہ سے زیادہ
+15|     180 دن تک رکھی جاتی ہیں۔ سیشن کو نجی بنانا، شیئرنگ روکنا یا اسے بند
+16|     کرنا نئی رپورٹس بھیجنا روک دیتا ہے، لیکن پہلے سے بھیجی گئی یا راستے
+17|
+18|                                                           ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+19|                                                           ▊  <U+2067>بند رکھیں<U+2069>   ▎
+20|                                                           ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+21|
+22|
+23|
+24|
+
+ur-80x24 end scroll=19 focus=guard-fp-cancel
+01|
+02|
+03|
+04|     <U+2067>ایجنٹس کو غلط روک کی رپورٹ کرنے دیں<U+2069>
+05|
+06|     sends no content. Admins see each agent report’s category and day,
+07|     even if only one person contributes. The report doesn’t show your
+08|     name, team, command or chat, but admins may guess who was involved in
+09|     a small group. Reports are kept for up to 180 days after the
+10|     reporting day. Making a session private, pausing sharing or turning
+11|     this off stops new reports but can’t recall reports already sent or
+12|     in transit.                                                          ▁
+13|
+14|     ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+15|     ▊                      <U+2067>ایجنٹ رپورٹس فعال کریں<U+2069>                       ▎
+16|     ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+17|
+18|                                                           ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+19|                                                           ▊  <U+2067>بند رکھیں<U+2069>   ▎
+20|                                                           ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+21|
+22|
+23|
+24|
+
+ur-60x20 top scroll=0 focus=guard-fp-cancel
+01|
+02|
+03|
+04|    <U+2067>ایجنٹس کو غلط روک کی رپورٹ کرنے دیں<U+2069>
+05|
+06|    <U+2067>اس کمپیوٹر پر ایجنٹس آپ کی منتخب کردہ کام کی ٹیموں
+07|    کے لیے <U+2066>Guard<U+2069> کی غلط روک کی رپورٹ <U+2066>Acme QA<U+2069> کو بھیج  ▂
+08|    سکتے ہیں۔ وہ خود یا آپ کے کہنے پر رپورٹ کر سکتے
+09|    ہیں، ہر بار تصدیق مانگے بغیر۔ رپورٹس فوراً بھیجی جا
+10|    سکتی ہیں، آپ کے سیشن ختم کرنے سے پہلے۔ <U+2066>Guard<U+2069> پہلے
+11|    اس کمپیوٹر پر گفتگو اور اس دوران دوسروں کو سونپے
+12|    گئے کام کی جانچ کرتا ہے۔ اس جانچ میں کوئی مواد
+13|    نہیں بھیجا جاتا۔ منتظمین ہر ایجنٹ رپورٹ کی قسم اور
+14|
+15|                                       ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+16|                                       ▊  <U+2067>بند رکھیں<U+2069>   ▎
+17|                                       ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+18|
+19|
+20|
+
+ur-60x20 end scroll=30 focus=guard-fp-cancel
+01|
+02|
+03|
+04|    <U+2067>ایجنٹس کو غلط روک کی رپورٹ کرنے دیں<U+2069>
+05|
+06|    for up to 180 days after the reporting day. Making
+07|    a session private, pausing sharing or turning this
+08|    off stops new reports but can’t recall reports
+09|    already sent or in transit.
+10|
+11|    ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+12|    ▊             <U+2067>ایجنٹ رپورٹس فعال کریں<U+2069>             ▎▆
+13|    ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+14|
+15|                                       ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+16|                                       ▊  <U+2067>بند رکھیں<U+2069>   ▎
+17|                                       ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+18|
+19|
+20|
+
+vi-80x24 top scroll=0 focus=guard-fp-cancel
+01|
+02|
+03|
+04|     Cho phép tác nhân báo cáo các lượt chặn nhầm
+05|
+06|     Trên máy tính này, tác nhân có thể báo cáo cho Acme QA các lượt chặn
+07|     nhầm của Guard đối với những nhóm làm việc bạn đã chọn. Tác nhân có
+08|     thể tự báo cáo hoặc báo cáo khi bạn yêu cầu, mà không hỏi xác nhận
+09|     mỗi lần. Báo cáo có thể được gửi ngay, trước khi bạn kết thúc phiên.
+10|     Guard kiểm tra trước cuộc trò chuyện và công việc được ủy quyền trên
+11|     máy tính này. Bước kiểm tra này không gửi nội dung nào. Quản trị viên
+12|     thấy loại và ngày của mỗi báo cáo từ tác nhân, kể cả khi chỉ có một
+13|     người đóng góp. Báo cáo không hiển thị tên, nhóm, lệnh hay cuộc trò
+14|     chuyện của bạn, nhưng quản trị viên có thể đoán được ai liên quan
+15|     trong một nhóm nhỏ. Báo cáo được lưu tối đa 180 ngày sau ngày báo
+16|     cáo. Đặt phiên ở chế độ riêng tư, tạm dừng chia sẻ hoặc tắt tính năng
+17|
+18|                                                   ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+19|                                                   ▊ Giữ ở trạng thái tắt ▎
+20|                                                   ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+21|
+22|
+23|
+24|
+
+vi-80x24 end scroll=20 focus=guard-fp-cancel
+01|
+02|
+03|
+04|     Cho phép tác nhân báo cáo các lượt chặn nhầm
+05|
+06|     sends no content. Admins see each agent report’s category and day,
+07|     even if only one person contributes. The report doesn’t show your
+08|     name, team, command or chat, but admins may guess who was involved in
+09|     a small group. Reports are kept for up to 180 days after the
+10|     reporting day. Making a session private, pausing sharing or turning
+11|     this off stops new reports but can’t recall reports already sent or
+12|     in transit.
+13|
+14|     ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+15|     ▊                     Bật báo cáo của tác nhân                      ▎
+16|     ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+17|
+18|                                                   ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+19|                                                   ▊ Giữ ở trạng thái tắt ▎
+20|                                                   ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+21|
+22|
+23|
+24|
+
+vi-60x20 top scroll=0 focus=guard-fp-cancel
+01|
+02|
+03|
+04|    Cho phép tác nhân báo cáo các lượt chặn nhầm
+05|
+06|    Trên máy tính này, tác nhân có thể báo cáo cho
+07|    Acme QA các lượt chặn nhầm của Guard đối với những▃
+08|    nhóm làm việc bạn đã chọn. Tác nhân có thể tự báo
+09|    cáo hoặc báo cáo khi bạn yêu cầu, mà không hỏi xác
+10|    nhận mỗi lần. Báo cáo có thể được gửi ngay, trước
+11|    khi bạn kết thúc phiên. Guard kiểm tra trước cuộc
+12|    trò chuyện và công việc được ủy quyền trên máy
+13|    tính này. Bước kiểm tra này không gửi nội dung
+14|
+15|                               ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+16|                               ▊ Giữ ở trạng thái tắt ▎
+17|                               ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+18|
+19|
+20|
+
+vi-60x20 end scroll=32 focus=guard-fp-cancel
+01|
+02|
+03|
+04|    Cho phép tác nhân báo cáo các lượt chặn nhầm
+05|
+06|    for up to 180 days after the reporting day. Making
+07|    a session private, pausing sharing or turning this
+08|    off stops new reports but can’t recall reports
+09|    already sent or in transit.
+10|
+11|    ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+12|    ▊            Bật báo cáo của tác nhân            ▎▅
+13|    ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+14|
+15|                               ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+16|                               ▊ Giữ ở trạng thái tắt ▎
+17|                               ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+18|
+19|
+20|
+
+zh-CN-80x24 top scroll=0 focus=guard-fp-cancel
+01|
+02|
+03|
+04|     允许智能体报告被误阻止的情况
+05|
+06|     在这台电脑上，智能体可以就你所选的工作团队，向Acme
+07|     QA报告Guard的误阻止。智能体可以自行报告，也可以在你要求时报告，无需每
+08|     次征求确认。报告可以立即发送，不必等到你结束会话。Guard会先在这台电脑
+09|     上检查对话及其委派的工作，该检查不会发送任何内容。管理员能看到每份智
+10|     能体报告的类别和日期，即使只有一人提交。报告不会显示你的姓名、团队、 ▂
+11|     命令或聊天，但如果组内人数较少，管理员仍可能猜出谁参与了这项工作。报
+12|     告在上报日之后最多保留180天。将会话设为私密、暂停共享或关闭此功能，会
+13|     停止产生新的报告，但无法撤回已发送或正在传输中的报告。
+14|
+15|     Let agents report mistaken blocks
+16|     On this computer, agents can report mistaken Guard blocks to Acme QA
+17|
+18|                                                           ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+19|                                                           ▊   保持关闭   ▎
+20|                                                           ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+21|
+22|
+23|
+24|
+
+zh-CN-80x24 end scroll=15 focus=guard-fp-cancel
+01|
+02|
+03|
+04|     允许智能体报告被误阻止的情况
+05|
+06|     sends no content. Admins see each agent report’s category and day,
+07|     even if only one person contributes. The report doesn’t show your
+08|     name, team, command or chat, but admins may guess who was involved in
+09|     a small group. Reports are kept for up to 180 days after the
+10|     reporting day. Making a session private, pausing sharing or turning
+11|     this off stops new reports but can’t recall reports already sent or
+12|     in transit.                                                          ▆
+13|
+14|     ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+15|     ▊                          开启智能体报告                           ▎
+16|     ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+17|
+18|                                                           ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+19|                                                           ▊   保持关闭   ▎
+20|                                                           ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+21|
+22|
+23|
+24|
+
+zh-CN-60x20 top scroll=0 focus=guard-fp-cancel
+01|
+02|
+03|
+04|    允许智能体报告被误阻止的情况
+05|
+06|    在这台电脑上，智能体可以就你所选的工作团队，向Acme
+07|    QA报告Guard的误阻止。智能体可以自行报告，也可以在
+08|    你要求时报告，无需每次征求确认。报告可以立即发送，
+09|    不必等到你结束会话。Guard会先在这台电脑上检查对话
+10|    及其委派的工作，该检查不会发送任何内容。管理员能看
+11|    到每份智能体报告的类别和日期，即使只有一人提交。报
+12|    告不会显示你的姓名、团队、命令或聊天，但如果组内人
+13|    数较少，管理员仍可能猜出谁参与了这项工作。报告在上
+14|
+15|                                       ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+16|                                       ▊   保持关闭   ▎
+17|                                       ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+18|
+19|
+20|
+
+zh-CN-60x20 end scroll=25 focus=guard-fp-cancel
+01|
+02|
+03|
+04|    允许智能体报告被误阻止的情况
+05|
+06|    for up to 180 days after the reporting day. Making
+07|    a session private, pausing sharing or turning this
+08|    off stops new reports but can’t recall reports
+09|    already sent or in transit.
+10|
+11|    ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+12|    ▊                 开启智能体报告                 ▎
+13|    ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+14|
+15|                                       ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+16|                                       ▊   保持关闭   ▎
+17|                                       ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+18|
+19|
+20|

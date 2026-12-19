@@ -269,6 +269,35 @@ def _model_label(provider: str, model_id: str, name: str) -> ModelLabel:
     return ModelLabel(full=chosen, compact=compact)
 
 
+def canonical_display_name(provider: str, model_id: str, candidate: str) -> str:
+    """Apply provider-level canonical display naming before ambiguity checks.
+
+    Vertex AI serves the same Gemini weights as Google AI Studio, and both
+    ``models.dev`` and Vertex's listings carry the unprefixed name (e.g.
+    ``"Gemini Helium"``). Shipped Vertex rows are prefixed with ``"Vertex "``
+    in ``registry._STATIC_MODEL_MAPS["google-vertex"]`` so Vertex and AI Studio
+    stay distinct on screen. Dynamically discovered Vertex models receive the
+    same prefix here — ONLY when the unprefixed name is either unclaimed in the
+    curated index or owned solely by ``google/<model_id>`` (the exact same model
+    on AI Studio), so a borrowed name from another provider or another Google
+    model is left unprefixed and still refused by :func:`_names_one`.
+    """
+    trimmed = candidate.strip()
+    if (
+        provider != "google-vertex"
+        or is_missing_or_echo_name(trimmed, model_id)
+        or trimmed.casefold().startswith("vertex ")
+    ):
+        return trimmed
+    bare_model_id = (
+        model_id[len("models/") :] if model_id.casefold().startswith("models/") else model_id
+    ).casefold()
+    owners = _full_index().get(_key(trimmed))
+    if owners is None or owners == frozenset({f"google/{bare_model_id}"}):
+        return f"Vertex {trimmed}"
+    return trimmed
+
+
 def _unambiguous_name(provider: str, model_id: str, selector: str, name: str) -> str:
     """The first candidate name that names this model and no other, else "".
 
@@ -285,15 +314,14 @@ def _unambiguous_name(provider: str, model_id: str, selector: str, name: str) ->
         return ""
     curated = static_models(provider).get(model_id)
     for candidate in (name, (curated.name if curated else "").strip()):
-        if not candidate or _echoes_id(candidate, model_id):
+        # Blank, ``"Unknown"`` (the shipped placeholder's identity), and raw id
+        # echoes are treated as absent so a nameless listing falls through to
+        # the curated name or the unambiguous selector.
+        if is_missing_or_echo_name(candidate, model_id):
             continue
-        # "Unknown" is the shipped placeholder's identity, not a model. A
-        # listing that leaves the name blank used to keep that word and paint
-        # it on the band for every unshipped id.
-        if candidate.casefold() == "unknown":
-            continue
-        if _names_one(_full_index(), candidate, selector):
-            return candidate
+        canonical = canonical_display_name(provider, model_id, candidate)
+        if _names_one(_full_index(), canonical, selector):
+            return canonical
     return ""
 
 
@@ -319,7 +347,35 @@ def _echoes_id(name: str, model_id: str) -> bool:
     the id wearing a name's clothes: promoting either would spend the whole
     honesty budget to render the string it started from.
     """
-    return name == model_id or name == (model_id.rpartition("/")[2] or model_id)
+    bare = model_id.rpartition("/")[2] or model_id
+    if name == model_id or name == bare:
+        return True
+    # Resource-path echo (`models/gemini-helium`, `MODELS/Gemini-Helium`):
+    # a `models/` prefix is always Google's wire resource syntax, never prose.
+    if name.casefold().startswith("models/"):
+        stripped = name[len("models/") :]
+        if stripped.casefold() in {model_id.casefold(), bare.casefold()}:
+            return True
+    # All-lowercase echo against a mixed-case caller id (`gemini-helium` vs
+    # `Gemini-Helium`), while preserving title-case curated names like
+    # `GPT-4o`, `Grok-3`, `GLM-5`, `GLM-4.7-Flash` where `name != name.casefold()`.
+    if name == name.casefold() and name in {model_id.casefold(), bare.casefold()}:
+        return True
+    return False
+
+
+def is_missing_or_echo_name(name: str | None, model_id: str) -> bool:
+    """Whether ``name`` is absent, ``"Unknown"``, or an echo of ``model_id``.
+
+    Shared across display naming, discovery enrichment, and stale-ok
+    completeness gating so title-case curated names (``GPT-4o``, ``Grok-3``,
+    ``GLM-5``, ``GLM-4.7-Flash``) are preserved while blank, ``"Unknown"``,
+    ``models/...`` resource paths, and lowercase id echoes count as missing.
+    """
+    trimmed = (name or "").strip()
+    if not trimmed or trimmed.casefold() == "unknown":
+        return True
+    return _echoes_id(trimmed, model_id)
 
 
 def _drop_qualifier(name: str) -> str:
@@ -392,4 +448,10 @@ def _index(key: Callable[[str], str]) -> Mapping[str, frozenset[str]]:
     return {name: frozenset(owners) for name, owners in buckets.items()}
 
 
-__all__ = ["ModelLabel", "model_label", "resolved_a_name"]
+__all__ = [
+    "ModelLabel",
+    "canonical_display_name",
+    "is_missing_or_echo_name",
+    "model_label",
+    "resolved_a_name",
+]

@@ -1,0 +1,10 @@
+{
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.false.description": "giữ mô hình dự phòng đến ranh giới tin nhắn",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.true.description": "thăm dò mô hình chính định kỳ",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.help": "Định kỳ kiểm tra xem mô hình chính đã phục hồi chưa sau khi chuyển dự phòng tạm thời.",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.label": "Thăm dò phục hồi",
+  "wire.settings.recovery_probe.retry_recoveryprobeinitialdelayms.help": "Thời gian chờ trước lần thăm dò phục hồi đầu tiên sau khi chuyển dự phòng (60000–86400000; mặc định 900000).",
+  "wire.settings.recovery_probe.retry_recoveryprobeinitialdelayms.label": "Độ trễ thăm dò phục hồi (ms)",
+  "wire.settings.recovery_probe.retry_recoveryprobeintervalms.help": "Thời gian chờ giữa các lần thăm dò phục hồi khi mô hình chính vẫn chưa khả dụng (60000–86400000; mặc định 1800000).",
+  "wire.settings.recovery_probe.retry_recoveryprobeintervalms.label": "Chu kỳ thăm dò phục hồi (ms)"
+}

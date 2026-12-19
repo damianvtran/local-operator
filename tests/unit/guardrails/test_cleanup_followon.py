@@ -146,7 +146,6 @@ async def _check(home: Path, command: str, judge: _Judge | None = None, **env: s
         ctx,
         judge=judge,
         settings=GuardSettings(),
-        forked_judge=judge,
     )
 
 

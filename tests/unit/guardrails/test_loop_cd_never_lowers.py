@@ -191,11 +191,18 @@ def _converted(res: Any) -> resolve_mod.Resolution:
 
 def _live_base_ranks(home: Path, base: types.ModuleType) -> list[dict[str, str]]:
     """Validate pins with base resolution and the pre-#4240 cleanup routing."""
+    import inspect
+
+    base_params = frozenset(inspect.signature(base.resolve_command).parameters)
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(
             classify_mod,
             "resolve_command",
-            lambda *a, **k: _converted(base.resolve_command(*a, **k)),
+            lambda *a, **k: _converted(
+                base.resolve_command(
+                    *a, **{key: value for key, value in k.items() if key in base_params}
+                )
+            ),
         )
         # This only affects the live pin check, never the head-versus-pin test.
         mp.setattr(classify_mod, "_literal_worktree_remove", lambda *_: False)

@@ -183,9 +183,7 @@ async def _check(home: Path, command: str, judge: _Judge, *, sid: str = S) -> An
         operator=prov.operator_brief([], session_id=sid, cited=(command,)),
         messages=[],
     )
-    return await check_tool_call(
-        "bash", {"command": command}, ctx, judge=None, settings=_SLOW, forked_judge=judge
-    )
+    return await check_tool_call("bash", {"command": command}, ctx, judge=judge, settings=_SLOW)
 
 
 def _classify(home: Path, command: str, sid: str = S) -> Any:

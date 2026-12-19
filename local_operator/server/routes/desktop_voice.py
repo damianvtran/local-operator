@@ -228,10 +228,15 @@ from local_operator.server.routes.desktop_sessions import (
 from local_operator.server.routes.desktop_sessions import prompt as messages_route
 from local_operator.server.routes.desktop_sessions import receipts, reply
 from local_operator.server.utils.desktop_receipts import DesktopReceipts
+from local_operator.server.utils.desktop_sessions import DesktopSessions
 from local_operator.server.utils.voice_spend import emit_voice_spend
 from local_operator.stt import AudioPath, SpeakerIsolationResult
 from local_operator.stt import audio as stt_audio
 from local_operator.stt.errors import finite_non_negative
+from local_operator.stt.voice_lock import (
+    CODE_ISOLATION_UNAVAILABLE,
+    DEGRADED_PASSTHROUGH_OUTCOME,
+)
 from local_operator.tts import VoicePath
 from local_operator.voice import provider as speech_provider
 from local_operator.voice import segments as voice_segments
@@ -924,6 +929,22 @@ async def voice_utterance(
             raise _refuse(409, "approval_pending", _wv.approval_pending())
     else:
         spoken, path = text or "", text_origin
+    if speaker_isolation is not None and (
+        speaker_isolation.degraded or speaker_isolation.outcome == DEGRADED_PASSTHROUGH_OUTCOME
+    ):
+        # S-3 defense-in-depth: autonomous voice utterances admit directly to
+        # the agent without an attended composer review step and must NEVER
+        # admit degraded/unverified speech.
+        raise _refuse(
+            503,
+            CODE_ISOLATION_UNAVAILABLE,
+            _wv.stt_unavailable(
+                reason=(
+                    "Voice Lock rejected degraded unverified speech on an "
+                    "autonomous voice utterance."
+                )
+            ),
+        )
     spoken = spoken.strip()
     if not spoken:
         # When Voice Lock silently filtered bystander speech or saw too little
@@ -954,6 +975,18 @@ async def voice_utterance(
     )
 
 
+def _bridge_card_pending(remote: Any) -> bool:
+    """V13 check against an already-acquired bridge remote."""
+    try:
+        gate = remote.pending_gate if remote is not None else None
+        queued = bool(remote is not None and remote.queued_engine_live)
+    except RuntimeError:
+        raise _refuse(409, "session_syncing", _wv.session_syncing()) from None
+    if gate is None:
+        return False
+    return not (getattr(gate, "kind", None) == "ask" and queued)
+
+
 async def _card_pending(request: Request, session_id: str) -> bool:
     """V13: does the session have a card (an approval, or a blocking ask) parked now?
 
@@ -976,16 +1009,14 @@ async def _card_pending(request: Request, session_id: str) -> bool:
     handling (the accepted race of the design record).
     """
     async with errors(request):
-        async with host(request).session(session_id) as bridge:
-            remote = bridge.remote
-            try:
-                gate = remote.pending_gate if remote is not None else None
-                queued = bool(remote is not None and remote.queued_engine_live)
-            except RuntimeError:
-                raise _refuse(409, "session_syncing", _wv.session_syncing()) from None
-    if gate is None:
-        return False
-    return not (getattr(gate, "kind", None) == "ask" and queued)
+        pool = host(request)
+        session_cm = (
+            pool.session(session_id, join_warm=True)
+            if isinstance(pool, DesktopSessions)
+            else pool.session(session_id)
+        )
+        async with session_cm as bridge:
+            return _bridge_card_pending(bridge.remote)
 
 
 async def _streaming(request: Request, session_id: str) -> bool:
@@ -996,23 +1027,43 @@ async def _streaming(request: Request, session_id: str) -> bool:
     busy owner as idle.
     """
     async with errors(request):
-        async with host(request).session(session_id) as bridge:
+        pool = host(request)
+        session_cm = (
+            pool.session(session_id, join_warm=True)
+            if isinstance(pool, DesktopSessions)
+            else pool.session(session_id)
+        )
+        async with session_cm as bridge:
             return bool(getattr(bridge.remote, "is_streaming", False))
 
 
-async def _with_recorded_or_current_mode(request: Request, session_id: str, body: Prompt) -> Prompt:
+def _has_active_computer_worker(session_id: str) -> bool:
+    """True when ``session_id`` owns at least one active non-terminal ComputerUseWorker."""
+    from local_operator.computer_use.worker import find_active_workers_for_session
+
+    return bool(find_active_workers_for_session(session_id))
+
+
+async def _with_recorded_or_current_mode(
+    request: Request,
+    session_id: str,
+    body: Prompt,
+    *,
+    is_streaming: bool | None = None,
+) -> Prompt:
     """Pick ``body.mode``, keeping a retry's body the one its first attempt had.
 
     ``/messages`` fingerprints the body, including ``mode`` and the words, but
     tolerates changes in rendering support. Voice chooses the mode from the
-    turn's state (steer while streaming), and that
-    state moves between a client's attempt and its retry: a prompt that started
-    the turn retries as a steer, a steer whose turn ended retries as a prompt.
-    Either would be refused "Request ID was already used with different input"
-    for a message that was admitted. So a recorded request id keeps the mode
-    whose body matches the recorded fingerprint, and replays; one that matches
-    neither mode (other words under a reused id) falls through to the state's
-    pick and is refused by the journal as it should be.
+    turn's state (steer while streaming OR while an active ComputerUseWorker is
+    running), and that state moves between a client's attempt and its retry: a
+    prompt that started the turn retries as a steer, a steer whose turn ended
+    retries as a prompt. Either would be refused "Request ID was already used
+    with different input" for a message that was admitted. So a recorded
+    request id keeps the mode whose body matches the recorded fingerprint, and
+    replays; one that matches neither mode (other words under a reused id)
+    falls through to the state's pick and is refused by the journal as it
+    should be.
     """
     recorded = await asyncio.to_thread(
         receipts(request).recorded_fingerprint, f"{session_id}:{body.request_id}"
@@ -1022,13 +1073,22 @@ async def _with_recorded_or_current_mode(request: Request, session_id: str, body
             candidate = body.model_copy(update={"mode": mode})
             if recorded in DesktopReceipts.prompt_fingerprints(candidate.model_dump()):
                 return candidate
-    if await _streaming(request, session_id):
+    if _has_active_computer_worker(session_id):
+        return body.model_copy(update={"mode": "steer"})
+    streaming = is_streaming if is_streaming is not None else await _streaming(request, session_id)
+    if streaming:
         return body.model_copy(update={"mode": "steer"})
     return body
 
 
 async def _admit(
-    request: Request, session_id: str, request_id: str, text: str, path: str | None
+    request: Request,
+    session_id: str,
+    request_id: str,
+    text: str,
+    path: str | None,
+    *,
+    check_card: bool = False,
 ) -> dict[str, Any]:
     """Admit ``text`` THROUGH the ``/messages`` handler itself (V5).
 
@@ -1039,8 +1099,11 @@ async def _admit(
     refusal and the owner op are all the one implementation.
 
     ``mode`` is the only input this route decides, and it decides it with
-    ``admit_receipt_request``'s rule (steer while streaming), because
-    ``/messages`` itself takes the mode from its client.
+    ``admit_receipt_request``'s rule (steer while streaming or while an active
+    ComputerUseWorker is running), because ``/messages`` itself takes the mode
+    from its client. When ``check_card=True`` (used by live voice admission),
+    V13 card check, streaming probe, and ``messages_route`` share ONE bridge
+    acquisition via ``join_warm=True`` for <10ms warm voice admission.
 
     The ``Prompt`` is built BEFORE the streaming read, so a body ``/messages``
     would refuse (a transcript that IS a slash command, an oversize frame) is a
@@ -1067,9 +1130,27 @@ async def _admit(
         # sentence names; the detail stays in the log.
         logger.info("voice utterance refused by the message validator: %s", exc.error_count())
         raise _refuse(422, "invalid_voice_request", _wv.invalid_message()) from None
-    body = await _with_recorded_or_current_mode(request, session_id, body)
-    admitted = await messages_route(session_id, body, request)
-    return dict(admitted.result or {})
+    # Acquire the bridge ONCE (join_warm=True) across V13 + streaming + /messages
+    # so warm voice admission avoids repeated acquire/release round trips.
+    async with errors(request):
+        pool = host(request)
+        session_cm = (
+            pool.session(session_id, join_warm=True)
+            if isinstance(pool, DesktopSessions)
+            else pool.session(session_id)
+        )
+        async with session_cm as bridge:
+            if check_card and _bridge_card_pending(bridge.remote):
+                raise _refuse(409, "approval_pending", _wv.approval_pending())
+            streaming = bool(getattr(bridge.remote, "is_streaming", False))
+            body = await _with_recorded_or_current_mode(
+                request,
+                session_id,
+                body,
+                is_streaming=streaming,
+            )
+            admitted = await messages_route(session_id, body, request)
+            return dict(admitted.result or {})
 
 
 # -- WS /v1/desktop/voice/live (Voice Lock Stage B) -----------------------------
@@ -1396,8 +1477,6 @@ async def _admit_live(stream: _LiveStream, websocket: WebSocket, event: Any) -> 
     config_dir = Path(request.app.state.config_manager.config_dir)
     try:
         require_slot(config_dir, stream.session_id)
-        if await _card_pending(request, stream.session_id):
-            raise _refuse(409, "approval_pending", _wv.approval_pending())
         if stream.closed:
             return
         from local_operator.stt.radient_live import live_request_id
@@ -1408,6 +1487,7 @@ async def _admit_live(stream: _LiveStream, websocket: WebSocket, event: Any) -> 
             live_request_id(event.dedupe_key),
             event.text.strip(),
             LIVE_TEXT_ORIGIN,
+            check_card=True,
         )
     except HTTPException as refusal:
         detail = refusal.detail if isinstance(refusal.detail, dict) else {}

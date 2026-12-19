@@ -63,6 +63,6 @@ export function SessionSubtitle({ projection, connected, temporary = false }: {
 				<ChromeIcon name="temporary" size={12} />
 				<span dir={contentDir(label)} className="block min-w-0 truncate">{label}</span>
 			</span>
-		) : <span dir={contentDir(label)} className="block truncate text-meta text-ink-dim">{label}</span>}
+		) : <span dir={contentDir(label)} className="line-clamp-2 break-words text-meta leading-tight text-ink-dim">{label}</span>}
 	</>;
 }

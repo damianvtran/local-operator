@@ -24,6 +24,7 @@ import { hasToolRowDetails, ToolRow, ToolRowDetails } from "./tool-row";
 import { RowBoundary } from "./row-boundary";
 import { JumpToLatest } from "./jump-to-latest";
 import { Disclosure } from "./ui/disclosure";
+import { Button } from "./ui/button";
 import { CONTENT_RESIZED_EVENT } from "../lib/content-resized";
 import { MESSAGE_PRESSED_EVENT } from "../lib/message-fold";
 import { followScrollTop, jumpOffered, newCommandIds } from "../lib/scroll-follow";
@@ -90,7 +91,15 @@ const NOTICE_GLYPHS = {
 	info: "·",
 } as const;
 
-function NoticeRow({ entry }: { entry: TranscriptEntry }) {
+function NoticeRow({
+	entry,
+	insideGroup = false,
+	onSwitchModel,
+}: {
+	entry: TranscriptEntry;
+	insideGroup?: boolean;
+	onSwitchModel?: () => void;
+}) {
 	const severity = entry.details.severity;
 	const isWake = entry.details.notice_kind === "wake";
 	/* A wake is a DELIVERY RECEIPT, not a failure or a warning, so it takes a
@@ -114,6 +123,35 @@ function NoticeRow({ entry }: { entry: TranscriptEntry }) {
 			<bdi dir="auto">{fallbackJobName}</bdi>
 		) : (
 			messageRuntime.t("relay.transcript.label.job")
+		);
+	}
+	const showSwitchModel =
+		entry.kind === "notice" &&
+		!insideGroup &&
+		severity === "error" &&
+		entry.details.provider_recovery?.switch_model === true &&
+		Boolean(onSwitchModel);
+	if (showSwitchModel) {
+		return (
+			<div className="text-meta flex items-start gap-1.5 break-words text-danger">
+				<span aria-hidden="true" className="w-4 shrink-0 text-center font-mono">
+					{glyph}
+				</span>
+				<div className="flex min-w-0 flex-col items-start gap-2 text-start">
+					<p className="min-w-0 text-start">
+						<bdi dir="auto">{noticeBody}</bdi>
+					</p>
+					<Button
+						variant="tonal"
+						className="min-h-11 self-start border border-control"
+						onClick={onSwitchModel}
+					>
+						<bdi dir="auto">
+							{messageRuntime.t("relay.transcript.notice.switch_model")}
+						</bdi>
+					</Button>
+				</div>
+			</div>
 		);
 	}
 	return (
@@ -316,13 +354,14 @@ function ForkPoint() {
 	);
 }
 
-function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = false, overlay }: {
+function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = false, overlay, onSwitchModel }: {
 	entry: TranscriptEntry;
 	pid: string;
 	condensed?: boolean;
 	liveText?: boolean;
 	insideGroup?: boolean;
 	overlay?: readonly AssistantPart[];
+	onSwitchModel?: () => void;
 }) {
 	/* A CHIP NEEDS A SCREEN THAT OWNS ITS ASKS. The context is that screen's
 	   opt-in: the session route wraps its transcript in `AskChipHostProvider`, so
@@ -640,7 +679,7 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 					</CalmReceiptBar>
 				);
 			}
-			return <NoticeRow entry={entry} />;
+			return <NoticeRow entry={entry} insideGroup={insideGroup} onSwitchModel={onSwitchModel} />;
 		case "compaction":
 			return <NoticeRow entry={entry} />;
 		/* THE QUEUED ASK SETTLING (design §4/§5). Both kinds carry structured
@@ -656,7 +695,7 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 }
 
 function CondensedRows({
-	progress, items, pid, overlayFor, liveTextIds, supplements, supplementLive, openRuns, onToggle, activeFallbackElapsedS, pendingSeed = null, insideGroup = false,
+	progress, items, pid, overlayFor, liveTextIds, supplements, supplementLive, openRuns, onToggle, activeFallbackElapsedS, pendingSeed = null, insideGroup = false, onSwitchModel,
 }: {
 	progress?: ReadonlyMap<string, ReactNode>;
 	items: readonly CondenseEntry[];
@@ -671,6 +710,7 @@ function CondensedRows({
 	/** The pending bar's clock, for the ONE grouped bar that replaced it (`stepPendingClock`). */
 	pendingSeed?: { key: string; elapsedS: number } | null;
 	insideGroup?: boolean;
+	onSwitchModel?: () => void;
 }) {
 	return items.map((item) => {
 		if (item.kind === "row") {
@@ -678,14 +718,14 @@ function CondensedRows({
 			const showBeat = beat && item.entry.kind === "assistant" && !item.condensed;
 			return <RowBoundary key={item.key}>
 				<div data-completion-anchor={item.entry.id} data-completion-complete={item.entry.final && item.entry.text_complete === true ? "true" : "false"}>
-					<Entry entry={item.entry} pid={pid} condensed={item.condensed} insideGroup={insideGroup} overlay={overlayFor(item.entry)} liveText={liveTextIds.has(rowKey(item.entry))} />
+					<Entry entry={item.entry} pid={pid} condensed={item.condensed} insideGroup={insideGroup} overlay={overlayFor(item.entry)} liveText={liveTextIds.has(rowKey(item.entry))} onSwitchModel={onSwitchModel} />
 				</div>
 				{showBeat ? <SupplementBlock beat={beat} sessionId={pid} jobLive={supplementLive(beat)} /> : null}
 				{progress?.get(rowKey(item.entry))}
 			</RowBoundary>;
 		}
 		const children = <CondensedRows items={item.children} pid={pid} overlayFor={overlayFor} liveTextIds={liveTextIds} supplements={supplements}
-			supplementLive={supplementLive} openRuns={openRuns} onToggle={onToggle} activeFallbackElapsedS={activeFallbackElapsedS} insideGroup />;
+			supplementLive={supplementLive} openRuns={openRuns} onToggle={onToggle} activeFallbackElapsedS={activeFallbackElapsedS} insideGroup onSwitchModel={onSwitchModel} />;
 		const seeded = pendingSeed !== null && pendingSeed.key === item.key;
 		return (
 			<TurnBar
@@ -1011,6 +1051,7 @@ export function Transcript({
 	renderTailContent,
 	renderAfterScroller,
 	emptyContent,
+	onSwitchModel,
 }: {
 	pid: string;
 	entries: TranscriptEntry[];
@@ -1085,6 +1126,9 @@ export function Transcript({
 	/** Controls such as the main session's Stop stay reachable outside the scroller. */
 	renderAfterScroller?: (hasActiveToolGroup: boolean) => ReactNode;
 	emptyContent?: ReactNode;
+	/** Opens the model picker sheet from a provider-failure error notice. Omitted on
+	 *  subagent, ended, or disconnected views so the CTA stays hidden there. */
+	onSwitchModel?: () => void;
 }) {
 	const [windowSize, setWindowSize] = useState(PAGE);
 	/* Older entries the daemon served, PREPENDED above the live window. The
@@ -2149,7 +2193,7 @@ export function Transcript({
 						return item === last && inline.current ? [quiet, inline.current] : quiet;
 					}
 					const row = <CondensedRows progress={inline.receipts} liveTextIds={motion.liveTextIds} key={item.key} items={[item]} pid={pid} supplements={supplements ?? {}}
-						supplementLive={(beat) => beatLive(beat, projectionPid ?? pid)} openRuns={openRuns} onToggle={toggleCondensed} overlayFor={overlayFor} activeFallbackElapsedS={activeFallbackElapsedS} pendingSeed={pendingSeed} />;
+						supplementLive={(beat) => beatLive(beat, projectionPid ?? pid)} openRuns={openRuns} onToggle={toggleCondensed} overlayFor={overlayFor} activeFallbackElapsedS={activeFallbackElapsedS} pendingSeed={pendingSeed} onSwitchModel={onSwitchModel} />;
 					if (item !== last || !inline.current) return row;
 					return beforeBar ? [inline.current, row] : [row, inline.current];
 				})}

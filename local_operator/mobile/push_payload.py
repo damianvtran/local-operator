@@ -228,6 +228,20 @@ ATTENTION_KEY_PREFIX = "attention-"
 #: completion and digest recipes before SHA-256 hashing.
 NOTIFICATION_KEY_PREFIX = "lo-push-v1:notification:"
 
+#: Prefix for the push-on-raise key of one queued ask (``asks/``), disjoint from
+#: every other recipe the same way :data:`NOTIFICATION_KEY_PREFIX` is.
+ASK_KEY_PREFIX = "lo-push-v1:ask:"
+
+#: The ``completion_token`` an ask-raise emit carries: ``ask:<ask_id>``. The
+#: token is the one opaque string the completion wire shape already has for "what
+#: this push is about", and ``notif:<item_id>:r<revision>`` set the precedent for
+#: a non-completion subject riding it. A NEW payload field was the alternative and
+#: is not available: the cloud validates the body with ``extra="forbid"``, so a
+#: field it does not know is a refused emit. An app that predates this prefix
+#: treats the token as opaque and opens the conversation, which is the correct
+#: fallback; a newer app reads the prefix and opens that ask.
+ASK_TOKEN_PREFIX = "ask:"
+
 
 def completion_emit_key(completion_token: str, anchor_id: str, kind: str) -> str:
     """§3.4's completion key: ``sha256(completion_token ‖ anchor_id ‖ kind)``.
@@ -297,6 +311,20 @@ def notification_emit_key(item_id: str, revision: int) -> str:
     cloud's 128-char ``Idempotency-Key`` grammar.
     """
     recipe = f"{NOTIFICATION_KEY_PREFIX}{item_id}:{int(revision)}"
+    return hashlib.sha256(recipe.encode("utf-8")).hexdigest()
+
+
+def ask_emit_key(session_id: str, ask_id: str) -> str:
+    """Idempotency key for the push-on-raise of one queued ask.
+
+    ``sha256("lo-push-v1:ask:<session_id>:<ask_id>")``, 64 lowercase hex
+    characters. Keyed on the ask's identity and nothing else, so a restart that
+    re-derives the emit wears the same key and the cloud turns the replay into a
+    duplicate ``202``. The session id is part of the recipe because ask ids are
+    minted per session (``asks.store.new_ask_id``) and two sessions can hold the
+    same id.
+    """
+    recipe = f"{ASK_KEY_PREFIX}{session_id}:{ask_id}"
     return hashlib.sha256(recipe.encode("utf-8")).hexdigest()
 
 
@@ -769,6 +797,49 @@ def notification_payload(
         urgency=URGENCY_HIGH,
         # Parked gates clear ``detail`` intentionally for secret prompts; never
         # fall back to assistant prose from ``transcript.jsonl`` on this path.
+        allow_transcript_snippet=False,
+    )
+
+
+def ask_payload(
+    *,
+    computer: str,
+    conversation: str,
+    ask_id: str,
+    emit_id: str,
+    count: int | None,
+    sound: str,
+    sound_custom: str | None = None,
+    session_dir: Path | None = None,
+    session_name: str = "",
+    detail: str = "",
+    previews: bool = False,
+) -> dict[str, Any]:
+    """The push for one ask the moment it is raised (not at the end of the run).
+
+    The ``completion`` wire shape with ``kind="ask"``, ``urgency="high"`` and
+    ``completion_token = "ask:<ask_id>"`` (see :data:`ASK_TOKEN_PREFIX`), so it
+    adds no field the cloud does not already accept. ``detail`` is the first
+    question's text; the alert shows it only under the same two consents every
+    other previewed alert needs, and the caller passes ``""`` for a secret
+    question so a lock screen never names the credential being asked for.
+    """
+    return completion_payload(
+        computer=computer,
+        conversation=conversation,
+        completion_token=f"{ASK_TOKEN_PREFIX}{ask_id}",
+        kind="ask",
+        emit_id=emit_id,
+        count=count,
+        sound=sound,
+        sound_custom=sound_custom,
+        session_dir=session_dir,
+        session_name=session_name,
+        detail=detail,
+        previews=previews,
+        urgency=URGENCY_HIGH,
+        # The detail IS the question; never fall back to assistant prose from
+        # ``transcript.jsonl`` when it is empty (a redacted secret prompt).
         allow_transcript_snippet=False,
     )
 

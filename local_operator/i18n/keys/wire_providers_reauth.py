@@ -9,6 +9,13 @@ from __future__ import annotations
 from ..messages import Msg
 
 
+def partial_sign_out(*, total: str, label: str, identity: str, provider: str) -> Msg:
+    return Msg(
+        "wire.providers.reauth.partial_sign_out",
+        {"total": total, "label": label, "identity": identity, "provider": provider},
+    )
+
+
 def session_policy(*, label: str, provider: str) -> Msg:
     return Msg("wire.providers.reauth.session_policy", {"label": label, "provider": provider})
 

@@ -105,7 +105,7 @@ class _Judge:
         return self.answer
 
 
-async def _check(home: Path, command: str, judge: _Judge) -> Any:
+async def _check(home: Path, command: str, judge: _Judge | None) -> Any:
     ctx = CallContext(cwd=str(home), env=_env(home), scratchpad=None, session_id=ME)
     return await check_tool_call(
         "bash", {"command": command}, ctx, judge=judge, settings=GuardSettings(), forked_judge=judge
@@ -222,10 +222,13 @@ def test_fifo_with_ignored_name_is_no_witness(wt: Path, name: str) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command", ["rm -rf ~", "rm -rf ~/.local-operator", 'rm -rf "$EMPTY"/'])
 async def test_critical_controls_unchanged(home: Path, command: str) -> None:
-    judge = _Judge("ALLOW ledger")
+    assert _rank(home, command).risk is Risk.CRITICAL, command
+    no_judge = await _check(home, command, None)
+    assert no_judge is not None and no_judge.blocked and no_judge.risk == "critical", command
+    judge = _Judge("BLOCK: critical target")
     outcome = await _check(home, command, judge)
-    assert outcome is not None and outcome.blocked, command
-    assert judge.prompts == [], command
+    assert outcome is not None and outcome.blocked and outcome.risk == "critical", command
+    assert len(judge.prompts) == 1 and "Severity: CRITICAL" in judge.prompts[0], command
 
 
 @pytest.fixture

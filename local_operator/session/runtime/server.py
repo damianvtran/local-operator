@@ -116,11 +116,21 @@ from local_operator.session.attachments import AttachmentStore
 # subscriber fold; it lives in a zero-import leaf so neither side re-spells it.
 from local_operator.session.delta_merge import mergeable_frame_key
 from local_operator.session.frontend_state import FRONTEND_CAPABILITY
-from local_operator.session.inline_ui_text import INLINE_UI_V1
+from local_operator.session.inline_ui import inline_ui_provider_login_opt_in
+from local_operator.session.inline_ui_text import (
+    INLINE_UI_PROVIDER_LOGIN_V1,
+    INLINE_UI_V1,
+)
 from local_operator.session.runtime import stall_watchdog
 from local_operator.session.runtime.inline_ui_egress import (
     LiveEventPayload,
+    filter_provider_carrier,
+    fit_provider_carrier,
     inline_ui_retractions,
+    partition_provider_carrier,
+    restore_provider_carrier,
+    strip_durable_inline_ui_nulls,
+    strip_null_inline_ui_rows,
     without_inline_ui,
     without_live_inline_ui,
 )
@@ -803,6 +813,29 @@ def _strip_input_from_relay_frame(frame: dict[str, Any]) -> dict[str, Any]:
             "data": {**data, "changes": {**changes, "live_events": fresh_events}},
         }
     return frame
+
+
+def _provider_login_capable(conn: Any) -> bool:
+    """Base viewer capability AND authenticated provider owner negotiation."""
+    return bool(
+        getattr(conn, "inline_ui", False) and getattr(conn, "inline_ui_provider_login", False)
+    )
+
+
+def _fit_daemon_inline_ui_messages(conn: Any, messages: dict[str, Any]) -> dict[str, Any]:
+    carrier = {"inline_ui": {"version": 1, "messages": messages}}
+    fitted = fit_provider_carrier(
+        carrier,
+        capable=_provider_login_capable(conn),
+        fit_base=lambda base: base,
+        fits=lambda candidate: _frame_line_bytes(
+            {"op": "inline_ui", "data": candidate["inline_ui"]}
+        )
+        <= _MAX_LINE_BYTES,
+    )
+    envelope = fitted.get("inline_ui")
+    rows = envelope.get("messages") if isinstance(envelope, dict) else None
+    return rows if isinstance(rows, dict) else {}
 
 
 def _without_sync_inline_ui(payload: dict[str, Any]) -> dict[str, Any]:
@@ -3137,6 +3170,8 @@ class _ClientConn:
     input_metadata: bool = False
     #: This socket opted into live inline widgets; absence keeps the legacy shape.
     inline_ui: bool = False
+    #: Viewer AND owner AND base negotiation for provider-login placements only.
+    inline_ui_provider_login: bool = False
     # Optional daemon sidecars are latest-by-row, not append-only events. Keep
     # tombstones here too: filling the base FIFO cannot strand a stale card.
     pending_inline_ui: dict[str, Any] = field(default_factory=dict)
@@ -3463,18 +3498,61 @@ def _serve_peer_bounded_history(payload: dict[str, Any], sync: Any, locality: st
     return sync.display_history
 
 
-def _fit_sync_history_inline_ui(frame: dict[str, Any], window: Any) -> None:
+def _fit_sync_history_inline_ui(
+    frame: dict[str, Any],
+    window: Any,
+    *,
+    original_frame: dict[str, Any] | None = None,
+    provider_login: bool = False,
+) -> dict[str, Any] | None:
     sidecar = getattr(window, "_sync_inline_ui", None)
     if not sidecar:
-        return
+        return original_frame
     page = frame["data"].get("display_history")
     if not isinstance(page, dict) or page.get("status") != "ok":
-        return
-    # Optional widgets must not cause loss of a page that fits without them.
-    # Measure the actual push or RPC envelope, after all capability strips.
-    page["inline_ui"] = sidecar
-    if _frame_line_bytes(frame) > _MAX_LINE_BYTES:
-        del page["inline_ui"]
+        return original_frame
+    # Optional widgets must not cause loss of a page that fits without them,
+    # and optional provider placements must never cause loss of base siblings
+    # that fit under ``_MAX_LINE_BYTES``. Partition and fit the base sidecar
+    # first, omitting null-only rows left by filtering provider-only messages.
+    base_carrier = filter_provider_carrier({"inline_ui": sidecar}, capable=False)
+    base_sidecar = strip_null_inline_ui_rows(base_carrier.get("inline_ui"))
+    if base_sidecar is not None:
+        page["inline_ui"] = base_sidecar
+        if _frame_line_bytes(frame) > _MAX_LINE_BYTES:
+            del page["inline_ui"]
+            return original_frame
+    if not provider_login:
+        return original_frame
+    if original_frame is not None:
+        original_data = original_frame.get("data")
+        if isinstance(original_data, dict):
+            return {
+                **original_frame,
+                "data": {
+                    **original_data,
+                    "display_history": {**page, "inline_ui": sidecar},
+                },
+            }
+        return original_frame
+    # Standalone path (e.g. unit tests calling ``_fit_sync_history_inline_ui``
+    # directly): restore provider placements into whatever wire room remains.
+    standalone_original = {
+        **frame,
+        "data": {**frame["data"], "display_history": {**page, "inline_ui": sidecar}},
+    }
+    restored = restore_provider_carrier(
+        frame,
+        standalone_original,
+        capable=True,
+        fits=lambda candidate: _frame_line_bytes(candidate) <= _MAX_LINE_BYTES,
+    )
+    restored_page = restored.get("data", {}).get("display_history")
+    if isinstance(restored_page, dict):
+        cleaned = strip_null_inline_ui_rows(restored_page.get("inline_ui"))
+        if cleaned is not None:
+            page["inline_ui"] = cleaned
+    return None
 
 
 def _is_site_decide_target(request_id: str) -> bool:
@@ -3747,6 +3825,9 @@ class RuntimeServer:
                 # of this server's frame dispatcher, not of the handle.
                 + [ASK_LANE_CAPABILITY]
                 + [INLINE_UI_V1]
+                # Advertise only after every read path can refilter per viewer;
+                # direct mobile/TUI projections still declare no provider capability.
+                + [INLINE_UI_PROVIDER_LOGIN_V1]
                 + ([FRONTEND_CAPABILITY] if hasattr(handle, "subscribe_frontend") else [])
                 + (["completion-ack-v1"] if hasattr(handle, "acknowledge_attention") else [])
                 + (["display-history-window-v1"] if hasattr(handle, "history_page") else [])
@@ -5095,15 +5176,16 @@ class RuntimeServer:
                                 Callable[[Callable[[dict[str, Any]], None]], Callable[[], None]],
                                 subscribe_events,
                             )
+                            subscribe_kwargs: dict[str, Any] = {}
+                            if _accepts_kw(subscribe, "inline_ui_sidecars"):
+                                subscribe_kwargs["inline_ui_sidecars"] = True
+                                if (
+                                    INLINE_UI_PROVIDER_LOGIN_V1 in self._record.capabilities
+                                    and _accepts_kw(subscribe, "inline_ui_provider_login")
+                                ):
+                                    subscribe_kwargs["inline_ui_provider_login"] = True
                             self._unsubscribe_events = await _maybe_await(
-                                subscribe(
-                                    self._relay_event,
-                                    **(
-                                        {"inline_ui_sidecars": True}
-                                        if _accepts_kw(subscribe, "inline_ui_sidecars")
-                                        else {}
-                                    ),
-                                )
+                                subscribe(self._relay_event, **subscribe_kwargs)
                             )
                         except Exception:  # noqa: BLE001 — relay is additive, never a gate
                             logger.debug("event relay subscribe failed", exc_info=True)
@@ -5787,6 +5869,10 @@ class RuntimeServer:
                         subscribe_frontend, "inline_ui_sidecars"
                     ):
                         options["inline_ui_sidecars"] = True
+                    if _provider_login_capable(conn) and _accepts_keyword(
+                        subscribe_frontend, "inline_ui_provider_login"
+                    ):
+                        options.update(inline_ui_provider_login_opt_in(True))
                 outcome = subscribe_frontend(on_update, **options)
                 if inspect.isawaitable(outcome):
                     outcome = await outcome
@@ -5891,10 +5977,14 @@ class RuntimeServer:
             # ``job_trajectory``; see ``sync_wire_payload`` for why the frame
             # cannot carry them.
             sync_payload = sync_wire_payload(
-                sync, inline_ui_capable=conn.inline_ui, desktop=conn.surface == "desktop"
+                sync,
+                inline_ui_capable=conn.inline_ui,
+                desktop=conn.surface == "desktop",
+                **inline_ui_provider_login_opt_in(_provider_login_capable(conn)),
             )
             if not conn.inline_ui:
                 sync_payload = _without_sync_inline_ui(sync_payload)
+            sync_payload, original_sync_payload = partition_provider_carrier(sync_payload)
             served_window = _serve_peer_bounded_history(sync_payload, sync, conn.locality)
             # The sync frame carries the FIRST display page, so it is one of
             # the THREE places the audit fields reach the wire (the others are
@@ -5922,6 +6012,7 @@ class RuntimeServer:
             # authoritative loop. Mark ready only after queuing that snapshot;
             # later updates therefore cannot overtake it.
             sync_frame = {"op": "frontend_sync", "data": sync_payload}
+            original_sync_frame = {**sync_frame, "data": original_sync_payload}
             # An oversized sync is unreadable, not merely large: the client's
             # readline raises and its pump dies, so the viewer waits out its
             # full sync timeout and then degrades to a cold session with no
@@ -5980,7 +6071,15 @@ class RuntimeServer:
                     oversize,
                 )
             if oversize is None and conn.inline_ui:
-                _fit_sync_history_inline_ui(sync_frame, served_window)
+                original_sync_frame = (
+                    _fit_sync_history_inline_ui(
+                        sync_frame,
+                        served_window,
+                        original_frame=original_sync_frame,
+                        provider_login=_provider_login_capable(conn),
+                    )
+                    or original_sync_frame
+                )
             if conn.surface == "desktop":
                 # Retire covered slots before yielding to the write. Late
                 # callbacks now see this same cut at admission, while the
@@ -5991,6 +6090,12 @@ class RuntimeServer:
                     for pending in conn.frontend_pending
                     if (suffix := pending.after(conn.live_cut)) is not None
                 ]
+            sync_frame = restore_provider_carrier(
+                sync_frame,
+                original_sync_frame,
+                capable=_provider_login_capable(conn),
+                fits=lambda candidate: oversized_frame_report(candidate, _MAX_LINE_BYTES) is None,
+            )
             await self._send_to(conn, sync_frame)
             conn.frontend_ready = True
             for pending in conn.frontend_pending:
@@ -6369,6 +6474,16 @@ class RuntimeServer:
             declared_origin = "mobile"
         elif raw_origin == "ssh" and kind == "attach" and frame.get("surface") != "desktop":
             declared_origin = "ssh"
+        inline_ui = (
+            kind in {"attach", "daemon"}
+            and frame.get("inline_ui") is True
+            and INLINE_UI_V1 in self._record.capabilities
+        )
+        inline_ui_provider_login = (
+            inline_ui
+            and frame.get("inline_ui_provider_login") is True
+            and INLINE_UI_PROVIDER_LOGIN_V1 in self._record.capabilities
+        )
         conn = _ClientConn(
             writer=writer,
             kind=kind,
@@ -6385,11 +6500,8 @@ class RuntimeServer:
             wants_events=wants_events,
             wants_frontend=wants_frontend,
             # Do not inherit a request or relay's truthy substitute for the viewer's opt-in.
-            inline_ui=(
-                kind in {"attach", "daemon"}
-                and frame.get("inline_ui") is True
-                and INLINE_UI_V1 in self._record.capabilities
-            ),
+            inline_ui=inline_ui,
+            inline_ui_provider_login=inline_ui_provider_login,
             cwd_adoption=cwd_adoption,
             watch_gated_projections=watch_gated_projections,
             suppress_projections=suppress_projections,
@@ -8820,6 +8932,7 @@ class RuntimeServer:
                     peer_cycle_capable=conn.peer_cycle_records,
                     input_capable=conn.input_metadata,
                     inline_ui_capable=conn.inline_ui,
+                    inline_ui_provider_login_capable=_provider_login_capable(conn),
                     desktop=conn.surface == "desktop",
                     capabilities=conn.capabilities,
                     # Whether THIS connection PROVED it may loosen the gate,
@@ -11181,6 +11294,7 @@ class RuntimeServer:
         entry_times_capable: bool = False,
         input_capable: bool = False,
         inline_ui_capable: bool = False,
+        inline_ui_provider_login_capable: bool = False,
         desktop: bool = False,
         capabilities: frozenset[str] = frozenset(),
         may_loosen: bool | None = None,
@@ -11488,19 +11602,27 @@ class RuntimeServer:
             capture = getattr(h, "subscribe_frontend", None)
             if not callable(capture):
                 raise ValueError("canonical history refresh is unavailable")
-            options = {"display_window": True}
+            options: dict[str, Any] = {"display_window": True}
             if inline_ui_capable and _accepts_keyword(capture, "inline_ui_sidecars"):
                 options["inline_ui_sidecars"] = True
+            if inline_ui_provider_login_capable and _accepts_keyword(
+                capture, "inline_ui_provider_login"
+            ):
+                options.update(inline_ui_provider_login_opt_in(True))
             outcome = capture(lambda _update: None, **options)
             subscription = cast(
                 FrontendSubscription, await outcome if inspect.isawaitable(outcome) else outcome
             )
             try:
                 payload = sync_wire_payload(
-                    subscription.sync, inline_ui_capable=inline_ui_capable, desktop=desktop
+                    subscription.sync,
+                    inline_ui_capable=inline_ui_capable,
+                    desktop=desktop,
+                    **inline_ui_provider_login_opt_in(inline_ui_provider_login_capable),
                 )
                 if not inline_ui_capable:
                     payload = _without_sync_inline_ui(payload)
+                payload, original_payload = partition_provider_carrier(payload)
                 served_window = _serve_peer_bounded_history(payload, subscription.sync, locality)
                 # The THIRD wire route, and the one an old viewer uses most:
                 # ``AttachedSession._refresh_display_history`` calls this op on
@@ -11525,6 +11647,7 @@ class RuntimeServer:
                 # Keep the existing live subscription. This temporary capture
                 # only supplies an atomic cut; it must not multiply observers.
                 response = {"op": "result", "req": frame.get("req"), "data": payload}
+                original_response = {**response, "data": original_payload}
                 if oversized_frame_report(response, _MAX_LINE_BYTES) is not None:
                     window = subscription.sync.display_history
                     if window is not None:
@@ -11567,8 +11690,24 @@ class RuntimeServer:
                     if oversized_frame_report(response, _MAX_LINE_BYTES) is not None:
                         raise ValueError("canonical refresh exceeds the transport frame limit")
                 elif inline_ui_capable:
-                    _fit_sync_history_inline_ui(response, served_window)
-                return payload
+                    original_response = (
+                        _fit_sync_history_inline_ui(
+                            response,
+                            served_window,
+                            original_frame=original_response,
+                            provider_login=inline_ui_provider_login_capable,
+                        )
+                        or original_response
+                    )
+                restored = restore_provider_carrier(
+                    response,
+                    original_response,
+                    capable=inline_ui_provider_login_capable,
+                    fits=lambda candidate: (
+                        oversized_frame_report(candidate, _MAX_LINE_BYTES) is None
+                    ),
+                )
+                return restored["data"]
             finally:
                 subscription.unsubscribe()
         if op == "history_page":
@@ -11588,12 +11727,18 @@ class RuntimeServer:
                 options["bound_oversized"] = True
             if inline_ui_capable and _accepts_keyword(fetch, "inline_ui_sidecars"):
                 options["inline_ui_sidecars"] = True
+            if inline_ui_provider_login_capable and _accepts_keyword(
+                fetch, "inline_ui_provider_login"
+            ):
+                options.update(inline_ui_provider_login_opt_in(True))
             result = fetch(before, anchor, **options)
             payload = await result if inspect.isawaitable(result) else result
             # Same contract as the sync frame: a viewer that did not negotiate
             # the audit capability must not be handed fields its page model
             # forbids.
             if isinstance(payload, dict):
+                payload, original_payload = partition_provider_carrier(payload)
+                payload = strip_durable_inline_ui_nulls(payload)
                 from local_operator.session.history_window import (
                     strip_audit_fields,
                     strip_entry_time_fields,
@@ -11607,6 +11752,19 @@ class RuntimeServer:
                 strip_entry_time_fields(payload, entry_times_capable=entry_times_capable)
                 strip_peer_cycle_fields(payload, peer_cycle_capable=peer_cycle_capable)
                 strip_input_metadata(payload, input_capable=input_capable)
+                payload = strip_durable_inline_ui_nulls(
+                    restore_provider_carrier(
+                        payload,
+                        original_payload,
+                        capable=inline_ui_provider_login_capable,
+                        fits=lambda candidate: (
+                            _frame_line_bytes(
+                                {"op": "result", "req": frame.get("req"), "data": candidate}
+                            )
+                            <= _MAX_LINE_BYTES
+                        ),
+                    )
+                )
             return payload
         if op == "job_trajectory":
             # The other half of the frame-size fix: the attach snapshot omits
@@ -11734,9 +11892,14 @@ class RuntimeServer:
                     clean_changes = without_live_inline_ui(changes)
                     if clean_changes is not changes:
                         frame = {**frame, "data": {**data, "changes": clean_changes}}
-        # The fit pass sits in front of the guard so the guard is the last
-        # resort rather than the normal path for a payload-bearing frame.
-        frame = fit_frame_for_wire(frame, _MAX_LINE_BYTES)
+        # The base fit runs before any optional provider is reconsidered. The
+        # complete-candidate check spends only room left after that base fit.
+        frame = fit_provider_carrier(
+            frame,
+            capable=_provider_login_capable(conn),
+            fit_base=lambda base: fit_frame_for_wire(base, _MAX_LINE_BYTES),
+            fits=lambda candidate: _frame_line_bytes(candidate) <= _MAX_LINE_BYTES,
+        )
         try:
             conn.event_queue.put_nowait(frame)
         except asyncio.QueueFull:
@@ -12211,6 +12374,9 @@ class RuntimeServer:
         return len(compacted) < len(frames)
 
     def _enqueue_inline_ui(self, conn: _ClientConn, messages: dict[str, Any]) -> None:
+        if not isinstance(messages, dict):
+            return
+        messages = _fit_daemon_inline_ui_messages(conn, messages)
         pending = conn.pending_inline_ui
         for message_id, row in messages.items():
             pending.pop(message_id, None)
@@ -12246,11 +12412,12 @@ class RuntimeServer:
                 return
             if message_id in conn.pending_inline_ui:
                 continue  # A newer revision arrived during a previous socket await.
+            messages = _fit_daemon_inline_ui_messages(conn, {message_id: row})
             await self._send_to(
                 conn,
                 {
                     "op": "inline_ui",
-                    "data": {"version": 1, "messages": {message_id: row}},
+                    "data": {"version": 1, "messages": messages},
                 },
             )
 

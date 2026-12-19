@@ -1,3 +1,14 @@
 {
+  "network.readiness.mcp.ref_other_network_remedy": "{peer} کریڈینشلز {refs} کو اُس نیٹ ورک سے مختلف نیٹ ورک کے ذریعے سنک کرتا ہے جس میں {owner} نے انہیں مسترد کیا تھا، اس لیے اس ورژن میں نہ تو {peer} پر `lop network mcp credentials --repair` اور نہ ہی {owner} پر دوبارہ شیئر کرنا اس سنک کو پھر سے آزما سکتا ہے؛ اُسی نیٹ ورک کو ہدف بنا کر سنک کرنا ضروری ہے",
+  "network.readiness.mcp.ref_refused": "{peer} پر مشترکہ کریڈینشلز {refs} کو {server} کے لیے استعمال نہیں کیا جا سکتا: {owner} نے پچھلا سنک مسترد کر دیا (مسترد ہونے کا اندراج: {when})",
+  "network.readiness.mcp.ref_refused_other_network": "{peer} پر مشترکہ کریڈینشلز {refs} ({server} کے لیے) کا {owner} سے پچھلا سنک مسترد ہوا تھا ({when})، اور یہ معلومات پرانی ہو سکتی ہیں؛ یہ انکار کسی ایسے نیٹ ورک میں درج ہوا تھا جو اُس نیٹ ورک سے مختلف ہے جس کے ذریعے {peer} سنک کرتا ہے",
+  "network.readiness.mcp.ref_refused_other_network_undated": "{peer} پر مشترکہ کریڈینشلز {refs} ({server} کے لیے) کا {owner} سے پچھلا سنک مسترد ہوا تھا، جس کا وقت درج نہیں ہے، اور یہ معلومات پرانی ہو سکتی ہیں؛ یہ انکار کسی ایسے نیٹ ورک میں درج ہوا تھا جو اُس نیٹ ورک سے مختلف ہے جس کے ذریعے {peer} سنک کرتا ہے",
+  "network.readiness.mcp.ref_refused_remedy": "{owner} پر چیک کریں کہ کریڈینشلز {refs} اب بھی سیٹ ہیں اور {peer} کے ساتھ مشترک ہیں، پھر وہیں `lop network mcp credentials --repair` چلائیں",
+  "network.readiness.mcp.ref_refused_stale": "{peer} پر مشترکہ کریڈینشلز {refs} ({server} کے لیے) کا {owner} سے پچھلا سنک مسترد ہوا تھا ({when})، اور یہ معلومات پرانی ہو سکتی ہیں؛ {owner} پر کچھ بھی بدلنے سے پہلے دوبارہ سنک کر کے دیکھیں",
+  "network.readiness.mcp.ref_refused_undated": "{peer} پر مشترکہ کریڈینشلز {refs} ({server} کے لیے) کا {owner} سے پچھلا سنک مسترد ہوا تھا، جس کا وقت درج نہیں ہے، اور یہ معلومات پرانی ہو سکتی ہیں؛ {owner} پر کچھ بھی بدلنے سے پہلے دوبارہ سنک کر کے دیکھیں",
+  "network.readiness.mcp.ref_retry_remedy": "{peer} پر دوبارہ کوشش کرنے کے لیے `lop network mcp credentials --repair` چلائیں",
+  "network.readiness.mcp.references_accepted": "سرور {server} کے کریڈینشلز کے حوالے {peer} پر موجود ہیں؛ وہاں {refs} کی {owner} سے ملی کاپی آخری بار قبول ہوئی ({when})؛ یہ نہیں جانچا گیا کہ MCP سرور ان کریڈینشلز کو استعمال کر سکتا ہے یا نہیں",
+  "network.readiness.mcp.references_accepted_stale": "سرور {server} کے کریڈینشلز کے حوالے {peer} پر موجود ہیں؛ وہاں {refs} کی {owner} سے ملی کاپی آخری بار قبول ہوئی ({when})، اور یہ معلومات پرانی ہو سکتی ہیں؛ یہ نہیں جانچا گیا کہ MCP سرور ان کریڈینشلز کو استعمال کر سکتا ہے یا نہیں",
+  "network.readiness.mcp.references_accepted_undated": "سرور {server} کے کریڈینشلز کے حوالے {peer} پر موجود ہیں؛ وہاں {refs} کی {owner} سے ملی کاپی آخری بار قبول ہوئی، جس کا وقت درج نہیں ہے، اور یہ معلومات پرانی ہو سکتی ہیں؛ یہ نہیں جانچا گیا کہ MCP سرور ان کریڈینشلز کو استعمال کر سکتا ہے یا نہیں",
   "network.readiness.mcp.references_present": "سرور {server} کے کریڈینشلز کے حوالے {peer} پر موجود ہیں؛ یہ نہیں جانچا گیا کہ ان کریڈینشلز کو استعمال کیا جا سکتا ہے یا نہیں"
 }

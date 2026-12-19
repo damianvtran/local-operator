@@ -106,6 +106,8 @@ from local_operator.server.utils.desktop_feed import DesktopFeed
 from local_operator.server.utils.desktop_receipts import (
     DesktopReceipts,
     ReceiptConflict,
+    ReceiptStoreIdentityError,
+    ReceiptStoreSafetyError,
 )
 from local_operator.server.utils.desktop_sessions import (
     ADMISSION_FAILED_FRAME,
@@ -120,6 +122,7 @@ from local_operator.server.utils.desktop_sessions import (
     PeerAttachmentOutdated,
     PeerAttachmentRetryable,
     PeerAttachmentUnavailable,
+    PeerSessionOwnerChanged,
     PeerSessionUnreachable,
     PreEncodedFrame,
     SessionDeletionRefused,
@@ -173,14 +176,26 @@ from local_operator.session.frontend_state import (
 )
 from local_operator.session.goal import GOAL_CONTROL_RECEIPTS, goal_control_payload
 from local_operator.session.index_prewarm import start_session_warm
-from local_operator.session.inline_ui import inline_ui_opt_in
-from local_operator.session.remote_open import PeerSessionUnresolved
+from local_operator.session.inline_ui import (
+    inline_ui_opt_in,
+    inline_ui_provider_login_opt_in,
+)
+from local_operator.session.remote_open import (
+    PeerSessionAmbiguous,
+    PeerSessionUnresolved,
+)
+from local_operator.session.retention import COMPUTER_SHAPE
 from local_operator.session.row_clip import (
     ROW_RANGE_MAX_BYTES,
     RowRangeUnsatisfiable,
     wire_json,
 )
-from local_operator.session.runtime.inline_ui_egress import without_desktop_inline_ui
+from local_operator.session.runtime.inline_ui_egress import (
+    filter_desktop_provider_login,
+    filter_provider_login,
+    strip_durable_inline_ui_nulls,
+    without_desktop_inline_ui,
+)
 from local_operator.session.runtime.presence import PRESENCE_TTL_S
 from local_operator.slash_commands import (
     SESSION_COPY_FLAG,
@@ -2089,6 +2104,11 @@ async def _refuse_remote_write(request: Request, session_id: str, *, noun: str) 
     )
 
 
+def _provider_login_read_capable(inline_ui: int, viewer: int, bridge: Any) -> bool:
+    """Base viewer read AND provider opt-in AND authenticated owner advertisement."""
+    return bool(inline_ui and viewer and getattr(bridge, "inline_ui_provider_login_capable", False))
+
+
 def reply(result: Any) -> CRUDResponse[Any]:
     return CRUDResponse(status=200, message="Desktop session result.", result=result)
 
@@ -2404,6 +2424,14 @@ async def _queue_or_refuse(
     }
 
 
+def peer_session_ambiguity(error: PeerSessionAmbiguous) -> HTTPException:
+    return HTTPException(
+        409,
+        _wd.desktop_refusal(error=str(error)).envelope(code=error.code)
+        | {"candidates": error.candidate_payload()},
+    )
+
+
 @asynccontextmanager
 async def errors(request: Request, copy: StoreRefusalCopy | None = None) -> AsyncIterator[None]:
     """The control plane's shared failure ladder.
@@ -2454,6 +2482,15 @@ async def errors(request: Request, copy: StoreRefusalCopy | None = None) -> Asyn
         # client that cannot see WHY would have to guess whether to re-probe.
         raise HTTPException(
             404, _wd.desktop_refusal(error=str(error)).envelope(code=error.code)
+        ) from None
+    except PeerSessionAmbiguous as error:
+        # The pool refused before attaching to any owner; this is neither a
+        # missing session nor a transport failure to retry on another device.
+        raise peer_session_ambiguity(error) from None
+    except PeerSessionOwnerChanged as error:
+        # The catalogue resolved a new placement, not simultaneous holders.
+        raise HTTPException(
+            409, _wd.desktop_refusal(error=error.code).envelope(code=error.code)
         ) from None
     except PeerSessionUnreachable as error:
         # A PEER HOLDS THIS CONVERSATION AND THIS DEVICE CANNOT REACH THAT DEVICE
@@ -2828,6 +2865,14 @@ async def errors(request: Request, copy: StoreRefusalCopy | None = None) -> Asyn
                 409, _wd.desktop_refusal(error=str(error)).envelope(code=error.code)
             ) from None
         raise HTTPException(409, str(error)) from None
+    except ReceiptStoreSafetyError:
+        raise HTTPException(
+            409, {"code": "computer_session_receipt_unsafe", "retryable": False}
+        ) from None
+    except ReceiptStoreIdentityError:
+        raise HTTPException(
+            409, {"code": "computer_session_indeterminate", "retryable": False}
+        ) from None
     except sqlite3.Error as error:
         # THREE CONDITIONS, THREE ANSWERS, and the split is the point: this arm
         # used to answer all of them (contention, a full disk, an unopenable
@@ -3404,9 +3449,27 @@ def _note_hub_session_start(request: Request) -> None:
         logger.debug("hub check for a session start could not be scheduled", exc_info=True)
 
 
+def create_receipt_key(request_id: str, *, shape: str | None = None) -> str:
+    """Namespace receipts by the server-owned shape, never by client input."""
+
+    return f"create:{shape + ':' if shape else ''}{request_id}"
+
+
 @router.post("/v1/desktop/sessions", response_model=CRUDResponse[CreatedSession])
 async def create_session(body: CreateSession, request: Request):
-    """Create a new conversation, optionally born on a chosen model and effort.
+    """Public ordinary create; internal shapes never enter ``CreateSession``."""
+
+    return await _create_session_impl(body, request)
+
+
+async def _create_session_impl(
+    body: CreateSession,
+    request: Request,
+    *,
+    shape: str | None = None,
+    receipt_identity: tuple[int, int] | None = None,
+):
+    """Create a conversation, with optional server-owned shape and receipt pin.
 
     The body's admissions run BEFORE the receipt is claimed, in the same order
     ``preview`` applies them (cwd, target, model), for two reasons. A refusal has
@@ -3433,6 +3496,25 @@ async def create_session(body: CreateSession, request: Request):
 
     No ``model`` ⇒ the body, the marker and the launch are byte-for-byte today's.
     """
+    if shape is not None:
+        # This keyword is callable only by server code.  In particular it is
+        # not a CreateSession field and cannot be supplied by an HTTP client.
+        if shape != COMPUTER_SHAPE:
+            raise ValueError("unsupported internal session shape")
+        if (
+            body.purpose is not None
+            or body.peer is not None
+            or body.temporary
+            or body.target is not None
+            or body.draft_id is not None
+        ):
+            # Refuse conflicting authorities before the receipt claim or any
+            # peer/admission side effect.
+            raise HTTPException(
+                422,
+                {"code": "computer_session_shape_conflict", "retryable": False},
+            )
+
     if body.peer and body.temporary:
         # Before any receipt or peer dial: a refusal leaves the store untouched.
         raise HTTPException(422, TemporaryRefusal("temporary_peer_unsupported").envelope())
@@ -3567,6 +3649,15 @@ async def create_session(body: CreateSession, request: Request):
             return created
         pool = host(request)
         target = body.target.model_dump() if body.target else None
+        create_options: dict[str, Any] = {
+            "target": target,
+            "model": _draft_marker_model(spec) if spec is not None else None,
+            "draft_id": body.draft_id,
+            "purpose": body.purpose,
+            "temporary": body.temporary,
+        }
+        if shape is not None:
+            create_options["shape"] = shape
         session_id = await pool.create(
             # THE RUN'S DIRECTORY IS RESOLVED HERE, from the config root the run
             # edits. A config run has no file tools at all (its declaration names
@@ -3577,19 +3668,7 @@ async def create_session(body: CreateSession, request: Request):
             # failure this route's cwd admission exists to prevent, arrived at
             # from the other side.
             _config_run_directory(pool) if body.purpose is not None else body.cwd,
-            target=target,
-            # The NORMALISED triple, not the raw body: the marker is what a later
-            # engage re-resolves, so it stores the pair the validation just
-            # proved servable (provider alias resolved, level lowercased).
-            model=_draft_marker_model(spec) if spec is not None else None,
-            # The pane's minted warm, when it has one (spec §1.4). It supplies
-            # the ID and the already-running engage; the body above remains
-            # authoritative for everything else. Unknown/expired ids fall back
-            # to a fresh id inside the pool; an id that already became a
-            # conversation is refused there with its own typed answer.
-            draft_id=body.draft_id,
-            purpose=body.purpose,
-            temporary=body.temporary,
+            **create_options,
         )
         return {"session_id": session_id, "binding": await pool.binding(session_id)}
 
@@ -3604,11 +3683,13 @@ async def create_session(body: CreateSession, request: Request):
         # (``desktop_receipts``).
         host(request).assert_admitting()
         pool = host(request)
-        key = "create:" + body.request_id
+        key = create_receipt_key(body.request_id, shape=shape)
         spec: ModelSpec | None = None
         # A recorded key short-circuits the admissions below: see the docstring.
         # ``recorded`` is a read — it neither claims the key nor creates the store.
-        if not await asyncio.to_thread(receipts(request).recorded, key):
+        if not await asyncio.to_thread(
+            receipts(request).recorded, key, expected_identity=receipt_identity
+        ):
             # The SAME admissions ``create`` applies, in the SAME order ``preview``
             # applies them: the working directory, then the model (which writes
             # nothing), then the target (whose registry build materialises
@@ -3720,7 +3801,12 @@ async def create_session(body: CreateSession, request: Request):
                     # itself, after its own admissions — so the two call sites cannot
                     # disagree.
                     await asyncio.to_thread(pool.assert_draft_unmaterialised, body.draft_id)
-        result = await receipts(request).run(key, body.model_dump(), create)
+        result = await receipts(request).run(
+            key,
+            body.model_dump(),
+            create,
+            expected_identity=receipt_identity,
+        )
         if result.get("refused"):
             # RAISED AFTER THE JOURNAL SETTLED THE CLAIM, the wakes family's rule: a
             # recorded refusal is what a retry replays, a released one re-runs. The
@@ -3985,6 +4071,7 @@ async def snapshot(
     peer_journal_source: Annotated[int, Query(ge=0, le=1)] = 0,
     supplements: int = Query(default=0, ge=0),
     inline_ui: Annotated[int, Query(ge=0, le=1)] = 0,
+    inline_ui_provider_login: Annotated[int, Query(ge=0, le=1)] = 0,
     # Viewer-declared (QA F5 on #3762): a client that can paint nested
     # write/edit binding rows sends 1; default 0 serves today's rows exactly.
     diff_bindings: Annotated[int, Query(ge=0, le=1)] = 0,
@@ -4048,6 +4135,9 @@ async def snapshot(
             frame, temporary_info = await asyncio.gather(
                 bridge.snapshot(
                     **inline_ui_opt_in(inline_ui),
+                    **inline_ui_provider_login_opt_in(
+                        _provider_login_read_capable(inline_ui, inline_ui_provider_login, bridge)
+                    ),
                     entry_times=bool(entry_ts),
                     open_frame=bool(open_frame),
                     condensed=bool(condensed),
@@ -4062,6 +4152,11 @@ async def snapshot(
                 ),
                 asyncio.to_thread(RowProjector(pool.root).info, session_id),
             )
+            provider_login_capable = _provider_login_read_capable(
+                inline_ui, inline_ui_provider_login, bridge
+            )
+            if inline_ui:
+                frame = filter_desktop_provider_login(frame, capable=provider_login_capable)
             # The temporary-chat object rides on the snapshot so an open chat shows
             # its pill and countdown without a list read. ``null`` for every other
             # conversation (a peer's id has no local mark, so it reads ``null`` too).
@@ -4136,6 +4231,7 @@ async def history(
     expected_journal_generation: Annotated[str | None, Query(max_length=128)] = None,
     supplements: int = Query(default=0, ge=0),
     inline_ui: Annotated[int, Query(ge=0, le=1)] = 0,
+    inline_ui_provider_login: Annotated[int, Query(ge=0, le=1)] = 0,
     # Viewer-declared (QA F5 on #3762): a client that can paint nested
     # write/edit binding rows sends 1; default 0 serves today's rows exactly.
     diff_bindings: Annotated[int, Query(ge=0, le=1)] = 0,
@@ -4182,31 +4278,40 @@ async def history(
         errors(request),
         host(request).session(session_id, read=True, allow_draft=True) as bridge,
     ):
-        return reply(
-            await bridge.history(
-                **inline_ui_opt_in(inline_ui),
-                before_id=before_id,
-                around_id=around_id,
-                before=before,
-                after=after,
-                limit=limit,
-                entry_times=bool(entry_ts),
-                open_frame=bool(open_frame),
-                condensed=bool(condensed),
-                display_mode=display_mode,
-                hide_cross_session=bool(hide_cross_session),
-                **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
-                peer_journal_source=bool(peer_journal_source),
-                # Passed explicitly rather than unpacked: ``None`` IS "absent"
-                # for both (the bridge tests ``is not None``), and a str-valued
-                # unpack beside the bool-valued ones makes the whole kwargs
-                # block one inferred union type under pyright.
-                source_read=source_read,
-                expected_journal_generation=expected_journal_generation,
-                **supplement_read_options(bool(supplements)),
-                **cast("DiffBindingReadOptions", {"diff_bindings": True} if diff_bindings else {}),
-            )
+        answer = await bridge.history(
+            **inline_ui_opt_in(inline_ui),
+            **inline_ui_provider_login_opt_in(
+                _provider_login_read_capable(inline_ui, inline_ui_provider_login, bridge)
+            ),
+            before_id=before_id,
+            around_id=around_id,
+            before=before,
+            after=after,
+            limit=limit,
+            entry_times=bool(entry_ts),
+            open_frame=bool(open_frame),
+            condensed=bool(condensed),
+            display_mode=display_mode,
+            hide_cross_session=bool(hide_cross_session),
+            **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
+            peer_journal_source=bool(peer_journal_source),
+            # Passed explicitly rather than unpacked: ``None`` IS "absent"
+            # for both (the bridge tests ``is not None``), and a str-valued
+            # unpack beside the bool-valued ones makes the whole kwargs
+            # block one inferred union type under pyright.
+            source_read=source_read,
+            expected_journal_generation=expected_journal_generation,
+            **supplement_read_options(bool(supplements)),
+            **cast("DiffBindingReadOptions", {"diff_bindings": True} if diff_bindings else {}),
         )
+        provider_login_capable = _provider_login_read_capable(
+            inline_ui, inline_ui_provider_login, bridge
+        )
+        if inline_ui:
+            answer = strip_durable_inline_ui_nulls(
+                filter_provider_login(answer, capable=provider_login_capable)
+            )
+        return reply(answer)
 
 
 @router.get(
@@ -4227,6 +4332,7 @@ async def history_span(
     journal_order: Annotated[int, Query(ge=0, le=1)] = 0,
     supplements: int = Query(default=0, ge=0),
     inline_ui: Annotated[int, Query(ge=0, le=1)] = 0,
+    inline_ui_provider_login: Annotated[int, Query(ge=0, le=1)] = 0,
     diff_bindings: Annotated[int, Query(ge=0, le=1)] = 0,
 ):
     """Bounded forward slice of raw rows in ``[from_id..to_id]`` for lazy bar expand.
@@ -4241,19 +4347,28 @@ async def history_span(
         errors(request),
         host(request).session(session_id, read=True, allow_draft=True) as bridge,
     ):
-        return reply(
-            await bridge.history_span(
-                from_id=from_id,
-                to_id=to_id,
-                after_id=after_id,
-                limit=limit,
-                max_bytes=max_bytes,
-                journal_order=bool(journal_order),
-                **supplement_read_options(bool(supplements)),
-                **cast("DiffBindingReadOptions", {"diff_bindings": True} if diff_bindings else {}),
-                **inline_ui_opt_in(inline_ui),
-            )
+        answer = await bridge.history_span(
+            from_id=from_id,
+            to_id=to_id,
+            after_id=after_id,
+            limit=limit,
+            max_bytes=max_bytes,
+            journal_order=bool(journal_order),
+            **supplement_read_options(bool(supplements)),
+            **cast("DiffBindingReadOptions", {"diff_bindings": True} if diff_bindings else {}),
+            **inline_ui_opt_in(inline_ui),
+            **inline_ui_provider_login_opt_in(
+                _provider_login_read_capable(inline_ui, inline_ui_provider_login, bridge)
+            ),
         )
+        provider_login_capable = _provider_login_read_capable(
+            inline_ui, inline_ui_provider_login, bridge
+        )
+        if inline_ui:
+            answer = strip_durable_inline_ui_nulls(
+                filter_provider_login(answer, capable=provider_login_capable)
+            )
+        return reply(answer)
 
 
 @router.get(
@@ -5550,6 +5665,44 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                             **inline_ui_opt_in(inline_ui),
                         )
                         admitted = True
+                        if body.mode == "steer" and not duplicate:
+                            # Forward mid-turn steers directly to any live
+                            # non-terminal ComputerUseWorker owned by this session
+                            # strictly AFTER owner admission succeeds (and only on
+                            # a non-duplicate admission), so failed 503/409
+                            # admissions and idempotent replays never mutate worker
+                            # generation/trajectory or emit duplicate SSE events.
+                            from local_operator.computer_use.worker import (
+                                find_active_workers_for_session,
+                            )
+
+                            for worker_ctrl, worker_rec in find_active_workers_for_session(
+                                session_id
+                            ):
+                                try:
+                                    await worker_ctrl.steer(
+                                        worker_rec.worker_id,
+                                        command="instruct",
+                                        instruction=body.text,
+                                    )
+                                    announce_steer = getattr(
+                                        pool, "announce_computer_worker_steered", None
+                                    )
+                                    if callable(announce_steer):
+                                        res = announce_steer(
+                                            session_id,
+                                            worker_id=worker_rec.worker_id,
+                                            generation=worker_rec.generation,
+                                            request_id=body.request_id,
+                                        )
+                                        if inspect.isawaitable(res):
+                                            await res
+                                except Exception:  # noqa: BLE001 — parent steer still proceeds
+                                    logger.debug(
+                                        "direct computer worker steer skipped for %s",
+                                        worker_rec.worker_id,
+                                        exc_info=True,
+                                    )
                         if body.stt_receipt_ids and getattr(bridge, "remote_row", None) is None:
                             await _claim_stt(request, session_id, body)
                         # Admission can bind a cold viewer while an event
@@ -8218,6 +8371,7 @@ async def events(
     peer_journal_source: Annotated[int, Query(ge=0, le=1)] = 0,
     supplements: int = Query(default=0, ge=0),
     inline_ui: Annotated[int, Query(ge=0, le=1)] = 0,
+    inline_ui_provider_login: Annotated[int, Query(ge=0, le=1)] = 0,
     # Viewer-declared (QA F5 on #3762): a client that can paint nested
     # write/edit binding rows sends 1; default 0 serves today's rows exactly.
     diff_bindings: Annotated[int, Query(ge=0, le=1)] = 0,
@@ -8310,6 +8464,11 @@ async def events(
                     diff_bindings=bool(diff_bindings),
                     journal_order=bool(journal_order),
                     peer_journal_source=bool(peer_journal_source),
+                    inline_ui=bool(inline_ui),
+                    inline_ui_provider_login=_provider_login_read_capable(
+                        inline_ui, inline_ui_provider_login, bridge
+                    ),
+                    inline_ui_provider_login_requested=bool(inline_ui_provider_login),
                 )
             except LegacySubscriberDuringMove as error:
                 await context.__aexit__(None, None, None)
@@ -8399,11 +8558,21 @@ async def events(
             ) as frames:
                 try:
                     async for frame in frames:
-                        if not inline_ui:
+                        if not sub.inline_ui:
                             if isinstance(frame, PreEncodedFrame):
                                 frame = frame.without_inline_ui()
                             else:
                                 frame = without_desktop_inline_ui(frame)
+                        else:
+                            # Re-resolve live capability on every yielded frame so
+                            # cold-to-warm attaches upgrade and owner downgrades
+                            # revoke provider cards immediately while preserving
+                            # single-serialize caching on PreEncodedFrame.
+                            capable = bridge._sub_provider_login_capable(sub)
+                            if isinstance(frame, PreEncodedFrame):
+                                frame = frame.with_provider_login(capable)
+                            else:
+                                frame = filter_desktop_provider_login(frame, capable=capable)
                         ser_at = time.monotonic() if open_trace.enabled() else 0.0
                         kind = frame.get("type") if isinstance(frame, dict) else ""
                         is_snapshot = kind == "snapshot"

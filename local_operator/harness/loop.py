@@ -2720,7 +2720,7 @@ def _provider_turn_start(
 async def _abortable_stream(
     stream: AsyncIterator[StreamEvent],
     signal: AbortSignal | None,
-    cut: AbortSignal | None = None,
+    *cuts: AbortSignal | None,
 ) -> AsyncIterator[StreamEvent]:
     """Yield from ``stream`` but stop as soon as ``signal`` aborts.
 
@@ -2766,7 +2766,7 @@ async def _abortable_stream(
     watcher per signal rather than ``AbortSignal.any_of``: these watchers die
     in the ``finally`` below on every exit, so nothing outlives the stream.
     """
-    signals = [s for s in (signal, cut) if s is not None]
+    signals = [s for s in (signal, *cuts) if s is not None]
     if not signals:
         async for event in stream:
             yield event
@@ -3884,6 +3884,26 @@ class AgentLoop:
                     # ``_current_model``), so clearing here is what keeps the
                     # retreat bounded to the retry it announced.
                     effort_ceiling = None
+
+                    if stop_reason == "steer_superseded" and not (signal and signal.aborted):
+                        # Turn-preserving stream preemption: an obsolete non-tool
+                        # LLM stream was cut by a mid-turn voice/typed steer.
+                        # Drop the superseded assistant stub (if it carried no
+                        # tool calls), close the turn cleanly with zero failover
+                        # penalty, drain pending steering immediately, and loop.
+                        if not assistant.tool_calls:
+                            if context.messages and context.messages[-1] is assistant:
+                                context.messages.pop()
+                            if new_messages and new_messages[-1] is assistant:
+                                new_messages.pop()
+                        yield TurnEndEvent(
+                            message=_scrub_history_arguments(assistant, None),
+                            tool_results=[],
+                        )
+                        if config.get_steering_messages is not None:
+                            pending = await config.get_steering_messages()
+                        has_more_tool_calls = True
+                        continue
 
                     if not (turn_connectivity_loss or turn_retryable_interruption):
                         # A CLEAN turn reaps the fault-only window: the run has
@@ -6053,6 +6073,112 @@ class AgentLoop:
             assistant.stop_reason = "error"
             return assistant, assistant, _ONE_TURN_SECRET_SCRUB_ERROR, True
 
+    async def _build_turn_request(
+        self,
+        context: LoopContext,
+        config: LoopConfig,
+        model: "ModelSpec",
+        system_blocks: list[str],
+        *,
+        effort_ceiling: str | None,
+        context_tokens_hint: int | None,
+        echo_fill_route: tuple[str, str] | None,
+        preparing_at: float,
+        same_route_retry: bool,
+    ) -> tuple["ModelSpec", ChatRequest]:
+        """Shape context messages, apply turn-level model clamps, and build the ChatRequest."""
+        # Resolving the prompt can publish a durable host-state update
+        # (new goal, credentials, knowledge) into the append-only history.
+        # Snapshot AFTER that boundary so the request that prompted the
+        # update sees it immediately, while the historical prefix stays
+        # byte-stable. Copying before resolution delayed authority by one
+        # model call and could send a newly obsolete instruction instead.
+        shaped = list(context.messages)
+        if config.transform_context is not None:
+            outcome = config.transform_context(shaped)
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+            shaped = list(outcome)
+        converted = config.convert_to_llm(shaped)
+        if inspect.isawaitable(converted):
+            converted = await converted
+        # Bound what one turn RE-SENDS, here rather than in the renderer, for
+        # two reasons that are both correctness rather than taste. The
+        # renderer hands out the transcript's own Message objects, so
+        # eliding there would edit the durable record (see
+        # ``harness/replay_bound.py``); and this is the main site that builds
+        # the conversation request for every channel — TUI, desktop, exec,
+        # mobile, SSE — so a bound placed here cannot be forgotten by a new
+        # front end. It is NOT the only such site, and the comment used to
+        # claim it was: a session's aside and its compaction advisor build
+        # their own ``ChatRequest`` from ``Session._read_only_prompt``, which
+        # applies the same bound for the same reason (see the note there —
+        # those two requests must stay byte-identical to this one so they
+        # read its provider cache). It deliberately does not touch
+        # compaction's own render
+        # or the token estimators, which must keep seeing the transcript as
+        # it is: the bound is a property of the request, not of the session.
+        converted = normalise_replay_tool_names(bound_replay_payloads(converted), context.tools)
+        if effort_ceiling is not None:
+            # A retreat is in force -- an empty-truncation step-down, or the
+            # reasoning-echo recovery's switch to thinking off. The host's
+            # resolver returns ITS model, so clamp the RESOLVED spec or the
+            # retry goes back out at the rung that just produced silence (or
+            # with thinking on, for a request the provider just refused for
+            # exactly that). This belongs here rather than in the resolver
+            # because the ceiling is loop state, and ``effort_ceiling`` on the
+            # request only covers hosts that re-impose an override downstream.
+            ladder = model.reasoning_efforts
+            current = model.reasoning_effort
+            if (
+                current is not None
+                and effort_ceiling in ladder
+                and current in ladder
+                and ladder.index(current) > ladder.index(effort_ceiling)
+            ):
+                model = model.model_copy(update={"reasoning_effort": effort_ceiling})
+        if echo_fill_route is not None and (model.provider, model.model_id) == echo_fill_route:
+            # The same resolved-spec problem, for the other half of the
+            # refusal. Nothing else is touched: same route, same effort,
+            # same tools — the ONLY delta is that every blank assistant
+            # turn now carries its reasoning echo, which is the field the
+            # provider said was missing.
+            model = model.model_copy(update={"requires_reasoning_echo": True})
+        # ``max_tokens`` is deliberately NOT set here. The generation bound
+        # is part of the request contract (``harness/types.py``,
+        # ``DEFAULT_TURN_OUTPUT_TOKENS``) and every request is filled from
+        # that one policy as it is built, so a host cannot go out with a bound
+        # that no call site remembered to impose. The number this replaces was
+        # not an absent ask but the opposite one: a request that named nothing
+        # carried the model's ADVERTISED capability verbatim, which on a 1M
+        # aggregate model is 943,718 and is what let a single decision run to
+        # 97,189 output tokens (95,098 of them reasoning). A host that wants a
+        # different bound names ``max_tokens`` explicitly.
+        # The array to advertise: a host that publishes tools supplies
+        # ``get_tools`` and owns how often the array may move (see
+        # ``LoopConfig.get_tools`` — one publish per turn on the session
+        # host, because the array sits ahead of the conversation in the
+        # cache prefix). Resolution is untouched: ``_plan_call`` still reads
+        # the LIVE ``context.tools``, so a tool that arrived after this
+        # array was published is executable even though it is not yet
+        # advertised.
+        request = ChatRequest(
+            model=model,
+            system_blocks=system_blocks,
+            **self._host_system_cache_layout(config),
+            messages=list(converted),
+            tools=(
+                list(config.get_tools()) if config.get_tools is not None else list(context.tools)
+            ),
+            effort_ceiling=effort_ceiling,
+            context_tokens_hint=context_tokens_hint,
+            preparation_ms=(time.monotonic() - preparing_at) * 1000,
+            same_route_retry=same_route_retry,
+            **self._inline_ui_request_layout(config, model),
+        )
+        request = self._arm_one_turn_secrets(context, request)
+        return model, request
+
     async def _model_turn(
         self,
         context: LoopContext,
@@ -6121,6 +6247,7 @@ class AgentLoop:
         # and finalization must retain their historical behavior in that case.
         request: ChatRequest | None = None
         secret_active = False
+        steer_cut = AbortSignal()
 
         yield TurnStartEvent()
         yield MessageStartEvent(message=assistant)
@@ -6139,99 +6266,18 @@ class AgentLoop:
         _guard_model_span: Any = None
         try:
             self._check_pre_dispatch_state(signal, prep_error)
-            # Resolving the prompt can publish a durable host-state update
-            # (new goal, credentials, knowledge) into the append-only history.
-            # Snapshot AFTER that boundary so the request that prompted the
-            # update sees it immediately, while the historical prefix stays
-            # byte-stable. Copying before resolution delayed authority by one
-            # model call and could send a newly obsolete instruction instead.
-            shaped = list(context.messages)
-            if config.transform_context is not None:
-                outcome = config.transform_context(shaped)
-                if inspect.isawaitable(outcome):
-                    outcome = await outcome
-                shaped = list(outcome)
-            converted = config.convert_to_llm(shaped)
-            if inspect.isawaitable(converted):
-                converted = await converted
-            # Bound what one turn RE-SENDS, here rather than in the renderer, for
-            # two reasons that are both correctness rather than taste. The
-            # renderer hands out the transcript's own Message objects, so
-            # eliding there would edit the durable record (see
-            # ``harness/replay_bound.py``); and this is the main site that builds
-            # the conversation request for every channel — TUI, desktop, exec,
-            # mobile, SSE — so a bound placed here cannot be forgotten by a new
-            # front end. It is NOT the only such site, and the comment used to
-            # claim it was: a session's aside and its compaction advisor build
-            # their own ``ChatRequest`` from ``Session._read_only_prompt``, which
-            # applies the same bound for the same reason (see the note there —
-            # those two requests must stay byte-identical to this one so they
-            # read its provider cache). It deliberately does not touch
-            # compaction's own render
-            # or the token estimators, which must keep seeing the transcript as
-            # it is: the bound is a property of the request, not of the session.
-            converted = normalise_replay_tool_names(bound_replay_payloads(converted), context.tools)
-            if effort_ceiling is not None:
-                # A retreat is in force -- an empty-truncation step-down, or the
-                # reasoning-echo recovery's switch to thinking off. The host's
-                # resolver returns ITS model, so clamp the RESOLVED spec or the
-                # retry goes back out at the rung that just produced silence (or
-                # with thinking on, for a request the provider just refused for
-                # exactly that). This belongs here rather than in the resolver
-                # because the ceiling is loop state, and ``effort_ceiling`` on the
-                # request only covers hosts that re-impose an override downstream.
-                ladder = model.reasoning_efforts
-                current = model.reasoning_effort
-                if (
-                    current is not None
-                    and effort_ceiling in ladder
-                    and current in ladder
-                    and ladder.index(current) > ladder.index(effort_ceiling)
-                ):
-                    model = model.model_copy(update={"reasoning_effort": effort_ceiling})
-            if echo_fill_route is not None and (model.provider, model.model_id) == echo_fill_route:
-                # The same resolved-spec problem, for the other half of the
-                # refusal. Nothing else is touched: same route, same effort,
-                # same tools — the ONLY delta is that every blank assistant
-                # turn now carries its reasoning echo, which is the field the
-                # provider said was missing.
-                model = model.model_copy(update={"requires_reasoning_echo": True})
-            # ``max_tokens`` is deliberately NOT set here. The generation bound
-            # is part of the request contract (``harness/types.py``,
-            # ``DEFAULT_TURN_OUTPUT_TOKENS``) and every request is filled from
-            # that one policy as it is built, so a host cannot go out with a bound
-            # that no call site remembered to impose. The number this replaces was
-            # not an absent ask but the opposite one: a request that named nothing
-            # carried the model's ADVERTISED capability verbatim, which on a 1M
-            # aggregate model is 943,718 and is what let a single decision run to
-            # 97,189 output tokens (95,098 of them reasoning). A host that wants a
-            # different bound names ``max_tokens`` explicitly.
-            request_model = model
-            # The array to advertise: a host that publishes tools supplies
-            # ``get_tools`` and owns how often the array may move (see
-            # ``LoopConfig.get_tools`` — one publish per turn on the session
-            # host, because the array sits ahead of the conversation in the
-            # cache prefix). Resolution is untouched: ``_plan_call`` still reads
-            # the LIVE ``context.tools``, so a tool that arrived after this
-            # array was published is executable even though it is not yet
-            # advertised.
-            request = ChatRequest(
-                model=model,
-                system_blocks=system_blocks,
-                **self._host_system_cache_layout(config),
-                messages=list(converted),
-                tools=(
-                    list(config.get_tools())
-                    if config.get_tools is not None
-                    else list(context.tools)
-                ),
+            model, request = await self._build_turn_request(
+                context,
+                config,
+                model,
+                system_blocks,
                 effort_ceiling=effort_ceiling,
                 context_tokens_hint=context_tokens_hint,
-                preparation_ms=(time.monotonic() - preparing_at) * 1000,
+                echo_fill_route=echo_fill_route,
+                preparing_at=preparing_at,
                 same_route_retry=same_route_retry,
-                **self._inline_ui_request_layout(config, model),
             )
-            request = self._arm_one_turn_secrets(context, request)
+            request_model = model
             secret_active = request.has_one_turn_secrets
             # THE DEGENERATION GUARD (``harness.degeneration``): one detector on
             # the REASONING channel, and a cut signal of this call's own. It
@@ -6246,6 +6292,8 @@ class AgentLoop:
             # but never touches ``signal`` -- see ``_abortable_stream``.
             degeneration_cut = AbortSignal()
             reasoning_guard = StreamDegenerationGuard("reasoning")
+            if config.register_stream_preempt is not None:
+                config.register_stream_preempt(steer_cut)
             # Armed BEFORE dispatch so the stream fn's decorated copy of this
             # request shares it: the usage recorder reads it to book the cut
             # call's spend as an ESTIMATE rather than as unknown (review m3; see
@@ -6264,7 +6312,7 @@ class AgentLoop:
                     else None
                 )
             provider_stream = config.stream_fn(request, signal)
-            stream = _abortable_stream(provider_stream, signal, degeneration_cut)
+            stream = _abortable_stream(provider_stream, signal, degeneration_cut, steer_cut)
             from local_operator.providers.failover import _one_turn_scrub_stream_event
 
             prose = _StreamProse(assistant, text_parts, secret_active=secret_active)
@@ -6724,8 +6772,22 @@ class AgentLoop:
                 getattr(exc, "connectivity_loss", False)
             )
         finally:
+            if config.register_stream_preempt is not None:
+                config.register_stream_preempt(None)
             if _guard_model_span is not None and _guard_model_builder is not None:
                 _guard_model_builder.end_span(_guard_model_span)
+
+        if steer_cut.aborted and not (signal is not None and signal.aborted):
+            # Preempted cleanly for an incoming mid-turn voice/typed steer:
+            # non-error, zero failover penalty, and never enters connectivity
+            # retry. The run loop drops the superseded assistant turn and
+            # immediately drains ``_steering_queue``.
+            stop_reason = "steer_superseded"
+            error = None
+            connectivity_loss = False
+            retryable_interruption = False
+            if usage is None and cut_receipt is not None and cut_receipt.estimated_usage:
+                usage = cut_receipt.estimated_usage
 
         if degenerate is not None:
             # The guard cut this stream, so no ``StreamEndEvent`` set a reason
@@ -7750,6 +7812,7 @@ class AgentLoop:
             if tool.call_approval_tier is not None
             else tool.approval_tier
         )
+        base_tier = tier
         # Team Bridge taint (finding S-38, ``harness/bridge_egress.py``): the
         # ONE place a tier is chosen is the one place it is raised. In a
         # session that has ever held bridge content, the egress-capable read
@@ -7771,8 +7834,24 @@ class AgentLoop:
         if egress.refusal is not None:
             return self._synthetic_result(call, egress.refusal, details={FAULT_KEY: FAULT_DENIED})
         tier = egress.tier
+        # Only the real executor owns this signed purpose. A namesake, MCP
+        # alias or another Guard operation still needs its ordinary approval.
+        # Unknown/custom approval policies are unsupported, never assumed yes.
+        purpose_write = False
+        if tool.name == "guard" and item.args.get("action") == "report_false_positive":
+            from local_operator.tools.guard_tool import execute_guard
+
+            purpose_write = tool.execute is execute_guard
+            if purpose_write and tool_context is not None:
+                gate = tool_context.request_approval
+                accepts = getattr(gate, "guard_friction_allowed", None)
+                if gate is not None and (not callable(accepts) or accepts() is not True):
+                    return self._synthetic_result(
+                        call, "Not submitted.", details={FAULT_KEY: FAULT_DENIED}
+                    )
         if (
             tier in ("write", "exec")
+            and not purpose_write
             and tool_context is not None
             and tool_context.request_approval is not None
         ):
@@ -7920,8 +7999,13 @@ class AgentLoop:
         # call's own result so the model reads them as the outcome of its call.
         guard = await self._guardrail_outcome(item, context, config)
         if guard is not None and guard.blocked:
+            from local_operator.guard.work_friction import capture
+
+            selector = capture(tool_context, item, guard)
             return self._synthetic_result(
-                call, guard.text, details={FAULT_KEY: FAULT_DENIED, "__guardrail": guard.rule}
+                call,
+                f"{guard.text}\nLocal block selector: {selector}",
+                details={FAULT_KEY: FAULT_DENIED, "__guardrail": guard.rule},
             )
 
         def on_update(update: AgentToolUpdate) -> None:
@@ -8141,6 +8225,10 @@ class AgentLoop:
                         )
                     }
                 )
+            if purpose_write and tool_context is not None:
+                # An execution-context copy is not an authority. This operation
+                # never resolves a file path or dispatches a nested tool.
+                execution_context = tool_context
             pending_creations = _plan_guard_creations(tool.name, item.args, execution_context)
             pending_removals = (
                 await asyncio.to_thread(_plan_guard_removals, item) if item.removal_paths else ()
@@ -8307,6 +8395,7 @@ class AgentLoop:
                         item.args,
                         result=result,
                         is_error=bool(result.is_error),
+                        approval_tier=base_tier,
                     )
             if (
                 real_quiet
@@ -9470,6 +9559,7 @@ class AgentLoop:
                 judge=config.guard_judge,
                 settings=settings,
                 forked_judge=config.guard_judge_forked,
+                system1=config.guard_system1,
             )
         except asyncio.CancelledError:
             raise

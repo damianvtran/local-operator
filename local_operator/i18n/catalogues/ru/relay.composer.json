@@ -20,5 +20,20 @@
   "relay.composer.inline_reply.optional": "Текст (необязательно)",
   "relay.composer.inline_reply.choose_one": "Выберите один вариант",
   "relay.composer.inline_reply.desktop": "Только на компьютере",
-  "relay.composer.inline_reply.sent": "Отправлено"
+  "relay.composer.inline_reply.sent": "Отправлено",
+  "relay.composer.dictation.pause": "Пауза",
+  "relay.composer.dictation.resume": "Продолжить",
+  "relay.composer.dictation.stop": "Остановить",
+  "relay.composer.dictation.finish": "Завершить",
+  "relay.composer.dictation.discard": "Удалить",
+  "relay.composer.dictation.paused": "На паузе {duration}",
+  "relay.composer.dictation.silence_saved": "Пропущено {seconds, number} с тишины",
+  "relay.composer.dictation.long_transcript_words": "{count, plural, one {Надиктовано # слово} few {Надиктовано # слова} many {Надиктовано # слов} other {Надиктовано # слова}}",
+  "relay.composer.dictation.expand": "Развернуть",
+  "relay.composer.dictation.collapse": "Свернуть",
+  "relay.composer.dictation.chunk_failed": "Не удалось распознать фрагмент. Продолжайте диктовать или остановите запись для проверки.",
+  "relay.composer.dictation.pause_aria": "приостановить запись",
+  "relay.composer.dictation.resume_aria": "продолжить запись",
+  "relay.composer.dictation.finish_aria": "завершить запись",
+  "relay.composer.dictation.discard_aria": "удалить запись"
 }

@@ -43,5 +43,6 @@
   "tui.notices.temporary_refused": "este chat no puede volverse temporal: {reason}",
   "tui.notices.plugin_oauth_waiting_desktop": "{provider}: Completa el inicio de sesión en tu navegador. Para cancelar, selecciona “Detener” aquí.",
   "tui.notices.plugin_oauth_waiting_tui": "{provider}: Completa el inicio de sesión en tu navegador. Pulsa Ctrl+C aquí para cancelar.",
-  "tui.notices.plugin_oauth_not_completed": "No se pudo completar el inicio de sesión. Cierra esta pestaña y vuelve a Local Operator."
+  "tui.notices.plugin_oauth_not_completed": "No se pudo completar el inicio de sesión. Cierra esta pestaña y vuelve a Local Operator.",
+  "tui.notices.provider_switch_hint": "Cambia de modelo con /model."
 }

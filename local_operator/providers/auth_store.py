@@ -499,7 +499,13 @@ def failure_block_window(
 
     family = model_family(model_id) if model_id else ""
     scope = f"model:{family}" if (usage_limited and family) else ""
-    window = max(floor_ms, int(retry_after_ms or 0))
+    if usage_limited and retry_after_ms is not None and 0 < int(retry_after_ms) <= 30_000:
+        # Short burst RPM/TPM/concurrency 429s advertise an explicit brief
+        # backoff; keep cross-process blocks proportionate instead of flooring
+        # a 2-second burst to a full 60-second outage across all sessions.
+        window = max(5_000, int(retry_after_ms))
+    else:
+        window = max(floor_ms, int(retry_after_ms or 0))
     return scope, min(window, MAX_CREDENTIAL_BLOCK_MS)
 
 
@@ -847,6 +853,39 @@ class StoredCredential:
     identity_key: str | None = None
     created_at: int = 0
     updated_at: int = 0
+
+
+def aggregate_dead_grant_rows(
+    rows: Iterable[Any],
+    provider: str,
+    *,
+    row_is_dead: Callable[[Any], bool],
+    row_dead_reason: Callable[[Any], Any] | None = None,
+) -> tuple[bool, str | None]:
+    """Aggregate ENABLED rows without reopening the credential store.
+
+    Readers take the ROW, not its id: failover retains its id-based store
+    adapters, while read-only projections can classify the payload they already
+    loaded without an N+1 ``get_credential`` call. Callers retain their own
+    enabled-row adaptation; exceptions propagate to the callers' fallbacks.
+    """
+    enabled = list(rows)
+    if provider == "google-ai-ultra":
+        # Account choice is part of the death verdict: a healthy sibling must
+        # not hide a dead explicitly selected account (or vice versa).
+        selected = AuthStore.google_ai_ultra_account(enabled)
+        enabled = [selected] if selected is not None else []
+    if not enabled or not all(
+        row.credential_type == "oauth" and row_is_dead(row) for row in enabled
+    ):
+        return False, None
+    reasons: set[str | None] = {None}
+    if row_dead_reason is not None:
+        reasons = {
+            value if isinstance(value, str) else None
+            for value in (row_dead_reason(row) for row in enabled)
+        }
+    return True, (reasons.pop() if len(reasons) == 1 else None)
 
 
 #: How much of an identity label a surface may show. Long enough for a real
@@ -1794,6 +1833,11 @@ class AuthStore:
         self._refresh_watch: Any = None
         self._store_uid: str | None = None
         self._sticky: dict[tuple[str, str], int] = {}
+        # Monotonic timestamp of the last clean stream completion per
+        # (storage_id, session_id). Provides bounded in-process warm session
+        # stickiness (5 min TTL) for providers outside account_affinity._LIFETIMES
+        # while still letting cold/idle sessions re-pick via reset-soonest.
+        self._sticky_success_at: dict[tuple[str, str], float] = {}
         self._round_robin: dict[str, int] = {}
         # A successful desktop account read identifies the person shown in the
         # UI. Keep row identity only, separate from anonymous request rotation.
@@ -2562,14 +2606,17 @@ class AuthStore:
         receipt rechecks its abort signal and payload before any persistence;
         serialized flags or a copied dictionary carry no admission authority.
         """
-        from local_operator.providers.oauth.radient import consume_verified_login
+        from local_operator.providers.oauth.radient import _consume_for_storage
 
         if self._read_only:
             raise AuthStoreError("A read-only credential store cannot complete a login")
-        payload = consume_verified_login(result)
+        payload, transfer_commit = _consume_for_storage(result)
+        issued: list[str] = []
         # Defer the existing parked-service notification until quarantine and
         # same-account restoration have reached their final durable state.
-        stored = self._upsert_credential_metadata("radient", payload, _notify=False)
+        stored = self._upsert_credential_metadata(
+            "radient", payload, _notify=False, _issued=issued if transfer_commit else None
+        )
         if stored.data != payload:
             raise AuthStoreError("Radient login changed before completion")
         # Fresh authenticated material supersedes automatic identity/token
@@ -2614,6 +2661,18 @@ class AuthStore:
         verified_here = self._db_path.resolve() == default_db_path().resolve()
         written = self._after_credential_write("radient", stored.id, verified_login=verified_here)
         self._org_hub_boundary("sign-in")
+        if (
+            transfer_commit is not None
+            and written.disabled_cause is None
+            and written.data == payload
+        ):
+            # A failed, disabled or superseded write must never publish a
+            # device. Conversely this optional handoff cannot fail login.
+            try:
+                (incarnation,) = issued
+                transfer_commit(written.id, incarnation)
+            except Exception:  # noqa: BLE001 - no host or signer diagnostics
+                logger.debug("Native transfer handoff unavailable")
         return written
 
     def _org_hub_config_dir(self) -> Path | None:
@@ -2700,6 +2759,16 @@ class AuthStore:
         except Exception:  # noqa: BLE001 — a logout must not fail over display retention
             logger.debug("bridge display purge after logout failed", exc_info=True)
 
+    def _plugin_base(self) -> Path:
+        return self._config_dir or self._db_path.parent
+
+    def _unseal_if_plugin(self, provider: str, data: Mapping[str, Any]) -> dict[str, Any]:
+        if provider.startswith("plugin:"):
+            from local_operator.plugins.token_seal import unseal_plugin_tokens
+
+            return unseal_plugin_tokens(data, self._plugin_base())
+        return dict(data)
+
     def upsert_credential(self, provider: str, credential: dict[str, Any]) -> StoredCredential:
         """Seal device-local secrets before metadata serialization."""
         if self._storage_id(provider) == "google-ai-ultra":
@@ -2708,11 +2777,7 @@ class AuthStore:
             return self._upsert_bedrock_credential(credential)
         storage_id = self._storage_id(provider)
         if storage_id.startswith("plugin:"):
-            # Reserve before the identity lookup, including for explicit plugin
-            # reauth. It must not race an add-only onboarding insert.
-            with self._conn.transaction():
-                stored = self._upsert_credential_metadata(provider, credential, _notify=False)
-            return self._after_credential_write(storage_id, stored.id)
+            return self._upsert_plugin_oauth_credential(storage_id, credential)
         if storage_id != "meta-muse":
             return self._upsert_credential_metadata(provider, credential)
         from local_operator.providers.meta_muse_credentials import (
@@ -2739,6 +2804,51 @@ class AuthStore:
                 delete_key(old.data, self._config_dir or self._db_path.parent)
         return row
 
+    def _upsert_plugin_oauth_credential(
+        self, storage_id: str, credential: dict[str, Any]
+    ) -> StoredCredential:
+        declared = credential.get("type")
+        is_oauth = declared == "oauth" or (
+            declared is None and bool(credential.get("refresh") and credential.get("access"))
+        )
+        if not is_oauth:
+            with self._conn.transaction():
+                stored = self._upsert_credential_metadata(storage_id, credential, _notify=False)
+            return self._after_credential_write(storage_id, stored.id)
+
+        from local_operator.plugins.token_seal import (
+            REF_FIELD,
+            delete_plugin_tokens,
+            seal_plugin_tokens,
+        )
+
+        base = self._plugin_base()
+        sealed = seal_plugin_tokens(credential, base)
+        # Preserve the OAuth classification after token fields are stripped so
+        # typeless OAuth upserts are never misclassified as api_key rows.
+        sealed["type"] = "oauth"
+        new_ref = sealed.get(REF_FIELD)
+        old_rows: list[StoredCredential] = []
+        try:
+            # Reserve before the identity lookup, including for explicit plugin
+            # reauth. It must not race an add-only onboarding insert.
+            with self._conn.transaction():
+                old_rows = self.list_credentials(storage_id, include_disabled=True)
+                stored = self._upsert_credential_metadata(storage_id, sealed, _notify=False)
+        except BaseException:
+            if new_ref and not any(
+                entry.data.get(REF_FIELD) == new_ref
+                for entry in self.list_credentials(storage_id, include_disabled=True)
+            ):
+                delete_plugin_tokens(sealed, base)
+            raise
+        # Delete the prior secret only for the row actually replaced in place
+        # (never an unreplaced legacy row with identity_key IS NULL).
+        for prior in old_rows:
+            if prior.id == stored.id and prior.data.get(REF_FIELD) != new_ref:
+                delete_plugin_tokens(prior.data, base)
+        return self._after_credential_write(storage_id, stored.id)
+
     def add_plugin_oauth_credential(
         self,
         provider: str,
@@ -2752,29 +2862,48 @@ class AuthStore:
             raise AuthStoreError("Add-only credentials require a verified plugin OAuth identity")
         identity = _identity_key_for(provider, credential)
         assert identity is not None
+        from local_operator.plugins.token_seal import (
+            REF_FIELD,
+            delete_plugin_tokens,
+            seal_plugin_tokens,
+        )
+
+        base = self._plugin_base()
+        sealed: dict[str, Any] | None = None
         # The reservation owns both lookup and insert. A disabled row, a revoked
         # grant or a legacy encoding still binds that identity; never run login
         # replacement, default updates or notification on the existing row.
-        with self._conn.transaction():
-            rows = self.list_credentials(provider, include_disabled=True)
-            for row in rows:
-                if row.identity_key == identity or (
-                    row.credential_type == "oauth"
-                    and str(row.data.get("account_id") or "").strip() == identity
+        try:
+            with self._conn.transaction():
+                rows = self.list_credentials(provider, include_disabled=True)
+                for row in rows:
+                    if row.identity_key == identity or (
+                        row.credential_type == "oauth"
+                        and str(row.data.get("account_id") or "").strip() == identity
+                    ):
+                        self._conn.commit()
+                        return row, False
+                validate_new()
+                payload = {
+                    **credential,
+                    "is_default": not any(
+                        row.credential_type == "oauth"
+                        and row.disabled_cause is None
+                        and row.data.get("is_default") is True
+                        for row in rows
+                    ),
+                }
+                sealed = seal_plugin_tokens(payload, base)
+                stored = self._upsert_credential_metadata(provider, sealed, _notify=False)
+        except BaseException:
+            if sealed is not None:
+                new_ref = sealed.get(REF_FIELD)
+                if new_ref and not any(
+                    entry.data.get(REF_FIELD) == new_ref
+                    for entry in self.list_credentials(provider, include_disabled=True)
                 ):
-                    self._conn.commit()
-                    return row, False
-            validate_new()
-            payload = {
-                **credential,
-                "is_default": not any(
-                    row.credential_type == "oauth"
-                    and row.disabled_cause is None
-                    and row.data.get("is_default") is True
-                    for row in rows
-                ),
-            }
-            stored = self._upsert_credential_metadata(provider, payload, _notify=False)
+                    delete_plugin_tokens(sealed, base)
+            raise
         return self._after_credential_write(provider, stored.id), True
 
     def _upsert_google_ai_ultra(self, credential: dict[str, Any]) -> StoredCredential:
@@ -2832,7 +2961,7 @@ class AuthStore:
                 or row.disabled_cause
             ):
                 continue
-            if row.data.get("selected") is True:
+            if isinstance(row.data, dict) and row.data.get("selected") is True:
                 return row
             if first is None:
                 first = row
@@ -2915,7 +3044,12 @@ class AuthStore:
         return row
 
     def _upsert_credential_metadata(
-        self, provider: str, credential: dict[str, Any], *, _notify: bool = True
+        self,
+        provider: str,
+        credential: dict[str, Any],
+        *,
+        _notify: bool = True,
+        _issued: list[str] | None = None,
     ) -> StoredCredential:
         """Insert or update the provider's same identity; preserve other accounts.
 
@@ -2971,6 +3105,10 @@ class AuthStore:
         # Unlike updated_at this is a login event, not a refresh timestamp.
         # MCP refresh also uses upsert, so it cannot attest an incarnation yet.
         incarnation = uuid.uuid4().hex if provider != "mcp-oauth" else None
+        # Capture the locally minted incarnation, never a caller-supplied
+        # value or a later SELECT that might already see a same-row re-login.
+        if _issued is not None and incarnation is not None:
+            _issued.append(incarnation)
         now = self._now_ms()
         data_json = json.dumps(payload)
 
@@ -3078,7 +3216,9 @@ class AuthStore:
                 conn.close()
 
     @staticmethod
-    def native_oauth_inventory(db_path: Path) -> list[tuple[Any, ...]] | None:
+    def native_oauth_inventory(
+        db_path: Path, *, api_endpoint: str | None = None, exclude_retired: bool = False
+    ) -> list[tuple[Any, ...]] | None:
         """``(provider, id, login_incarnation, account, email, org, mesh_origin_type,
         credential_type)`` for every ENABLED row, with NO credential material read and
         no ``updated_at``.
@@ -3087,7 +3227,10 @@ class AuthStore:
         approval cover, and did that set change" on a timer. ``list_credentials`` would
         decrypt every row; ``updated_at`` is left out on purpose because it moves on
         every token refresh and the reconciler's memo must not be invalidated by
-        rotation. Same read-only WAL snapshot as :meth:`native_lifecycle_snapshot`;
+        rotation. A pinned caller can also veto a changed or missing API hub
+        and, for live signers, a dead grant or moved refresh family. These
+        markers don't disable the row; reconcilers still need it by default.
+        Same read-only WAL snapshot as :meth:`native_lifecycle_snapshot`;
         ``None`` means unknown (missing/legacy/unreadable), never empty.
         """
         if not db_path.is_file():
@@ -3100,7 +3243,16 @@ class AuthStore:
                 " json_extract(data, '$.email'), json_extract(data, '$.org_id'),"
                 " json_type(data, '$.mesh_origin'), credential_type"
                 " FROM auth_credentials WHERE disabled_cause IS NULL"
-                " ORDER BY provider, id"
+                " AND (? IS NULL OR json_extract(data, '$.api_endpoint') = ?)"
+                " AND (NOT ? OR (json_extract(data, ?) IS NULL AND json_extract(data, ?) IS NULL))"
+                " ORDER BY provider, id",
+                (
+                    api_endpoint,
+                    api_endpoint,
+                    exclude_retired,
+                    f"$.{GRANT_DEAD_AT_KEY}",
+                    f"$.{REFRESH_FAMILY_MOVED_KEY}",
+                ),
             ).fetchall()
         except sqlite3.Error:
             return None
@@ -3482,6 +3634,24 @@ class AuthStore:
     def delete_credential(self, credential_id: int) -> None:
         """Remove a row entirely (logout)."""
         row = self.get_credential(credential_id)
+        if row is not None and row.provider.startswith("plugin:"):
+            from local_operator.plugins.token_seal import delete_plugin_tokens
+
+            with self._conn.transaction():
+                row = self.get_credential(credential_id)
+                if row is None:
+                    self._conn.commit()
+                    return
+                self._conn.execute(
+                    "DELETE FROM auth_credential_blocks WHERE credential_id = ?", (credential_id,)
+                )
+                self._conn.execute("DELETE FROM auth_credentials WHERE id = ?", (credential_id,))
+                self._conn.commit()
+            # Never erase sealed plugin tokens if the SQLite row deletion fails.
+            delete_plugin_tokens(row.data, self._plugin_base())
+            self._publish_account_file()
+            self._notify_credential_deleted(credential_id)
+            return
         if row is not None and row.provider == "google-ai-ultra":
             from local_operator.providers.google_ai_ultra_credentials import delete_key
 
@@ -3607,9 +3777,12 @@ class AuthStore:
         self, provider: str, disabled_cause: str = "logged-out"
     ) -> int:
         """Logout: wipe every credential stored under ``provider``. Returns count."""
+        storage_id = self._storage_id(provider)
         rows = self.list_credentials(
             provider,
-            include_disabled=self._storage_id(provider) in ("meta-muse", "google-ai-ultra"),
+            include_disabled=(
+                storage_id in ("meta-muse", "google-ai-ultra") or storage_id.startswith("plugin:")
+            ),
         )
         for row in rows:
             self.delete_credential(row.id)
@@ -4291,7 +4464,7 @@ class AuthStore:
         row = self.get_credential(credential_id)
         if row is None or not isinstance(row.data, dict):
             return False
-        data = dict(row.data)
+        data = self._unseal_if_plugin(row.provider, row.data)
         marker = data.get(REFRESH_SEND_UNCONFIRMED_KEY)
         if marker is None:
             return False
@@ -4387,7 +4560,15 @@ class AuthStore:
 
         def write(data: dict[str, Any]) -> bool:
             if rejected_refresh_token is not None:
-                stored = self._presented_refresh_token(data)
+                from local_operator.plugins.token_seal import (
+                    REF_FIELD,
+                    unseal_plugin_tokens,
+                )
+
+                stored_view = (
+                    unseal_plugin_tokens(data, self._plugin_base()) if REF_FIELD in data else data
+                )
+                stored = self._presented_refresh_token(stored_view)
                 if stored != rejected_refresh_token:
                     logger.warning(
                         "dead-grant marker for %s was NOT written: the row now holds a "
@@ -4773,7 +4954,7 @@ class AuthStore:
         """
         if row_guard is not None:
             row_guard(row)
-        creds = dict(row.data)
+        creds = self._unseal_if_plugin(row.provider, row.data)
         if row.provider == "meta-muse" and force:
             # The account bearer was discarded after mint. A failed static key
             # cannot be refreshed by silently onboarding (or charging) again.
@@ -4888,7 +5069,7 @@ class AuthStore:
                 raise AuthStoreError(f"Credential {row.id} disappeared during refresh")
             if row_guard is not None:
                 row_guard(current)
-            fresh = dict(current.data)
+            fresh = self._unseal_if_plugin(row.provider, current.data)
             # The same ask as the pre-lock check, repeated under the lock: a
             # sibling may have tombstoned the grant while we waited for it.
             if self._grant_dead_at(fresh) is not None:
@@ -4932,7 +5113,7 @@ class AuthStore:
                     raise AuthStoreError(f"Credential {row.id} disappeared during refresh")
                 if row_guard is not None:
                     row_guard(now_row)
-                now_data = dict(now_row.data)
+                now_data = self._unseal_if_plugin(row.provider, now_row.data)
                 if not self._needs_refresh(now_data, force=force):
                     return now_data
                 # Peer still in flight or failed without writing. Serve whatever
@@ -4975,7 +5156,7 @@ class AuthStore:
                         raise AuthStoreError(f"Credential {row.id} disappeared during refresh")
                     if row_guard is not None:
                         row_guard(retaken)
-                    retaken_data = dict(retaken.data)
+                    retaken_data = self._unseal_if_plugin(row.provider, retaken.data)
                     if retaken_data.get("access") != fresh.get(
                         "access"
                     ) or self._presented_refresh_token(retaken_data) != (
@@ -5100,7 +5281,12 @@ class AuthStore:
                     if latest is None:
                         raise AuthStoreError(f"Credential {row.id} disappeared during refresh")
                     row_guard(latest)
-                    if self._presented_refresh_token(latest.data) != presented:
+                    if (
+                        self._presented_refresh_token(
+                            self._unseal_if_plugin(row.provider, latest.data)
+                        )
+                        != presented
+                    ):
                         raise AuthStoreError(f"Credential {row.id} changed during refresh")
                 armed: dict[str, Any] | None = None
                 if presented:
@@ -5171,16 +5357,15 @@ class AuthStore:
                     # another process refreshed successfully and our rejection is
                     # about a superseded token, not about the account.
                     now_row = self.get_credential(row.id)
-                    if (
-                        now_row is not None
-                        and self._presented_refresh_token(dict(now_row.data)) != presented
-                    ):
-                        logger.warning(
-                            "refresh race on %s: our token was already rotated by another "
-                            "process; keeping its token rather than declaring the grant dead",
-                            row.id,
-                        )
-                        return dict(now_row.data)
+                    if now_row is not None:
+                        now_unsealed = self._unseal_if_plugin(row.provider, now_row.data)
+                        if self._presented_refresh_token(now_unsealed) != presented:
+                            logger.warning(
+                                "refresh race on %s: our token was already rotated by another "
+                                "process; keeping its token rather than declaring the grant dead",
+                                row.id,
+                            )
+                            return now_unsealed
                     # Past the race guard, the refusal IS about the token this row
                     # holds, so the verdict is recorded as DATA before it is
                     # raised: every surface that reads the row (the usage panel,
@@ -5272,6 +5457,25 @@ class AuthStore:
                 # exists only in memory. Contention and write errors raise, as the
                 # bare UPDATE did, rather than returning a token the row lacks.
                 outcome: dict[str, Any] = {}
+                is_plugin = row.provider.startswith("plugin:")
+                sealed_tokens: dict[str, Any] | None = None
+                plugin_token_source: dict[str, str] = {}
+                if is_plugin:
+                    from local_operator.plugins.token_seal import seal_plugin_tokens
+
+                    for tok_key in ("access", "refresh", "id_token"):
+                        raw_new = refreshed.get(tok_key)
+                        if isinstance(raw_new, str) and raw_new.strip():
+                            plugin_token_source[tok_key] = raw_new.strip()
+                        else:
+                            raw_old = fresh.get(tok_key)
+                            if isinstance(raw_old, str) and raw_old.strip():
+                                plugin_token_source[tok_key] = raw_old.strip()
+                    if "refresh" not in plugin_token_source:
+                        raw_rt = refreshed.get("refresh_token") or fresh.get("refresh_token")
+                        if isinstance(raw_rt, str) and raw_rt.strip():
+                            plugin_token_source["refresh"] = raw_rt.strip()
+                    sealed_tokens = seal_plugin_tokens(plugin_token_source, self._plugin_base())
 
                 def persist(current: dict[str, Any]) -> bool:
                     # Cross-process guard: the server's job processes each build
@@ -5282,8 +5486,9 @@ class AuthStore:
                     # process won, or the user signed in again), skip our write --
                     # overwriting would clobber the winner's live token with our
                     # dead one and soft-delete the row.
-                    if self._presented_refresh_token(current) != presented:
-                        outcome["raced"] = dict(current)
+                    current_view = self._unseal_if_plugin(row.provider, current)
+                    if self._presented_refresh_token(current_view) != presented:
+                        outcome["raced"] = current_view
                         return False
                     if self._grant_dead_at(current) is not None:
                         # A sibling tombstoned the grant while our POST was in
@@ -5302,13 +5507,30 @@ class AuthStore:
                         for f in ("org_id", "org_name", "authorized_at")
                         if f in current
                     }
-                    current.update(
-                        {
-                            key: value
-                            for key, value in refreshed.items()
-                            if key not in sent or sent[key] != value
-                        }
-                    )
+                    if is_plugin and sealed_tokens is not None:
+                        outcome["old_ref"] = current.get("tokens_secret_ref")
+                        secret_fields = {"access", "refresh", "refresh_token", "id_token"}
+                        current.update(
+                            {
+                                key: value
+                                for key, value in refreshed.items()
+                                if key not in secret_fields
+                                and (key not in sent or sent[key] != value)
+                            }
+                        )
+                        for secret_key in secret_fields:
+                            current.pop(secret_key, None)
+                        if sealed_tokens.get("tokens_secret_ref"):
+                            current["tokens_secret_ref"] = sealed_tokens["tokens_secret_ref"]
+                        current["has_refresh"] = bool(sealed_tokens.get("has_refresh") is True)
+                    else:
+                        current.update(
+                            {
+                                key: value
+                                for key, value in refreshed.items()
+                                if key not in sent or sent[key] != value
+                            }
+                        )
                     for field in ("org_id", "org_name", "authorized_at"):
                         if field in identity:
                             current[field] = identity[field]
@@ -5320,10 +5542,45 @@ class AuthStore:
                     # so what it drops is dead for every process rather than live
                     # for a peer.
                     current.pop(REFRESH_SEND_UNCONFIRMED_KEY, None)
-                    outcome["merged"] = dict(current)
+                    outcome["committed"] = True
+                    outcome["merged"] = (
+                        {**current, **plugin_token_source} if is_plugin else dict(current)
+                    )
                     return True
 
-                self._update_payload(row.id, persist, moves_write_stamp=True, best_effort=False)
+                try:
+                    self._update_payload(row.id, persist, moves_write_stamp=True, best_effort=False)
+                except BaseException:
+                    if is_plugin and sealed_tokens is not None:
+                        from local_operator.plugins.token_seal import (
+                            REF_FIELD as _PLUGIN_REF_FIELD,
+                        )
+                        from local_operator.plugins.token_seal import (
+                            delete_plugin_tokens as _delete_plugin_tokens,
+                        )
+
+                        new_ref = sealed_tokens.get(_PLUGIN_REF_FIELD)
+                        if new_ref and not any(
+                            entry.data.get(_PLUGIN_REF_FIELD) == new_ref
+                            for entry in self.list_credentials(row.provider, include_disabled=True)
+                        ):
+                            _delete_plugin_tokens(sealed_tokens, self._plugin_base())
+                    raise
+                if is_plugin and sealed_tokens is not None:
+                    from local_operator.plugins.token_seal import (
+                        REF_FIELD as _PLUGIN_REF_FIELD,
+                    )
+                    from local_operator.plugins.token_seal import (
+                        delete_plugin_tokens as _delete_plugin_tokens,
+                    )
+
+                    new_ref = sealed_tokens.get(_PLUGIN_REF_FIELD)
+                    if outcome.get("committed"):
+                        old_ref = outcome.get("old_ref")
+                        if old_ref and old_ref != new_ref:
+                            _delete_plugin_tokens({_PLUGIN_REF_FIELD: old_ref}, self._plugin_base())
+                    else:
+                        _delete_plugin_tokens(sealed_tokens, self._plugin_base())
                 if "raced" in outcome:
                     logger.warning(
                         "refresh race on %s: another process refreshed first; " "keeping its token",
@@ -5530,7 +5787,7 @@ class AuthStore:
         row = self.get_credential(credential_id)
         if row is None or not isinstance(row.data, dict):
             return False
-        data = dict(row.data)
+        data = self._unseal_if_plugin(row.provider, row.data)
         if self._grant_dead_at(data) is not None:
             return False
         now_ms = self._now_ms()
@@ -5921,16 +6178,103 @@ class AuthStore:
             return receipt.account_id
         return None
 
+    _WARM_STICKY_TTL_S: float = 300.0
+
     def record_account_failure(
         self, provider: str, session_id: str | None, access: OAuthAccess | None, sent_at_ms: int
     ) -> None:
         if session_id and access is not None and access.credential_id > 0:
+            storage = self._storage_id(provider)
             self._account_affinity_store().invalidate(
                 session_id,
-                self._storage_id(provider),
+                storage,
                 account_id=access.credential_id,
                 sent_at_ms=sent_at_ms,
             )
+            success_at = getattr(self, "_sticky_success_at", None)
+            if isinstance(success_at, dict):
+                success_at.pop((storage, session_id), None)
+
+    def record_warm_sticky_success(
+        self, provider: str, session_id: str | None, credential_id: int | None
+    ) -> None:
+        """Record a clean completion timestamp for bounded in-process warm stickiness."""
+        if not session_id or not credential_id or credential_id <= 0:
+            return
+        storage = self._storage_id(provider)
+        self._sticky[(storage, session_id)] = credential_id
+        success_at = getattr(self, "_sticky_success_at", None)
+        if not isinstance(success_at, dict):
+            success_at = {}
+            self._sticky_success_at = success_at
+        success_at[(storage, session_id)] = time.monotonic()
+
+    def copy_warm_sticky_seed(self, parent_session_id: str, child_session_id: str) -> None:
+        """One-way seed a transcript fork with its parent's warm OAuth credential pins.
+
+        Copies into ``child_session_id``'s own slots (never sharing mutable
+        state by reference) so the child starts on the parent's cached account
+        while later child rotations or failures cannot disturb the parent.
+        """
+        if not parent_session_id or not child_session_id or parent_session_id == child_session_id:
+            return
+        success_at = getattr(self, "_sticky_success_at", None)
+        for (storage, sid), cid in list(self._sticky.items()):
+            if sid != parent_session_id:
+                continue
+            if (storage, child_session_id) not in self._sticky:
+                self._sticky[(storage, child_session_id)] = cid
+                if isinstance(success_at, dict) and (storage, parent_session_id) in success_at:
+                    success_at[(storage, child_session_id)] = success_at[
+                        (storage, parent_session_id)
+                    ]
+        # Also copy any live AccountAffinityReceipt entries one-way so
+        # wire-affinity providers (Anthropic/OpenAI/Google) hit the parent's
+        # prompt cache on the fork's very first turn, even on a cold AuthStore
+        # whose on-disk parent receipts have not been warmed into memory yet.
+        try:
+            self._account_affinity_store().copy_session_receipts(
+                parent_session_id, child_session_id
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("Affinity receipt seed copy failed", exc_info=True)
+
+    @staticmethod
+    def _uses_wire_affinity_lifetime(provider: str) -> bool:
+        """Whether ``provider`` writes wire-derived ``AccountAffinityReceipt`` leases."""
+        normalized = (provider or "").strip().lower()
+        return normalized in (
+            "anthropic",
+            "anthropic-key",
+            "openai",
+            "openai-key",
+            "openai-codex",
+            "codex",
+            "google",
+            "google-key",
+            "google-vertex",
+            "google-vertex-key",
+            "google-vertex-sa",
+        )
+
+    def _warm_sticky_credential_id(
+        self, rows: list[StoredCredential], provider: str, session_id: str
+    ) -> int | None:
+        """Return a still-warm in-process sticky row for non-wire-affinity providers."""
+        if self._uses_wire_affinity_lifetime(provider):
+            return None
+        storage = self._storage_id(provider)
+        key = (storage, session_id)
+        cid = self._sticky.get(key)
+        if cid is None:
+            return None
+        success_at = getattr(self, "_sticky_success_at", None)
+        if not isinstance(success_at, dict):
+            return None
+        ts = success_at.get(key)
+        if ts is None or (time.monotonic() - ts) >= self._WARM_STICKY_TTL_S:
+            return None
+        return cid if any(row.id == cid for row in rows) else None
 
     def record_account_success(
         self,
@@ -5954,6 +6298,7 @@ class AuthStore:
             sent_at_ms=sent_at_ms,
             sent_monotonic=sent_monotonic,
         )
+        self.record_warm_sticky_success(provider, session_id, access.credential_id)
 
     def _base_selection_order(
         self,
@@ -6003,6 +6348,13 @@ class AuthStore:
                 [by_id[tentative], *(row for row in rows if row.id != tentative)],
                 "request_pick",
                 fallback_basis="request_fallback",
+            )
+        warm_sticky = self._warm_sticky_credential_id(rows, provider, session_id)
+        if warm_sticky is not None:
+            return record_order(
+                [by_id[warm_sticky], *(row for row in rows if row.id != warm_sticky)],
+                "affinity",
+                fallback_basis="affinity_fallback",
             )
         # Outside the one-request boundary, a pointer is not successful
         # inference and cannot turn expiry into indefinite account binding.
@@ -6414,6 +6766,9 @@ class AuthStore:
                 boundary.picks[provider] = credential_id
         if credential_id is None:
             self._sticky.pop((provider, session_id), None)
+            success_at = getattr(self, "_sticky_success_at", None)
+            if isinstance(success_at, dict):
+                success_at.pop((provider, session_id), None)
         else:
             self._sticky[(provider, session_id)] = credential_id
 

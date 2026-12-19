@@ -16,6 +16,7 @@ harmless in review and is a lie at runtime.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -23,12 +24,37 @@ import pytest
 from local_operator.references import AT_REFERENCES_ENV, at_references_enabled
 
 
+@pytest.mark.parametrize(
+    ("base_viewer", "provider_viewer", "owner_base", "owner_provider", "expected"),
+    [
+        (1, 1, True, False, False),
+        (1, 1, False, True, False),
+        (1, 1, True, True, True),
+        (0, 1, True, True, False),
+        (1, 0, True, True, False),
+    ],
+)
+def test_provider_read_requires_base_viewer_and_authenticated_owner(
+    base_viewer: int,
+    provider_viewer: int,
+    owner_base: bool,
+    owner_provider: bool,
+    expected: bool,
+) -> None:
+    from local_operator.server.routes.desktop_sessions import (
+        _provider_login_read_capable,
+    )
+
+    bridge = SimpleNamespace(inline_ui_provider_login_capable=owner_base and owner_provider)
+    assert _provider_login_read_capable(base_viewer, provider_viewer, bridge) is expected
+
+
 def _features(payload: dict[str, Any]) -> dict[str, Any]:
     return payload["result"]["features"]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("key", ["plugins", "gcloud_chat_setup"])
+@pytest.mark.parametrize("key", ["plugins", "gcloud_chat_setup", "inline_ui_provider_login"])
 async def test_plugin_features_are_single_source_and_desktop_only(test_app_client, key) -> None:
     from local_operator.mobile.daemon import _feature_flags as relay_feature_flags
     from local_operator.server.features import (

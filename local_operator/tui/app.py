@@ -13699,9 +13699,16 @@ class OperatorApp(App[None]):
         # Every session enters the same widget path through Textual's pump.
         # Remote socket callbacks require the marshal; using it locally too
         # removes a second gate state machine without changing arbitration.
-        session.set_approval_handler(
-            partial(self._request_tool_approval_on_app_loop, source=source)
+        gate = partial(self._request_tool_approval_on_app_loop, source=source)
+        # This marker can only *withhold* the purpose-specific write. It is
+        # never a general approval and never replaces a signed choice.
+        setattr(
+            gate,
+            "guard_friction_allowed",
+            lambda: self._is_current(source)
+            and not self._source_approvals_are_denied(source, source.turn.epoch),
         )
+        session.set_approval_handler(gate)
         self._watch_bridge_latch(session, source)
         # Reselecting a parked conversation must not revoke its live turn.
         if first_adoption:
@@ -14357,9 +14364,16 @@ class OperatorApp(App[None]):
         self._interactions[id(session)] = source
         self._sidebar_sources[session.session_id] = source
         self._bind_session_control(source, session)
-        session.set_approval_handler(
-            partial(self._request_tool_approval_on_app_loop, source=source)
+        gate = partial(self._request_tool_approval_on_app_loop, source=source)
+        # This marker can only *withhold* the purpose-specific write. It is
+        # never a general approval and never replaces a signed choice.
+        setattr(
+            gate,
+            "guard_friction_allowed",
+            lambda: self._is_current(source)
+            and not self._source_approvals_are_denied(source, source.turn.epoch),
         )
+        session.set_approval_handler(gate)
         self._watch_bridge_latch(session, source)
         session.set_ask_handler(partial(self._request_user_choice_on_app_loop, source=source))
         _watch_refusals = getattr(session, "set_gate_refusal_handler", None)
@@ -19502,11 +19516,16 @@ class OperatorApp(App[None]):
         situation is described one way on both surfaces.
         """
         from local_operator.session.remote_open import (
+            PeerSessionAmbiguous,
             remote_row_for,
             unreachable_peer_sentence,
         )
 
-        row = remote_row_for(session_id, root)
+        try:
+            row = remote_row_for(session_id, root)
+        except PeerSessionAmbiguous as error:
+            self._system_notice(str(error), "warning")
+            return True  # Handled; do not start a local resume.
         if row is None:
             return False
         if not row.reachable:
@@ -38877,9 +38896,12 @@ class OperatorApp(App[None]):
             return await asyncio.to_thread(
                 _offload_target_refusal, request.to, session_id, root, leaving=leaving
             )
-        row, unanswered = await asyncio.to_thread(
-            remote_open.remote_row_and_silence, session_id, root
-        )
+        try:
+            row, unanswered = await asyncio.to_thread(
+                remote_open.remote_row_and_silence, session_id, root
+            )
+        except remote_open.PeerSessionAmbiguous as error:
+            return str(error)
         if row is not None:
             # A KNOWN HOLDER: the one sentence the pick uses for this state, so a
             # recall is refused in the words the rest of the surface already says.
@@ -60071,6 +60093,7 @@ class OperatorApp(App[None]):
             format_work_status,
             load_trial_eligibility,
             parse_guard_work_command,
+            work_report_limit,
         )
 
         root = config_dir()
@@ -60105,7 +60128,7 @@ class OperatorApp(App[None]):
                     status = await asyncio.to_thread(
                         _dg.finish_session, root, sid, can_answer=can_answer
                     )
-                    emit(f"Guard work session: {format_work_status(status)}")
+                    emit(f"{format_work_status(status)} · {work_report_limit()}")
                 except _dg.GuardRefusal as exc:
                     emit(exc.message)
                 except Exception:  # noqa: BLE001
@@ -60124,7 +60147,7 @@ class OperatorApp(App[None]):
             async def _private_worker() -> None:
                 try:
                     status = await asyncio.to_thread(_dg.mark_session_private, root, sid)
-                    emit(f"Guard work session: {format_work_status(status)}")
+                    emit(f"{format_work_status(status)} · {work_report_limit()}")
                 except _dg.GuardRefusal as exc:
                     emit(exc.message)
                 except Exception:  # noqa: BLE001
@@ -60264,7 +60287,10 @@ class OperatorApp(App[None]):
                     )
                     if verb == "work_pause":
                         await asyncio.to_thread(_dg.pause_work_scope, root, tenant)
-                        emit("Work-session sharing paused; pending queue discarded.")
+                        emit(
+                            "Work-session sharing paused; pending queue discarded. "
+                            + work_report_limit()
+                        )
                     else:
                         await asyncio.to_thread(
                             _dg.resume_work_scope, root, tenant, can_answer=can_answer
@@ -65114,7 +65140,16 @@ class OperatorApp(App[None]):
             # warning ink everywhere else. Every other errored end keeps the
             # error tier.
             live_tier = "warning" if message.cut_off_cause == "runtime-retired" else "error"
-            notice = NoticeBlock(self._with_recovery_hint(message.error), live_tier)
+            is_cut_off = bool(message.cut_off or message.cut_off_cause)
+            rendered_error = self._with_recovery_hint(
+                message.error,
+                provider_failure=message.provider_failure,
+                cut_off=is_cut_off,
+                aborted=message.aborted,
+            )
+            allow_switch_hint = self._has_provider_switch_hint(rendered_error)
+            accent = "/model" if allow_switch_hint else ""
+            notice = NoticeBlock(rendered_error, live_tier, accent=accent)
             self._append_block(notice)
             # HELD for the same reason `_finalize_turn` holds the interrupted
             # row: the attention poller reads the same durable outcome back a
@@ -65129,8 +65164,18 @@ class OperatorApp(App[None]):
             # The Radient usage-limit sentence is completed OFF the loop when
             # only a probe could add it (review round 1, R1): `_with_recovery_hint`
             # may not block this handler, so it renders what is already known and
-            # the worker extends the notice when the probe lands.
-            self._schedule_recovery_notice(notice, message.error)
+            # the worker extends the notice when the probe lands. Skip probing
+            # on cut-off or aborted turns and pass the already-decided switch
+            # verdict so restatement never overrides sync exclusions.
+            if not is_cut_off and not message.aborted:
+                self._schedule_recovery_notice(
+                    notice,
+                    message.error,
+                    allow_switch_hint=allow_switch_hint,
+                    provider_failure=message.provider_failure,
+                    cut_off=is_cut_off,
+                    aborted=message.aborted,
+                )
         # NOT `elif`: `_finalize_turn` owns the "interrupted" notice now, so
         # this handler's chain ends at the error notice.
         self._finalize_turn(
@@ -65338,28 +65383,142 @@ class OperatorApp(App[None]):
             logger.debug("provider recovery hint could not be derived", exc_info=True)
         return error, ""
 
-    def _with_recovery_hint(self, error: str) -> str:
+    def _provider_switch_hint(self) -> str:
+        """The localized TUI call-to-action for switching models on failure."""
+        from local_operator.i18n.keys import tui_notices as _tn
+
+        return str(tr("tui.notices")(_tn.provider_switch_hint()))
+
+    def _has_provider_switch_hint(self, text: str) -> bool:
+        try:
+            hint = self._provider_switch_hint()
+        except Exception:  # noqa: BLE001 — fallback gracefully if catalogue unavailable
+            return False
+        return bool(hint and hint in text)
+
+    def _compose_provider_recovery_text(
+        self,
+        error: str,
+        hinted: str,
+        provider: str,
+        *,
+        radient_line: str | None,
+        provider_failure: Any | None = None,
+        cut_off: bool = False,
+        aborted: bool = False,
+    ) -> str:
+        """Assemble Radient 402 and Switch Model hints within a 3-line budget.
+
+        - Plain provider failure: error line + ``\\nSwitch models with /model.`` (2 lines).
+        - Auth failure: error line + auth hint line + ``\\nSwitch models with /model.`` (3 lines).
+        - Radient 402: fold ``Switch models with /model.`` at the start of the
+          first line of the Radient guidance block so authored lines stay <= 3
+          even with a bonus line, without changing shared ``radient_recovery`` copy.
+        - Non-switchable errors (MCP auth, user aborts, cut-offs, invalid
+          requests, context-length, content-filter, reasoning-echo, and
+          non-provider errors) are returned unchanged.
+        """
+        from local_operator.providers.radient_recovery import append_recovery_line_once
+
+        mcp_handled = hinted != error and not provider
+        want_switch = False
+        switch_hint = ""
+        if not mcp_handled:
+            try:
+                from local_operator.providers.failure_evidence import (
+                    classify_switch_model_error,
+                )
+
+                want_switch, _, _ = classify_switch_model_error(
+                    error,
+                    provider_failure=provider_failure,
+                    cut_off=cut_off,
+                    aborted=aborted,
+                )
+                if want_switch:
+                    switch_hint = self._provider_switch_hint()
+            except Exception:  # noqa: BLE001 — a hint must never replace the error
+                logger.debug("provider switch hint could not be derived", exc_info=True)
+                want_switch = False
+                switch_hint = ""
+
+        already_has_switch = bool(switch_hint and switch_hint in hinted)
+        if radient_line:
+            folded = (
+                f"{switch_hint} {radient_line}"
+                if (want_switch and switch_hint and not already_has_switch)
+                else radient_line
+            )
+            updated = append_recovery_line_once(hinted, folded)
+            if updated != hinted:
+                return updated
+            if want_switch and switch_hint and not already_has_switch:
+                first_line, sep, rest = hinted.partition("\n")
+                if sep and rest:
+                    return f"{first_line}\n{switch_hint} {rest}"
+                return f"{hinted}\n{switch_hint}"
+            return hinted
+
+        if want_switch and switch_hint and not already_has_switch:
+            return f"{hinted}\n{switch_hint}"
+        return hinted
+
+    def _with_recovery_hint(
+        self,
+        error: str,
+        *,
+        provider_failure: Any | None = None,
+        cut_off: bool = False,
+        aborted: bool = False,
+    ) -> str:
         """``error`` plus every remedy already knowable, probing nothing.
 
-        THE SYNC TWIN, signature frozen because its one caller — the
-        `on_turn_ended` message handler — is a plain sync method that existing
-        tests invoke directly. It must therefore also be NON-BLOCKING: review
-        round 1 (R1) measured its previous shape running the Radient probe
-        inline, freezing input/repaint for 5.04s on a blackholed connect and
-        heading toward ~10s in the worst case. The usage arm now renders from
-        the module's cache-only entry point, and when only a probe could add
-        its sentence the caller completes the notice through
+        THE SYNC TWIN, signature backward-compatible because its primary caller
+        — the `on_turn_ended` message handler — is a plain sync method that
+        existing tests invoke directly. It must therefore also be NON-BLOCKING:
+        review round 1 (R1) measured its previous shape running the Radient
+        probe inline, freezing input/repaint for 5.04s on a blackholed connect
+        and heading toward ~10s in the worst case. The usage arm now renders
+        from the module's cache-only entry point, and when only a probe could
+        add its sentence the caller completes the notice through
         `_schedule_recovery_notice`. Every site that can await uses the
         awaited twin below instead.
         """
         hinted, provider = self._provider_recovery_hints(error)
-        from local_operator.providers.radient_recovery import (
-            append_usage_limit_recovery_cached,
+        radient_line: str | None = None
+        try:
+            from local_operator.providers.radient_recovery import (
+                _carries_family_text,
+                usage_limit_recovery_applies,
+                usage_limit_recovery_line_cached,
+            )
+
+            if (
+                provider
+                and usage_limit_recovery_applies(hinted, provider)
+                and not _carries_family_text(hinted)
+            ):
+                radient_line = usage_limit_recovery_line_cached()
+        except Exception:  # noqa: BLE001 — a hint must never replace the error
+            logger.debug("cached Radient recovery line could not be derived", exc_info=True)
+        return self._compose_provider_recovery_text(
+            error,
+            hinted,
+            provider,
+            radient_line=radient_line,
+            provider_failure=provider_failure,
+            cut_off=cut_off,
+            aborted=aborted,
         )
 
-        return append_usage_limit_recovery_cached(hinted, provider or None)
-
-    async def _with_recovery_hint_async(self, error: str) -> str:
+    async def _with_recovery_hint_async(
+        self,
+        error: str,
+        *,
+        provider_failure: Any | None = None,
+        cut_off: bool = False,
+        aborted: bool = False,
+    ) -> str:
         """``error`` plus every remedy, probing a cold cache while yielding.
 
         THE AWAITED TWIN, for the three call sites that run as async workers
@@ -65370,13 +65529,42 @@ class OperatorApp(App[None]):
         are thin shells over `_provider_recovery_hints`.
         """
         hinted, provider = self._provider_recovery_hints(error)
-        from local_operator.providers.radient_recovery import (
-            append_usage_limit_recovery_async,
+        radient_line: str | None = None
+        try:
+            from local_operator.providers.radient_recovery import (
+                _carries_family_text,
+                usage_limit_recovery_applies,
+                usage_limit_recovery_line,
+            )
+
+            if (
+                provider
+                and usage_limit_recovery_applies(hinted, provider)
+                and not _carries_family_text(hinted)
+            ):
+                radient_line = await usage_limit_recovery_line()
+        except Exception:  # noqa: BLE001 — a hint must never replace the error
+            logger.debug("Radient recovery line could not be derived", exc_info=True)
+        return self._compose_provider_recovery_text(
+            error,
+            hinted,
+            provider,
+            radient_line=radient_line,
+            provider_failure=provider_failure,
+            cut_off=cut_off,
+            aborted=aborted,
         )
 
-        return await append_usage_limit_recovery_async(hinted, provider or None)
-
-    def _schedule_recovery_notice(self, notice: NoticeBlock, error: str) -> None:
+    def _schedule_recovery_notice(
+        self,
+        notice: NoticeBlock,
+        error: str,
+        *,
+        allow_switch_hint: bool | None = None,
+        provider_failure: Any | None = None,
+        cut_off: bool = False,
+        aborted: bool = False,
+    ) -> None:
         """Complete ``notice`` with the account sentence, off the event loop.
 
         WHY THIS EXISTS (review round 1, R1): the sync arm may not probe — it
@@ -65399,6 +65587,8 @@ class OperatorApp(App[None]):
         and decorating some other provider's 402 with Radient account advice
         would be worse than the missed hint on a single reload-window notice.
         """
+        if cut_off or aborted:
+            return
         try:
             from local_operator.providers.radient_recovery import (
                 usage_limit_recovery_pending,
@@ -65413,22 +65603,55 @@ class OperatorApp(App[None]):
             logger.debug("Radient recovery notice could not be scheduled", exc_info=True)
             return
         rendered = notice.text()
+        if allow_switch_hint is not None:
+            resolved_allow_switch = bool(allow_switch_hint)
+        elif provider_failure is not None:
+            try:
+                from local_operator.providers.failure_evidence import (
+                    classify_switch_model_error,
+                )
+
+                resolved_allow_switch = classify_switch_model_error(
+                    error,
+                    provider_failure=provider_failure,
+                    cut_off=cut_off,
+                    aborted=aborted,
+                )[0]
+            except Exception:  # noqa: BLE001
+                resolved_allow_switch = False
+        else:
+            # Never re-classify bare text in the async worker: preserve the
+            # sync render's verdict so excluded notices cannot gain `/model`.
+            resolved_allow_switch = self._has_provider_switch_hint(rendered)
         try:
             self.run_worker(
-                self._finish_recovery_notice(notice, rendered),
+                self._finish_recovery_notice(
+                    notice,
+                    rendered,
+                    allow_switch_hint=resolved_allow_switch,
+                ),
                 thread=False,
                 exit_on_error=False,
             )
         except Exception:  # noqa: BLE001 — a bare harness (no running app) keeps the base text
             logger.debug("Radient recovery notice worker could not start", exc_info=True)
 
-    async def _finish_recovery_notice(self, notice: NoticeBlock, rendered: str) -> None:
+    async def _finish_recovery_notice(
+        self,
+        notice: NoticeBlock,
+        rendered: str,
+        *,
+        allow_switch_hint: bool | None = None,
+    ) -> None:
         """The worker half of `_schedule_recovery_notice`: probe, then extend.
 
         ``rendered`` is the text the notice was created with, held by the
         closure rather than read back off the widget: the update is monotonic
         (that text plus ONE line), and the module's append guard keeps a
         retried render from stacking even if something else touched the row.
+        ``allow_switch_hint`` carries the sync render's switchability verdict
+        so restatement never overrides exclusions (``cut_off``, ``aborted``,
+        ``switch_model_suggested=False``, MCP errors) by re-classifying text.
         """
         try:
             from local_operator.providers.radient_recovery import (
@@ -65440,11 +65663,40 @@ class OperatorApp(App[None]):
         except Exception:  # noqa: BLE001 — the module's contract, kept local
             logger.debug("Radient recovery line could not be derived", exc_info=True)
             return
-        updated = append_recovery_line_once(rendered, line)
-        if updated == rendered:
+        if not line:
             return
+        switch_hint = ""
         try:
-            notice.restate(updated, "error")
+            switch_hint = self._provider_switch_hint()
+        except Exception:  # noqa: BLE001
+            switch_hint = ""
+        effective_allow_switch = (
+            bool(allow_switch_hint)
+            if allow_switch_hint is not None
+            else bool(switch_hint and switch_hint in rendered)
+        )
+        if effective_allow_switch and switch_hint and rendered.endswith(f"\n{switch_hint}"):
+            # Cold-cache sync render already appended the switch hint on line 2;
+            # fold the delayed Radient guidance onto that same line so authored
+            # lines stay <= 3 and match the warm-cache layout verbatim.
+            base = rendered[: -(len(switch_hint) + 1)]
+            updated = append_recovery_line_once(base, f"{switch_hint} {line}")
+            if updated == base:
+                return
+        else:
+            folded = (
+                f"{switch_hint} {line}"
+                if (effective_allow_switch and switch_hint and switch_hint not in rendered)
+                else line
+            )
+            updated = append_recovery_line_once(rendered, folded)
+            if updated == rendered:
+                return
+        restated_accent = (
+            "/model" if (effective_allow_switch and switch_hint and switch_hint in updated) else ""
+        )
+        try:
+            notice.restate(updated, "error", accent=restated_accent)
         except Exception:  # noqa: BLE001 — a settled notice must survive this
             logger.debug("Radient recovery notice could not be restated", exc_info=True)
 
@@ -69270,7 +69522,7 @@ def _is_viewer(session: Any) -> TypeGuard[ViewerSessionProtocol]:
 
     **Why a predicate and not ``isinstance(session, ViewerSessionProtocol)``.**
     The obvious conversion is the honest-looking one and it costs three orders
-    of magnitude (~10^3x): that protocol is ``runtime_checkable`` with 165
+    of magnitude (~10^3x): that protocol is ``runtime_checkable`` with 166
     public members, and a positive ``isinstance`` walks every one of them.
     (The figure is RECOMPUTED with ``len(typing._get_protocol_attrs(...))`` at
     the time of measurement rather than adjusted by the size of one's own

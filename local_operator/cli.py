@@ -1347,6 +1347,12 @@ def build_cli_parser() -> LocalizedArgumentParser:
 
     add_secret_parser(subparsers, help_locale=help_locale)
 
+    # Built-in native plugin account management (`lop plugins accounts|disconnect`).
+    # Same stdlib-only registration discipline: sqlite and SecretStore stay lazy.
+    from local_operator.plugins.cli import add_parser as add_plugins_parser
+
+    add_plugins_parser(subparsers, parent_parser=parent_parser, help_locale=help_locale)
+
     # Radient Vault agent access (`lop vault`). Same stdlib-only registration;
     # LISTED only when the cached, network-free Vault gate is open (operator
     # constraint: advertised only to a signed-in Team-plan account with access).
@@ -3606,7 +3612,30 @@ def config_list_command() -> int:
         "auto_save_conversation": _cc.list_desc_auto_save_conversation,
     }
 
-    print(f"\n\033[1;32m╭─ {_cct(_cc.list_title())} ───────────────────────\033[0m")
+    from local_operator.cli_style import SUCCESS, can_encode, paint
+
+    # Box-drawing glyphs crash with UnicodeEncodeError on legacy code pages
+    # (e.g. Windows cp1252) and unencodable characters in setting descriptions
+    # or values do the same; degrade borders to ASCII and replace unencodable
+    # characters in the stream's native encoding instead of failing.
+    tl, h, v, bl = ("╭", "─", "│", "╰") if can_encode("╭─│╰") else ("+", "-", "|", "+")
+
+    def _safe_stdout(text: str) -> str:
+        if can_encode(text):
+            return text
+        encoding = getattr(sys.stdout, "encoding", None)
+        if not encoding:
+            return text
+        try:
+            return text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        except LookupError:
+            return text.encode("ascii", errors="replace").decode("ascii")
+
+    def _emit(line: str, *, leading_newline: bool = False) -> None:
+        prefix = "\n" if leading_newline else ""
+        print(prefix + paint(_safe_stdout(line), SUCCESS))
+
+    _emit(f"{tl}{h} {_cct(_cc.list_title())} {h * 23}", leading_newline=True)
     for setting in settings_io.SETTINGS:
         # The EFFECTIVE value (stored, else the shipped default), which is what
         # the user is asking about — an unset key showing blank would read as
@@ -3614,21 +3643,17 @@ def config_list_command() -> int:
         value = settings_io.read_setting(config_manager, setting)
         legacy = legacy_descriptions.get(setting.key)
         description = _cct(legacy()) if legacy is not None else setting.help
-        print(f"\033[1;32m│ {setting.key}: {value}\033[0m")
-        print(f"\033[1;32m│   {_cct(_cc.list_description(description=description))}\033[0m")
+        _emit(f"{v} {setting.key}: {value}")
+        _emit(f"{v}   {_cct(_cc.list_description(description=description))}")
     # Anything a hand-edited config carries that the schema does not know about
     # is still listed, marked, rather than hidden: a key the app does not read
     # is exactly what a user needs to be told about, and silently omitting it
     # is how the old `hostng` typo survived unnoticed.
     unknown = sorted(set(config.values) - {setting.path[0] for setting in settings_io.SETTINGS})
     for key in unknown:
-        print(f"\033[1;32m│ {key}: {config.values[key]}\033[0m")
-        print(
-            "\033[1;32m│   "
-            + _cct(_cc.list_description(description=_cct(_cc.list_unrecognised())))
-            + "\033[0m"
-        )
-    print("\033[1;32m╰──────────────────────────────────────────────\033[0m")
+        _emit(f"{v} {key}: {config.values[key]}")
+        _emit(f"{v}   " + _cct(_cc.list_description(description=_cct(_cc.list_unrecognised()))))
+    _emit(f"{bl}{h * 46}")
     return 0
 
 
@@ -9213,6 +9238,7 @@ def sessions_command(args: argparse.Namespace) -> int:
     # of the CLI's published contract, so ``session_rows`` pins it explicitly
     # rather than deriving it from the dataclass — which would also have leaked
     # ``is_self``, a field this command never had.
+    from local_operator.i18n.keys import cli_sessions_list as _sessions_list
     from local_operator.info.collect import (
         FAILED_OUTCOME_KINDS,
         PAUSED_OUTCOME_KINDS,
@@ -9276,12 +9302,27 @@ def sessions_command(args: argparse.Namespace) -> int:
             print(message, file=sys.stderr)
         return 1
 
+    skipped: list[str] = []
     rows = session_rows(
         config_dir(),
         include_stored=args.all or bool(selected_kinds),
         stored_limit=args.limit,
         stored_kinds=selected_kinds or None,
+        skipped=skipped,
     )
+    # A STORED ROW THAT COULD NOT BE READ IS NAMED, never dropped in silence:
+    # one crafted sidecar once emptied this listing outright. On STDERR so the
+    # ``--json`` document and the table on stdout keep their exact shape.
+    # OPERATOR-FACING, so keyed and rendered in the configured language; the
+    # ids stay literal. (The ``sessions`` TOOL keeps the English
+    # ``collect.skipped_sessions_note``: its text is model-facing.)
+    if skipped:
+        print(
+            render_resolved(
+                _sessions_list.skipped_unreadable(count=len(skipped), ids=", ".join(skipped))
+            ),
+            file=sys.stderr,
+        )
 
     # THE FEDERATED LISTING (§9.1/§9.3). Both flags default off, so nothing below
     # runs and the local listing is byte-identical to what it was before the mesh
@@ -19762,6 +19803,10 @@ def _dispatch_lazy_cli_subcommand(args: argparse.Namespace) -> int | None:
         from local_operator.secrets.cli import main as secret_main
 
         return secret_main(args)
+    if sub == "plugins":
+        from local_operator.plugins.cli import main as plugins_main
+
+        return plugins_main(args)
     if sub == "vault":
         from local_operator.vault_agent.cli import main as vault_main
 
@@ -19961,6 +20006,7 @@ def main() -> int:
                 # computed); the ``viewer_factory`` arm further down guards the
                 # mid-session ``/resume`` path, which never passes through here.
                 from local_operator.session.remote_open import (
+                    PeerSessionAmbiguous,
                     remote_row_and_silence,
                     unreachable_peer_sentence,
                     unresolved_peer_sentence,
@@ -19973,7 +20019,11 @@ def main() -> int:
                 # evidence about them: they keep their own refusals ("no previous
                 # session to resume", "not a session id") rather than being
                 # reported as a peer's silence.
-                remote_row, silent = remote_row_and_silence(str(args.resume), config_dir())
+                try:
+                    remote_row, silent = remote_row_and_silence(str(args.resume), config_dir())
+                except PeerSessionAmbiguous as error:
+                    print(str(error), file=sys.stderr)
+                    return 1
                 if (
                     remote_row is None
                     and silent
@@ -20381,6 +20431,12 @@ def main() -> int:
                 )
 
                 return team_bridge_holds(args)
+            if getattr(args, "team_bridge_command", None) == "rejections":
+                from local_operator.team_bridge.rejections_cli import (
+                    main as team_bridge_rejections,
+                )
+
+                return team_bridge_rejections(args)
             if getattr(args, "team_bridge_command", None) == "setup":
                 from local_operator.team_bridge.setup_cli import (
                     main as team_bridge_setup,
@@ -20394,6 +20450,7 @@ def main() -> int:
             return team_bridge_main(args)
         elif args.subcommand in (
             "secret",
+            "plugins",
             "vault",
             "guard",
             "network",

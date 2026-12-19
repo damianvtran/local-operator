@@ -290,20 +290,13 @@ WAKE_DEADLINE_S = 180.0
 
 #: How many sessions the sweep engages at once. See :func:`fire_due_wakes`.
 #:
-#: KNOWN RESIDUAL (round 2, QA Q3, deferred deliberately): a freshly armed wake
-#: still queues behind permanently-failing engages, because `_due_sessions`
-#: sorts oldest-first and a failed engage keeps its original `due_ms`, so it
-#: keeps winning the semaphore. The figures below are on a DELIBERATELY SCALED
-#: 10 s deadline, not the shipped 180 s one, so they show the shape rather than
-#: the production wait — do not read them as real latencies (round 3, R13).
-#: Scaled deadline 10 s, semaphore 2, N permanently-failing sessions, measured
-#: by QA on 2026-09-11 on the operator's 14-core host at load average 21-105:
-#: N=0 → 8.2 s, N=2 → 18.2 s, N=6 → 38.2 s (was 58.2 s before the round-1
-#: restructure).
-#: Widening this number is NOT the fix — it trades a rare lateness for cold-start
-#: storms on a loaded box, where several runtimes coming up at once is exactly
-#: what the original 30 s deadline was thrashing on. A real fix is a scheduling
-#: question (fair queueing between fresh and retried work), not a constant.
+#: ACTIVE dispatch admits at most this many tasks, probes included; the
+#: semaphore remains a backstop rather than a queue of pending waiter tasks.
+#: Excess durable rows stay due for the next slice.  Fresh and aged owed lanes
+#: alternate so continuous new work cannot starve retries, while young retries
+#: only fill otherwise unused capacity.  This is fairness, not a latency
+#: guarantee under infinite overload; raising the slot count would trade that
+#: fairness for cold-start storms on an already loaded host.
 _MAX_CONCURRENT_ENGAGES = 2
 
 #: How many times one (session, reason) skip is logged at full volume before
@@ -655,6 +648,72 @@ def _next_monitor_ms(
     return earliest
 
 
+def _wake_dispatch_lane(
+    record: Mapping[str, Any] | None,
+    due_ms: int,
+    now_ms: int,
+) -> tuple[str, int]:
+    """Return ``(lane, eligibility_ms)`` for one INDEX wake candidate.
+
+    Only a ledger record for THIS occurrence can make a row a retry.  Age is
+    measured from retry eligibility (its backoff expiry), not from the original
+    due time, and clamped at zero so a moving wall clock cannot invent age.
+    Live-stalled rows have no backoff and are owed immediately, hence aged.
+    """
+    if not record:
+        return "fresh", due_ms
+    occurrence = record.get("occurrence_ms")
+    if not isinstance(occurrence, int) or isinstance(occurrence, bool) or occurrence != due_ms:
+        return "fresh", due_ms
+    attempts = record.get("attempts")
+    attempted = isinstance(attempts, int) and not isinstance(attempts, bool) and attempts > 0
+    live_stalled = record.get("state") == "live-stalled"
+    if not (attempted or live_stalled):
+        return "fresh", due_ms
+    eligibility = due_ms
+    next_attempt = record.get("next_attempt_ms")
+    first_stalled = record.get("first_stalled_ms")
+    if isinstance(next_attempt, int) and not isinstance(next_attempt, bool):
+        eligibility = next_attempt
+    elif live_stalled and isinstance(first_stalled, int) and not isinstance(first_stalled, bool):
+        eligibility = first_stalled
+    age_ms = max(0, now_ms - eligibility)
+    if live_stalled or age_ms >= int(WAKE_DEADLINE_S * 1000):
+        return "aged", eligibility
+    return "young", eligibility
+
+
+def _fair_due_order(
+    rows: list[tuple[str, str, int]],
+    lanes: Mapping[tuple[str, int], str],
+    eligibility: Mapping[tuple[str, int], int],
+    dispatch_sequence: int,
+) -> list[tuple[str, str, int]]:
+    """Alternate fresh/aged owed work; young retries only fill spare slots."""
+    groups: dict[str, list[tuple[str, str, int]]] = {"fresh": [], "aged": [], "young": []}
+    for row in rows:
+        key = (row[0], row[2])
+        groups[lanes.get(key, "fresh")].append(row)
+
+    def oldest(row: tuple[str, str, int]) -> tuple[int, int, str]:
+        key = (row[0], row[2])
+        return eligibility.get(key, row[2]), row[2], row[0]
+
+    for group in groups.values():
+        group.sort(key=oldest)
+    ordered: list[tuple[str, str, int]] = []
+    lane = "fresh" if dispatch_sequence % 2 == 0 else "aged"
+    while groups["fresh"] or groups["aged"]:
+        other = "aged" if lane == "fresh" else "fresh"
+        selected = lane if groups[lane] else other
+        ordered.append(groups[selected].pop(0))
+        lane = other if selected == lane else lane
+    # A young retry is eligible work, but never displaces a fresh first attempt
+    # or an aged owed retry.  With otherwise idle capacity it still fills it.
+    ordered.extend(groups["young"])
+    return ordered
+
+
 def _due_sessions(
     index: dict[str, dict[str, Any]],
     now_ms: int,
@@ -665,13 +724,16 @@ def _due_sessions(
     triggers: Mapping[str, dict[str, Any]] | None = None,
     monitors: Mapping[str, dict[str, Any]] | None = None,
     origins: dict[str, str] | None = None,
+    _exclude: set[tuple[str, int]] | None = None,
+    _exclude_monitor_sessions: set[str] | None = None,
+    _dispatch_sequence: int = 0,
 ) -> list[tuple[str, str, int]]:
     """``(session_id, cwd, due_ms)`` for every session with a wake due now.
 
     ``monitors`` is the counters-merged monitor index (:func:`_read_monitor_index`):
     a session with an armed, non-held, non-ghost monitor whose COUNTERS say it
-    is due joins after the wakes and before spooled turns/triggers, so a session
-    owed both ways is engaged once. ``origins``, when given, is filled with
+    is due joins the candidate set unless a wake row already covers that session.
+    The final fair-lane sort orders all producers. ``origins``, when given, is filled with
     ``session_id -> "monitor:<id>"`` for the rows the monitors pass contributed,
     because those engagements skip the wake ledger (see the section comment
     above :class:`_MonitorBackoff`) and the sweep has to know which is which.
@@ -720,6 +782,8 @@ def _due_sessions(
     from local_operator.wakes.store import is_held, next_due_at
 
     due: list[tuple[str, str, int]] = []
+    lanes: dict[tuple[str, int], str] = {}
+    eligibility: dict[tuple[str, int], int] = {}
     dormant: set[str] = set()
     for session_id, entry in index.items():
         if not isinstance(entry, dict):
@@ -764,8 +828,7 @@ def _due_sessions(
             # entry holding a stale owed occurrence beside a younger due sibling
             # engaged only the sibling, never retried the owed fire, and went on
             # reporting it as `retrying` forever while nothing was retrying it.
-            # The oldest owed-or-due occurrence wins, which is also the order the
-            # sweep's own oldest-first sort claims.
+            # The oldest owed-or-due occurrence wins before fair-lane ordering.
             fireable = min(fireable, owed_ms)
         if fireable is None:
             # OWED PAST THE STALENESS BOUND. The rule below is unchanged for a
@@ -805,8 +868,7 @@ def _due_sessions(
             # next pass and spend a FULL engage deadline out of
             # _MAX_CONCURRENT_ENGAGES slots, so one unreachable session
             # occupied half the fleet's engagement capacity indefinitely and
-            # every fresh wake queued behind it (the known residual documented
-            # at that constant). The recorded next attempt is what makes the
+            # every fresh wake queued behind it. The recorded next attempt is what makes the
             # retry cost bounded instead.
             nxt = record.get("next_attempt_ms")
             if isinstance(nxt, int) and not isinstance(nxt, bool) and nxt > now_ms:
@@ -828,8 +890,11 @@ def _due_sessions(
         # Only the common spawn boundary may default it after reading a move.
         cwd = entry.get("cwd")
         due.append((session_id, cwd if isinstance(cwd, str) else "", fireable))
-    # MONITORS, after the wakes (a session owed both is engaged once, on its wake
-    # row) and before spooled turns/triggers. No staleness bound and no ledger:
+        lane, eligible_at = _wake_dispatch_lane(record, fireable, now_ms)
+        lanes[(session_id, fireable)] = lane
+        eligibility[(session_id, fireable)] = eligible_at
+    # MONITORS are deduplicated against wakes (a session owed both is engaged
+    # once, on its wake row) before the final fair sort. No staleness bound/ledger:
     # see the section comment above `_MonitorBackoff`.
     if monitors:
         for session_id, cwd, due_ms, monitor_id in _due_monitor_rows(
@@ -838,11 +903,18 @@ def _due_sessions(
             config_dir=config_dir,
             exclude={row[0] for row in due},
         ):
+            if _exclude_monitor_sessions and session_id in _exclude_monitor_sessions:
+                # A monitor probe covers the WHOLE session, not one occurrence.
+                # A diagnostic must not boot it again for a sibling/new due row.
+                continue
             if not cwd:
                 entry = index.get(session_id)
                 index_cwd = entry.get("cwd") if isinstance(entry, dict) else None
                 cwd = index_cwd if isinstance(index_cwd, str) else ""
             due.append((session_id, cwd, due_ms))
+            # Monitor duty is durable in its own counters, never the wake ledger.
+            lanes[(session_id, due_ms)] = "fresh"
+            eligibility[(session_id, due_ms)] = due_ms
             if origins is not None:
                 origins[session_id] = f"monitor:{monitor_id}"
     # SPOOLED TURNS, AFTER the index's own rows so a session that is due both ways
@@ -858,13 +930,12 @@ def _due_sessions(
             continue
         cwd = record.get("cwd")
         noted = record.get("noted_at_ms")
-        due.append(
-            (
-                session_id,
-                cwd if isinstance(cwd, str) else "",
-                int(noted) if isinstance(noted, int) and not isinstance(noted, bool) else now_ms,
-            )
+        spooled_due = (
+            int(noted) if isinstance(noted, int) and not isinstance(noted, bool) else now_ms
         )
+        due.append((session_id, cwd if isinstance(cwd, str) else "", spooled_due))
+        lanes[(session_id, spooled_due)] = "fresh"
+        eligibility[(session_id, spooled_due)] = spooled_due
     # TRIGGER CHECK-INS, last so a session owed both ways is engaged once (the
     # first row wins and the later kind does not duplicate it). The cwd prefers
     # the target's own index entry when one exists; a target with no entry at
@@ -888,17 +959,17 @@ def _due_sessions(
         entry = index.get(session_id)
         cwd = entry.get("cwd") if isinstance(entry, dict) else None
         noted = record.get("noted_at_ms")
-        due.append(
-            (
-                session_id,
-                cwd if isinstance(cwd, str) else "",
-                int(noted) if isinstance(noted, int) and not isinstance(noted, bool) else now_ms,
-            )
+        trigger_due = (
+            int(noted) if isinstance(noted, int) and not isinstance(noted, bool) else now_ms
         )
-    # Older first: if several are due at once, the one that has waited
-    # longest gets its runtime first.
-    due.sort(key=lambda row: row[2])
-    return due
+        due.append((session_id, cwd if isinstance(cwd, str) else "", trigger_due))
+        # Trigger backoff/outcome bookkeeping stays in the trigger store; a
+        # coincidentally matching wake-ledger row must not reclassify this work.
+        lanes[(session_id, trigger_due)] = "fresh"
+        eligibility[(session_id, trigger_due)] = trigger_due
+    if _exclude:
+        due = [row for row in due if (row[0], row[2]) not in _exclude]
+    return _fair_due_order(due, lanes, eligibility, _dispatch_sequence)
 
 
 def _session_exists(config_dir: Path, session_id: str) -> bool:
@@ -2334,8 +2405,8 @@ class _Sweeper:
     with concurrency 2 and a 180 s deadline, six all-timing-out sessions block
     for ``ceil(6/2) * 180 = 540 s``, three times worse than the serial 30 s
     code this replaced (round 1, R3), and nothing re-reads the index for the
-    whole of it. Engagements are therefore *started* by a pass and awaited by
-    nobody: the loop returns to slicing immediately, so a wake armed during a
+    whole of it. In the continuous loop, engagements are *started* by a pass and
+    awaited by nobody: the loop returns to slicing immediately, so a wake armed during a
     long sweep is still seen within one slice.
 
     **The in-flight set is what makes that safe.** Without it, a pass every
@@ -2344,8 +2415,9 @@ class _Sweeper:
     rather than by session, so a *later* occurrence of a recurring wake is
     still engageable while an earlier one is somehow still in flight, and the
     same occurrence never is. Monitor probes also cover the whole session:
-    a different oldest row must not queue another probe while one is waiting
-    or running. Any check it misses stays due in the counters for the next pass.
+    a different oldest row must not start another probe while one is running,
+    or again in the same diagnostic drain. Any check it misses stays due in
+    the counters for the next pass.
     """
 
     def __init__(self, *, now_ms: int | None = None) -> None:
@@ -2353,11 +2425,22 @@ class _Sweeper:
         self._semaphore = asyncio.Semaphore(_MAX_CONCURRENT_ENGAGES)
         self._in_flight: dict[tuple[str, int], asyncio.Task[bool]] = {}
         self._monitor_sessions: set[str] = set()
+        self._dispatch_sequence = 0
+        self._last_sweep_deferred = False
+        #: Diagnostic drains remember settled occurrence keys so a stale index
+        #: read cannot fire the same occurrence again while later batches drain.
+        self._diagnostic = False
+        self._diagnostic_seen: set[tuple[str, int]] = set()
+        self._diagnostic_monitor_sessions: set[str] = set()
         #: Cumulative count of engagements that reported a started runtime.
         #: The loop has nothing to return any more, so the count lives here
         #: for tests and for `--once`.
         self.started = 0
         self._failure: BaseException | None = None
+
+    def _enable_diagnostic(self) -> None:
+        """Deduplicate settled occurrences across a multi-batch ``--once`` drain."""
+        self._diagnostic = True
 
     def _record_failure(self, failure: BaseException) -> None:
         if self._failure is None:
@@ -2389,7 +2472,10 @@ class _Sweeper:
         schedule_id: str = "",
         probe_first: bool = False,
     ) -> bool:
-        """Start one engagement in the background. False when already running.
+        """Start one engagement if a slot is free; False means retry later.
+
+        A full active set, a duplicate key, or an occurrence already settled in
+        this diagnostic drain creates NO task and writes NO attempt/outcome.
 
         ``probe_first`` (monitor rows only; renamed from ``parked`` when the
         probe widened past parked sessions, round 1 R4): the
@@ -2408,7 +2494,17 @@ class _Sweeper:
         is_goal = schedule_id == "goal"
         self.raise_if_failed()
         key = (session_id, due_ms)
-        if key in self._in_flight or (is_monitor and session_id in self._monitor_sessions):
+        if (
+            key in self._in_flight
+            or key in self._diagnostic_seen
+            or (is_monitor and session_id in self._monitor_sessions)
+            or (is_monitor and session_id in self._diagnostic_monitor_sessions)
+        ):
+            return False
+        # ACTIVE dispatch, not a task per due row waiting on the semaphore.
+        # Probes share this set, so two slots include every kind of engage.
+        # Deferred durable rows stay due and are reconsidered next SLICE_S.
+        if len(self._in_flight) >= _MAX_CONCURRENT_ENGAGES:
             return False
 
         def release() -> None:
@@ -2531,6 +2627,12 @@ class _Sweeper:
             self._observe(task)
 
         self._in_flight[key] = asyncio.create_task(_run())
+        if self._diagnostic:
+            self._diagnostic_seen.add(key)
+            if is_monitor:
+                # The probe is session-scoped even when its selected occurrence
+                # changes while the diagnostic is draining.
+                self._diagnostic_monitor_sessions.add(session_id)
         if is_monitor:
             self._monitor_sessions.add(session_id)
         self._in_flight[key].add_done_callback(finished)
@@ -2544,7 +2646,7 @@ class _Sweeper:
         return len(self._in_flight)
 
     async def drain(self) -> int:
-        """Await every in-flight engagement. For ``--once`` and for shutdown."""
+        """Await currently active engagements; the diagnostic owner re-sweeps."""
         while self._in_flight:
             if self._failure is not None:
                 await self.shutdown()
@@ -2583,11 +2685,13 @@ class _Sweeper:
         triggers: Mapping[str, dict[str, Any]] | None = None,
         monitors: Mapping[str, dict[str, Any]] | None = None,
     ) -> int:
-        """Start an engagement for every due session. Returns how many started."""
+        """Fill free ACTIVE slots from fair-sorted due rows; return tasks created."""
         self.raise_if_failed()
         launched = 0
+        self._last_sweep_deferred = False
         origins: dict[str, str] = {}
-        for session_id, cwd, due_ms in _due_sessions(
+        excluded = set(self._in_flight) | self._diagnostic_seen
+        rows = _due_sessions(
             index,
             moment,
             config_dir=config_dir,
@@ -2596,7 +2700,14 @@ class _Sweeper:
             triggers=triggers,
             monitors=monitors,
             origins=origins,
-        ):
+            _exclude=excluded,
+            _exclude_monitor_sessions=self._diagnostic_monitor_sessions,
+            _dispatch_sequence=self._dispatch_sequence,
+        )
+        for session_id, cwd, due_ms in rows:
+            if len(self._in_flight) >= _MAX_CONCURRENT_ENGAGES:
+                self._last_sweep_deferred = True
+                break
             origin = origins.get(session_id)
             # EVERY monitors-pass row is probed first, parked or not (wake boot
             # economy, 2026-11-24). Parking was a proxy for "no runtime"; the
@@ -2620,7 +2731,57 @@ class _Sweeper:
             )
             if engaged:
                 launched += 1
+        # Only actual wake/spool/trigger/monitor dispatches advance the fair-lane
+        # sequence.  Direct goal/rescue engagements do not perturb wake fairness.
+        self._dispatch_sequence += launched
         return launched
+
+
+_SupervisorState = tuple[
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, Any]],
+]
+
+
+async def _drain_diagnostic_batches(
+    config_dir: Path,
+    sweeper: _Sweeper,
+    *,
+    now_ms: int | None = None,
+    initial_state: _SupervisorState | None = None,
+) -> int:
+    """Drain deferred batches for ``fire_due_wakes`` and ``serve(once=True)``.
+
+    Every batch has at most ``_MAX_CONCURRENT_ENGAGES`` ACTIVE tasks.  Settled
+    keys are excluded on the next read, which both prevents duplicate stale
+    occurrences and lets live/failed rows terminate instead of spinning forever.
+    Durable rows that did not fit remain eligible for the following batch.
+    """
+    state = initial_state
+    while True:
+        if state is None:
+            state = await asyncio.to_thread(_load_and_reconcile_state, config_dir)
+        index, deliveries, spooled, pending_triggers, monitors = state
+        moment = now_ms if now_ms is not None else int(time.time() * 1000)
+        sweeper.sweep(
+            config_dir,
+            index,
+            moment,
+            deliveries=deliveries,
+            spooled=spooled,
+            triggers=pending_triggers,
+            monitors=monitors,
+        )
+        await sweeper.drain()
+        if not sweeper._last_sweep_deferred:
+            # No row was left behind by ACTIVE dispatch.  In particular, do not
+            # re-read monitors/counters merely to confirm a completed batch;
+            # that extra read can itself advance a synthetic or live clock.
+            return sweeper.started
+        state = None
 
 
 class _MemoryMaintenanceSeat:
@@ -2813,28 +2974,26 @@ class _TriggerSweep:
 async def fire_due_wakes(config_dir: Path, *, now_ms: int | None = None) -> int:
     """Start a runtime for every cold session whose wake is due. Returns count.
 
-    One pass, awaited to completion — this is the ``--once`` / diagnostic
-    form and the seam the unit tests drive. An explicit ``now_ms`` is frozen
+    Deferred batches are dispatched and awaited to completion — this is the
+    ``--once`` / diagnostic form and the seam the unit tests drive. Settled
+    occurrence keys are not repeated when a stale index read still names them.
+    An explicit ``now_ms`` is frozen
     for due selection and engagement decisions. The serve loop does NOT use it;
     it drives a :class:`_Sweeper` directly so a slow engagement cannot hold
     the loop (see that class for why).
     """
-    moment = now_ms if now_ms is not None else int(time.time() * 1000)
     index, deliveries, spooled, pending_triggers, monitors = await asyncio.to_thread(
         _load_and_reconcile_state, config_dir
     )
     sweeper = _Sweeper(now_ms=now_ms)
+    sweeper._enable_diagnostic()
     try:
-        sweeper.sweep(
+        return await _drain_diagnostic_batches(
             config_dir,
-            index,
-            moment,
-            deliveries=deliveries,
-            spooled=spooled,
-            triggers=pending_triggers,
-            monitors=monitors,
+            sweeper,
+            now_ms=now_ms,
+            initial_state=(index, deliveries, spooled, pending_triggers, monitors),
         )
-        return await sweeper.drain()
     finally:
         # This function owns its own sweeper, so nothing downstream re-raises a
         # failure latched by this shutdown. Cancellation still outranks it (the
@@ -3255,6 +3414,8 @@ async def serve(config_dir: Path, *, once: bool = False, move: "_BuildMove | Non
     if running is not None and threading.current_thread() is threading.main_thread():
         stop_signals = _install_stop_handlers(loop, _on_stop)
     sweeper = _Sweeper()
+    if once:
+        sweeper._enable_diagnostic()
     triggers_seat = _TriggerSweep(config_dir)
     next_goal_scan = 0.0
     # Backfill the flat derived goal index once at startup when ``.indexed-v1``
@@ -3395,6 +3556,14 @@ async def serve(config_dir: Path, *, once: bool = False, move: "_BuildMove | Non
                 logger.info("a wake was armed during the retirement grace; staying up")
                 continue
 
+            if once:
+                await _drain_diagnostic_batches(
+                    config_dir,
+                    sweeper,
+                    initial_state=(index, deliveries, spooled, pending_triggers, monitors),
+                )
+                sweeper.raise_if_failed()
+                return 0
             sweeper.sweep(
                 config_dir,
                 index,
@@ -3404,10 +3573,6 @@ async def serve(config_dir: Path, *, once: bool = False, move: "_BuildMove | Non
                 triggers=pending_triggers,
                 monitors=monitors,
             )
-            if once:
-                await sweeper.drain()
-                sweeper.raise_if_failed()
-                return 0
 
             # Recomputed from the index AFTER the sweep started, so a schedule
             # an already-finished runtime advanced is reflected rather than

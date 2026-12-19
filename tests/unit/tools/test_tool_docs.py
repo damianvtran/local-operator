@@ -525,7 +525,11 @@ MEASURED_TOKENS: dict[str, int] = {
     # Measured by this test's own print; no other ledger entry changes.
     # 2002 -> 1951: tighten directory/DM/post so the optional Vault reference
     # hint also fits the cap. Re-measured with this test's renderer, gate closed.
-    "bridge": 1951,
+    # 1951 -> 1972 (+21, Bridge mention discoverability): add inline citation
+    # hint to both wire descriptions and a CITE bullet in tool://bridge notes,
+    # offset under the 8 KiB soft cap (all three arms <= 8,089 chars) by
+    # tightening take_up/shared_conversations blurbs and wire description.
+    "bridge": 1972,
     # Re-measured with this test's canonical isolated renderer: the read-only
     # inspect_ownership operation adds 19 opt-in tokens, not wire prompt cost.
     # 1327 -> 1424 (2026-10-16): the browser `type` secret_ref convention adds
@@ -647,7 +651,15 @@ MEASURED_TOKENS: dict[str, int] = {
     # public `i` label and privacy guidance in the tool://computer description).
     # RE-MEASURED 2026-12-17 via this ledger: 1484 -> 1580 (+96 deferred tokens
     # for background leases, cursor scope and worker/browser guidance).
-    "computer": 1580,
+    # RE-MEASURED 2026-12-18 via this ledger (computer screen recording):
+    # 1580 -> 1911 (+331 deferred tokens for record_start, record_stop,
+    # record_status and their 9 parameters in tool://computer; deferred so
+    # start-of-session wire context budget is unchanged).
+    # RE-MEASURED 2026-12-18 via this ledger (Stage C hardware/HFR params):
+    # 1911 -> 1946 (+35 net deferred tokens in tool://computer after tightening
+    # verbose parameter prose to keep combined #5494 + #5447 docs under the
+    # 8 KiB soft cap; 0 upfront prompt tokens; no other tool moved).
+    "computer": 1946,
     "console": 1228,
     # The ordered-hunks and anchor-line descriptions were shortened without
     # changing their contract; this is the measured tool://edit cost (347 -> 326).
@@ -776,7 +788,15 @@ MEASURED_TOKENS: dict[str, int] = {
     # (1-90) and ``repo_path`` params, and ``excessive_human_approval_asks`` in
     # the canonical member schema (802 -> 910; deferred tool, 0 upfront prompt
     # tokens, well under the 8 KiB soft cap; no other entry moved).
-    "guard": 910,
+    # Guard friction insights (friction_v1, PR #5463): adds ``unnecessary_blocking``
+    # report kind, closed ``friction_kind`` enum param, and friction advisory/event
+    # codes to the deferred ``tool://guard`` doc (910 -> 1015; 0 upfront prompt
+    # tokens, well under the 8 KiB soft cap; no other entry moved).
+    # Agent mistaken-block reporting adds ``report_false_positive``, its
+    # ``block`` selector and guidance against duplicate manual drafts. The
+    # isolated default renderer measured 4,745 chars, 1015 -> 1075 tokens;
+    # no other entry moved.
+    "guard": 1075,
     # NEW (LOH-14 agent slice): the ``harness_import`` doc advertises the six
     # actions plus the preview-first/confirm/selection contract. Measured with
     # this test's canonical isolated renderer; no existing entry moved. Round-1
@@ -878,7 +898,11 @@ MEASURED_TOKENS: dict[str, int] = {
     # ``limit`` parameters so agents (including Aida on first-run) can search the
     # curated catalog without mutating installs; deferred off-wire so start-context
     # budget is unchanged. Measured through this test's own printed table.
-    "plugins": 365,
+    # RE-MEASURED (feat/google-calendar-readonly): 365 -> 369 (+4) is the ONLY
+    # entry that moved — adds ``calendar_readonly`` to ``PluginsParams.optional_bundles``
+    # Literal for least-privilege Google Calendar opt-in; deferred off-wire so
+    # start-context budget is unchanged. Measured through this test's own printed table.
+    "plugins": 369,
     # RE-MEASURED 2026-10-20 (evidence-attachment discoverability): ``project``
     # 1098 -> 1143 is the ONLY entry that moved — the ``attach`` description now
     # names its occasion (frame/chart/log) and the copy-and-limit contract;
@@ -1520,6 +1544,8 @@ def test_the_bridge_doc_distinguishes_file_serving_from_read_admission(
         "existing `body_state`",
         "No URL, human credentials or human-only access-path bypass",
         "not sender, incident or extension exemptions",
+        "CITE: link alerts, threads, messages, channels & DMs",
+        "bridge://bcv_…[/bcmsg_root[/bcmsg_reply]]",
     ):
         assert fact in doc
         assert fact not in tool.description, "guidance must not enlarge the every-turn wire"

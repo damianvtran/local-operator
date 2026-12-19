@@ -10,6 +10,7 @@ THE SAME BYTES it reads sessions from.
 
 from __future__ import annotations
 
+import io
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -19,6 +20,8 @@ from itertools import count
 from typing import Any
 
 import pytest
+from starlette.datastructures import FormData, Headers, UploadFile
+from starlette.requests import Request
 from starlette.testclient import TestClient
 
 from local_operator.clients._http import APIError
@@ -596,8 +599,9 @@ def _injected_multipart(media_type: str) -> bytes:
     """A multipart body whose audio part declares ``media_type`` verbatim.
 
     httpx refuses to build a header with a bare LF in it, so the body is written
-    by hand: python-multipart accepts the LF inside a part-header VALUE, which is
-    how a caller controls ``UploadFile.content_type``.
+    by hand: python-multipart < 0.0.37 accepted bare LF inside a part-header
+    VALUE (exposing it via ``UploadFile.content_type``), whereas >= 0.0.37
+    rejects bare LF during multipart parsing.
     """
     boundary = "probe-not-closed"
     return (
@@ -611,7 +615,7 @@ def _injected_multipart(media_type: str) -> bytes:
 
 
 def test_a_forged_media_type_cannot_split_the_refusal_line(
-    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """The part's Content-Type is caller text and used to reach the log raw.
 
@@ -619,26 +623,93 @@ def test_a_forged_media_type_cannot_split_the_refusal_line(
     rendered as TWO lines in ``mobile.log`` — the second reading as a successful
     call to any ``grep``, which is the triage this line exists to support. Only
     an allowlisted media type is echoed now; anything else is ``other``.
+
+    ``python-multipart >= 0.0.37`` rejects bare LF inside part headers at parse
+    time (logging ``code=stt_invalid_multipart`` and ``media=-``) before the
+    route reaches its media-type allowlist. To keep full coverage across both
+    ``< 0.0.37`` and ``>= 0.0.37``, this test verifies:
+      1. The wire-level bare-LF multipart body (parser rejection or allowlist).
+      2. A wire-level non-allowlisted ``Content-Type`` without bare LF.
+      3. Direct route-level allowlist sanitization when
+         ``UploadFile.content_type`` contains a bare LF, independent of parser
+         version.
     """
     client = _logged_in()
+
+    def _assert_no_log_injection(line: str) -> None:
+        # Neither the forged record's break nor the tokens that made it read as
+        # a successful call.
+        assert "\n" not in line
+        assert "\r" not in line
+        assert "status=200" not in line
+        assert "code=ok" not in line
+
+    # 1. Wire-level bare-LF multipart body: rejected at parse time on
+    # python-multipart >= 0.0.37 (stt_invalid_multipart, media=-) or at the
+    # route media-type allowlist on < 0.0.37 (stt_unsupported_media, media=other).
     with caplog.at_level("WARNING", logger="local_operator.mobile.daemon"):
-        response = client.post(
+        bare_lf_response = client.post(
             "/api/transcribe",
             content=_injected_multipart("audio/x\nFAKE status=200 code=ok"),
             headers={"content-type": "multipart/form-data; boundary=probe-not-closed"},
         )
 
-    assert response.status_code == 422
-    lines = _refusal_lines(caplog)
-    assert len(lines) == 1
-    line = lines[0]
-    assert "media=other" in line
-    # Neither the forged record's break nor the tokens that made it read as a
-    # successful call.
-    assert "\n" not in line
-    assert "\r" not in line
-    assert "status=200" not in line
-    assert "code=ok" not in line
+    assert bare_lf_response.status_code == 422
+    bare_lf_lines = _refusal_lines(caplog)
+    assert len(bare_lf_lines) == 1
+    bare_lf_line = bare_lf_lines[0]
+    if "code=stt_invalid_multipart" in bare_lf_line:
+        assert "media=-" in bare_lf_line
+    else:
+        assert "code=stt_unsupported_media" in bare_lf_line
+        assert "media=other" in bare_lf_line
+    _assert_no_log_injection(bare_lf_line)
+
+    # 2. Wire-level non-allowlisted Content-Type without bare LF (no semicolon,
+    # so the forged tokens survive parameter stripping into the allowlist check
+    # on every python-multipart version).
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="local_operator.mobile.daemon"):
+        wire_forged_response = client.post(
+            "/api/transcribe",
+            content=_injected_multipart("audio/x FAKE status=200 code=ok"),
+            headers={"content-type": "multipart/form-data; boundary=probe-not-closed"},
+        )
+
+    assert wire_forged_response.status_code == 422
+    wire_forged_lines = _refusal_lines(caplog)
+    assert len(wire_forged_lines) == 1
+    wire_forged_line = wire_forged_lines[0]
+    assert "code=stt_unsupported_media" in wire_forged_line
+    assert "media=other" in wire_forged_line
+    _assert_no_log_injection(wire_forged_line)
+
+    # 3. Route-level allowlist sanitization with a bare LF in
+    # UploadFile.content_type, guaranteed to execute daemon.py's media-type
+    # allowlist even when python-multipart >= 0.0.37 rejects bare LF at parse
+    # time.
+    async def _forged_form(self: Request, **kwargs: Any) -> FormData:
+        del self, kwargs
+        upload = UploadFile(
+            file=io.BytesIO(b"not-really-audio"),
+            filename="a.wav",
+            headers=Headers({"content-type": "audio/x\nFAKE status=200 code=ok"}),
+        )
+        return FormData([("audio", upload)])
+
+    caplog.clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(Request, "form", _forged_form)
+        with caplog.at_level("WARNING", logger="local_operator.mobile.daemon"):
+            route_forged_response = client.post("/api/transcribe")
+
+    assert route_forged_response.status_code == 422
+    route_forged_lines = _refusal_lines(caplog)
+    assert len(route_forged_lines) == 1
+    route_forged_line = route_forged_lines[0]
+    assert "code=stt_unsupported_media" in route_forged_line
+    assert "media=other" in route_forged_line
+    _assert_no_log_injection(route_forged_line)
 
 
 def test_control_characters_in_a_transport_detail_cannot_split_the_line(
@@ -728,3 +799,146 @@ def test_a_shape_refusal_sets_the_request_logs_reason(tmp_path: Any) -> None:
     assert transcribes, entries
     assert transcribes[-1]["status"] == 422
     assert transcribes[-1]["reason"] == "stt_audio_missing"
+
+
+def test_mobile_route_fallback_leg_api_errors_use_fallback_provider_not_voiceprint(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """MAJOR-3: fallback APIErrors classify against the fallback provider (voiceprint=False)."""
+    from local_operator.stt.voice_lock import (
+        CODE_PERSONAL_AUTH_REQUIRED,
+        CODE_VOICE_PROFILE_NOT_FOUND,
+        VoiceLockRejection,
+    )
+
+    async def avail_el(**kwargs: Any) -> dict[str, Any]:
+        return {"available": True, "path": "provider_stt_elevenlabs", "reason": ""}
+
+    monkeypatch.setattr(mobile_stt, "stt_availability", avail_el)
+    client = _logged_in()
+
+    cases = [
+        (
+            APIError(
+                "quota exceeded",
+                status_code=400,
+                body=(
+                    '{"detail":{"status":"quota_exceeded",'
+                    '"message":"You have exceeded your quota"}}'
+                ),
+            ),
+            402,
+            "stt_quota",
+        ),
+        (
+            APIError(
+                "not found",
+                status_code=404,
+                body='{"detail":{"status":"not_found","message":"Endpoint not found"}}',
+            ),
+            502,
+            "stt_upstream",
+        ),
+        (
+            APIError(
+                "invalid key",
+                status_code=401,
+                body='{"detail":{"status":"invalid_api_key","message":"Invalid API key"}}',
+            ),
+            502,
+            "stt_upstream",
+        ),
+    ]
+
+    for fallback_exc, expected_status, expected_code in cases:
+
+        async def fake_dispatch(path: str, audio: bytes, mime: str, **kwargs: Any) -> SttOutcome:
+            vl = kwargs.get("voice_lock")
+            if vl is not None and vl.mode == "voiceprint":
+                raise VoiceLockRejection(
+                    CODE_PERSONAL_AUTH_REQUIRED,
+                    status_code=403,
+                    detail="personal OAuth required",
+                )
+            assert path == "provider_stt_elevenlabs"
+            assert vl is not None and vl.mode == "off"
+            raise fallback_exc
+
+        monkeypatch.setattr(mobile_stt, "transcribe_with_backend", fake_dispatch)
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="local_operator.mobile.daemon"):
+            resp = client.post(
+                "/api/transcribe",
+                data={"speaker_isolation": "voiceprint"},
+                **_audio(),
+            )
+        assert resp.status_code == expected_status, resp.text
+        body = resp.json()
+        assert body["code"] == expected_code
+        assert body["code"] not in (CODE_PERSONAL_AUTH_REQUIRED, CODE_VOICE_PROFILE_NOT_FOUND)
+        assert "ElevenLabs" in body["error"]
+        assert "Radient" not in body["error"]
+        lines = _refusal_lines(caplog)
+        assert len(lines) == 1
+        assert "provider=ElevenLabs" in lines[0]
+
+
+def test_mobile_route_serializes_degraded_reason_and_honors_closed_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``/api/transcribe`` echoes ``speaker_isolation.degraded_reason`` and passes fail_mode."""
+    from local_operator.stt import SpeakerIsolationResult
+    from local_operator.stt.voice_lock import (
+        CODE_ISOLATION_UNAVAILABLE,
+        VoiceLockRejection,
+    )
+
+    calls = _stub_dispatch(
+        monkeypatch,
+        outcome=SttOutcome(
+            text="Fallback phone transcript.",
+            provider="elevenlabs",
+            path="provider_stt_elevenlabs",
+            speaker_isolation=SpeakerIsolationResult(
+                applied=False,
+                mode="voiceprint",
+                outcome="degraded_passthrough",
+                degraded=True,
+                profile_id="default",
+                sensitivity="standard",
+                degraded_reason="verifier_unavailable",
+            ),
+        ),
+    )
+    client = _logged_in()
+    resp = client.post(
+        "/api/transcribe",
+        data={"speaker_isolation": "voiceprint"},
+        **_audio(),
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["text"] == "Fallback phone transcript."
+    assert body["speaker_isolation"]["degraded"] is True
+    assert body["speaker_isolation"]["outcome"] == "degraded_passthrough"
+    assert body["speaker_isolation"]["degraded_reason"] == "verifier_unavailable"
+    assert calls[0]["attended_composer"] is True
+    assert calls[0]["voice_lock"].mode == "voiceprint"
+    assert calls[0]["voice_lock"].fail_mode == "degraded_passthrough"
+
+    # Strict opt-in isolation_fail_mode="closed" passes fail_mode="closed" and surfaces 503.
+    closed_calls = _stub_dispatch(
+        monkeypatch,
+        error=VoiceLockRejection(
+            CODE_ISOLATION_UNAVAILABLE, status_code=503, detail="Verifier down."
+        ),
+    )
+    resp_closed = client.post(
+        "/api/transcribe",
+        data={"speaker_isolation": "voiceprint", "isolation_fail_mode": "closed"},
+        **_audio(),
+    )
+    assert resp_closed.status_code == 503
+    assert resp_closed.json()["code"] == CODE_ISOLATION_UNAVAILABLE
+    assert closed_calls[0]["voice_lock"].fail_mode == "closed"

@@ -1120,19 +1120,21 @@ def _ask_about(repo: Path, wt: Path, how: str) -> None:
         assert how == "timed_out", how
 
 
-async def _delete(repo: Path, wt: Path) -> tuple[Any, list[str]]:
+async def _delete(
+    repo: Path, wt: Path, *, answer: str | None = "BLOCK: must not be asked"
+) -> tuple[Any, list[str]]:
     calls: list[str] = []
 
     async def judge(system: str, prompt: str) -> str:
         calls.append(prompt)
-        return "BLOCK: must not be asked"
+        return answer or "BLOCK: must not be asked"
 
     out = await check_tool_call(
         "bash",
         {"command": f"rm -rf -- {os.path.realpath(wt)}"},
         _ctx(repo),
         settings=GuardSettings(),
-        judge=judge,
+        judge=None if answer is None else judge,
     )
     return out, calls
 
@@ -1157,9 +1159,10 @@ async def test_a_lapsed_ask_still_refuses_the_shed_remnant(
     repo: Path, asks_env: None, how: str
 ) -> None:
     """A timed-out, withdrawn, declined or unverified-yes ask about a remnant
-    that skipped ignored bytes refuses it (no judge). Control: the lossless
-    remnant beside it is lifted by every lapse EXCEPT the operator's own
-    decline (``REMNANT_REASON``'s exemption), so the shed reason really is
+    that skipped ignored bytes escalates out of LOW and routes to the reviewer
+    with NOT-consent facts (failing closed with no reviewer). Control: the
+    lossless remnant beside it stays LOW for every lapse EXCEPT the operator's
+    own decline (``REMNANT_REASON``'s exemption), so the shed reason really is
     outside that exemption."""
     shed = _remnant(repo, f"asked-shed-{how}")
     _add_build_output(shed)
@@ -1167,7 +1170,9 @@ async def test_a_lapsed_ask_still_refuses_the_shed_remnant(
     _ask_about(repo, shed, how)
     out, calls = await _delete(repo, shed)
     assert out is not None and out.blocked, (how, out)
-    assert calls == []
+    assert len(calls) == 1 and "NOT consent" in calls[0], (how, calls)
+    no_judge, _ = await _delete(repo, shed, answer=None)
+    assert no_judge is not None and no_judge.blocked, (how, no_judge)
     assert (shed / "kept.txt").is_file()
 
     lossless = _remnant(repo, f"asked-lossless-{how}")
@@ -1175,6 +1180,10 @@ async def test_a_lapsed_ask_still_refuses_the_shed_remnant(
     _ask_about(repo, lossless, how)
     out, calls = await _delete(repo, lossless)
     assert (out is not None and out.blocked) is (how == "declined"), (how, out)
+    if how == "declined":
+        assert len(calls) == 1 and "NOT consent" in calls[0], (how, calls)
+    else:
+        assert calls == [], (how, calls)
 
 
 @pytest.mark.asyncio
@@ -1186,7 +1195,10 @@ async def test_a_lapsed_ask_is_not_overridden_by_an_exact_next_declaration(
     assert _rank(repo, wt).reason == REMNANT_SHED_REASON
     _ask_about(repo, wt, how)
     out, calls = await _delete(repo, wt)
-    assert out is not None and out.blocked and calls == []
+    assert out is not None and out.blocked
+    assert len(calls) == 1 and "NOT consent" in calls[0], (how, calls)
+    no_judge, _ = await _delete(repo, wt, answer=None)
+    assert no_judge is not None and no_judge.blocked, (how, no_judge)
     assert (wt / NEXT_ENV_NAME).read_bytes() == NEXT_ENV
 
 

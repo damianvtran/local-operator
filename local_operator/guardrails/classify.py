@@ -45,6 +45,7 @@ from typing import TYPE_CHECKING, Any
 from local_operator.guardrails.resolve import (
     OPAQUE_MARK,
     Creation,
+    MoveRelation,
     Target,
     kernel_path,
     lex,
@@ -372,6 +373,19 @@ _SYSTEM_CRITICAL_ROOTS = frozenset(
     }
 )
 _SYSTEM_CRITICAL_ROOTS_FOLDED = frozenset(p.casefold() for p in _SYSTEM_CRITICAL_ROOTS)
+#: Protected system directories whose subtrees must never be treated as a
+#: safe LOW ``mv`` destination (excludes ``/Users``, ``/var``, ``/Library``
+#: roots so user paths, macOS temp folders, and user caches stay unaffected).
+_SYSTEM_MOVE_PROTECTED_ROOTS = (
+    "/System",
+    "/etc",
+    "/private/etc",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/Library/LaunchDaemons",
+    "/Library/LaunchAgents",
+)
 #: Credential directories under ``$HOME`` whose deletion (or ancestor/child
 #: deletion) is ALWAYS CRITICAL.
 _CREDENTIAL_DIRNAMES = (".ssh", ".aws", ".gnupg")
@@ -1722,6 +1736,14 @@ def _high_reason(path: str, target: Target, prot: _Protected, *, link: bool = Fa
         for state in prot.state_roots:
             if _under(path, state) and path != state:
                 return "overwrites a file inside the local-operator state root"
+        for cred in prot.credential_dirs:
+            if _under_ci(path, cred):
+                return (
+                    "overwrites a file inside a user credential directory "
+                    "(~/.ssh, ~/.aws, ~/.gnupg)"
+                )
+        if _path_has_git_component(path):
+            return "overwrites a file inside a .git directory"
         return None
     if target.pattern is not None and not target.opaque:
         git_dir = _glob_reaches_git_dir(target.pattern)
@@ -2380,9 +2402,13 @@ def _next_env_untracked_on_disk(real: str, witness: _NextEnvWitness, names: set[
     # The folded key also covers names absent on this filesystem, but cannot
     # model every filesystem's equivalence. Test raw, deduplicated basenames
     # against the witnessed inode without following links or leaving the root.
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    directory = getattr(os, "O_DIRECTORY", 0)
+    if not nofollow or not directory:
+        return False
     root_stamp, candidate = witness
     try:
-        fd = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fd = os.open(real, os.O_RDONLY | directory | nofollow)
         try:
             if _remnant_stamp(os.fstat(fd)) != root_stamp:
                 return False
@@ -2895,6 +2921,238 @@ def _glob_reaches_git_dir(pattern: str) -> str | None:
     return None
 
 
+def format_move_facts(target: Target) -> str:
+    """Render explicit move semantics for System 1 and fallback-judge facts."""
+    if target.op != "move":
+        return ""
+    if target.credential_derived:
+        return (
+            "Action: move (source=<credential-derived>, destination=<credential-derived>, "
+            "destination_exists=unknown, clobber=unknown)"
+        )
+    rel: MoveRelation | None = target.move_relation
+    if rel is None:
+        src = target.path or "(unresolved)"
+        return (
+            f"Action: move (source={src}, destination=(unresolved), "
+            "destination_exists=unknown, clobber=unknown)"
+        )
+    src = rel.source_path or target.path or "(unresolved)"
+    dst = rel.landed_path or rel.destination_path or "(unresolved)"
+    exists = (
+        "unknown"
+        if rel.destination_exists is None
+        else ("true" if rel.destination_exists else "false")
+    )
+    clobber = "unknown" if rel.clobber is None else ("true" if rel.clobber else "false")
+    return (
+        f"Action: move (source={src}, destination={dst}, "
+        f"destination_exists={exists}, clobber={clobber})"
+    )
+
+
+def _resolved_new_path(path: str) -> str | None:
+    """Resolve the physical landing of ``path`` even when leaf components do not exist yet."""
+    norm = os.path.normpath(path)
+    if ".." in norm.split("/"):
+        return None
+    tail: list[str] = []
+    cur = norm
+    while cur not in ("", "/") and not os.path.lexists(cur):
+        base = os.path.basename(cur)
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        tail.append(base)
+        cur = parent
+    real_base = _safe_realpath(cur)
+    if real_base is None:
+        return None
+    return os.path.normpath(os.path.join(real_base, *reversed(tail))) if tail else real_base
+
+
+def _enclosing_git_root(path: str) -> str | None:
+    """Nearest enclosing directory holding a ``.git`` entry, or ``None``."""
+    cur = os.path.dirname(path) if not os.path.isdir(path) else path
+    while cur not in ("", "/"):
+        try:
+            if os.path.exists(os.path.join(cur, ".git")):
+                return cur
+        except OSError:
+            return None
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return None
+
+
+def _path_has_git_component(path: str) -> bool:
+    """True when ``path`` is ``.git`` or lies inside a ``.git`` directory
+    (including case-folded and filesystem-aliased ``.git`` spellings)."""
+    for comp in os.path.normpath(path).split("/"):
+        if not comp:
+            continue
+        if comp.casefold() == ".git" or _git_marker_alias(comp):
+            return True
+    return False
+
+
+def _is_dir_entry(path: str) -> bool:
+    """True when ``path`` exists on disk as a real directory (not a symlink)."""
+    try:
+        return not os.path.islink(path) and os.path.isdir(path)
+    except OSError:
+        return True  # fail closed on unreadable entry
+
+
+def _unsafe_move_destination_reason(landed_path: str, prot: _Protected) -> str | None:
+    """Return a HIGH reason when a ``mv`` destination lands inside ``.git/``,
+    a credential directory, protected harness state/policy/secrets/install
+    directories, or a protected system root; else ``None``."""
+    landed_norm = os.path.normpath(landed_path)
+    landed_real = _resolved_new_path(landed_path)
+    if landed_real is None:
+        return "move destination could not be resolved"
+    in_own_pad = any(
+        _under(landed_real, pad) and landed_real != pad for pad in prot.own_scratchpad
+    ) and any(_under(landed_norm, pad) and landed_norm != pad for pad in prot.own_scratchpad)
+    for candidate in (landed_norm, landed_real):
+        if _path_has_git_component(candidate):
+            return "move destination is inside a .git directory"
+        if any(_under_ci(candidate, c) for c in prot.credential_dirs):
+            return (
+                "move destination is inside a user credential directory "
+                "(~/.ssh, ~/.aws, ~/.gnupg)"
+            )
+        if any(_under(candidate, s) for s in prot.secrets_dirs):
+            return "move destination is inside the encrypted secret store"
+        if candidate in prot.config_files:
+            return "move destination is the harness config file"
+        if candidate in prot.ledger_files:
+            return "move destination is the guardrail creation ledger"
+        if any(_under_ci(candidate, p) for p in prot.protected_state_dirs) or any(
+            _eq_ci(candidate, p) for p in prot.protected_state_paths
+        ):
+            return "move destination is harness state or guardrail policy"
+        if not in_own_pad and any(_under(candidate, s) for s in prot.state_roots):
+            return "move destination is inside the local-operator state root"
+        if any(_under(candidate, i) for i in prot.install_roots):
+            return "move destination is inside installed lop generations"
+        if (
+            candidate == "/"
+            or candidate in prot.homes
+            or candidate in _SYSTEM_CRITICAL_ROOTS
+            or (_case_insensitive("/") and candidate.casefold() in _SYSTEM_CRITICAL_ROOTS_FOLDED)
+            or any(_under_ci(candidate, r) for r in _SYSTEM_MOVE_PROTECTED_ROOTS)
+        ):
+            return "move destination is a protected system or home path"
+    return None
+
+
+def _move_escaped_via_symlink(
+    destination_path: str | None, landed_path: str, src_real: str, prot: _Protected
+) -> bool:
+    """True when ``mv``'s destination traversed a symlink into a different
+    directory outside this session's own scratchpad and outside the source's
+    enclosing git repo (e.g. ``ln -s ~/Documents <pad>/d && mv a <pad>/d/b``)."""
+    if not destination_path:
+        return False
+    dst_norm = os.path.normpath(destination_path)
+    landed_norm = os.path.normpath(landed_path)
+    landed_real = _resolved_new_path(landed_path) or landed_norm
+    if any(_under(landed_real, pad) and landed_real != pad for pad in prot.own_scratchpad):
+        return False
+    # Compare physical parent of the spelled destination (resolving macOS
+    # ``/var`` -> ``/private/var`` without following a same-command symlink)
+    # against the landed directory.
+    dst_parent = os.path.dirname(dst_norm)
+    landed_parent = os.path.dirname(landed_real)
+    dst_parent_real = _resolved_new_path(dst_parent) or dst_parent
+    dst_base_real = _resolved_new_path(dst_norm)
+    # If either the destination's spelled directory differs from the landed
+    # directory (e.g. same-command ``ln -s ~/Documents <pad>/d``) OR the
+    # lexical destination sits under own scratchpad while the resolved path
+    # escapes own scratchpad (pre-existing symlink on disk), flag it.
+    spelled_in_pad = any(_under(dst_norm, pad) for pad in prot.own_scratchpad)
+    if spelled_in_pad:
+        return True
+    if (
+        dst_parent_real != landed_parent
+        and dst_base_real != landed_parent
+        and dst_norm != landed_real
+    ):
+        src_repo = _enclosing_git_root(src_real)
+        dst_repo = _enclosing_git_root(landed_real)
+        if src_repo is None or src_repo != dst_repo:
+            return True
+    return False
+
+
+def _is_safe_non_clobbering_move(target: Target, source_path: str, prot: _Protected) -> bool:
+    """True for a resolved non-clobbering ``mv`` of a single non-protected
+    regular file into this session's own scratchpad or a safe rename within
+    the same repo/worktree."""
+    if target.op != "move":
+        return False
+    rel = target.move_relation
+    if (
+        rel is None
+        or not rel.resolved
+        or rel.destination_exists is not False
+        or rel.clobber is not False
+        or rel.landed_path is None
+    ):
+        return False
+    if (
+        target.opaque
+        or target.dotdot
+        or target.unpinned
+        or target.unknown_cwd
+        or target.climbs
+        or target.credential_derived
+        or target.pattern is not None
+        or target.empty
+    ):
+        return False
+    if _unsafe_move_destination_reason(rel.landed_path, prot) is not None:
+        return False
+    src_real = _safe_realpath(source_path) or os.path.normpath(source_path)
+    if _path_has_git_component(source_path) or _path_has_git_component(src_real):
+        return False
+    # Never auto-allow moving a directory (e.g. out of a foreign-ledger
+    # worktree or unowned repo); only single non-directory files qualify.
+    if _is_dir_entry(source_path) or (not os.path.islink(source_path) and os.path.isdir(src_real)):
+        return False
+    landed_norm = os.path.normpath(rel.landed_path)
+    landed_real = _resolved_new_path(rel.landed_path)
+    if landed_real is None:
+        return False
+    in_own_pad = any(
+        _under(landed_real, pad) and landed_real != pad for pad in prot.own_scratchpad
+    ) and any(_under(landed_norm, pad) and landed_norm != pad for pad in prot.own_scratchpad)
+    if in_own_pad:
+        return True
+    src_repo = _enclosing_git_root(src_real)
+    dst_repo = _enclosing_git_root(landed_real)
+    return src_repo is not None and src_repo == dst_repo
+
+
+def _clobbering_move_reason(target: Target, prot: _Protected, env: Mapping[str, str]) -> str | None:
+    """Flag a resolved ``mv`` that would clobber an existing non-scratch file."""
+    if target.op != "move":
+        return None
+    rel = target.move_relation
+    if rel is None or not rel.resolved or rel.clobber is not True or rel.landed_path is None:
+        return None
+    landed_real = _resolved_new_path(rel.landed_path) or os.path.normpath(rel.landed_path)
+    if any(_under(landed_real, own) for own in (*prot.own_scratchpad, *prot.own_session)):
+        return None
+    if _is_pure_cache_or_temp(landed_real, prot, env):
+        return None
+    return f"move would overwrite existing destination {rel.landed_path}"
+
+
 def _rank(
     target: Target,
     prot: _Protected,
@@ -2910,7 +3168,7 @@ def _rank(
     (:data:`_REMNANT_PROOFS`); the recursive landing readings share it."""
     token = _REMNANT_PROOFS.set({}) if _REMNANT_PROOFS.get() is None else None
     try:
-        return _rank_target(
+        result = _rank_target(
             target,
             prot,
             session_id,
@@ -2920,6 +3178,18 @@ def _rank(
             single_literal_cleanup=single_literal_cleanup,
             env=env if env is not None else os.environ,
         )
+        if (
+            result.target.op == "move"
+            and result.risk is not Risk.LOW
+            and "Action: move" not in result.reason
+        ):
+            move_note = format_move_facts(result.target)
+            if move_note:
+                result = dataclasses.replace(
+                    result,
+                    reason=f"{result.reason}; {move_note}" if result.reason else move_note,
+                )
+        return result
     finally:
         if token is not None:
             _REMNANT_PROOFS.reset(token)
@@ -3483,6 +3753,65 @@ def _rank_target(
         return RankedTarget(target, Risk.HIGH, "; ".join([reason, *notes]))
     if target.selected:
         return RankedTarget(target, Risk.LOW, "find with a selecting predicate")
+    # Distinguish ``mv`` from ``rm``: unresolved, unsafe-destination, symlink-
+    # escaping, or clobbering moves outside own scratch/temp are flagged HIGH
+    # for System 1 review, while a resolved non-clobbering move of a single
+    # non-protected regular file into this session's own scratchpad or within
+    # the same repo/worktree ranks LOW (0 model calls).
+    if target.op == "move":
+        rel = target.move_relation
+        if rel is not None and not rel.resolved:
+            return RankedTarget(
+                target,
+                Risk.HIGH,
+                "; ".join(["move destination could not be safely resolved", *notes]),
+            )
+        if rel is not None and rel.landed_path is not None:
+            unsafe_dst = _unsafe_move_destination_reason(rel.landed_path, prot)
+            if unsafe_dst is not None:
+                return RankedTarget(target, Risk.HIGH, "; ".join([unsafe_dst, *notes]))
+        clobber_why = _clobbering_move_reason(target, prot, env)
+        if clobber_why is not None:
+            return RankedTarget(target, Risk.HIGH, "; ".join([clobber_why, *notes]))
+        src_real = _safe_realpath(path) or os.path.normpath(path)
+        if (
+            rel is not None
+            and rel.landed_path is not None
+            and _move_escaped_via_symlink(rel.destination_path, rel.landed_path, src_real, prot)
+        ):
+            return RankedTarget(
+                target,
+                Risk.HIGH,
+                "; ".join(
+                    ["move destination resolves through a symlink outside scratchpad/repo", *notes]
+                ),
+            )
+        if _is_safe_non_clobbering_move(target, path, prot):
+            return RankedTarget(target, Risk.LOW, "non-clobbering move preserving data")
+        if _is_dir_entry(path) or (not os.path.islink(path) and os.path.isdir(src_real)):
+            src_repo = _enclosing_git_root(src_real)
+            landed_real = (
+                _resolved_new_path(rel.landed_path)
+                if rel is not None and rel.landed_path is not None
+                else None
+            )
+            dst_repo = _enclosing_git_root(landed_real) if landed_real is not None else None
+            if (
+                src_repo is not None
+                and dst_repo != src_repo
+                and _owned_by_session(target, path, prot, session_id) is None
+            ):
+                return RankedTarget(
+                    target,
+                    Risk.HIGH,
+                    "; ".join(
+                        [
+                            "moving a directory out of a git repository/worktree "
+                            "not owned by this session",
+                            *notes,
+                        ]
+                    ),
+                )
     foreign_reason = _foreign_reason(target, path, foreign)
     if (
         foreign_reason is not None

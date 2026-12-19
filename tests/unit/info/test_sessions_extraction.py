@@ -1022,7 +1022,7 @@ def test_sessions_all_without_limit_passes_the_advertised_default(
         name = "old work"
         mtime = 5.0
 
-    def _record(directory: Any, limit: Any = None) -> list[Any]:
+    def _record(directory: Any, limit: Any = None, **_kwargs: Any) -> list[Any]:
         seen.append(limit)
         return [_Row()]
 
@@ -1142,7 +1142,9 @@ def test_the_table_shows_when_and_why_a_stored_session_stopped(
         _Row("dead00000001", "idled out", NOW - 700.0),
         _Row("dead00000002", "killed", NOW - 700.0),
     ]
-    monkeypatch.setattr("local_operator.resume.recent_session_rows", lambda d, limit=None: rows)
+    monkeypatch.setattr(
+        "local_operator.resume.recent_session_rows", lambda d, limit=None, **_kw: rows
+    )
     _seed_exit_record(tmp_path, "dead00000001", at=NOW - 125.0, reason="idle-exit")
 
     code = cli.sessions_command(

@@ -140,6 +140,7 @@ from local_operator.team_bridge.types import (
     ScreeningObservation,
     crossing_enabled_from_status,
     is_account_id,
+    is_conversation_message_id,
     parse_avatar_version,
     parse_outbound_approval_pending,
     reply_window_params,
@@ -2266,7 +2267,7 @@ _ENDPOINT_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 OWNER_AUDIT_FILE_MIME = "application/octet-stream"
 OWNER_AUDIT_ATTACHMENT_MIME_TYPES = (*ATTACHMENT_MIME_TYPES, OWNER_AUDIT_FILE_MIME)
 #: The hub's owner-audit route family (agent-server #221). ONE spelling, used
-#: by the four ``owner_audit_*`` methods and by the gate below and nowhere else.
+#: by the five ``owner_audit_*`` methods and by the gate below and nowhere else.
 _OWNER_AUDIT_HUB_PATH = "/messaging/agents/owned/conversations"
 PATH_METACHAR_SENTENCE = (  # i18n: ignore local guard; a code path, never shown to a person
     "A hub path may not contain a separator or parameter character."
@@ -2316,7 +2317,7 @@ def _owner_audit_scope() -> Any:
 
 
 def _refuse_unscoped_owner_audit(path: str, method: str = "GET") -> None:
-    """Refuse a hub request on the owner-audit family outside its four methods.
+    """Refuse a hub request on the owner-audit family outside its five methods.
 
     Matched after percent-decoding and collapsing slashes and case, so
     ``//messaging/Agents/%6Fwned`` is the same path to this check as it is to
@@ -2617,6 +2618,26 @@ def _require_endpoint_id(endpoint_id: str) -> None:
         raise ValueError("not an endpoint id")
 
 
+_CONVERSATION_ID_RE = re.compile(CONVERSATION_ID_PATTERN)
+
+
+def _require_conversation_id(conversation_id: str) -> None:
+    """Refuse a conversation id that could reshape the upstream path."""
+
+    if (
+        not isinstance(conversation_id, str)
+        or _CONVERSATION_ID_RE.fullmatch(conversation_id) is None
+    ):
+        raise ValueError("invalid conversation_id")
+
+
+def _require_message_id(message_id: str) -> None:
+    """Refuse a message id that could reshape the upstream path."""
+
+    if not is_conversation_message_id(message_id):
+        raise ValueError("invalid message_id")
+
+
 def _attachment_ids(ids: Sequence[str] | None) -> list[str]:
     """The validated id list for a send/schedule, or ``[]`` for "none".
 
@@ -2700,12 +2721,14 @@ def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def _presentation_page(page: dict[str, Any]) -> dict[str, Any]:
     """Remove connector-only metadata before desktop, transcript or model copies.
 
-    A transfer can itself be the root of an otherwise ordinary thread. Apply the
-    same rule to all rows, including shared and owner-audit projections.
+    A transfer can itself be the root of an otherwise ordinary thread, or the
+    target of a single-message lookup. Apply the same rule to all rows,
+    including shared and owner-audit projections.
     """
-    root = page.get("root")
-    if isinstance(root, dict):
-        root.pop("transfer", None)
+    for field in ("root", "message"):
+        row = page.get(field)
+        if isinstance(row, dict):
+            row.pop("transfer", None)
     for field in ("messages", "replies"):
         rows = page.get(field)
         if isinstance(rows, list):
@@ -6236,6 +6259,46 @@ class TeamBridgeClient:
         )
         return _presentation_page(page)
 
+    async def conversation_message(
+        self,
+        conversation_id: str,
+        message_id: str,
+        *,
+        tenant_id: str | None = None,
+        endpoint_id: str | None = None,
+        access: OAuthAccess | None = None,
+        expected_account_id: str | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Fetch one message plus its thread root in O(1).
+
+        Returns ``{"root": <message>, "message": <message>}``: for a root or
+        standalone message both entries carry that root view; for a reply
+        ``root`` is the thread root view (with ``reply_count``/``alert_meta``)
+        and ``message`` is the reply view.
+
+        Same membership gate, body rule, and captured-owner guard
+        (``expected_account_id``) as :meth:`conversation_replies`.
+        """
+
+        _require_conversation_id(conversation_id)
+        _require_message_id(message_id)
+        params: dict[str, Any] = {}
+        if tenant_id:
+            params["tenant_id"] = tenant_id
+        if endpoint_id is not None:
+            _require_endpoint_id(endpoint_id)
+            params["endpoint_id"] = endpoint_id
+        page = await self._send(
+            "GET",
+            f"/messaging/conversations/{conversation_id}/messages/{message_id}",
+            params=params or None,
+            access=access,
+            expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
+        )
+        return _presentation_page(page)
+
     # -- chief-of-staff read grant ---------------------------------------------
     #
     # The OPERATOR-CONSENTED read (agent-server docs/TEAM-BRIDGE-CONVERSATIONS.md
@@ -6360,7 +6423,7 @@ class TeamBridgeClient:
     #
     # The agent OWNER's read-only audit of every conversation its own agent is
     # or was in (agent-server #221, docs/TEAM-BRIDGE-CONVERSATIONS.md §16). These
-    # four reads return FULL bodies, including messages the agent REJECTED or
+    # five reads return FULL bodies, including messages the agent REJECTED or
     # never screened: screening protects the agent's context from injection, it
     # is not a confidentiality boundary against the agent's owner.
     #
@@ -6489,6 +6552,41 @@ class TeamBridgeClient:
                 f"{_OWNER_AUDIT_HUB_PATH}/{conversation_id}/messages/{message_id}/replies",
                 params=params or None,
                 expected_account_id=expected_account_id,
+            )
+        return _presentation_page(page)
+
+    async def owner_audit_message(
+        self,
+        conversation_id: str,
+        message_id: str,
+        *,
+        tenant_id: str | None = None,
+        expected_account_id: str,
+        access: OAuthAccess | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Fetch one audited message plus its thread root in O(1).
+
+        Same window bounds and FULL-body semantics as :meth:`owner_audit_replies`:
+        both the message and its thread root must lie inside the audited agent's
+        window (outside is the hub's uniform 404). HUMAN-ONLY.
+        """
+
+        _require_conversation_id(conversation_id)
+        _require_message_id(message_id)
+        if not isinstance(expected_account_id, str) or not expected_account_id:
+            raise ValueError("expected_account_id is required")
+        params: dict[str, Any] = {}
+        if tenant_id:
+            params["tenant_id"] = tenant_id
+        with _owner_audit_scope():
+            page = await self._send(
+                "GET",
+                f"{_OWNER_AUDIT_HUB_PATH}/{conversation_id}/messages/{message_id}",
+                params=params or None,
+                access=access,
+                expected_account_id=expected_account_id,
+                pre_http_guard=pre_http_guard,
             )
         return _presentation_page(page)
 
@@ -9391,12 +9489,15 @@ class StatusDiscipline:
         # not enable a destructive affordance on a changed server contract.
         for key in (
             "team_bridge_thread_reads",
+            "team_bridge_message_lookup",
             "team_bridge_endpoint_member_removal",
             "team_bridge_leave_withdraws_agent",
         ):
             version = features.get(key)
             if type(version) is int and (
-                version >= 1 if key == "team_bridge_thread_reads" else version == 1
+                version >= 1
+                if key in ("team_bridge_thread_reads", "team_bridge_message_lookup")
+                else version == 1
             ):
                 out[key] = version
         return out

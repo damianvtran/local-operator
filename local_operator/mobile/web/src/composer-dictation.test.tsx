@@ -35,11 +35,37 @@ vi.mock("./api", async (importOriginal) => {
 			model: null as string | null,
 			path: "",
 		})),
+		createTranscriptionSession: vi.fn(async () => ({
+			session_id: "tsess_1111-2222",
+			status: "open",
+		})),
+		appendTranscriptionSessionChunk: vi.fn(async () => ({
+			session_id: "tsess_1111-2222",
+			chunk_index: 0,
+			text: "",
+			skipped_silence: false,
+			silence_skipped_secs: 0,
+			path: "provider_stt_radient",
+		})),
+		completeTranscriptionSession: vi.fn(async () => ({
+			session_id: "tsess_1111-2222",
+			status: "completed",
+			text: "",
+			path: "provider_stt_radient",
+		})),
+		cancelTranscriptionSession: vi.fn(async () => ({
+			session_id: "tsess_1111-2222",
+			status: "cancelled",
+		})),
 	};
 });
 
 const mockedSendCommand = vi.mocked(api.sendCommand);
 const mockedTranscribe = vi.mocked(api.transcribeAudio);
+const mockedCreateSession = vi.mocked(api.createTranscriptionSession);
+const mockedAppendChunk = vi.mocked(api.appendTranscriptionSessionChunk);
+const mockedCompleteSession = vi.mocked(api.completeTranscriptionSession);
+const mockedCancelSession = vi.mocked(api.cancelTranscriptionSession);
 
 let capabilitySlot: Capabilities | null = null;
 vi.mock("./store", async (importOriginal) => {
@@ -846,5 +872,573 @@ describe("a failed take: Retry, Discard, and what cannot be retried", () => {
 		expect(alert.textContent).toContain("Transcription failed");
 		expect(retryControl().className).toContain("min-h-11");
 		expect(discardControl().className).toContain("min-h-11");
+	});
+});
+
+describe("long-form chunked transcription sessions", () => {
+	function sessionCapability(overrides: Partial<NonNullable<Capabilities["stt_sessions"]>> = {}): Capabilities {
+		return {
+			stt: { available: true, path: "provider_stt_radient", reason: "" },
+			stt_sessions: {
+				available: true,
+				max_chunk_bytes: 20 * 1024 * 1024,
+				chunk_rotation_s: 30,
+				...overrides,
+			},
+		};
+	}
+
+	beforeEach(() => {
+		capabilitySlot = sessionCapability();
+		mockedCreateSession.mockReset();
+		mockedAppendChunk.mockReset();
+		mockedCompleteSession.mockReset();
+		mockedCancelSession.mockReset();
+		mockedCreateSession.mockResolvedValue({
+			session_id: "tsess_1111-2222",
+			state: "open",
+		});
+		mockedAppendChunk.mockResolvedValue({
+			session_id: "tsess_1111-2222",
+			chunk_index: 0,
+			text: "",
+			skipped_silence: false,
+			silence_skipped_secs: 0,
+			path: "provider_stt_radient",
+		});
+		mockedCompleteSession.mockResolvedValue({
+			session_id: "tsess_1111-2222",
+			state: "completed",
+			text: "",
+			chunks: [],
+			path: "provider_stt_radient",
+		});
+		mockedCancelSession.mockResolvedValue({
+			session_id: "tsess_1111-2222",
+			status: "cancelled",
+		});
+	});
+
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it("stays on single-shot /api/transcribe when capabilities.stt_sessions.available is false", async () => {
+		capabilitySlot = sessionCapability({ available: false });
+		mockedTranscribe.mockResolvedValueOnce({
+			text: "Single shot only.",
+			provider: "radient",
+			model: null,
+			path: "provider_stt_radient",
+		});
+
+		renderComposer();
+		const recorder = await startRecording();
+		recorder.emitChunk("single-shot");
+		fireEvent.click(screen.getByRole("button", { name: "stop and transcribe" }));
+
+		await waitFor(() => expect(field().value).toBe("Single shot only."));
+		expect(mockedCreateSession).not.toHaveBeenCalled();
+		expect(mockedTranscribe).toHaveBeenCalledOnce();
+	});
+
+	it("rotates fresh MediaRecorders every 30 s past 2 minutes on ONE live stream and streams chunks without duplicating PR #782 /complete text", async () => {
+		vi.useFakeTimers();
+		mockedAppendChunk
+			.mockResolvedValueOnce({ chunk_index: 0, text: "Minute zero." })
+			.mockResolvedValueOnce({ chunk_index: 1, text: "Half minute." })
+			.mockResolvedValueOnce({ chunk_index: 2, text: "One minute." })
+			.mockResolvedValueOnce({ chunk_index: 3, text: "Ninety seconds." })
+			.mockResolvedValueOnce({ chunk_index: 4, text: "Past two minutes." });
+		mockedCompleteSession.mockResolvedValueOnce({
+			session_id: "tsess_1111-2222",
+			state: "completed",
+			text: "Minute zero. Half minute. One minute. Ninety seconds. Past two minutes. Final words.",
+			billed_secs_total: 148,
+			cost_usd_total: 0.0082,
+			silence_skipped_secs_total: 12,
+			chunks: [
+				{ chunk_index: 0, is_flush: false, text: "Minute zero." },
+				{ chunk_index: 1, is_flush: false, text: "Half minute." },
+				{ chunk_index: 2, is_flush: false, text: "One minute." },
+				{ chunk_index: 3, is_flush: false, text: "Ninety seconds." },
+				{ chunk_index: 4, is_flush: false, text: "Past two minutes." },
+				{ chunk_index: 5, is_flush: true, text: "Final words." },
+			],
+		});
+
+		renderComposer();
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: "start voice input" }));
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+
+		expect(mockedCreateSession).toHaveBeenCalledOnce();
+		expect(getUserMedia).toHaveBeenCalledOnce();
+		expect(FakeRecorder.instances).toHaveLength(1);
+
+		// Simulate 4 rotations -> 2 min 30 s (150 s, well beyond the 120 s legacy ceiling!).
+		for (let i = 0; i < 4; i++) {
+			const live = FakeRecorder.instances.at(-1)!;
+			live.emitChunk(`container-${i}`);
+			await act(async () => {
+				vi.advanceTimersByTime(30_000);
+				await Promise.resolve();
+				await Promise.resolve();
+			});
+		}
+
+		// Still ONE getUserMedia stream, 5 distinct MediaRecorder instances, zero track stops yet.
+		expect(getUserMedia).toHaveBeenCalledOnce();
+		expect(FakeRecorder.instances).toHaveLength(5);
+		expect(trackStop).not.toHaveBeenCalled();
+		// Progressive streaming populated the draft AND NEVER auto-sent!
+		expect(field().value).toContain("Minute zero.");
+		expect(field().value).toContain("Ninety seconds.");
+		expect(mockedSendCommand).not.toHaveBeenCalled();
+		// Elapsed timer reflects >2:00 cleanly with role="timer", aria-live="off", tabular-nums.
+		const timer = screen.getByRole("timer");
+		expect(timer.textContent).toContain("Recording 2:00");
+		expect(timer.getAttribute("aria-live")).toBe("off");
+		expect(timer.className).toContain("tabular-nums");
+
+		// Finish recording on chunk 4 (at 2:30).
+		FakeRecorder.instances.at(-1)!.emitChunk("container-4");
+		await act(async () => {
+			vi.advanceTimersByTime(30_000);
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: "finish recording" }));
+			await Promise.resolve();
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+
+		expect(mockedAppendChunk).toHaveBeenCalledTimes(5);
+		expect(mockedCompleteSession).toHaveBeenCalledWith(
+			"tsess_1111-2222",
+			expect.objectContaining({ chatSessionId: "s1" }),
+		);
+		// ZERO duplication of chunks 0..4, ONLY flush chunk 5 appended!
+		expect(field().value).toBe(
+			"Minute zero. Half minute. One minute. Ninety seconds. Past two minutes. Final words.",
+		);
+		expect(mockedSendCommand).not.toHaveBeenCalled();
+		expect(trackStop).toHaveBeenCalledOnce();
+	});
+
+	it("does not duplicate already-streamed chunks when PR #782 /complete has NO trailing flush and honours chunk_rotation_s", async () => {
+		vi.useFakeTimers();
+		capabilitySlot = sessionCapability({ chunk_rotation_s: 15 });
+		mockedAppendChunk
+			.mockResolvedValueOnce({ chunk_index: 0, text: "First fifteen seconds.", silence_skipped_secs_total: 6 })
+			.mockResolvedValueOnce({ chunk_index: 1, text: "Second segment." });
+		mockedCompleteSession.mockResolvedValueOnce({
+			session_id: "tsess_1111-2222",
+			state: "completed",
+			text: "First fifteen seconds. Second segment.",
+			silence_skipped_secs_total: 10,
+			chunks: [
+				{ chunk_index: 0, is_flush: false, text: "First fifteen seconds." },
+				{ chunk_index: 1, is_flush: false, text: "Second segment." },
+			],
+		});
+
+		renderComposer();
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: "start voice input" }));
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+
+		FakeRecorder.instances.at(-1)!.emitChunk("seg-15s");
+		await act(async () => {
+			vi.advanceTimersByTime(15_000);
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		expect(FakeRecorder.instances).toHaveLength(2);
+		expect(screen.getByText("6s silence skipped")).toBeTruthy();
+
+		FakeRecorder.instances.at(-1)!.emitChunk("seg-final");
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: "finish recording" }));
+			await Promise.resolve();
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+
+		expect(field().value).toBe("First fifteen seconds. Second segment.");
+	});
+
+	it("supports Pause and Resume with distinct paused mic styling, WCAG 2.5.3 Finish labels, and keyboard focus retention", async () => {
+		mockedAppendChunk
+			.mockResolvedValueOnce({ chunk_index: 0, text: "Before pause." })
+			.mockResolvedValueOnce({ chunk_index: 1, text: "After resume." });
+		mockedCompleteSession.mockResolvedValueOnce({
+			state: "completed",
+			text: "Before pause. After resume.",
+			chunks: [
+				{ chunk_index: 0, is_flush: false, text: "Before pause." },
+				{ chunk_index: 1, is_flush: false, text: "After resume." },
+			],
+		});
+
+		renderComposer();
+		const first = await startRecording();
+		first.emitChunk("seg-0");
+
+		// D5: Finish visible text matches accessible name "finish recording" in recording state too.
+		const finishWhileRecording = screen.getByRole("button", { name: "finish recording" });
+		expect(finishWhileRecording.textContent).toBe("Finish");
+		expect(finishWhileRecording.className).toContain("min-w-11");
+		const pauseBtn = screen.getByRole("button", { name: "pause recording" });
+		expect(pauseBtn.className).toContain("min-w-11");
+		// D4: Dedicated sr-only live region exists and announced recording start.
+		const liveRegion = document.querySelector("[data-dictation-live]");
+		expect(liveRegion?.getAttribute("role")).toBe("status");
+		expect(liveRegion?.getAttribute("aria-live")).toBe("polite");
+		expect(liveRegion?.textContent).toBe("Recording started");
+
+		pauseBtn.focus();
+		fireEvent.click(pauseBtn);
+		await waitFor(() => expect(screen.getByText(/Paused /)).toBeTruthy());
+		await waitFor(() => expect(field().value).toBe("Before pause."));
+		expect(trackStop).not.toHaveBeenCalled();
+
+		// D4: Focus moves to the persistent dictation status row (never <body> or <textarea>).
+		const statusRow = document.querySelector("[data-dictation-paused-badge]")?.closest("[tabindex='-1']");
+		expect(document.activeElement).toBe(statusRow);
+		expect(document.activeElement).not.toBe(field());
+		// D7: Paused badge carries tabular-nums.
+		expect(document.querySelector("[data-dictation-paused-badge]")?.className).toContain("tabular-nums");
+		// D5: Mic button in paused state is calm neutral (NOT danger-red).
+		const pausedMic = screen.getByRole("button", { name: "stop and transcribe" });
+		expect(pausedMic.className).not.toContain("bg-danger-wash");
+		expect(pausedMic.className).toContain("bg-sunken");
+		// D6: No ml-auto on action container (uses ms-auto).
+		const resumeBtn = screen.getByRole("button", { name: "resume recording" });
+		expect(resumeBtn.closest(".ms-auto")).toBeTruthy();
+		expect(document.querySelector(".ml-auto")).toBeNull();
+
+		fireEvent.click(resumeBtn);
+		await waitFor(() => expect(screen.getByRole("button", { name: "pause recording" })).toBeTruthy());
+		expect(document.activeElement).toBe(statusRow);
+		expect(getUserMedia).toHaveBeenCalledOnce();
+		expect(FakeRecorder.instances).toHaveLength(2);
+
+		FakeRecorder.instances.at(-1)!.emitChunk("seg-1");
+		fireEvent.click(screen.getByRole("button", { name: "finish recording" }));
+		expect(document.activeElement).toBe(statusRow);
+
+		await waitFor(() => expect(field().value).toBe("Before pause. After resume."));
+		expect(mockedCompleteSession).toHaveBeenCalledOnce();
+		expect(mockedSendCommand).not.toHaveBeenCalled();
+		expect(trackStop).toHaveBeenCalledOnce();
+	});
+
+	it("handles 410 session_expired and 403 forbidden fatally while preserving already-appended draft text", async () => {
+		mockedAppendChunk
+			.mockResolvedValueOnce({ chunk_index: 0, text: "Saved text." })
+			.mockRejectedValueOnce(new api.HttpError(410, "Transcription session expired.", "session_expired"));
+
+		renderComposer();
+		const first = await startRecording();
+		first.emitChunk("seg-0");
+		fireEvent.click(screen.getByRole("button", { name: "pause recording" }));
+		await waitFor(() => expect(field().value).toBe("Saved text."));
+
+		fireEvent.click(screen.getByRole("button", { name: "resume recording" }));
+		await waitFor(() => expect(screen.getByRole("button", { name: "pause recording" })).toBeTruthy());
+		FakeRecorder.instances.at(-1)!.emitChunk("seg-1");
+		fireEvent.click(screen.getByRole("button", { name: "pause recording" }));
+
+		await waitFor(() => expect(screen.getByText("Transcription session expired.")).toBeTruthy());
+		expect(field().value).toBe("Saved text.");
+		expect(screen.queryByRole("button", { name: "retry transcription" })).toBeNull();
+		expect(trackStop).toHaveBeenCalledOnce();
+	});
+
+	it("handles 403 forbidden chunk refusal fatally while preserving draft text", async () => {
+		mockedAppendChunk.mockRejectedValueOnce(
+			new api.HttpError(403, "Transcription access denied.", "forbidden"),
+		);
+
+		renderComposer();
+		fireEvent.change(field(), { target: { value: "Existing notes." } });
+		const first = await startRecording();
+		first.emitChunk("seg-0");
+		fireEvent.click(screen.getByRole("button", { name: "pause recording" }));
+
+		await waitFor(() => expect(screen.getByText("Transcription access denied.")).toBeTruthy());
+		expect(field().value).toBe("Existing notes.");
+		expect(screen.queryByRole("button", { name: "retry transcription" })).toBeNull();
+		expect(trackStop).toHaveBeenCalledOnce();
+	});
+
+	it("halts uploads cleanly on exhausted transient chunk retries without advancing into 409 and shows live warning immediately", async () => {
+		vi.useFakeTimers();
+		mockedAppendChunk
+			.mockResolvedValueOnce({ chunk_index: 0, text: "Chunk zero preserved." })
+			.mockRejectedValueOnce(new api.HttpError(502, "upstream fail"))
+			.mockRejectedValueOnce(new api.HttpError(502, "upstream fail"))
+			.mockRejectedValueOnce(new api.HttpError(502, "upstream fail"));
+		mockedCompleteSession.mockResolvedValueOnce({
+			state: "completed",
+			text: "Chunk zero preserved.",
+			chunks: [{ chunk_index: 0, is_flush: false, text: "Chunk zero preserved." }],
+		});
+
+		renderComposer();
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: "start voice input" }));
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+
+		// Chunk 0 succeeds at 30 s.
+		FakeRecorder.instances.at(-1)!.emitChunk("seg-0");
+		await act(async () => {
+			vi.advanceTimersByTime(30_000);
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		expect(field().value).toBe("Chunk zero preserved.");
+
+		// Chunk 1 rotates at 60 s and fails all 3 attempts (500 ms + 1500 ms backoff).
+		FakeRecorder.instances.at(-1)!.emitChunk("seg-1");
+		await act(async () => {
+			vi.advanceTimersByTime(30_000);
+			await Promise.resolve();
+		});
+		// Emit data on the active recorder 2 too, proving it will NEVER be uploaded as chunk_index 2!
+		FakeRecorder.instances.at(-1)!.emitChunk("seg-2-must-not-409");
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(2_500);
+		});
+
+		// Chunk 1 tried 3 times (total 4 append calls: 1 for chunk 0 + 3 for chunk 1), ZERO calls with chunkIndex 2!
+		expect(mockedAppendChunk).toHaveBeenCalledTimes(4);
+		expect(
+			mockedAppendChunk.mock.calls.some(([, , opts]) => (opts as { chunkIndex: number }).chunkIndex === 2),
+		).toBe(false);
+		// Paused cleanly with live warning immediately visible and NO fatal alert crash.
+		expect(screen.queryByRole("alert")).toBeNull();
+		expect(document.querySelector("[data-dictation-warning]")?.textContent).toBe(
+			"A segment failed to transcribe. Keep dictating or stop to review.",
+		);
+		expect(field().value).toBe("Chunk zero preserved.");
+
+		// Finish stops cleanly with zero 409 error and keeps the draft intact.
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: "finish recording" }));
+			await Promise.resolve();
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		expect(field().value).toBe("Chunk zero preserved.");
+		expect(screen.queryByRole("alert")).toBeNull();
+	});
+
+	it("shows a post-stop error (not 'Keep dictating...') when /complete fails after voiced chunks", async () => {
+		mockedAppendChunk.mockResolvedValueOnce({ chunk_index: 0, text: "Already captured." });
+		mockedCompleteSession.mockRejectedValueOnce(new api.HttpError(502, "gateway error"));
+
+		renderComposer();
+		const first = await startRecording();
+		first.emitChunk("seg-0");
+		fireEvent.click(screen.getByRole("button", { name: "finish recording" }));
+
+		await waitFor(() => expect(screen.getByText("Transcription failed")).toBeTruthy());
+		expect(screen.queryByText(/Keep dictating/)).toBeNull();
+		expect(field().value).toBe("Already captured.");
+	});
+
+	it("gracefully degrades to single-shot /api/transcribe on 501 transcription_sessions_disabled with zero lost audio", async () => {
+		mockedCreateSession.mockRejectedValueOnce(
+			new api.HttpError(501, "Sessions disabled", "transcription_sessions_disabled"),
+		);
+		mockedTranscribe.mockResolvedValueOnce({
+			text: "Fallback worked cleanly.",
+			provider: "radient",
+			model: null,
+			path: "provider_stt_radient",
+		});
+
+		renderComposer();
+		const recorder = await startRecording();
+		// Wait for 501 fallback to settle while the user is still speaking.
+		await waitFor(() => expect(screen.getByRole("button", { name: "cancel recording" })).toBeTruthy());
+		expect(screen.queryByRole("alert")).toBeNull();
+
+		recorder.emitChunk("single-shot-audio");
+		fireEvent.click(screen.getByRole("button", { name: "stop and transcribe" }));
+
+		await waitFor(() => expect(field().value).toBe("Fallback worked cleanly."));
+		expect(mockedTranscribe).toHaveBeenCalledOnce();
+		expect(mockedAppendChunk).not.toHaveBeenCalled();
+		expect(screen.queryByRole("alert")).toBeNull();
+	});
+
+	it("transcribes each intact segment blob sequentially when paused/resumed before 501 fallback settles (never concatenates containers)", async () => {
+		let rejectCreate!: (err: unknown) => void;
+		mockedCreateSession.mockImplementationOnce(
+			() => new Promise((_resolve, reject) => { rejectCreate = reject; }),
+		);
+		mockedTranscribe
+			.mockResolvedValueOnce({
+				text: "First intact segment.",
+				provider: "radient",
+				model: null,
+				path: "provider_stt_radient",
+			})
+			.mockResolvedValueOnce({
+				text: "Second intact segment.",
+				provider: "radient",
+				model: null,
+				path: "provider_stt_radient",
+			});
+
+		renderComposer();
+		const first = await startRecording();
+		first.emitChunk("container-header-0");
+		fireEvent.click(screen.getByRole("button", { name: "pause recording" }));
+		await waitFor(() => expect(screen.getByRole("button", { name: "resume recording" })).toBeTruthy());
+
+		fireEvent.click(screen.getByRole("button", { name: "resume recording" }));
+		await waitFor(() => expect(screen.getByRole("button", { name: "pause recording" })).toBeTruthy());
+		const second = FakeRecorder.instances.at(-1)!;
+		second.emitChunk("container-header-1");
+
+		// Now 501 settles while segment 1 is active (segment 0 is already queued).
+		await act(async () => {
+			rejectCreate(new api.HttpError(501, "Sessions disabled", "transcription_sessions_disabled"));
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+
+		fireEvent.click(screen.getByRole("button", { name: "stop and transcribe" }));
+
+		await waitFor(() => expect(field().value).toBe("First intact segment. Second intact segment."));
+		expect(mockedTranscribe).toHaveBeenCalledTimes(2);
+		expect(await (mockedTranscribe.mock.calls[0]![0] as Blob).text()).toBe("container-header-0");
+		expect(await (mockedTranscribe.mock.calls[1]![0] as Blob).text()).toBe("container-header-1");
+		expect(mockedAppendChunk).not.toHaveBeenCalled();
+	});
+
+	it("handles pure-silence chunks smoothly and displays the silence-saved pill with bg-sunken when >= 5s skipped", async () => {
+		vi.useFakeTimers();
+		mockedAppendChunk
+			.mockResolvedValueOnce({
+				chunk_index: 0,
+				text: "",
+				skipped_silence: true,
+				silence_skipped_secs: 28,
+			})
+			.mockResolvedValueOnce({
+				chunk_index: 1,
+				text: "Now speaking.",
+				skipped_silence: false,
+				silence_skipped_secs: 2,
+			});
+
+		renderComposer();
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: "start voice input" }));
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+
+		FakeRecorder.instances.at(-1)!.emitChunk("silent-chunk");
+		await act(async () => {
+			vi.advanceTimersByTime(30_000);
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+
+		expect(screen.queryByRole("alert")).toBeNull();
+		const silencePill = screen.getByText("28s silence skipped");
+		expect(silencePill).toBeTruthy();
+		expect(silencePill.className).toContain("bg-sunken");
+		expect(field().value).toBe("");
+
+		FakeRecorder.instances.at(-1)!.emitChunk("voiced-chunk");
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: "finish recording" }));
+			await Promise.resolve();
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+
+		expect(field().value).toBe("Now speaking.");
+		expect(screen.queryByRole("alert")).toBeNull();
+	});
+
+	it("renders a single bounded editable long-transcript card (hides textarea when collapsed, never duplicates <p>, never auto-collapses while focused)", async () => {
+		const bigText = Array.from({ length: 400 }, (_, i) => `meetingword${i}`).join(" ");
+		expect(bigText.length).toBeGreaterThan(2_000);
+		mockedAppendChunk.mockResolvedValueOnce({ chunk_index: 0, text: bigText });
+		mockedCompleteSession.mockResolvedValueOnce({
+			state: "completed",
+			text: bigText,
+			chunks: [{ chunk_index: 0, is_flush: false, text: bigText }],
+		});
+
+		renderComposer();
+		const recorder = await startRecording();
+		recorder.emitChunk("long-chunk");
+		fireEvent.click(screen.getByRole("button", { name: "finish recording" }));
+
+		await waitFor(() => expect(screen.getByText("400 words dictated")).toBeTruthy());
+		// Collapsed: shows 1-line preview + Expand, hides the full-height textarea wrapper.
+		const toggle = screen.getByRole("button", { name: "Expand" });
+		expect(toggle.getAttribute("aria-expanded")).toBe("false");
+		expect(toggle.className).toContain("min-w-11");
+		expect(document.querySelector("[data-long-transcript-preview]")).toBeTruthy();
+		expect(field().parentElement?.className).toContain("hidden");
+
+		// Expanded: ONE editable textarea bounded to --lo-vvh, ZERO duplicate <p data-long-transcript-full>.
+		fireEvent.click(toggle);
+		const collapse = screen.getByRole("button", { name: "Collapse" });
+		expect(collapse.getAttribute("aria-expanded")).toBe("true");
+		expect(document.querySelector("[data-long-transcript-full]")).toBeNull();
+		expect(document.querySelector("[data-long-transcript-preview]")).toBeNull();
+		expect(field().parentElement?.className).not.toContain("hidden");
+		expect(field().className).toContain("--lo-vvh");
+		expect(field().value).toBe(bigText);
+
+		// Collapse again hides textarea cleanly.
+		fireEvent.click(collapse);
+		expect(screen.getByRole("button", { name: "Expand" }).getAttribute("aria-expanded")).toBe("false");
+		expect(field().parentElement?.className).toContain("hidden");
+	});
+
+	it("keys long-transcript card directly on draft length (D10) and never auto-collapses while the textarea has focus", () => {
+		const bigText = Array.from({ length: 400 }, (_, i) => `typedword${i}`).join(" ");
+		renderComposer();
+
+		// Focus the textarea and enter >2,000 chars: card appears expanded and textarea stays visible.
+		const ta = field();
+		fireEvent.focus(ta);
+		fireEvent.change(ta, { target: { value: bigText } });
+
+		expect(screen.getByText("400 words dictated")).toBeTruthy();
+		expect(screen.getByRole("button", { name: "Collapse" }).getAttribute("aria-expanded")).toBe("true");
+		expect(ta.parentElement?.className).not.toContain("hidden");
+		expect(document.querySelector("[data-long-transcript-full]")).toBeNull();
+	});
+
+	it("cancels the server session and releases the mic when Discard is pressed", async () => {
+		renderComposer();
+		await startRecording();
+		await waitFor(() => expect(mockedCreateSession).toHaveBeenCalledOnce());
+
+		fireEvent.click(screen.getByRole("button", { name: "discard recording" }));
+		await waitFor(() => expect(mockedCancelSession).toHaveBeenCalledWith("tsess_1111-2222"));
+		expect(trackStop).toHaveBeenCalledOnce();
+		expect(mockedCompleteSession).not.toHaveBeenCalled();
 	});
 });

@@ -382,6 +382,12 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "``_REF_PREFIX`` is the namespace of opaque references in the device's encrypted "
         "provider credential store, not a file name. None of these keys travel with sessions.",
     ),
+    "local_operator/plugins/token_seal.py": (
+        1,
+        "``_REF_PREFIX`` ('PLUGIN_OAUTH_TOKENS_') is the namespace prefix of opaque "
+        "SecretStore keys for encrypted native plugin OAuth tokens, never a file or "
+        "session-directory entry. None of these keys travel with sessions.",
+    ),
     "local_operator/providers/clients.py": (
         2,
         "``_CONTINUATION_PREFIX`` ('continuation_prefix_sha256_v1') and "
@@ -437,10 +443,11 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "session-directory entry.",
     ),
     "local_operator/vault_agent/eligibility.py": (
-        7,
+        8,
         "``ELIGIBILITY_NAME`` ('eligibility.json'), ``GRANT_NAME`` ('agent_access.json'), "
         "``ENROLLMENT_NAME`` ('enrollment.json'), ``LOCAL_STOP_NAME`` ('local_stop.json'), "
-        "``_GRANT_LOCK_NAME`` ('agent_access.lock'), and ``_GRANT_REVISION_NAME`` "
+        "``_DEVICE_REVISION_NAME`` ('device_lifecycle_revision.json', the stop/disconnect "
+        "fence), ``_GRANT_LOCK_NAME`` ('agent_access.lock'), and ``_GRANT_REVISION_NAME`` "
         "('agent_access_revision.json') live in the per-MACHINE <config>/vault/ directory, "
         "never inside a session directory. The gate, enrollment, grant and stop records "
         "are specific to this device's Authority identity and state. The lock and revision "
@@ -1719,6 +1726,12 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "``_WINDOWS_EXECUTABLE_SUFFIX`` (``.exe``) is a file-name suffix stripped when "
         "comparing app ids against the deny-list and block list; it names no file on disk "
         "and is never an entry of a session directory",
+    ),
+    "local_operator/computer_use/recording.py": (
+        1,
+        "``COMPUTER_RECORDINGS_DIRNAME`` ('computer-recordings') is a local config-root "
+        "directory (``<config_dir>/computer-recordings/``) for desktop MP4 recordings, "
+        "never an entry inside a session directory",
     ),
     "local_operator/ui_browser/backend.py": (
         1,

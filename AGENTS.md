@@ -40,8 +40,9 @@ incomplete namespaces), stale entries and unknown pairs fail. Remove entries
 when the copy is translated; the allowance only shrinks by default.
 
 An allowance addition is a **reviewed decision**, not a way to ship
-untranslated copy. Name an `owner` (session/lane or person) and `payoff` (ticket
-or ISO date), and explain in the PR why translation cannot happen now.
+untranslated copy. Every entry must name a tracking PR or session (in its
+`owner` field) and `payoff` (ticket or ISO date), and explain in the PR why
+translation cannot happen now.
 `python scripts/i18n/check.py` names every added key and fails on growth vs. the
 PR base. Any override of the red check must be conscious; reviewers reject
 growth without a real plan.
@@ -1487,6 +1488,13 @@ no handing the "next number" to whoever is behind you. A merged PR that has not
 been released yet is the normal state of `main`, not a problem to fix.
 
 ### One release owner per window
+
+> **Release batching only — not a feature-ownership or permission gate.** This
+> window rule exists solely to aggregate merges into a single release tag and
+> publish. Agents own their features end-to-end through merge and release
+> full-auto, never hunt for feature/service/domain/security/platform owners or
+> ask humans for operational/codebase info they would not know, and collaborate
+> directly with peers when active PRs or sessions overlap.
 
 Releases are cut by a single **release owner** for a **window**: the set of
 PRs merged since the last tag that are ready around the same time (about an

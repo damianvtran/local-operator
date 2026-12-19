@@ -18,6 +18,7 @@ and dispatching to the right wire client through
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import functools
 import inspect
@@ -29,6 +30,7 @@ import re
 import threading
 import time
 import uuid
+import weakref
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
@@ -117,6 +119,27 @@ logger = logging.getLogger("local_operator.model.configure")
 #: (``SessionStreamFn._announce_sign_in_required``); discarded when the route
 #: returns to the primary so a later expiry in the same session re-announces.
 SIGN_IN_REQUIRED_TOKEN = "auth:sign-in-required"
+
+#: Quota-latch token PREFIX of the per-credential "1 of N sign-ins is signed
+#: out" notice (``SessionStreamFn._announce_partial_sign_out``); the row id
+#: follows it, and the token is dropped once that row is no longer dead.
+PARTIAL_SIGN_OUT_TOKEN = "auth-partial:"
+
+
+def _partial_sign_out_token(row: Any) -> str:
+    """``auth-partial:<id>@<dead_at>``: one latch per credential AND verdict.
+
+    The verdict stamp is what makes "re-login, then signed out again" a NEW
+    condition even when no preflight happened to see the row live in between:
+    a sign-in clears the tombstone, and the next refusal writes a fresh one.
+    """
+    from local_operator.providers.auth_store import GRANT_DEAD_AT_KEY
+
+    data = getattr(row, "data", None)
+    stamp = data.get(GRANT_DEAD_AT_KEY) if isinstance(data, dict) else None
+    suffix = f"@{stamp}" if stamp else ""
+    return f"{PARTIAL_SIGN_OUT_TOKEN}{row.id}{suffix}"
+
 
 if TYPE_CHECKING:
     # Import-time cost only for type checkers: the listing clients pull in the
@@ -1403,6 +1426,10 @@ def build_model_spec(hosting: str, model_name: str, info: ModelInfo | None = Non
         # `gemini-2.5-pro` — the same model, a different string. This is the one
         # comparison in the file that has to agree with that matcher.
         resolved_name = ""
+    if resolved_name:
+        from local_operator.model.naming import canonical_display_name
+
+        resolved_name = canonical_display_name(canonical, str(model_name), resolved_name)
 
     spec = ModelSpec(
         provider=canonical,
@@ -2347,6 +2374,10 @@ def info_from_discovered_model(
     info = fallback.model_copy(deep=True)
     info.id = row.id
     info.name = row.name or info.name or row.id
+    if provider == "google-vertex" and info.name:
+        from local_operator.model.naming import canonical_display_name
+
+        info.name = canonical_display_name(provider, info.id, info.name)
     if row.context_window > 0:
         info.context_window = row.context_window
         info.default_context_window = row.default_context_window
@@ -2483,7 +2514,7 @@ def _remaining_budget(started: float) -> float:
     return max(0.01, DEFAULT_TIMEOUT_S - (time.monotonic() - started))
 
 
-def _fill_from_row(info: ModelInfo, row: "DiscoveredModel") -> ModelInfo:
+def _fill_from_row(info: ModelInfo, row: "DiscoveredModel", *, provider: str = "") -> ModelInfo:
     """``info`` with its HOLES filled from a second-hand catalogue row.
 
     .. note::
@@ -2534,8 +2565,20 @@ def _fill_from_row(info: ModelInfo, row: "DiscoveredModel") -> ModelInfo:
             info.long_context_cache_reads_price = row.long_context_cache_read_price
         if row.long_context_cache_write_price > 0:
             info.long_context_cache_writes_price = row.long_context_cache_write_price
-    if (not info.name or info.name == info.id) and row.name:
+    from local_operator.model.naming import (
+        canonical_display_name,
+        is_missing_or_echo_name,
+    )
+
+    if is_missing_or_echo_name(info.name, info.id) and row.name:
         info.name = row.name
+    if provider == "google-vertex" and info.name:
+        info.name = canonical_display_name(provider, info.id, info.name)
+    if info.supports_audio_input is None and row.supports_audio_input is not None:
+        # Three-state contract (prices.py OQ-2): only silence defers; an
+        # explicit False/True from the provider's own listing or static row
+        # stays untouched, and supports_images is never taken from here.
+        info.supports_audio_input = row.supports_audio_input
     if not _has_real_window(info) and row.context_window > 0:
         # A missing window is not cosmetic and not merely a rendering gap: the
         # compaction threshold is derived from it, so an unknown window disables
@@ -2609,7 +2652,7 @@ def _from_price_catalogue(
         # A key with no cost and no limit answers neither question this leg is
         # here for; models.dev carries such stubs for plan catalogues.
         return info
-    return _fill_from_row(info, row)
+    return _fill_from_row(info, row, provider=provider)
 
 
 def _from_aggregator_catalogue(
@@ -3074,6 +3117,7 @@ def invalidate_model_info_cache() -> None:
     # leaving that cached would keep the band on the table's answer for a full
     # bucket after the user pasted the key that would have corrected it.
     _effort_memo.clear()
+    _catalogue_effort_memo.clear()
     # The sampling-support memo is warmed by the same listing read and degrades
     # for the same fixable reasons, so it is invalidated together with it.
     _sampling_support_memo.clear()
@@ -3381,6 +3425,10 @@ def cached_model_info_stale_ok(
                 if mp == canonical and mm == name and mb > best_bucket:
                     if any(dk[:3] == (canonical, name, mb) for dk in degraded_keys):
                         continue
+                    # Never let a windowless prior-bucket memo row bypass
+                    # Step 3 disk enrichment and completeness gating.
+                    if not _has_real_window(minfo):
+                        continue
                     best_bucket = mb
                     best_info = minfo
             if best_info is not None:
@@ -3388,9 +3436,10 @@ def cached_model_info_stale_ok(
 
         # 3. Account- or provider-scoped cached discovery document on disk (zero HTTP).
         account_id: str | None = None
+        is_oauth_cred = False
         if canonical in ("openai", "meta-muse"):
             try:
-                secret, _is_oauth, cred_acct = _catalogue_credential(canonical, base=base)
+                secret, is_oauth_cred, cred_acct = _catalogue_credential(canonical, base=base)
                 account_id = cred_acct or None
                 if canonical == "meta-muse" and not account_id and secret:
                     import hashlib
@@ -3398,6 +3447,8 @@ def cached_model_info_stale_ok(
                     account_id = "credential:" + hashlib.sha256(secret.encode()).hexdigest()
             except Exception:  # noqa: BLE001
                 account_id = None
+                is_oauth_cred = False
+        is_openai_oauth = canonical == "openai" and (is_oauth_cred or account_id is not None)
         try:
             from local_operator.model.discovery import cached_available_models
 
@@ -3412,9 +3463,94 @@ def cached_model_info_stale_ok(
             ):
                 row = _match_row(rows)
                 if row is not None:
-                    return info_from_discovered_model(
+                    from local_operator.model.naming import is_missing_or_echo_name
+
+                    info = info_from_discovered_model(
                         canonical, name, row, _registry_fallback(canonical, name)
                     )
+                    found: Any | None = None
+                    needs_name = is_missing_or_echo_name(info.name, info.id)
+                    if (
+                        not is_mesh_openai
+                        and canonical not in LOCAL_PROVIDER_IDS
+                        and canonical != "deepseek"
+                        and (_needs_enrichment(info) or needs_name)
+                    ):
+                        from local_operator.model import prices
+
+                        # Strictly disk-only enrichment (zero HTTP): fills
+                        # context_window, canonical display name, prices and
+                        # audio modality from cached models.dev / OpenRouter.
+                        # Key on matched ``row.id`` (not raw caller ``name``) so
+                        # ``models/...`` or mixed-case caller ids still match
+                        # models.dev and OpenRouter's vendor namespace.
+                        models_dev = prices.models_dev_providers()
+                        found = prices.price_row(
+                            canonical, row.id, models_dev=models_dev, openrouter=None
+                        )
+                        if (
+                            found is None
+                            or not (found.input_price > 0 or found.output_price > 0 or found.free)
+                        ) and canonical in prices.OPENROUTER_NAMESPACE:
+                            or_rows, or_status = cached_available_models(
+                                "openrouter", config_dir=base, allow_shared=False
+                            )
+                            if or_status == "cached" and or_rows:
+                                found = prices.price_row(
+                                    canonical, row.id, models_dev=models_dev, openrouter=or_rows
+                                )
+                        if found is not None and (
+                            found.input_price > 0
+                            or found.output_price > 0
+                            or found.context_window > 0
+                            or found.name
+                            or found.max_tokens > 0
+                            or found.free
+                        ):
+                            oauth_ctx = (
+                                (
+                                    info.context_window,
+                                    info.default_context_window,
+                                    info.max_context_window,
+                                )
+                                if is_openai_oauth
+                                else None
+                            )
+                            info = _fill_from_row(info, found, provider=canonical)
+                            if oauth_ctx is not None:
+                                (
+                                    info.context_window,
+                                    info.default_context_window,
+                                    info.max_context_window,
+                                ) = oauth_ctx
+                    # Completeness gate: refuse to hand serving.py a bare
+                    # windowless placeholder (context_window=-1 -> 128k) or an
+                    # unpriced, nameless stub when live resolve_model_info can
+                    # refetch models.dev and warm _paint_memo properly.
+                    if (
+                        not is_mesh_openai
+                        and canonical not in LOCAL_PROVIDER_IDS
+                        and not is_openai_oauth
+                    ):
+                        if not _has_real_window(info):
+                            return None
+                        from local_operator.model import prices
+
+                        still_nameless = is_missing_or_echo_name(info.name, info.id)
+                        priced_or_free = bool(
+                            info.input_price
+                            or info.output_price
+                            or row.free
+                            or (found is not None and found.free)
+                        )
+                        if (
+                            canonical != "deepseek"
+                            and canonical in prices._PRICE_CATALOGUE_KEYS
+                            and not priced_or_free
+                            and still_nameless
+                        ):
+                            return None
+                    return info
         except Exception:  # noqa: BLE001
             pass
 
@@ -4887,6 +5023,14 @@ class SessionStreamFn:
         # notice handler above — the stream owns routing, the session owns
         # ordered event delivery.
         self._route_handler: Callable[[Any, str], Awaitable[None] | None] | None = None
+        # Deduped background usage-refresh task when serving immediately from a
+        # sticky fallback under ``usageAwareFallback: true`` (GAP-F3).
+        self._bg_usage_refresh_task: asyncio.Task[None] | None = None
+        self._bg_usage_refresh_started_at: float = 0.0
+        self._in_stream_call_preflight: bool = False
+        # Optional parent stream mirror callback installed on inherit-model
+        # forked children (MEDIUM-1); guarded by selector/epoch/fault gates.
+        self._parent_route_mirror: Callable[[], None] | None = None
         # The mesh credential binding recorder, installed by the session factory
         # (``set_credential_binding``): every request boundary notes the
         # credential serving this session, so the durable binding row tracks the
@@ -5003,7 +5147,13 @@ class SessionStreamFn:
         # message-boundary flag also gates effort CLASSIFICATION, and a hub
         # nudge must not re-grade the turn. See :meth:`request_reprobe`.
         self._reprobe_pending = False
+        # Wall-clock ms of the last primary re-check while pinned (a boundary
+        # preflight or a mid-turn re-probe); the interval in
+        # ``_arm_midturn_reprobe`` counts from the later of this and the pin.
+        self._last_reprobe_ms = 0
         self._primary_selector: str | None = None
+        self._primary_spec: ModelSpec | None = None
+        self._recovery_probe: Any | None = None
         self._usage_checked_selector: str | None = None
         self._usage_checked_at = 0.0
         # Quota is re-probed at EVERY user-message boundary, but the user only
@@ -5572,14 +5722,24 @@ class SessionStreamFn:
             )
         return notices
 
-    def fork(self, session_id: str, *, cache_lineage_id: str | None = None) -> "SessionStreamFn":
+    def fork(
+        self,
+        session_id: str,
+        *,
+        cache_lineage_id: str | None = None,
+        inherit_route_state: bool = False,
+        primary_selector: str | None = None,
+    ) -> "SessionStreamFn":
         """Create a conversation owner sharing transport and parent activity count.
 
         Route pins, callbacks, effort decisions and usage attribution are local
-        to the child. Cache lineage sharing is opt-in for true transcript forks;
-        a fresh delegated prompt does not inherit a parent's cache identity.
-        Nested forks retain the same parent-owned counter so one scalar answers
-        whether any delegated model request is outstanding.
+        to the child. When ``inherit_route_state`` is True (an inherit-model
+        child running the parent's primary model with no launch pin), snapshot-
+        copy the parent's active failover route state so the child does not
+        cold-hit a dead primary or benched intermediate hop; the child still
+        owns its own ``FailoverRouteState`` instance and never shares mutable
+        state by reference. Cache lineage sharing is opt-in for true transcript
+        forks and one-way seeds the child's healthy OAuth sticky credential.
         """
         if self._closed:
             raise RuntimeError("cannot fork a closed session stream")
@@ -5609,6 +5769,40 @@ class SessionStreamFn:
         # Inherit active scoped request budgets so any descendant spawned during
         # a bounded repair turn or budgeted subagent shares the same atomic cap.
         child._scoped_request_budgets = list(getattr(self, "_scoped_request_budgets", ()))
+        if inherit_route_state:
+            parent_selector = self._primary_selector
+            if (
+                primary_selector is None
+                or parent_selector is None
+                or parent_selector == primary_selector
+            ):
+                src = self._route_state
+                dst = child._route_state
+                dst.active = src.active
+                dst.primary_retry_at_ms = src.primary_retry_at_ms
+                dst.quota_pinned = src.quota_pinned
+                dst.activated_at_ms = src.activated_at_ms
+                dst.target_retry_at_ms = dict(src.target_retry_at_ms)
+                dst.fast_refused = set(src.fast_refused)
+                dst.route_epoch_ms = src.route_epoch_ms
+                dst.settled_at_ms = src.settled_at_ms
+                dst.settled_fault_kind = src.settled_fault_kind
+                dst.settled_verified = src.settled_verified
+                # Never inherit an in-flight probe flag; the child earns its own probe.
+                dst.primary_probe_pending = False
+                child._primary_selector = parent_selector or primary_selector
+                child._usage_checked_selector = self._usage_checked_selector
+                child._usage_checked_at = self._usage_checked_at
+                # Install a strictly gated child->parent settled-route mirror.
+                parent_ref = weakref.ref(self)
+
+                def _mirror_to_parent() -> None:
+                    parent = parent_ref()
+                    if parent is None or parent._closed:
+                        return
+                    parent._mirror_child_route_state(child)
+
+                child._parent_route_mirror = _mirror_to_parent
         if cache_lineage_id:
             # A TRUE transcript fork replays a byte-identical prefix, so the
             # parent's host is genuinely warm for it — the same reasoning that
@@ -5640,7 +5834,67 @@ class SessionStreamFn:
             child._provider_slow_released = {
                 model: set(hosts) for model, hosts in self._provider_slow_released.items()
             }
+            # One-way seed the child's own AuthStore sticky + valid affinity
+            # receipt slots so the forked transcript hits the parent's cached
+            # OAuth account on turn 1 without sharing mutable state.
+            seed_copy = getattr(self._auth_store, "copy_warm_sticky_seed", None)
+            if callable(seed_copy) and self._session_id:
+                try:
+                    seed_copy(self._session_id, session_id)
+                except Exception:  # noqa: BLE001
+                    logger.debug("Warm sticky seed copy failed", exc_info=True)
         return child
+
+    def _mirror_child_route_state(self, child: "SessionStreamFn") -> None:
+        """Merge a verified settled route from an inherit-model child into parent.
+
+        Enforces all four MEDIUM-1 safety invariants:
+        1. ``child._route_state.launch_pin is None`` and matching primary selector.
+        2. Only mirrors verified completions (``settled_verified is True``);
+           fallback activations must be provider-level faults (``quota`` or
+           ``server``), never request/billing/aborted/cancelled faults.
+        3. Monotonic epoch/timestamp gate: ignores any stale child settle older
+           than the parent's latest route epoch or primary success.
+        4. Never mirrors ``quota_pinned=True`` with ``primary_retry_at_ms == 0``;
+           always preserves at least a 60s cooldown floor.
+        """
+        c_state = child._route_state
+        p_state = self._route_state
+        if c_state.launch_pin is not None:
+            return
+        if not child._primary_selector or child._primary_selector != self._primary_selector:
+            return
+        if not c_state.settled_verified:
+            return
+        if c_state.settled_at_ms <= p_state.route_epoch_ms:
+            return
+        now_ms = int(time.time() * 1000)
+        # Always merge still-active fallback target benches (advisory).
+        for key, deadline in c_state.target_retry_at_ms.items():
+            if deadline > now_ms:
+                p_state.target_retry_at_ms[key] = max(
+                    p_state.target_retry_at_ms.get(key, 0), deadline
+                )
+        if c_state.active is not None:
+            if c_state.settled_fault_kind not in ("quota", "server"):
+                return
+            min_retry = now_ms + 60_000
+            retry_at = max(c_state.primary_retry_at_ms, min_retry)
+            p_state.active = c_state.active
+            p_state.primary_retry_at_ms = max(p_state.primary_retry_at_ms, retry_at)
+            p_state.quota_pinned = c_state.quota_pinned
+            p_state.activated_at_ms = c_state.activated_at_ms or c_state.settled_at_ms
+            p_state.settled_at_ms = c_state.settled_at_ms
+            p_state.settled_fault_kind = c_state.settled_fault_kind
+            p_state.settled_verified = True
+            p_state.route_epoch_ms = max(p_state.route_epoch_ms + 1, c_state.settled_at_ms)
+            p_state.cancel_primary_probe()
+        elif p_state.active is not None:
+            # Child proved primary recovered cleanly after our pin!
+            p_state.clear()
+            p_state.settled_verified = True
+            p_state.settled_at_ms = c_state.settled_at_ms
+            p_state.route_epoch_ms = max(p_state.route_epoch_ms + 1, c_state.settled_at_ms)
 
     def subscribe_requests(self, handler: Callable[[Any], None]) -> Callable[[], None]:
         """Opt this stream's TREE into request-final observation.
@@ -5864,6 +6118,18 @@ class SessionStreamFn:
         """
         self._settings = values
         self._push_usage_aware_pick(values)
+        from local_operator.providers.failover import RetrySettings
+
+        retry = RetrySettings.from_settings(values)
+        if not retry.recovery_probe_enabled:
+            probe, self._recovery_probe = self._recovery_probe, None
+            if probe is not None:
+                probe.cancel()
+            self._route_state.notify_probe_wake()
+        elif self._route_state.active is not None and self._route_state.probe_eligible:
+            self._route_state.probe_interval_ms = retry.recovery_probe_interval_ms
+            self._route_state.notify_probe_wake()
+            self._ensure_recovery_probe()
 
     def set_notice_handler(
         self, handler: Callable[[str, str], Awaitable[None] | None] | None
@@ -5919,7 +6185,11 @@ class SessionStreamFn:
         state from the same entry it restored this pin from — a settle edge
         here would only write that entry back to the transcript it came from.
         """
-        from local_operator.providers.failover import FallbackTarget
+        from local_operator.providers.failover import (
+            FallbackTarget,
+            RetrySettings,
+            parse_selector,
+        )
 
         self._route_state.active = FallbackTarget(selector, effort)
         self._route_state.quota_pinned = False
@@ -5928,9 +6198,30 @@ class SessionStreamFn:
         # without it the TUI's boot-time quota preflight — which runs seconds
         # after this and probes only that the primary HAS AUTH, not that it
         # recovered — would clear the pin before the first request proved
-        # anything, turning every restore into an immediate un-restore. After
-        # the grace, the ordinary boundary probe reclaims a recovered primary.
-        self._route_state.primary_retry_at_ms = int(time.time() * 1000) + 60_000
+        # anything, turning every restore into an immediate un-restore. When
+        # periodic recovery probing is enabled for an eligible primary, seed
+        # its schedule here synchronously without spawning a task; the first
+        # async entry into this stream starts the background probe loop.
+        now_ms = int(time.time() * 1000)
+        self._route_state.activated_at_ms = now_ms
+        retry = RetrySettings.from_settings(self._settings)
+        primary_provider, _ = parse_selector(primary_selector)
+        if (
+            retry.recovery_probe_enabled
+            and primary_provider
+            and primary_provider != "google-ai-ultra"
+        ):
+            self._route_state.probe_eligible = True
+            self._route_state.probe_interval_ms = retry.recovery_probe_interval_ms
+            self._route_state.next_probe_at_ms = now_ms + retry.recovery_probe_initial_delay_ms
+            self._route_state.primary_retry_at_ms = max(
+                now_ms + 60_000, self._route_state.next_probe_at_ms
+            )
+        else:
+            self._route_state.probe_eligible = False
+            self._route_state.probe_interval_ms = 0
+            self._route_state.next_probe_at_ms = 0
+            self._route_state.primary_retry_at_ms = now_ms + 60_000
         self._primary_selector = primary_selector
 
     def mark_launch_pin(self, selector: str) -> None:
@@ -5979,6 +6270,62 @@ class SessionStreamFn:
         if withdraw:
             self.withdraw_fallback()
         self._reprobe_pending = True
+
+    def _arm_midturn_reprobe(self, now_ms: int | None = None) -> bool:
+        """Arm a re-probe when a fallback has been pinned for a full interval.
+
+        Why: ``begin_message`` is the only boundary that re-checks the
+        primary, and a run that answers job results, peer messages and wakes
+        inside one turn (or a subagent, whose task is one message) never meets
+        another. The 2026-12-17 incident rode DeepSeek for ~15 h of one turn
+        past the primary's reset. Called between requests only, so a route
+        still never changes mid-stream. The interval is the existing
+        ``FALLBACK_FAILURE_COOLDOWN_MS``: one primary round trip per 5 min on a
+        transport pin, which still also honours ``primary_retry_due()`` inside
+        ``preflight_usage``.
+        """
+        from local_operator.providers.failover import FALLBACK_FAILURE_COOLDOWN_MS
+
+        state = self._route_state
+        if state.active is None:
+            return False
+        now = int(time.time() * 1000) if now_ms is None else now_ms
+        since = max(state.activated_at_ms, self._last_reprobe_ms)
+        if now - since < FALLBACK_FAILURE_COOLDOWN_MS:
+            return False
+        logger.info(
+            "fallback %s pinned %ds: re-probing primary %s mid-turn",
+            state.active.selector,
+            (now - state.activated_at_ms) // 1000,
+            self._primary_selector,
+        )
+        self._last_reprobe_ms = now
+        self._reprobe_pending = True
+        return True
+
+    def route_reprobe_due(
+        self, *, now_ms: int | None = None, monotonic_s: float | None = None
+    ) -> bool:
+        """Whether an active fallback is due for a metered primary re-probe.
+
+        Unlike the ordinary message preflight, a live quota pin still honors
+        the 60-second usage memo here: a long tool loop must not probe the
+        primary after every tool result. Other pins require both that memo and
+        the primary cooldown. Clock injection keeps the boundary deterministic.
+        """
+        if self._reprobe_pending:
+            return False
+        route = self._route_state
+        if route.active is None:
+            return False
+        from local_operator.providers.failover import RetrySettings
+
+        retry = RetrySettings.from_settings(self._settings)
+        live_quota = retry.usage_aware_fallback and route.quota_pinned
+        if not live_quota and not route.primary_retry_due(now_ms):
+            return False
+        now = time.monotonic() if monotonic_s is None else monotonic_s
+        return now - self._usage_checked_at >= self.USAGE_CHECK_TTL_S
 
     @property
     def route_quota_pinned(self) -> bool:
@@ -6055,6 +6402,9 @@ class SessionStreamFn:
         ``Session.set_model`` is sync and discards a returned awaitable.
         """
         self._route_state.clear()
+        probe, self._recovery_probe = self._recovery_probe, None
+        if probe is not None:
+            probe.cancel()
         # The selector memo still matches the re-selected model, so preflight
         # would otherwise trust the quota reading that pinned the fallback for
         # the rest of the TTL. Reset the clock so the explicit re-selection gets
@@ -6124,6 +6474,7 @@ class SessionStreamFn:
         # yields before it calls the stream, and its resolver may fall back to
         # the run's snapshot), so a bool let a stale call consume the check the
         # new provider was owed, reproducing F7 on a narrower path (review F10).
+        self._primary_spec = model
         self._quota_recheck_for = f"{model.provider}/{model.model_id}"
 
     def _effort_for(self, model: ModelSpec) -> str | None:
@@ -6539,8 +6890,59 @@ class SessionStreamFn:
         recovery. Recovery resets all conditions on this selector together —
         dropping the whole entry — because a healthy reading clears the account
         as a whole, so every prior condition on it starts fresh.
+
+        EXCEPT the per-credential partial sign-out tokens: a healthy reading of
+        the LIVE account says nothing about the signed-out one, and clearing
+        them here re-announced it every fallback episode. They clear only
+        when that row's dead-grant verdict does (see
+        :meth:`_announce_partial_sign_out`).
         """
-        self._last_quota_state.pop(selector, None)
+        announced = self._last_quota_state.pop(selector, None)
+        kept = {t for t in announced or () if t.startswith(PARTIAL_SIGN_OUT_TOKEN)}
+        if kept:
+            self._last_quota_state[selector] = kept
+
+    def _resolve_primary_spec(self) -> ModelSpec | None:
+        if self._primary_spec is not None and (
+            self._primary_selector is None
+            or f"{self._primary_spec.provider}/{self._primary_spec.model_id}"
+            == self._primary_selector
+        ):
+            return self._primary_spec
+        if self._primary_selector:
+            from local_operator.providers.failover import parse_selector
+
+            provider, model_id = parse_selector(self._primary_selector)
+            if provider and model_id:
+                return build_model_spec(provider, model_id)
+        return self._primary_spec
+
+    def _ensure_recovery_probe(self) -> None:
+        """Start (or wake) the session's async transient-recovery probe loop."""
+        from local_operator.providers.failover import RetrySettings
+
+        if self._closed:
+            return
+        retry = RetrySettings.from_settings(self._settings)
+        if (
+            self._route_state.active is None
+            or not self._route_state.probe_eligible
+            or self._route_state.next_probe_at_ms <= 0
+            or not retry.recovery_probe_enabled
+        ):
+            return
+        if self._recovery_probe is None:
+            from local_operator.providers.recovery_probe import RecoveryProbeController
+
+            self._recovery_probe = RecoveryProbeController(
+                route_state=self._route_state,
+                auth_store=self._auth_store,
+                get_settings=lambda: self._settings,
+                get_primary_spec=self._resolve_primary_spec,
+                client_for=self._client_for,
+                session_id=self._session_id,
+            )
+        self._recovery_probe.ensure_started()
 
     async def _on_route_change(self, target: Any, reason: str) -> None:
         effort = f" ({target.effort} effort)" if target.effort else ""
@@ -6552,6 +6954,10 @@ class SessionStreamFn:
         # dead-grant verdict itself and dedupes on its latch token, so a live
         # primary stays silent and a multi-hop walk still speaks once.
         await self._announce_sign_in_required()
+        # A PARTIAL sign-out is the remedy the all-dead notice above skips: a
+        # signed-out sibling may hold exactly the quota this fallback replaces.
+        await self._announce_partial_sign_out()
+        self._ensure_recovery_probe()
 
     async def _announce_sign_in_required(self) -> None:
         """Tell the user ONCE, in their language, that the primary needs a sign-in.
@@ -6594,8 +7000,78 @@ class SessionStreamFn:
         except Exception as exc:  # noqa: BLE001 - a notice must never fail the turn
             logger.debug("sign-in notice failed (%s)", type(exc).__name__)
 
+    async def _announce_partial_sign_out(self) -> None:
+        """Tell the operator ONCE per credential that one of several logins is signed out.
+
+        :meth:`_announce_sign_in_required` speaks only when EVERY row is dead,
+        so a dead second account beside a live (or exhausted) one was simply
+        skipped -- the 2026-12-17 incident, where that account held most of
+        the week's quota while sessions sat on a fallback. Latched per
+        credential AND dead-grant verdict on ``auth-partial:<id>@<dead_at>``:
+        a quota recovery does not clear it (:meth:`_clear_quota_latch`), a
+        sign-in again replaces the verdict, so a later sign-out of the same row
+        is a new token and announces again even when no call saw the row live.
+        Tokens of rows no longer dead are dropped here. Top-level sessions
+        only: a forked child shares the account and would repeat the same line
+        once per child. The identity goes through the shared display mask
+        (``d***@example.com``), never raw.
+        """
+        primary = self._primary_selector
+        if not primary or self._parent_session_id is not None:
+            return
+        provider = primary.split("/", 1)[0]
+        try:
+            from local_operator.i18n.resolve import resolve_language
+            from local_operator.network.credentials.offers import mask_label
+            from local_operator.providers.auth_store import credential_identity
+            from local_operator.providers.failover import (
+                dead_grant_rows,
+                partial_sign_out_text,
+            )
+
+            dead, total = await asyncio.to_thread(
+                dead_grant_rows, self._auth_store, self._storage_provider(provider)
+            )
+            dead_tokens = {_partial_sign_out_token(row) for row in dead}
+            announced = self._last_quota_state.get(primary)
+            if announced is not None:
+                for token in [
+                    t
+                    for t in announced
+                    if t.startswith(PARTIAL_SIGN_OUT_TOKEN) and t not in dead_tokens
+                ]:
+                    announced.discard(token)
+            if not dead or len(dead) >= total:
+                # None dead, or ALL dead: the whole-provider sign-in notice
+                # owns that case and names the same remedy.
+                return
+            for row in dead:
+                identity = mask_label(credential_identity(row) or "") or f"#{row.id}"
+                text = partial_sign_out_text(provider, total, identity, locale=resolve_language())
+                await self._announce_quota_change(primary, _partial_sign_out_token(row), text)
+        except Exception as exc:  # noqa: BLE001 - a notice must never fail the turn
+            logger.debug("partial sign-out notice failed (%s)", type(exc).__name__)
+
+    def _log_pin_kept(self, branch: str) -> None:
+        """Name the preflight branch that left a fallback pinned.
+
+        These returns were silent, so "why did it not come back" could not be
+        answered from runtime.log. Only while a fallback is active: on the
+        primary these branches are routine.
+        """
+        active = self._route_state.active
+        if active is None:
+            return
+        logger.info("fallback %s kept for %s: %s", active.selector, self._primary_selector, branch)
+
     async def _on_route_settle(self, target: Any, reason: str) -> None:
         """Forward the effective-route edge (fallback pinned / primary back)."""
+        mirror = getattr(self, "_parent_route_mirror", None)
+        if callable(mirror):
+            try:
+                mirror()
+            except Exception:  # noqa: BLE001
+                logger.debug("child->parent route mirror failed on settle", exc_info=True)
         if target is None:
             # The recovery deserves the same narration the failure got: the
             # fallback edge printed "falling back to X", and without this line
@@ -7094,7 +7570,70 @@ class SessionStreamFn:
             base=getattr(self._auth_store, "_config_dir", None),
         )
 
-    async def preflight_usage(self, model: ModelSpec, *, consume_boundary: bool = True) -> None:
+    RECOVERY_HYSTERESIS_PERCENT: float = 5.0
+    PREFLIGHT_QUOTA_COOLDOWN_MS: int = 60_000
+    BACKGROUND_USAGE_REFRESH_MIN_GAP_S: float = 15.0
+
+    async def _has_primary_api_key_fallback(self, model: ModelSpec) -> bool:
+        """True when primary provider still has a healthy non-OAuth (API-key) tier."""
+        try:
+            alt = await self._auth_store.get_oauth_access(
+                model.provider,
+                self._session_id,
+                read_only=True,
+                model_id=model.model_id,
+            )
+        except Exception:  # noqa: BLE001
+            return False
+        return alt is not None and alt.kind != "oauth"
+
+    def _schedule_background_usage_refresh(self, model: ModelSpec) -> None:
+        """Refresh usage off the hot turn path when already sticky on a fallback."""
+        if self._closed:
+            return
+        existing = getattr(self, "_bg_usage_refresh_task", None)
+        if existing is not None and not existing.done():
+            return
+        now = time.monotonic()
+        if (
+            now - getattr(self, "_bg_usage_refresh_started_at", 0.0)
+            < self.BACKGROUND_USAGE_REFRESH_MIN_GAP_S
+        ):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._bg_usage_refresh_started_at = now
+
+        async def _refresh() -> None:
+            try:
+                if self._closed:
+                    return
+                await self.preflight_usage(
+                    model,
+                    consume_boundary=False,
+                    non_blocking_sticky=False,
+                    bypass_boundary=True,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                logger.debug("background usage refresh failed", exc_info=True)
+            finally:
+                if self._bg_usage_refresh_task is asyncio.current_task():
+                    self._bg_usage_refresh_task = None
+
+        self._bg_usage_refresh_task = loop.create_task(_refresh())
+
+    async def preflight_usage(
+        self,
+        model: ModelSpec,
+        *,
+        consume_boundary: bool = True,
+        non_blocking_sticky: bool = True,
+        bypass_boundary: bool = False,
+    ) -> None:
         """Check reliable OAuth quota once per user-message boundary.
 
         Unknown/unreachable usage fails open. A low account is suppressed only
@@ -7110,8 +7649,15 @@ class SessionStreamFn:
 
         if selector != self._primary_selector:
             self._primary_selector = selector
+            self._primary_spec = model
             self._route_state.clear()
+            probe, self._recovery_probe = self._recovery_probe, None
+            if probe is not None:
+                probe.cancel()
             self._usage_checked_at = 0.0
+        else:
+            self._primary_spec = model
+            self._ensure_recovery_probe()
         # EITHER gate opens the check: the user-message boundary (the ordinary
         # once-per-message case) or a mid-message model switch, which brings a
         # provider this turn has never checked. The switch needs its own token
@@ -7127,11 +7673,16 @@ class SessionStreamFn:
         # A hub-requested re-probe (``request_reprobe``) opens the gate like a
         # message boundary for the QUOTA half only, and resets the memo so the
         # probe is not answered by the reading that placed the pin.
-        reprobe = self._reprobe_pending
+        reprobe = self._reprobe_pending and not bypass_boundary
         if reprobe:
             self._reprobe_pending = False
             self._usage_checked_at = 0.0
-        if not self._message_boundary_pending and not recheck_due and not reprobe:
+        if (
+            not bypass_boundary
+            and not self._message_boundary_pending
+            and not recheck_due
+            and not reprobe
+        ):
             return
         # The boundary token also gates effort CLASSIFICATION in ``__call__``;
         # a switch-time probe (``consume_boundary=False``) must not spend it,
@@ -7139,8 +7690,12 @@ class SessionStreamFn:
         # effort grading.
         if consume_boundary:
             self._message_boundary_pending = False
-        if recheck_due:
+        if recheck_due and not bypass_boundary:
             self._quota_recheck_for = None
+        if self._route_state.active is not None:
+            # A boundary re-check counts as the interval's probe, so a chatty
+            # session is not re-probed twice (boundary + mid-turn) per window.
+            self._last_reprobe_ms = int(time.time() * 1000)
 
         retry = RetrySettings.from_settings(self._settings)
         # Bypassing the TTL memo and ``primary_retry_at_ms`` cooldown on a
@@ -7148,6 +7703,22 @@ class SessionStreamFn:
         # cheaply. When ``usageAwareFallback`` is disabled no usage probe runs,
         # so quota pins must honor both guards just like transport pins.
         live_quota_reprobe = retry.usage_aware_fallback and self._route_state.quota_pinned
+
+        if (
+            non_blocking_sticky
+            and self._in_stream_call_preflight
+            and live_quota_reprobe
+            and not reprobe
+            and self._route_state.active is not None
+            and not self._route_state.primary_probe_pending
+            and not self._route_state.primary_retry_due()
+        ):
+            # GAP-F3: Already sticky on a healthy fallback within its cooldown.
+            # Serve this turn immediately without blocking voice/text TTFT on
+            # synchronous fetch_usage HTTP; refresh in the background so the
+            # NEXT turn probes primary once it recovers past hysteresis.
+            self._schedule_background_usage_refresh(model)
+            return
 
         now = time.monotonic()
         if (
@@ -7178,6 +7749,7 @@ class SessionStreamFn:
             # the primary's window reopening. Transport pins — and quota pins
             # when usage-aware fallback is off — keep the cooldown because
             # recovery is not observable without retrying the primary.
+            self._log_pin_kept("primary retry cooldown not yet due")
             return
         if not retry.usage_aware_fallback:
             if self._route_state.active is not None:
@@ -7186,7 +7758,11 @@ class SessionStreamFn:
                     # proof: having an unblocked credential does not guarantee
                     # the primary can serve, and clearing early persists fake
                     # recovery switches on clock skew, stale cache, 429, or 5xx.
-                    self._route_state.schedule_primary_probe("primary model recovered")
+                    # Preserve an already-pending probe reason (e.g. background
+                    # recovery probe) rather than overwriting it on mid-turn or
+                    # message-boundary entry.
+                    if not self._route_state.primary_probe_pending:
+                        self._route_state.schedule_primary_probe("primary model recovered")
                 else:
                     self._route_state.cancel_primary_probe()
             return
@@ -7235,11 +7811,27 @@ class SessionStreamFn:
                 access = await self._auth_store.get_oauth_access(
                     model.provider, self._session_id, model_id=model.model_id
                 )
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 - preflight fails open
+                self._log_pin_kept(f"credential lookup failed ({type(exc).__name__})")
                 return
             if access is None:
                 storage = self._storage_provider(model.provider)
                 rows = self._auth_store.list_credentials(storage)
+                # A signed-out (dead-grant) row can never serve and is not
+                # "blocked", so letting it into the all-blocked test below made
+                # one logged-out sibling veto the recovery of every live row: the
+                # pin then stayed with no probe and no notice. Judge recovery
+                # over the LIVE rows, and tell the operator about the dead one.
+                is_dead = getattr(self._auth_store, "grant_is_dead", None)
+                try:
+                    dead_ids = (
+                        {row.id for row in rows if is_dead(row.id)} if callable(is_dead) else set()
+                    )
+                except Exception:  # noqa: BLE001 - like ``dead_grant_rows``: none dead
+                    dead_ids = set()
+                if dead_ids:
+                    await self._announce_partial_sign_out()
+                rows = [row for row in rows if row.id not in dead_ids]
                 if rows and all(
                     self._auth_store.is_blocked_for_model(row.id, storage, model.model_id)
                     for row in rows
@@ -7278,9 +7870,11 @@ class SessionStreamFn:
                         usage_memo=usage_memo,
                     )
                     if fallback is not None:
+                        self._route_state.cancel_primary_probe()
                         await self._route_state.activate(
                             fallback,
                             f"{model.provider} credentials temporarily unavailable",
+                            cooldown_ms=self.PREFLIGHT_QUOTA_COOLDOWN_MS,
                             quota=True,
                         )
                     else:
@@ -7300,8 +7894,28 @@ class SessionStreamFn:
                             )
                 else:
                     self._route_state.cancel_primary_probe()
+                    self._log_pin_kept(
+                        "no live credential"
+                        if not rows
+                        else "no credential resolved while some row is unblocked"
+                    )
                 return
-            if access.kind != "oauth" or access.credential_id in attempted_ids:
+
+            def _maybe_probe_on_indeterminate() -> bool:
+                # HIGH-2: Never strand a session on fallback forever when the
+                # primary uses an API key, has no usage endpoint, or returns an
+                # indeterminate report — once primary cooldown is due, arm one
+                # wire probe matching ``usageAwareFallback: false``.
+                if self._route_state.active is not None and self._route_state.primary_retry_due():
+                    if not self._route_state.primary_probe_pending:
+                        self._route_state.schedule_primary_probe("primary model recovered")
+                    return True
+                return False
+
+            if access.credential_id in attempted_ids:
+                return
+            if access.kind != "oauth":
+                _maybe_probe_on_indeterminate()
                 return
             attempted_ids.add(access.credential_id)
 
@@ -7324,6 +7938,8 @@ class SessionStreamFn:
                 credential_id=access.credential_id,
             )
             if report is None:
+                if not _maybe_probe_on_indeterminate():
+                    self._log_pin_kept("usage report unavailable")
                 return
             health = usage_health(
                 report,
@@ -7331,6 +7947,27 @@ class SessionStreamFn:
                 reserve_percent=retry.usage_reserve_percent,
             )
             if health.state == "healthy":
+                from local_operator.providers.failover import parse_selector
+
+                # MEDIUM-4: When already settled on a same-provider reserve hop,
+                # require remaining quota to clear reserve + hysteresis before
+                # flipping back to primary so boundary noise doesn't ping-pong
+                # prompt cache.
+                if (
+                    self._route_state.active is not None
+                    and health.remaining_fraction is not None
+                    and parse_selector(self._route_state.active.selector)[0] == model.provider
+                ):
+                    hysteresis_floor = min(
+                        1.0,
+                        (
+                            min(100.0, max(0.0, float(retry.usage_reserve_percent)))
+                            + self.RECOVERY_HYSTERESIS_PERCENT
+                        )
+                        / 100.0,
+                    )
+                    if health.remaining_fraction < hysteresis_floor:
+                        return
                 # Arm a one-shot probe rather than settling ahead of wire proof;
                 # ``stream_with_failover`` calls ``clear_settled`` once the
                 # primary completes a non-error stream. Also drop the
@@ -7338,12 +7975,18 @@ class SessionStreamFn:
                 # low/exhausted is a real new transition to announce, not a
                 # duplicate of what we said before recovery.
                 self._clear_quota_latch(selector)
-                self._route_state.schedule_primary_probe("primary model recovered")
+                # Preserve an already-pending probe reason (e.g. background
+                # recovery probe) rather than overwriting it on message-boundary
+                # usage re-evaluation.
+                if not self._route_state.primary_probe_pending:
+                    self._route_state.schedule_primary_probe("primary model recovered")
                 return
             if health.state == "unknown":
                 # Fail-open, indeterminate: NOT a transition. Leave the latch as
                 # it stands so an unreadable probe between two low readings does
                 # not reset the dedup and let the next low reading re-announce.
+                if not _maybe_probe_on_indeterminate():
+                    self._log_pin_kept("usage health unknown")
                 return
 
             shared_remaining, tier_binding = shared_tier_saturation(
@@ -7499,7 +8142,12 @@ class SessionStreamFn:
                         f"— continuing until {model.provider} quota is exhausted",
                         "info",
                     )
-                    self._route_state.schedule_primary_probe("primary model still has quota")
+                    if (
+                        self._route_state.active is None
+                        or health.remaining_fraction is None
+                        or health.remaining_fraction >= self.RECOVERY_HYSTERESIS_PERCENT / 100.0
+                    ):
+                        self._route_state.schedule_primary_probe("primary model still has quota")
                     return
                 # The last account's family depletion is still a definite
                 # verdict even when no fallback exists. Persist only its binding
@@ -7512,6 +8160,14 @@ class SessionStreamFn:
                     health,
                     max(60_000, health.reset_after_ms or self.DEFAULT_USAGE_BLOCK_MS),
                 )
+                # HIGH-4: Check whether the primary provider still has a healthy
+                # lower-tier API key before jumping to an outer fallback provider.
+                if await self._has_primary_api_key_fallback(model):
+                    if self._route_state.active is not None:
+                        self._route_state.schedule_primary_probe(
+                            "primary provider api key available"
+                        )
+                    return
                 fallback = await self._first_available_fallback(
                     model,
                     reserve_percent=retry.usage_reserve_percent,
@@ -7547,9 +8203,11 @@ class SessionStreamFn:
                         "no configured model fallback is available",
                     )
                     return
+                self._route_state.cancel_primary_probe()
                 await self._route_state.activate(
                     fallback,
                     f"{model.provider} {condition}{remaining} for {model.model_id}",
+                    cooldown_ms=self.PREFLIGHT_QUOTA_COOLDOWN_MS,
                     quota=True,
                 )
                 return
@@ -7721,6 +8379,7 @@ class SessionStreamFn:
                 f"{model.provider} {condition}{remaining} — continuing until "
                 f"{model.provider} quota is exhausted",
                 keep_effort=False,
+                remaining_fraction=health.remaining_fraction,
             )
             return False
 
@@ -7769,7 +8428,13 @@ class SessionStreamFn:
                             f"— resuming {model.provider}",
                             "info",
                         )
-                        self._route_state.schedule_primary_probe("recovered account has quota")
+                        if (
+                            self._route_state.active is None
+                            or rec_health.remaining_fraction is None
+                            or rec_health.remaining_fraction
+                            >= self.RECOVERY_HYSTERESIS_PERCENT / 100.0
+                        ):
+                            self._route_state.schedule_primary_probe("recovered account has quota")
                     return False
                 # Recovered but depleted: the shared policy re-blocks and
                 # activates the fallback; whether a sibling then takes over
@@ -7787,6 +8452,13 @@ class SessionStreamFn:
                     usage_memo,
                     boundary_sticky_id,
                 )
+            # HIGH-4: Every OAuth account on this provider is depleted; check
+            # whether a lower-tier API key on the same provider can serve before
+            # jumping to an outer fallback provider.
+            if await self._has_primary_api_key_fallback(model):
+                if self._route_state.active is not None:
+                    self._route_state.schedule_primary_probe("primary provider api key available")
+                return False
 
         if not siblings and fallback is None:
             from local_operator.providers.failover import PINNED_FALLBACK_SAME_FAMILY
@@ -7866,6 +8538,7 @@ class SessionStreamFn:
                 f"{model.provider} {condition}{remaining} — staying on this account to "
                 "keep the prompt cache warm",
                 keep_effort=True,
+                remaining_fraction=health.remaining_fraction,
             )
             return False
 
@@ -7923,15 +8596,23 @@ class SessionStreamFn:
         fallback_provider, _model_id = parse_selector(fallback.selector)
         if fallback_provider != model.provider:
             take_out_of_rotation(access.credential_id)
+        self._route_state.cancel_primary_probe()
         await self._route_state.activate(
             fallback,
             f"{model.provider} {condition}{remaining}",
+            cooldown_ms=self.PREFLIGHT_QUOTA_COOLDOWN_MS,
             quota=True,
         )
         return False
 
     async def _settle_on_reserve_account(
-        self, model: ModelSpec, fallback: Any, text: str, *, keep_effort: bool
+        self,
+        model: ModelSpec,
+        fallback: Any,
+        text: str,
+        *,
+        keep_effort: bool,
+        remaining_fraction: float | None = None,
     ) -> None:
         """Keep serving on an account that is low but still holds quota.
 
@@ -7963,8 +8644,23 @@ class SessionStreamFn:
         if fallback is not None and not keep_effort:
             fallback_provider, _model_id = parse_selector(fallback.selector)
             if fallback_provider == model.provider:
-                await self._route_state.activate(fallback, text, quota=True)
+                self._route_state.cancel_primary_probe()
+                await self._route_state.activate(
+                    fallback,
+                    text,
+                    cooldown_ms=self.PREFLIGHT_QUOTA_COOLDOWN_MS,
+                    quota=True,
+                )
                 return
+        # MEDIUM-4: When already settled on a warm fallback after depletion, do
+        # not bounce back to primary on a tiny 1% rolling tick; wait until
+        # remaining quota clears the hysteresis floor (>= 5%) or is uncapped.
+        if (
+            self._route_state.active is not None
+            and remaining_fraction is not None
+            and remaining_fraction < self.RECOVERY_HYSTERESIS_PERCENT / 100.0
+        ):
+            return
         await self._announce_quota_change(
             f"{model.provider}/{model.model_id}", "account:reserve", text, "info"
         )
@@ -8573,6 +9269,8 @@ class SessionStreamFn:
         # therefore stops the recovery with that failure as its reason
         # instead of re-pointing the call at another credential or model.
         if request.purpose == "turn":
+            self._primary_spec = request.model
+            self._ensure_recovery_probe()
             # Conversation turns only: an aside, a compaction summary or a
             # helper carries a different prompt, so comparing it with the
             # turn chain would report a break that is by design. Isolated
@@ -8586,7 +9284,12 @@ class SessionStreamFn:
             )
             self._note_cache_prefix(request)
         if request.purpose == "turn" and not request.same_route_retry:
-            await self.preflight_usage(request.model)
+            self._arm_midturn_reprobe()
+            self._in_stream_call_preflight = True
+            try:
+                await self.preflight_usage(request.model)
+            finally:
+                self._in_stream_call_preflight = False
         current_credential_id = (
             self._auth_store.session_credential_id(request.model.provider, self._session_id)
             if request.cache_diagnostics_previous_id is not None
@@ -9604,6 +10307,24 @@ class SessionStreamFn:
         if self._closed:
             return
         self._closed = True
+        # Cancel and await any background recovery probe BEFORE releasing or
+        # closing the shared HTTP transport so an in-flight probe cannot touch
+        # a closed client.
+        probe, self._recovery_probe = self._recovery_probe, None
+        if probe is not None:
+            await probe.aclose()
+        bg_task = getattr(self, "_bg_usage_refresh_task", None)
+        if bg_task is not None and not bg_task.done():
+            bg_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await bg_task
+        self._bg_usage_refresh_task = None
+        mirror = getattr(self, "_parent_route_mirror", None)
+        if callable(mirror):
+            try:
+                mirror()
+            except Exception:  # noqa: BLE001
+                logger.debug("child->parent route mirror failed on close", exc_info=True)
         # This stream fn's Google comparison chain can never be used again;
         # evict it now instead of leaving it to the module-level LRU bound.
         from local_operator.providers.clients import forget_google_cache_chain

@@ -222,22 +222,44 @@ def test_p2_a_judge_that_cannot_answer_blocks(world: SimpleNamespace, failure: s
 # P3 ----------------------------------------------------------------------
 
 
-def test_p3_no_operator_words_refuses_without_a_model_call(world: SimpleNamespace) -> None:
-    judge = Judge("ALLOW operator")
+def test_p3_no_operator_words_routes_to_reviewer_and_blocks_without_approval(
+    world: SimpleNamespace,
+) -> None:
+    """Empty operator words are no longer a deterministic short-circuit: they
+    route to System 1 / fallback judge with an empty ``<operator>`` block so
+    read-only or benign calls aren't false-positived, while unapproved edits
+    are blocked by the reviewer (and fail closed when no reviewer exists)."""
+    blocking_judge = Judge("BLOCK: no operator request authorizes this policy edit")
     empty = prov.OperatorBrief()
     empty.excluded["delegating-agent message"] = 1
     for tool, args, ident in _rows(world):
         outcome = _run(
             check_tool_call(
-                tool, args, _ctx(world, operator=empty), judge=judge, settings=_settings(world)
+                tool,
+                args,
+                _ctx(world, operator=empty),
+                judge=blocking_judge,
+                settings=_settings(world),
             )
         )
         assert outcome is not None and outcome.blocked, ident
         assert outcome.rule == POLICY_WRITE_RULE, ident
-        assert "no trusted operator words" in outcome.text, ident
         assert "could not reach a verdict" not in outcome.text, ident
-    assert judge.calls == []
-    # An approved ``ask`` answer is an operator row and unlocks the judge.
+    assert len(blocking_judge.calls) == len(_rows(world))
+    # Fail closed when neither System 1 nor fallback judge is available.
+    no_judge_out = _run(
+        check_tool_call(
+            "write",
+            _write(world.rules / "x.md"),
+            _ctx(world, operator=empty),
+            judge=None,
+            settings=_settings(world),
+        )
+    )
+    assert no_judge_out is not None and no_judge_out.blocked
+    assert no_judge_out.rule == POLICY_WRITE_RULE
+    # An approved ``ask`` answer is an operator row and passes through to the judge.
+    allow_judge = Judge("ALLOW operator")
     answered = prov.OperatorBrief()
     answered.words.append(
         prov.OperatorWords("operator, answer to ask a-1", "yes, edit the rule", ask_id="a-1")
@@ -247,11 +269,11 @@ def test_p3_no_operator_words_refuses_without_a_model_call(world: SimpleNamespac
             "write",
             _write(world.rules / "x.md"),
             _ctx(world, operator=answered),
-            judge=judge,
+            judge=allow_judge,
             settings=_settings(world),
         )
     )
-    assert outcome is not None and not outcome.blocked and len(judge.calls) == 1
+    assert outcome is not None and not outcome.blocked and len(allow_judge.calls) == 1
 
 
 # P4 ----------------------------------------------------------------------

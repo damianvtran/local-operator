@@ -5633,6 +5633,38 @@ async def test_a_move_rewrites_the_desktop_marker(move_api) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_move_preserves_computer_shape_and_ordinary_marker_bytes(move_api) -> None:
+    client, app, root = move_api
+    before, after = root / "before", root / "after"
+    before.mkdir()
+    after.mkdir()
+    pool = app.state.desktop_sessions
+
+    computer_id = await pool.create(str(before))
+    computer_marker = _marker_path(root, computer_id)
+    module.write_desktop_marker(computer_marker.parent, before, shape="computer")
+    response = await client.post(
+        f"/v1/desktop/sessions/{computer_id}/working-directory",
+        json=_move_body(str(after)),
+    )
+    assert response.status_code == 200, response.text
+    assert json.loads(computer_marker.read_text()) == {
+        "version": 1,
+        "cwd": str(after),
+        "shape": "computer",
+    }
+
+    ordinary_id = await pool.create(str(before))
+    ordinary_marker = _marker_path(root, ordinary_id)
+    response = await client.post(
+        f"/v1/desktop/sessions/{ordinary_id}/working-directory",
+        json=_move_body(str(after)),
+    )
+    assert response.status_code == 200, response.text
+    assert ordinary_marker.read_bytes() == json.dumps({"version": 1, "cwd": str(after)}).encode()
+
+
+@pytest.mark.asyncio
 async def test_an_evicted_bridge_respawns_in_the_moved_directory(move_api, monkeypatch) -> None:
     """Both stale copies at once, which is why the route writes both.
 
@@ -6681,6 +6713,7 @@ async def test_an_unconfirmed_move_is_repaired_from_the_live_owners_record(
     after.mkdir()
     pool = app.state.desktop_sessions
     sid = await pool.create(str(before))
+    module.write_desktop_marker(_marker_path(root, sid).parent, before, shape="computer")
     async with pool.session(sid) as bridge:
         await _bind_refusing_client(bridge)
         # The owner's OWN account of itself. ``os.getpid()`` is alive and the
@@ -6719,6 +6752,7 @@ async def test_an_unconfirmed_move_is_repaired_from_the_live_owners_record(
         assert json.loads(marker.read_text())["cwd"] == str(
             before
         ), "the durable copy was left stale"
+        assert json.loads(marker.read_text())["shape"] == "computer"
 
 
 @pytest.mark.asyncio
@@ -7336,6 +7370,9 @@ async def test_the_events_route_negotiates_the_replacement_flag(move_api, monkey
     # from both additive flags, and a spy that watched only ``frontend_replace``
     # would let the supplements half be dropped without a failure.
     negotiated: list[tuple[bool, bool, bool, bool, bool]] = []
+    # The inline-UI declarations ride the same seam but are recorded apart, so
+    # the five-flag tuples asserted below keep meaning exactly what they did.
+    inline_ui_flags: list[tuple[bool, bool, bool | None]] = []
     real_subscribe = module.DesktopSessionBridge.subscribe
 
     def spy(
@@ -7346,6 +7383,9 @@ async def test_the_events_route_negotiates_the_replacement_flag(move_api, monkey
         diff_bindings: bool = False,
         journal_order: bool = False,
         peer_journal_source: bool = False,
+        inline_ui: bool = False,
+        inline_ui_provider_login: bool = False,
+        inline_ui_provider_login_requested: bool | None = None,
     ):  # noqa: ANN001
         # THE SPY MIRRORS THE COLLABORATOR'S SIGNATURE, which gained the
         # complete declaration's flag with the peer-source contract: a spy
@@ -7358,6 +7398,9 @@ async def test_the_events_route_negotiates_the_replacement_flag(move_api, monkey
         negotiated.append(
             (frontend_replace, supplements, diff_bindings, journal_order, peer_journal_source)
         )
+        inline_ui_flags.append(
+            (inline_ui, inline_ui_provider_login, inline_ui_provider_login_requested)
+        )
         return real_subscribe(
             self,
             frontend_replace=frontend_replace,
@@ -7365,6 +7408,9 @@ async def test_the_events_route_negotiates_the_replacement_flag(move_api, monkey
             diff_bindings=diff_bindings,
             journal_order=journal_order,
             peer_journal_source=peer_journal_source,
+            inline_ui=inline_ui,
+            inline_ui_provider_login=inline_ui_provider_login,
+            inline_ui_provider_login_requested=inline_ui_provider_login_requested,
         )
 
     async def no_frames(*args, **kwargs):  # noqa: ANN002, ANN003
@@ -7436,6 +7482,23 @@ async def test_the_events_route_negotiates_the_replacement_flag(move_api, monkey
             False,
             True,
         ), "the complete peer-source declaration was dropped"
+
+        # The inline-UI pair is the fifth hand-off on this seam. Every request
+        # above omitted both, so each carried the route's defaults. The base
+        # flag arrives as sent; the provider flag the subscription ACTS on also
+        # needs the authenticated owner's advertisement (this bridge has none),
+        # while the raw request is kept so a cold/attach acquisition can
+        # revalidate it before the first replay or snapshot.
+        assert set(inline_ui_flags) == {(False, False, False)}, "a default carried inline UI"
+        for params, expected in (
+            ({"inline_ui": 1}, (True, False, False)),
+            ({"inline_ui": 1, "inline_ui_provider_login": 1}, (True, False, True)),
+            # A provider opt-in without the base opt-in grants nothing.
+            ({"inline_ui_provider_login": 1}, (False, False, True)),
+        ):
+            inline = await client.get(url, params=params)
+            assert inline.status_code == 200, inline.text
+            assert inline_ui_flags[-1] == expected, params
 
 
 @pytest.mark.asyncio
@@ -11942,8 +12005,13 @@ async def test_inline_widget_history_and_stream_negotiate_on_desktop_http(move_a
     url = f"/v1/desktop/sessions/{sid}"
     capability = await client.get("/v1/capabilities")
     assert capability.json()["result"]["features"]["inline_ui"] == 1
+    assert capability.json()["result"]["features"]["inline_ui_provider_login"] == 1
     old = await client.get(f"{url}/history")
     modern = await client.get(f"{url}/history", params={"inline_ui": 1})
+    explicit_false = await client.get(f"{url}/history", params={"inline_ui_provider_login": 0})
+    provider_only = await client.get(f"{url}/history", params={"inline_ui_provider_login": 1})
+    assert explicit_false.content == old.content
+    assert provider_only.content == old.content
     assert old.status_code == modern.status_code == 200
     plain = old.json()["result"]
     rich = modern.json()["result"]
@@ -11973,6 +12041,18 @@ async def test_inline_widget_history_and_stream_negotiate_on_desktop_http(move_a
         },
     )
     assert invalid.status_code == invalid_send.status_code == 422
+    for path in (url, f"{url}/history", f"{url}/events"):
+        invalid_provider = await client.get(path, params={"inline_ui_provider_login": 2})
+        assert invalid_provider.status_code == 422
+    invalid_span = await client.get(
+        f"{url}/history/span",
+        params={
+            "from_id": answer.id,
+            "to_id": answer.id,
+            "inline_ui_provider_login": 2,
+        },
+    )
+    assert invalid_span.status_code == 422
 
     # ASGITransport buffers until the generator ends; terminate after real
     # SSE serialization of one already-fanned-out event and replacement seed.

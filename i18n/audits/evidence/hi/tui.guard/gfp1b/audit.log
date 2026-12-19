@@ -1,0 +1,33 @@
+hi/tui.guard: 143 keys, unchanged 114 vs ec7208ce721be70cfa2e2a7da06411e14db079aa; added 29 fp_*
+CLDR ['one', 'other']; 209 integer samples verified via synthetic plural. Scratch ru request, en-only fixture: '21 items' (en); missing arg and unknown key -> code/None; malformed ICU rejected
+Offline runtime.render_message; Rich cells raw / pseudo (doubled text); not terminal layout or shaping.
+tui.guard.fp_accept 14/33 एजेंट रिपोर्ट चालू करें
+tui.guard.fp_active 46/97 एजेंट रिपोर्ट · इस कंप्यूटर पर Example Labs 42 के लिए चालू
+tui.guard.fp_already_submitted 11/27 पहले ही भेजी गई
+tui.guard.fp_busy 30/65 आपके एजेंट रिपोर्टिंग चुनाव की जाँच हो रही है…
+tui.guard.fp_cancel 5/15 बंद रखें
+tui.guard.fp_check 18/41 एजेंट रिपोर्टिंग की स्थिति जाँचें
+tui.guard.fp_delivery 40/85 एजेंट की सबसे हाल की रिपोर्ट · 2030-04-19 · भेजी गई
+tui.guard.fp_delivery_unknown 15/35 डिलीवरी की स्थिति अज्ञात
+tui.guard.fp_expired 11/27 समय सीमा समाप्त
+tui.guard.fp_failed 3/11 विफल
+tui.guard.fp_granting 70/145 एजेंट रिपोर्ट · Radient की पुष्टि का इंतज़ार है। आपके फ़ैसले की पुष्टि होने तक कुछ भी नहीं भेजा जाएगा।
+tui.guard.fp_intro 120/245 Guard इस कंप्यूटर पर चुने गए कार्य सत्रों की जाँच करता है। शेयरिंग में बिना चुनी टीमें और अस्थायी सत्र शामिल नहीं होते। सत्र को निजी चिह्नित करने से आगे भेजना बंद हो जाता है।
+tui.guard.fp_label 25/55 एजेंटों को ग़लत रोक की रिपोर्ट करने दें
+tui.guard.fp_limit 130/265 चालू होने पर, एजेंट आपके सत्र पूरा करने से पहले ग़लत रोक की रिपोर्ट कर सकते हैं। निजता में बदलाव, रोकने या बंद करने से पहले से भेजी गई या रास्ते में मौजूद रिपोर्ट वापस नहीं ली जा सकतीं।
+tui.guard.fp_off 25/55 एजेंट रिपोर्ट · इस कंप्यूटर पर बंद
+tui.guard.fp_pending 77/159 एजेंट रिपोर्ट · इस कंप्यूटर पर बंद। इन रिपोर्टों की अनुमति वापस लेने की पुष्टि अभी Radient से मिलनी बाक़ी है।
+tui.guard.fp_private 27/59 निजी · इस सत्र से आगे कोई शेयरिंग नहीं
+tui.guard.fp_quota 12/29 दैनिक सीमा पूरी हुई
+tui.guard.fp_receipt 30/65 एजेंट रिपोर्टिंग का चुनाव · रसीद SYN-0042
+tui.guard.fp_refused 8/21 नहीं भेजी गई
+tui.guard.fp_report_receipt 19/43 रिपोर्ट की रसीद SYN-0042
+tui.guard.fp_retry 34/73 एजेंट रिपोर्ट की अनुमति वापस लेने की फिर कोशिश करें
+tui.guard.fp_review 13/31 एजेंट रिपोर्टिंग देखें…
+tui.guard.fp_sending 10/25 भेजी जा रही है…
+tui.guard.fp_separate 143/291 ग़लत रोक के बारे में एजेंटों की रिपोर्ट तब तक बंद रहती हैं, जब तक आप उन्हें /guard work में अलग से नहीं चुनते। एडमिन सिर्फ़ श्रेणी और दिन देखते हैं, भले ही आप दूसरे इवेंट के लिए अपना नाम शेयर करें।
+tui.guard.fp_submitted 5/15 भेजी गई
+tui.guard.fp_terms 564/1133 इस कंप्यूटर पर एजेंट, आपकी चुनी हुई कार्य टीमों के लिए, Guard की ग़लत रोक की रिपोर्ट Example Labs 42 को भेज सकते हैं। वे अपने आप या आपके कहने पर रिपोर्ट कर सकते हैं, हर बार पुष्टि माँगे बिना। रिपोर्ट तुरंत भेजी जा सकती हैं, आपके सत्र पूरा करने से पहले। Guard पहले इस कंप्यूटर पर बातचीत और उसमें सौंपे गए काम की जाँच करता है। इस जाँच में कोई सामग्री नहीं भेजी जाती। एडमिन हर एजेंट रिपोर्ट की श्रेणी और दिन देखते हैं, भले ही योगदान सिर्फ़ एक व्यक्ति का हो। रिपोर्ट में आपका नाम, टीम, कमांड या चैट नहीं दिखता, लेकिन छोटे समूह में एडमिन अंदाज़ा लगा सकते हैं कि कौन शामिल था। रिपोर्ट, रिपोर्ट वाले दिन के बाद अधिकतम 180 दिन तक रखी जाती हैं। सत्र को निजी करना, शेयरिंग रोकना या इसे बंद करना नई रिपोर्ट भेजना बंद कर देता है, लेकिन पहले से भेजी गई या रास्ते में मौजूद रिपोर्ट वापस नहीं ली जा सकतीं।
+tui.guard.fp_unavailable 23/51 एजेंट रिपोर्ट अभी उपलब्ध नहीं हैं।
+tui.guard.fp_withdraw 14/33 एजेंट रिपोर्ट बंद करें
+OK hi: 143 ICU renders and signatures, zero plural arms/manual bidi controls, 29 expanded previews

@@ -158,7 +158,6 @@ async def _run(home: Path, sid: str, messages: list[Any], judge: _StubJudge) -> 
         _ctx(home, sid, messages, command),
         judge=judge,
         settings=GuardSettings(),
-        forked_judge=judge,
     )
 
 

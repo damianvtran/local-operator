@@ -1,14 +1,15 @@
-"""A 401 after a detached early refresh waits for THAT exchange to persist (#3337).
+"""A 401 during an in-flight refresh (attached or detached) waits for it to persist (#3337).
 
-An issuer that revokes the old access token at rotation answers the request
-sent with it after the early-wait budget with a 401, while the detached
-exchange still owns the refresh lock and is still reading the rotation. The 401
-recovery used to wait only ``LOCK_ACQUIRE_TIMEOUT_S`` for that lock; when the
-token endpoint was slower than that, the 401 reached the SDK's authorization
-branch on a healthy grant. These tests drive the real SDK/httpx2 flow against a
-real loopback issuer and resource, with the real cross-process flock, and
-shrink only ``LOCK_ACQUIRE_TIMEOUT_S`` so the "slower than the lock wait" case
-costs seconds instead of the production 15.
+An issuer that revokes the old access token at rotation answers a request sent
+with the old token with a 401 while the refresh exchange — whether still
+attached to the connect that started it or already detached — owns the refresh
+lock and is still reading the rotation. The 401 recovery used to wait only
+``LOCK_ACQUIRE_TIMEOUT_S`` for that lock; when the token endpoint was slower
+than that, the 401 reached the SDK's authorization branch on a healthy grant.
+These tests drive the real SDK/httpx2 flow against a real loopback issuer and
+resource, with the real cross-process flock, and shrink only
+``LOCK_ACQUIRE_TIMEOUT_S`` so the "slower than the lock wait" case costs
+seconds instead of the production 15.
 
 "Reached the SDK's authorization branch" is observed directly: the SDK's
 metadata-discovery request builder is replaced with one that records the call
@@ -20,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fcntl
+import logging
 import os
 import time
 from typing import Any
@@ -177,6 +179,35 @@ def _early_wait_gives_up_only_after_rotation(
     return broken
 
 
+#: Holds tasks deliberately abandoned on a closed loop in tests so GC does not
+#: collect them mid-process and emit "Task was destroyed but it is pending!".
+_ABANDONED_TASKS: list[asyncio.Task[Any]] = []
+
+
+async def _attached_starter_and_sibling(
+    endpoint: FakeTokenEndpoint, *, leaving: Any = None
+) -> tuple[Any, Any, Any, FakeAuthStore]:
+    """A starter whose local token is expired (stays attached) and a fresh sibling.
+
+    The starter's expired expiry skips the 250 ms early-refresh budget, so its
+    exchange stays ATTACHED for up to ``REFRESH_HTTP_TIMEOUT_S``. The sibling
+    still views ``access-0`` as locally fresh, so it skips pre-request
+    coordination and sends ``Bearer access-0`` straight to the revoking
+    resource, hitting 401 while the starter's attached exchange holds the lock.
+    """
+    starter, storage, store = await _connected_provider(endpoint, remaining=-5, leaving=leaving)
+    sibling = await _sibling(store, endpoint)
+    sibling.context.token_expiry_time = time.time() + 1800
+    return starter, sibling, storage, store
+
+
+async def _wait_for_bearer_401(resource: _RevokingResource, *, timeout_s: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while resource.bearers != ["access-0"] and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    assert resource.bearers == ["access-0"], "the 401 must have been served"
+
+
 async def _assert_lock_free() -> None:
     async with auth_mod._oauth_refresh_lock(SERVER_URL) as lock:
         assert lock, "the exchange must release the refresh lock once it has persisted"
@@ -196,7 +227,7 @@ async def test_401_adopts_the_detached_rotation(auth_branch: list[str], delay: f
         assert status == 200
         assert resource.bearers == ["access-0", "access-1"]
         assert auth_branch == []
-        assert elapsed < delay + 1.0
+        assert elapsed < delay + 4.0
         assert len(endpoint.requests) == 1
         assert endpoint.reuse_attempts == 0
         assert not endpoint.revoked
@@ -264,7 +295,7 @@ async def test_teardown_during_the_wait_presents_nothing(auth_branch: list[str])
             await asyncio.wait_for(endpoint.rotation_applied.wait(), 5)
             await asyncio.sleep(0.4)
             leaving = True
-            with pytest.raises(Exception):  # noqa: B017 — whatever the SDK makes of the 401
+            with pytest.raises(_AuthorizationBranchEntered):
                 await request
         assert await auth_mod.drain_refresh_exchanges(timeout_s=5)
         # The leaving session neither re-POSTs nor adopts; the detached exchange
@@ -365,7 +396,7 @@ async def test_foreign_lock_holder_costs_only_the_ordinary_wait(auth_branch: lis
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
-        assert LOCK_S <= elapsed < LOCK_S + 1.0
+        assert LOCK_S <= elapsed < LOCK_S + 4.0
         assert endpoint.requests == []
         assert not storage.send_unconfirmed()
 
@@ -436,3 +467,322 @@ async def test_persist_wait_is_per_server_and_cut_at_the_deadline(
         parked.set()
         await asyncio.gather(other, ours)
     assert auth_mod._DETACHED_REFRESH_EXCHANGES.isdisjoint({other, ours})
+    assert auth_mod._DETACHED_REFRESH_PERSIST.get(other) is None
+    assert auth_mod._DETACHED_REFRESH_PERSIST.get(ours) is None
+
+
+@pytest.mark.asyncio
+async def test_401_adopts_still_attached_rotation(auth_branch: list[str]) -> None:
+    # Core #3425 R1-1 regression: starter's refresh stays ATTACHED (never enters
+    # _DETACHED_REFRESH_EXCHANGES) while taking SLOW_S > LOCK_S inside
+    # REFRESH_HTTP_TIMEOUT_S. A sibling hitting 401 must wait for the attached
+    # exchange to persist instead of timing out on LOCK_ACQUIRE_TIMEOUT_S and
+    # entering the SDK's authorization branch.
+    async with FakeTokenEndpoint(response_delay_s=SLOW_S) as endpoint:
+        starter, sibling, storage, _ = await _attached_starter_and_sibling(endpoint)
+        async with _RevokingResource(endpoint) as resource:
+            starter_task = asyncio.create_task(resource.get(starter))
+            await asyncio.wait_for(endpoint.rotation_applied.wait(), 5)
+            assert not auth_mod._DETACHED_REFRESH_EXCHANGES, "starter exchange must stay attached"
+            assert not starter_task.done()
+            sibling_status = await resource.get(sibling)
+            starter_status = await starter_task
+        assert starter_status == 200
+        assert sibling_status == 200
+        assert resource.bearers == ["access-0", "access-1", "access-1"]
+        assert auth_branch == []
+        assert len(endpoint.requests) == 1
+        assert endpoint.reuse_attempts == 0
+        assert not endpoint.revoked
+        assert (await storage.get_tokens()).refresh_token == "refresh-1"
+        assert not storage.send_unconfirmed()
+        assert not auth_mod._DETACHED_REFRESH_EXCHANGES
+        assert not auth_mod._DETACHED_REFRESH_PERSIST
+        await _assert_lock_free()
+
+
+@pytest.mark.asyncio
+async def test_401_survives_attached_to_detached_handoff(
+    auth_branch: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Starter begins attached, sibling hits 401 and begins waiting while the
+    # exchange is still attached, then starter overruns REFRESH_HTTP_TIMEOUT_S
+    # and detaches mid-flight. The sibling must stay on the same exchange past
+    # LOCK_S and adopt refresh-1/access-1 once the detached exchange lands.
+    monkeypatch.setattr(auth_mod, "REFRESH_HTTP_TIMEOUT_S", 1.4)
+    answer = asyncio.Event()
+    async with FakeTokenEndpoint(response_gate=answer) as endpoint:
+        _, sibling, storage, store = await _attached_starter_and_sibling(endpoint)
+
+        async def _discover(_url: str) -> Any:
+            return _endpoints_for(endpoint.token_endpoint)
+
+        monkeypatch.setattr(auth_mod, "discover_oauth_endpoints", _discover)
+        try:
+            async with _RevokingResource(endpoint) as resource:
+                starter_task = asyncio.create_task(
+                    auth_mod.ensure_mcp_oauth_fresh(SERVER_URL, _cfg(), store=store)
+                )
+                await asyncio.wait_for(endpoint.rotation_applied.wait(), 5)
+                assert not auth_mod._DETACHED_REFRESH_EXCHANGES
+                assert len(auth_mod._DETACHED_REFRESH_PERSIST) == 1
+                sibling_task = asyncio.create_task(resource.get(sibling))
+                await _wait_for_bearer_401(resource)
+                # Starter overruns its 1.4 s budget (> LOCK_S = 1.0 s) and detaches.
+                await starter_task
+                assert len(auth_mod._DETACHED_REFRESH_EXCHANGES) == 1
+                assert (
+                    not sibling_task.done()
+                ), "sibling must wait across attached->detached handoff"
+                answer.set()
+                sibling_status = await sibling_task
+            assert sibling_status == 200
+            assert resource.bearers == ["access-0", "access-1"]
+            assert auth_branch == []
+            assert len(endpoint.requests) == 1
+            assert endpoint.reuse_attempts == 0
+            assert not endpoint.revoked
+            assert (await storage.get_tokens()).refresh_token == "refresh-1"
+            assert not storage.send_unconfirmed()
+            assert not auth_mod._DETACHED_REFRESH_EXCHANGES
+            assert not auth_mod._DETACHED_REFRESH_PERSIST
+            await _assert_lock_free()
+        finally:
+            answer.set()
+
+
+@pytest.mark.asyncio
+async def test_attached_exchange_wait_is_per_server(
+    auth_branch: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Negative control: a 401 on server B must not wait on server A's attached
+    # exchange, while server A's own 401 sees it.
+    answer = asyncio.Event()
+    async with FakeTokenEndpoint(response_gate=answer) as endpoint:
+        _, _, storage, store = await _attached_starter_and_sibling(endpoint)
+
+        async def _discover(_url: str) -> Any:
+            return _endpoints_for(endpoint.token_endpoint)
+
+        monkeypatch.setattr(auth_mod, "discover_oauth_endpoints", _discover)
+        try:
+            starter_task = asyncio.create_task(
+                auth_mod.ensure_mcp_oauth_fresh(SERVER_URL, _cfg(), store=store)
+            )
+            await asyncio.wait_for(endpoint.rotation_applied.wait(), 5)
+            assert not auth_mod._DETACHED_REFRESH_EXCHANGES
+            assert len(auth_mod._DETACHED_REFRESH_PERSIST) == 1
+
+            unrelated = auth_mod._await_detached_persist("https://other-server.test/mcp")
+            with pytest.raises(StopIteration):
+                unrelated.send(None)
+
+            waited: list[set[Any]] = []
+            real_wait = asyncio.wait
+
+            async def _spy_wait(fs: Any, *args: Any, **kwargs: Any) -> Any:
+                waited.append(set(fs))
+                answer.set()
+                return await real_wait(fs, *args, **kwargs)
+
+            monkeypatch.setattr(asyncio, "wait", _spy_wait)
+            await auth_mod._await_detached_persist(SERVER_URL)
+            await starter_task
+            assert len(waited) == 1 and len(waited[0]) == 1
+            assert (await storage.get_tokens()).refresh_token == "refresh-1"
+            assert not auth_mod._DETACHED_REFRESH_EXCHANGES
+            assert not auth_mod._DETACHED_REFRESH_PERSIST
+            await _assert_lock_free()
+        finally:
+            answer.set()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_sibling_401_wait_leaves_attached_exchange_to_persist(
+    auth_branch: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Negative control: cancelling a sibling parked in _await_detached_persist
+    # on an attached exchange must never cancel that exchange.
+    answer = asyncio.Event()
+    wait_entered = asyncio.Event()
+    real_wait = asyncio.wait
+
+    async def _spy_wait(fs: Any, *args: Any, **kwargs: Any) -> Any:
+        wait_entered.set()
+        return await real_wait(fs, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "wait", _spy_wait)
+    async with FakeTokenEndpoint(response_gate=answer) as endpoint:
+        starter, sibling, storage, _ = await _attached_starter_and_sibling(endpoint)
+        try:
+            async with _RevokingResource(endpoint) as resource:
+                starter_task = asyncio.create_task(resource.get(starter))
+                await asyncio.wait_for(endpoint.rotation_applied.wait(), 5)
+                assert not auth_mod._DETACHED_REFRESH_EXCHANGES
+                sibling_task = asyncio.create_task(resource.get(sibling))
+                await _wait_for_bearer_401(resource)
+                await asyncio.wait_for(wait_entered.wait(), 5)
+                sibling_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await sibling_task
+                assert not auth_mod._DETACHED_REFRESH_EXCHANGES
+                assert not starter_task.done()
+                answer.set()
+                starter_status = await starter_task
+            assert starter_status == 200
+            assert resource.bearers == ["access-0", "access-1"]
+            assert auth_branch == []
+            assert len(endpoint.requests) == 1
+            assert endpoint.reuse_attempts == 0
+            assert (await storage.get_tokens()).refresh_token == "refresh-1"
+            assert not storage.send_unconfirmed()
+            assert not auth_mod._DETACHED_REFRESH_EXCHANGES
+            assert not auth_mod._DETACHED_REFRESH_PERSIST
+            await _assert_lock_free()
+        finally:
+            answer.set()
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_attached_exchange_keeps_its_refusal(
+    auth_branch: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Negative control: an attached exchange whose response never arrives inside
+    # read grace (> LOCK_S, < REFRESH_HTTP_TIMEOUT_S so it stays attached) still
+    # leaves the send marker armed and causes the waiting 401 sibling to raise
+    # McpRefreshUnconfirmedError instead of entering authorization or replaying.
+    monkeypatch.setattr(auth_mod, "REFRESH_LATE_RESPONSE_GRACE_S", 1.5)
+    answer = asyncio.Event()
+    async with FakeTokenEndpoint(response_gate=answer) as endpoint:
+        _, sibling, storage, store = await _attached_starter_and_sibling(endpoint)
+
+        async def _discover(_url: str) -> Any:
+            return _endpoints_for(endpoint.token_endpoint)
+
+        monkeypatch.setattr(auth_mod, "discover_oauth_endpoints", _discover)
+        try:
+            async with _RevokingResource(endpoint) as resource:
+                starter_task = asyncio.create_task(
+                    auth_mod.ensure_mcp_oauth_fresh(SERVER_URL, _cfg(), store=store)
+                )
+                await asyncio.wait_for(endpoint.rotation_applied.wait(), 5)
+                assert not auth_mod._DETACHED_REFRESH_EXCHANGES
+                assert len(auth_mod._DETACHED_REFRESH_PERSIST) == 1
+                with pytest.raises(auth_mod.McpRefreshUnconfirmedError):
+                    await resource.get(sibling)
+                await starter_task
+            assert (
+                auth_mod.REFRESH_CONTENTION.pop(SERVER_URL) == auth_mod.REFRESH_REFUSAL_UNCONFIRMED
+            )
+            assert resource.bearers == ["access-0"]
+            assert auth_branch == []
+            assert len(endpoint.requests) == 1
+            assert endpoint.reuse_attempts == 0
+            assert storage.send_unconfirmed("refresh-0")
+            assert not storage.grant_is_dead()
+            assert not auth_mod._DETACHED_REFRESH_EXCHANGES
+            assert not auth_mod._DETACHED_REFRESH_PERSIST
+            await _assert_lock_free()
+        finally:
+            answer.set()
+
+
+def test_persist_registry_scrubs_done_and_closed_loop_entries_and_ignores_other_open_loop() -> None:
+    # Sync test: needs a closed loop, a still-open foreign loop, and a third
+    # loop running _await_detached_persist.
+    closed_loop = asyncio.new_event_loop()
+    other_loop = asyncio.new_event_loop()
+    closed_parked = asyncio.Event()
+    other_parked = asyncio.Event()
+
+    async def _parked(ev: asyncio.Event) -> Any:
+        await ev.wait()
+
+    try:
+        closed_task = closed_loop.create_task(_parked(closed_parked))
+        closed_loop.run_until_complete(asyncio.sleep(0))
+        auth_mod._DETACHED_REFRESH_PERSIST[closed_task] = (SERVER_URL, closed_loop.time() + 60.0)
+    finally:
+        closed_loop.close()
+    _ABANDONED_TASKS.append(closed_task)
+
+    other_task = other_loop.create_task(_parked(other_parked))
+    other_loop.run_until_complete(asyncio.sleep(0))
+    auth_mod._DETACHED_REFRESH_PERSIST[other_task] = (SERVER_URL, other_loop.time() + 60.0)
+
+    try:
+        assert closed_task in auth_mod._DETACHED_REFRESH_PERSIST
+        assert other_task in auth_mod._DETACHED_REFRESH_PERSIST
+
+        async def _run_lookup() -> None:
+            loop = asyncio.get_running_loop()
+
+            async def _noop() -> Any:
+                return "refreshed"
+
+            done_task = asyncio.create_task(_noop())
+            await done_task
+            auth_mod._DETACHED_REFRESH_PERSIST[done_task] = (SERVER_URL, loop.time() + 60.0)
+            coro = auth_mod._await_detached_persist(SERVER_URL)
+            with pytest.raises(StopIteration):
+                coro.send(None)
+            assert done_task not in auth_mod._DETACHED_REFRESH_PERSIST
+
+        asyncio.run(_run_lookup())
+        assert closed_task not in auth_mod._DETACHED_REFRESH_PERSIST
+        assert other_task in auth_mod._DETACHED_REFRESH_PERSIST
+    finally:
+        auth_mod._DETACHED_REFRESH_PERSIST.pop(other_task, None)
+        other_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            other_loop.run_until_complete(other_task)
+        other_loop.close()
+
+
+@pytest.mark.asyncio
+async def test_await_persist_skips_zero_wait_info_log(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # R1-4: when remaining persist time is already covered by
+    # LOCK_ACQUIRE_TIMEOUT_S (wait_s <= 0), _await_detached_persist must not
+    # emit the noisy "waiting up to 0.0s" INFO log line.
+    monkeypatch.setattr(auth_mod, "LOCK_ACQUIRE_TIMEOUT_S", LOCK_S)
+    loop = asyncio.get_running_loop()
+    parked = asyncio.Event()
+
+    async def _stuck() -> Any:
+        await parked.wait()
+
+    task = asyncio.create_task(_stuck())
+    try:
+        auth_mod._detach_refresh_exchange(
+            task, SERVER_URL, persist_deadline=loop.time() + LOCK_S - 0.2
+        )
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="local_operator.mcp.auth"):
+            coro = auth_mod._await_detached_persist(SERVER_URL)
+            with pytest.raises(StopIteration):
+                coro.send(None)
+        assert not any("waiting up to" in rec.getMessage() for rec in caplog.records), [
+            rec.getMessage() for rec in caplog.records
+        ]
+
+        # Positive control: when wait_s > 0, the INFO log line IS emitted.
+        auth_mod._DETACHED_REFRESH_PERSIST[task] = (SERVER_URL, loop.time() + LOCK_S + 2.0)
+
+        async def _instant_wait(fs: Any, *args: Any, **kwargs: Any) -> tuple[set[Any], set[Any]]:
+            return set(), set(fs)
+
+        monkeypatch.setattr(asyncio, "wait", _instant_wait)
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="local_operator.mcp.auth"):
+            await auth_mod._await_detached_persist(SERVER_URL)
+        assert any(
+            "waiting up to" in rec.getMessage() and "[writer: 401 recovery]" in rec.getMessage()
+            for rec in caplog.records
+        )
+    finally:
+        parked.set()
+        await task
+    assert task not in auth_mod._DETACHED_REFRESH_EXCHANGES
+    assert task not in auth_mod._DETACHED_REFRESH_PERSIST

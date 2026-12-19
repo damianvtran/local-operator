@@ -289,8 +289,9 @@ def test_inline_bridge_citations_follow_bridge_not_sessions() -> None:
     for sessions in (False, True):
         flags = {**_FULL, "has_sessions": sessions}
         bridged = _flat({**flags, "has_bridge": True})
-        assert "[Name](bridge://bcv_…)" in bridged
-        assert "/bcmsg_…" in bridged
+        assert "alerts, threads, messages, channels & DMs" in bridged
+        assert "[Label](bridge://bcv_…[/bcmsg_root[/bcmsg_reply]])" in bridged
+        assert "not bare #channel/seq" in bridged
         assert "bridge://" not in _flat({**flags, "has_bridge": False})
 
 
@@ -330,7 +331,22 @@ def test_gen11_verify_results_optional_todo_and_no_workspace_byte_identity(queue
     assert "compare all viable candidates" not in no_ws
     assert "fully diff saved deliverables" not in no_ws
     assert "6+ items or long multi-stage work" not in no_ws
+    assert "one writer per mutable workspace/file at a time" in no_ws
+    assert "one owner per mutable state" not in no_ws
+    # Updated when line 46 replaced "one owner per mutable state" with
+    # "one writer per mutable workspace/file at a time" inside {{#if has_subagents}}.
     assert (
         hashlib.sha256(no_ws.encode("utf-8")).hexdigest()
-        == "9f8846281022463ff33af96ca5361fd9a58b4be6b3f6d2b6168ea48ab2c88197"
+        == "5ac03b3344587dbb713d4d38d4f3ce0d2c14cd3f6da7391bb606d7c86c9dd523"
     )
+
+
+def test_owner_prohibition_includes_platform_in_ask_arm_only(queued: str) -> None:
+    """The explicit role-owner prohibition names platform alongside feature,
+    service, domain, and security so smaller models do not invent platform-owner
+    gates, and rides only the top-level ask arm."""
+    assert (
+        'Never search for, ask for, or wait on a feature/service/domain/security/platform "owner"'
+    ) in queued
+    child = _flat({"has_ask": False, "no_ask": True})
+    assert 'feature/service/domain/security/platform "owner"' not in child

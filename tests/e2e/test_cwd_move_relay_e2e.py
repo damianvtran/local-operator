@@ -105,8 +105,12 @@ def test_remote_engage_preserves_cwd_intent_through_the_real_mesh(
                 detail = reply["detail"]
             records = [r for r, _ in registry.scan(server_b.root) if r.session_id == sid]
             settled = cwd_move.read_move_intent(server_b.root, sid)
-            wanted = expected if attempt == 0 or choice == "omitted" else str(Path.home())
-            assert records and records[0].cwd == wanted, records
+            # Cold restarts with cwd omitted (#5473) resume in the newest
+            # durable cwd recorded by attempt 0 rather than falling back to
+            # HOME, while still never reviving a superseded move destination.
+            assert records and records[0].cwd == expected, records
+            if choice != "omitted":
+                assert records[0].cwd != str(destination.resolve()), records
             assert settled is not None
             assert settled.stage == ("committed" if choice == "omitted" else "superseded")
             print(

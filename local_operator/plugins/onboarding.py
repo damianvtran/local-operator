@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_MAIL_BUNDLES = {"google-workspace": "gmail_read_draft", "microsoft-365": "mail_read_draft"}
 OPTIONAL_BUNDLES = {
-    "google-workspace": ("gmail_send", "calendar", "drive"),
+    "google-workspace": ("gmail_send", "calendar_readonly", "calendar", "drive"),
     "microsoft-365": ("mail_send", "calendar", "onedrive", "sharepoint"),
 }
 _MISSING_CONFIG = {
@@ -67,6 +67,17 @@ LOCAL_BROWSER_REQUIRED = (
 
 class _BrowserNotOpened(RuntimeError):
     """The host could not launch a browser; don't park the loopback listener."""
+
+
+def _bundle_satisfied(plugin_id: str, bundle: str, granted_bundles: Sequence[str]) -> bool:
+    if bundle in granted_bundles:
+        return True
+    # Full Google Calendar access strictly includes read-only Calendar access.
+    return (
+        plugin_id == "google-workspace"
+        and bundle == "calendar_readonly"
+        and "calendar" in granted_bundles
+    )
 
 
 def _reply(plugin_id: str, state: str, message: str, **facts: Any) -> dict[str, Any]:
@@ -125,6 +136,7 @@ async def setup_native_plugin(
     signal: AbortSignal | None = None,
     on_browser_opened: Callable[[], Awaitable[None]] | None = None,
     validate_current_owner: Callable[[], bool] | None = None,
+    confirm_disclosure: Callable[[Sequence[str]], Awaitable[str | None]] | None = None,
 ) -> dict[str, Any]:
     """Enable just the requested built-in and, when asked, add one OAuth account.
 
@@ -172,6 +184,7 @@ async def setup_native_plugin(
                 signal,
                 on_browser_opened,
                 validate_current_owner,
+                confirm_disclosure,
             )
     except PluginStoreError:
         return _reply(
@@ -200,6 +213,7 @@ async def _setup_claimed(
     signal: AbortSignal | None,
     on_browser_opened: Callable[[], Awaitable[None]] | None,
     validate_current_owner: Callable[[], bool] | None,
+    confirm_disclosure: Callable[[Sequence[str]], Awaitable[str | None]] | None = None,
 ) -> dict[str, Any]:
     store = PluginStore(root)
     baseline = store.load_state(strict=True).builtins.get(plugin_id)
@@ -272,7 +286,11 @@ async def _setup_claimed(
         # Report the default's actual permissions; do not silently repair it,
         # upgrade a grant, or switch the operator's default account.
         default = accounts[0]
-        missing = [bundle for bundle in requested if bundle not in default.bundles]
+        missing = [
+            bundle
+            for bundle in requested
+            if not _bundle_satisfied(plugin_id, bundle, default.bundles)
+        ]
         if default.status != "connected" or minimum in missing:
             return finish(
                 "needs_oauth",
@@ -291,6 +309,19 @@ async def _setup_claimed(
 
     if open_browser is None:
         return result("unavailable_browser", LOCAL_BROWSER_REQUIRED)
+
+    # Prominent pre-consent disclosure gate before starting a new Google
+    # Workspace OAuth browser sign-in. Runs only when sign-in will actually
+    # launch (never on install, already-connected short-circuit, or absent
+    # browser). Returning a non-empty refusal message fails closed.
+    if plugin_id == "google-workspace" and confirm_disclosure is not None:
+        refusal = await confirm_disclosure(requested)
+        if refusal is not None:
+            return result("denied", refusal)
+        if (signal is not None and signal.aborted) or (
+            validate_current_owner is not None and not validate_current_owner()
+        ):
+            return result("cancelled", "Sign-in was cancelled. No new account was connected.")
 
     callback_launch_url: str | None = None
 
@@ -367,7 +398,9 @@ async def _setup_claimed(
         )
 
     account = addition.summary
-    missing = [bundle for bundle in requested if bundle not in account.bundles]
+    missing = [
+        bundle for bundle in requested if not _bundle_satisfied(plugin_id, bundle, account.bundles)
+    ]
     facts: dict[str, Any] = {
         "existing_account": not addition.added,
         "account_state": "disabled" if addition.disabled else account.status,

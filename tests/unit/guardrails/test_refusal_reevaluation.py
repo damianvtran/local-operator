@@ -300,5 +300,7 @@ async def test_still_refused_call_stays_final_across_versions_and_approval(
     approved = _ctx(home, "I approve you doing this action: rm -rf ~/.local-operator")
     outcome = await check_tool_call("bash", critical, approved, judge=None, settings=settings)
     assert outcome is not None and outcome.blocked
-    assert outcome.text.startswith(f"{BLOCK_MARKER} {DANGEROUS_DELETE_RULE} (critical)")
+    assert outcome.rule == DANGEROUS_DELETE_RULE
+    assert outcome.risk == "critical"
+    assert outcome.text.startswith(f"{BLOCK_MARKER} {DANGEROUS_DELETE_RULE} (review):")
     assert refusing_guard_version(outcome.text) == _NEW
