@@ -59,7 +59,7 @@ function ComputerSetupNotice({ value }: { value: ComputerSetupCard }) {
 		<section
 			data-inline-card="computer_setup"
 			aria-labelledby={titleId}
-			className="flex min-w-0 flex-col gap-1.5 rounded-md border border-hairline px-2.5 pb-2.5 text-start text-body-sm wrap-anywhere text-ink"
+			className={`flex min-w-0 flex-col gap-1.5 rounded-md border border-hairline px-2.5 ${collapsed ? "" : "pb-2.5 "}text-start text-body-sm wrap-anywhere text-ink`}
 		>
 			<button
 				type="button"
@@ -67,13 +67,22 @@ function ComputerSetupNotice({ value }: { value: ComputerSetupCard }) {
 				aria-expanded={!collapsed}
 				onClick={() => setCollapsed(!collapsed)}
 			>
-				<bdi id={titleId} className="min-w-0 flex-1 text-body font-medium">{value.title}</bdi>
+				{/* Inherit section direction with explicit bidi isolation so an RTL heading
+				    beginning with the Latin product name stays right-aligned and in RTL word order. */}
+				<span
+					id={titleId}
+					className="min-w-0 flex-1 text-body font-medium [unicode-bidi:isolate]"
+				>
+					{value.title}
+				</span>
 				<span aria-hidden className="text-ink-muted">{collapsed ? "▾" : "▴"}</span>
 			</button>
 			{!collapsed && (
 				<>
 					{value.description?.trim() && (
-						<bdi className="text-ink-muted">{value.description.trim()}</bdi>
+						<span className="text-ink-muted [unicode-bidi:isolate]">
+							{value.description.trim()}
+						</span>
 					)}
 					<div className="flex flex-wrap items-center gap-2 text-meta text-ink-muted">
 						{value.suggestedShortcut && (

@@ -499,6 +499,11 @@ describe("live session inline UI negotiation", () => {
 		const toggle = screen.getByRole("button", { name: /Enable Local Operator Computer/ });
 		expect(toggle.getAttribute("aria-expanded")).toBe("true");
 		expect(screen.getByText("alt+space")).toBeTruthy();
+		expect(screen.getByText("alt+space").getAttribute("dir")).toBe("ltr");
+		// Title inherits section RTL/LTR direction with explicit bidi isolation (never <bdi dir="auto">).
+		const titleEl = screen.getByText("Enable Local Operator Computer");
+		expect(titleEl.tagName.toLowerCase()).toBe("span");
+		expect(titleEl.className).toContain("[unicode-bidi:isolate]");
 		expect(screen.getByText("Desktop only")).toBeTruthy();
 		fireEvent.click(toggle);
 		expect(toggle.getAttribute("aria-expanded")).toBe("false");
