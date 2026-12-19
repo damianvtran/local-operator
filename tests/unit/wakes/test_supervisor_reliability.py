@@ -10,11 +10,13 @@ from __future__ import annotations
 import asyncio
 import math
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from local_operator.wakes import spooled
 from local_operator.wakes import supervisor as sup
 from local_operator.wakes.store import write_entry
 from local_operator.wakes.supervisor import _due_sessions, fire_due_wakes, serve
@@ -510,6 +512,25 @@ SLICE_MS = int(sup.SLICE_S * 1000)
 HOUR_MS = 3_600_000
 
 
+async def _inline_spool_write(function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Run the engage task's spool write inline instead of on a worker thread.
+
+    Production's ``await_spool_write`` ships the write to an OS thread and joins
+    it so a cancelled engagement cannot orphan a submitted write.  That join
+    makes how long an engagement holds its slot depend on thread latency, while
+    the cells below count slot occupancy in zero-length loop turns
+    (``_turns_until`` and the ``sweep(settle=False)`` loops).  A fast box
+    usually wins that race and a loaded CI runner does not (merge gate run
+    50464613669, ``test (3.13, 0)``: two cells saw slots still pinned after
+    their turn budget).  Dispatch order is the only thing under test and it does
+    not depend on the thread, so this runs the same function synchronously and
+    returns its result: the turn counts are then fixed by the loop alone, with no
+    OS scheduler in them.  The join/cancellation contract itself is covered where
+    ``await_spool_write`` lives.
+    """
+    return function(*args, **kwargs)
+
+
 class _Fleet:
     """Drive the REAL ``_Sweeper.sweep`` once per slice over synthetic rows.
 
@@ -548,6 +569,9 @@ class _Fleet:
         self.peak = 0
         self.sweep_no = 0
         monkeypatch.setattr(sup, "_engage_one", self._engage)
+        # ``engage()`` imports this at call time, so patching the module
+        # attribute is what its engage task sees.
+        monkeypatch.setattr(spooled, "await_spool_write", _inline_spool_write)
         monkeypatch.setattr(sup, "_session_exists", lambda *_args: True)
         monkeypatch.setattr(sup, "_monitor_backoff", sup._MonitorBackoff())
         self.sweeper = sup._Sweeper(now_ms=NOW)
