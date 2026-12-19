@@ -112,6 +112,35 @@ from local_operator.providers.account_selection_trace import (
 
 logger = logging.getLogger("local_operator.providers.auth_store")
 
+#: Keys under which a stored ``auth.db`` credential payload holds a usable secret.
+#: Real OAuth rows persist tokens under ``"access"`` / ``"refresh"`` while API-key
+#: and legacy/test rows use ``"key"`` / ``"api_key"`` / ``"access_token"`` /
+#: ``"refresh_token"`` / ``"token"``. Keeping one shared constant avoids drift
+#: across model-tier resolution and System-1 visual route discovery.
+CREDENTIAL_SECRET_KEYS: tuple[str, ...] = (
+    "key",
+    "api_key",
+    "access_token",
+    "refresh_token",
+    "token",
+    "access",
+    "refresh",
+)
+
+
+def credential_has_secret(data: Mapping[str, Any] | None) -> bool:
+    """Return True iff ``data`` contains a non-empty secret string under a known key.
+
+    Strictly in-memory (zero network or refresh I/O) so hot-path tier and route
+    probes can inspect local ``auth.db`` rows safely.
+    """
+    if not isinstance(data, Mapping) or not data:
+        return False
+    return any(
+        isinstance(data.get(k), str) and str(data.get(k)).strip() for k in CREDENTIAL_SECRET_KEYS
+    )
+
+
 #: Registered in-process cleanup callbacks invoked after ``delete_credential``
 #: commits row deletion (used by the daemon grant cache without coupling
 #: ``providers`` to ``server``).

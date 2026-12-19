@@ -3885,6 +3885,35 @@ class AgentLoop:
                     # retreat bounded to the retry it announced.
                     effort_ceiling = None
 
+                    if stop_reason == "reflex_resolved" and not (signal and signal.aborted):
+                        # Pre-output short-circuit: Lane 1 (System 1) resolved a
+                        # trivial turn before System 2 emitted visible output or
+                        # started any tool call. Drop the empty System-2 stub so
+                        # zero S2 assistant rows survive in context or transcript,
+                        # emit the single System-1 assistant row cleanly, and exit
+                        # with zero failover/error accounting.
+                        if not assistant.tool_calls:
+                            if context.messages and context.messages[-1] is assistant:
+                                context.messages.pop()
+                            if new_messages and new_messages[-1] is assistant:
+                                new_messages.pop()
+                        reflex_msg: AgentMessage | None = None
+                        if config.get_reflex_assistant_message is not None:
+                            try:
+                                reflex_msg = config.get_reflex_assistant_message()
+                            except Exception:  # noqa: BLE001
+                                logger.debug(
+                                    "get_reflex_assistant_message failed",
+                                    exc_info=True,
+                                )
+                        if reflex_msg is not None:
+                            context.messages.append(reflex_msg)
+                            new_messages.append(reflex_msg)
+                            yield MessageStartEvent(message=reflex_msg)
+                            yield MessageEndEvent(message=reflex_msg)
+                            yield TurnEndEvent(message=reflex_msg, tool_results=[])
+                        break
+
                     if stop_reason == "steer_superseded" and not (signal and signal.aborted):
                         # Turn-preserving stream preemption: an obsolete non-tool
                         # LLM stream was cut by a mid-turn voice/typed steer.
@@ -6248,8 +6277,32 @@ class AgentLoop:
         request: ChatRequest | None = None
         secret_active = False
         steer_cut = AbortSignal()
+        reflex_cut = config.reflex_preempt
 
         yield TurnStartEvent()
+        if (
+            reflex_cut is not None
+            and reflex_cut.aborted
+            and not (signal is not None and signal.aborted)
+        ):
+            # Lane 1 already short-circuited before System 2 even built its request:
+            # skip placeholder MessageStart/End and provider dispatch completely.
+            yield _ModelTurnResult(
+                message=assistant,
+                photo_check=None,
+                stop_reason="reflex_resolved",
+                error=None,
+                connectivity_loss=False,
+                retryable_interruption=False,
+                attempted_selector=None,
+                model=None,
+                nameless_call_drops=0,
+                failure_selector="",
+                failure_failover_from="",
+                failure_evidence=None,
+                degenerate=None,
+            )
+            return
         yield MessageStartEvent(message=assistant)
 
         # Resolve every live session setting at the LAST safe point after
@@ -6312,7 +6365,9 @@ class AgentLoop:
                     else None
                 )
             provider_stream = config.stream_fn(request, signal)
-            stream = _abortable_stream(provider_stream, signal, degeneration_cut, steer_cut)
+            stream = _abortable_stream(
+                provider_stream, signal, degeneration_cut, steer_cut, reflex_cut
+            )
             from local_operator.providers.failover import _one_turn_scrub_stream_event
 
             prose = _StreamProse(assistant, text_parts, secret_active=secret_active)
@@ -6777,7 +6832,19 @@ class AgentLoop:
             if _guard_model_span is not None and _guard_model_builder is not None:
                 _guard_model_builder.end_span(_guard_model_span)
 
-        if steer_cut.aborted and not (signal is not None and signal.aborted):
+        if (
+            (reflex_cut is not None and reflex_cut.aborted)
+            or (steer_cut.aborted and steer_cut.reason == "reflex_resolved")
+        ) and not (signal is not None and signal.aborted):
+            # Pre-output System-1 reflex short-circuit: non-error, zero failover
+            # penalty, and never enters connectivity retry or wordless recovery.
+            stop_reason = "reflex_resolved"
+            error = None
+            connectivity_loss = False
+            retryable_interruption = False
+            if usage is None and cut_receipt is not None and cut_receipt.estimated_usage:
+                usage = cut_receipt.estimated_usage
+        elif steer_cut.aborted and not (signal is not None and signal.aborted):
             # Preempted cleanly for an incoming mid-turn voice/typed steer:
             # non-error, zero failover penalty, and never enters connectivity
             # retry. The run loop drops the superseded assistant turn and

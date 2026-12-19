@@ -1,0 +1,1483 @@
+"""Unit, contract & real-path fake-companion QA tests for Fixes #4-#7 and §3 Escalation."""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import json
+import os
+import time
+import weakref
+from pathlib import Path
+from typing import Any, cast
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from pydantic import ValidationError
+
+from local_operator.computer_use import state as computer_state
+from local_operator.computer_use.dual_process import (
+    DesktopContextCache,
+    FrontmostContextSnapshot,
+)
+from local_operator.computer_use.protocol import (
+    HostStatusResult,
+    LeaseInfo,
+    Permissions,
+    Target,
+)
+from local_operator.computer_use.session import ComputerSession
+from local_operator.computer_use.tool import build_computer_tool
+from local_operator.computer_use.trajectory import TrajectoryStore
+from local_operator.computer_use.worker import (
+    ComputerLease,
+    ComputerUseWorkerController,
+    ComputerUseWorkerRecord,
+    compact_worker_observations,
+)
+from local_operator.config import ConfigManager
+from local_operator.harness.types import (
+    AgentEndEvent,
+    AgentStartEvent,
+    AgentTool,
+    ComputerHudDisplayEvent,
+    ComputerWorkerEscalationEvent,
+    ComputerWorkerEscalationResolvedEvent,
+    ImageContent,
+    Message,
+    StreamEndEvent,
+    StreamStartEvent,
+    StreamTextDelta,
+    TextContent,
+    ToolCall,
+    ToolContext,
+    ToolResult,
+)
+from local_operator.model.configure import build_model_spec
+from local_operator.providers.auth_store import AuthStore
+from local_operator.providers.model_tiers import ResolvedModelTiers, TierTarget
+from local_operator.session.session import Session
+from local_operator.session.transcript import Transcript
+
+
+@pytest.fixture(autouse=True)
+def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / "home"
+    home.mkdir()
+    root = tmp_path / "config"
+    root.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+    for name in list(os.environ):
+        if name.startswith(("CMUX_", "LOP_")) or name.endswith("_API_KEY"):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_LOCATION", raising=False)
+    monkeypatch.delenv("VERTEX_LOCATION", raising=False)
+    return root
+
+
+def _make_status(
+    frontmost_app_id: str | None = "com.apple.Notes",
+    *,
+    secure_input: bool = False,
+    focus_epoch: int | None = 1,
+    active_lease: LeaseInfo | None = None,
+) -> HostStatusResult:
+    return HostStatusResult(
+        platform="darwin",
+        arch="arm64",
+        app_version="1.0.0",
+        capabilities=("ax", "screenshot"),
+        permissions=Permissions(accessibility="granted", screen_recording="granted"),
+        frontmost_app_id=frontmost_app_id,
+        displays=(),
+        active_lease=active_lease,
+        listening=True,
+        capture_tier=1,
+        secure_input=secure_input,
+        focus_epoch=focus_epoch,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Test #4 — HostStatusResult fields + Split DesktopContextCache
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio()
+async def test_desktop_context_cache_split(isolated_env: Path) -> None:
+    # 1. HostStatusResult accepts optional secure_input & focus_epoch while keeping extra="forbid".
+    parsed = HostStatusResult.model_validate(
+        {
+            "platform": "darwin",
+            "arch": "arm64",
+            "permissions": {"accessibility": "granted"},
+            "frontmost_app_id": "com.apple.Notes",
+            "secure_input": True,
+            "focus_epoch": 42,
+        }
+    )
+    assert parsed.secure_input is True
+    assert parsed.focus_epoch == 42
+
+    legacy = HostStatusResult.model_validate(
+        {
+            "platform": "darwin",
+            "arch": "arm64",
+            "permissions": {"accessibility": "granted"},
+        }
+    )
+    assert legacy.secure_input is False
+    assert legacy.focus_epoch is None
+
+    with pytest.raises(ValidationError):
+        HostStatusResult.model_validate(
+            {
+                "platform": "darwin",
+                "arch": "arm64",
+                "permissions": {"accessibility": "granted"},
+                "unknown_extra_field": 123,
+            }
+        )
+
+    # 2. Fake companion profile: status 2 ms, apps(list) 150 ms.
+    apps_calls = 0
+    apps_secure = [False]
+    status_secure = [False]
+    fail_status = [False]
+    fail_apps = [False]
+
+    class _FakeClient:
+        async def status(self, **_kw: Any) -> HostStatusResult:
+            await asyncio.sleep(0.002)
+            if fail_status[0]:
+                raise TimeoutError("status unavailable")
+            return _make_status(
+                "com.apple.Notes",
+                secure_input=status_secure[0],
+                focus_epoch=5,
+            )
+
+        async def apps(self, **_kw: Any) -> dict[str, Any]:
+            nonlocal apps_calls
+            apps_calls += 1
+            await asyncio.sleep(0.150)
+            if fail_apps[0]:
+                raise RuntimeError("apps rpc error")
+            return {
+                "apps": [
+                    {
+                        "app_id": "com.apple.Notes",
+                        "name": "Notes",
+                        "window_title": "Q4 Roadmap",
+                        "frontmost": True,
+                        "secure_input": apps_secure[0],
+                    },
+                    {"app_id": "com.tinyspeck.slackmacgap", "name": "Slack"},
+                ]
+            }
+
+        async def aclose(self) -> None:
+            return None
+
+    cache = DesktopContextCache(
+        config_dir=isolated_env,
+        session_id="s-cache-1",
+        client=cast(Any, _FakeClient()),
+        apps_ttl_s=0.05,
+        apps_retry_backoff_s=0.5,
+    )
+    try:
+        # Prewarm populates apps cache in background.
+        await cache.prewarm()
+        assert cache._apps_task is not None
+        await cache._apps_task
+        assert apps_calls == 1
+
+        # 5 forced snapshots all return fast (<40 ms) with cached app_name/window_title, 0 timeouts!
+        for _ in range(5):
+            t0 = time.perf_counter_ns()
+            snap = await cache.snapshot(force_refresh=True)
+            dt_ms = (time.perf_counter_ns() - t0) / 1e6
+            assert dt_ms < 40.0, f"snapshot took {dt_ms:.1f} ms"
+            assert snap.companion_available is True
+            assert snap.app_id == "com.apple.Notes"
+            assert snap.app_name == "Notes"
+            assert snap.window_title == "Q4 Roadmap"
+            assert snap.focus_epoch == 5
+
+        # Wait past apps_ttl_s and fire concurrent snapshots -> single-flight dedup (1 apps call).
+        if cache._apps_task is not None and not cache._apps_task.done():
+            await cache._apps_task
+        calls_before = apps_calls
+        await asyncio.sleep(0.06)
+        apps_secure[0] = True
+        snaps = await asyncio.gather(
+            cache.snapshot(force_refresh=True),
+            cache.snapshot(force_refresh=True),
+            cache.snapshot(force_refresh=True),
+        )
+        assert all(s.companion_available for s in snaps)
+        assert cache._apps_task is not None
+        await cache._apps_task
+        assert apps_calls == calls_before + 1
+
+        # Fail-closed OR merge for secure_input: status=False OR apps=True -> True!
+        snap_or = await cache.snapshot(force_refresh=True)
+        assert snap_or.secure_input is True
+
+        # Status=True OR apps=False -> True!
+        apps_secure[0] = False
+        status_secure[0] = True
+        await asyncio.sleep(0.06)
+        await cache.snapshot(force_refresh=True)
+        if cache._apps_task is not None:
+            await cache._apps_task
+        snap_status_sec = await cache.snapshot(force_refresh=True)
+        assert snap_status_sec.secure_input is True
+
+        # Apps failure sets backoff and keeps stale app metadata.
+        status_secure[0] = False
+        fail_apps[0] = True
+        await asyncio.sleep(0.06)
+        await cache.snapshot(force_refresh=True)
+        if cache._apps_task is not None:
+            await cache._apps_task
+        calls_after_fail = apps_calls
+        snap_stale = await cache.snapshot(force_refresh=True)
+        assert snap_stale.app_name == "Notes"
+        assert apps_calls == calls_after_fail  # Backoff suppressed immediate retry.
+
+        # Status failure -> companion_available=False (fail-closed).
+        fail_status[0] = True
+        snap_offline = await cache.snapshot(force_refresh=True)
+        assert snap_offline.companion_available is False
+    finally:
+        await cache.aclose()
+
+
+# ---------------------------------------------------------------------------
+# Test #5 — 0 ms HUD ack, parallel t=0 launch, pre-output short-circuit
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio()
+async def test_parallel_t0_ack_and_short_circuit(isolated_env: Path) -> None:
+    sdir = isolated_env / "sessions" / "part0_0001"
+    sdir.mkdir(parents=True)
+
+    scenario = {"mode": "short_circuit_instant"}
+    s2_started_at: list[float] = []
+    s2_calls = 0
+
+    async def _stream_fn(request: Any, signal: Any = None):
+        nonlocal s2_calls
+        del signal
+        purpose = getattr(request, "purpose", "")
+        if purpose == "computer_reflex":
+            if scenario["mode"] == "short_circuit_instant":
+                await asyncio.sleep(0.04)
+                body = {
+                    "intent_class": "instant_answer",
+                    "action_kind": "hud_answer",
+                    "confidence": 0.96,
+                    "needs_system2": False,
+                    "hud_step": "Quick answer",
+                    "hud_text": "Reflex answered 42.",
+                }
+            elif scenario["mode"] == "s2_emits_first":
+                await asyncio.sleep(0.12)
+                body = {
+                    "intent_class": "instant_answer",
+                    "action_kind": "hud_answer",
+                    "confidence": 0.98,
+                    "needs_system2": False,
+                    "hud_step": "Late answer",
+                    "hud_text": "Late reflex answer.",
+                }
+            elif scenario["mode"] == "short_circuit_safe_action":
+                await asyncio.sleep(0.04)
+                body = {
+                    "intent_class": "safe_immediate_action",
+                    "action_kind": "scroll",
+                    "confidence": 0.96,
+                    "needs_system2": False,
+                    "hud_step": "Scrolled Notes",
+                    "hud_text": "Scrolled down.",
+                    "target_app_id": "com.apple.Notes",
+                    "scroll_dy": -240,
+                }
+            else:
+                body = {
+                    "intent_class": "delegate_or_plan",
+                    "action_kind": "hud_answer",
+                    "confidence": 0.9,
+                    "needs_system2": True,
+                    "hud_step": "Thinking…",
+                    "hud_text": "",
+                }
+            yield StreamStartEvent()
+            yield StreamTextDelta(delta=json.dumps(body))
+            yield StreamEndEvent(stop_reason="stop")
+            return
+
+        # System 2 stream
+        s2_calls += 1
+        s2_started_at.append(time.perf_counter())
+        if scenario["mode"] in ("short_circuit_instant", "short_circuit_safe_action"):
+            # Slow System 2: waits 0.35s before first token -> reflex aborts it pre-output!
+            await asyncio.sleep(0.35)
+            yield StreamStartEvent()
+            yield StreamTextDelta(delta="Slow System 2 answer that must never land.")
+            yield StreamEndEvent(stop_reason="stop")
+            return
+        # Fast System 2 emits first token immediately at 10 ms.
+        await asyncio.sleep(0.01)
+        yield StreamStartEvent()
+        yield StreamTextDelta(delta="Authoritative System 2 answer.")
+        yield StreamEndEvent(stop_reason="stop")
+
+    cs = ComputerSession(
+        transcript=Transcript(sdir),
+        model=build_model_spec("anthropic", "claude-opus-5-5"),
+        stream_fn=_stream_fn,
+        tools=[],
+        system_blocks_provider=lambda _m=None: ["Head0", "Head1", "Tail"],
+        cwd=str(isolated_env),
+    )
+    fixed = ResolvedModelTiers(
+        large=TierTarget("anthropic", "claude-opus-5-5", source="session_default"),
+        mid=TierTarget("anthropic", "claude-sonnet-5-5", source="same_provider"),
+        mini=TierTarget("anthropic", "claude-haiku-4-5-20251001", source="same_provider"),
+    )
+    cs._tier_resolver.resolve = lambda *a, **kw: fixed  # type: ignore[method-assign]
+    live_snap = FrontmostContextSnapshot(
+        captured_at_ms=int(time.time() * 1000),
+        focus_epoch=1,
+        app_id="com.apple.Notes",
+        app_name="Notes",
+        window_title="Scratch",
+        secure_input=False,
+        running_apps=(("com.apple.Notes", "Notes"),),
+        active_worker_id=None,
+        active_worker_goal=None,
+        aida_name="Aida",
+        companion_available=True,
+    )
+    assert cs._desktop_context_cache is not None
+    cs._desktop_context_cache.seed(live_snap)
+
+    events: list[tuple[float, Any]] = []
+    cs.subscribe(lambda ev: events.append((time.perf_counter(), ev)))
+
+    try:
+        # 1. Parallel t=0 + pre-output short-circuit on instant_answer.
+        t_start = time.perf_counter()
+        await cs.prompt("What is 6 times 7?")
+        hud_acks = [
+            (ts, ev)
+            for ts, ev in events
+            if isinstance(ev, ComputerHudDisplayEvent) and ev.state == "ack"
+        ]
+        assert hud_acks, "Expected immediate deterministic HUD ack"
+        # Measure initial deterministic HUD ack latency over 20 runs (spec: p95 <= 5 ms).
+        first_ack_ms = (hud_acks[0][0] - t_start) * 1000.0
+        assert first_ack_ms < 25.0, f"Cold initial HUD ack took {first_ack_ms:.2f} ms"
+        assert hud_acks[0][1].step == "Checking Notes…"
+        ack_samples_ms: list[float] = []
+        for _ in range(20):
+            t0 = time.perf_counter()
+            await cs._emit_initial_hud_ack(
+                "What is 6 times 7?",
+                live_snap,
+                turn_id="t-bench",
+                generation=cs.turn_generation,
+            )
+            ack_samples_ms.append((time.perf_counter() - t0) * 1000.0)
+        ack_samples_ms.sort()
+        p95_ack_ms = ack_samples_ms[int(0.95 * (len(ack_samples_ms) - 1))]
+        assert p95_ack_ms <= 5.0, f"Initial HUD ack p95 took {p95_ack_ms:.2f} ms"
+
+        # System 2 launched immediately in parallel at t=0 (NOT delayed 220 ms!).
+        assert len(s2_started_at) == 1
+        s2_delay_ms = (s2_started_at[0] - t_start) * 1000.0
+        assert s2_delay_ms < 80.0, f"System 2 started after {s2_delay_ms:.1f} ms (expected t=0)"
+
+        # Clean short-circuit: 1 user + 1 reflex assistant row, 1 AgentStart/End, no S2 text.
+        assert len(cs._context.messages) == 2
+        m0 = cs._context.messages[0]
+        m1 = cs._context.messages[1]
+        assert isinstance(m0, Message) and m0.role == "user"
+        assert isinstance(m1, Message) and m1.role == "assistant"
+        assert m1.text == "Reflex answered 42."
+        replayed = Transcript(sdir).entries()
+        replayed_msgs = [
+            Message.model_validate({k: v for k, v in e.payload.items() if k != "kind"})
+            for e in replayed
+            if e.type == "message"
+        ]
+        assert len(replayed_msgs) == 2
+        assert replayed_msgs[0].role == "user"
+        assert replayed_msgs[1].role == "assistant"
+        assert replayed_msgs[1].text == "Reflex answered 42."
+        starts = [ev for _, ev in events if isinstance(ev, AgentStartEvent)]
+        ends = [ev for _, ev in events if isinstance(ev, AgentEndEvent)]
+        assert len(starts) == 1 and len(ends) == 1
+        assert ends[0].aborted is False and ends[0].error is None
+
+        # 2. System 2 emits first token -> NO abort, S2 owns the turn, late reflex never emits done!
+        events.clear()
+        s2_started_at.clear()
+        scenario["mode"] = "s2_emits_first"
+        await cs.prompt("Quick follow up")
+        await asyncio.sleep(0.15)
+        last_s2 = cs._context.messages[-1]
+        assert isinstance(last_s2, Message) and last_s2.text == "Authoritative System 2 answer."
+        late_done = [
+            ev
+            for _, ev in events
+            if isinstance(ev, ComputerHudDisplayEvent)
+            and ev.source == "system1"
+            and ev.state == "done"
+        ]
+        assert late_done == []
+
+        # 3. Safe immediate reflex action + pre-output short-circuit -> 1 RPC, S2 aborted cleanly!
+        events.clear()
+        s2_started_at.clear()
+        scenario["mode"] = "short_circuit_safe_action"
+        act_calls: list[Any] = []
+        fake_host = MagicMock()
+
+        async def _fake_act(**kw: Any) -> dict[str, Any]:
+            act_calls.append(kw)
+            return {"ok": True}
+
+        fake_host.act = _fake_act
+        fake_host.aclose = AsyncMock()
+        cs._computer_worker = ComputerUseWorkerController(
+            session_id=sdir.name,
+            config_dir=isolated_env,
+            session_dir=sdir,
+            parent_session=cs,
+            client=fake_host,
+        )
+        cs._desktop_context_cache.seed(live_snap)
+        msg_count_before = len(cs._context.messages)
+        await cs.prompt("scroll down")
+        assert len(act_calls) == 1
+        assert len(cs._context.messages) == msg_count_before + 2
+        last_scroll = cs._context.messages[-1]
+        assert isinstance(last_scroll, Message) and last_scroll.text == "Scrolled down."
+    finally:
+        await cs.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Test #6 — Eager `computer` pin in ComputerSession vs deferred in Session
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio()
+async def test_computer_tool_pin(isolated_env: Path) -> None:
+    comp_tool = AgentTool(
+        name="computer",
+        label="Computer",
+        description="Stub computer tool",
+        parameters={"type": "object", "properties": {}},
+        execute=AsyncMock(return_value=ToolResult(tool_call_id="t", content=[])),
+    )
+    read_tool = AgentTool(
+        name="read",
+        label="Read",
+        description="Read tool",
+        parameters={"type": "object", "properties": {}},
+        execute=AsyncMock(return_value=ToolResult(tool_call_id="r", content=[])),
+    )
+
+    cs_dir = isolated_env / "sessions" / "pin_cs_0001"
+    cs_dir.mkdir(parents=True)
+    ord_dir = isolated_env / "sessions" / "pin_ord_001"
+    ord_dir.mkdir(parents=True)
+
+    cs = ComputerSession(
+        transcript=Transcript(cs_dir),
+        model=build_model_spec("anthropic", "claude-opus-5-5"),
+        stream_fn=MagicMock(),
+        tools=[read_tool, comp_tool],
+        system_blocks_provider=lambda _m=None: ["System"],
+        cwd=str(isolated_env),
+    )
+    ord_sess = Session(
+        transcript=Transcript(ord_dir),
+        model=build_model_spec("anthropic", "claude-opus-5-5"),
+        stream_fn=MagicMock(),
+        tools=[read_tool, comp_tool],
+        system_blocks_provider=lambda _m=None: ["System"],
+        cwd=str(isolated_env),
+    )
+    try:
+        # ComputerSession publishes `computer` eagerly on first wire publish!
+        assert "computer" in {t.name for t in cs._wire_tools()}
+        # Ordinary Session keeps `computer` deferred until activated!
+        assert "computer" not in {t.name for t in ord_sess._wire_tools()}
+
+        # Pin survives refresh_tools and _merge_capability_tools!
+        cs.refresh_tools([read_tool, comp_tool])
+        assert "computer" in {t.name for t in cs._wire_tools()}
+        cs._merge_capability_tools(())
+        assert "computer" in {t.name for t in cs._wire_tools()}
+    finally:
+        await cs.dispose()
+        await ord_sess.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Test #7 — Fast worker tier for ANY regular Session + build_model_spec()
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio()
+async def test_worker_tier_for_regular_session(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = isolated_env / "auth.db"
+    store = AuthStore(db, config_dir=isolated_env)
+    store.upsert_credential(
+        "google-vertex",
+        {
+            "type": "oauth",
+            "access": "vx-tok",
+            "refresh": "vx-ref",
+            "project_id": "demo-proj",
+        },
+    )
+    captured: list[dict[str, Any]] = []
+
+    def _fake_run_subagent(*args: Any, **kwargs: Any) -> str:
+        del args
+        captured.append(kwargs)
+        return f"job-{len(captured)}"
+
+    from local_operator.harness import subagent as subagent_mod
+
+    monkeypatch.setattr(subagent_mod, "run_subagent", _fake_run_subagent)
+
+    stream_fn = MagicMock()
+    stream_fn._auth_store = store
+    stream_fn.routing_settings = {}
+
+    sdir = isolated_env / "sessions" / "reg_worker_1"
+    sdir.mkdir(parents=True)
+    heavy_parent = build_model_spec("google-vertex", "gemini-4-neon").model_copy(
+        update={"reasoning_effort": "xhigh"}
+    )
+    sess = Session(
+        transcript=Transcript(sdir),
+        model=heavy_parent,
+        stream_fn=stream_fn,
+        tools=[],
+        system_blocks_provider=lambda _m=None: ["System"],
+        cwd=str(isolated_env),
+    )
+
+    class _Jobs:
+        def get(self, jid: str) -> Any:
+            del jid
+            return MagicMock(status="completed", result_text="done", error_text=None)
+
+        async def dispose(self) -> None:
+            return None
+
+    sess.jobs = _Jobs()  # type: ignore[assignment]
+    ctrl = ComputerUseWorkerController(
+        session_id=sdir.name,
+        config_dir=isolated_env,
+        session_dir=sdir,
+        parent_session=sess,
+    )
+    try:
+        # 1. Base Session resolves fast mid tier (gemini-3.8-flash low) for heavy parent!
+        mid_tier = sess.resolve_worker_mid_tier()
+        assert mid_tier is not None
+        assert mid_tier.provider == "google-vertex"
+        assert mid_tier.model_id == "gemini-3.8-flash"
+        assert mid_tier.reasoning_effort == "low"
+
+        await ctrl.start(goal="Click Export", app_ids=("com.apple.Notes",))
+        spec = captured[-1]["model_spec"]
+        assert spec is not None
+        assert spec.provider == "google-vertex"
+        assert spec.model_id == "gemini-3.8-flash"
+        assert spec.reasoning_effort == "low"
+        # Built via build_model_spec() — catalog flags populated, NOT bare defaults!
+        assert spec.supports_prompt_cache is True
+        assert spec.reasoning_efforts == ("low", "medium", "high")
+        assert captured[-1]["surface"].transform_context is not None
+
+        # 2. Same-as-parent guard inherits (model_spec=None) when parent already equals mid tier.
+        sess.set_model(spec)
+        await ctrl.start(goal="Same model check", app_ids=("com.apple.Notes",))
+        assert captured[-1]["model_spec"] is None
+
+        # 3. computer.worker_tier="mini" selects mini tier!
+        ConfigManager(isolated_env).set_config_value("computer", {"worker_tier": "mini"})
+        store.upsert_credential(
+            "anthropic", {"type": "oauth", "access": "an-tok", "refresh": "an-ref"}
+        )
+        sess.set_model(build_model_spec("anthropic", "claude-opus-5-5"))
+        mini_picked = sess.resolve_worker_mid_tier()
+        assert mini_picked is not None
+        assert mini_picked.model_id == "claude-haiku-4-5-20251001"
+    finally:
+        await ctrl.dispose()
+        await sess.dispose()
+        store.close()
+
+
+# ---------------------------------------------------------------------------
+# Test #8 — Rolling worker observation compaction
+# ---------------------------------------------------------------------------
+
+
+def test_worker_rolling_compaction(isolated_env: Path) -> None:
+    messages: list[Message] = [Message.user("Open invoices and export CSV")]
+
+    # Interleave 12 computer tool calls (with AX text + ImageContent) and 1 non-computer `send`.
+    for i in range(1, 13):
+        tc_id = f"tc-comp-{i}"
+        asst = Message.assistant(
+            "",
+            tool_calls=[ToolCall(id=tc_id, name="computer", arguments={"op": "observe"})],
+            provider_payload={"native_replay": {"protocol": "anthropic", "blocks": [{"sig": i}]}},
+        )
+        tool_msg = Message(
+            id=f"msg-tool-{i}",
+            role="tool",
+            tool_call_id=tc_id,
+            content=[
+                TextContent(
+                    text=(
+                        f"Observation obs_{i:03d} app_id=com.apple.Notes mode=ax\n"
+                        + ("AXButton 'Row'\n" * 40)
+                    )
+                ),
+                ImageContent(data="iVBORw0KGgoAAAANSUhEUg==", mime_type="image/png"),
+            ],
+        )
+        messages.extend([asst, tool_msg])
+        if i == 5:
+            # Non-computer tool result must NEVER be compacted.
+            send_asst = Message.assistant(
+                "",
+                tool_calls=[ToolCall(id="tc-send-1", name="send", arguments={"target": "Aida"})],
+            )
+            send_res = Message(
+                id="msg-send-1",
+                role="tool",
+                tool_call_id="tc-send-1",
+                content=[TextContent(text="Delivered message to Aida successfully.")],
+            )
+            messages.extend([send_asst, send_res])
+
+    original_snapshot = [(m.id, m.role, m.tool_call_id, len(m.content), m.text) for m in messages]
+
+    compacted1, count1 = compact_worker_observations(messages)
+    compacted2, count2 = compact_worker_observations(messages)
+    assert count1 == 10
+    assert count2 == 10
+
+    # Deterministic byte-identical rendering on repeated calls!
+    assert [m.model_dump() for m in compacted1] == [m.model_dump() for m in compacted2]
+
+    # Stored transcript messages completely unmutated!
+    assert [
+        (m.id, m.role, m.tool_call_id, len(m.content), m.text) for m in messages
+    ] == original_snapshot
+
+    # Ordering, ids, tool_call_ids, assistant thinking payloads, and non-computer rows preserved!
+    assert len(compacted1) == len(messages)
+    for orig, shaped in zip(messages, compacted1, strict=True):
+        assert shaped.id == orig.id
+        assert shaped.role == orig.role
+        assert shaped.tool_call_id == orig.tool_call_id
+        if orig.role == "assistant":
+            assert shaped.provider_payload == orig.provider_payload
+
+    by_id = {m.id: m for m in compacted1}
+    assert by_id["msg-send-1"].text == "Delivered message to Aida successfully."
+
+    # Older 10 computer results compacted <=240 chars and ImageContent dropped.
+    for i in range(1, 11):
+        row = by_id[f"msg-tool-{i}"]
+        assert len(row.content) == 1
+        assert isinstance(row.content[0], TextContent)
+        assert row.text.startswith("[compacted observation ")
+        assert f"id=obs_{i:03d}" in row.text
+        assert len(row.text) <= 240
+        assert not any(isinstance(b, ImageContent) for b in row.content)
+
+    # Latest 2 computer results kept completely verbatim (including ImageContent)!
+    for i in (11, 12):
+        row = by_id[f"msg-tool-{i}"]
+        assert any(isinstance(b, ImageContent) for b in row.content)
+        assert row.text == messages[[m.id for m in messages].index(f"msg-tool-{i}")].text
+
+    # Controller trajectory records worker_compaction ONLY on state change (step_delta=0).
+    sdir = isolated_env / "sessions" / "compact_traj"
+    sdir.mkdir(parents=True)
+    rec = ComputerUseWorkerRecord(
+        worker_id="cw-comp-1",
+        session_id="compact_traj",
+        goal="test",
+        trajectory=TrajectoryStore(sdir, "cw-comp-1", "compact_traj"),
+    )
+    ctrl = ComputerUseWorkerController(session_id="compact_traj", config_dir=isolated_env)
+    compactor = ctrl._make_observation_compactor(rec)
+    compactor(messages)
+    compactor(messages)  # Repeated unchanged history must NOT add a duplicate trajectory row.
+    events = [ev for ev in rec.trajectory.query().events if ev.event_type == "worker_compaction"]
+    assert len(events) == 1
+    assert events[0].step == 0
+
+
+# ---------------------------------------------------------------------------
+# Test #9 — Bidirectional ask_executive escalation + cross-session + HUD cues
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio()
+async def test_escalation_ping_and_worker_hud(isolated_env: Path) -> None:
+    sdir = isolated_env / "sessions" / "exec_parent_1"
+    sdir.mkdir(parents=True)
+
+    canary = "".join(["sk", "-", "live", "-", "escalationcanary9876543210"])
+    wake_prompts: list[str] = []
+    released_leases: list[str] = []
+
+    async def _exec_stream(request: Any, signal: Any = None):
+        del signal
+        # Capture the executive's wake message and immediately answer the worker!
+        last_user = next((m.text for m in reversed(request.messages) if m.role == "user"), "")
+        wake_prompts.append(last_user)
+        yield StreamStartEvent()
+        yield StreamTextDelta(delta="Resolved escalation.")
+        yield StreamEndEvent(stop_reason="stop")
+
+    exec_sess = ComputerSession(
+        transcript=Transcript(sdir),
+        model=build_model_spec("anthropic", "claude-opus-5-5"),
+        stream_fn=_exec_stream,
+        tools=[],
+        system_blocks_provider=lambda _m=None: ["System"],
+        cwd=str(isolated_env),
+    )
+    if exec_sess._variables is not None:
+        exec_sess._variables.set("SECRET_CANARY", canary)
+
+    live_events: list[Any] = []
+    exec_sess.subscribe(lambda ev: live_events.append(ev))
+
+    fake_client = MagicMock()
+
+    async def _fake_release(**kw: Any) -> dict[str, Any]:
+        released_leases.append(str(kw.get("lease_id") or ""))
+        return {"released": True}
+
+    fake_client.lease_release = _fake_release
+    fake_client.aclose = AsyncMock()
+
+    ctrl = ComputerUseWorkerController(
+        session_id=sdir.name,
+        config_dir=isolated_env,
+        session_dir=sdir,
+        parent_session=exec_sess,
+        client=fake_client,
+    )
+    exec_sess._computer_worker = ctrl
+
+    rec = ComputerUseWorkerRecord(
+        worker_id="cw-esc-0001",
+        session_id=sdir.name,
+        executive_session_id=sdir.name,
+        hud_enabled=True,
+        hud_generation_token=exec_sess.turn_generation,
+        hud_turn_id="t-exec",
+        goal="Pick right invoice",
+        trajectory=TrajectoryStore(sdir, "cw-esc-0001", sdir.name),
+        target=Target(app_id="com.intuit.QuickBooks"),
+        state="running",
+        lease=ComputerLease(
+            lease_id="lease-esc-1",
+            mode="input",
+            target=Target(app_id="com.intuit.QuickBooks"),
+            cursor_scope="app",
+            turn_id="t-exec",
+        ),
+    )
+    ctrl._workers[rec.worker_id] = rec
+
+    worker_tool = build_computer_tool(
+        None,
+        worker_mode=True,
+        worker_record=rec,
+        controller_override=ctrl,
+    )
+
+    def _make_tc(sid: str, c: ComputerUseWorkerController) -> ToolContext:
+        return ToolContext.model_validate(
+            {"session_id": sid, "config_dir": isolated_env, "computer_worker": c}
+        )
+
+    parent_tool = build_computer_tool(
+        _make_tc(sdir.name, ctrl),
+        controller_override=ctrl,
+    )
+    assert worker_tool is not None and parent_tool is not None
+
+    try:
+        # Parent calling ask_executive is rejected (worker-only)!
+        bad_parent = await parent_tool.execute(
+            "tc-bad-ask",
+            {"op": "ask_executive", "question": "hello?"},
+            None,
+            None,
+            _make_tc(sdir.name, ctrl),
+        )
+        assert bad_parent.is_error is True
+
+        # Worker calling ask_executive with executive_session_id is rejected!
+        bad_worker_arg = await worker_tool.execute(
+            "tc-bad-esid",
+            {"op": "ask_executive", "question": "hi?", "executive_session_id": "other"},
+            None,
+            None,
+            cast(Any, None),
+        )
+        assert bad_worker_arg.is_error is True
+
+        # 1. Idle executive escalation round-trip!
+        ask_task: asyncio.Task[ToolResult] = asyncio.create_task(
+            cast(
+                Any,
+                worker_tool.execute(
+                    "tc-ask-1",
+                    {
+                        "op": "ask_executive",
+                        "question": f"Which invoice for {canary}?",
+                        "context_summary": f"Two invoices open ({canary}).",
+                    },
+                    None,
+                    None,
+                    cast(Any, None),
+                ),
+            )
+        )
+
+        # Wait until worker enters waiting_executive and lease is released.
+        for _ in range(50):
+            if rec.state == "waiting_executive" and rec.lease is None and wake_prompts:
+                break
+            await asyncio.sleep(0.01)
+
+        assert rec.state == "waiting_executive"
+        assert rec.lease is None
+        assert "lease-esc-1" in released_leases
+        assert rec.step_count == 0  # ask_executive must NOT burn max_steps!
+        assert rec.pending_escalation is not None
+        eid = rec.pending_escalation.escalation_id
+        # Secret canary scrubbed everywhere!
+        assert canary not in rec.pending_escalation.question
+        assert canary not in rec.pending_escalation.context_summary
+        assert wake_prompts and canary not in wake_prompts[0]
+        assert f"[computer-use escalation {eid}" in wake_prompts[0]
+
+        # Exactly 1 AgentStartEvent for the idle wake!
+        assert sum(isinstance(ev, AgentStartEvent) for ev in live_events) == 1
+        # Live escalation event + subtle HUD cue emitted!
+        esc_evts = [ev for ev in live_events if isinstance(ev, ComputerWorkerEscalationEvent)]
+        assert len(esc_evts) == 1 and canary not in esc_evts[0].question
+        assert any(
+            isinstance(ev, ComputerHudDisplayEvent)
+            and ev.source == "system1"
+            and ev.state == "ack"
+            and "Waiting" in (ev.step or "")
+            for ev in live_events
+        )
+
+        # Worker tool gate blocks desktop actions while waiting_executive!
+        gate = ctrl._make_worker_tool_gate(rec)
+        gate_msg = gate("computer", {"op": "observe"})
+        assert gate_msg is not None and "waiting" in gate_msg.lower()
+
+        # worker_status displays pending escalation!
+        st_res = await parent_tool.execute(
+            "tc-st-1",
+            {"op": "worker_status", "worker_id": rec.worker_id},
+            None,
+            None,
+            _make_tc(sdir.name, ctrl),
+        )
+        assert st_res.is_error is False
+        assert f"Pending escalation {eid}:" in st_res.text
+
+        # Cross-session guard: unrelated session is DENIED steering/inspecting!
+        stranger_ctrl = ComputerUseWorkerController(
+            session_id="stranger_sess", config_dir=isolated_env
+        )
+        stranger_tool = build_computer_tool(
+            _make_tc("stranger_sess", stranger_ctrl),
+            controller_override=stranger_ctrl,
+        )
+        assert stranger_tool is not None
+        denied = await stranger_tool.execute(
+            "tc-deny",
+            {
+                "op": "worker_steer",
+                "worker_id": rec.worker_id,
+                "command": "resume",
+                "instruction": "hijack",
+            },
+            None,
+            None,
+            _make_tc("stranger_sess", stranger_ctrl),
+        )
+        assert denied.is_error is True
+        assert "permission_denied" in denied.text or "not authorized" in denied.text
+        await stranger_ctrl.dispose()
+
+        # Stale escalation_id rejected without mutating!
+        gen_before = rec.generation
+        stale = await parent_tool.execute(
+            "tc-stale",
+            {
+                "op": "worker_steer",
+                "worker_id": rec.worker_id,
+                "command": "resume",
+                "instruction": "wrong",
+                "escalation_id": "ce-wrong-id",
+            },
+            None,
+            None,
+            _make_tc(sdir.name, ctrl),
+        )
+        assert stale.is_error is True
+        assert json.loads(stale.text)["error"] == "stale_escalation"
+        assert rec.generation == gen_before
+
+        # Answer via worker_steer(resume) -> unblocks ask_executive tool call!
+        steer_res = await parent_tool.execute(
+            "tc-res-1",
+            {
+                "op": "worker_steer",
+                "worker_id": rec.worker_id,
+                "command": "resume",
+                "instruction": "Use Invoice #42",
+                "escalation_id": eid,
+            },
+            None,
+            None,
+            _make_tc(sdir.name, ctrl),
+        )
+        assert steer_res.is_error is False
+        ask_res = await ask_task
+        assert ask_res.is_error is False
+        first_line = ask_res.text.splitlines()[0]
+        payload = json.loads(first_line)
+        assert payload["ok"] is True
+        assert payload["escalation_id"] == eid
+        assert payload["answer"] == "Use Invoice #42"
+        assert payload["generation"] == gen_before + 1
+        assert rec.state == "running"
+        assert rec.pending_escalation is None
+        assert any(
+            isinstance(ev, ComputerWorkerEscalationResolvedEvent) and ev.status == "answered"
+            for ev in live_events
+        )
+
+        # Duplicate answer with already-resolved escalation_id returns stale_escalation!
+        dup = await parent_tool.execute(
+            "tc-dup",
+            {
+                "op": "worker_steer",
+                "worker_id": rec.worker_id,
+                "command": "resume",
+                "instruction": "dup",
+                "escalation_id": eid,
+            },
+            None,
+            None,
+            _make_tc(sdir.name, ctrl),
+        )
+        assert dup.is_error is True
+        assert json.loads(dup.text)["error"] == "stale_escalation"
+
+        # Wait for the step-1 idle wake task to settle cleanly before testing busy-steer.
+        wake_task = getattr(exec_sess, "_steering_wake_task", None)
+        if wake_task is not None and not wake_task.done():
+            await asyncio.wait_for(wake_task, timeout=5.0)
+
+        # 2. Busy executive gets ONE steering entry without bumping ComputerSession generation!
+        exec_sess._is_streaming = True
+        gen_cs_before = exec_sess.turn_generation
+        ask_task2 = asyncio.create_task(
+            ctrl.ask_executive(rec, question="Need recipient email", timeout_s=0.15)
+        )
+        for _ in range(50):
+            if rec.pending_escalation is not None and rec.pending_escalation.delivery == "steered":
+                break
+            await asyncio.sleep(0.01)
+        assert exec_sess.turn_generation == gen_cs_before  # harness_injected did NOT preempt!
+        queued = exec_sess.queued_steering()
+        assert len(queued) == 1
+        assert isinstance(queued[0], Message) and "Need recipient email" in queued[0].text
+        # Let it time out cleanly -> paused + expired!
+        timeout_out = await ask_task2
+        assert timeout_out["ok"] is False
+        assert timeout_out["error"] == "escalation_timeout"
+        assert rec.state == "paused"
+        exec_sess._is_streaming = False
+
+        # 3. Cancel while waiting resolves with escalation_cancelled!
+        rec.state = "running"
+        ask_task3 = asyncio.create_task(
+            ctrl.ask_executive(rec, question="Cancel me", timeout_s=30.0)
+        )
+        for _ in range(50):
+            if rec.state == "waiting_executive":
+                break
+            await asyncio.sleep(0.01)
+        await ctrl.steer(rec.worker_id, command="cancel")
+        cancel_out = await ask_task3
+        assert cancel_out["ok"] is False
+        assert cancel_out["error"] == "escalation_cancelled"
+        assert rec.state == "cancelled"
+
+        # 4. Subtle worker HUD cue generation fencing & rate limiting!
+        live_events.clear()
+        exec_sess._computer_turn_generation = 7
+        assert (
+            exec_sess.emit_worker_hud("Reading screen", worker_id="cw1", token=6, turn_id="t1")
+            is None
+        )
+        emitted = exec_sess.emit_worker_hud(
+            "Reading screen", worker_id="cw1", token=7, turn_id="t1"
+        )
+        assert emitted is not None and emitted.state == "acting" and emitted.source == "system1"
+    finally:
+        await ctrl.dispose()
+        await exec_sess.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Test #10 — ComputerSession responsive effort policy & 3-turn cache stability
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio()
+async def test_computer_effort_policy_and_cache_stability(isolated_env: Path) -> None:
+    seen_requests: list[Any] = []
+
+    async def _stream_fn(request: Any, signal: Any = None):
+        del signal
+        seen_requests.append(request)
+        yield StreamStartEvent()
+        yield StreamTextDelta(delta="ok")
+        yield StreamEndEvent(stop_reason="stop")
+
+    # 1. Global xhigh on model with `low` in ladder -> capped to `low`!
+    sdir1 = isolated_env / "sessions" / "eff_cap_0001"
+    sdir1.mkdir(parents=True)
+    xhigh_model = build_model_spec("google-vertex", "gemini-4-neon").model_copy(
+        update={"reasoning_effort": "xhigh"}
+    )
+    cs = ComputerSession(
+        transcript=Transcript(sdir1),
+        model=xhigh_model,
+        stream_fn=_stream_fn,
+        tools=[],
+        system_blocks_provider=lambda _m=None: ["Frozen0", "Frozen1", "Tail"],
+        cwd=str(isolated_env),
+    )
+    # Disable mini so System 2 runs deterministically on all 3 turns.
+    no_mini = ResolvedModelTiers(
+        large=TierTarget("google-vertex", "gemini-4-neon", "low", "session_default"),
+        mid=None,
+        mini=None,
+    )
+    cs._tier_resolver.resolve = lambda *a, **kw: no_mini  # type: ignore[method-assign]
+    try:
+        assert cs.model.reasoning_effort == "low"
+
+        # 3 turns: provider, model_id, effort, frozen prefix, tools, cache lineage byte-identical!
+        for idx in range(3):
+            await cs.prompt(f"turn {idx}")
+        assert len(seen_requests) == 3
+        for req in seen_requests:
+            assert req.model.provider == "google-vertex"
+            assert req.model.model_id == "gemini-4-neon"
+            assert req.model.reasoning_effort == "low"
+            assert req.system_blocks[:2] == ["Frozen0", "Frozen1"]
+            assert [t.name for t in req.tools] == [t.name for t in seen_requests[0].tools]
+
+        # set_model re-applies the cap!
+        cs.set_model(
+            build_model_spec("anthropic", "claude-opus-5-5").model_copy(
+                update={"reasoning_effort": "max"}
+            )
+        )
+        assert cs.model.reasoning_effort == "low"
+
+        # Non-thinking model (empty ladder) stays untouched!
+        non_think = build_model_spec("anthropic", "claude-haiku-4-5-20251001")
+        cs.set_model(non_think)
+        assert cs.model.reasoning_effort is None
+
+        # Explicit computer.model_effort="medium" wins!
+        ConfigManager(isolated_env).set_config_value("computer", {"model_effort": "medium"})
+        cs.set_model(xhigh_model)
+        assert cs.model.reasoning_effort == "medium"
+    finally:
+        await cs.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Test #11 — GC disposal hygiene (zero strong self-cycles)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio()
+async def test_dispose_gc(isolated_env: Path) -> None:
+    sdir = isolated_env / "sessions" / "gc_check_001"
+    sdir.mkdir(parents=True)
+
+    comp_tool = AgentTool(
+        name="computer",
+        label="Computer",
+        description="Stub",
+        parameters={"type": "object", "properties": {}},
+        execute=AsyncMock(return_value=ToolResult(tool_call_id="t", content=[])),
+    )
+    session = ComputerSession(
+        transcript=Transcript(sdir),
+        model=build_model_spec("anthropic", "claude-opus-5-5"),
+        stream_fn=MagicMock(),
+        tools=[comp_tool],
+        system_blocks_provider=lambda _m=None: ["System"],
+        cwd=str(isolated_env),
+    )
+    ctrl = session._ensure_computer_worker()
+    sess_ref = weakref.ref(session)
+    ctrl_ref = weakref.ref(ctrl)
+
+    await session.dispose()
+    del ctrl
+    del session
+    gc.collect()
+    gc.collect()
+
+    assert sess_ref() is None, "ComputerSession leaked a strong reference cycle after dispose()"
+    assert (
+        ctrl_ref() is None
+    ), "ComputerUseWorkerController leaked a strong reference after dispose()"
+
+
+# ---------------------------------------------------------------------------
+# §6.2 — Real-path QA against live fake companion HTTP server
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio()
+async def test_real_path_fake_companion_http_qa(isolated_env: Path) -> None:
+    """End-to-end QA with a real local HTTP companion: /status 2 ms, /apps 150 ms, /lease."""
+    active_lease_state: dict[str, Any] = {"lease": None, "released": []}
+    session_key = "a" * 64
+
+    async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            raw_head = await reader.readuntil(b"\r\n\r\n")
+            head_lines = raw_head.decode("utf-8", errors="replace").split("\r\n")
+            _method, path, *_ = head_lines[0].split(" ")
+            headers: dict[str, str] = {}
+            for line in head_lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+            clen = int(headers.get("content-length") or "0")
+            body_bytes = await reader.readexactly(clen) if clen > 0 else b""
+            body = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
+            req_id = body.get("request_id") or "req-1"
+            params = body.get("params") if isinstance(body.get("params"), dict) else {}
+
+            if path == "/health":
+                payload = {
+                    "proto": 1,
+                    "ok": True,
+                    "host": "computer",
+                    "instance_id": "inst-qa-1",
+                    "ready": True,
+                }
+            elif path == "/status":
+                await asyncio.sleep(0.002)
+                payload = {
+                    "proto": 1,
+                    "request_id": req_id,
+                    "instance_id": "inst-qa-1",
+                    "ok": True,
+                    "result": {
+                        "platform": "darwin",
+                        "arch": "arm64",
+                        "app_version": "0.129.4-qa",
+                        "capabilities": ["ax", "window_screenshot", "lease", "input"],
+                        "permissions": {"accessibility": "granted", "screen_recording": "granted"},
+                        "frontmost_app_id": "com.apple.Notes",
+                        "displays": [],
+                        "active_lease": active_lease_state["lease"],
+                        "listening": True,
+                        "capture_tier": 1,
+                        "secure_input": False,
+                        "focus_epoch": 3,
+                    },
+                }
+            elif path == "/apps":
+                await asyncio.sleep(0.150)
+                payload = {
+                    "proto": 1,
+                    "request_id": req_id,
+                    "instance_id": "inst-qa-1",
+                    "ok": True,
+                    "result": {
+                        "apps": [
+                            {
+                                "app_id": "com.apple.Notes",
+                                "name": "Notes",
+                                "window_title": "QA Checklist",
+                                "frontmost": True,
+                                "secure_input": False,
+                            }
+                        ]
+                    },
+                }
+            elif path == "/lease":
+                raw_params = body.get("params")
+                params = raw_params if isinstance(raw_params, dict) else {}
+                op = params.get("operation")
+                if op == "acquire":
+                    now_ts = time.time()
+                    lease_obj = {
+                        "lease_id": "lease-qa-01",
+                        "mode": params.get("mode", "input"),
+                        "target": params.get("target") or {"app_id": "com.apple.Notes"},
+                        "session_id": body.get("session_id", "qa"),
+                        "worker_id": body.get("worker_id"),
+                        "acquired_at": now_ts,
+                        "expires_at": now_ts + 60.0,
+                        "ttl_s": 60,
+                        "interrupted": False,
+                    }
+                    active_lease_state["lease"] = lease_obj
+                    payload = {
+                        "proto": 1,
+                        "request_id": req_id,
+                        "instance_id": "inst-qa-1",
+                        "ok": True,
+                        "result": {"lease_id": "lease-qa-01", "lease": lease_obj},
+                    }
+                else:
+                    active_lease_state["released"].append(body.get("lease_id"))
+                    active_lease_state["lease"] = None
+                    payload = {
+                        "proto": 1,
+                        "request_id": req_id,
+                        "instance_id": "inst-qa-1",
+                        "ok": True,
+                        "result": {"released": True},
+                    }
+            else:
+                payload = {
+                    "proto": 1,
+                    "request_id": req_id,
+                    "instance_id": "inst-qa-1",
+                    "ok": False,
+                    "error": {"code": "not_found", "message": path},
+                }
+
+            encoded = json.dumps(payload).encode("utf-8")
+            resp = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: application/json\r\n"
+                + f"Content-Length: {len(encoded)}\r\n".encode("ascii")
+                + b"Connection: close\r\n\r\n"
+                + encoded
+            )
+            writer.write(resp)
+            await writer.drain()
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(_handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        # Publish real host.json so ComputerHostClient connects over real loopback HTTP!
+        computer_state.publish(
+            computer_state.ComputerHostState(
+                instance_id="inst-qa-1",
+                pid=os.getpid(),
+                port=port,
+                session_key=session_key,
+                app_version="0.129.4-qa",
+                capabilities=["ax", "window_screenshot", "lease", "input"],
+            ),
+            isolated_env,
+        )
+        assert computer_state.advertisable(isolated_env) is True
+
+        # 1. ComputerSession over real HTTP fake companion: prewarm + prompt + fast snapshot!
+        sdir = isolated_env / "sessions" / "qa_comp_0001"
+        sdir.mkdir(parents=True)
+        seen_reqs: list[Any] = []
+
+        async def _qa_stream(request: Any, signal: Any = None):
+            del signal
+            seen_reqs.append(request)
+            if getattr(request, "purpose", "") == "computer_reflex":
+                yield StreamStartEvent()
+                yield StreamTextDelta(
+                    delta=(
+                        '{"intent_class":"instant_answer","action_kind":"hud_answer",'
+                        '"confidence":0.95,"needs_system2":false,"hud_step":"Done",'
+                        '"hud_text":"Notes QA Checklist is open."}'
+                    )
+                )
+                yield StreamEndEvent(stop_reason="stop")
+                return
+            await asyncio.sleep(0.25)
+            yield StreamStartEvent()
+            yield StreamTextDelta(delta="System 2 slow")
+            yield StreamEndEvent(stop_reason="stop")
+
+        cs = ComputerSession(
+            transcript=Transcript(sdir),
+            model=build_model_spec("anthropic", "claude-opus-5-5").model_copy(
+                update={"reasoning_effort": "xhigh"}
+            ),
+            stream_fn=_qa_stream,
+            tools=[],
+            system_blocks_provider=lambda _m=None: ["Frozen0", "Frozen1", "Tail"],
+            cwd=str(isolated_env),
+        )
+        fixed = ResolvedModelTiers(
+            large=TierTarget("anthropic", "claude-opus-5-5", "low", "session_default"),
+            mid=TierTarget("anthropic", "claude-sonnet-5-5", None, "same_provider"),
+            mini=TierTarget("anthropic", "claude-haiku-4-5-20251001", None, "same_provider"),
+        )
+        cs._tier_resolver.resolve = lambda *a, **kw: fixed  # type: ignore[method-assign]
+        try:
+            assert cs._desktop_context_cache is not None
+            await cs._desktop_context_cache.prewarm()
+            if cs._desktop_context_cache._apps_task is not None:
+                await cs._desktop_context_cache._apps_task
+            t0 = time.perf_counter_ns()
+            snap = await cs._desktop_context_cache.snapshot(force_refresh=True)
+            dt_ms = (time.perf_counter_ns() - t0) / 1e6
+            assert snap.companion_available is True
+            assert snap.app_name == "Notes"
+            assert snap.window_title == "QA Checklist"
+            assert dt_ms < 50.0
+
+            huds: list[ComputerHudDisplayEvent] = []
+            cs.subscribe(
+                lambda ev: huds.append(ev) if isinstance(ev, ComputerHudDisplayEvent) else None
+            )
+            await cs.prompt("What window is open?")
+            assert any(h.state == "ack" and h.step == "Checking Notes…" for h in huds)
+            last_qa = cs._context.messages[-1]
+            assert isinstance(last_qa, Message) and last_qa.text == "Notes QA Checklist is open."
+            reflex_reqs = [r for r in seen_reqs if getattr(r, "purpose", "") == "computer_reflex"]
+            assert len(reflex_reqs) == 1
+            assert reflex_reqs[0].temperature is None and reflex_reqs[0].max_tokens == 384
+        finally:
+            await cs.dispose()
+
+        # 2. Regular heavy Session + worker escalation releasing real lease over loopback HTTP!
+        reg_dir = isolated_env / "sessions" / "qa_reg_00001"
+        reg_dir.mkdir(parents=True)
+        exec_woke = asyncio.Event()
+
+        async def _reg_stream(request: Any, signal: Any = None):
+            del request, signal
+            exec_woke.set()
+            yield StreamStartEvent()
+            yield StreamTextDelta(delta="Executive woke up.")
+            yield StreamEndEvent(stop_reason="stop")
+
+        reg = Session(
+            transcript=Transcript(reg_dir),
+            model=build_model_spec("google-vertex", "gemini-4-neon").model_copy(
+                update={"reasoning_effort": "xhigh"}
+            ),
+            stream_fn=_reg_stream,
+            tools=[],
+            system_blocks_provider=lambda _m=None: ["System"],
+            cwd=str(isolated_env),
+        )
+        ctrl = reg._ensure_computer_worker()
+        answer_seen: dict[str, Any] = {}
+
+        async def _custom_runner(rec: ComputerUseWorkerRecord, wtool: AgentTool) -> str:
+            # Acquire real lease on fake HTTP companion, then escalate via ask_executive!
+            acq = await wtool.execute(
+                "tc-acq",
+                {
+                    "op": "lease_acquire",
+                    "app_id": "com.apple.Notes",
+                    "lease_mode": "input",
+                },
+                None,
+                None,
+                cast(Any, None),
+            )
+            assert acq.is_error is False
+            assert active_lease_state["lease"] is not None
+            res = await wtool.execute(
+                "tc-ask",
+                {
+                    "op": "ask_executive",
+                    "question": "Should I archive QA Checklist?",
+                    "context_summary": "Notes QA Checklist is frontmost.",
+                },
+                None,
+                None,
+                cast(Any, None),
+            )
+            assert res.is_error is False
+            answer_seen.update(json.loads(res.text.splitlines()[0]))
+            return "archived"
+
+        ctrl._runner_factory = _custom_runner
+        try:
+            rec = await ctrl.start(
+                goal="Archive checklist",
+                target=Target(app_id="com.apple.Notes"),
+                lease_mode="input",
+            )
+            # Wait for executive wake + verify companion lease already released!
+            await asyncio.wait_for(exec_woke.wait(), timeout=5.0)
+            assert active_lease_state["lease"] is None
+            assert "lease-qa-01" in active_lease_state["released"]
+            assert rec.state == "waiting_executive"
+
+            await ctrl.steer(rec.worker_id, command="resume", instruction="Yes, archive it.")
+            assert rec._custom_task is not None
+            await asyncio.wait_for(rec._custom_task, timeout=5.0)
+            assert answer_seen.get("ok") is True
+            assert answer_seen.get("answer") == "Yes, archive it."
+            assert rec.state == "completed"
+        finally:
+            await reg.dispose()
+    finally:
+        server.close()
+        await server.wait_closed()

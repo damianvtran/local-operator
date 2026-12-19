@@ -4159,9 +4159,11 @@ class DesktopSessionBridge:
             payload = event.model_dump(mode="json")
         # Same-session subscribers see ephemeral events live, but a later cursor
         # must not recover stale HUD chrome or team-restore refusals from replay.
-        ephemeral_event = payload.get("type") == "computer_hud_display" or (
-            payload.get("type") == "notice" and payload.get("code") in TEAM_RESTORE_NOTICE_CODES
-        )
+        ephemeral_event = payload.get("type") in {
+            "computer_hud_display",
+            "computer_worker_escalation",
+            "computer_worker_escalation_resolved",
+        } or (payload.get("type") == "notice" and payload.get("code") in TEAM_RESTORE_NOTICE_CODES)
         self.publish("event", payload, replay=not ephemeral_event)
 
     @property
@@ -13404,6 +13406,37 @@ class DesktopSessions:
                 "worker_id": worker_id,
                 "generation": generation,
                 "request_id": request_id,
+            },
+            replay=False,
+        )
+        return True
+
+    async def announce_computer_worker_escalation(
+        self,
+        session_id: str,
+        *,
+        escalation_id: str,
+        worker_id: str,
+        generation: int,
+        question: str,
+        context_summary: str = "",
+        current_app_id: str | None = None,
+    ) -> bool:
+        """Emit live SSE notification when a ComputerUseWorker escalates to the executive."""
+        bridge = await self._resident_bridge(session_id)
+        if bridge is None:
+            return False
+        bridge.publish(
+            "computer_worker_escalation",
+            {
+                "type": "computer_worker_escalation",
+                "escalation_id": escalation_id,
+                "worker_id": worker_id,
+                "session_id": session_id,
+                "generation": generation,
+                "question": question,
+                "context_summary": context_summary,
+                "current_app_id": current_app_id,
             },
             replay=False,
         )

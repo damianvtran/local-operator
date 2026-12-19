@@ -84,8 +84,10 @@ FAST_PROVIDER_ORDER: tuple[str, ...] = (
 #: ``local_operator/model/defaults.py``.
 MINI_TIER_ROSTER: Mapping[str, tuple[tuple[str, str | None], ...]] = {
     "anthropic": (
-        ("claude-haiku-5-5", None),
+        # Non-thinking Haiku 4.5 leads (~250 ms TTFT); Haiku 5.5 stays second
+        # with reasoning_effort=None so adaptive thinking is never enabled.
         ("claude-haiku-4-5-20251001", None),
+        ("claude-haiku-5-5", None),
     ),
     "bedrock": (
         ("global.anthropic.claude-haiku-5-5", None),
@@ -100,7 +102,9 @@ MINI_TIER_ROSTER: Mapping[str, tuple[tuple[str, str | None], ...]] = {
         ("gemini-2.5-flash", "none"),
         ("gemini-2.0-flash-001", None),
     ),
-    "google-vertex": (("gemini-2.5-flash", "none"),),
+    # gemini-2.5-flash 404s on Vertex locations/global; gemini-3.8-flash works
+    # on global and regional endpoints alike.
+    "google-vertex": (("gemini-3.8-flash", "low"),),
     "google-ai-ultra": (
         ("gemini-3.5-flash-lite", None),
         ("gemini-flash-lite-latest", None),
@@ -115,7 +119,9 @@ MINI_TIER_ROSTER: Mapping[str, tuple[tuple[str, str | None], ...]] = {
         ("deepseek-chat", None),
     ),
     "openrouter": (
-        ("anthropic/claude-haiku-5.5", None),
+        # OpenRouter accepts reasoning_effort="none" on Haiku 5.5 to suppress
+        # thinking (~409 ms TTFT vs ~2.3 s with thinking).
+        ("anthropic/claude-haiku-5.5", "none"),
         ("openai/gpt-4.1-mini", None),
         ("deepseek/deepseek-v4-flash", None),
     ),
@@ -186,8 +192,8 @@ MID_TIER_ROSTER: Mapping[str, tuple[tuple[str, str | None], ...]] = {
 #: Fast vision model defaults aligned with the 2026 catalog for System 1 fallback.
 FAST_VISION_MODEL_DEFAULTS: Mapping[str, str] = {
     "openai": "gpt-4.1-mini",
-    "google-vertex": "gemini-2.5-flash",
-    "anthropic": "claude-haiku-5-5",
+    "google-vertex": "gemini-3.8-flash",
+    "anthropic": "claude-haiku-4-5-20251001",
     "radient": "openai/gpt-4.1-mini",
 }
 
@@ -202,11 +208,22 @@ class TierTarget:
     source: TierSource = "same_provider"
 
     def to_model_spec(self) -> ModelSpec:
-        return ModelSpec(
-            provider=self.provider,
-            model_id=self.model_id,
-            reasoning_effort=self.reasoning_effort,
-        )
+        """Build a fully populated ``ModelSpec`` via ``build_model_spec``.
+
+        Populates ``supports_sampling_params``, ``supports_prompt_cache``,
+        ``reasoning_efforts``, context window, and capabilities from the model
+        catalog, then unconditionally applies ``self.reasoning_effort`` (forcing
+        ``None`` whenever it is absent from ``spec.reasoning_efforts``) so a
+        catalog default like Haiku 5.5's ``medium`` never leaks adaptive
+        thinking into a fast reflex or worker request.
+        """
+        from local_operator.model.configure import build_model_spec
+
+        spec = build_model_spec(self.provider, self.model_id)
+        effort = self.reasoning_effort
+        if effort not in spec.reasoning_efforts:
+            effort = None
+        return spec.model_copy(update={"reasoning_effort": effort})
 
 
 @dataclass(frozen=True)
@@ -504,17 +521,14 @@ class ProviderModelTierResolver:
             return []
         if not isinstance(rows, Sequence):
             return []
+        from local_operator.providers.auth_store import credential_has_secret
+
         enabled: list[Any] = []
         for row in rows:
             if getattr(row, "disabled_cause", None) is not None:
                 continue
             data = getattr(row, "data", None)
-            if not isinstance(data, Mapping) or not data:
-                continue
-            if any(
-                isinstance(data.get(k), str) and str(data.get(k)).strip()
-                for k in ("key", "api_key", "access_token", "refresh_token", "token")
-            ):
+            if credential_has_secret(data):
                 enabled.append(row)
         return enabled
 
@@ -707,6 +721,22 @@ class ProviderModelTierResolver:
         base = list(roster.get(canonical, ()))
         if not base:
             return []
+
+        if canonical == "google-vertex":
+            from local_operator.model.defaults import vertex_location
+
+            stored_loc = ""
+            for row in self._provider_credentials("google-vertex"):
+                data = getattr(row, "data", None)
+                if isinstance(data, Mapping):
+                    raw_loc = data.get("location")
+                    if isinstance(raw_loc, str) and raw_loc.strip():
+                        stored_loc = raw_loc.strip()
+                        break
+            if vertex_location(stored_loc) == "global":
+                # gemini-2.5-flash returns HTTP 404 on Vertex locations/global;
+                # filter it from both mini and mid rosters when global is active.
+                base = [item for item in base if item[0] != "gemini-2.5-flash"]
 
         if canonical == "openai" and tier == "mini":
             creds = self._provider_credentials("openai")
