@@ -1,11 +1,10 @@
 """``tests.gc_passes.collect_until_released``: a bounded multi-pass collect for retention guards.
 
-The two session-retention guards (``test_comms``/``test_effective_access_republish``)
-assert that a disposed object is collectable after ``del`` + ``gc.collect()``. CI caught a
-disposed ``Session`` that needed a SECOND pass: the first pass's finalisers released the last
-external reference to a cyclic graph that the pass had already marked reachable. These tests
-build that two-pass shape deterministically (RED against the old single-collect pattern), prove
-the helper releases it, and keep the guard's power with a permanent-holder control.
+These tests prove the HELPER's behaviour on a modelled two-pass cascade: RED against the old
+single-collect shape, GREEN through the helper, a permanent-holder control that stays red, and
+a bound on the passes. They do not prove that the helper cures the CI survivor: its mechanism
+is not established (see ``tests/gc_passes.py``), and ``test_effective_access_republish`` was
+not captured directly.
 """
 
 from __future__ import annotations
@@ -41,7 +40,8 @@ class _Trigger:
 
     The target was reachable (via the holder) when that pass marked what is garbage, so the
     pass cannot free it; only after the finaliser has run does it become garbage, and the next
-    pass frees it. This is the cascade shape CI captured: pass 1 left the object, pass 2 freed it.
+    pass frees it. One mechanism that yields the shape CI saw (pass 1 leaves the object, pass 2
+    frees it); it is not shown to be the one that happened there.
     """
 
     def __init__(self, holder: _Holder) -> None:

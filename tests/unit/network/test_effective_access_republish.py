@@ -508,9 +508,10 @@ async def test_disposing_session_directly_unsubscribes_handle_listeners(
     # Dropping local references must now allow the handle to be collected.
     del handle
     del session
-    # Bounded passes, not one (see ``tests/gc_passes.py``): a finaliser run inside the first
-    # pass can release the last reference to a cyclic graph that pass already marked
-    # reachable, so the handle can need a second pass. A permanent holder still fails.
+    # Bounded passes, not one (see ``tests/gc_passes.py``). This test was NOT captured in CI
+    # (its shard was cancelled); it is treated as the same class as the test_comms survivor,
+    # whose cause (worker-thread reference or finaliser chain) is not established. A permanent
+    # holder survives every pass and still fails.
     passes = collect_until_released(handle_ref)
     assert handle_ref() is None, f"the disposed handle is still alive after {passes} gc passes"
 

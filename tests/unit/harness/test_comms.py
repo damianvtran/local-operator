@@ -1859,10 +1859,11 @@ async def test_completed_nested_job_survives_manager_disposal_without_retaining_
     root.jobs.detach_child_manager("manager", [])
     await manager.dispose()
     del manager
-    # Bounded passes, not one: a finaliser run INSIDE the first pass can release the last
-    # reference to a cyclic graph the pass already marked reachable, so a disposed Session
-    # can need a second pass (CI capture: collect()=1284 left it, the next collect()=387 freed
-    # it, no thread/module/loop holder). A permanent holder survives every pass and still fails.
+    # Bounded passes, not one. CI captured a disposed Session that survived the first collect
+    # and died at the second ([1284, 387, 0]; no loop turn needed, no holder visible to
+    # gc.get_referrers; PR #5506 comment 7868166972). The mechanism is NOT established: a
+    # worker-thread reference (e.g. an executor work item) or a finaliser chain are both
+    # candidates (see tests/gc_passes.py). A permanent holder survives every pass and still fails.
     passes = collect_until_released(ref)
     assert ref() is None, f"the disposed manager Session is still alive after {passes} gc passes"
     assert manager_job.child_jobs is None
