@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -17,13 +17,17 @@ from local_operator.harness.types import (
     Message,
     MessageStartEvent,
     MessageUpdateEvent,
+    StreamAttemptReceipt,
     StreamEvent,
 )
 from local_operator.harness.wake import DueWake, WakeSchedule
 from local_operator.output_contract import OutputContract
 from local_operator.session import session as session_module
 from local_operator.session.inline_ui import INSTRUCTIONS
-from local_operator.session.inline_ui_text import INLINE_UI_V1
+from local_operator.session.inline_ui_text import (
+    INLINE_UI_PROVIDER_LOGIN_V1,
+    INLINE_UI_V1,
+)
 from local_operator.session.runtime.server import _EVENT_QUEUE_MAX, RuntimeServer
 from local_operator.session.runtime.serving import ServingSessionHandle
 from tests.e2e.harness import build_session, text_turn
@@ -100,6 +104,51 @@ async def _attach(
     finally:
         writer.close()
         await writer.wait_closed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("hello", "owner_base", "owner_provider", "expected_base", "expected_provider"),
+    [
+        ({"inline_ui": True, "inline_ui_provider_login": True}, True, True, True, True),
+        ({"inline_ui": True, "inline_ui_provider_login": True}, True, False, True, False),
+        ({"inline_ui": True, "inline_ui_provider_login": True}, False, True, False, False),
+        ({"inline_ui": True, "inline_ui_provider_login": 1}, True, True, True, False),
+        ({"inline_ui_provider_login": True}, True, True, False, False),
+    ],
+)
+async def test_provider_login_hello_resolution_is_strict(
+    hello: dict[str, Any],
+    owner_base: bool,
+    owner_provider: bool,
+    expected_base: bool,
+    expected_provider: bool,
+) -> None:
+    server = RuntimeServer(_InlineHandle(), kind="daemon")
+    await server.start_in_process()
+    try:
+        capabilities = set(server.record.capabilities)
+        # A daemon advertises both strings by default, so "owner lacks the
+        # provider capability" has to be constructed by removing it, not by
+        # merely declining to add it.
+        assert {INLINE_UI_V1, INLINE_UI_PROVIDER_LOGIN_V1} <= capabilities
+        if not owner_base:
+            capabilities.discard(INLINE_UI_V1)
+        if owner_provider:
+            capabilities.add(INLINE_UI_PROVIDER_LOGIN_V1)
+        else:
+            capabilities.discard(INLINE_UI_PROVIDER_LOGIN_V1)
+        server.record.capabilities = [*capabilities]
+        async with _attach(server, events=False, frontend_state=False, **hello) as (
+            reader,
+            _writer,
+        ):
+            await _read(reader, "projection")
+            conn = next(iter(server._clients.values()))
+            assert conn.inline_ui is expected_base
+            assert conn.inline_ui_provider_login is expected_provider
+    finally:
+        server.close()
 
 
 @pytest.mark.asyncio
@@ -400,6 +449,171 @@ async def test_mixed_viewers_gate_raw_events_and_live_sync_over_loopback() -> No
         server.close()
 
 
+def _provider_event(label: str) -> dict[str, Any]:
+    """A cumulative row holding a provider card beside a base sibling, plus a card-only row."""
+    row_text = "Open Settings \u2192 Integrations to log in.\n"
+    provider = {
+        "offset": 0,
+        "payload": {"type": "provider-login", "target": {"kind": "mcp_plugin", "id": "notion"}},
+    }
+    sibling = {
+        "offset": len(row_text),
+        "payload": {"type": "bar", "title": label, "data": [["A", 1]]},
+    }
+    return {
+        "type": "message_update",
+        "message": {"id": "answer", "role": "assistant", "text": row_text},
+        "message_id": "answer",
+        "delta": "x",
+        "inline_ui": {
+            "version": 1,
+            "messages": {
+                "mixed": {"version": 1, "text": row_text, "widgets": [provider, sibling]},
+                "card-only": {"version": 1, "text": row_text, "widgets": [provider]},
+            },
+        },
+    }
+
+
+def _provider_view(source: dict[str, Any], mode: str) -> dict[str, Any]:
+    """What one negotiated viewer must be handed for ``_provider_event``."""
+    expected = json.loads(json.dumps(source))
+    if mode == "provider":
+        return expected
+    rows = expected["inline_ui"]["messages"]
+    # A base viewer keeps the sibling at its offset; a row left with nothing is
+    # retracted with null so a stale card can never linger on a revision.
+    rows["card-only"] = None
+    rows["mixed"]["widgets"] = rows["mixed"]["widgets"][1:]
+    if mode == "legacy":
+        del expected["inline_ui"]
+    return expected
+
+
+@pytest.mark.asyncio
+async def test_provider_login_cards_are_filtered_per_viewer_over_loopback() -> None:
+    """One runtime, four negotiations: only an exact base+provider opt-in sees the card."""
+    handle = _InlineHandle()
+    server = RuntimeServer(handle, kind="daemon")
+    seed = _provider_event("seed")
+    handle._frontend.mutate(live_events=[seed])
+    await server.start_in_process()
+    try:
+        assert INLINE_UI_PROVIDER_LOGIN_V1 in server._record.capabilities
+        hellos = (
+            # A provider opt-in alone grants nothing: the base opt-in gates it.
+            ("legacy", {"inline_ui_provider_login": True}),
+            ("base", {"inline_ui": True}),
+            # Only the exact boolean counts, never a truthy substitute.
+            ("base", {"inline_ui": True, "inline_ui_provider_login": "true"}),
+            ("provider", {"inline_ui": True, "inline_ui_provider_login": True}),
+        )
+        async with AsyncExitStack() as stack:
+            viewers = [
+                (mode, await stack.enter_async_context(_attach(server, **hello)))
+                for mode, hello in hellos
+            ]
+            for mode, (reader, writer) in viewers:
+                seed_frame = await _read(reader, "frontend_sync")
+                seeded = seed_frame["data"]["snapshot"]["live_events"][0]
+                assert seeded == _provider_view(seed, mode)
+                await _send(writer, {"op": "frontend_sync", "req": 1, "inline_ui": True})
+                reply = await _read(reader, "result")
+                assert reply["data"]["snapshot"]["live_events"][0] == _provider_view(seed, mode)
+
+            latest = _provider_event("live")
+            handle._frontend.mutate(live_events=[latest])
+            assert handle.raw_event is not None
+            handle.raw_event(latest)
+            for mode, (reader, _writer) in viewers:
+                update = await _read(reader, "frontend_update")
+                assert update["data"]["changes"]["live_events"][0] == _provider_view(latest, mode)
+                event = await _read(reader, "event")
+                assert event["data"] == _provider_view(latest, mode)
+    finally:
+        server.close()
+
+
+@pytest.mark.asyncio
+async def test_real_marked_turn_serves_the_card_only_to_a_capable_settled_window(
+    tmp_path: Path,
+) -> None:
+    """A real marked turn through the real runtime: the card rides the settled window, per viewer.
+
+    Only the model stream is scripted. The session transcript, serving handle, display window and
+    per-connection negotiation are the production path. Each viewer attaches AFTER the turn, so
+    its first ``frontend_sync`` is the authoritative settled window, not a live frame.
+    """
+    card = '```lop-ui\n{"type":"provider-login","target":{"kind":"mcp_plugin","id":"notion"}}\n```'
+    bar = '```lop-ui\n{"type":"bar","title":"Checks","data":[["A",1]]}\n```'
+    reply = f"Notion is signed out.\n\n{card}\nThen retry.\n\n{bar}\nDone."
+
+    async def stream(
+        request: ChatRequest, signal: AbortSignal | None = None
+    ) -> AsyncIterator[StreamEvent]:
+        # A hint-aware provider marks the attempt, which is what makes the fences widgets.
+        if request.purpose == "turn" and request.inline_ui_hint:
+            yield StreamAttemptReceipt(inline_ui_source_version=1)
+        for event in text_turn(reply if request.purpose == "turn" else "Loopback test"):
+            yield event
+
+    session = build_session(tmp_path / "sessions" / "provider-turn", stream, cwd=tmp_path)
+    handle = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(tmp_path))
+    server = RuntimeServer(handle, kind="daemon")
+    await server.start_in_process()
+    try:
+        async with _attach(server, inline_ui=True) as (reader, writer):
+            await _read(reader, "frontend_sync")
+            await _send(
+                writer,
+                {
+                    "op": "prompt",
+                    "text": "Is Notion connected?",
+                    "req": 1,
+                    "wait_complete": True,
+                    "inline_ui": True,
+                },
+            )
+            assert (await _read(reader, "ack"))["settled"] is True
+
+        windows: dict[str, dict[str, Any]] = {}
+        for mode, hello in (
+            ("legacy", {}),
+            ("base", {"inline_ui": True}),
+            ("provider", {"inline_ui": True, "inline_ui_provider_login": True}),
+        ):
+            async with _attach(server, display_window=True, **hello) as (reader, _writer):
+                windows[mode] = (await _read(reader, "frontend_sync"))["data"]["display_history"]
+
+        assistant_ids = {
+            message["id"]
+            for message in windows["legacy"]["messages"]
+            if message.get("role") == "assistant"
+        }
+        assert len(assistant_ids) == 1
+        (row_id,) = assistant_ids
+
+        def kinds(mode: str) -> list[str]:
+            row = windows[mode]["inline_ui"]["messages"][row_id]
+            return [widget["payload"]["type"] for widget in row["widgets"]]
+
+        # The card is spent ONLY on a viewer holding base + provider opt-ins, in prose order
+        # (it follows the sentence that introduces it); the sibling keeps its own placement.
+        assert kinds("provider") == ["provider-login", "bar"]
+        assert kinds("base") == ["bar"]
+        assert "inline_ui" not in windows["legacy"]
+        # Every viewer is owed the same deterministic Settings guidance as plain prose.
+        texts = {
+            mode: windows[mode]["inline_ui"]["messages"][row_id]["text"]
+            for mode in ("base", "provider")
+        }
+        assert texts["base"] == texts["provider"]
+        assert "Open Settings \u2192 Integrations to log in." in texts["base"]
+    finally:
+        server.close()
+        await handle.dispose()
+
+
 @pytest.mark.asyncio
 async def test_queue_compaction_keeps_latest_cumulative_sidecar_over_loopback() -> None:
     server = RuntimeServer(_InlineHandle(), kind="daemon")
@@ -421,3 +635,460 @@ async def test_queue_compaction_keeps_latest_cumulative_sidecar_over_loopback() 
             )
     finally:
         server.close()
+
+
+@pytest.mark.asyncio
+async def test_live_streaming_turn_and_mid_turn_seed_deliver_provider_login_only_to_capable(
+    tmp_path: Path,
+) -> None:
+    """Real Session -> ServingSessionHandle -> RuntimeServer live stream + mid-turn seed."""
+    from local_operator.harness.types import StreamEndEvent, StreamTextDelta
+
+    card = '```lop-ui\n{"type":"provider-login","target":{"kind":"mcp_plugin","id":"notion"}}\n```'
+    bar = '```lop-ui\n{"type":"bar","title":"Checks","data":[["A",1]]}\n```'
+    part_1 = f"Notion needs sign-in.\n\n{card}\nStill checking..."
+    part_2 = f"\n\n{bar}\nDone."
+    mid_turn_ready = asyncio.Event()
+    resume_turn = asyncio.Event()
+
+    async def stream(
+        request: ChatRequest, signal: AbortSignal | None = None
+    ) -> AsyncIterator[StreamEvent]:
+        _ = signal
+        if request.purpose != "turn":
+            for event in text_turn("Live stream test"):
+                yield event
+            return
+        if request.inline_ui_hint:
+            yield StreamAttemptReceipt(inline_ui_source_version=1)
+        yield StreamTextDelta(delta=part_1)
+        mid_turn_ready.set()
+        await asyncio.wait_for(resume_turn.wait(), timeout=10)
+        yield StreamTextDelta(delta=part_2)
+        yield StreamEndEvent(stop_reason="stop")
+
+    session = build_session(tmp_path / "sessions" / "live-provider", stream, cwd=tmp_path)
+    handle = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(tmp_path))
+    server = RuntimeServer(handle, kind="daemon")
+    await server.start_in_process()
+    try:
+        async with (
+            _attach(server, inline_ui=True, inline_ui_provider_login=True) as capable,
+            _attach(server, inline_ui=True) as base,
+            _attach(server) as legacy,
+        ):
+            # Also attach a mobile relay daemon client (base inline_ui only, no provider_login).
+            record = server._record
+            daemon_reader, daemon_writer = await asyncio.open_connection(
+                "127.0.0.1", record.control_port
+            )
+            try:
+                await _send(
+                    daemon_writer,
+                    {
+                        "key": record.control_key,
+                        "client": "daemon",
+                        "inline_ui": True,
+                    },
+                )
+                for reader, _writer in (capable, base, legacy):
+                    await _read(reader, "frontend_sync")
+
+                await _send(
+                    capable[1],
+                    {
+                        "op": "prompt",
+                        "text": "Check Notion live",
+                        "req": 1,
+                        "wait_complete": False,
+                        "inline_ui": True,
+                    },
+                )
+                await _read(capable[0], "ack")
+                await asyncio.wait_for(mid_turn_ready.wait(), timeout=10)
+
+                async def read_events_until(
+                    reader: asyncio.StreamReader, target_type: str
+                ) -> list[dict[str, Any]]:
+                    seen: list[dict[str, Any]] = []
+                    async with asyncio.timeout(10):
+                        while line := await reader.readline():
+                            frame = json.loads(line)
+                            assert frame.get("op") != "error", frame
+                            if frame.get("op") == "event":
+                                data = frame["data"]
+                                seen.append(data)
+                                if data.get("type") == target_type:
+                                    return seen
+                    raise AssertionError(f"closed before {target_type}")
+
+                # Confirm message_update arrived for every viewer before unblocking the turn.
+                cap_mid = await read_events_until(capable[0], "message_update")
+                base_mid = await read_events_until(base[0], "message_update")
+                leg_mid = await read_events_until(legacy[0], "message_update")
+                assert any(
+                    "provider-login" in json.dumps(ev.get("inline_ui", {})) for ev in cap_mid
+                )
+                assert all("provider-login" not in json.dumps(ev) for ev in base_mid)
+                assert all("inline_ui" not in ev for ev in leg_mid)
+
+                # Mid-turn reconnect seed: capable joiner sees provider-login in frontend_sync;
+                # base and legacy joiners NEVER see it. Connect one joiner at a time to stay
+                # within ``ATTACH_MAX_CLIENTS`` alongside the 3 live streaming viewers.
+                for mode, hello in (
+                    ("capable", {"inline_ui": True, "inline_ui_provider_login": True}),
+                    ("base", {"inline_ui": True}),
+                    ("legacy", {}),
+                ):
+                    async with _attach(server, **hello) as (join_r, _join_w):
+                        seed_events = (await _read(join_r, "frontend_sync"))["data"]["snapshot"][
+                            "live_events"
+                        ]
+                        if mode == "capable":
+                            assert any(
+                                "provider-login" in json.dumps(ev.get("inline_ui", {}))
+                                for ev in seed_events
+                            )
+                        elif mode == "base":
+                            assert all("provider-login" not in json.dumps(ev) for ev in seed_events)
+                        else:
+                            assert all("inline_ui" not in ev for ev in seed_events)
+
+                # Finish the turn and verify message_end + agent_end across all viewers.
+                resume_turn.set()
+                cap_tail = await read_events_until(capable[0], "agent_end")
+                base_tail = await read_events_until(base[0], "agent_end")
+                leg_tail = await read_events_until(legacy[0], "agent_end")
+
+                for event_type in ("message_end", "agent_end"):
+                    cap_ev = next(ev for ev in cap_tail if ev.get("type") == event_type)
+                    base_ev = next(ev for ev in base_tail if ev.get("type") == event_type)
+                    leg_ev = next(ev for ev in leg_tail if ev.get("type") == event_type)
+                    cap_widgets = next(iter(cap_ev["inline_ui"]["messages"].values()))["widgets"]
+                    base_widgets = next(iter(base_ev["inline_ui"]["messages"].values()))["widgets"]
+                    assert [w["payload"]["type"] for w in cap_widgets] == ["provider-login", "bar"]
+                    assert [w["payload"]["type"] for w in base_widgets] == ["bar"]
+                    assert "provider-login" not in json.dumps(base_ev)
+                    assert "inline_ui" not in leg_ev
+
+                # Drain any queued inline_ui frames sent to the mobile daemon client and verify
+                # mobile NEVER receives provider-login cards.
+                daemon_frames: list[dict[str, Any]] = []
+                while True:
+                    try:
+                        line = await asyncio.wait_for(daemon_reader.readline(), timeout=0.25)
+                    except asyncio.TimeoutError:
+                        break
+                    if not line:
+                        break
+                    daemon_frames.append(json.loads(line))
+                assert all("provider-login" not in json.dumps(frame) for frame in daemon_frames)
+            finally:
+                daemon_writer.close()
+                await daemon_writer.wait_closed()
+    finally:
+        resume_turn.set()
+        server.close()
+        await handle.dispose()
+
+
+@pytest.mark.asyncio
+async def test_tui_handle_subscribe_events_gates_provider_login_and_preserves_on_rebind(
+    tmp_path: Path,
+) -> None:
+    """TuiSessionHandle defaults provider_login=False and preserves explicit opt-in on rebind."""
+    from typing import cast
+
+    from local_operator.harness.types import MessageEndEvent
+    from local_operator.mobile.tui_handle import TuiSessionHandle
+    from local_operator.tui.app import OperatorApp
+
+    card = '```lop-ui\n{"type":"provider-login","target":{"kind":"mcp_plugin","id":"notion"}}\n```'
+    bar = '```lop-ui\n{"type":"bar","title":"Stats","data":[["A",1]]}\n```'
+    source = f"Sign in.\n\n{card}\nThen review.\n\n{bar}\nDone."
+
+    async def noop_stream(
+        request: ChatRequest, signal: AbortSignal | None = None
+    ) -> AsyncIterator[StreamEvent]:
+        _ = request, signal
+        for event in text_turn("ok"):
+            yield event
+
+    first = build_session(tmp_path / "sessions" / "tui-1", noop_stream, cwd=tmp_path)
+    second = build_session(tmp_path / "sessions" / "tui-2", noop_stream, cwd=tmp_path)
+
+    class _FakeApp:
+        def __init__(self, sess: Any) -> None:
+            self._session = sess
+
+    app = _FakeApp(first)
+    handle = TuiSessionHandle(cast(OperatorApp, app))
+    unsub_capable: Callable[[], None] | None = None
+    try:
+        # Default / mobile-style subscribe_events stays provider_login=False.
+        base_events: list[dict[str, Any]] = []
+        unsub_base = handle.subscribe_events(base_events.append, inline_ui_sidecars=True)
+        msg_base = Message.assistant(source)
+        msg_base._inline_ui_source_version = 1
+        await first._emit(MessageEndEvent(message=msg_base))
+        unsub_base()
+        assert len(base_events) == 1
+        base_widgets = base_events[0]["inline_ui"]["messages"][msg_base.id]["widgets"]
+        assert [w["payload"]["type"] for w in base_widgets] == ["bar"]
+        assert "provider-login" not in json.dumps(base_events[0])
+
+        # RuntimeServer-style subscribe_events with inline_ui_provider_login=True emits
+        # provider-login cards and preserves that opt-in across rebind().
+        capable_events: list[dict[str, Any]] = []
+        unsub_capable = handle.subscribe_events(
+            capable_events.append,
+            inline_ui_sidecars=True,
+            inline_ui_provider_login=True,
+        )
+        msg_first = Message.assistant(source)
+        msg_first._inline_ui_source_version = 1
+        await first._emit(MessageEndEvent(message=msg_first))
+        app._session = second
+        handle.rebind()
+        msg_second = Message.assistant(source)
+        msg_second._inline_ui_source_version = 1
+        await second._emit(MessageEndEvent(message=msg_second))
+        assert len(capable_events) == 2
+        for emitted, msg in ((capable_events[0], msg_first), (capable_events[1], msg_second)):
+            widgets = emitted["inline_ui"]["messages"][msg.id]["widgets"]
+            assert [w["payload"]["type"] for w in widgets] == ["provider-login", "bar"]
+    finally:
+        if unsub_capable is not None:
+            unsub_capable()
+        if handle._unsubscribe_events is not None:
+            handle._unsubscribe_events()
+
+
+@pytest.mark.asyncio
+async def test_provider_only_frontend_sync_and_history_page_within_and_over_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Provider-only pages work on frontend_sync and history_page, and omit nulls over budget."""
+    import local_operator.session.runtime.server as server_mod
+
+    card = '```lop-ui\n{"type":"provider-login","target":{"kind":"mcp_plugin","id":"notion"}}\n```'
+    provider_only_reply = f"Notion is signed out.\n\n{card}\nThen retry."
+
+    async def stream(
+        request: ChatRequest, signal: AbortSignal | None = None
+    ) -> AsyncIterator[StreamEvent]:
+        _ = signal
+        if request.purpose == "turn" and request.inline_ui_hint:
+            yield StreamAttemptReceipt(inline_ui_source_version=1)
+        for event in text_turn(
+            provider_only_reply if request.purpose == "turn" else "Provider-only"
+        ):
+            yield event
+
+    session = build_session(tmp_path / "sessions" / "provider-only-turn", stream, cwd=tmp_path)
+    handle = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(tmp_path))
+    server = RuntimeServer(handle, kind="daemon")
+    await server.start_in_process()
+    try:
+        # Seed one provider-only assistant turn plus enough follow-up rows so history_page
+        # has an older page containing the provider-only assistant message.
+        async with _attach(server, inline_ui=True) as (reader, writer):
+            await _read(reader, "frontend_sync")
+            await _send(
+                writer,
+                {
+                    "op": "prompt",
+                    "text": "Check Notion",
+                    "req": 1,
+                    "wait_complete": True,
+                    "inline_ui": True,
+                },
+            )
+            assert (await _read(reader, "ack"))["settled"] is True
+
+        # Within budget on frontend_sync (push + RPC): capable sees the card;
+        # base and legacy observe no inline_ui.
+        async with (
+            _attach(server, display_window=True, inline_ui=True, inline_ui_provider_login=True) as (
+                cap_r,
+                cap_w,
+            ),
+            _attach(server, display_window=True, inline_ui=True) as (base_r, base_w),
+            _attach(server, display_window=True) as (leg_r, _leg_w),
+        ):
+            cap_sync = (await _read(cap_r, "frontend_sync"))["data"]["display_history"]
+            base_sync = (await _read(base_r, "frontend_sync"))["data"]["display_history"]
+            leg_sync = (await _read(leg_r, "frontend_sync"))["data"]["display_history"]
+
+            assert "inline_ui" in cap_sync
+            cap_widgets = next(iter(cap_sync["inline_ui"]["messages"].values()))["widgets"]
+            assert [w["payload"]["type"] for w in cap_widgets] == ["provider-login"]
+            assert "inline_ui" not in base_sync
+            assert "inline_ui" not in leg_sync
+
+            await _send(cap_w, {"op": "frontend_sync", "req": 10})
+            cap_rpc = (await _read(cap_r, "result"))["data"]["display_history"]
+            await _send(base_w, {"op": "frontend_sync", "req": 11})
+            base_rpc = (await _read(base_r, "result"))["data"]["display_history"]
+            assert "inline_ui" in cap_rpc
+            assert "inline_ui" not in base_rpc
+
+        # Append enough plain user rows so the provider-only assistant turn moves onto an
+        # older history_page window, then exercise history_page within budget and over budget.
+        await session.transcript.append_messages([Message.user(f"filler {i}") for i in range(130)])
+        async with (
+            _attach(server, display_window=True, inline_ui=True, inline_ui_provider_login=True) as (
+                cap_r,
+                cap_w,
+            ),
+            _attach(server, display_window=True, inline_ui=True) as (base_r, base_w),
+        ):
+            cap_head = (await _read(cap_r, "frontend_sync"))["data"]["display_history"]
+            base_head = (await _read(base_r, "frontend_sync"))["data"]["display_history"]
+            before_token = cap_head["before_token"]
+            assert before_token
+
+            await _send(
+                cap_w,
+                {"op": "history_page", "req": 20, "before": before_token, "anchor": ""},
+            )
+            cap_page = (await _read(cap_r, "result"))["data"]
+            await _send(
+                base_w,
+                {
+                    "op": "history_page",
+                    "req": 21,
+                    "before": base_head["before_token"],
+                    "anchor": "",
+                },
+            )
+            base_page = (await _read(base_r, "result"))["data"]
+            assert cap_page["status"] == "ok"
+            assert "inline_ui" in cap_page
+            page_widgets = next(iter(cap_page["inline_ui"]["messages"].values()))["widgets"]
+            assert [w["payload"]["type"] for w in page_widgets] == ["provider-login"]
+            assert "inline_ui" not in base_page
+
+            # Over-budget history_page: base page fits _MAX_LINE_BYTES, adding provider-login
+            # exceeds it -> capable receives NO inline_ui (zero bogus null-retraction envelope).
+            plain_reply_bytes = server_mod._frame_line_bytes(
+                {"op": "result", "req": 22, "data": base_page}
+            )
+            with monkeypatch.context() as mp:
+                mp.setattr(server_mod, "_MAX_LINE_BYTES", plain_reply_bytes + 8)
+                await _send(
+                    cap_w,
+                    {
+                        "op": "history_page",
+                        "req": 22,
+                        "before": before_token,
+                        "anchor": "",
+                    },
+                )
+                over_page = (await _read(cap_r, "result"))["data"]
+            assert over_page["status"] == "ok"
+            assert "inline_ui" not in over_page
+    finally:
+        server.close()
+        await handle.dispose()
+
+
+def test_sync_history_inline_ui_budget_retains_base_sibling_when_provider_overflows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When base fits _MAX_LINE_BYTES and base+provider overflows, capable keeps base siblings."""
+    import local_operator.session.runtime.server as server_mod
+    from local_operator.session.history_window import DisplayHistoryWindow
+
+    provider_widget = {
+        "offset": 0,
+        "payload": {"type": "provider-login", "target": {"kind": "mcp_plugin", "id": "notion"}},
+    }
+    bar_widget = {
+        "offset": 12,
+        "payload": {"type": "bar", "title": "Metrics", "data": [["A", 1]]},
+    }
+    full_sidecar = {
+        "version": 1,
+        "messages": {
+            "mixed": {
+                "version": 1,
+                "text": "Open Settings \u2192 Integrations to log in.",
+                "widgets": [provider_widget, bar_widget],
+            },
+            "provider-only": {
+                "version": 1,
+                "text": "Open Settings \u2192 Integrations to log in.",
+                "widgets": [provider_widget],
+            },
+        },
+    }
+    base_sidecar = {
+        "version": 1,
+        "messages": {
+            "mixed": {
+                "version": 1,
+                "text": "Open Settings \u2192 Integrations to log in.",
+                "widgets": [bar_widget],
+            },
+        },
+    }
+    window = DisplayHistoryWindow(
+        status="ok",
+        conversation_id="session",
+        owner_epoch="epoch",
+        history_generation=0,
+        through_id=None,
+    )
+    window._sync_inline_ui = full_sidecar
+    page = window.model_dump(mode="json")
+
+    base_frame = {
+        "op": "frontend_sync",
+        "data": {"display_history": {**page, "inline_ui": base_sidecar}},
+    }
+    full_frame = {
+        "op": "frontend_sync",
+        "data": {"display_history": {**page, "inline_ui": full_sidecar}},
+    }
+    base_bytes = server_mod._frame_line_bytes(base_frame)
+    full_bytes = server_mod._frame_line_bytes(full_frame)
+    assert full_bytes > base_bytes
+
+    # Cap sits between base and base+provider: capable viewer keeps base sibling ``bar``
+    # and drops only provider-login (with zero bogus null entry for ``provider-only``).
+    monkeypatch.setattr(server_mod, "_MAX_LINE_BYTES", base_bytes + 4)
+    sync_frame: dict[str, Any] = {"op": "frontend_sync", "data": {"display_history": page.copy()}}
+    original_frame: dict[str, Any] = {
+        "op": "frontend_sync",
+        "data": {"display_history": page.copy()},
+    }
+    updated_original = server_mod._fit_sync_history_inline_ui(
+        sync_frame, window, original_frame=original_frame, provider_login=True
+    )
+    assert updated_original is not None
+    restored = server_mod.restore_provider_carrier(
+        sync_frame,
+        updated_original,
+        capable=True,
+        fits=lambda candidate: server_mod._frame_line_bytes(candidate)
+        <= server_mod._MAX_LINE_BYTES,
+    )
+    assert restored["data"]["display_history"]["inline_ui"] == base_sidecar
+
+    # Standalone direct call also retains ``bar`` when provider overflows.
+    standalone_frame: dict[str, Any] = {
+        "op": "frontend_sync",
+        "data": {"display_history": page.copy()},
+    }
+    server_mod._fit_sync_history_inline_ui(standalone_frame, window, provider_login=True)
+    assert standalone_frame["data"]["display_history"]["inline_ui"] == base_sidecar
+
+    # With room for everything, both ``provider-login`` and ``bar`` ride.
+    monkeypatch.setattr(server_mod, "_MAX_LINE_BYTES", full_bytes + 4)
+    roomy_frame: dict[str, Any] = {
+        "op": "frontend_sync",
+        "data": {"display_history": page.copy()},
+    }
+    server_mod._fit_sync_history_inline_ui(roomy_frame, window, provider_login=True)
+    assert roomy_frame["data"]["display_history"]["inline_ui"] == full_sidecar

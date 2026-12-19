@@ -104,6 +104,9 @@ class FakeAuthStore:
             "provider": provider,
             "credential_type": cred_type,
             "data": credential,
+            # The shared Ultra selector reads this explicitly; real StoredCredential
+            # rows always carry it, including when the value is None.
+            "disabled_cause": None,
             "identity_key": credential.get("email"),
         }
         self._next_id += 1
@@ -5635,6 +5638,235 @@ class TestProviderView:
         monkeypatch.setattr(store, "list_credentials", misuse)
         with pytest.raises(sqlite3.ProgrammingError):
             controller.view_rows()
+
+    @pytest.mark.parametrize(
+        ("credentials", "env_key", "expected"),
+        [
+            ([{"type": "oauth", "access": "live"}], False, False),
+            ([{"type": "oauth", "expires": 1}], False, False),
+            ([{"type": "oauth", "refresh_due": 1}], False, False),
+            ([{"type": "oauth", "grant_dead_at": 1}], False, True),
+            ([{"type": "oauth", "grant_dead_reason": "session"}], False, False),
+            ([{"type": "oauth", "grant_dead_at": True}], False, False),
+            (
+                [
+                    {"type": "oauth", "grant_dead_at": 1},
+                    {"type": "oauth", "access": "live-sibling"},
+                ],
+                False,
+                False,
+            ),
+            (
+                [
+                    {"type": "oauth", "grant_dead_at": 1},
+                    {"type": "oauth", "grant_dead_at": 2},
+                ],
+                False,
+                True,
+            ),
+            (
+                [
+                    {"type": "oauth", "grant_dead_at": 1},
+                    {"type": "api_key", "key": "alternative"},
+                ],
+                False,
+                False,
+            ),
+            ([{"type": "api_key", "key": "only"}], False, None),
+            ([], False, None),
+            ([], True, None),
+            ([{"type": "oauth", "grant_dead_at": 1}], True, False),
+        ],
+    )
+    def test_sign_in_required_generic_truth_table(
+        self, controller, store, monkeypatch, credentials, env_key, expected
+    ) -> None:
+        import local_operator.providers.controller as controller_module
+
+        monkeypatch.setattr(
+            controller_module,
+            "resolve_env_key",
+            lambda provider: "synthetic-env" if env_key and provider == "openai" else None,
+        )
+        for credential in credentials:
+            store.upsert_credential("openai", credential)
+        assert self._row(controller, "openai").sign_in_required is expected
+
+    @pytest.mark.parametrize(
+        ("credential", "expected"),
+        [
+            (
+                {"type": "oauth", "dpop_secret_ref": "ref", "refresh_expires": 999},
+                True,
+            ),
+            (
+                {"type": "oauth", "dpop_secret_ref": "ref", "refresh_expires": 1001},
+                False,
+            ),
+            ({"type": "oauth", "expires": 1, "refresh_due": 1}, False),
+        ],
+    )
+    def test_sign_in_required_dpop_expiry_is_not_access_expiry(
+        self, controller, store, monkeypatch, credential, expected
+    ) -> None:
+        import local_operator.providers.controller as controller_module
+        from local_operator.providers.auth_store import AuthStore
+
+        monkeypatch.setattr(AuthStore, "_now_ms", staticmethod(lambda: 1000))
+        monkeypatch.setattr(controller_module, "resolve_env_key", lambda _provider: None)
+        store.upsert_credential("openai", credential)
+        assert self._row(controller, "openai").sign_in_required is expected
+
+    def test_sign_in_required_ignores_disabled_rows_and_non_oauth_providers(
+        self, controller, store, monkeypatch
+    ) -> None:
+        import local_operator.providers.controller as controller_module
+        from local_operator.providers.controller import _provider_sign_in_required
+
+        monkeypatch.setattr(controller_module, "resolve_env_key", lambda _provider: None)
+        disabled = store.upsert_credential("openai", {"type": "oauth", "grant_dead_at": 1})
+        store.disable_credential(disabled["id"], "logged-out")
+        assert self._row(controller, "openai").sign_in_required is None
+
+        store.upsert_credential("ollama", {"type": "oauth", "grant_dead_at": 1})
+        assert self._row(controller, "ollama").sign_in_required is None
+
+        store.upsert_credential("openai", {"type": "oauth", "grant_dead_at": 1})
+        openai_definition = get_provider_definition("openai")
+        assert openai_definition is not None
+        keyless = dataclasses.replace(openai_definition, allows_missing_api_key=True)
+        assert (
+            _provider_sign_in_required(
+                keyless,
+                "openai",
+                store.list_credentials("openai"),
+                env_key=False,
+                local=False,
+            )
+            is None
+        )
+
+    def test_sign_in_required_ultra_uses_only_the_selected_account(
+        self, controller, store, monkeypatch
+    ) -> None:
+        import local_operator.providers.controller as controller_module
+
+        monkeypatch.setattr(
+            controller_module,
+            "resolve_env_key",
+            lambda provider: "synthetic-env" if provider == "google-ai-ultra" else None,
+        )
+        # Healthy sibling FIRST, explicitly selected dead account SECOND so the
+        # test exercises ``AuthStore.google_ai_ultra_account``'s ``selected: True``
+        # rule rather than passing accidentally via first-row fallback.
+        store.upsert_credential(
+            "google-ai-ultra", {"type": "oauth", "account_id": "healthy-sibling"}
+        )
+        selected = store.upsert_credential(
+            "google-ai-ultra",
+            {
+                "type": "oauth",
+                "account_id": "selected-dead",
+                "selected": True,
+                "grant_dead_at": 1,
+            },
+        )
+        store.upsert_credential("google-ai-ultra", {"type": "api_key", "key": "alternative"})
+        # Even every generic alternative cannot hide the selected dead account.
+        assert self._row(controller, "google-ai-ultra").sign_in_required is True
+        store.disable_credential(selected["id"], "logged-out")
+        assert self._row(controller, "google-ai-ultra").sign_in_required is False
+
+    def test_sign_in_required_ultra_healthy_selection_and_disabled_fallback(
+        self, controller, store, monkeypatch
+    ) -> None:
+        import local_operator.providers.controller as controller_module
+
+        monkeypatch.setattr(controller_module, "resolve_env_key", lambda _provider: None)
+        # Dead sibling FIRST, explicitly selected healthy account SECOND.
+        store.upsert_credential(
+            "google-ai-ultra",
+            {"type": "oauth", "account_id": "dead-sibling", "grant_dead_at": 1},
+        )
+        selected = store.upsert_credential(
+            "google-ai-ultra",
+            {
+                "type": "oauth",
+                "account_id": "selected",
+                "selected": True,
+            },
+        )
+        assert self._row(controller, "google-ai-ultra").sign_in_required is False
+
+        # A disabled explicit selection is ignored; the first ENABLED OAuth row
+        # becomes effective. Once none remains, an API-key alternative is N/A.
+        store.disable_credential(selected["id"], "logged-out")
+        assert self._row(controller, "google-ai-ultra").sign_in_required is True
+        store.delete_credentials_for_provider("google-ai-ultra")
+        store.upsert_credential(
+            "google-ai-ultra",
+            {
+                "type": "oauth",
+                "account_id": "disabled-selected",
+                "selected": True,
+                "grant_dead_at": 1,
+            },
+        )
+        disabled = store.rows[-1]
+        store.disable_credential(disabled["id"], "logged-out")
+        store.upsert_credential("google-ai-ultra", {"type": "api_key", "key": "only"})
+        assert self._row(controller, "google-ai-ultra").sign_in_required is None
+
+    def test_sign_in_overlay_is_additive_and_uses_no_credential_rereads(
+        self, controller, store, monkeypatch
+    ) -> None:
+        import local_operator.providers.controller as controller_module
+        from local_operator.providers.auth_store import AuthStore
+        from local_operator.providers.controller import VIEW_STATES, ProviderViewRow
+
+        monkeypatch.setattr(controller_module, "resolve_env_key", lambda _provider: None)
+        store.upsert_credential(
+            "openai", {"type": "oauth", "email": "me@example.com", "grant_dead_at": 1}
+        )
+        calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+        real_list = store.list_credentials
+
+        def counted_list(*args: Any, **kwargs: Any) -> Any:
+            calls.append((args, kwargs))
+            return real_list(*args, **kwargs)
+
+        def forbidden(*_args: Any, **_kwargs: Any) -> None:
+            raise AssertionError("projection attempted a credential reread, refresh, or network")
+
+        monkeypatch.setattr(store, "list_credentials", counted_list)
+        for target in (AuthStore, store):
+            for name in (
+                "get_credential",
+                "grant_is_dead",
+                "grant_dead_reason",
+                "refresh",
+                "ensure_oauth_fresh",
+                "_ensure_oauth_fresh",
+            ):
+                monkeypatch.setattr(target, name, forbidden, raising=False)
+        monkeypatch.setattr(httpx, "Client", forbidden)
+        monkeypatch.setattr(httpx, "AsyncClient", forbidden)
+
+        row = self._row(controller, "openai")
+        assert len(calls) == 1
+        assert row.sign_in_required is True
+        assert (row.state, row.usable, row.account_count, row.stored_credentials) == (
+            "logged_in",
+            True,
+            1,
+            1,
+        )
+        assert row.state in VIEW_STATES
+        assert row.credential_types == ("oauth",)
+        assert [field.name for field in dataclasses.fields(ProviderViewRow)][-2:] == [
+            "state_detail",
+            "sign_in_required",
+        ]
 
     def test_logout_rows_are_stored_logins_once_each_and_never_env_keys(
         self, store, monkeypatch

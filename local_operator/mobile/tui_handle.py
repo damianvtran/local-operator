@@ -223,6 +223,7 @@ class TuiSessionHandle(SessionHandle):
         # projection subscription on session swaps.
         self._on_event: Callable[[dict[str, Any]], None] | None = None
         self._inline_ui_sidecars = False
+        self._inline_ui_provider_login = False
         self._unsubscribe_events: Callable[[], None] | None = None
         # Mutated only on Textual's loop, making admission atomic even though
         # several registrant coroutines may cross from its socket thread.
@@ -358,7 +359,11 @@ class TuiSessionHandle(SessionHandle):
         if (on_projection := self._on_projection) is not None:
             self._attach_projection(on_projection)
         if self._on_event is not None:
-            self.subscribe_events(self._on_event, inline_ui_sidecars=self._inline_ui_sidecars)
+            self.subscribe_events(
+                self._on_event,
+                inline_ui_sidecars=self._inline_ui_sidecars,
+                inline_ui_provider_login=self._inline_ui_provider_login,
+            )
         # The registrant outlives the session object, so two pieces of
         # per-session state must follow the swap. First, the started hook:
         # the NEW session object must get it or (on a TUI-owned record) it
@@ -564,7 +569,12 @@ class TuiSessionHandle(SessionHandle):
         return self._session().frontend_state
 
     async def subscribe_frontend(
-        self, on_update, *, display_window=False, inline_ui_sidecars: bool = False
+        self,
+        on_update,
+        *,
+        display_window=False,
+        inline_ui_sidecars: bool = False,
+        inline_ui_provider_login: bool = False,
     ):  # type: ignore[no-untyped-def]
         """Capture snapshot+subscription atomically on Textual's owner loop.
 
@@ -589,6 +599,8 @@ class TuiSessionHandle(SessionHandle):
         options = {"display_window": display_window}
         if inline_ui_sidecars:
             options["inline_ui_sidecars"] = True
+        if inline_ui_provider_login:
+            options["inline_ui_provider_login"] = True
         return await self._on_app(
             lambda: self._session().subscribe_frontend(on_update, **options),
             budget=None,
@@ -598,13 +610,24 @@ class TuiSessionHandle(SessionHandle):
         await self._on_app(lambda: self._session().record_shell(command, result))
 
     async def history_page(
-        self, before: str, anchor: str = "", *, inline_ui_sidecars: bool = False
+        self,
+        before: str,
+        anchor: str = "",
+        *,
+        inline_ui_sidecars: bool = False,
+        inline_ui_provider_login: bool = False,
     ) -> dict[str, Any]:
         options = {"inline_ui_sidecars": True} if inline_ui_sidecars else {}
+        if inline_ui_provider_login:
+            options["inline_ui_provider_login"] = True
         return await self._on_app(lambda: self._session().history_page(before, anchor, **options))
 
     def subscribe_events(
-        self, on_event: Callable[[dict[str, Any]], None], *, inline_ui_sidecars: bool = False
+        self,
+        on_event: Callable[[dict[str, Any]], None],
+        *,
+        inline_ui_sidecars: bool = False,
+        inline_ui_provider_login: bool = False,
     ) -> Callable[[], None]:
         """Feed serialized AgentEvents to the registrant's v4 relay.
 
@@ -618,12 +641,14 @@ class TuiSessionHandle(SessionHandle):
             bound_event_with_inline_ui,
         )
 
+        provider_login = inline_ui_sidecars and inline_ui_provider_login
         self._on_event = on_event
         self._inline_ui_sidecars = inline_ui_sidecars
+        self._inline_ui_provider_login = provider_login
         # Marked output must remain safe on an old attached viewer. Sanitize
         # at the same owner-loop seam as the serving handle even without a
         # sidecar consumer; the runtime filters sidecars per connection.
-        projection = InlineUiEvents(sidecars=inline_ui_sidecars)
+        projection = InlineUiEvents(sidecars=inline_ui_sidecars, provider_login=provider_login)
 
         def handler(event: Any) -> None:
             try:
@@ -638,6 +663,7 @@ class TuiSessionHandle(SessionHandle):
                     bound_event_with_inline_ui(
                         projection.dump(event),
                         session_id=getattr(self._session(), "session_id", None),
+                        provider_login=provider_login,
                     )
                 )
             except Exception:  # noqa: BLE001 — relay is additive, never a gate

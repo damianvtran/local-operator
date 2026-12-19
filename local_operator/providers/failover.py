@@ -7740,24 +7740,32 @@ def dead_grant_reason(auth: Any, provider: str) -> tuple[bool, str | None]:
     if not callable(is_dead) or not isinstance(auth, CredentialLister):
         return False, None
     try:
-        rows = [row for row in auth.list_credentials(provider) if row.disabled_cause is None]
-        if provider == "google-ai-ultra":
-            from local_operator.providers.auth_store import AuthStore
+        # Lazy like the former Ultra-only AuthStore import: failover and the
+        # store import each other elsewhere, so neither may gain a module-level
+        # dependency on the other here.
+        from local_operator.providers.auth_store import aggregate_dead_grant_rows
 
-            selected = AuthStore.google_ai_ultra_account(rows)
-            rows = [selected] if selected is not None else []
-        if not rows or not all(row.credential_type == "oauth" and is_dead(row.id) for row in rows):
-            return False, None
-        reason_of = getattr(auth, "grant_dead_reason", None)
-        reasons: set[str | None] = {None}
-        if callable(reason_of):
-            reasons = {
-                value if isinstance(value, str) else None
-                for value in (reason_of(row.id) for row in rows)
-            }
+        reason_of: Any = None
+        reason_loaded = False
+
+        def read_reason(row: Any) -> Any:
+            nonlocal reason_of, reason_loaded
+            if not reason_loaded:
+                # Preserve the old lazy, optional adapter lookup: it happened
+                # only after every effective row was known to be dead.
+                reason_of = getattr(auth, "grant_dead_reason", None)
+                reason_loaded = True
+            return reason_of(row.id) if callable(reason_of) else None
+
+        rows = [row for row in auth.list_credentials(provider) if row.disabled_cause is None]
+        return aggregate_dead_grant_rows(
+            rows,
+            provider,
+            row_is_dead=lambda row: bool(is_dead(row.id)),
+            row_dead_reason=read_reason,
+        )
     except Exception:  # noqa: BLE001 - diagnosis must never mask the real failure
         return False, None
-    return True, (reasons.pop() if len(reasons) == 1 else None)
 
 
 def dead_grant_rows(auth: Any, provider: str) -> tuple[list[Any], int]:

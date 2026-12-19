@@ -529,6 +529,58 @@ class ProviderViewRow:
     #: recorded grant says ``shared Kimi login`` instead of looking like a second
     #: connected account. The wire's state enum remains unchanged.
     state_detail: str | None = None
+    #: Additive sign-in overlay: True only for a wholly dead effective OAuth
+    #: set, False when an applicable OAuth read is not wholly dead, and None
+    #: when no authoritative derivation applies. This is not token verification.
+    sign_in_required: bool | None = None
+
+
+def _provider_sign_in_required(
+    definition: ProviderDefinition,
+    storage_id: str,
+    rows: list[Any],
+    *,
+    env_key: bool,
+    local: bool,
+) -> bool | None:
+    """Derive the redacted overlay from the view's existing credential rows."""
+    if local or definition.allows_missing_api_key:
+        return None
+    try:
+        from local_operator.providers.auth_store import (
+            AuthStore,
+            aggregate_dead_grant_rows,
+        )
+
+        enabled = [row for row in rows if getattr(row, "disabled_cause", None) is None]
+        if not any(row.credential_type == "oauth" for row in enabled):
+            # API-key-only, environment-only, keyless, and empty reads do not
+            # answer an OAuth sign-in question.
+            return None
+
+        def row_is_dead(row: Any) -> bool:
+            data = getattr(row, "data", None)
+            return isinstance(data, dict) and AuthStore._grant_dead_at(data) is not None
+
+        if storage_id == "google-ai-ultra":
+            # Ultra has no generic sibling/env/API-key fallback in this
+            # verdict: its explicitly selected (or first enabled) OAuth account
+            # is the entire effective sign-in set.
+            selected = AuthStore.google_ai_ultra_account(rows)
+            return None if selected is None else row_is_dead(selected)
+
+        if env_key or any(row.credential_type == "api_key" for row in enabled):
+            return False
+        dead, _reason = aggregate_dead_grant_rows(
+            enabled,
+            storage_id,
+            row_is_dead=row_is_dead,
+        )
+        return dead
+    except Exception:  # noqa: BLE001 - an additive hint must not break the census
+        # A malformed custom row is not authoritative. The pre-existing state,
+        # counts, and usability fields still come from the successful store read.
+        return None
 
 
 class ReadOnlyUsageMetadataStore(Protocol):
@@ -733,6 +785,13 @@ class ProviderController:
                     active_id = "kimi" if auth_host == DEFAULT_AUTH_HOST else "kimi-wechat"
                     if definition.id != active_id:
                         state_detail = "shared Kimi login"
+            sign_in_required = _provider_sign_in_required(
+                definition,
+                storage,
+                mine,
+                env_key=env_key,
+                local=definition.id in LOCAL_PROVIDER_IDS,
+            )
             rows.append(
                 ProviderViewRow(
                     definition=definition,
@@ -750,6 +809,7 @@ class ProviderController:
                     usable=usable,
                     credential_types=tuple(row.credential_type for row in mine),
                     state_detail=state_detail,
+                    sign_in_required=sign_in_required,
                 )
             )
         return rows

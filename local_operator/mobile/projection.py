@@ -487,11 +487,23 @@ class LiveInlineUiEnvelope(InlineUiEnvelope):
     text: str
 
 
+def base_inline_ui_envelope(envelope: Any) -> dict[str, Any]:
+    """Remove only provider cards while retaining base prose and valid siblings."""
+    from local_operator.session.runtime.inline_ui_egress import filter_provider_carrier
+
+    filtered = filter_provider_carrier({"inline_ui": envelope}, capable=False)
+    base = filtered.get("inline_ui")
+    return base if isinstance(base, dict) else {"version": 1, "messages": {}}
+
+
 def read_live_inline_ui(data: object) -> dict[str, LiveInlineUiEnvelope | None]:
     """Read the shape of the authenticated runtime's already-validated sidecar."""
     if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1:
         return {}
     messages = data.get("messages")
+    if not isinstance(messages, dict):
+        return {}
+    messages = base_inline_ui_envelope(data).get("messages", {})
     if not isinstance(messages, dict):
         return {}
     decoded: dict[str, LiveInlineUiEnvelope | None] = {}
@@ -549,6 +561,9 @@ def project_live_inline_ui(
     """
     if not messages:
         return {}
+    messages = base_inline_ui_envelope({"version": 1, "messages": dict(messages)}).get(
+        "messages", {}
+    )
     return {
         row.id: envelope
         for row in projection.transcript
@@ -560,7 +575,10 @@ def project_live_inline_ui(
 
 def durable_inline_ui(rows: Iterable[TranscriptEntry]) -> dict[str, Any]:
     """Build bounded overlays for visible durable rows, using their marked source."""
-    from local_operator.session.runtime.inline_ui_egress import _attach
+    from local_operator.session.runtime.inline_ui_egress import (
+        _attach,
+        filter_provider_carrier,
+    )
 
     frame: dict[str, Any] = {}
     for row in rows:
@@ -573,7 +591,13 @@ def durable_inline_ui(rows: Iterable[TranscriptEntry]) -> dict[str, Any]:
             capabilities=frozenset({INLINE_UI_V1}),
         )
         _attach(frame, row.id, projection, include_text=True)
-    return frame
+    # ``frame`` is a CARRIER ({"inline_ui": envelope}) -- callers read
+    # ``["inline_ui"]`` from it or merge it into a history body -- so it is
+    # filtered as one. Wrapping it with ``base_inline_ui_envelope`` (which takes
+    # an envelope) nested it one level too deep and silently dropped every
+    # durable overlay. The base projection above never carries a provider
+    # placement; this is defense in depth that must not reshape base overlays.
+    return filter_provider_carrier(frame, capable=False)
 
 
 def _message_text(message: AgentMessage) -> str:

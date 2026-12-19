@@ -242,6 +242,94 @@ def test_a_live_sibling_keeps_the_provider_out_of_the_sign_in_verdict(tmp_path: 
     store.close()
 
 
+def test_dead_grant_reason_preserves_custom_store_adapters_and_fallback() -> None:
+    from types import SimpleNamespace
+
+    rows = [
+        SimpleNamespace(
+            id=credential_id,
+            provider="google-vertex",
+            credential_type="oauth",
+            data={},
+            disabled_cause=None,
+        )
+        for credential_id in (1, 2)
+    ]
+
+    class CustomStore:
+        def __init__(self) -> None:
+            self.dead_ids = {1, 2}
+            self.reason: str | None = "session"
+
+        def list_credentials(self, provider: str | None = None) -> list[Any]:
+            assert provider == "google-vertex"
+            return rows
+
+        def grant_is_dead(self, credential_id: int) -> bool:
+            return credential_id in self.dead_ids
+
+        def grant_dead_reason(self, credential_id: int) -> str | None:
+            return self.reason
+
+    custom = CustomStore()
+    assert dead_grant_reason(custom, "google-vertex") == (True, "session")
+    custom.reason = None
+    assert dead_grant_reason(custom, "google-vertex") == (True, None)
+    custom.dead_ids = {1}
+    assert dead_grant_reason(custom, "google-vertex") == (False, None)
+
+    class ExplodingStore(CustomStore):
+        def grant_is_dead(self, credential_id: int) -> bool:
+            raise RuntimeError("synthetic adapter failure")
+
+    assert dead_grant_reason(ExplodingStore(), "google-vertex") == (False, None)
+
+
+def test_dead_grant_reason_ultra_selection_still_ignores_siblings() -> None:
+    from types import SimpleNamespace
+
+    # Put the UNSELECTED sibling first so explicit ``selected: True`` on row 2
+    # must actually override the first-row fallback (not pass by position).
+    rows = [
+        SimpleNamespace(
+            id=1,
+            provider="google-ai-ultra",
+            credential_type="oauth",
+            data={},
+            disabled_cause=None,
+        ),
+        SimpleNamespace(
+            id=2,
+            provider="google-ai-ultra",
+            credential_type="oauth",
+            data={"selected": True},
+            disabled_cause=None,
+        ),
+    ]
+
+    class CustomStore:
+        dead_ids = {2}
+
+        def list_credentials(self, provider: str | None = None) -> list[Any]:
+            return rows
+
+        def grant_is_dead(self, credential_id: int) -> bool:
+            return credential_id in self.dead_ids
+
+        def grant_dead_reason(self, credential_id: int) -> str:
+            return "session"
+
+    custom = CustomStore()
+    # Healthy row first + explicitly selected dead row second -> dead (True).
+    assert dead_grant_reason(custom, "google-ai-ultra") == (True, "session")
+    # Dead row first + explicitly selected healthy row second -> healthy (False).
+    custom.dead_ids = {1}
+    assert dead_grant_reason(custom, "google-ai-ultra") == (False, None)
+    # Disabling the selected row falls back to the first enabled row (id=1, dead).
+    rows[1].disabled_cause = "logged-out"
+    assert dead_grant_reason(custom, "google-ai-ultra") == (True, "session")
+
+
 def test_client_id_precedence_env_store_config_default(monkeypatch: pytest.MonkeyPatch) -> None:
     assert vertex._client_id() == vertex.DEFAULT_CLIENT_ID
     monkeypatch.setattr(vertex, "_configured_client_id", lambda: "cfg.apps.googleusercontent.com")

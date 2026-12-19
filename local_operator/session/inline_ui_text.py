@@ -85,6 +85,14 @@ _ACTION_TARGET_LABELS: dict[str, str] = {
     "settings:privacy": "Settings → Privacy",
 }
 _ACTION_TARGETS = frozenset(_ACTION_TARGET_LABELS)
+_PROVIDER_LOGIN_ID = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+_MAX_PROVIDER_LOGIN_ID = 64
+# Generated assistant-message content, not static Desktop chrome: every viewer
+# needs the same trustworthy noninteractive fallback, byte-for-byte.
+_PROVIDER_LOGIN_GUIDANCE = {
+    "model_provider": "Open Settings → Models to log in.",  # i18n: ignore generated content
+    "mcp_plugin": "Open Settings → Integrations to log in.",  # i18n: ignore generated content
+}
 
 
 def _utf16_length(text: str) -> int:
@@ -448,8 +456,38 @@ def _validate_computer_setup(value: dict[str, Any]) -> _Widget | None:
     return {"payload": payload, "terminal": "\n".join(lines)}
 
 
+def _validate_provider_login(value: dict[str, Any]) -> _Widget | None:
+    if set(value) != {"type", "target"}:
+        return None
+    target = value["target"]
+    if not isinstance(target, dict) or set(target) != {"kind", "id"}:
+        return None
+    kind = target["kind"]
+    provider_id = target["id"]
+    if (
+        not isinstance(kind, str)
+        or kind not in _PROVIDER_LOGIN_GUIDANCE
+        or not isinstance(provider_id, str)
+        or not provider_id
+        or provider_id != provider_id.strip()
+        or _utf16_length(provider_id) > _MAX_PROVIDER_LOGIN_ID
+        or not _PROVIDER_LOGIN_ID.fullmatch(provider_id)
+    ):
+        return None
+    # Rebuild the closed payload rather than carrying model-supplied account,
+    # URL, scope, credential, or display data into a viewer.
+    payload = {"type": "provider-login", "target": {"kind": kind, "id": provider_id}}
+    return {"payload": payload, "terminal": _PROVIDER_LOGIN_GUIDANCE[kind]}
+
+
 def _validate_widget(value: object) -> _Widget | None:
-    if not isinstance(value, dict) or not _label(value.get("title")):
+    if not isinstance(value, dict):
+        return None
+    # Provider login deliberately has no title; recognize its closed schema
+    # before applying the generic widget title requirement.
+    if value.get("type") == "provider-login":
+        return _validate_provider_login(value)
+    if not _label(value.get("title")):
         return None
     kind = value.get("type")
     if kind == "actions":
@@ -609,6 +647,7 @@ def _parts(source: str, *, streaming: bool) -> Iterator[str | _Widget]:
 
 
 INLINE_UI_V1 = "inline-ui-v1"
+INLINE_UI_PROVIDER_LOGIN_V1 = "inline-ui-provider-login-v1"
 
 
 class InlineWidgetPlacement(TypedDict):
@@ -633,23 +672,34 @@ def project_inline_ui(
     """Project one assistant snapshot for streaming, history, or an older viewer.
 
     Source provenance is explicit: an unmarked historical Markdown fence is
-    a code sample, not a component. Only version-1 readers get widget data;
-    the plain text field is identical for old and new readers. Offsets count
-    UTF-16 code units, not Python code points or transport bytes.
+    a code sample, not a component. Generic widgets require the base viewer
+    opt-in; provider placements require both opt-ins. Plain text is identical
+    for old and new readers. Offsets count UTF-16 code units, not code points.
     """
     if source_version != 1:
         return {"text": source}
     rich = INLINE_UI_V1 in capabilities
+    provider_login = rich and INLINE_UI_PROVIDER_LOGIN_V1 in capabilities
     text: list[str] = []
     widgets: list[InlineWidgetPlacement] = []
     offset = 0
     for part in _parts(source, streaming=streaming):
         if isinstance(part, str):
             text.append(part)
-            if rich:
-                offset += _utf16_length(part)
+            offset += _utf16_length(part)
+            continue
+        payload = part["payload"]
+        if payload["type"] == "provider-login":
+            if provider_login:
+                widgets.append({"offset": offset, "payload": payload})
+            # The fallback is projected prose for old and capable viewers alike.
+            # Count it before every later sibling offset, even when the optional
+            # provider placement itself is omitted.
+            guidance = part["terminal"]
+            text.append(guidance)
+            offset += _utf16_length(guidance)
         elif rich:
-            widgets.append({"offset": offset, "payload": part["payload"]})
+            widgets.append({"offset": offset, "payload": payload})
     result: InlineUiProjection = {"text": "".join(text)}
     if widgets:
         result["inline_ui"] = {"version": 1, "widgets": widgets}
@@ -736,6 +786,12 @@ def terminal_inline_ui_overlay(
                 widget := _validate_widget(item.get("payload"))
             ):
                 return text
+            if widget["payload"]["type"] == "provider-login":
+                # Provider guidance is already projected into ``basis`` for all
+                # viewers; re-inserting ``widget["terminal"]`` would duplicate it.
+                parts.append(wire[lower:upper].decode("utf-16-le"))
+                lower = upper
+                continue
             parts.extend(
                 (wire[lower:upper].decode("utf-16-le"), "\n\n", widget["terminal"], "\n\n")
             )

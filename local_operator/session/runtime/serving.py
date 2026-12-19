@@ -4459,6 +4459,7 @@ class ServingSessionHandle(SessionHandle):
         *,
         display_window: bool = False,
         inline_ui_sidecars: bool = False,
+        inline_ui_provider_login: bool = False,
     ) -> Any:
         """Snapshot and subscribe atomically, on the loop that publishes.
 
@@ -4471,6 +4472,8 @@ class ServingSessionHandle(SessionHandle):
         options = {"display_window": display_window}
         if inline_ui_sidecars and _accepts_keyword(capture, "inline_ui_sidecars"):
             options["inline_ui_sidecars"] = True
+        if inline_ui_provider_login and _accepts_keyword(capture, "inline_ui_provider_login"):
+            options["inline_ui_provider_login"] = True
         return capture(on_update, **options)
 
     def subscribe_frontend_nowait(self, on_update: Callable[[Any], None]) -> Any:
@@ -4535,6 +4538,7 @@ class ServingSessionHandle(SessionHandle):
         *,
         bound_oversized: bool = False,
         inline_ui_sidecars: bool = False,
+        inline_ui_provider_login: bool = False,
     ) -> dict[str, Any]:
         # Only a non-local viewer asks for the bounded form; a session class
         # that predates the keyword is called exactly as before.
@@ -4542,6 +4546,8 @@ class ServingSessionHandle(SessionHandle):
         options = {"bound_oversized": True} if bound_oversized else {}
         if inline_ui_sidecars and _accepts_keyword(fetch, "inline_ui_sidecars"):
             options["inline_ui_sidecars"] = True
+        if inline_ui_provider_login and _accepts_keyword(fetch, "inline_ui_provider_login"):
+            options["inline_ui_provider_login"] = True
         return fetch(before, anchor, **options)
 
     @property
@@ -4571,6 +4577,7 @@ class ServingSessionHandle(SessionHandle):
         on_event: Callable[[dict[str, Any]], None],
         *,
         inline_ui_sidecars: bool = False,
+        inline_ui_provider_login: bool = False,
     ) -> Callable[[], None]:
         """Feed serialized AgentEvents to the runtime's v4 relay.
 
@@ -4585,7 +4592,8 @@ class ServingSessionHandle(SessionHandle):
         """
 
         # Only the socket owner requests sidecars; it filters per connection.
-        inline_ui = InlineUiEvents(sidecars=inline_ui_sidecars)
+        provider_login = inline_ui_sidecars and inline_ui_provider_login
+        inline_ui = InlineUiEvents(sidecars=inline_ui_sidecars, provider_login=provider_login)
 
         def handler(event: AgentEvent) -> None:
             try:
@@ -4599,6 +4607,7 @@ class ServingSessionHandle(SessionHandle):
                 payload = bound_event_with_inline_ui(
                     _notice_text_for_viewer(inline_ui.dump(event)),
                     session_id=getattr(self._session, "session_id", None),
+                    provider_login=provider_login,
                 )
                 on_event(payload)
             except Exception:  # noqa: BLE001 — the relay is additive, never a gate

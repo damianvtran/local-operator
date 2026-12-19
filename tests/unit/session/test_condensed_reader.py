@@ -6592,3 +6592,152 @@ def test_defer_older_runs_replay_and_corrupt_holes_match_eager(
                 assert "streaming" in states
             else:
                 assert states == {"indexed"}
+
+
+def test_condensed_provider_only_transcript_matches_base_entry_count_without_null_tombstones(
+    tmp_path: Path,
+) -> None:
+    """Provider-only turns never trim extra entries or emit durable None tombstones."""
+    from local_operator.session.row_clip import wire_size
+
+    sdir = tmp_path / "sess-provider-only"
+    sdir.mkdir()
+    card = '```lop-ui\n{"type":"provider-login","target":{"kind":"mcp_plugin","id":"notion"}}\n```'
+    base_ts = 1_700_000_000.0
+    lines: list[bytes] = []
+    assistant_ids: list[str] = []
+    for turn in range(4):
+        t = base_ts + turn * 100.0
+        lines.append(
+            _entry_line(
+                f"u-{turn}",
+                t,
+                "message",
+                {"role": "user", "content": [{"type": "text", "text": f"Check Notion {turn}"}]},
+            )
+        )
+        source = f"Sign in for turn {turn}.\n\n{card}\nRetry."
+        visible = (
+            f"Sign in for turn {turn}.\n\nOpen Settings \u2192 Integrations to log in.\n\nRetry."
+        )
+        aid = f"a-{turn}"
+        assistant_ids.append(aid)
+        lines.append(
+            TranscriptEntry(
+                id=aid,
+                ts=t + 1.0,
+                type="message",
+                payload={"role": "assistant", "content": [{"type": "text", "text": visible}]},
+                inline_ui_source_version=1,
+                inline_ui_source_blocks=((0, source),),
+            )
+            .to_json()
+            .encode("utf-8")
+            + b"\n"
+        )
+    (sdir / TRANSCRIPT_FILENAME).write_bytes(b"".join(lines))
+
+    roomy_base = condensed_reader.read_condensed_page(
+        sdir,
+        limit_turns=4,
+        session_id="sess-provider-only",
+        inline_ui=True,
+        inline_ui_provider_login=False,
+    )
+    roomy_capable = condensed_reader.read_condensed_page(
+        sdir,
+        limit_turns=4,
+        session_id="sess-provider-only",
+        inline_ui=True,
+        inline_ui_provider_login=True,
+    )
+    assert len(roomy_base.entries) == 8
+    assert [e["id"] for e in roomy_capable.entries] == [e["id"] for e in roomy_base.entries]
+    assert roomy_base.inline_ui is None
+    assert roomy_capable.inline_ui is not None
+    assert set(roomy_capable.inline_ui["messages"]) == set(assistant_ids)
+
+    # Set max_wire_bytes tight enough to fit all 4 turns for base, while leaving
+    # less headroom than a 4-row null-retraction envelope (~80 bytes), proving
+    # base and capable keep the exact same 8 entries with zero durable tombstones.
+    base_overhead = condensed_reader._condensed_page_base_wire_bytes(
+        condensed_state=roomy_base.condensed_state,
+        journal_order=False,
+        include_ordinals=False,
+        journal_generation=None,
+        requested_ordinals={},
+        missing_ids=[],
+        max_id_wire_len=max(wire_size(e["id"]) for e in roomy_base.entries),
+    )
+    base_entries_bytes = base_overhead + sum(wire_size(e) + 1 for e in roomy_base.entries)
+    tight_budget = base_entries_bytes + 8
+    tight_base = condensed_reader.read_condensed_page(
+        sdir,
+        limit_turns=4,
+        session_id="sess-provider-only",
+        inline_ui=True,
+        inline_ui_provider_login=False,
+        max_wire_bytes=tight_budget,
+    )
+    tight_capable = condensed_reader.read_condensed_page(
+        sdir,
+        limit_turns=4,
+        session_id="sess-provider-only",
+        inline_ui=True,
+        inline_ui_provider_login=True,
+        max_wire_bytes=tight_budget,
+    )
+    assert len(tight_base.entries) == 8
+    assert len(tight_capable.entries) == len(tight_base.entries)
+    assert [e["id"] for e in tight_capable.entries] == [e["id"] for e in tight_base.entries]
+    assert tight_base.inline_ui is None
+    if tight_capable.inline_ui is not None:
+        assert all(v is not None for v in tight_capable.inline_ui["messages"].values())
+    else:
+        assert tight_capable.inline_ui is None
+
+    # History span must also never emit stray durable None rows when provider
+    # cards do not fit inside ``max_bytes``.
+    roomy_span = condensed_reader.read_history_span(
+        sdir,
+        from_id="u-0",
+        to_id="a-3",
+        session_id="sess-provider-only",
+        inline_ui=True,
+        inline_ui_provider_login=True,
+        max_bytes=64 * 1024,
+    )
+    assert roomy_span.inline_ui is not None
+    assert set(roomy_span.inline_ui["messages"]) == set(assistant_ids)
+
+    base_span = condensed_reader.read_history_span(
+        sdir,
+        from_id="u-0",
+        to_id="a-3",
+        session_id="sess-provider-only",
+        inline_ui=True,
+        inline_ui_provider_login=False,
+        max_bytes=64 * 1024,
+    )
+    assert base_span.inline_ui is None
+    span_base_bytes = wire_size(
+        {
+            "entries": base_span.entries,
+            "has_more_in_span": base_span.has_more_in_span,
+            "next_after_id": base_span.next_after_id,
+            "remaining_rows": base_span.remaining_rows,
+            "journal_generation": base_span.journal_generation,
+            "journal_order_state": base_span.journal_order_state,
+        }
+    )
+    tight_span = condensed_reader.read_history_span(
+        sdir,
+        from_id="u-0",
+        to_id="a-3",
+        session_id="sess-provider-only",
+        inline_ui=True,
+        inline_ui_provider_login=True,
+        max_bytes=max(condensed_reader.SPAN_MIN_MAX_BYTES, span_base_bytes),
+    )
+    if tight_span.inline_ui is not None:
+        assert all(v is not None for v in tight_span.inline_ui["messages"].values())

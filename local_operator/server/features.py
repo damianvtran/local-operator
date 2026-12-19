@@ -73,6 +73,9 @@ DESKTOP_ONLY_FEATURES = frozenset(
         # (Phase 3); advertising it there would mislead mobile clients into
         # calling a desktop-only endpoint.
         "condensed_history",
+        # Provider cards use Desktop's per-HTTP-subscriber read filters; the
+        # phone relay must not advertise a surface it does not serve yet.
+        "inline_ui_provider_login",
         # The phone relay does not expose `POST /v1/desktop/attachments`, so
         # digest-staged image uploads on `PromptImage` are desktop-only.
         "image_refs",
@@ -761,6 +764,9 @@ def static_feature_flags() -> dict[str, Any]:
         "journal_order": 1,
         # Same v1 envelope on negotiated history, snapshots and live SSE.
         "inline_ui": 1,
+        # Additive reader opt-in; requires inline_ui AND authenticated owner
+        # negotiation. Other surfaces and legacy requests remain base-only.
+        "inline_ui_provider_login": 1,
         # THE COMPLETE PEER-SOURCE CONTRACT, and a NEW key rather than a bump of
         # `journal_order` for the rule this whole map is written to: a renderer
         # that only knows the LOCAL journal-order negotiation must keep working

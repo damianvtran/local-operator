@@ -79,7 +79,10 @@ from local_operator.mobile.types import (
 from local_operator.operator.keychain import KeyBackendError
 from local_operator.operator.sign import effect_copy, sign_challenge
 from local_operator.paths import config_dir
-from local_operator.session.inline_ui_text import INLINE_UI_V1
+from local_operator.session.inline_ui_text import (
+    INLINE_UI_PROVIDER_LOGIN_V1,
+    INLINE_UI_V1,
+)
 from local_operator.session.runtime import registry as _registry
 from local_operator.session.runtime.registry import scan
 from local_operator.session.runtime.types import (
@@ -1184,11 +1187,14 @@ class AttachClient:
         on_operator_prompt: Callable[[str], None] | None = None,
         origin: str = "",
         inline_ui: bool = False,
+        inline_ui_provider_login: bool = False,
         suppress_projections: bool = False,
     ) -> None:
         self._surface = surface
         self._wants_inline_ui = inline_ui
         self._inline_ui_supported = False
+        self._wants_inline_ui_provider_login = inline_ui_provider_login
+        self._inline_ui_provider_login_supported = False
         self._suppress_projections = bool(suppress_projections)
         #: ADR 0009: ``"mobile"`` when this client carries the PHONE's human
         #: input (declared by the mobile daemon only), else ``""``. Sent as the
@@ -1367,6 +1373,15 @@ class AttachClient:
     def capabilities(self) -> dict[str, Any]:
         """Copy of the owner's negotiated ``welcome['capabilities']`` map."""
         return dict(getattr(self, "_welcome_capabilities", {}))
+
+    @property
+    def inline_ui_provider_login_capable(self) -> bool:
+        """Connected viewer AND selected owner AND base inline UI negotiation."""
+        return (
+            self.connected
+            and self._inline_ui_supported
+            and self._inline_ui_provider_login_supported
+        )
 
     @property
     def supports_activity(self) -> bool:
@@ -1564,6 +1579,17 @@ class AttachClient:
         self._inline_ui_supported = self._wants_inline_ui and INLINE_UI_V1 in record.capabilities
         if self._inline_ui_supported:
             auth["inline_ui"] = True
+        # Viewer intent AND the selected owner record AND the base capability.
+        # False/absent declarations are omitted so legacy auth bytes do not move.
+        # Declared as a literal key assignment (not via a helper dict update) so
+        # test_dial_allowlist's AST guard can statically read and verify it.
+        self._inline_ui_provider_login_supported = (
+            self._inline_ui_supported
+            and self._wants_inline_ui_provider_login
+            and INLINE_UI_PROVIDER_LOGIN_V1 in record.capabilities
+        )
+        if self._inline_ui_provider_login_supported:
+            auth["inline_ui_provider_login"] = True
         if self._origin == "mobile":
             # ADR 0009. Additive: an owner from before the key ignores it, and
             # the mesh relay's ``AUTH_FIELDS`` never forwards it, so only a dial

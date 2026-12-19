@@ -849,6 +849,39 @@ class StoredCredential:
     updated_at: int = 0
 
 
+def aggregate_dead_grant_rows(
+    rows: Iterable[Any],
+    provider: str,
+    *,
+    row_is_dead: Callable[[Any], bool],
+    row_dead_reason: Callable[[Any], Any] | None = None,
+) -> tuple[bool, str | None]:
+    """Aggregate ENABLED rows without reopening the credential store.
+
+    Readers take the ROW, not its id: failover retains its id-based store
+    adapters, while read-only projections can classify the payload they already
+    loaded without an N+1 ``get_credential`` call. Callers retain their own
+    enabled-row adaptation; exceptions propagate to the callers' fallbacks.
+    """
+    enabled = list(rows)
+    if provider == "google-ai-ultra":
+        # Account choice is part of the death verdict: a healthy sibling must
+        # not hide a dead explicitly selected account (or vice versa).
+        selected = AuthStore.google_ai_ultra_account(enabled)
+        enabled = [selected] if selected is not None else []
+    if not enabled or not all(
+        row.credential_type == "oauth" and row_is_dead(row) for row in enabled
+    ):
+        return False, None
+    reasons: set[str | None] = {None}
+    if row_dead_reason is not None:
+        reasons = {
+            value if isinstance(value, str) else None
+            for value in (row_dead_reason(row) for row in enabled)
+        }
+    return True, (reasons.pop() if len(reasons) == 1 else None)
+
+
 #: How much of an identity label a surface may show. Long enough for a real
 #: email or an org name, short enough that a pathological payload cannot push
 #: a row's layout around; the census has published this bound since its first
@@ -2917,7 +2950,7 @@ class AuthStore:
                 or row.disabled_cause
             ):
                 continue
-            if row.data.get("selected") is True:
+            if isinstance(row.data, dict) and row.data.get("selected") is True:
                 return row
             if first is None:
                 first = row
