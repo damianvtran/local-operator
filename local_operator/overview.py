@@ -289,14 +289,29 @@ def _load_open_asks(root: Path, stamp: float, errors: dict[str, str]) -> list[di
     return _safe("asks", _probe, [], errors)
 
 
+def _cr_sort_key(cr: Mapping[str, Any]) -> tuple[int, float, str]:
+    """Order PR/MR rows: open/draft first, then uncached, then settled; newest first."""
+    st = str(cr.get("state") or "").lower()
+    open_rank = 0 if st in {"open", "draft"} else (1 if st == "uncached" else 2)
+    freshness = max(float(cr.get("last_at_s") or 0.0), float(cr.get("fetched_at_s") or 0.0))
+    return (open_rank, -freshness, str(cr.get("ref") or ""))
+
+
 def _load_notifications(
-    root: Path, stamp: float, limit: int, errors: dict[str, str]
+    root: Path,
+    stamp: float,
+    limit: int,
+    errors: dict[str, str],
+    *,
+    focus: str = "all",
+    target_sid: str | None = None,
 ) -> dict[str, Any]:
     """Read unread actionable & low notification counts without creating ``notifications.db``."""
-    empty = {
+    empty: dict[str, Any] = {
         "actionable_unread": 0,
         "low_unread": 0,
         "items": [],
+        "session_items": [],
     }
     if not (root / "notifications.db").is_file():
         return empty
@@ -310,36 +325,56 @@ def _load_notifications(
 
         store = NotificationStore(root)
         actionable_unread, low_unread, _high_water = store.counts_with_low()
-        fetch_cap = max(10, min(limit, 25))
-        high_rows, _ = store.list_items(state="unread", priority="high", limit=fetch_cap)
-        normal_rows, _ = store.list_items(state="unread", priority="normal", limit=fetch_cap)
-        combined = list(high_rows) + list(normal_rows)
-        combined.sort(
-            key=lambda item: (
-                priority_rank(str(item.get("priority") or "normal")),
+        fetch_cap = max(10, min(limit, 100)) if focus == "needs" else max(10, min(limit, 25))
+
+        def _sort_key(item: Mapping[str, Any]) -> tuple[int, int, str]:
+            # Negate priority_rank so high (2) sorts ahead of normal (1) ahead of low (0).
+            return (
+                -priority_rank(str(item.get("priority") or "normal")),
                 -_pos_int(item.get("updated_at")),
                 str(item.get("id") or ""),
             )
-        )
-        items = []
-        for row in combined[:fetch_cap]:
+
+        def _format_row(row: Mapping[str, Any]) -> dict[str, Any]:
             updated_s = _epoch_s(row.get("updated_at"))
-            items.append(
-                {
-                    "id": str(row.get("id") or ""),
-                    "session_id": str(row.get("session_id") or ""),
-                    "priority": str(row.get("priority") or "normal"),
-                    "title": str(row.get("title") or ""),
-                    "excerpt": excerpt(str(row.get("body_md") or ""), 140),
-                    "key": str(row.get("key") or ""),
-                    "updated_at_s": updated_s,
-                    "age_s": max(0.0, stamp - updated_s) if updated_s is not None else None,
-                }
+            return {
+                "id": str(row.get("id") or ""),
+                "session_id": str(row.get("session_id") or ""),
+                "priority": str(row.get("priority") or "normal"),
+                "title": str(row.get("title") or ""),
+                "excerpt": excerpt(str(row.get("body_md") or ""), 140),
+                "key": str(row.get("key") or ""),
+                "updated_at_s": updated_s,
+                "age_s": max(0.0, stamp - updated_s) if updated_s is not None else None,
+            }
+
+        high_rows, _ = store.list_items(state="unread", priority="high", limit=fetch_cap)
+        normal_rows, _ = store.list_items(state="unread", priority="normal", limit=fetch_cap)
+        combined = list(high_rows) + list(normal_rows)
+        combined.sort(key=_sort_key)
+        items = [_format_row(row) for row in combined[:fetch_cap]]
+
+        session_items: list[dict[str, Any]] = []
+        if target_sid:
+            sid_cap = max(1, min(limit, 100))
+            sid_high, _ = store.list_items(
+                state="unread", priority="high", session_id=target_sid, limit=sid_cap
             )
+            sid_normal, _ = store.list_items(
+                state="unread", priority="normal", session_id=target_sid, limit=sid_cap
+            )
+            sid_low, _ = store.list_items(
+                state="unread", priority="low", session_id=target_sid, limit=sid_cap
+            )
+            sid_combined = list(sid_high) + list(sid_normal) + list(sid_low)
+            sid_combined.sort(key=_sort_key)
+            session_items = [_format_row(row) for row in sid_combined[:sid_cap]]
+
         return {
             "actionable_unread": int(actionable_unread),
             "low_unread": int(low_unread),
             "items": items,
+            "session_items": session_items,
         }
 
     return _safe("notifications", _probe, empty, errors)
@@ -437,7 +472,11 @@ def _load_monitors(root: Path, now_ms: int, errors: dict[str, str]) -> dict[str,
                 hint = monitor_store.health_hint(row, now_ms)
                 strikes = _pos_int(row.get("consecutive_failures"))
                 is_blind = is_armed and bool(row.get("blind"))
-                is_failing = (not held) and (bool(row.get("failing")) or strikes > 0 or disabled)
+                is_failing = (
+                    (not held)
+                    and (not expired)
+                    and (bool(row.get("failing")) or strikes > 0 or disabled)
+                )
                 is_deferred = is_armed and (
                     monitor_store.unavailable_since_of(row) > 0
                     or monitor_store.is_idle(row, now_ms)
@@ -488,7 +527,13 @@ def _load_monitors(root: Path, now_ms: int, errors: dict[str, str]) -> dict[str,
                         "state": state,
                         "next_due_at_ms": due,
                         "health": _collapse(
-                            monitor_store.disabled_clause(row) if disabled else (hint or ""),
+                            (
+                                monitor_store.disabled_clause(row)
+                                if disabled
+                                else (
+                                    hint or (str(row.get("last_error") or "") if is_failing else "")
+                                )
+                            ),
                             140,
                         ),
                     }
@@ -498,6 +543,7 @@ def _load_monitors(root: Path, now_ms: int, errors: dict[str, str]) -> dict[str,
             # disables in effective_rows may refine it downward, never upward).
             if not held and armed_count > 0 and not monitor_store.has_armed(entry, now_ms):
                 armed_count = 0
+                next_due_ms = None
             out[sid] = {
                 "session_id": sid,
                 "armed_count": armed_count,
@@ -609,14 +655,19 @@ def _extract_user_text_from_payload(payload: Mapping[str, Any]) -> str:
 
 
 def _fallback_last_user_text_and_ts(session_dir: Path) -> tuple[str, float | None]:
-    """Bounded read-only tail scan for plain ``transcript.jsonl`` without an index."""
-    plain = session_dir / "transcript.jsonl"
-    if not plain.is_file():
+    """Bounded read-only tail scan for a plain transcript without an index.
+
+    Compressed archives are skipped without decompression or disk writes.
+    """
+    from local_operator.session import compression
+
+    src_path, codec = compression.transcript_source(session_dir)
+    if codec is not None:
         return "", None
     try:
-        size = plain.stat().st_size
+        size = src_path.stat().st_size
         start = max(0, size - _FALLBACK_USER_TAIL_BYTES)
-        with plain.open("rb") as handle:
+        with src_path.open("rb") as handle:
             if start > 0:
                 handle.seek(start)
             raw = handle.read()
@@ -659,13 +710,14 @@ def _load_checkpoints(
 ) -> dict[str, Any]:
     """Fast checkpoint lookup: index manifest first, bounded read-only fallbacks second."""
     from local_operator import resume
-    from local_operator.session import index_read_model, last_user
+    from local_operator.session import compression, index_read_model, last_user
 
     last_user_text = ""
     last_user_ts: float | None = None
     last_comp_text = ""
     last_comp_ts: float | None = None
     last_comp_outcome = ""
+    failure_summary = ""
     manifest_ready = False
 
     if session_dir.is_dir():
@@ -693,12 +745,30 @@ def _load_checkpoints(
                         last_comp_ts = _epoch_s(cp.get("ts"))
                         last_comp_outcome = str(cp.get("outcome") or "")
 
-        has_plain = (session_dir / "transcript.jsonl").is_file()
-        has_sidecar = (session_dir / "preview.json").is_file()
+        src_path, codec = compression.transcript_source(session_dir)
+        is_archive = codec is not None
+        is_plain = (not is_archive) and src_path.is_file()
 
-        if not manifest_ready:
-            # Never touch compressed archives without a sidecar (unpacking writes to cache).
-            if has_plain:
+        if is_archive:
+            # Strictly read-only, zero-decompression archive path: read the listing
+            # sidecar directly and never fall through to resume._tail_entries (which
+            # decompresses the archive and calls write_listing_preview on sidecar miss).
+            if (not manifest_ready and not last_comp_text) or need_failure:
+                try:
+                    sidecar = compression.read_listing_preview(session_dir)
+                except Exception:  # noqa: BLE001
+                    sidecar = None
+                if isinstance(sidecar, Mapping):
+                    if not last_comp_text:
+                        preview = str(sidecar.get("preview") or "")
+                        if preview:
+                            last_comp_text = _collapse(preview, 200)
+                    if need_failure:
+                        failure = str(sidecar.get("failure") or "")
+                        if failure:
+                            failure_summary = _collapse(failure, 200)
+        elif is_plain:
+            if not manifest_ready:
                 try:
                     lu_ts = last_user.last_user_at(session_dir)
                 except Exception:  # noqa: BLE001
@@ -713,28 +783,25 @@ def _load_checkpoints(
                     last_user_text = fb_text
                     if last_user_ts is None and fb_ts is not None:
                         last_user_ts = fb_ts
-            if not last_comp_text and (has_plain or has_sidecar):
+                if not last_comp_text:
+                    try:
+                        preview = resume.session_preview(
+                            session_dir, max_chars=resume.PREVIEW_MAX_CHARS
+                        )
+                    except Exception:  # noqa: BLE001
+                        preview = ""
+                    if preview:
+                        last_comp_text = _collapse(preview, 200)
+            if need_failure:
                 try:
-                    preview = resume.session_preview(session_dir, max_chars=200)
+                    failure_summary = _collapse(
+                        resume.session_failure_summary(
+                            session_dir, max_chars=resume.PREVIEW_MAX_CHARS
+                        ),
+                        200,
+                    )
                 except Exception:  # noqa: BLE001
-                    preview = ""
-                if preview:
-                    last_comp_text = _collapse(preview, 200)
-
-    failure_summary = ""
-    if (
-        need_failure
-        and session_dir.is_dir()
-        and (
-            (session_dir / "transcript.jsonl").is_file() or (session_dir / "preview.json").is_file()
-        )
-    ):
-        try:
-            failure_summary = _collapse(
-                resume.session_failure_summary(session_dir, max_chars=240), 220
-            )
-        except Exception:  # noqa: BLE001
-            failure_summary = ""
+                    failure_summary = ""
 
     return {
         "last_user_text": last_user_text,
@@ -749,11 +816,14 @@ def _load_checkpoints(
 def _load_todos(session_dir: Path, *, keep_items: bool) -> dict[str, Any] | None:
     """Count open (``pending``/``in_progress``), ``blocked``, ``done``, ``dropped`` todos.
 
-    Reads only plain ``transcript.jsonl`` files so compressed ``.zst`` archives
-    are NEVER unpacked into the shared decompression cache (strictly read-only
-    and avoids multi-second eviction scans over cold archived sessions).
+    Reads only plain transcripts so compressed archives are NEVER unpacked into
+    the shared decompression cache (strictly read-only and avoids multi-second
+    eviction scans over cold archived sessions).
     """
-    if not (session_dir / "transcript.jsonl").is_file():
+    from local_operator.session import compression
+
+    src_path, codec = compression.transcript_source(session_dir)
+    if codec is not None or not src_path.is_file():
         return None
     from local_operator.session.transcript import read_latest_custom
 
@@ -855,9 +925,10 @@ def _load_session_code_requests(
     if not filtered:
         return [], 0
     total_owned = len(filtered)
+    filtered.sort(key=lambda r: -(float(_epoch_s(r.get("last_at")) or 0.0)))
     if max_rows is not None and total_owned > max_rows:
-        filtered.sort(key=lambda r: -(float(_epoch_s(r.get("last_at")) or 0.0)))
         filtered = filtered[:max_rows]
+    last_at_by_key = {str(r.get("key") or ""): _epoch_s(r.get("last_at")) for r in filtered}
     viewed = service.view_rows(root, filtered)
     out: list[dict[str, Any]] = []
     for row in viewed:
@@ -877,9 +948,11 @@ def _load_session_code_requests(
             state = "uncached"
         fetched_s = _epoch_s(row.get("fetched_at"))
         age_s = max(0.0, stamp - fetched_s) if fetched_s is not None else None
+        key_str = str(row.get("key") or "")
+        last_at_s = _epoch_s(row.get("last_at")) or last_at_by_key.get(key_str)
         out.append(
             {
-                "key": str(row.get("key") or ""),
+                "key": key_str,
                 "ref": _format_ref(row),
                 "url": str(row.get("url") or (summary.get("url") if summary else "") or ""),
                 "relation": str(row.get("relation") or ""),
@@ -888,11 +961,13 @@ def _load_session_code_requests(
                 "title": title,
                 "stale": bool(row.get("stale")),
                 "link_only": bool(row.get("link_only")),
+                "last_at_s": last_at_s,
                 "fetched_at_s": fetched_s,
                 "fetched_age_s": age_s,
                 "session_id": sid,
             }
         )
+    out.sort(key=_cr_sort_key)
     return out, total_owned
 
 
@@ -1017,18 +1092,22 @@ def collect_overview(
     from local_operator import projects as projects_mod
     from local_operator import resume
     from local_operator.info.collect import FAILED_OUTCOME_KINDS
+    from local_operator.session import compression
 
     root = Path(config_dir)
     stamp = time.time() if now is None else float(now)
     now_ms = int(stamp * 1000)
     cutoff_s = stamp - max(1, int(since_hours)) * 3600.0
     errors: dict[str, str] = {}
+    target_sid = (session or "").strip() or None
 
     # 1. Core store scans (each isolated via _safe; zero writes, zero network).
     runtimes = _scan_runtimes(root, stamp, errors)
     all_projects, page_counts, stale_window_s = _load_projects(root, project_registry, errors)
     open_asks = _load_open_asks(root, stamp, errors)
-    notifications = _load_notifications(root, stamp, limit, errors)
+    notifications = _load_notifications(
+        root, stamp, limit, errors, focus=focus, target_sid=target_sid
+    )
     wakes_by_sid = _load_wakes(root, now_ms, errors)
     monitors_by_sid = _load_monitors(root, now_ms, errors)
 
@@ -1074,7 +1153,6 @@ def collect_overview(
     #    rows, project flags, asks, errors, or focused views) vs lightweight
     #    candidates (gets title + batched SQLite attention outcome + wake/monitor
     #    state without reading cold transcripts on every default survey).
-    target_sid = (session or "").strip() or None
     candidate_ids: list[str] = []
     seen_candidates: set[str] = set()
     deep_ids: set[str] = set()
@@ -1099,14 +1177,14 @@ def collect_overview(
         if item["session_id"]:
             _add_candidate(item["session_id"], deep=(focus in {"all", "needs"}))
 
-    # Working sessions of projects in scope (all live projects, plus paused/filtered ones).
-    project_statuses_for_links = set(projects_mod.PROJECT_LIVE_STATUSES)
-    if include_paused:
-        project_statuses_for_links.add("paused")
-    if status:
-        project_statuses_for_links.add(status)
+    # Working sessions of live projects in scope need deep enrichment for drift flags
+    # (todos, errored state, etc.). Non-live projects (paused/done/archived) do not
+    # compute drift flags — skip deep-enriching their historical sessions so queries
+    # like overview(focus='projects', status='done') stay fast.
     for proj in all_projects:
-        if proj.status in project_statuses_for_links:
+        if proj.status in projects_mod.PROJECT_LIVE_STATUSES:
+            if focus == "projects" and status is not None and proj.status != status:
+                continue
             for sid in proj.sessions:
                 _add_candidate(sid, deep=True)
 
@@ -1265,10 +1343,12 @@ def collect_overview(
 
         mtime = recent_mtime_by_sid.get(sid)
         if mtime is None and dir_exists:
-            plain = session_dir / "transcript.jsonl"
+            src_path, _codec = compression.transcript_source(session_dir)
             try:
                 mtime = (
-                    os.stat(plain).st_mtime if plain.is_file() else os.stat(session_dir).st_mtime
+                    os.stat(src_path).st_mtime
+                    if src_path.is_file()
+                    else os.stat(session_dir).st_mtime
                 )
             except OSError:
                 mtime = None
@@ -1383,7 +1463,11 @@ def collect_overview(
             if srec["wake_armed"]:
                 wake_armed_sess += 1
                 all_cold_clean = False
-            if srec["disposition"] == "errored_stalled" or (rt and rt["state"] == "wedged"):
+            if srec["disposition"] == "needs_attention" or asks_by_sid.get(sid):
+                all_cold_clean = False
+            if (srec["disposition"] == "errored_stalled" and srec["exists"]) or (
+                rt and rt["state"] == "wedged"
+            ):
                 errored_sess += 1
                 all_cold_clean = False
             todos = srec["todos"]
@@ -1543,7 +1627,7 @@ def collect_overview(
     session_list = list(sessions_by_sid.values())
     unlinked_live_count = sum(1 for s in session_list if s["unlinked_live"])
     ended_recent_sessions = sorted(
-        (s for s in session_list if s["ended_recently"]),
+        (s for s in session_list if s["ended_recently"] and s["exists"]),
         key=lambda s: -(s["last_activity_s"] or 0.0),
     )
 
@@ -1580,23 +1664,27 @@ def collect_overview(
             }
             break
 
-    # 10. Sort code_requests: open/draft first, then freshest fetched, then ref.
-    def _cr_sort_key(cr: Mapping[str, Any]) -> tuple[int, float, str]:
-        st = str(cr.get("state") or "").lower()
-        open_rank = 0 if st in {"open", "draft"} else (1 if st == "uncached" else 2)
-        return (open_rank, -(cr.get("fetched_at_s") or 0.0), str(cr.get("ref") or ""))
-
+    # 10. Sort code_requests: open/draft first, then freshest fetched/activity, then ref.
     all_code_requests.sort(key=_cr_sort_key)
 
     # Drill-down target resolution.
     target_record: dict[str, Any] | None = None
     if target_sid is not None:
         srec = sessions_by_sid.get(target_sid)
+        target_notices = [
+            {
+                **item,
+                "session_title": srec["title"] if srec else target_sid,
+                "projects": list(live_working_keys_by_sid.get(target_sid, [])),
+            }
+            for item in notifications["session_items"]
+        ]
         if srec is not None and (
             srec["exists"]
             or srec["working_projects"]
             or srec["coordination_projects"]
             or asks_by_sid.get(target_sid)
+            or target_notices
             or wakes_by_sid.get(target_sid)
             or monitors_by_sid.get(target_sid)
         ):
@@ -1627,7 +1715,7 @@ def collect_overview(
             target_record = {
                 **srec,
                 "asks": [a for a in enriched_asks if a["session_id"] == target_sid],
-                "notices": [n for n in enriched_notices if n["session_id"] == target_sid],
+                "notices": target_notices,
                 "linked_projects": linked_project_details,
             }
 

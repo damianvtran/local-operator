@@ -239,6 +239,8 @@ def _render_header(snapshot: dict[str, Any], context: ToolContext | None) -> lis
         needs_bits.append(f"{counts['open_asks']} asks")
     if counts["pending_approvals"]:
         needs_bits.append(f"{counts['pending_approvals']} gates")
+    if counts["sessions_wedged"]:
+        needs_bits.append(f"{counts['sessions_wedged']} wedged")
     if counts["errored_stalled"]:
         needs_bits.append(f"{counts['errored_stalled']} errored")
     if counts["unread_notices"]:
@@ -311,6 +313,9 @@ def _render_needs_section(
             lines.append("Nothing needs your attention right now.")
         return lines
 
+    in_needs_focus = snapshot.get("focus") == "needs"
+    overflow_hint = "(raise limit up to 100)" if in_needs_focus else "— overview(focus='needs')"
+
     # Open asks
     ask_slice = asks[:item_cap] if item_cap is not None else asks
     for ask in ask_slice:
@@ -319,19 +324,25 @@ def _render_needs_section(
         lines.append(f"  … +{len(asks) - item_cap} more open asks — overview(focus='asks')")
 
     # Pending approvals / gates
-    for gate in approvals[: item_cap or len(approvals)]:
+    approval_slice = approvals[:item_cap] if item_cap is not None else approvals
+    for gate in approval_slice:
         sid = _id(context, gate["session_id"])
         title = _id(context, _clip(gate.get("session_title") or sid, 36))
         proj = _proj_tag(context, gate.get("projects") or [])
         lines.append(f"- GATE [approval:{gate['claim']}] · {title} ({sid}) [{proj}]")
+    if item_cap is not None and len(approvals) > item_cap:
+        lines.append(f"  … +{len(approvals) - item_cap} more pending gates {overflow_hint}")
 
     # Wedged runtimes
-    for row in wedged[: item_cap or len(wedged)]:
+    wedged_slice = wedged[:item_cap] if item_cap is not None else wedged
+    for row in wedged_slice:
         sid = _id(context, row["session_id"])
         title = _id(context, _clip(row["title"], 36))
         proj = _proj_tag(context, row.get("unclosed_projects") or row.get("working_projects") or [])
         hb = _fmt_duration((row.get("runtime") or {}).get("heartbeat_age_s"))
         lines.append(f"- WEDGED (hb {hb} ago) · {title} ({sid}) [{proj}]")
+    if item_cap is not None and len(wedged) > item_cap:
+        lines.append(f"  … +{len(wedged) - item_cap} more wedged {overflow_hint}")
 
     # Errored-stalled runs
     err_slice = errored[:item_cap] if item_cap is not None else errored
@@ -351,7 +362,7 @@ def _render_needs_section(
             f'- ERRORED_STALLED ({age}, no wake) · {title} ({sid}) [{proj}] · "{reason}"{todo_bit}'
         )
     if item_cap is not None and len(errored) > item_cap:
-        lines.append(f"  … +{len(errored) - item_cap} more errored — overview(focus='needs')")
+        lines.append(f"  … +{len(errored) - item_cap} more errored {overflow_hint}")
 
     # Actionable unread inbox notices
     if notices:
@@ -371,13 +382,22 @@ def _render_needs_section(
             age_part = f" {age}" if age else ""
             lines.append(f"- NOTICE [{prio}]{age_part}{sid_part} {ntitle}{exc_part}")
         remaining_actionable = max(0, int(counts["unread_notices"]) - len(shown_notices))
-        tail_bits: list[str] = []
-        if remaining_actionable:
-            tail_bits.append(f"+{remaining_actionable} more unread")
-        if low_unread:
-            tail_bits.append(f"+{low_unread} low")
-        if tail_bits:
-            lines.append(f"  ({', '.join(tail_bits)} — overview(focus='needs'))")
+        if in_needs_focus:
+            if remaining_actionable:
+                low_part = f", +{low_unread} low" if low_unread else ""
+                lines.append(
+                    f"  … +{remaining_actionable} more unread (raise limit up to 100){low_part}"
+                )
+            elif low_unread:
+                lines.append(f"  (+{low_unread} low-priority unread notices)")
+        else:
+            tail_bits: list[str] = []
+            if remaining_actionable:
+                tail_bits.append(f"+{remaining_actionable} more unread")
+            if low_unread:
+                tail_bits.append(f"+{low_unread} low")
+            if tail_bits:
+                lines.append(f"  ({', '.join(tail_bits)} — overview(focus='needs'))")
     elif low_unread:
         lines.append(f"  (+{low_unread} low-priority unread notices)")
 
@@ -405,7 +425,11 @@ def _format_project_line(
     if "unattended_stale" in flags:
         badges.append("STALE")
     elif "stale_while_running" in flags:
-        badges.append(f"STALE · {proj['live_sessions']} running")
+        running_n = int(proj.get("running_sessions") or 0)
+        if running_n > 0:
+            badges.append(f"STALE · {running_n} running")
+        else:
+            badges.append(f"STALE · {proj['live_sessions']} live")
     if "close_candidate" in flags:
         badges.append("CLOSE?")
     if "no_sessions" in flags:
@@ -574,6 +598,11 @@ def _render_automation_rollup(snapshot: dict[str, Any], context: ToolContext | N
     return lines
 
 
+def _is_visible_session(srec: dict[str, Any]) -> bool:
+    """Exclude deleted/orphan sessions unless they hold a live operator ask or gate."""
+    return bool(srec.get("exists") or srec.get("disposition") == "needs_attention")
+
+
 def _render_next_section(snapshot: dict[str, Any], context: ToolContext | None) -> list[str]:
     sample_sid = "<id>"
     sample_proj = "<key>"
@@ -582,7 +611,11 @@ def _render_next_section(snapshot: dict[str, Any], context: ToolContext | None) 
     if needs["asks"]:
         sample_sid = _id(context, str(needs["asks"][0]["session_id"]))
     elif snapshot["sessions"]["by_id"]:
-        sample_sid = _id(context, next(iter(snapshot["sessions"]["by_id"])))
+        visible_sids = [
+            sid for sid, srec in snapshot["sessions"]["by_id"].items() if _is_visible_session(srec)
+        ]
+        chosen_sid = visible_sids[0] if visible_sids else next(iter(snapshot["sessions"]["by_id"]))
+        sample_sid = _id(context, chosen_sid)
     projs = snapshot["projects"]["needs_look"] or snapshot["projects"]["moving"]
     if projs:
         sample_proj = _id(context, str(projs[0]["name"]))
@@ -629,20 +662,34 @@ def _render_all(snapshot: dict[str, Any], context: ToolContext | None) -> str:
     since_hours = int(snapshot["since_hours"])
 
     header_lines = _render_header(snapshot, context)
-    needs_lines = _render_needs_section(snapshot, context, notice_cap=5, item_cap=min(limit, 8))
     auto_lines = _render_automation_rollup(snapshot, context)
     next_lines = _render_next_section(snapshot, context)
 
-    # Measure fixed sections so Projects and Sessions share the remaining budget
-    # cleanly without ever overflowing TOOL_OUTPUT_LIMIT_CHARS (8192).
-    fixed_blocks = [
-        "\n".join(header_lines),
-        "\n".join(needs_lines),
-        "\n".join(auto_lines),
-        "\n".join(next_lines),
-    ]
-    fixed_chars = sum(len(b) for b in fixed_blocks) + 12  # blank-line separators
-    remaining = max(1200, _DEFAULT_ALL_BUDGET_CHARS - fixed_chars)
+    # Measure fixed sections and progressively tighten needs caps when all five
+    # attention streams are simultaneously heavy so focus="all" stays strictly
+    # under TOOL_OUTPUT_LIMIT_CHARS (8192) with zero spill.
+    cap_schedule = (
+        (min(limit, 8), min(limit, 5)),
+        (min(limit, 4), min(limit, 3)),
+        (min(limit, 2), min(limit, 2)),
+        (1, 1),
+    )
+    needs_lines: list[str] = []
+    fixed_chars = 0
+    for item_cap, notice_cap in cap_schedule:
+        needs_lines = _render_needs_section(
+            snapshot, context, notice_cap=notice_cap, item_cap=item_cap
+        )
+        fixed_blocks = [
+            "\n".join(header_lines),
+            "\n".join(needs_lines),
+            "\n".join(auto_lines),
+            "\n".join(next_lines),
+        ]
+        fixed_chars = sum(len(b) for b in fixed_blocks) + 12  # blank-line separators
+        if _DEFAULT_ALL_BUDGET_CHARS - fixed_chars >= 1200:
+            break
+    remaining = max(0, _DEFAULT_ALL_BUDGET_CHARS - fixed_chars)
 
     # Candidate project rows (Needs a look first, then Moving)
     needs_look = snapshot["projects"]["needs_look"]
@@ -652,28 +699,30 @@ def _render_all(snapshot: dict[str, Any], context: ToolContext | None) -> str:
 
     # Candidate session rows in priority groups with per-group caps so dozens of
     # cold drift subtasks never crowd out live Running or Waiting-wake sessions.
-    by_id = snapshot["sessions"]["by_id"]
+    # Exclude deleted/orphan sessions unless they carry a live ask/gate so
+    # "Sessions & recent requests" never contradicts "Needs you now".
+    visible_sessions = [s for s in snapshot["sessions"]["by_id"].values() if _is_visible_session(s)]
     sess_groups: list[tuple[str, list[dict[str, Any]], int]] = [
         (
             "Needs attention / errored",
             [
                 s
-                for s in by_id.values()
+                for s in visible_sessions
                 if s["disposition"] in {"needs_attention", "errored_stalled"}
             ],
             5,
         ),
-        ("Running", [s for s in by_id.values() if s["disposition"] == "running"], 8),
+        ("Running", [s for s in visible_sessions if s["disposition"] == "running"], 8),
         (
             "Waiting wake",
-            [s for s in by_id.values() if s["disposition"] == "waiting_wake"],
+            [s for s in visible_sessions if s["disposition"] == "waiting_wake"],
             5,
         ),
         (
             "Stalled / drift",
             [
                 s
-                for s in by_id.values()
+                for s in visible_sessions
                 if s["disposition"] in {"stalled_idle", "drift"}
                 or (s["disposition"] == "wake_dormant" and s.get("unclosed_projects"))
             ],
@@ -681,7 +730,7 @@ def _render_all(snapshot: dict[str, Any], context: ToolContext | None) -> str:
         ),
         (
             "Idle live, unarmed",
-            [s for s in by_id.values() if s["disposition"] == "idle_live"],
+            [s for s in visible_sessions if s["disposition"] == "idle_live"],
             4,
         ),
     ]
@@ -716,7 +765,7 @@ def _render_all(snapshot: dict[str, Any], context: ToolContext | None) -> str:
     # Pack Projects section
     proj_lines: list[str] = []
     shown_proj = 0
-    proj_used = 140  # heading + potential footer reserve
+    proj_used = 180  # heading + potential subheading + footer reserve
     needs_look_lines: list[str] = []
     moving_lines: list[str] = []
 
@@ -724,7 +773,7 @@ def _render_all(snapshot: dict[str, Any], context: ToolContext | None) -> str:
         if shown_proj >= proj_cap:
             break
         line = _format_project_line(row, context, progress_len=80)
-        if proj_used + len(line) + 1 > proj_budget and shown_proj >= 3:
+        if proj_used + len(line) + 1 > proj_budget:
             break
         needs_look_lines.append(line)
         proj_used += len(line) + 1
@@ -734,7 +783,7 @@ def _render_all(snapshot: dict[str, Any], context: ToolContext | None) -> str:
         if shown_proj >= proj_cap:
             break
         line = _format_project_line(row, context, progress_len=75)
-        if proj_used + len(line) + 1 > proj_budget and shown_proj >= 3:
+        if proj_used + len(line) + 1 > proj_budget:
             break
         moving_lines.append(line)
         proj_used += len(line) + 1
@@ -761,7 +810,8 @@ def _render_all(snapshot: dict[str, Any], context: ToolContext | None) -> str:
         )
     proj_lines.append(proj_heading)
     if not (needs_look_lines or moving_lines):
-        proj_lines.append("No matching projects.")
+        if total_selected == 0:
+            proj_lines.append("No matching projects.")
     else:
         if needs_look_lines:
             proj_lines.append(f"### Needs a look ({len(needs_look)})")
@@ -771,10 +821,22 @@ def _render_all(snapshot: dict[str, Any], context: ToolContext | None) -> str:
             proj_lines.extend(moving_lines)
     more_proj = total_selected - shown_proj
     if more_proj > 0:
-        proj_lines.append(
-            f"… {more_proj} more live projects — "
-            f"overview(focus='projects', limit=100) lists all {total_selected}."
+        next_limit = min(100, total_selected)
+        if status_label:
+            kind_label = f"{status_label} projects"
+            cmd = f"overview(focus='projects', status='{status_label}', limit={next_limit})"
+        elif snapshot.get("include_paused"):
+            kind_label = "live/paused projects"
+            cmd = f"overview(focus='projects', include_paused=True, limit={next_limit})"
+        else:
+            kind_label = "live projects"
+            cmd = f"overview(focus='projects', limit={next_limit})"
+        scope_tail = (
+            f"lists all {total_selected}"
+            if total_selected <= 100
+            else f"lists up to 100 of {total_selected}"
         )
+        proj_lines.append(f"… {more_proj} more {kind_label} — {cmd} {scope_tail}.")
 
     # Pack Sessions section
     ended_summary = _render_ended_summary_line(snapshot)
@@ -790,21 +852,23 @@ def _render_all(snapshot: dict[str, Any], context: ToolContext | None) -> str:
     for gname, grows, gcap in sess_groups:
         if not grows or shown_sess >= sess_cap:
             continue
+        group_heading = f"### {gname} ({len(grows)})"
         group_added: list[str] = []
         for srec in grows[:gcap]:
             if shown_sess >= sess_cap:
                 break
             line = _format_session_line(srec, context, since_hours=since_hours, compact=True)
-            if sess_used + len(line) + 1 > sess_budget and shown_sess >= 3:
+            extra = (len(group_heading) + 1) if not group_added else 0
+            if sess_used + extra + len(line) + 1 > sess_budget:
                 break
             group_added.append(line)
-            sess_used += len(line) + 1
+            sess_used += extra + len(line) + 1
             shown_sess += 1
         if group_added:
-            sess_lines.append(f"### {gname} ({len(grows)})")
+            sess_lines.append(group_heading)
             sess_lines.extend(group_added)
 
-    if shown_sess == 0:
+    if shown_sess == 0 and total_sess_candidates == 0:
         sess_lines.append("No active or stalled sessions.")
     more_sess = total_sess_candidates - shown_sess
     if more_sess > 0:
@@ -907,7 +971,7 @@ def _render_focus_sessions(snapshot: dict[str, Any], context: ToolContext | None
         "idle_clean": 8,
     }
     active_rows = sorted(
-        (s for s in by_id.values() if s["disposition"] != "idle_clean"),
+        (s for s in by_id.values() if _is_visible_session(s) and s["disposition"] != "idle_clean"),
         key=lambda s: (
             order.get(s["disposition"], 9),
             s.get("last_user_age_s") is None,
@@ -1142,8 +1206,9 @@ def _render_session_detail(snapshot: dict[str, Any], context: ToolContext | None
             state = "HELD" if wake.get("held") else f"{wake['armed_count']} armed"
             lines.append(f"- Wakes: {state}, {wake['dormant_count']} dormant")
             for r in (wake.get("rows") or [])[:8]:
-                w_state = "armed" if r["armed"] else "dormant"
-                lines.append(f'  - [{r["id"]}] {w_state}: "{_clip(r["message"], 100)}"')
+                w_state = "armed" if r.get("armed") else "dormant"
+                wid = _id(context, str(r.get("id") or ""))
+                lines.append(f'  - [{wid}] {w_state}: "{_clip(r.get("message") or "", 100)}"')
         if mon:
             lines.append(
                 f"- Monitors: {mon['armed_count']} armed, {mon['failing_count']} failing, "
@@ -1151,9 +1216,11 @@ def _render_session_detail(snapshot: dict[str, Any], context: ToolContext | None
                 f"{mon['dormant_count']} dormant"
             )
             for r in (mon.get("rows") or [])[:8]:
-                note = f" — {_clip(r['detail'], 100)}" if r.get("detail") else ""
-                m_state = "armed" if r["armed"] else "dormant"
-                lines.append(f"  - [{r['id']}] {r['name'] or r['tool']} ({m_state}){note}")
+                m_state = str(r.get("state") or "unknown")
+                note = f" — {_clip(r['health'], 100)}" if r.get("health") else ""
+                mid = _id(context, str(r.get("id") or ""))
+                mname = _id(context, str(r.get("name") or r.get("tool") or ""))
+                lines.append(f"  - [{mid}] {mname} ({m_state}){note}")
 
     # Todos (up to 15 open/blocked with reasons)
     todos = detail.get("todos")
@@ -1314,7 +1381,13 @@ async def execute_overview(
 
     body = render_overview(snapshot, context)
     rendered, spill = spill_truncate(body, _TOOL, context)
-    details: dict[str, Any] = {"overview": snapshot}
+    details: dict[str, Any] = {
+        "focus": snapshot["focus"],
+        "session": snapshot["session_filter"],
+        "generated_at": snapshot["generated_at"],
+        "counts": snapshot["counts"],
+        "errors": snapshot["errors"],
+    }
     if spill:
         details.update(spill)
     return _text(tool_call_id, _TOOL, rendered, details=details)

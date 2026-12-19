@@ -6,6 +6,7 @@ import json
 import os
 import time
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -580,8 +581,8 @@ def test_project_drift_flags_never_mark_wake_armed_as_stale(
         name: str,
         *,
         status: str = "active",
-        sessions: list[str] = (),
-        milestones: list[ProjectMilestone] = (),
+        sessions: Sequence[str] = (),
+        milestones: Sequence[ProjectMilestone] = (),
         progress_at: float = old_stamp,
     ) -> None:
         p = reg.create_project(
@@ -837,3 +838,346 @@ def test_single_session_drill_down_keeps_open_todos_and_linked_projects(tmp_path
     assert len(detail["linked_projects"]) == 1
     assert detail["linked_projects"][0]["name"] == "release-proj"
     assert len(detail["linked_projects"][0]["milestones"]) == 2
+
+
+# ---------------------------------------------------------------------------
+# 5. Wave 1 regression coverage (priority sort, .zst archives, PR ordering,
+#    open-ask close_candidate, expired monitors, done-project deep-enrich skip)
+# ---------------------------------------------------------------------------
+
+
+def test_notification_priority_sorts_high_ahead_of_normal(tmp_path: Path) -> None:
+    """BLOCKER-2: high-priority unread notices sort ahead of normal even above fetch_cap."""
+    root = tmp_path / "cfg"
+    root.mkdir()
+    nstore = NotificationStore(root)
+    # Seed 25 normal notices first, then 3 high notices (and older timestamps shouldn't
+    # let normal notices crowd out high notices either).
+    for i in range(25):
+        nstore.notify(
+            f"11000000{i:04x}",
+            title=f"Normal notice {i:02d}",
+            body_md="routine update",
+            priority="normal",
+        )
+    for i in range(3):
+        nstore.notify(
+            f"22000000{i:04x}",
+            title=f"High alert {i}",
+            body_md="urgent action needed",
+            priority="high",
+        )
+
+    snap = collect_overview(root, limit=20)
+    notices = snap["needs"]["notices"]
+    assert len(notices) == 20
+    assert [n["priority"] for n in notices[:3]] == ["high", "high", "high"]
+    high_titles = {n["title"] for n in notices[:3]}
+    assert high_titles == {"High alert 0", "High alert 1", "High alert 2"}
+
+
+def test_archived_zst_session_never_decompresses_or_writes_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BLOCKER-3: .zst archives use read_listing_preview only; zero decompression/writes."""
+    from local_operator.session import compression
+
+    root = tmp_path / "cfg"
+    root.mkdir()
+    now = time.time()
+
+    # 1. Valid preview.json beside transcript.jsonl.zst
+    sid_valid = "aa1100000001"
+    sdir_valid = root / "sessions" / sid_valid
+    sdir_valid.mkdir(parents=True)
+    (sdir_valid / "title.json").write_text(
+        json.dumps({"title": "Archived Valid"}), encoding="utf-8"
+    )
+    (sdir_valid / "transcript.jsonl.zst").write_bytes(b"fake-zst-bytes")
+    (sdir_valid / compression.PREVIEW_SIDECAR_NAME).write_text(
+        json.dumps(
+            {
+                "schema": compression.PREVIEW_SIDECAR_SCHEMA,
+                "preview": "Archived completion text",
+                "failure": "Archived provider 502 error",
+                "max_chars": 200,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 2. Corrupt preview.json beside transcript.jsonl.zst
+    sid_corrupt = "aa1100000002"
+    sdir_corrupt = root / "sessions" / sid_corrupt
+    sdir_corrupt.mkdir(parents=True)
+    (sdir_corrupt / "title.json").write_text(
+        json.dumps({"title": "Archived Corrupt"}), encoding="utf-8"
+    )
+    (sdir_corrupt / "transcript.jsonl.zst").write_bytes(b"fake-zst-bytes")
+    (sdir_corrupt / compression.PREVIEW_SIDECAR_NAME).write_text("{corrupt", encoding="utf-8")
+
+    # 3. Missing preview.json beside transcript.jsonl.zst
+    sid_missing = "aa1100000003"
+    sdir_missing = root / "sessions" / sid_missing
+    sdir_missing.mkdir(parents=True)
+    (sdir_missing / "title.json").write_text(
+        json.dumps({"title": "Archived Missing"}), encoding="utf-8"
+    )
+    (sdir_missing / "transcript.jsonl.zst").write_bytes(b"fake-zst-bytes")
+
+    # Mark all three as errored so need_failure=True exercises the failure-summary branch too.
+    att = AttentionStore(root / "attention.db")
+    for sid in (sid_valid, sid_corrupt, sid_missing):
+        att.publish(
+            conversation_identity(root / "sessions" / sid),
+            token=str(uuid.uuid4()),
+            anchor="e1",
+            kind="error",
+            reason="fallback reason",
+        )
+
+    def _forbid(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("overview must never decompress or write preview sidecars on archives")
+
+    monkeypatch.setattr(compression, "write_listing_preview", _forbid)
+    monkeypatch.setattr(compression, "read_tail_window", _forbid)
+
+    sessions_dir = root / "sessions"
+    before_tree = sorted(
+        (str(p.relative_to(sessions_dir)), p.stat().st_mtime_ns, p.stat().st_size)
+        for p in sessions_dir.rglob("*")
+        if p.is_file()
+    )
+
+    for sid in (sid_valid, sid_corrupt, sid_missing):
+        snap = collect_overview(root, now=now, session=sid)
+        assert snap["errors"] == {}
+        detail = snap["session_detail"]
+        assert detail is not None
+        if sid == sid_valid:
+            assert detail["last_completion_text"] == "Archived completion text"
+            assert detail["failure_summary"] == "Archived provider 502 error"
+        else:
+            assert detail["last_completion_text"] == ""
+            assert detail["failure_summary"] == ""
+
+    after_tree = sorted(
+        (str(p.relative_to(sessions_dir)), p.stat().st_mtime_ns, p.stat().st_size)
+        for p in sessions_dir.rglob("*")
+        if p.is_file()
+    )
+    assert after_tree == before_tree
+    assert not (sdir_missing / compression.PREVIEW_SIDECAR_NAME).exists()
+    assert (sdir_corrupt / compression.PREVIEW_SIDECAR_NAME).read_text(
+        encoding="utf-8"
+    ) == "{corrupt"
+    assert not (root / "cache").exists()
+
+
+def test_project_with_open_ask_is_not_close_candidate(tmp_path: Path) -> None:
+    """MAJOR-2: cold working session with an open ask must not be flagged close_candidate."""
+    root = tmp_path / "cfg"
+    root.mkdir()
+    now = time.time()
+    now_ms = int(now * 1000)
+
+    sid_ask = "ab0000000001"
+    _make_session(
+        root,
+        sid_ask,
+        user_ts=now - 300,
+        mtime=now - 60,
+        todos=[{"name": "P", "items": [{"text": "Done", "status": "done"}]}],
+    )
+    _write_ask_index(
+        root,
+        sid_ask,
+        "ask-cold-1",
+        "Proceed with migration?",
+        created_at_ms=now_ms - 60_000,
+        expires_at_ms=now_ms + 3_600_000,
+    )
+
+    reg = ProjectRegistry(root)
+    p = reg.create_project(
+        ProjectEdit(name="proj-with-open-ask", status="active", progress="Awaiting decision")
+    )
+    reg.link_session(p.id, sid_ask, role="work")
+    reg.refresh()
+
+    snap = collect_overview(root, now=now, project_registry=reg)
+    projs = {
+        row["name"]: row for row in snap["projects"]["needs_look"] + snap["projects"]["moving"]
+    }
+    assert "close_candidate" not in projs["proj-with-open-ask"]["flags"]
+
+
+def test_session_code_requests_sorts_open_pr_ahead_of_older_merged_pr(tmp_path: Path) -> None:
+    """MAJOR-4: session PR list always prioritizes open/draft and newer PRs over old merged PRs."""
+    root = tmp_path / "cfg"
+    root.mkdir()
+    now = time.time()
+    sid = "ac0000000001"
+    _make_session(root, sid, user_ts=now - 120, mtime=now - 30)
+
+    merged_ref = parse_any("https://github.com/acme/repo/pull/1")
+    open_ref = parse_any("https://github.com/acme/repo/pull/2")
+    assert merged_ref is not None and open_ref is not None
+
+    idx_dir = cr_ledger.index_dir(root)
+    idx_dir.mkdir(parents=True, exist_ok=True)
+    # Deliberately place older merged PR #1 first in ledger rows (total_owned=2 <= max_rows=5).
+    (idx_dir / f"{sid}.json").write_text(
+        json.dumps(
+            {
+                "schema": cr_ledger.INDEX_SCHEMA,
+                "session_id": sid,
+                "updated_at": now,
+                "rows": [
+                    {
+                        "key": merged_ref.key,
+                        "relation": "opened",
+                        "ref": merged_ref.to_payload(),
+                        "last_at": now - 600,
+                    },
+                    {
+                        "key": open_ref.key,
+                        "relation": "opened",
+                        "ref": open_ref.to_payload(),
+                        "last_at": now - 20,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    fetch_cache.write_entry(
+        root,
+        {
+            "schema": fetch_cache.ENTRY_SCHEMA,
+            "key": merged_ref.key,
+            "pieces": {"pr": {}},
+            "summary": {"state": "merged", "draft": False, "title": "Old merged PR"},
+            "fetched_at": now - 60,
+            "stale": False,
+        },
+        ref=merged_ref,
+    )
+    fetch_cache.write_entry(
+        root,
+        {
+            "schema": fetch_cache.ENTRY_SCHEMA,
+            "key": open_ref.key,
+            "pieces": {"pr": {}},
+            "summary": {"state": "open", "draft": False, "title": "Active open PR"},
+            "fetched_at": now - 120,
+            "stale": False,
+        },
+        ref=open_ref,
+    )
+
+    snap = collect_overview(root, now=now)
+    srec = snap["sessions"]["by_id"][sid]
+    assert srec["code_requests_total"] == 2
+    assert [r["ref"] for r in srec["code_requests"]] == ["acme/repo#2", "acme/repo#1"]
+    assert srec["code_requests"][0]["state"] == "open"
+
+
+def test_done_project_focus_skips_deep_enriching_historical_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MINOR-1: overview(focus='projects', status='done') skips deep-enriching done sessions."""
+    from local_operator import overview as overview_mod
+
+    root = tmp_path / "cfg"
+    root.mkdir()
+    now = time.time()
+    old_ts = now - 30 * 86400
+
+    sid_old = "ad0000000001"
+    _make_session(root, sid_old, user_ts=old_ts, mtime=old_ts)
+
+    reg = ProjectRegistry(root)
+    p = reg.create_project(ProjectEdit(name="historical-done", status="done", progress="Shipped"))
+    reg.link_session(p.id, sid_old, role="work")
+    reg.refresh()
+
+    deep_loaded: list[str] = []
+    orig_load_todos = overview_mod._load_todos
+
+    def _spy_todos(session_dir: Path, *, keep_items: bool) -> dict[str, Any] | None:
+        deep_loaded.append(session_dir.name)
+        return orig_load_todos(session_dir, keep_items=keep_items)
+
+    monkeypatch.setattr(overview_mod, "_load_todos", _spy_todos)
+
+    snap = collect_overview(root, now=now, focus="projects", status="done", project_registry=reg)
+    assert snap["projects"]["total_selected"] == 1
+    assert sid_old not in deep_loaded
+
+
+def test_expired_monitor_not_failing_and_zeroed_armed_clears_next_due(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MINOR-5: expired monitors are never counted failing; zeroed armed clears next_due_at_ms."""
+    root = tmp_path / "cfg"
+    root.mkdir()
+    now = time.time()
+    now_ms = int(now * 1000)
+
+    sid_exp = "ae0000000001"
+    _make_session(root, sid_exp, user_ts=now - 300, mtime=now - 60)
+    monitor_store.write_entry(
+        root,
+        sid_exp,
+        cwd=str(root),
+        monitors=[
+            {
+                "id": "m_expired",
+                "name": "Expired watch",
+                "tool": "web_fetch",
+                "every_ms": 60_000,
+                "until_at": now_ms - 60_000,
+                "next_due_at": now_ms + 60_000,
+                "failing": True,
+                "consecutive_failures": 4,
+                "last_error": "old error",
+            }
+        ],
+    )
+
+    sid_reconciled = "ae0000000002"
+    _make_session(root, sid_reconciled, user_ts=now - 300, mtime=now - 60)
+    monitor_store.write_entry(
+        root,
+        sid_reconciled,
+        cwd=str(root),
+        monitors=[
+            {
+                "id": "m_reconciled",
+                "name": "Counter-disabled watch",
+                "tool": "web_fetch",
+                "every_ms": 60_000,
+                "next_due_at": now_ms + 120_000,
+            }
+        ],
+    )
+
+    orig_has_armed = monitor_store.has_armed
+
+    def _fake_has_armed(entry: Any, check_now_ms: int) -> bool:
+        if entry.get("session_id") == sid_reconciled:
+            return False
+        return orig_has_armed(entry, check_now_ms)
+
+    monkeypatch.setattr(monitor_store, "has_armed", _fake_has_armed)
+
+    snap = collect_overview(root, now=now)
+    mon_exp = snap["automation"]["monitors"][sid_exp]
+    assert mon_exp["failing_count"] == 0
+    assert mon_exp["armed_count"] == 0
+    assert mon_exp["rows"][0]["state"] == "expired"
+
+    mon_rec = snap["automation"]["monitors"][sid_reconciled]
+    assert mon_rec["armed_count"] == 0
+    assert mon_rec["next_due_at_ms"] is None
