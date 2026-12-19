@@ -119,5 +119,93 @@
     "role": "reply status",
     "tone": "concise, neutral, sentence case",
     "note": "An ordinary chat reply to this card has been sent. Not an approval and not a promise to save preferences."
+  },
+  "relay.composer.dictation.pause": {
+    "role": "long-dictation status row button, visible text",
+    "tone": "One short imperative verb, sentence case, no punctuation.",
+    "maxCells": 14,
+    "note": "Pauses an active long-form voice dictation session without ending or discarding it."
+  },
+  "relay.composer.dictation.resume": {
+    "role": "long-dictation status row button, visible text",
+    "tone": "One short imperative verb, sentence case, no punctuation.",
+    "maxCells": 14,
+    "note": "Resumes a paused long-form voice dictation session on the same live microphone stream."
+  },
+  "relay.composer.dictation.stop": {
+    "role": "long-dictation status row button, visible text",
+    "tone": "One short imperative verb, sentence case, no punctuation.",
+    "maxCells": 14,
+    "note": "Stops an active long-form dictation session and flushes the final buffered audio into the draft without auto-sending."
+  },
+  "relay.composer.dictation.finish": {
+    "role": "paused long-dictation status row button, visible text",
+    "tone": "One short imperative verb, sentence case, no punctuation.",
+    "maxCells": 14,
+    "note": "Finalizes a paused long-form dictation session and keeps the accumulated transcript in the composer draft."
+  },
+  "relay.composer.dictation.discard": {
+    "role": "long-dictation status row button, visible text",
+    "tone": "One short imperative verb, sentence case, no punctuation.",
+    "maxCells": 14,
+    "note": "Cancels the current long-form dictation session and releases the microphone."
+  },
+  "relay.composer.dictation.paused": {
+    "role": "long-dictation status badge",
+    "tone": "Short status phrase followed by formatted elapsed time {duration} (m:ss or h:mm:ss).",
+    "maxCells": 24,
+    "note": "Shown in the dictation status row while a long-form voice recording is paused."
+  },
+  "relay.composer.dictation.silence_saved": {
+    "role": "long-dictation status pill",
+    "tone": "Compact metric badge, no terminal period.",
+    "maxCells": 26,
+    "note": "Displays total seconds of silence skipped server-side by VAD during a long voice dictation session (shown when 5 or more seconds were skipped)."
+  },
+  "relay.composer.dictation.long_transcript_words": {
+    "role": "collapsible long-transcript card header",
+    "tone": "Concise count summary, no terminal period.",
+    "note": "Header on the compact review card shown above the composer textarea when a dictated draft exceeds 2,000 characters."
+  },
+  "relay.composer.dictation.expand": {
+    "role": "collapsible long-transcript card toggle button",
+    "tone": "One short verb, sentence case, no punctuation.",
+    "maxCells": 14,
+    "note": "Expands the collapsed long-transcript preview card."
+  },
+  "relay.composer.dictation.collapse": {
+    "role": "collapsible long-transcript card toggle button",
+    "tone": "One short verb, sentence case, no punctuation.",
+    "maxCells": 14,
+    "note": "Collapses the expanded long-transcript preview card back to a compact summary."
+  },
+  "relay.composer.dictation.chunk_failed": {
+    "role": "long-dictation warning status line",
+    "tone": "Calm, concise, reassuring sentence.",
+    "note": "Shown when one 30-second chunk failed to transcribe after retries while earlier dictated text stays safely in the draft."
+  },
+  "relay.composer.dictation.pause_aria": {
+    "role": "pause button accessible name",
+    "tone": "Short lowercase imperative phrase, no punctuation.",
+    "maxCells": 24,
+    "note": "Accessible name for the Pause control in the dictation status row."
+  },
+  "relay.composer.dictation.resume_aria": {
+    "role": "resume button accessible name",
+    "tone": "Short lowercase imperative phrase, no punctuation.",
+    "maxCells": 24,
+    "note": "Accessible name for the Resume control in the paused dictation status row."
+  },
+  "relay.composer.dictation.finish_aria": {
+    "role": "stop/finish button accessible name",
+    "tone": "Short lowercase imperative phrase, no punctuation.",
+    "maxCells": 24,
+    "note": "Accessible name for the Stop or Finish control that completes a long dictation session."
+  },
+  "relay.composer.dictation.discard_aria": {
+    "role": "discard button accessible name",
+    "tone": "Short lowercase imperative phrase, no punctuation.",
+    "maxCells": 24,
+    "note": "Accessible name for the Discard control that cancels a long dictation session."
   }
 }

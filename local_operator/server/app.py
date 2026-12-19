@@ -1350,6 +1350,7 @@ _LEGACY_GATED_PREFIXES = (
     "/v1/schedules",
     "/v1/sse/jobs",
     "/v1/sse/messages",
+    "/v1/stt/sessions",
     "/v1/stt/voice-profiles",
     "/v1/teams",
 )

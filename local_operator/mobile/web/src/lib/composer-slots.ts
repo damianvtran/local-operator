@@ -20,7 +20,7 @@ export type PrimaryRole =
 	| "send";
 
 /** The mic's phase, as the composer's dictation state names it. */
-export type DictationPhase = "idle" | "recording" | "transcribing";
+export type DictationPhase = "idle" | "recording" | "paused" | "transcribing";
 
 /**
  * "Send recording": the press that stops the take, transcribes it and submits
@@ -116,7 +116,7 @@ export function primaryRole(input: {
 	   discarded.") or stopped the agent: the desktop's recording row puts "Send
 	   recording" here and never an interrupt. The separate composer Stop remains
 	   available without acting on the recording. */
-	if (input.dictation === "recording") return "send-recording";
+	if (input.dictation === "recording" || input.dictation === "paused") return "send-recording";
 	/* The send just cleared the box, so `alive && !hasPayload` is true for the
 	   instant before the request settles. Without this lock the disc flips from
 	   Steer to Stop under the finger that is still double-tapping it. */

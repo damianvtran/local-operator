@@ -21,6 +21,10 @@ import {
 	type DeliveryMode,
 } from "../lib/delivery";
 import {
+	appendTranscriptionSessionChunk,
+	cancelTranscriptionSession,
+	completeTranscriptionSession,
+	createTranscriptionSession,
 	getCommands,
 	getHistory,
 	getSkills,
@@ -49,11 +53,16 @@ import {
 	applyEdit,
 	computeEdit,
 	emptyProvenance,
+	extractCompleteSessionFlushText,
 	formatDuration,
 	joinDraft,
 	MAX_RECORDING_MS,
+	MAX_SESSION_RECORDING_MS,
 	noteDictation,
 	pickRecorderMime,
+	resolveChunkRotationMs,
+	shouldFallbackFromSessionError,
+	summarizeLongTranscript,
 	type DictationProvenance,
 } from "../lib/dictation";
 import {
@@ -203,8 +212,86 @@ export function isSlashDraft(text: string, imageCount: number): boolean {
 	return trimmed.startsWith("/") && !trimmed.includes("\n") && imageCount === 0;
 }
 
-/** The voice state machine's four resting points (error surfaces as `idle` + copy). */
-type DictationState = "idle" | "recording" | "transcribing";
+/** The voice state machine's resting points (error surfaces as `idle` + copy). */
+type DictationState = "idle" | "recording" | "paused" | "transcribing";
+
+interface QueuedSessionChunk {
+	index: number;
+	blob: Blob;
+	idempotencyKey: string;
+}
+
+/** Mutable bookkeeping for one chunked long-dictation take. Lives in a ref so
+    async segment stops and background chunk uploads share one authoritative
+    lifecycle without stale React closure captures. */
+interface SessionTake {
+	epoch: number;
+	takeId: string;
+	mimeType: string;
+	chunkRotationMs: number;
+	startedAtMs: number;
+	sessionId: string | null;
+	createPromise: Promise<string | null>;
+	createError: unknown;
+	fallbackToSingleShot: boolean;
+	nextChunkIndex: number;
+	/** Chunk indices already processed & appended for the current remote session. */
+	appendedChunkIndices: Set<number>;
+	/** Accumulated transcript emitted during this remote session (guards against /complete duplication). */
+	emittedTakeText: string;
+	uploadQueue: QueuedSessionChunk[];
+	/** Raw segment blobs kept ONLY until `sessionId` resolves, so a 501/404
+	    fallback degrades seamlessly to single-shot `/api/transcribe` with zero
+	    lost audio without retaining hour-long recordings in RAM. */
+	fallbackBlobs: Blob[];
+	pendingStops: number;
+	pendingStopWaiters: Array<() => void>;
+	draining: boolean;
+	drainPromise: Promise<void> | null;
+	/** True once a chunk exhausts retries so later segments never advance chunk_index into a 409. */
+	uploadHalted: boolean;
+	completing: boolean;
+	cancelled: boolean;
+	hadVoicedText: boolean;
+	hadChunkFailure: boolean;
+	controller: AbortController;
+	/** Updated whenever our own progressive chunk append grows the draft after
+	    a "Send recording" press, so our own appends never masquerade as a user edit. */
+	sendRecordingExpectedDraft: string | null;
+}
+
+const SESSION_CHUNK_RETRY_DELAYS_MS = [500, 1500] as const;
+const FATAL_SESSION_CHUNK_STATUSES = new Set([402, 403, 404, 409, 410]);
+
+function randomTakeId(): string {
+	if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+		return crypto.randomUUID();
+	}
+	return `take-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function isTransientChunkError(err: unknown): boolean {
+	if (err instanceof TypeError) return true;
+	if (err instanceof HttpError) {
+		return err.status === 429 || (err.status >= 500 && err.status <= 599);
+	}
+	return false;
+}
+
+function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+	if (signal.aborted) return Promise.resolve();
+	return new Promise((resolve) => {
+		const timer = setTimeout(() => {
+			signal.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		const onAbort = () => {
+			clearTimeout(timer);
+			resolve();
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+	});
+}
 
 /**
  * The relay's own request-body cap, BELOW the daemon's audio cap.
@@ -247,7 +334,7 @@ function dictationFailureFor(error: unknown, blob: Blob): DictationFailure {
 		return { message: DICTATION_TOO_LONG, retry: false };
 	}
 	if (error instanceof HttpError) {
-		if ([401, 402, 422, 503].includes(error.status)) return { message: error.message, retry: false };
+		if ([401, 402, 403, 410, 422, 503].includes(error.status)) return { message: error.message, retry: false };
 		if (error.status >= 500 && error.status <= 599) return { message: DICTATION_FAILED, retry: true };
 		return { message: DICTATION_FAILED, retry: false };
 	}
@@ -537,6 +624,7 @@ function DeliverySheet({
 }
 
 const MAX_TEXTAREA_PX = 6 * 22; /* six lines at body line-height */
+const MAX_LONG_TEXTAREA_PX = 14 * 16; /* expanded long-draft ceiling, bounded by --lo-vvh */
 /* How long after a `waking` receipt the relay's wake has certainly settled
    (review round 5, M1 on PR #4522). Invariant: the relay boots under
    `PROMPT_WAKE_DEADLINE_S = 180` (`mobile/daemon.py`, set above the measured
@@ -694,8 +782,13 @@ const COMPOSER_CWD_ROW = "flex shrink-0 items-center";
 const COMPOSER_INPUT_ROW = "flex flex-wrap items-center gap-x-0.5";
 const COMPOSER_FIELD_BOX =
 	"order-first flex min-h-11 w-full min-w-0 basis-full items-end px-1.5 py-1.5";
-const COMPOSER_FIELD =
-	"lo-scroll max-h-33 min-h-11 w-full resize-none bg-transparent text-[16px] leading-[1.4] text-ink outline-none placeholder:text-ink-muted";
+const COMPOSER_FIELD_BASE =
+	"lo-scroll min-h-11 w-full resize-none bg-transparent text-[16px] leading-[1.4] text-ink outline-none placeholder:text-ink-muted";
+const COMPOSER_FIELD = cn(COMPOSER_FIELD_BASE, "max-h-33");
+const COMPOSER_FIELD_LONG_EXPANDED = cn(
+	COMPOSER_FIELD_BASE,
+	"max-h-[min(14rem,max(5.5rem,calc(var(--lo-vvh,100dvh)-15rem)))] short-column:max-h-[min(7.5rem,max(4.5rem,calc(var(--lo-vvh,100dvh)-15rem)))]",
+);
 const COMPOSER_TOUCH_TARGET = "flex size-11 shrink-0 items-center justify-center";
 const COMPOSER_ROUND = cn(COMPOSER_TOUCH_TARGET, "rounded-full");
 /* The attach control opens the row, so its GLYPH is the row's first pixel of ink:
@@ -1315,11 +1408,32 @@ export function Composer({
 	}, [pid, skillCapability]);
 
 	const [recordSeconds, setRecordSeconds] = useState(0);
+	const [sessionModeActive, setSessionModeActive] = useState(false);
+	const [silenceSkippedSecs, setSilenceSkippedSecs] = useState(0);
+	const [longDraftExpanded, setLongDraftExpanded] = useState(false);
+	const [textareaFocused, setTextareaFocused] = useState(false);
+	const [dictationLiveAnnouncement, setDictationLiveAnnouncement] = useState("");
+	const longTranscriptSummary = useMemo(
+		() => summarizeLongTranscript(displayText),
+		[displayText],
+	);
+	/* D10: Key the collapsible long-transcript card directly on draft length so
+	   it survives page reloads from persisted drafts without ephemeral flags. */
+	const showLongTranscriptCard = longTranscriptSummary.isLong;
+	/* D1: Never auto-collapse the editable textarea while the user has focus in it. */
+	const longDraftCollapsed = showLongTranscriptCard && !longDraftExpanded && !textareaFocused;
+	useLayoutEffect(() => {
+		if (showLongTranscriptCard && (textareaFocused || document.activeElement === textareaRef.current)) {
+			setLongDraftExpanded(true);
+		}
+	}, [showLongTranscriptCard, textareaFocused]);
 	const recorderRef = useRef<MediaRecorder | null>(null);
 	const streamRef = useRef<MediaStream | null>(null);
 	const chunksRef = useRef<Blob[]>([]);
 	const dictationTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 	const dictationCapRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const dictationRotateRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const sessionTakeRef = useRef<SessionTake | null>(null);
 	/* An epoch per attempt: the permission prompt is async, so a cancel or a
 	   send during it must refuse the stream when it arrives (and a stale result
 	   must never append to a draft it did not record into). */
@@ -1398,14 +1512,15 @@ export function Composer({
 	   pop the keyboard over whatever the user was doing while it transcribed. */
 	useEffect(() => {
 		const el = textareaRef.current;
-		if (!el) return;
+		if (!el || longDraftCollapsed) return;
 		el.style.height = "auto";
-		el.style.height = `${Math.min(el.scrollHeight, MAX_TEXTAREA_PX)}px`;
+		const maxPx = showLongTranscriptCard && longDraftExpanded ? MAX_LONG_TEXTAREA_PX : MAX_TEXTAREA_PX;
+		el.style.height = `${Math.min(el.scrollHeight, maxPx)}px`;
 		if (revealAppendRef.current) {
 			revealAppendRef.current = false;
 			el.scrollTop = el.scrollHeight;
 		}
-	}, [displayText]);
+	}, [displayText, longDraftCollapsed, longDraftExpanded, showLongTranscriptCard]);
 
 	/* A tray pick must leave the caret where `_skill_span_replacement`'s
 	   arithmetic put it — one cell past the separator — not wherever React's
@@ -1971,6 +2086,87 @@ export function Composer({
 			clearTimeout(dictationCapRef.current);
 			dictationCapRef.current = null;
 		}
+		if (dictationRotateRef.current) {
+			clearTimeout(dictationRotateRef.current);
+			dictationRotateRef.current = null;
+		}
+	};
+
+	const setStreamTracksEnabled = (enabled: boolean) => {
+		streamRef.current?.getTracks().forEach((track) => {
+			if ("enabled" in track) {
+				try {
+					track.enabled = enabled;
+				} catch {
+					/* Stubbed tracks in tests may be read-only. */
+				}
+			}
+		});
+	};
+
+	/** Append a dictated chunk or take into the active draft (never auto-sends). */
+	const appendDictatedText = (rawTranscript: string, path: string): string | null => {
+		const previous = displayRef.current;
+		const cleaned = rawTranscript.trim();
+		const joined = joinDraft(previous, rawTranscript);
+		if (cleaned === "" || joined === previous) return null;
+		provenanceRef.current = noteDictation(provenanceRef.current, {
+			start: joined.length - cleaned.length,
+			end: joined.length,
+			path,
+		});
+		revealAppendRef.current = true;
+		// Keep refs synchronous so consecutive background chunks never clobber each other.
+		displayRef.current = joined;
+		if (reply) {
+			reply.change(joined);
+		} else {
+			textRef.current = joined;
+			setText(joined);
+		}
+		setCaret(null);
+		return joined;
+	};
+
+	const recordSilenceSkipped = (res: {
+		silence_skipped_secs?: number;
+		silence_skipped_secs_total?: number;
+		total_silence_skipped_secs?: number;
+	}) => {
+		const total =
+			typeof res.silence_skipped_secs_total === "number" &&
+			Number.isFinite(res.silence_skipped_secs_total) &&
+			res.silence_skipped_secs_total >= 0
+				? res.silence_skipped_secs_total
+				: typeof res.total_silence_skipped_secs === "number" &&
+					  Number.isFinite(res.total_silence_skipped_secs) &&
+					  res.total_silence_skipped_secs >= 0
+					? res.total_silence_skipped_secs
+					: null;
+		if (total !== null) {
+			setSilenceSkippedSecs(total);
+		} else if (
+			typeof res.silence_skipped_secs === "number" &&
+			Number.isFinite(res.silence_skipped_secs) &&
+			res.silence_skipped_secs > 0
+		) {
+			setSilenceSkippedSecs((prev) => prev + res.silence_skipped_secs!);
+		}
+	};
+
+	const waitForPendingSegmentStops = (take: SessionTake): Promise<void> => {
+		if (take.pendingStops <= 0) return Promise.resolve();
+		return new Promise((resolve) => {
+			take.pendingStopWaiters.push(resolve);
+		});
+	};
+
+	const noteSegmentStopped = (take: SessionTake) => {
+		take.pendingStops = Math.max(0, take.pendingStops - 1);
+		if (take.pendingStops === 0 && take.pendingStopWaiters.length > 0) {
+			const waiters = take.pendingStopWaiters.splice(0);
+			waiters.forEach((resolve) => resolve());
+		}
 	};
 
 	/** The pending "Send recording" is over and NOTHING is sent: a failure, an
@@ -1993,6 +2189,22 @@ export function Composer({
 		   (the status row's cancel, a typed send, an unmount), or slot B would hold
 		   its busy face for good. */
 		endDictatedSend();
+		const activeSessionTake = sessionTakeRef.current;
+		sessionTakeRef.current = null;
+		if (activeSessionTake) {
+			activeSessionTake.cancelled = true;
+			activeSessionTake.controller.abort();
+			const knownId = activeSessionTake.sessionId;
+			if (knownId) {
+				void cancelTranscriptionSession(knownId).catch(() => {});
+			} else {
+				void activeSessionTake.createPromise
+					.then((createdId) => {
+						if (createdId) void cancelTranscriptionSession(createdId).catch(() => {});
+					})
+					.catch(() => {});
+			}
+		}
 		/* U5: a transcription in flight is cancelled for REAL — the abort reaches
 		   the request, not just the UI. A no-op when nothing is in flight. */
 		transcribeAbortRef.current?.abort();
@@ -2010,10 +2222,599 @@ export function Composer({
 		chunksRef.current = [];
 		/* A cancel is a discard: the retained take goes with it. */
 		lastTakeRef.current = null;
+		setSessionModeActive(false);
+		setSilenceSkippedSecs(0);
 		setDictationFailure(null);
 		setDictation("idle");
 		setRecordSeconds(0);
 		setDictationNotice(null);
+		setDictationLiveAnnouncement("");
+	};
+
+	/** Drain queued chunks sequentially (chunk_index 0, 1, 2, ...) with up to 2
+	    transient retries per chunk. Progressive transcript streaming appends
+	    each voiced chunk into the draft without EVER auto-sending. */
+	const drainSessionUploads = (take: SessionTake): Promise<void> => {
+		if (take.drainPromise) return take.drainPromise;
+		const run = async () => {
+			take.draining = true;
+			try {
+				const sessionId = take.sessionId ?? (await take.createPromise);
+				if (!sessionId || take.cancelled || take.fallbackToSingleShot || take.uploadHalted) return;
+				while (take.uploadQueue.length > 0) {
+					if (take.cancelled || take.fallbackToSingleShot || take.uploadHalted) return;
+					const item = take.uploadQueue.shift()!;
+					let response: Awaited<ReturnType<typeof appendTranscriptionSessionChunk>> | null = null;
+					let lastErr: unknown = null;
+					for (let attempt = 0; attempt <= SESSION_CHUNK_RETRY_DELAYS_MS.length; attempt++) {
+						if (take.cancelled || take.controller.signal.aborted) return;
+						try {
+							response = await appendTranscriptionSessionChunk(sessionId, item.blob, {
+								chunkIndex: item.index,
+								idempotencyKey: item.idempotencyKey,
+								chatSessionId: projection.session_id,
+								signal: take.controller.signal,
+							});
+							lastErr = null;
+							break;
+						} catch (err) {
+							if (take.cancelled || take.controller.signal.aborted) return;
+							lastErr = err;
+							const delayMs = SESSION_CHUNK_RETRY_DELAYS_MS[attempt];
+							if (delayMs === undefined || !isTransientChunkError(err)) break;
+							await abortableDelay(delayMs, take.controller.signal);
+						}
+					}
+					if (take.cancelled || take.controller.signal.aborted) return;
+					if (response !== null) {
+						take.appendedChunkIndices.add(item.index);
+						if (typeof response.chunk_index === "number") {
+							take.appendedChunkIndices.add(response.chunk_index);
+						}
+						recordSilenceSkipped(response);
+						const chunkText = (response.text ?? "").trim();
+						if (chunkText !== "" && !response.skipped_silence) {
+							const previousBeforeAppend = displayRef.current;
+							const joined = appendDictatedText(
+								chunkText,
+								response.path || "provider_stt_radient",
+							);
+							if (joined !== null) {
+								take.hadVoicedText = true;
+								take.emittedTakeText = joinDraft(take.emittedTakeText, chunkText);
+								// Keep Send recording's intact-draft baseline aligned with our own
+								// progressive appends only if the user hasn't edited the draft.
+								if (
+									sendRecordingRef.current !== null &&
+									take.sendRecordingExpectedDraft === previousBeforeAppend
+								) {
+									take.sendRecordingExpectedDraft = joined;
+								}
+							}
+						}
+						continue;
+					}
+
+					// Chunk upload failed after retries (or non-retryable refusal).
+					take.hadChunkFailure = true;
+					if (
+						lastErr instanceof HttpError &&
+						FATAL_SESSION_CHUNK_STATUSES.has(lastErr.status)
+					) {
+						// Fatal session refusal (quota, forbidden, closed, conflict, or expired 410):
+						// stop recording cleanly while keeping everything already transcribed.
+						clearDictationTimers();
+						const activeRec = recorderRef.current;
+						recorderRef.current = null;
+						if (activeRec && activeRec.state !== "inactive") {
+							try {
+								activeRec.stop();
+							} catch {
+								/* Already stopping. */
+							}
+						}
+						releaseDictationTracks();
+						take.cancelled = true;
+						take.uploadHalted = true;
+						take.uploadQueue.length = 0;
+						sessionTakeRef.current = null;
+						dictationActiveRef.current = false;
+						endDictatedSend();
+						setSessionModeActive(false);
+						setDictationNotice(null);
+						setDictationLiveAnnouncement("");
+						setDictationFailure(dictationFailureFor(lastErr, item.blob));
+						setDictation("idle");
+						setRecordSeconds(0);
+						return;
+					}
+					// MAJOR-3: Never advance chunk_index past an uncommitted chunk into a
+					// guaranteed 409 chunk_out_of_order crash. Halt further uploads on this
+					// remote session, keep all appended text intact, pause cleanly if still
+					// recording, and surface the live warning immediately.
+					take.uploadHalted = true;
+					take.uploadQueue.length = 0;
+					setDictationNotice({ text: messageRuntime.t("relay.composer.dictation.chunk_failed") });
+					setDictationLiveAnnouncement("Recording warning: a segment failed to transcribe");
+					if (!take.completing && dictationRef.current === "recording") {
+						clearDictationTimers();
+						const activeRec = recorderRef.current;
+						recorderRef.current = null;
+						if (activeRec && activeRec.state !== "inactive") {
+							take.pendingStops++;
+							try {
+								activeRec.stop();
+							} catch {
+								noteSegmentStopped(take);
+							}
+						}
+						setStreamTracksEnabled(false);
+						setDictation("paused");
+					}
+					return;
+				}
+			} finally {
+				take.draining = false;
+				take.drainPromise = null;
+			}
+		};
+		take.drainPromise = run();
+		return take.drainPromise;
+	};
+
+	/** Transcribe multiple intact container blobs sequentially during 501/404 fallback
+	    so separate MP4/WebM headers are never concatenated into a corrupt blob. */
+	const transcribeFallbackBlobs = async (blobs: Blob[], take: SessionTake) => {
+		setDictationFailure(null);
+		setDictation("transcribing");
+		setDictationLiveAnnouncement("Transcribing audio");
+		setRecordSeconds(0);
+		const controller = new AbortController();
+		transcribeAbortRef.current = controller;
+		let anyAppended = false;
+		let anyDegraded = false;
+		try {
+			for (const blob of blobs) {
+				if (controller.signal.aborted || take.cancelled || take.epoch !== dictationEpochRef.current) {
+					return;
+				}
+				let result: TranscribeAudioResult;
+				try {
+					result = await transcribeAudio(blob, {
+						signal: controller.signal,
+						sessionId: projection.session_id,
+					});
+				} catch (e) {
+					if (controller.signal.aborted || take.cancelled || take.epoch !== dictationEpochRef.current) {
+						return;
+					}
+					dictationActiveRef.current = false;
+					endDictatedSend();
+					const failure = dictationFailureFor(e, blob);
+					if (!anyAppended) {
+						lastTakeRef.current = blob;
+						setDictationNotice(null);
+						setDictationLiveAnnouncement("");
+						setDictationFailure(failure);
+					} else {
+						setDictationNotice({ text: failure.message });
+						setDictationLiveAnnouncement("Recording ended with transcription error");
+					}
+					setDictation("idle");
+					setRecordSeconds(0);
+					return;
+				}
+				if (controller.signal.aborted || take.cancelled || take.epoch !== dictationEpochRef.current) {
+					return;
+				}
+				if (
+					result.speaker_isolation?.degraded === true ||
+					result.speaker_isolation?.outcome === "degraded_passthrough"
+				) {
+					anyDegraded = true;
+				}
+				const previousBeforeAppend = displayRef.current;
+				const joined = appendDictatedText(result.text, result.path ?? "");
+				if (joined !== null) {
+					anyAppended = true;
+					if (
+						sendRecordingRef.current !== null &&
+						take.sendRecordingExpectedDraft === previousBeforeAppend
+					) {
+						take.sendRecordingExpectedDraft = joined;
+					}
+				}
+			}
+		} finally {
+			if (transcribeAbortRef.current === controller) transcribeAbortRef.current = null;
+		}
+		if (controller.signal.aborted || take.cancelled || take.epoch !== dictationEpochRef.current) {
+			return;
+		}
+		dictationActiveRef.current = false;
+		lastTakeRef.current = null;
+		const pressed = sendRecordingRef.current;
+		const currentDraft = displayRef.current;
+		const dictatedSend =
+			!anyDegraded &&
+			pressed !== null &&
+			anyAppended &&
+			currentDraft.trim() !== "" &&
+			take.sendRecordingExpectedDraft === currentDraft &&
+			pressed.draft.images === imagesRef.current;
+		if (dictatedSend && pressed) {
+			pressed.expected = currentDraft;
+			setSendRecording((phase) => sendRecordingNext(phase, { type: "transcript", usable: true }));
+		} else {
+			endDictatedSend();
+			if (anyAppended && anyDegraded) {
+				setDictationNotice({ text: DICTATION_DEGRADED, warning: true });
+				setDictationLiveAnnouncement("");
+			} else if (anyAppended) {
+				setDictationNotice({ text: DICTATION_ADDED });
+				setDictationLiveAnnouncement("Voice transcript added");
+			} else {
+				setDictationNotice({ text: DICTATION_EMPTY });
+				setDictationLiveAnnouncement("No speech detected");
+			}
+		}
+		setDictation("idle");
+		setRecordSeconds(0);
+	};
+
+	/** Finalize a chunked session take after all segments have stopped:
+	    handles 501/404 fallback seamlessly, drains pending chunks, calls
+	    `/complete` for the trailing VAD flush, and honours explicit Send recording. */
+	const finalizeSessionTake = async (take: SessionTake) => {
+		await waitForPendingSegmentStops(take);
+		if (take.cancelled || take.epoch !== dictationEpochRef.current) return;
+		releaseDictationTracks();
+
+		const sessionId = take.sessionId ?? (await take.createPromise);
+		if (take.cancelled || take.epoch !== dictationEpochRef.current) return;
+
+		if (take.fallbackToSingleShot) {
+			const blobs = [
+				...take.fallbackBlobs,
+				...take.uploadQueue.splice(0).map((item) => item.blob),
+			].filter((b) => b.size > 0);
+			take.fallbackBlobs = [];
+			sessionTakeRef.current = null;
+			setSessionModeActive(false);
+			if (blobs.length === 0) {
+				dictationActiveRef.current = false;
+				endDictatedSend();
+				setDictation("idle");
+				setRecordSeconds(0);
+				return;
+			}
+			if (blobs.length === 1) {
+				await transcribeTake(blobs[0]!);
+				return;
+			}
+			await transcribeFallbackBlobs(blobs, take);
+			return;
+		}
+
+		if (!sessionId) {
+			const blobs = [
+				...take.fallbackBlobs,
+				...take.uploadQueue.splice(0).map((item) => item.blob),
+			].filter((b) => b.size > 0);
+			take.fallbackBlobs = [];
+			// Never concatenate multiple container blobs; retain only when a single intact clip exists.
+			const singleBlob = blobs.length === 1 ? blobs[0]! : new Blob([], { type: take.mimeType });
+			sessionTakeRef.current = null;
+			dictationActiveRef.current = false;
+			endDictatedSend();
+			setSessionModeActive(false);
+			if (blobs.length === 1 && singleBlob.size > 0) lastTakeRef.current = singleBlob;
+			const failure = dictationFailureFor(take.createError, singleBlob);
+			setDictationNotice(null);
+			setDictationLiveAnnouncement("");
+			setDictationFailure({
+				message: failure.message,
+				retry: blobs.length === 1 ? failure.retry : false,
+			});
+			setDictation("idle");
+			setRecordSeconds(0);
+			return;
+		}
+
+		await drainSessionUploads(take);
+		if (take.cancelled || take.epoch !== dictationEpochRef.current) return;
+
+		let completeResult: Awaited<ReturnType<typeof completeTranscriptionSession>> | null = null;
+		try {
+			completeResult = await completeTranscriptionSession(sessionId, {
+				chatSessionId: projection.session_id,
+				signal: take.controller.signal,
+			});
+		} catch (err) {
+			if (take.cancelled || take.controller.signal.aborted || take.epoch !== dictationEpochRef.current) {
+				return;
+			}
+			sessionTakeRef.current = null;
+			dictationActiveRef.current = false;
+			endDictatedSend();
+			setSessionModeActive(false);
+			const failure = dictationFailureFor(err, new Blob([], { type: take.mimeType }));
+			if (!take.hadVoicedText) {
+				setDictationNotice(null);
+				setDictationLiveAnnouncement("");
+				setDictationFailure({ message: failure.message, retry: false });
+			} else {
+				// D2: Never tell the user to "Keep dictating" after recording has already stopped.
+				setDictationNotice({ text: failure.message });
+				setDictationLiveAnnouncement("Recording ended with transcription error");
+			}
+			setDictation("idle");
+			setRecordSeconds(0);
+			return;
+		}
+		if (take.cancelled || take.epoch !== dictationEpochRef.current) return;
+
+		if (completeResult) {
+			recordSilenceSkipped(completeResult);
+			const flushText = extractCompleteSessionFlushText(
+				completeResult,
+				take.appendedChunkIndices,
+				take.emittedTakeText,
+			);
+			if (flushText !== "") {
+				const previousBeforeAppend = displayRef.current;
+				const joined = appendDictatedText(
+					flushText,
+					completeResult.path || "provider_stt_radient",
+				);
+				if (joined !== null) {
+					take.hadVoicedText = true;
+					take.emittedTakeText = joinDraft(take.emittedTakeText, flushText);
+					if (
+						sendRecordingRef.current !== null &&
+						take.sendRecordingExpectedDraft === previousBeforeAppend
+					) {
+						take.sendRecordingExpectedDraft = joined;
+					}
+				}
+			}
+		}
+
+		sessionTakeRef.current = null;
+		dictationActiveRef.current = false;
+		setSessionModeActive(false);
+
+		const pressed = sendRecordingRef.current;
+		const currentDraft = displayRef.current;
+		const dictatedSend =
+			pressed !== null &&
+			take.hadVoicedText &&
+			currentDraft.trim() !== "" &&
+			take.sendRecordingExpectedDraft === currentDraft &&
+			pressed.draft.images === imagesRef.current;
+
+		if (dictatedSend && pressed) {
+			pressed.expected = currentDraft;
+			setSendRecording((phase) => sendRecordingNext(phase, { type: "transcript", usable: true }));
+		} else {
+			endDictatedSend();
+			if (take.hadVoicedText) {
+				if (!take.hadChunkFailure) {
+					setDictationNotice({ text: DICTATION_ADDED });
+					setDictationLiveAnnouncement("Voice transcript added");
+				} else {
+					// D2: Post-stop idle notice must not tell the user to keep dictating.
+					setDictationNotice({ text: DICTATION_ADDED });
+					setDictationLiveAnnouncement("Voice transcript added");
+				}
+			} else if (!take.hadChunkFailure) {
+				setDictationNotice({ text: DICTATION_EMPTY });
+				setDictationLiveAnnouncement("No speech detected");
+			} else {
+				setDictationNotice({ text: DICTATION_FAILED });
+				setDictationLiveAnnouncement("Recording ended with transcription error");
+			}
+		}
+		setDictation("idle");
+		setRecordSeconds(0);
+	};
+
+	/** Construct one segment MediaRecorder on the live MediaStream with its OWN
+	    chunk array so rotating produces complete MP4/WebM containers with zero
+	    cross-segment byte collision. */
+	const spawnSessionSegmentRecorder = (stream: MediaStream, take: SessionTake): MediaRecorder => {
+		const segChunks: Blob[] = [];
+		const recorder = take.mimeType
+			? new MediaRecorder(stream, { mimeType: take.mimeType })
+			: new MediaRecorder(stream);
+		recorder.ondataavailable = (event) => {
+			if (take.cancelled || take.epoch !== dictationEpochRef.current) return;
+			if (event.data && event.data.size > 0) segChunks.push(event.data);
+		};
+		recorder.onstop = () => {
+			if (recorderRef.current === recorder) recorderRef.current = null;
+			if (take.cancelled || take.epoch !== dictationEpochRef.current) {
+				noteSegmentStopped(take);
+				return;
+			}
+			const blob = new Blob(segChunks, { type: recorder.mimeType || take.mimeType });
+			if (blob.size > 0) {
+				if (take.fallbackToSingleShot) {
+					take.fallbackBlobs.push(blob);
+				} else if (!take.uploadHalted) {
+					const idx = take.nextChunkIndex++;
+					take.uploadQueue.push({
+						index: idx,
+						blob,
+						idempotencyKey: `${take.takeId}-${idx}`,
+					});
+					void drainSessionUploads(take);
+				}
+			}
+			noteSegmentStopped(take);
+		};
+		return recorder;
+	};
+
+	const rotateSessionSegmentNow = (take: SessionTake) => {
+		if (
+			take.cancelled ||
+			take.completing ||
+			take.fallbackToSingleShot ||
+			take.epoch !== dictationEpochRef.current ||
+			dictationRef.current !== "recording"
+		) {
+			return;
+		}
+		if (take.sessionId === null) {
+			// Avoid splitting segment 0 before createTranscriptionSession settles so a
+			// slow 501/404 fallback always yields a single intact container blob.
+			void take.createPromise.then((id) => {
+				if (id && !take.cancelled && !take.completing && dictationRef.current === "recording") {
+					rotateSessionSegmentNow(take);
+				}
+			});
+			return;
+		}
+		const oldRecorder = recorderRef.current;
+		const stream = streamRef.current;
+		if (!oldRecorder || oldRecorder.state === "inactive" || !stream) return;
+		// Stop current segment to finalize its container headers, then immediately
+		// start a fresh MediaRecorder on the SAME live MediaStream (tracks stay open).
+		recorderRef.current = null;
+		take.pendingStops++;
+		try {
+			oldRecorder.stop();
+		} catch {
+			noteSegmentStopped(take);
+		}
+		if (
+			take.cancelled ||
+			take.completing ||
+			take.fallbackToSingleShot ||
+			take.epoch !== dictationEpochRef.current ||
+			dictationRef.current !== "recording"
+		) {
+			return;
+		}
+		try {
+			const nextRecorder = spawnSessionSegmentRecorder(stream, take);
+			nextRecorder.start();
+			recorderRef.current = nextRecorder;
+			armSessionRotation(take);
+		} catch {
+			// If rotation cannot spawn a fresh recorder, finish cleanly with what we have.
+			stopDictation();
+		}
+	};
+
+	const armSessionRotation = (take: SessionTake) => {
+		if (dictationRotateRef.current) {
+			clearTimeout(dictationRotateRef.current);
+			dictationRotateRef.current = null;
+		}
+		dictationRotateRef.current = setTimeout(() => {
+			dictationRotateRef.current = null;
+			rotateSessionSegmentNow(take);
+		}, take.chunkRotationMs);
+	};
+
+	/** Open a remote Radient transcription session for ``take`` (initial start or
+	    fresh recovery session after a chunk-failure halt). */
+	const beginRemoteTranscriptionSession = (take: SessionTake, idempotencyKey: string) => {
+		take.createPromise = createTranscriptionSession({
+			idempotencyKey,
+			sessionId: projection.session_id,
+			signal: take.controller.signal,
+		})
+			.then((res) => {
+				if (take.cancelled || take.epoch !== dictationEpochRef.current) {
+					if (res.session_id) {
+						void cancelTranscriptionSession(res.session_id).catch(() => {});
+					}
+					return null;
+				}
+				take.sessionId = res.session_id;
+				// Session is live: release pre-session fallback buffer to keep RAM flat over hours.
+				take.fallbackBlobs = [];
+				return res.session_id;
+			})
+			.catch((err) => {
+				if (take.cancelled || take.controller.signal.aborted || take.epoch !== dictationEpochRef.current) {
+					return null;
+				}
+				if (shouldFallbackFromSessionError(err)) {
+					// Dark-flag (501) or older relay (404): seamlessly degrade to single-shot
+					// on the ALREADY-OPEN recording stream with zero lost audio.
+					take.fallbackToSingleShot = true;
+					if (take.uploadQueue.length > 0) {
+						take.fallbackBlobs.push(...take.uploadQueue.splice(0).map((item) => item.blob));
+					}
+					setSessionModeActive(false);
+					if (dictationRotateRef.current) {
+						clearTimeout(dictationRotateRef.current);
+						dictationRotateRef.current = null;
+					}
+					if (dictationCapRef.current) {
+						clearTimeout(dictationCapRef.current);
+						dictationCapRef.current = null;
+					}
+					if (!take.completing) {
+						if (dictationRef.current === "paused") {
+							// User paused before 501 landed: transcribe what was already captured.
+							stopDictation();
+						} else {
+							const remainingMs = Math.max(
+								0,
+								MAX_RECORDING_MS - (Date.now() - take.startedAtMs),
+							);
+							dictationCapRef.current = setTimeout(() => {
+								if (sessionTakeRef.current === take) stopDictation();
+							}, remainingMs);
+						}
+					}
+					return null;
+				}
+				take.createError = err;
+				if (!take.completing) {
+					clearDictationTimers();
+					const activeRec = recorderRef.current;
+					recorderRef.current = null;
+					if (activeRec && activeRec.state !== "inactive") {
+						take.pendingStops++;
+						try {
+							activeRec.stop();
+						} catch {
+							noteSegmentStopped(take);
+						}
+					}
+					void waitForPendingSegmentStops(take).then(() => {
+						if (take.cancelled || take.epoch !== dictationEpochRef.current) return;
+						releaseDictationTracks();
+						const blobs = [
+							...take.fallbackBlobs,
+							...take.uploadQueue.map((q) => q.blob),
+						].filter((b) => b.size > 0);
+						const singleBlob =
+							blobs.length === 1 ? blobs[0]! : new Blob([], { type: take.mimeType });
+						sessionTakeRef.current = null;
+						dictationActiveRef.current = false;
+						endDictatedSend();
+						setSessionModeActive(false);
+						if (blobs.length === 1 && singleBlob.size > 0) lastTakeRef.current = singleBlob;
+						const failure = dictationFailureFor(err, singleBlob);
+						setDictationNotice(null);
+						setDictationLiveAnnouncement("");
+						setDictationFailure({
+							message: failure.message,
+							retry: blobs.length === 1 ? failure.retry : false,
+						});
+						setDictation("idle");
+						setRecordSeconds(0);
+					});
+				}
+				return null;
+			});
 	};
 
 	const startDictation = async () => {
@@ -2024,9 +2825,11 @@ export function Composer({
 		   Retry can never resend speech the user has already moved past. */
 		lastTakeRef.current = null;
 		setDictationFailure(null);
+		setSilenceSkippedSecs(0);
 		setError("");
 		setNotice("");
 		setDictationNotice(null);
+		setDictationLiveAnnouncement("");
 		const epoch = ++dictationEpochRef.current;
 		dictationActiveRef.current = true;
 		let stream: MediaStream;
@@ -2049,9 +2852,75 @@ export function Composer({
 			stream.getTracks().forEach((track) => track.stop());
 			return;
 		}
+
+		const mimeType = pickRecorderMime((mime) => MediaRecorder.isTypeSupported(mime));
+		const sttSessionsCap = capabilities?.stt_sessions;
+		const useChunkedSession = sttSessionsCap?.available === true;
+
+		if (useChunkedSession) {
+			const takeId = randomTakeId();
+			const controller = new AbortController();
+			transcribeAbortRef.current = controller;
+			const take: SessionTake = {
+				epoch,
+				takeId,
+				mimeType,
+				chunkRotationMs: resolveChunkRotationMs(sttSessionsCap?.chunk_rotation_s),
+				startedAtMs: Date.now(),
+				sessionId: null,
+				createPromise: Promise.resolve(null),
+				createError: null,
+				fallbackToSingleShot: false,
+				nextChunkIndex: 0,
+				appendedChunkIndices: new Set<number>(),
+				emittedTakeText: "",
+				uploadQueue: [],
+				fallbackBlobs: [],
+				pendingStops: 0,
+				pendingStopWaiters: [],
+				draining: false,
+				drainPromise: null,
+				uploadHalted: false,
+				completing: false,
+				cancelled: false,
+				hadVoicedText: false,
+				hadChunkFailure: false,
+				controller,
+				sendRecordingExpectedDraft: null,
+			};
+
+			let recorder: MediaRecorder;
+			try {
+				recorder = spawnSessionSegmentRecorder(stream, take);
+				recorder.start();
+				streamRef.current = stream;
+				recorderRef.current = recorder;
+				sessionTakeRef.current = take;
+			} catch {
+				stream.getTracks().forEach((track) => track.stop());
+				dictationActiveRef.current = false;
+				transcribeAbortRef.current = null;
+				setError("Couldn't start recording. Check your microphone and try again.");
+				return;
+			}
+
+			setSessionModeActive(true);
+			setRecordSeconds(0);
+			setDictation("recording");
+			setDictationLiveAnnouncement("Recording started");
+			dictationTimerRef.current = setInterval(() => setRecordSeconds((s) => s + 1), 1000);
+			armSessionRotation(take);
+			dictationCapRef.current = setTimeout(() => {
+				if (sessionTakeRef.current === take) stopDictation();
+			}, MAX_SESSION_RECORDING_MS);
+
+			beginRemoteTranscriptionSession(take, takeId);
+			return;
+		}
+
+		// Legacy single-shot path (relays without `capabilities.stt_sessions.available === true`).
 		let recorder: MediaRecorder;
 		try {
-			const mimeType = pickRecorderMime((mime) => MediaRecorder.isTypeSupported(mime));
 			recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
 			chunksRef.current = [];
 			/* A cancelled recorder can still deliver its final data and stop events
@@ -2076,6 +2945,7 @@ export function Composer({
 		}
 		setRecordSeconds(0);
 		setDictation("recording");
+		setDictationLiveAnnouncement("Recording started");
 		dictationTimerRef.current = setInterval(() => setRecordSeconds((s) => s + 1), 1000);
 		/* The 120 s cap stops the recorder and TRANSCRIBES what it has — the cap
 		   is a bound on the recording, not a discard. */
@@ -2084,11 +2954,98 @@ export function Composer({
 		}, MAX_RECORDING_MS);
 	};
 
+	const pauseDictation = () => {
+		const take = sessionTakeRef.current;
+		if (!take || take.fallbackToSingleShot || take.completing || dictationRef.current !== "recording") {
+			return;
+		}
+		clearDictationTimers();
+		const recorder = recorderRef.current;
+		recorderRef.current = null;
+		if (recorder && recorder.state !== "inactive") {
+			take.pendingStops++;
+			try {
+				recorder.stop();
+			} catch {
+				noteSegmentStopped(take);
+			}
+		}
+		setStreamTracksEnabled(false);
+		setDictation("paused");
+		setDictationLiveAnnouncement("Recording paused");
+		/* D4: Move focus to the persistent status row when Pause unmounts, never textarea. */
+		dictationRowRef.current?.focus();
+	};
+
+	const resumeDictation = () => {
+		const take = sessionTakeRef.current;
+		const stream = streamRef.current;
+		if (!take || take.fallbackToSingleShot || take.completing || dictationRef.current !== "paused" || !stream) {
+			return;
+		}
+		if (take.uploadHalted) {
+			// Recover cleanly onto a fresh remote session starting at chunk_index 0 so
+			// resuming after an uncommitted chunk never triggers 409 chunk_out_of_order.
+			const oldId = take.sessionId;
+			if (oldId) void cancelTranscriptionSession(oldId).catch(() => {});
+			take.takeId = randomTakeId();
+			take.sessionId = null;
+			take.nextChunkIndex = 0;
+			take.appendedChunkIndices.clear();
+			take.emittedTakeText = "";
+			take.uploadQueue.length = 0;
+			take.uploadHalted = false;
+			setDictationNotice(null);
+			beginRemoteTranscriptionSession(take, take.takeId);
+		}
+		setStreamTracksEnabled(true);
+		try {
+			const nextRecorder = spawnSessionSegmentRecorder(stream, take);
+			nextRecorder.start();
+			recorderRef.current = nextRecorder;
+		} catch {
+			setError("Couldn't start recording. Check your microphone and try again.");
+			return;
+		}
+		setDictation("recording");
+		setDictationLiveAnnouncement("Recording resumed");
+		dictationRowRef.current?.focus();
+		dictationTimerRef.current = setInterval(() => setRecordSeconds((s) => s + 1), 1000);
+		armSessionRotation(take);
+		const remainingCap = Math.max(1000, MAX_SESSION_RECORDING_MS - (Date.now() - take.startedAtMs));
+		dictationCapRef.current = setTimeout(() => {
+			if (sessionTakeRef.current === take) stopDictation();
+		}, remainingCap);
+	};
+
 	const stopDictation = () => {
+		const take = sessionTakeRef.current;
+		if (take) {
+			if (take.completing || take.cancelled) return;
+			take.completing = true;
+			clearDictationTimers();
+			setDictation("transcribing");
+			setDictationLiveAnnouncement("Transcribing audio");
+			dictationRowRef.current?.focus();
+			const recorder = recorderRef.current;
+			recorderRef.current = null;
+			if (recorder && recorder.state !== "inactive") {
+				take.pendingStops++;
+				try {
+					recorder.stop();
+				} catch {
+					noteSegmentStopped(take);
+				}
+			}
+			void finalizeSessionTake(take);
+			return;
+		}
 		const recorder = recorderRef.current;
 		if (!recorder || recorder.state === "inactive") return;
 		clearDictationTimers();
 		setDictation("transcribing");
+		setDictationLiveAnnouncement("Transcribing audio");
+		dictationRowRef.current?.focus();
 		try {
 			recorder.stop();
 		} catch {
@@ -2145,6 +3102,7 @@ export function Composer({
 	const transcribeTake = async (blob: Blob) => {
 		setDictationFailure(null);
 		setDictation("transcribing");
+		setDictationLiveAnnouncement("Transcribing audio");
 		setRecordSeconds(0);
 		/* U5: the request is abortable, so the status row's own cancel reaches
 		   the network rather than only hiding the wait. */
@@ -2166,6 +3124,7 @@ export function Composer({
 			   a cancel, a route change or unmount — never left to linger. */
 			lastTakeRef.current = blob;
 			setDictationNotice(null);
+			setDictationLiveAnnouncement("");
 			setDictationFailure(dictationFailureFor(e, blob));
 			setDictation("idle");
 			setRecordSeconds(0);
@@ -2209,23 +3168,30 @@ export function Composer({
 			/* U1: the [text] layout effect reveals the appended span after React
 			   commits it — scroll, never focus. */
 			revealAppendRef.current = true;
+			displayRef.current = joined;
 			if (reply) reply.change(joined);
-			else setText(joined);
+			else {
+				textRef.current = joined;
+				setText(joined);
+			}
 			setCaret(null);
 			if (dictatedSend && pressed) {
 				pressed.expected = joined;
 				setSendRecording((phase) => sendRecordingNext(phase, { type: "transcript", usable: true }));
 			} else if (isDegraded) {
 				setDictationNotice({ text: DICTATION_DEGRADED, warning: true });
+				setDictationLiveAnnouncement("");
 			} else {
 				/* U3: a polite completion line, the announcement a screen reader was
 				   missing; see the DICTATION_ADDED comment for the focus tradeoff. */
 				setDictationNotice({ text: DICTATION_ADDED });
+				setDictationLiveAnnouncement("Voice transcript added");
 			}
 		} else if (cleaned === "") {
 			/* D2: silence (or a cut-off) is answered instead of the silent
 			   return to idle the design review caught. */
 			setDictationNotice({ text: DICTATION_EMPTY });
+			setDictationLiveAnnouncement("No speech detected");
 		}
 		/* Empty, degraded, or the box changed under the wait: the words (if any)
 		   stay in the box for the user to read, and nothing is sent. */
@@ -2268,8 +3234,25 @@ export function Composer({
 	    press. Only the PRESS lives here; the send is the effect below, run against
 	    the render in which the transcript is in the box. */
 	const sendRecordingPress = () => {
-		if (dictationRef.current !== "recording" || sendRecordingRef.current !== null) return;
+		if (
+			(dictationRef.current !== "recording" && dictationRef.current !== "paused") ||
+			sendRecordingRef.current !== null
+		) {
+			return;
+		}
 		if (sending || retryPending || disabled) return;
+		const take = sessionTakeRef.current;
+		if (take) {
+			if (take.completing || take.cancelled) return;
+			sendRecordingRef.current = {
+				draft: { text: textRef.current, images: imagesRef.current },
+				expected: null,
+			};
+			take.sendRecordingExpectedDraft = displayRef.current;
+			setSendRecording((phase) => sendRecordingNext(phase, { type: "press" }));
+			stopDictation();
+			return;
+		}
 		/* A recorder that is already stopping (the 120 s cap fired between the render
 		   and this tap) has its own transcribe-and-insert in flight, and no `onstop`
 		   is left to answer this press: entering the phase would hold slot B for
@@ -2284,6 +3267,7 @@ export function Composer({
 	/** Clear the draft AND its provenance window: a fresh message starts clean. */
 	const clearDraft = () => {
 		draftProvenance.current = emptyProvenance();
+		setLongDraftExpanded(false);
 		setText("");
 		setCaret(null);
 	};
@@ -2293,12 +3277,16 @@ export function Composer({
 	const applyUserEdit = (value: string) => {
 		const edit = computeEdit(displayRef.current, value);
 		if (edit) provenanceRef.current = applyEdit(provenanceRef.current, edit);
-		if (value.trim() === "") provenanceRef.current = emptyProvenance();
+		if (value.trim() === "") {
+			provenanceRef.current = emptyProvenance();
+			setLongDraftExpanded(false);
+		}
 	};
 
 	/* A route change can reuse this composer. Cancel the old conversation's
 	   permission prompt, live recorder, upload or retained take just as on unmount. */
 	useEffect(() => {
+		setLongDraftExpanded(false);
 		return () => cancelDictation();
 		// eslint-disable-next-line react-hooks/exhaustive-deps -- refs + stable setters only
 	}, [pid]);
@@ -2310,7 +3298,10 @@ export function Composer({
 		if (dictationActiveRef.current || lastTakeRef.current) cancelDictation();
 		if (destination?.mode === "text") textareaRef.current?.focus({ preventScroll: true });
 	}, [destination]);
-	useLayoutEffect(() => { replyProvenance.current = emptyProvenance(); }, [destination?.key]);
+	useLayoutEffect(() => {
+		replyProvenance.current = emptyProvenance();
+		setLongDraftExpanded(false);
+	}, [destination?.key]);
 	useEffect(() => {
 		replies?.setBusy(sending || retryPending || !!wakingCommand.current || dictation !== "idle" ||
 			sendRecording !== "idle" || !!dictationFailure);
@@ -2329,9 +3320,11 @@ export function Composer({
 		   because speech the user just gave otherwise vanishes with nothing said,
 		   and send/steer is not a deliberate cancel. */
 		setDictationNotice(null);
+		setDictationLiveAnnouncement("");
 		if (dictationActiveRef.current) {
 			cancelDictation();
 			setDictationNotice({ text: DICTATION_DISCARDED });
+			setDictationLiveAnnouncement("Voice input discarded");
 		}
 		const trimmed = raw.trim();
 		if ((!trimmed && (inline || images.length === 0) && !retryPending) || sending || disabled) return;
@@ -2837,12 +3830,12 @@ export function Composer({
 	<button
 		type="button"
 		onClick={() => {
-			if (dictationRef.current === "recording") stopDictation();
+			if (dictationRef.current === "recording" || dictationRef.current === "paused") stopDictation();
 			else if (dictationRef.current === "idle") void startDictation();
 		}}
 		disabled={dictation === "transcribing" || reviewing || (!!reply && sending)}
 		aria-label={
-			dictation === "recording"
+			dictation === "recording" || dictation === "paused"
 				? "stop and transcribe"
 				: dictation === "transcribing"
 					? "transcribing"
@@ -2852,7 +3845,9 @@ export function Composer({
 			"flex size-11 shrink-0 items-center justify-center rounded-full active:bg-elevated disabled:opacity-50",
 			dictation === "recording"
 				? "bg-danger-wash text-danger"
-				: "text-ink-muted",
+				: dictation === "paused"
+					? "border border-control bg-sunken text-ink-muted"
+					: "text-ink-muted",
 		)}
 	>
 		{dictation === "transcribing" ? (
@@ -3031,9 +4026,22 @@ export function Composer({
 						   200% text: unwrapped, the message was squeezed to one letter per
 						   line at 320 px (Q1/Q2/D5). Wrapped, the actions move to a second
 						   line, right-aligned, only when they do not fit on the first. */
-						dictationFailure !== null && "flex-wrap",
+						(dictationFailure !== null || sessionModeActive || dictation === "paused") && "flex-wrap",
 					)}
 				>
+					{dictationFailure === null && dictationLiveAnnouncement ? (
+						/* D4: Dedicated sr-only polite live region announcing ONLY discrete
+						   dictation transitions (never the 1 Hz elapsed timer tick). */
+						<p
+							role="status"
+							aria-live="polite"
+							aria-atomic="true"
+							data-dictation-live
+							className="sr-only"
+						>
+							{dictationLiveAnnouncement}
+						</p>
+					) : null}
 					{dictationFailure !== null ? (
 						<>
 							{/* The failed take is recoverable IN PLACE: the row keeps the same
@@ -3053,11 +4061,10 @@ export function Composer({
 							>
 								{dictationFailure.message}
 							</p>
-							{/* One group for both actions (D1): `gap-4` keeps Retry and Discard
-							    apart, `ml-auto` right-aligns the group on its own line, and
-							    `self-end` bottoms it against a multi-line message instead of
-							    vertically centring Discard against the text. */}
-							<div className="ml-auto flex items-end gap-4 self-end">
+							{/* One group for both actions (D1/D3/D6): `gap-4` keeps Retry and Discard
+							    apart, `ms-auto` end-aligns the group in LTR and RTL, and
+							    `self-end` bottoms it against a multi-line message. */}
+							<div className="ms-auto flex flex-wrap items-end justify-end gap-4 self-end">
 								{dictationFailure.retry ? (
 									/* A quiet bordered pill (D1): the retry is the row's only
 									   positive action, so it reads as a control without the accent
@@ -3067,7 +4074,7 @@ export function Composer({
 										onClick={retryDictation}
 										aria-label="retry transcription"
 										className={cn(
-											"flex min-h-11 shrink-0 items-center rounded-full border border-control px-3 text-body-sm text-ink active:bg-elevated",
+											"flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-full border border-control px-3 text-body-sm text-ink active:bg-elevated",
 											DICTATION_ACTION_FOCUS,
 										)}
 									>
@@ -3079,7 +4086,7 @@ export function Composer({
 									onClick={discardDictationTake}
 									aria-label="discard recording"
 									className={cn(
-										"flex min-h-11 shrink-0 items-center rounded-sm px-2 text-body-sm text-ink-muted active:text-ink",
+										"flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-sm px-2 text-body-sm text-ink-muted active:text-ink",
 										DICTATION_ACTION_FOCUS,
 									)}
 								>
@@ -3090,25 +4097,148 @@ export function Composer({
 					) : dictation === "recording" ? (
 						<>
 							<p
-								role="status"
-								aria-live="polite"
-								className="flex items-center gap-1.5 text-body-sm text-ink-muted"
+								role="timer"
+								aria-live="off"
+								className="flex items-center gap-1.5 text-body-sm tabular-nums text-ink-muted"
 							>
 								<span aria-hidden className="lo-dictation-dot size-2 rounded-full bg-danger" />
 								Recording {formatDuration(recordSeconds)}
 							</p>
-							<button
-								type="button"
-								onClick={cancelDictation}
-								aria-label="cancel recording"
-								className="flex min-h-11 items-center rounded-sm px-2 text-body-sm text-ink-muted active:text-ink"
-							>
-								cancel
-							</button>
+							{sessionModeActive && silenceSkippedSecs >= 5 ? (
+								<span
+									data-silence-saved
+									className="rounded-full bg-sunken px-2 py-0.5 text-meta tabular-nums text-ink-muted"
+								>
+									{messageRuntime.t("relay.composer.dictation.silence_saved", {
+										seconds: Math.round(silenceSkippedSecs),
+									})}
+								</span>
+							) : null}
+							{sessionModeActive ? (
+								<div className="ms-auto flex flex-wrap items-center justify-end gap-3">
+									<div className="flex flex-wrap items-center gap-1.5">
+										<button
+											type="button"
+											onClick={pauseDictation}
+											aria-label={messageRuntime.t("relay.composer.dictation.pause_aria")}
+											className={cn(
+												"flex min-h-11 min-w-11 items-center justify-center rounded-sm px-2 text-body-sm text-ink active:bg-elevated",
+												DICTATION_ACTION_FOCUS,
+											)}
+										>
+											{messageRuntime.t("relay.composer.dictation.pause")}
+										</button>
+										<button
+											type="button"
+											onClick={stopDictation}
+											aria-label={messageRuntime.t("relay.composer.dictation.finish_aria")}
+											className={cn(
+												"flex min-h-11 min-w-11 items-center justify-center rounded-sm px-2 text-body-sm text-ink active:bg-elevated",
+												DICTATION_ACTION_FOCUS,
+											)}
+										>
+											{messageRuntime.t("relay.composer.dictation.finish")}
+										</button>
+									</div>
+									<button
+										type="button"
+										onClick={cancelDictation}
+										aria-label={messageRuntime.t("relay.composer.dictation.discard_aria")}
+										className={cn(
+											"flex min-h-11 min-w-11 items-center justify-center rounded-sm px-2 text-body-sm text-ink-muted active:text-ink",
+											DICTATION_ACTION_FOCUS,
+										)}
+									>
+										{messageRuntime.t("relay.composer.dictation.discard")}
+									</button>
+								</div>
+							) : (
+								<button
+									type="button"
+									onClick={cancelDictation}
+									aria-label="cancel recording"
+									className={cn(
+										"ms-auto flex min-h-11 min-w-11 items-center justify-center rounded-sm px-2 text-body-sm text-ink-muted active:text-ink",
+										DICTATION_ACTION_FOCUS,
+									)}
+								>
+									cancel
+								</button>
+							)}
+							{dictationNotice ? (
+								<p data-dictation-warning className="basis-full text-meta text-warning">
+									{dictationNotice.text}
+								</p>
+							) : null}
+						</>
+					) : dictation === "paused" ? (
+						<>
+							<p className="flex items-center gap-1.5 text-body-sm text-ink-muted">
+								<span
+									data-dictation-paused-badge
+									className="rounded-full bg-sunken px-2 py-0.5 text-meta tabular-nums text-ink"
+								>
+									{messageRuntime.t("relay.composer.dictation.paused", {
+										duration: formatDuration(recordSeconds),
+									})}
+								</span>
+							</p>
+							{silenceSkippedSecs >= 5 ? (
+								<span
+									data-silence-saved
+									className="rounded-full bg-sunken px-2 py-0.5 text-meta tabular-nums text-ink-muted"
+								>
+									{messageRuntime.t("relay.composer.dictation.silence_saved", {
+										seconds: Math.round(silenceSkippedSecs),
+									})}
+								</span>
+							) : null}
+							<div className="ms-auto flex flex-wrap items-center justify-end gap-3">
+								<div className="flex flex-wrap items-center gap-1.5">
+									<button
+										type="button"
+										onClick={resumeDictation}
+										aria-label={messageRuntime.t("relay.composer.dictation.resume_aria")}
+										className={cn(
+											"flex min-h-11 min-w-11 items-center justify-center rounded-full border border-control px-3 text-body-sm text-ink active:bg-elevated",
+											DICTATION_ACTION_FOCUS,
+										)}
+									>
+										{messageRuntime.t("relay.composer.dictation.resume")}
+									</button>
+									<button
+										type="button"
+										onClick={stopDictation}
+										aria-label={messageRuntime.t("relay.composer.dictation.finish_aria")}
+										className={cn(
+											"flex min-h-11 min-w-11 items-center justify-center rounded-sm px-2 text-body-sm text-ink active:bg-elevated",
+											DICTATION_ACTION_FOCUS,
+										)}
+									>
+										{messageRuntime.t("relay.composer.dictation.finish")}
+									</button>
+								</div>
+								<button
+									type="button"
+									onClick={cancelDictation}
+									aria-label={messageRuntime.t("relay.composer.dictation.discard_aria")}
+									className={cn(
+										"flex min-h-11 min-w-11 items-center justify-center rounded-sm px-2 text-body-sm text-ink-muted active:text-ink",
+										DICTATION_ACTION_FOCUS,
+									)}
+								>
+									{messageRuntime.t("relay.composer.dictation.discard")}
+								</button>
+							</div>
+							{dictationNotice ? (
+								<p data-dictation-warning className="basis-full text-meta text-warning">
+									{dictationNotice.text}
+								</p>
+							) : null}
 						</>
 					) : dictation === "transcribing" ? (
 						<>
-							<p role="status" aria-live="polite" className="text-body-sm text-ink-muted">
+							<p className="text-body-sm text-ink-muted">
 								Transcribing…
 							</p>
 							{/* U5: the wait has an exit. It discards what was recorded (the same
@@ -3118,7 +4248,10 @@ export function Composer({
 								type="button"
 								onClick={cancelDictation}
 								aria-label="cancel transcription"
-								className="flex min-h-11 items-center rounded-sm px-2 text-body-sm text-ink-muted active:text-ink"
+								className={cn(
+									"ms-auto flex min-h-11 min-w-11 items-center justify-center rounded-sm px-2 text-body-sm text-ink-muted active:text-ink",
+									DICTATION_ACTION_FOCUS,
+								)}
 							>
 								cancel
 							</button>
@@ -3132,10 +4265,49 @@ export function Composer({
 							{dictationNotice.text}
 						</p>
 					) : (
-						<p role="status" aria-live="polite" className="text-body-sm text-ink-muted">
+						<p className="text-body-sm text-ink-muted">
 							{dictationNotice?.text}
 						</p>
 					)}
+				</div>
+			) : null}
+
+			{showLongTranscriptCard ? (
+				<div
+					data-long-transcript-card
+					className="mb-1.5 rounded-sm border border-hairline bg-surface px-3 py-1.5 text-body-sm"
+				>
+					<div className={cn("flex items-center gap-2", longDraftCollapsed && "mb-1.5")}>
+						<span className="min-w-0 flex-1 font-medium text-ink">
+							{messageRuntime.t("relay.composer.dictation.long_transcript_words", {
+								count: longTranscriptSummary.wordCount,
+							})}
+						</span>
+						<button
+							type="button"
+							aria-expanded={!longDraftCollapsed}
+							onClick={() => setLongDraftExpanded((open) => !open)}
+							className={cn(
+								"flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-sm px-2 text-body-sm text-accent active:bg-elevated",
+								DICTATION_ACTION_FOCUS,
+							)}
+						>
+							{messageRuntime.t(
+								longDraftCollapsed
+									? "relay.composer.dictation.expand"
+									: "relay.composer.dictation.collapse",
+							)}
+						</button>
+					</div>
+					{longDraftCollapsed ? (
+						<p
+							dir={contentDir(longTranscriptSummary.preview)}
+							data-long-transcript-preview
+							className="truncate text-body-sm text-ink-muted"
+						>
+							{longTranscriptSummary.preview}
+						</p>
+					) : null}
 				</div>
 			) : null}
 
@@ -3187,6 +4359,7 @@ export function Composer({
 					className={cn(
 						COMPOSER_FIELD_BOX,
 						dragOver ? "outline-2 outline-accent" : "",
+						longDraftCollapsed && "hidden",
 					)}
 				>
 					<textarea
@@ -3195,6 +4368,7 @@ export function Composer({
 						/* Keep the field inert but blur-able for the preemption layout
 						   pass. A disabled control can ignore blur and retain focus. */
 						readOnly={replies?.preempted || reviewing || (!!reply && sending)}
+						onFocus={() => setTextareaFocused(true)}
 						onChange={(e) => onChange(e.target.value, e.target.selectionStart)}
 						/* The caret the `$` parse reads. `onSelect` also covers a tap
 						   that moves it without a change; `onChange` alone would leave a
@@ -3221,6 +4395,7 @@ export function Composer({
 							setCaret(e.currentTarget.selectionStart);
 						}}
 						onBlur={(e) => {
+							setTextareaFocused(false);
 							/* Focus moving INTO the list is not a dismissal (U7). The
 							   keyboard's route there is the arrow keys just above, which
 							   call `row.focus()`: that focus move blurs this field with the
@@ -3307,7 +4482,11 @@ export function Composer({
 								void send(text);
 							}
 						}}
-						className={COMPOSER_FIELD}
+						className={
+							showLongTranscriptCard && !longDraftCollapsed
+								? COMPOSER_FIELD_LONG_EXPANDED
+								: COMPOSER_FIELD
+						}
 					/>
 				</div>
 

@@ -1123,6 +1123,13 @@ export interface SttCapability {
 	reason?: string;
 }
 
+/** Relay capability for chunked long-form dictation (``/api/transcribe/sessions*``). */
+export interface SttSessionsCapability {
+	available?: boolean;
+	max_chunk_bytes?: number;
+	chunk_rotation_s?: number;
+}
+
 /** Server capabilities carried on `/api/sessions` and the `sessions` frame.
     Only `stt` is read by this build; `features` is the lifted feature-flag
     dict and stays `unknown` here so a reader cannot invent its keys. */
@@ -1133,6 +1140,10 @@ export interface Capabilities {
 	    relay app serves catalogues. Consumers must require both bits. */
 	i18n?: { catalogues: number };
 	stt?: SttCapability;
+	/** The relay serves ``/api/transcribe/sessions*`` for chunked long-form
+	    dictation. Absent on older relays, which keep single-shot
+	    ``/api/transcribe`` cleanly without probing a 404. */
+	stt_sessions?: SttSessionsCapability;
 	/** The relay serves `/api/library*` and the asset catalog. `1` when present;
 	    absent on an older relay, which must hide the destination rather than
 	    render a screen whose requests would 404. */
