@@ -913,6 +913,13 @@ async def test_voiceprint_attended_fallback_maps_zero_prior_spend_api_errors(
         ("quota_402", 402, "stt_quota"),
         ("payload_413", 413, "payload_too_large"),
         ("generic_502", 503, "isolation_unavailable"),
+        ("bare_html_503", 503, "isolation_unavailable"),
+        ("bodyless_401", 401, "personal_auth_required"),
+        ("bodyless_403", 403, "personal_auth_required"),
+        ("bodyless_404", 404, "voice_profile_not_found"),
+        ("bodyless_409", 409, "voice_profile_recalibration_required"),
+        ("vendor_401_quota", 401, "personal_auth_required"),
+        ("redirect_307", 502, "isolation_unavailable"),
         ("bad_request_400", 400, "bad_request"),
     ],
 )
@@ -923,7 +930,7 @@ async def test_voiceprint_s3_never_reuploads_even_under_attended_best_effort(
     expected_status: int,
     expected_code: str,
 ) -> None:
-    """S-3: timeout, transport error, unacknowledged 200, 402/413/generic 5xx never fall back."""
+    """S-2/S-3: timeout, transport, bare 503/4xx, vendor quota, 3xx, unack 200 never fall back."""
     import json
 
     from local_operator.providers.auth_store import OAuthAccess
@@ -969,6 +976,32 @@ async def test_voiceprint_s3_never_reuploads_even_under_attended_best_effort(
         )
     elif failure_kind == "generic_502":
         rig.behaviors["radient"]["error"] = APIError("bad gateway", status_code=502)
+    elif failure_kind == "bare_html_503":
+        rig.behaviors["radient"]["error"] = APIError(
+            "Service Unavailable",
+            status_code=503,
+            body="<html><body>503 Service Unavailable</body></html>",
+        )
+    elif failure_kind == "bodyless_401":
+        rig.behaviors["radient"]["error"] = APIError("Unauthorized", status_code=401, body="")
+    elif failure_kind == "bodyless_403":
+        rig.behaviors["radient"]["error"] = APIError("Forbidden", status_code=403, body="")
+    elif failure_kind == "bodyless_404":
+        rig.behaviors["radient"]["error"] = APIError("Not Found", status_code=404, body="")
+    elif failure_kind == "bodyless_409":
+        rig.behaviors["radient"]["error"] = APIError("Conflict", status_code=409, body="")
+    elif failure_kind == "vendor_401_quota":
+        rig.behaviors["radient"]["error"] = APIError(
+            "quota exceeded",
+            status_code=401,
+            body='{"detail":{"status":"quota_exceeded","message":"Insufficient quota"}}',
+        )
+    elif failure_kind == "redirect_307":
+        rig.behaviors["radient"]["error"] = APIError(
+            "Temporary Redirect",
+            status_code=307,
+            body='{"error_code":"isolation_unavailable"}',
+        )
     elif failure_kind == "bad_request_400":
         rig.behaviors["radient"]["error"] = APIError(
             "bad request",
@@ -987,3 +1020,39 @@ async def test_voiceprint_s3_never_reuploads_even_under_attended_best_effort(
     assert caught.value.code == expected_code
     # ZERO BYOK clients constructed -> zero re-uploads.
     assert [c for c in rig.clients if getattr(c, "kind", "radient") != "radient"] == []
+
+
+@pytest.mark.asyncio
+async def test_voiceprint_s5_empty_fallback_candidates_preserves_attempts_and_code(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-5: empty fallback candidates keeps ``voiceprint_attempts`` and original Voice Lock code."""
+    from local_operator.stt import VoiceLockConfig
+
+    async def no_oauth(*args: Any, **kwargs: Any) -> Any:
+        return None
+
+    monkeypatch.setattr(cascade, "resolve_radient_oauth_access", no_oauth)
+    rig.radient_credential["value"] = SecretStr("")
+    vl = VoiceLockConfig(mode="voiceprint", fail_mode="degraded_passthrough")
+
+    # 1. Missing personal OAuth with zero fallback keys configured.
+    with pytest.raises(cascade.SttUnavailable) as caught:
+        await rig.run({}, voice_lock=vl, attended_composer=True)
+    assert caught.value.status_code == 403
+    assert caught.value.code == "personal_auth_required"
+    assert len(caught.value.attempts) == 1
+    assert caught.value.attempts[0].path == AudioPath.PROVIDER_STT_RADIENT
+    assert caught.value.attempts[0].outcome == "failed"
+
+    # 2. Pinned non-Radient BYOK rung with no key for that rung.
+    with pytest.raises(cascade.SttUnavailable) as caught_pinned:
+        await rig.run(
+            {},
+            only=AudioPath.PROVIDER_STT_ELEVENLABS,
+            voice_lock=vl,
+            attended_composer=True,
+        )
+    assert caught_pinned.value.status_code == 400
+    assert caught_pinned.value.code == "speaker_isolation_unsupported_provider"
+    assert len(caught_pinned.value.attempts) == 1

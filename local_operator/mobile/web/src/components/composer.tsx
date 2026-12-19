@@ -20,7 +20,15 @@ import {
 	setDeliveryMode,
 	type DeliveryMode,
 } from "../lib/delivery";
-import { getCommands, getHistory, getSkills, HttpError, sendCommand, transcribeAudio } from "../api";
+import {
+	getCommands,
+	getHistory,
+	getSkills,
+	HttpError,
+	sendCommand,
+	type TranscribeAudioResult,
+	transcribeAudio,
+} from "../api";
 import {
 	QUEUED_DETAIL,
 	deferredSettingsFields,
@@ -909,6 +917,8 @@ function PrimaryButton({
 const DICTATION_ADDED = "Transcript added";
 const DICTATION_EMPTY = "Didn't catch that — try again.";
 const DICTATION_DISCARDED = "Voice input discarded.";
+const DICTATION_DEGRADED =
+	"Voice Lock couldn't verify your voice — review the transcript before sending.";
 
 export function Composer({
 	pid,
@@ -1156,9 +1166,13 @@ export function Composer({
 	/* THE PRIMARY SLOT'S ROLE (slot B of the action cluster). One occupant;
 	   recording and in-flight sends keep their precedence in `primaryRole`. */
 	const [dictation, setDictation] = useState<DictationState>("idle");
-	/* The transient outcome line (added / empty / discarded); lives in the same
-	   status row as the live states so nothing moves between them (D3). */
-	const [dictationNotice, setDictationNotice] = useState("");
+	/* The transient outcome line (added / empty / discarded / degraded warning);
+	   lives in the same status row as the live states so nothing moves between
+	   them (D3). */
+	const [dictationNotice, setDictationNotice] = useState<{
+		text: string;
+		warning?: boolean;
+	} | null>(null);
 	const dictationRef = useRef<DictationState>("idle");
 	dictationRef.current = dictation;
 	/* "SEND RECORDING" (slot B while the mic records): stop the take, transcribe it
@@ -1999,7 +2013,7 @@ export function Composer({
 		setDictationFailure(null);
 		setDictation("idle");
 		setRecordSeconds(0);
-		setDictationNotice("");
+		setDictationNotice(null);
 	};
 
 	const startDictation = async () => {
@@ -2012,7 +2026,7 @@ export function Composer({
 		setDictationFailure(null);
 		setError("");
 		setNotice("");
-		setDictationNotice("");
+		setDictationNotice(null);
 		const epoch = ++dictationEpochRef.current;
 		dictationActiveRef.current = true;
 		let stream: MediaStream;
@@ -2136,7 +2150,7 @@ export function Composer({
 		   the network rather than only hiding the wait. */
 		const controller = new AbortController();
 		transcribeAbortRef.current = controller;
-		let result: { text: string; path: string };
+		let result: TranscribeAudioResult;
 		try {
 			result = await transcribeAudio(blob, {
 				signal: controller.signal,
@@ -2151,7 +2165,7 @@ export function Composer({
 			   exact bytes. The blob is released by success, Discard, a new take,
 			   a cancel, a route change or unmount — never left to linger. */
 			lastTakeRef.current = blob;
-			setDictationNotice("");
+			setDictationNotice(null);
 			setDictationFailure(dictationFailureFor(e, blob));
 			setDictation("idle");
 			setRecordSeconds(0);
@@ -2172,12 +2186,17 @@ export function Composer({
 		const previous = displayRef.current;
 		const joined = joinDraft(previous, result.text);
 		const cleaned = result.text.trim();
-		/* A "Send recording" press sends ONLY when the box is still what the press
-		   saw (same text, same attachments) and the transcript has words. The
-		   transcript is appended exactly as an ordinary dictation appends it, and
-		   the effect below submits it once that render has committed. */
+		const isDegraded =
+			result.speaker_isolation?.degraded === true ||
+			result.speaker_isolation?.outcome === "degraded_passthrough";
+		/* A "Send recording" press sends ONLY when Voice Lock did not degrade
+		   to unverified passthrough (S-1), the box is still what the press saw
+		   (same text, same attachments), and the transcript has words. Degraded
+		   passthrough speech stays in the draft box with a visible warning so
+		   the user explicitly reviews it before sending. */
 		const pressed = sendRecordingRef.current;
 		const dictatedSend =
+			!isDegraded &&
 			pressed !== null &&
 			cleaned !== "" &&
 			dictatedDraftIntact(pressed.draft, { text: previous, images: imagesRef.current });
@@ -2196,18 +2215,20 @@ export function Composer({
 			if (dictatedSend && pressed) {
 				pressed.expected = joined;
 				setSendRecording((phase) => sendRecordingNext(phase, { type: "transcript", usable: true }));
+			} else if (isDegraded) {
+				setDictationNotice({ text: DICTATION_DEGRADED, warning: true });
 			} else {
 				/* U3: a polite completion line, the announcement a screen reader was
 				   missing; see the DICTATION_ADDED comment for the focus tradeoff. */
-				setDictationNotice(DICTATION_ADDED);
+				setDictationNotice({ text: DICTATION_ADDED });
 			}
 		} else if (cleaned === "") {
 			/* D2: silence (or a cut-off) is answered instead of the silent
 			   return to idle the design review caught. */
-			setDictationNotice(DICTATION_EMPTY);
+			setDictationNotice({ text: DICTATION_EMPTY });
 		}
-		/* Empty, or the box changed under the wait: the words (if any) stay in the
-		   box for the user to read, and nothing is sent. */
+		/* Empty, degraded, or the box changed under the wait: the words (if any)
+		   stay in the box for the user to read, and nothing is sent. */
 		if (!dictatedSend) endDictatedSend();
 		setDictation("idle");
 		setRecordSeconds(0);
@@ -2224,7 +2245,7 @@ export function Composer({
 		if (take === null || dictationRef.current !== "idle") return;
 		dictationActiveRef.current = true;
 		endDictatedSend();
-		setDictationNotice("");
+		setDictationNotice(null);
 		void transcribeTake(take);
 		/* The Retry button unmounts with the failure row: hand focus to the status
 		   row that outlives it, or the browser drops focus to <body> and a hardware
@@ -2307,10 +2328,10 @@ export function Composer({
 		   starts one. THE DROP IS SAID (U2): a brief line in the status row,
 		   because speech the user just gave otherwise vanishes with nothing said,
 		   and send/steer is not a deliberate cancel. */
-		setDictationNotice("");
+		setDictationNotice(null);
 		if (dictationActiveRef.current) {
 			cancelDictation();
-			setDictationNotice(DICTATION_DISCARDED);
+			setDictationNotice({ text: DICTATION_DISCARDED });
 		}
 		const trimmed = raw.trim();
 		if ((!trimmed && (inline || images.length === 0) && !retryPending) || sending || disabled) return;
@@ -2675,7 +2696,7 @@ export function Composer({
 				!disabled &&
 				!isSlashDraft(text, images.length);
 			if (entered) void send(text);
-			else setDictationNotice(DICTATION_ADDED);
+			else setDictationNotice({ text: DICTATION_ADDED });
 			setSendRecording((phase) => sendRecordingNext(phase, { type: "checked", entered }));
 			return;
 		}
@@ -2689,7 +2710,7 @@ export function Composer({
 		applyUserEdit(value);
 		if (reply) {
 			reply.change(value);
-			setDictationNotice("");
+			setDictationNotice(null);
 			return;
 		}
 		setText(value);
@@ -2711,7 +2732,7 @@ export function Composer({
 		}
 		/* Typing is the next action: a lingering dictation outcome line is done
 		   being useful. */
-		setDictationNotice("");
+		setDictationNotice(null);
 	};
 
 	/* The sheet ALSO watches the value, because driver/IME paths set it without
@@ -2992,7 +3013,7 @@ export function Composer({
 			    move the line (design round 1, D3). `role="status"` (polite) so a
 			    screen reader hears the state without stealing focus; colour is never
 			    the only carrier (dot + word + timer). */}
-			{dictation !== "idle" || dictationFailure !== null || dictationNotice ? (
+			{dictation !== "idle" || dictationFailure !== null || dictationNotice !== null ? (
 				<div
 					ref={dictationRowRef}
 					/* Focusable by script only, for the row's WHOLE life: the state
@@ -3102,9 +3123,17 @@ export function Composer({
 								cancel
 							</button>
 						</>
+					) : dictationNotice?.warning ? (
+						<p
+							role="alert"
+							aria-live="assertive"
+							className="w-full rounded-sm border border-warning-border/40 bg-warning-wash px-2.5 py-1.5 text-body-sm text-warning"
+						>
+							{dictationNotice.text}
+						</p>
 					) : (
 						<p role="status" aria-live="polite" className="text-body-sm text-ink-muted">
-							{dictationNotice}
+							{dictationNotice?.text}
 						</p>
 					)}
 				</div>

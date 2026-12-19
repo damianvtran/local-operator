@@ -3074,7 +3074,7 @@ async def test_utterance_s3_refuses_degraded_or_passthrough_with_503_before_admi
     iso_kwargs: dict[str, Any],
     transcript_text: str,
 ) -> None:
-    """S-3 defense-in-depth: ``voice_utterance`` refuses degraded/passthrough with 503 before ``_admit``."""
+    """S-3 defense-in-depth: ``voice_utterance`` refuses degraded/passthrough with 503."""
     from local_operator.stt import AudioPath, SpeakerIsolationResult, SttOutcome
     from local_operator.stt.voice_lock import CODE_ISOLATION_UNAVAILABLE
 

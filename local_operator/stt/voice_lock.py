@@ -492,28 +492,36 @@ def configured_voice_lock(source: Any) -> VoiceLockConfig:
     Re-reads the file per call (matching :func:`~local_operator.stt.cleanup.configured_cleanup`)
     so edits from Settings, the TUI, or another process take effect immediately
     on the next dictation take without restarting the daemon. Unset/empty
-    ``fail_mode`` resolves to :data:`DEFAULT_VOICE_LOCK_FAIL_MODE`
-    (``"degraded_passthrough"``), while any non-empty malformed ``fail_mode``
-    value (e.g. a hand-edited typo or non-string YAML scalar) fails strictly
-    closed (``"closed"``) rather than silently widening to passthrough (S-7).
+    ``fail_mode`` (or an absent/empty ``config.yml`` / ``stt`` / ``voice_lock``
+    section) resolves to :data:`DEFAULT_VOICE_LOCK_FAIL_MODE`
+    (``"degraded_passthrough"``). Any unreadable/corrupted ``config.yml``,
+    wrong-type ``stt`` / ``stt.voice_lock`` section, or non-empty malformed
+    ``fail_mode`` value fails strictly closed (``"closed"``) rather than
+    silently widening to passthrough (S-3 / S-7).
     """
+    directory = getattr(source, "config_dir", source)
+    if directory is None:
+        return VoiceLockConfig()
     try:
         from local_operator.config import read_config_values
 
-        directory = getattr(source, "config_dir", source)
-        if directory is None:
-            return VoiceLockConfig()
         values = read_config_values(Path(directory))
-    except Exception:  # noqa: BLE001 — unreadable config falls back to defaults
-        return VoiceLockConfig()
+    except Exception:  # noqa: BLE001 — unreadable config fails strictly closed (S-3)
+        return VoiceLockConfig(fail_mode="closed")
     if not isinstance(values, Mapping):
-        return VoiceLockConfig()
+        # ``read_config_values`` returns ``{}`` when ``config.yml`` is absent or
+        # empty and ``None`` when an existing file cannot be read or parsed.
+        return VoiceLockConfig(fail_mode="closed")
     stt_section = values.get("stt")
+    if stt_section is None:
+        return VoiceLockConfig()
     if not isinstance(stt_section, Mapping):
-        return VoiceLockConfig()
+        return VoiceLockConfig(fail_mode="closed")
     vl = stt_section.get("voice_lock")
-    if not isinstance(vl, Mapping):
+    if vl is None:
         return VoiceLockConfig()
+    if not isinstance(vl, Mapping):
+        return VoiceLockConfig(fail_mode="closed")
 
     def _safe_str(key: str) -> str | None:
         raw = vl.get(key)
@@ -769,10 +777,6 @@ _DEGRADED_REASON_BY_ERROR_CODE: dict[str, str] = {
     CODE_ENROLLMENT_AUDIO_INVALID: "audio_decode_failed",
 }
 
-#: Pre-STT HTTP statuses whose default voiceprint code represents a known
-#: zero-prior-spend refusal even when an upstream body omitted ``error_code``.
-_ZERO_SPEND_DEFAULT_STATUSES = frozenset({401, 403, 404, 409, 503})
-
 
 def degraded_reason_for_voiceprint_error(
     code: str,
@@ -786,11 +790,11 @@ def degraded_reason_for_voiceprint_error(
     re-upload or fall back:
 
     * ``isolation_unacknowledged`` (HTTP 200 tamper / unacknowledged metadata),
-    * HTTP 402 / quota or credit refusals,
-    * HTTP 400 ``bad_request``, HTTP 413 ``payload_too_large``, or 2xx responses,
-    * any unrecognized error code.
+    * HTTP 402 / 413 / 429 quota, payload, or rate-limit refusals,
+    * HTTP 400 ``bad_request``, 2xx, or 3xx redirect responses,
+    * any unrecognized or absent error code.
     """
-    if status_code is not None and (status_code in (402, 413) or 200 <= status_code < 300):
+    if status_code is not None and (status_code in (402, 413, 429) or 200 <= status_code < 400):
         return None
     normalized = (code or "").strip().lower()
     if not normalized or normalized == CODE_ISOLATION_UNACKNOWLEDGED:
@@ -801,22 +805,30 @@ def degraded_reason_for_voiceprint_error(
 def degraded_reason_for_voiceprint_api_error(exc: Any) -> str | None:
     """Classify an upstream ``APIError`` for attended best-effort fallback.
 
-    Transport errors (``status_code is None``, including ``requests`` timeouts
-    and dropped connections after upload) and generic 500/502/504 responses
-    without an explicit Voice Lock error code return ``None`` so the client
-    never re-uploads audio that may already have been billed.
+    Requires an explicit allowlisted Voice Lock machine ``error_code``/``code``
+    in :data:`_DEGRADED_REASON_BY_ERROR_CODE`. Transport errors
+    (``status_code is None``, including ``requests`` timeouts and dropped
+    connections after upload), 2xx/3xx responses, vendor quota/credit refusals
+    (matching :data:`~local_operator.stt.errors.PROVIDER_CREDIT_MARKERS`), and
+    bare/HTML HTTP responses (such as proxy 503 or bodyless 401/403/404/409
+    without an explicit Voice Lock error code) return ``None`` so the client
+    never re-uploads audio that may already have been billed or intercepted.
     """
     raw_status = getattr(exc, "status_code", None)
-    if raw_status is None:
+    if raw_status is None or isinstance(raw_status, bool) or not isinstance(raw_status, int):
         return None
+    body = getattr(exc, "body", None)
+    credit_haystack = body if isinstance(body, str) and body else str(exc)
+    if credit_haystack:
+        from local_operator.stt.errors import PROVIDER_CREDIT_MARKERS
+
+        lowered = credit_haystack.lower()
+        if any(marker in lowered for marker in PROVIDER_CREDIT_MARKERS):
+            return None
     raw_code = extract_radient_error_code(exc)
-    if raw_code:
-        effective_code = raw_code
-    elif raw_status in _ZERO_SPEND_DEFAULT_STATUSES:
-        effective_code = _default_code_for_status(raw_status)
-    else:
+    if not raw_code:
         return None
-    return degraded_reason_for_voiceprint_error(effective_code, raw_status)
+    return degraded_reason_for_voiceprint_error(raw_code, raw_status)
 
 
 def _valid_word_timestamps(start: Any, end: Any, audio_duration_s: float | None) -> bool:

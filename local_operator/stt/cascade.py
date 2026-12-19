@@ -579,11 +579,13 @@ async def _run_radient_rung(
     raw_unavailable = normalized.raw_unavailable
     removed = normalized.removed
     if speaker_isolation is not None and (
-        speaker_isolation.applied or speaker_isolation.background_words_filtered > 0
+        speaker_isolation.applied
+        or speaker_isolation.background_words_filtered > 0
+        or speaker_isolation.unassigned_words_dropped > 0
     ):
-        # S-2: never resurrect raw_text whenever Voice Lock filtered bystander
-        # words (including mixed-cluster degraded passthrough where applied=False
-        # with background_words_filtered > 0). Bystander-only / insufficient-audio
+        # S-2 / S-4: never resurrect raw_text whenever Voice Lock filtered
+        # bystander or unassigned words (including mixed-cluster degraded
+        # passthrough where applied=False). Bystander-only / insufficient-audio
         # verified outcomes remain terminal empty success.
         raw_text = None
         raw_unavailable = raw_unavailable or RAW_UNAVAILABLE_VOICE_LOCK_FILTERED
@@ -659,7 +661,9 @@ async def _run_elevenlabs_rung(
             ),
         )
     isolated = speaker_isolation is not None and (
-        speaker_isolation.applied or speaker_isolation.background_words_filtered > 0
+        speaker_isolation.applied
+        or speaker_isolation.background_words_filtered > 0
+        or speaker_isolation.unassigned_words_dropped > 0
     )
     raw_text = None if isolated else (result.text if cleaned else getattr(result, "raw_text", None))
     raw_unavailable = (
@@ -845,11 +849,18 @@ async def transcribe_audio(
     never serve (or be billed for) a request pinned to the user's own key.
 
     ``voice_lock`` enforces the Stage A Voice Lock state machine (RFC §10.1):
-    when ``voice_lock.mode == "voiceprint"``, execution is strictly pinned to
-    the personal-JWT Radient rung with **zero** BYOK fall-forward, **zero**
-    retries on unfiltered providers, and **zero** ``model_audio_sidecar``
-    fallback. ``attended_composer`` defaults to ``False`` so autonomous or
-    unattended callers can never opt into ``degraded_passthrough``.
+    when ``voice_lock.mode == "voiceprint"``, execution attempts the
+    personal-JWT Radient rung first. Under ``fail_mode == "closed"`` or
+    whenever ``attended_composer is False`` (the default for autonomous or
+    unattended callers), any failure is strictly terminal with **zero** BYOK
+    fall-forward and **zero** ``model_audio_sidecar`` fallback. Only when
+    ``fail_mode == "degraded_passthrough"`` and ``attended_composer is True``
+    may a verified zero-prior-spend Voice Lock failure fall back to the
+    standard cascade (with ``voice_lock=VoiceLockConfig(mode="off")``),
+    returning ``speaker_isolation`` marked ``degraded=True`` with a closed
+    ``degraded_reason`` (and still **zero** re-uploads on timeouts, transport
+    errors, quota/billing errors, or unacknowledged responses, and **zero**
+    ``model_audio_sidecar`` fallback).
 
     ``correlation_session_id`` (PR-3) is the CALLER's conversation id for the
     hub's client correlation header and the emitted spend record — deliberately
@@ -883,6 +894,7 @@ async def transcribe_audio(
 
         # --- Voiceprint path (strict fail-closed, or attended best-effort) --
         fallback_degraded_reason: str | None = None
+        fallback_origin: tuple[int, str, str, APIError | None] | None = None
         voiceprint_attempts: list[SttAttempt] = []
         if effective_voice_lock is not None and effective_voice_lock.mode == "voiceprint":
             best_effort_attended = (
@@ -890,6 +902,10 @@ async def transcribe_audio(
                 and attended_composer is True
             )
             if only is not None and only != AudioPath.PROVIDER_STT_RADIENT:
+                detail = (
+                    "Voice Lock (voiceprint) requires personal Radient transcription "
+                    "and cannot run on a non-Radient BYOK provider."
+                )
                 if best_effort_attended:
                     logger.warning(
                         "Voice Lock voiceprint falling back to standard cascade "
@@ -897,11 +913,13 @@ async def transcribe_audio(
                         "unsupported_provider",
                     )
                     fallback_degraded_reason = "unsupported_provider"
-                else:
-                    detail = (
-                        "Voice Lock (voiceprint) requires personal Radient transcription "
-                        "and cannot run on a non-Radient BYOK provider."
+                    fallback_origin = (
+                        400,
+                        CODE_SPEAKER_ISOLATION_UNSUPPORTED_PROVIDER,
+                        detail,
+                        None,
                     )
+                else:
                     raise SttUnavailable(
                         detail,
                         resolution=resolution,
@@ -947,6 +965,7 @@ async def transcribe_audio(
                             reason,
                         )
                         fallback_degraded_reason = reason
+                        fallback_origin = (exc.status_code, exc.code, detail, None)
                         voiceprint_attempts.append(
                             SttAttempt(
                                 path=AudioPath.PROVIDER_STT_RADIENT,
@@ -1004,6 +1023,7 @@ async def transcribe_audio(
                             reason,
                         )
                         fallback_degraded_reason = reason
+                        fallback_origin = (status_code, err_code, detail, exc)
                         voiceprint_attempts.append(
                             SttAttempt(
                                 path=AudioPath.PROVIDER_STT_RADIENT,
@@ -1093,6 +1113,28 @@ async def transcribe_audio(
             if rung.available and rung.path in walkable and (only is None or rung.path == only)
         ]
         if not candidates:
+            if fallback_degraded_reason is not None and fallback_origin is not None:
+                # S-5: when attended best-effort fallback finds no executable
+                # fallback rungs, preserve the Voice Lock attempt record and
+                # original machine code/status so routes never emit 409 with
+                # ``model_audio: true``.
+                orig_status, orig_code, orig_detail, orig_error = fallback_origin
+                fallback_attempts = tuple(voiceprint_attempts) or (
+                    SttAttempt(
+                        path=AudioPath.PROVIDER_STT_RADIENT,
+                        outcome="failed",
+                        detail=orig_detail,
+                    ),
+                )
+                raise SttUnavailable(
+                    orig_detail,
+                    resolution=resolution,
+                    attempts=fallback_attempts,
+                    error=orig_error,
+                    status_code=orig_status,
+                    detail=orig_detail,
+                    code=orig_code,
+                )
             pinned = next((r for r in resolution.rungs if r.path == only), None) if only else None
             raise SttUnavailable(
                 str(pinned.reason if pinned is not None else resolution.reason),

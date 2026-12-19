@@ -801,12 +801,98 @@ def test_a_shape_refusal_sets_the_request_logs_reason(tmp_path: Any) -> None:
     assert transcribes[-1]["reason"] == "stt_audio_missing"
 
 
+def test_mobile_route_fallback_leg_api_errors_use_fallback_provider_not_voiceprint(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """MAJOR-3: fallback APIErrors classify against the fallback provider (voiceprint=False)."""
+    from local_operator.stt.voice_lock import (
+        CODE_PERSONAL_AUTH_REQUIRED,
+        CODE_VOICE_PROFILE_NOT_FOUND,
+        VoiceLockRejection,
+    )
+
+    async def avail_el(**kwargs: Any) -> dict[str, Any]:
+        return {"available": True, "path": "provider_stt_elevenlabs", "reason": ""}
+
+    monkeypatch.setattr(mobile_stt, "stt_availability", avail_el)
+    client = _logged_in()
+
+    cases = [
+        (
+            APIError(
+                "quota exceeded",
+                status_code=400,
+                body=(
+                    '{"detail":{"status":"quota_exceeded",'
+                    '"message":"You have exceeded your quota"}}'
+                ),
+            ),
+            402,
+            "stt_quota",
+        ),
+        (
+            APIError(
+                "not found",
+                status_code=404,
+                body='{"detail":{"status":"not_found","message":"Endpoint not found"}}',
+            ),
+            502,
+            "stt_upstream",
+        ),
+        (
+            APIError(
+                "invalid key",
+                status_code=401,
+                body='{"detail":{"status":"invalid_api_key","message":"Invalid API key"}}',
+            ),
+            502,
+            "stt_upstream",
+        ),
+    ]
+
+    for fallback_exc, expected_status, expected_code in cases:
+
+        async def fake_dispatch(path: str, audio: bytes, mime: str, **kwargs: Any) -> SttOutcome:
+            vl = kwargs.get("voice_lock")
+            if vl is not None and vl.mode == "voiceprint":
+                raise VoiceLockRejection(
+                    CODE_PERSONAL_AUTH_REQUIRED,
+                    status_code=403,
+                    detail="personal OAuth required",
+                )
+            assert path == "provider_stt_elevenlabs"
+            assert vl is not None and vl.mode == "off"
+            raise fallback_exc
+
+        monkeypatch.setattr(mobile_stt, "transcribe_with_backend", fake_dispatch)
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="local_operator.mobile.daemon"):
+            resp = client.post(
+                "/api/transcribe",
+                data={"speaker_isolation": "voiceprint"},
+                **_audio(),
+            )
+        assert resp.status_code == expected_status, resp.text
+        body = resp.json()
+        assert body["code"] == expected_code
+        assert body["code"] not in (CODE_PERSONAL_AUTH_REQUIRED, CODE_VOICE_PROFILE_NOT_FOUND)
+        assert "ElevenLabs" in body["error"]
+        assert "Radient" not in body["error"]
+        lines = _refusal_lines(caplog)
+        assert len(lines) == 1
+        assert "provider=ElevenLabs" in lines[0]
+
+
 def test_mobile_route_serializes_degraded_reason_and_honors_closed_opt_in(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """``/api/transcribe`` echoes ``speaker_isolation.degraded_reason`` and passes fail_mode."""
     from local_operator.stt import SpeakerIsolationResult
-    from local_operator.stt.voice_lock import CODE_ISOLATION_UNAVAILABLE, VoiceLockRejection
+    from local_operator.stt.voice_lock import (
+        CODE_ISOLATION_UNAVAILABLE,
+        VoiceLockRejection,
+    )
 
     calls = _stub_dispatch(
         monkeypatch,

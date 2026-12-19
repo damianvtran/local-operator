@@ -72,6 +72,30 @@ from local_operator.stt.voice_lock import (
 
 logger = logging.getLogger(__name__)
 
+
+class FallbackSttAPIError(APIError):
+    """An ``APIError`` raised by the plain (``mode="off"``) fallback leg after
+    attended best-effort Voice Lock degraded.
+
+    Subclassing :class:`APIError` keeps compatibility with callers catching
+    ``APIError`` while preserving the fallback leg's actual ``path`` and
+    original exception so the route classifies the failure against the fallback
+    provider with ``voiceprint=False`` instead of misattributing it to Radient
+    Voice Lock.
+    """
+
+    def __init__(self, exc: APIError, *, path: str) -> None:
+        super().__init__(
+            str(exc),
+            status_code=exc.status_code,
+            code=exc.code,
+            details=exc.details,
+            body=exc.body,
+        )
+        self.fallback_path = path
+        self.original = exc
+
+
 #: How long one availability answer is served before the resolver (and, for the
 #: BYO rows, the credential store) is consulted again. The list SSE repaints on
 #: every scan tick; without a cache the daemon would read the encrypted store
@@ -380,8 +404,16 @@ async def transcribe_audio(
     executable path exists (the route answers 503), and passes upstream typing
     through unchanged for :func:`describe_stt_failure`.
 
-    When ``voice_lock.mode == "voiceprint"``, strictly pins dispatch to
-    ``provider_stt_radient`` (personal JWT only, zero BYOK fallback; RFC §10.1).
+    When ``voice_lock.mode == "voiceprint"``, dispatches personal-JWT
+    ``provider_stt_radient`` first (RFC §10.1). Under ``fail_mode == "closed"``
+    or ``attended_composer is False`` (the default), failures are strictly
+    terminal with zero BYOK fallback. Only when
+    ``fail_mode == "degraded_passthrough"`` and ``attended_composer is True``
+    may a verified zero-prior-spend Voice Lock failure fall back to the
+    persisted standard STT path (re-checked via :func:`stt_availability`,
+    ignoring ambient env vars, dispatched with
+    ``voice_lock=VoiceLockConfig(mode="off")``) and return ``speaker_isolation``
+    marked ``degraded=True`` with ``degraded_reason``.
     """
     # Validate before the availability read: an unknown mode is the caller's
     # 422 on every rung, including the Radient path. Without this, the phone
@@ -432,36 +464,47 @@ async def transcribe_audio(
             )
             if fallback_reason is None:
                 raise
+        else:
+            if not outcome.path:
+                outcome = SttOutcome(
+                    text=outcome.text,
+                    provider=outcome.provider,
+                    model=outcome.model,
+                    path=path,
+                    raw_text=outcome.raw_text,
+                    raw_unavailable=outcome.raw_unavailable,
+                    language=outcome.language,
+                    cleanup=outcome.cleanup,
+                    removed=outcome.removed,
+                    speaker_isolation=outcome.speaker_isolation,
+                )
+            return outcome
 
-        if fallback_reason is not None:
-            logger.warning(
-                "Mobile Voice Lock voiceprint falling back to persisted STT path "
-                "(degraded_reason=%s)",
-                fallback_reason,
+        logger.warning(
+            "Mobile Voice Lock voiceprint falling back to persisted STT path "
+            "(degraded_reason=%s)",
+            fallback_reason,
+        )
+        # S-3: re-read standard persisted availability so ambient env
+        # RADIENT_API_KEY is never trusted over a phone tunnel.
+        fallback_avail = (
+            availability
+            if availability is not None
+            else await stt_availability(resolver=resolver, config_root=config_root, store=store)
+        )
+        if not fallback_avail.get("available"):
+            raise SttBackendUnavailable(
+                "Voice input isn't available on this machine.",
+                path=str(fallback_avail.get("path") or ""),
+                reason=str(fallback_avail.get("reason") or ""),
             )
-            # S-3: re-read standard persisted availability so ambient env
-            # RADIENT_API_KEY is never trusted over a phone tunnel.
-            fallback_avail = (
-                availability
-                if availability is not None
-                else await stt_availability(
-                    resolver=resolver, config_root=config_root, store=store
-                )
+        fallback_path = backend if backend is not None else str(fallback_avail.get("path") or "")
+        if resolve_backend_key(fallback_path) is None:
+            raise SttBackendUnavailable(
+                "Voice input isn't available on this machine.", path=fallback_path
             )
-            if not fallback_avail.get("available"):
-                raise SttBackendUnavailable(
-                    "Voice input isn't available on this machine.",
-                    path=str(fallback_avail.get("path") or ""),
-                    reason=str(fallback_avail.get("reason") or ""),
-                )
-            fallback_path = (
-                backend if backend is not None else str(fallback_avail.get("path") or "")
-            )
-            if resolve_backend_key(fallback_path) is None:
-                raise SttBackendUnavailable(
-                    "Voice input isn't available on this machine.", path=fallback_path
-                )
-            outcome = await transcribe_with_backend(
+        try:
+            fallback_outcome = await transcribe_with_backend(
                 fallback_path,
                 audio,
                 mime,
@@ -475,42 +518,29 @@ async def transcribe_audio(
                 voice_lock=VoiceLockConfig(mode="off"),
                 attended_composer=False,
             )
-            degraded_iso = SpeakerIsolationResult(
-                applied=False,
-                mode="voiceprint",
-                outcome=DEGRADED_PASSTHROUGH_OUTCOME,
-                degraded=True,
-                profile_id=effective_voice_lock.profile_id,
-                sensitivity=effective_voice_lock.sensitivity,
-                degraded_reason=fallback_reason,
-            )
-            return SttOutcome(
-                text=outcome.text,
-                provider=outcome.provider,
-                model=outcome.model,
-                path=outcome.path or fallback_path,
-                raw_text=outcome.raw_text,
-                raw_unavailable=outcome.raw_unavailable,
-                language=outcome.language,
-                cleanup=outcome.cleanup,
-                removed=outcome.removed,
-                speaker_isolation=degraded_iso,
-            )
-
-        if not outcome.path:
-            outcome = SttOutcome(
-                text=outcome.text,
-                provider=outcome.provider,
-                model=outcome.model,
-                path=path,
-                raw_text=outcome.raw_text,
-                raw_unavailable=outcome.raw_unavailable,
-                language=outcome.language,
-                cleanup=outcome.cleanup,
-                removed=outcome.removed,
-                speaker_isolation=outcome.speaker_isolation,
-            )
-        return outcome
+        except APIError as fallback_exc:
+            raise FallbackSttAPIError(fallback_exc, path=fallback_path) from fallback_exc
+        degraded_iso = SpeakerIsolationResult(
+            applied=False,
+            mode="voiceprint",
+            outcome=DEGRADED_PASSTHROUGH_OUTCOME,
+            degraded=True,
+            profile_id=effective_voice_lock.profile_id,
+            sensitivity=effective_voice_lock.sensitivity,
+            degraded_reason=fallback_reason,
+        )
+        return SttOutcome(
+            text=fallback_outcome.text,
+            provider=fallback_outcome.provider,
+            model=fallback_outcome.model,
+            path=fallback_outcome.path or fallback_path,
+            raw_text=fallback_outcome.raw_text,
+            raw_unavailable=fallback_outcome.raw_unavailable,
+            language=fallback_outcome.language,
+            cleanup=fallback_outcome.cleanup,
+            removed=fallback_outcome.removed,
+            speaker_isolation=degraded_iso,
+        )
 
     answer = (
         availability
@@ -663,20 +693,54 @@ def _radient_rejection_detail(exc: APIError) -> str:
     return "Transcription is unavailable: Radient rejected the request." + _upstream_clause(exc)
 
 
+def _direct_rejection_detail(exc: APIError, label: str) -> str:
+    """Name a direct-BYO rung refusing the request, per status.
+
+    Mirrors :func:`local_operator.stt.errors._direct_rejection_detail` so a
+    direct BYOK refusal (such as an ElevenLabs 401/404 after Voice Lock
+    fallback) is attributed to that provider rather than Radient.
+    """
+    if exc.status_code == 401:
+        return (
+            f"Transcription is unavailable: {label} refused the API key stored for "
+            f"it (HTTP 401). Check the key for this provider, or replace it and try "
+            f"again." + _upstream_clause(exc)
+        )
+    if exc.status_code == 403:
+        return (
+            f"Transcription is unavailable: {label} refused the request (403). A 403 "
+            f"is a permission answer rather than a rejected key, so re-entering the "
+            f"key is not the fix; check what the account is entitled to use, and the "
+            f"upstream's own words below." + _upstream_clause(exc)
+        )
+    if exc.status_code == 404:
+        return (
+            f"Transcription is unavailable: the {label} transcription endpoint was "
+            f"not found. Check the endpoint the daemon is configured to call."
+            + _upstream_clause(exc)
+        )
+    return f"The {label} provider rejected the transcription request." + _upstream_clause(exc)
+
+
 def describe_stt_failure(
-    exc: APIError, provider: str = "", *, voiceprint: bool = False
+    exc: APIError,
+    provider: str = "",
+    *,
+    voiceprint: bool = False,
+    path: Optional[str] = None,
 ) -> tuple[int, dict[str, str]]:
     """Map an upstream transcription failure onto ``(status, JSON body)``.
 
     The mobile route's own classifier, mirroring the desktop one sentence for
     sentence: 402 for a balance/quota refusal (Radient's own or a provider
     credit marker), 502 for everything upstream that is not ours, with the
-    refusal attributed to the hop the BODY names. When ``voiceprint=True``,
-    Voice Lock terminal statuses and machine codes (``403 personal_auth_required``,
-    ``404 voice_profile_not_found``, ``409 voice_profile_recalibration_required``,
-    ``503 isolation_unavailable``, etc.) are preserved verbatim. Returns a body
-    carrying ``error`` (the copy) and ``code`` (the category, additive — every
-    existing client reads ``error``).
+    refusal attributed to the hop the BODY names (or directly to the BYOK
+    provider when ``path`` names a non-Radient direct backend). When
+    ``voiceprint=True``, Voice Lock terminal statuses and machine codes
+    (``403 personal_auth_required``, ``404 voice_profile_not_found``,
+    ``409 voice_profile_recalibration_required``, ``503 isolation_unavailable``,
+    etc.) are preserved verbatim. Returns a body carrying ``error`` (the copy)
+    and ``code`` (the category, additive — every existing client reads ``error``).
     """
     if voiceprint:
         status, code, detail = classify_voiceprint_api_error(exc)
@@ -686,7 +750,19 @@ def describe_stt_failure(
         # ("Connection refused", "timed out") is the whole diagnostic.
         return 502, {"error": str(exc), "code": "stt_upstream"}
 
+    resolved_key = resolve_backend_key(path) if path else None
+    direct_byo = resolved_key is not None and resolved_key != "provider_stt_radient"
+    direct_label = provider or (path_provider_label(resolved_key) if direct_byo else "upstream")
+
     if exc.status_code == 402:
+        if direct_byo:
+            return 402, {
+                "error": (
+                    f"Transcription is unavailable: your {direct_label} credit balance is too "
+                    f"low. Add credits to continue." + _upstream_clause(exc)
+                ),
+                "code": "stt_quota",
+            }
         return 402, {
             "error": (
                 "Transcription is unavailable: your Radient credit balance is too low. "
@@ -697,6 +773,14 @@ def describe_stt_failure(
 
     body = (exc.body or "").lower()
     if any(marker in body for marker in PROVIDER_CREDIT_MARKERS):
+        if direct_byo:
+            return 402, {
+                "error": (
+                    f"Transcription is unavailable: your {direct_label} account has run out of "
+                    f"credits. Add credits to continue." + _upstream_clause(exc)
+                ),
+                "code": "stt_quota",
+            }
         return 402, {
             "error": (
                 f"Transcription is unavailable: the {provider} provider has run out of "
@@ -707,6 +791,11 @@ def describe_stt_failure(
         }
 
     if exc.status_code in PROVIDER_REJECTION_STATUSES:
+        if direct_byo:
+            return 502, {
+                "error": _direct_rejection_detail(exc, direct_label),
+                "code": "stt_upstream",
+            }
         if _refusing_side(exc) == "radient":
             return 502, {
                 "error": _radient_rejection_detail(exc),

@@ -758,7 +758,7 @@ async def test_the_settings_key_changes_the_radient_output(
 async def test_mobile_voiceprint_attended_fallback_rechecks_persisted_availability_no_ambient_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """S-3: attended best-effort fallback re-checks persisted availability and ignores ambient env."""
+    """S-3: attended best-effort fallback re-checks persisted availability (no ambient env)."""
     from local_operator.providers import radient_credentials
     from local_operator.stt import VoiceLockConfig
 
@@ -827,7 +827,10 @@ async def test_mobile_voiceprint_fallback_strictly_gated_on_attended_and_fail_mo
 ) -> None:
     """Fallback runs ONLY when fail_mode=='degraded_passthrough' AND attended_composer is True."""
     from local_operator.stt import VoiceLockConfig
-    from local_operator.stt.voice_lock import CODE_PERSONAL_AUTH_REQUIRED, VoiceLockRejection
+    from local_operator.stt.voice_lock import (
+        CODE_PERSONAL_AUTH_REQUIRED,
+        VoiceLockRejection,
+    )
 
     dispatches: list[dict[str, Any]] = []
 
@@ -909,7 +912,10 @@ async def test_mobile_voiceprint_s3_never_reuploads_on_terminal_or_timeout_failu
 ) -> None:
     """S-3: never fall back or re-upload on timeout, transport error, 402/413/5xx, or unack."""
     from local_operator.stt import VoiceLockConfig
-    from local_operator.stt.voice_lock import CODE_ISOLATION_UNACKNOWLEDGED, VoiceLockRejection
+    from local_operator.stt.voice_lock import (
+        CODE_ISOLATION_UNACKNOWLEDGED,
+        VoiceLockRejection,
+    )
 
     calls = 0
 
@@ -1015,3 +1021,56 @@ async def test_clients_stt_s2_clears_raw_text_when_background_words_filtered_on_
     assert outcome.speaker_isolation is not None
     assert outcome.speaker_isolation.degraded is True
     assert outcome.speaker_isolation.degraded_reason == "low_confidence_short_audio"
+
+
+@pytest.mark.asyncio
+async def test_mobile_voiceprint_fallback_wraps_api_error_with_fallback_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MAJOR-3: fallback-leg APIError is wrapped in FallbackSttAPIError carrying fallback path."""
+    from local_operator.mobile.stt import FallbackSttAPIError
+    from local_operator.stt import VoiceLockConfig
+    from local_operator.stt.voice_lock import (
+        CODE_PERSONAL_AUTH_REQUIRED,
+        VoiceLockRejection,
+    )
+
+    upstream = APIError(
+        "quota exceeded",
+        status_code=400,
+        body='{"detail":{"status":"quota_exceeded","message":"Out of quota"}}',
+    )
+
+    async def fake_dispatch(path: str, audio: bytes, mime: str, **kwargs: Any) -> SttOutcome:
+        vl = kwargs.get("voice_lock")
+        if vl is not None and vl.mode == "voiceprint":
+            raise VoiceLockRejection(
+                CODE_PERSONAL_AUTH_REQUIRED,
+                status_code=403,
+                detail="personal OAuth required",
+            )
+        raise upstream
+
+    monkeypatch.setattr(mobile_stt, "transcribe_with_backend", fake_dispatch)
+    avail = {"available": True, "path": "provider_stt_elevenlabs", "reason": ""}
+
+    with pytest.raises(FallbackSttAPIError) as caught:
+        await transcribe_audio(
+            b"RIFFfake",
+            "audio/wav",
+            availability=avail,
+            voice_lock=VoiceLockConfig(mode="voiceprint", fail_mode="degraded_passthrough"),
+            attended_composer=True,
+        )
+    assert caught.value.fallback_path == "provider_stt_elevenlabs"
+    assert caught.value.original is upstream
+    status, body = describe_stt_failure(
+        caught.value.original,
+        provider=mobile_stt.path_provider_label(caught.value.fallback_path),
+        voiceprint=False,
+        path=caught.value.fallback_path,
+    )
+    assert status == 402
+    assert body["code"] == "stt_quota"
+    assert "ElevenLabs" in body["error"]
+    assert "Radient" not in body["error"]
