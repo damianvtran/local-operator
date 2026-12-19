@@ -379,46 +379,58 @@ class MockComputerHostServer:
                 return self._err(err_status, req_id, err_code, err_msg, details=err_details)
             self._obs_counter += 1
             obs_id = f"obs-{self._obs_counter}"
-            target = params.get("target") or {"app_id": "com.example.Notes"}
             mode = params.get("mode", "ax")
-            tree = {
-                "kind": (
-                    "diff" if mode == "ax_diff" and params.get("base_observation_id") else "full"
-                ),
-                "base_observation_id": (
-                    params.get("base_observation_id") if mode == "ax_diff" else None
-                ),
-                "nodes": [
-                    {
-                        "ref": "e1",
-                        "parent": None,
-                        "index": 0,
-                        "role": "AXWindow",
-                        "name": "Notes",
-                        "value": None,
-                        "enabled": True,
-                        "focused": True,
-                        "bounds": {"x": 0, "y": 0, "width": 800, "height": 500},
-                        "actions": ["raise"],
-                        "redacted": False,
-                    },
-                    {
-                        "ref": "e2",
-                        "parent": "e1",
-                        "index": 0,
-                        "role": "AXButton",
-                        "name": "Save",
-                        "value": None,
-                        "enabled": True,
-                        "focused": False,
-                        "bounds": {"x": 100, "y": 60, "width": 80, "height": 32},
-                        "actions": ["press"],
-                        "redacted": False,
-                    },
-                ],
-                "removed": [],
-                "truncated": False,
-            }
+            raw_target = params.get("target")
+            if raw_target is None and (
+                mode == "screenshot" or (mode == "ocr" and params.get("display_id") is not None)
+            ):
+                target: dict[str, Any] | None = None
+            else:
+                target = raw_target or {"app_id": "com.example.Notes"}
+            tree: dict[str, Any] | None = (
+                None
+                if (target is None and mode in {"screenshot", "ocr"})
+                else {
+                    "kind": (
+                        "diff"
+                        if mode == "ax_diff" and params.get("base_observation_id")
+                        else "full"
+                    ),
+                    "base_observation_id": (
+                        params.get("base_observation_id") if mode == "ax_diff" else None
+                    ),
+                    "nodes": [
+                        {
+                            "ref": "e1",
+                            "parent": None,
+                            "index": 0,
+                            "role": "AXWindow",
+                            "name": "Notes",
+                            "value": None,
+                            "enabled": True,
+                            "focused": True,
+                            "bounds": {"x": 0, "y": 0, "width": 800, "height": 500},
+                            "actions": ["raise"],
+                            "redacted": False,
+                        },
+                        {
+                            "ref": "e2",
+                            "parent": "e1",
+                            "index": 0,
+                            "role": "AXButton",
+                            "name": "Save",
+                            "value": None,
+                            "enabled": True,
+                            "focused": False,
+                            "bounds": {"x": 100, "y": 60, "width": 80, "height": 32},
+                            "actions": ["press"],
+                            "redacted": False,
+                        },
+                    ],
+                    "removed": [],
+                    "truncated": False,
+                }
+            )
             frame: dict[str, Any] | None = None
             if mode in {"window_screenshot", "screenshot"}:
                 frame = {

@@ -453,16 +453,20 @@ class ComputerUseWorkerController:
     def get_cached_observation(self, observation_id: str) -> dict[str, Any] | None:
         return self._recent_observations.get(observation_id)
 
-    def get_cached_window_titles(self, *, app_id: str) -> set[str]:
+    def get_cached_window_titles(self, *, app_id: str | None = None) -> set[str]:
         """Display vetoes only, never evidence of the current window for policy or RPCs."""
         # A diff can omit the title, and focus can omit or change the window ID.
         # Check every recent title for this app, including unscoped observations
-        # that can't safely be attributed to a different app.
-        app = normalize_app_id(app_id)
+        # that can't safely be attributed to a different app. For display-scoped
+        # captures (app_id=None), veto against all recent cached window titles.
+        app = normalize_app_id(app_id) if app_id is not None else None
         titles: set[str] = set()
         for observation in self._recent_observations.values():
             title = observation.get("window_title")
             if not isinstance(title, str) or not title:
+                continue
+            if app is None:
+                titles.add(title)
                 continue
             target = observation.get("target")
             observed_app = target.get("app_id") if isinstance(target, Mapping) else None

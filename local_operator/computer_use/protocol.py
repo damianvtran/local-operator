@@ -515,7 +515,7 @@ class CaptureStreamConfig(_WireModel):
 class ObserveParams(_WireModel):
     """Validated parameters for ``POST /observe`` including display/crop/JPEG/HFR bursts."""
 
-    target: Target
+    target: Target | None = None
     mode: ObserveMode = "ax"
     base_observation_id: str | None = None
     max_depth: int | None = Field(default=None, ge=1, le=64)
@@ -532,6 +532,19 @@ class ObserveParams(_WireModel):
     window_ms: int | None = Field(default=None, ge=1, le=30_000)
     wait_ms: int | None = Field(default=None, ge=0, le=30_000)
     include_ocr: bool | None = None
+
+    @model_validator(mode="after")
+    def _validate_target_required_for_mode(self) -> Self:
+        if self.target is None:
+            display_scoped_allowed = self.mode == "screenshot" or (
+                self.mode == "ocr" and bool((self.display_id or "").strip())
+            )
+            if not display_scoped_allowed:
+                raise ValueError(
+                    f"target is required for observe mode={self.mode!r}; "
+                    "only mode='screenshot' (or mode='ocr' with display_id) allows target=None"
+                )
+        return self
 
 
 class LeaseParams(_WireModel):

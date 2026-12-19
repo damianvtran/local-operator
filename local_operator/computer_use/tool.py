@@ -41,11 +41,11 @@ import json
 import logging
 import math
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -65,6 +65,7 @@ from local_operator.computer_use.policy import (
     PolicyDecision,
     PolicyError,
     is_hard_denied_node,
+    is_hard_denied_window_title,
     normalize_app_id,
 )
 from local_operator.computer_use.protocol import (
@@ -1046,7 +1047,7 @@ class _OpContext:
             self.controller.direct_lease = None
 
     def handle_lease_error(self, code: str) -> None:
-        if code == ErrorCode.LEASE_EXPIRED.value:
+        if code in _EXPIRED_LEASE_CODES:
             # Only an RPC carrying the bound ID can establish its expiry.
             if self.params.op in (
                 "apps",
@@ -1152,11 +1153,35 @@ class _OpContext:
         # A parent-specified window also applies before acquisition and after a pause.
         # Direct foreground input leases with cursor_scope="desktop" may
         # seamlessly switch apps/windows once the new target passes policy &
-        # guardrails, so skip intersecting effective_allowed_apps with the OLD
-        # lease target on those calls while preserving caller app_ids narrowing.
+        # guardrails, and direct foreground apps(list) / desktop display
+        # screenshots must not hide running apps or block full-display capture
+        # under the active lease's single target, while preserving explicit
+        # app_ids, tool allowed_app_ids, worker, background, and app-scoped
+        # narrowing.
         multiswitch = self._is_desktop_multiswitch_candidate()
+        is_direct_foreground_list = (
+            worker is None
+            and not self.background
+            and params.op == "apps"
+            and (params.operation or "list") == "list"
+        )
+        is_desktop_display_observe = (
+            worker is None
+            and not self.background
+            and lease is not None
+            and lease.mode == "input"
+            and lease.cursor_scope == "desktop"
+            and self.cursor_scope == "desktop"
+            and params.op == "observe"
+            and params.app_id is None
+            and params.window_id is None
+            and (
+                params.mode == "screenshot"
+                or (params.mode == "ocr" and bool((params.display_id or "").strip()))
+            )
+        )
         target = lease.target if lease else worker.target if worker else None
-        if not multiswitch:
+        if not multiswitch and not is_direct_foreground_list and not is_desktop_display_observe:
             if target and (lease or (worker and worker.app_ids and len(worker.app_ids) == 1)):
                 self.effective_allowed_apps = _effective_allowed_app_ids(
                     self.effective_allowed_apps, [target.app_id]
@@ -1175,7 +1200,8 @@ class _OpContext:
                     return _error_result(
                         ErrorCode.POLICY_DENIED.value, "Window is outside the lease scope."
                     )
-                params.window_id = target.window_id
+                if not (params.op == "observe" and params.app_id is None):
+                    params.window_id = target.window_id
         if (
             self.background
             and params.op in ("observe", "ground")
@@ -1185,6 +1211,26 @@ class _OpContext:
         return None
 
 
+_EXPIRED_LEASE_CODES: frozenset[str] = frozenset({ErrorCode.LEASE_EXPIRED.value, "lease_invalid"})
+_RpcT = TypeVar("_RpcT")
+
+
+def _is_auto_direct_input_eligible(oc: _OpContext) -> bool:
+    """Return True when a call may auto-acquire or re-acquire a direct foreground ``input`` lease.
+
+    Never touches worker leases, interrupted sessions, ``background``/``stream``
+    leases, or calls carrying an explicit ``lease_id``.
+    """
+    params = oc.params
+    return not (
+        oc.worker_record is not None
+        or oc.controller.direct_interrupted
+        or oc.background
+        or params.lease_mode in ("background", "stream")
+        or params.lease_id is not None
+    )
+
+
 async def _ensure_direct_input_lease(oc: _OpContext, target: Target) -> ToolResult | None:
     """Auto-acquire or switch a direct foreground ``input`` lease after policy passes.
 
@@ -1192,13 +1238,7 @@ async def _ensure_direct_input_lease(oc: _OpContext, target: Target) -> ToolResu
     sessions, or calls carrying an explicit ``lease_id``.
     """
     params = oc.params
-    if (
-        oc.worker_record is not None
-        or oc.controller.direct_interrupted
-        or oc.background
-        or params.lease_mode in ("background", "stream")
-        or params.lease_id is not None
-    ):
+    if not _is_auto_direct_input_eligible(oc):
         return None
 
     lease = oc.lease
@@ -1254,7 +1294,7 @@ async def _ensure_direct_input_lease(oc: _OpContext, target: Target) -> ToolResu
             worker_id=None,
         )
     except ComputerHostError as exc:
-        if exc.code not in (ErrorCode.LEASE_EXPIRED.value, ErrorCode.LEASE_REQUIRED.value):
+        if exc.code not in (*_EXPIRED_LEASE_CODES, ErrorCode.LEASE_REQUIRED.value):
             raise
     oc.clear_bound_lease()
     oc.lease = None
@@ -1325,6 +1365,44 @@ async def _ensure_direct_input_lease(oc: _OpContext, target: Target) -> ToolResu
         },
     )
     return None
+
+
+async def _call_with_direct_input_lease_retry(
+    oc: _OpContext,
+    target: Target,
+    rpc_fn: Callable[[], Awaitable[_RpcT]],
+) -> tuple[_RpcT | None, ToolResult | None]:
+    """Ensure a direct foreground ``input`` lease and transparently re-acquire ONCE on expiry.
+
+    Native companion handlers validate the lease before dispatching any focus,
+    launch, or input side effects, so retrying once after ``lease_expired`` or
+    ``lease_invalid`` is side-effect-free. Never retries on ``user_interrupted``,
+    ``desktop_busy``, ``stale_observation``, ``policy_denied``, ``permission_denied``,
+    worker leases, ``background``/``stream`` leases, interrupted sessions, or calls
+    carrying an explicit ``lease_id``.
+    """
+    if lease_err := await _ensure_direct_input_lease(oc, target):
+        return None, lease_err
+    try:
+        return await rpc_fn(), None
+    except ComputerHostError as exc:
+        if not (
+            exc.code in _EXPIRED_LEASE_CODES
+            and _is_auto_direct_input_eligible(oc)
+            and oc.lease is not None
+            and oc.lease.mode == "input"
+            and oc.controller.direct_lease in (oc.lease, None)
+        ):
+            raise
+        prev_scope = oc.lease.cursor_scope
+        oc.clear_bound_lease()
+        oc.lease = None
+        # Preserve cursor_scope across silent TTL expiry (e.g. "desktop" stays
+        # "desktop" on the next turn without forcing the caller to repeat it).
+        oc.controller.pending_direct_cursor_scope = oc.params.cursor_scope or prev_scope
+        if lease_err := await _ensure_direct_input_lease(oc, target):
+            return None, lease_err
+        return await rpc_fn(), None
 
 
 _ACTION_SCHEMA_HINTS: dict[str, str] = {
@@ -1676,7 +1754,7 @@ def _host_supports_capability(client: Any, capability: str) -> bool:
 
 def _cursor_intent(
     oc: _OpContext,
-    target: Target,
+    target: Target | None,
     actions: Sequence[ComputerAction] = (),
     cached_obs: Mapping[str, Any] | None = None,
 ) -> str | None:
@@ -1695,7 +1773,9 @@ def _cursor_intent(
         # The transcript sanitizer prints bidi/format characters as escapes;
         # prefer the host's generic label to showing those on the desktop.
         return None
-    titles = oc.controller.get_cached_window_titles(app_id=target.app_id)
+    titles = oc.controller.get_cached_window_titles(
+        app_id=target.app_id if target is not None else None
+    )
     # Keep the explicitly bound observation protected even if it left the
     # bounded cache while the action was awaiting its guardrail check.
     if cached_obs and isinstance(title := cached_obs.get("window_title"), str):
@@ -1775,20 +1855,68 @@ async def _op_apps(oc: _OpContext) -> ToolResult:
         )
         if not decision.allowed:
             return _policy_denied_result(decision, session_id=oc.session_id)
-        if lease_err := await _ensure_direct_input_lease(oc, target):
+        target_for_rpc = target
+        cursor_intent = _cursor_intent(oc, target_for_rpc)
+        result, lease_err = await _call_with_direct_input_lease_retry(
+            oc,
+            target_for_rpc,
+            lambda: oc.client.apps(
+                operation=operation,
+                cursor_intent=cursor_intent,
+                target=target_for_rpc,
+                session_id=oc.session_id,
+                turn_id=oc.turn_id,
+                worker_id=oc.worker_id,
+                lease_id=oc.effective_lease_id,
+                cursor_scope=oc.cursor_scope,
+            ),
+        )
+        if lease_err is not None:
             return lease_err
-    result = await oc.client.apps(
-        operation=operation,
-        cursor_intent=_cursor_intent(oc, target) if target is not None else None,
-        target=target,
-        session_id=oc.session_id,
-        turn_id=oc.turn_id,
-        worker_id=oc.worker_id,
-        lease_id=oc.effective_lease_id,
-        cursor_scope=oc.cursor_scope,
-    )
+        assert result is not None
+    else:
+        # Read-only app discovery still validates ComputerPolicyStore fail-closed
+        # so corrupt/symlinked policy files fail before hitting the host, and
+        # omits an auto-acquired direct foreground lease_id so expired leases
+        # never break app listing.
+        try:
+            oc.policy.list_blocked_apps()
+        except PolicyError as exc:
+            return _error_result(exc.code.value, exc.message)
+        list_lease_id = (
+            params.lease_id
+            if (oc.worker_record is None and not oc.background)
+            else oc.effective_lease_id
+        )
+        result = await oc.client.apps(
+            operation=operation,
+            cursor_intent=None,
+            target=None,
+            session_id=oc.session_id,
+            turn_id=oc.turn_id,
+            worker_id=oc.worker_id,
+            lease_id=list_lease_id,
+            cursor_scope=oc.cursor_scope,
+        )
     apps = result.get("apps") or []
-    if oc.effective_allowed_apps is not None:
+    if operation == "list":
+        filtered_apps: list[Any] = []
+        for app in apps:
+            if not isinstance(app, Mapping):
+                continue
+            app_id_val = app.get("app_id")
+            if not isinstance(app_id_val, str) or not app_id_val.strip():
+                continue
+            decision = oc.policy.check_target(
+                app_id_val,
+                session_id=oc.session_id,
+                allowed_app_ids=oc.effective_allowed_apps,
+            )
+            if decision.allowed:
+                filtered_apps.append(app)
+        apps = filtered_apps
+        result = {**result, "apps": apps}
+    elif oc.effective_allowed_apps is not None:
         apps = [
             app
             for app in apps
@@ -1860,7 +1988,7 @@ def _check_returned_observation_policy(
     oc: _OpContext,
     observation: Observation,
     *,
-    requested_app_id: str,
+    requested_app_id: str | None,
 ) -> ToolResult | None:
     """Re-verify returned observation app_id, window_title, and Secure Input."""
     # Stage-0(a): Fail closed on visual observations captured while macOS Secure
@@ -1872,6 +2000,35 @@ def _check_returned_observation_policy(
             ErrorCode.SECURE_INPUT_ACTIVE.value,
             "Secure Input is active; visual frame or OCR text refused to protect sensitive input.",
         )
+    if requested_app_id is None:
+        # Display-scoped capture: enforce fail-closed policy on any returned
+        # target app, corrupt policy files, sensitive OS titles, and scope.
+        if oc.effective_allowed_apps is not None:
+            return _error_result(
+                ErrorCode.POLICY_DENIED.value,
+                "a narrowed app_ids scope requires an explicit allowed app_id "
+                "for display-scoped observe.",
+            )
+        if observation.target is not None:
+            decision = oc.policy.check_target(
+                observation.target.app_id,
+                session_id=oc.session_id,
+                allowed_app_ids=oc.effective_allowed_apps,
+                window_title=observation.window_title,
+            )
+            if not decision.allowed:
+                return _policy_denied_result(decision, session_id=oc.session_id)
+        else:
+            try:
+                oc.policy.list_blocked_apps()
+            except PolicyError as exc:
+                return _error_result(exc.code.value, exc.message)
+            if is_hard_denied_window_title(observation.window_title):
+                return _error_result(
+                    ErrorCode.HARD_DENIED_SURFACE.value,
+                    "target window is a protected OS security or consent dialog.",
+                )
+        return None
     returned_app = observation.target.app_id if observation.target is not None else requested_app_id
     decision = oc.policy.check_target(
         returned_app,
@@ -1891,25 +2048,57 @@ def _check_returned_observation_policy(
 
 async def _op_observe(oc: _OpContext) -> ToolResult:
     params = oc.params
-    if not params.app_id:
-        return _error_result(
-            ErrorCode.INVALID_REQUEST.value,
-            "op='observe' requires app_id.",
-        )
     obs_mode = params.mode or "ax"
     if obs_mode not in ("ax", "ax_diff", "window_screenshot", "screenshot", "stream_frames", "ocr"):
         return _error_result(
             ErrorCode.INVALID_REQUEST.value,
             f"unsupported observe mode: {obs_mode!r}",
         )
-    target = Target(app_id=params.app_id, window_id=params.window_id)
-    decision = oc.policy.check_target(
-        target,
-        session_id=oc.session_id,
-        allowed_app_ids=oc.effective_allowed_apps,
+    if params.window_id is not None and not (params.app_id or "").strip():
+        return _error_result(
+            ErrorCode.INVALID_REQUEST.value,
+            "window_id requires app_id.",
+        )
+    display_scoped_allowed = obs_mode == "screenshot" or (
+        obs_mode == "ocr" and bool((params.display_id or "").strip())
     )
-    if not decision.allowed:
-        return _policy_denied_result(decision, session_id=oc.session_id)
+    requested_app_id: str | None = None
+    target: Target | None = None
+    if params.app_id is None:
+        if not display_scoped_allowed:
+            return _error_result(
+                ErrorCode.INVALID_REQUEST.value,
+                "op='observe' requires app_id.",
+            )
+        # Display-scoped visual capture mirrors record_start(scope="display"):
+        # read ComputerPolicyStore fail-closed before any host RPC, and refuse
+        # display-wide capture whenever scope is narrowed by app_ids, worker,
+        # background, or an app-scoped lease.
+        try:
+            oc.policy.list_blocked_apps()
+        except PolicyError as exc:
+            return _error_result(exc.code.value, exc.message)
+        if oc.effective_allowed_apps is not None:
+            return _error_result(
+                ErrorCode.POLICY_DENIED.value,
+                "a narrowed app_ids scope requires an explicit allowed app_id "
+                "for display-scoped observe.",
+            )
+    else:
+        if not params.app_id.strip():
+            return _error_result(
+                ErrorCode.INVALID_REQUEST.value,
+                "op='observe' requires app_id.",
+            )
+        requested_app_id = params.app_id
+        target = Target(app_id=requested_app_id, window_id=params.window_id)
+        decision = oc.policy.check_target(
+            target,
+            session_id=oc.session_id,
+            allowed_app_ids=oc.effective_allowed_apps,
+        )
+        if not decision.allowed:
+            return _policy_denied_result(decision, session_id=oc.session_id)
     crop_rect: Rect | None = None
     if params.crop is not None:
         try:
@@ -1935,6 +2124,11 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
 
     base_id = params.base_observation_id
     base_obs = oc.controller.get_cached_observation(base_id) if base_id else None
+    observe_lease_id = (
+        params.lease_id
+        if (target is None and oc.worker_record is None and not oc.background)
+        else oc.effective_lease_id
+    )
     observation: Observation = await oc.client.observe(
         target=target,
         cursor_intent=_cursor_intent(oc, target, cached_obs=base_obs),
@@ -1956,25 +2150,28 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
         include_ocr=params.include_ocr,
         turn_id=oc.turn_id,
         worker_id=oc.worker_id,
-        lease_id=oc.effective_lease_id,
+        lease_id=observe_lease_id,
         cursor_scope=oc.cursor_scope,
     )
     # Re-check returned observation target, window_title, and Secure Input before
     # caching or emitting any content.
-    post_err = _check_returned_observation_policy(oc, observation, requested_app_id=params.app_id)
+    post_err = _check_returned_observation_policy(
+        oc, observation, requested_app_id=requested_app_id
+    )
     if post_err is not None:
         return post_err
 
-    obs_app_id = observation.target.app_id if observation.target is not None else params.app_id
+    obs_app_id = observation.target.app_id if observation.target is not None else requested_app_id
     obs_window_id = (
         observation.target.window_id if observation.target is not None else params.window_id
     )
     blocks: list[Content] = []
+    if obs_app_id is not None:
+        scope_label = f"app={obs_app_id}" + (f" window={obs_window_id}" if obs_window_id else "")
+    else:
+        scope_label = f"display={params.display_id or 'primary'}"
     text_lines = [
-        f"Observation {observation.observation_id} "
-        f"(app={obs_app_id}"
-        + (f" window={obs_window_id}" if obs_window_id else "")
-        + f" mode={observation.mode})"
+        f"Observation {observation.observation_id} ({scope_label} mode={observation.mode})"
     ]
     if observation.stream_telemetry is not None:
         tel = observation.stream_telemetry
@@ -2888,22 +3085,26 @@ async def _op_act(oc: _OpContext) -> ToolResult:
     if guard_refusal is not None:
         return _error_result(ErrorCode.POLICY_DENIED.value, guard_refusal)
 
-    if lease_err := await _ensure_direct_input_lease(oc, rpc_target):
-        return lease_err
-
     cursor_intent = _cursor_intent(oc, rpc_target, [parsed_action], cached_obs)
-    receipt = await oc.client.act(
-        action=parsed_action,
-        cursor_intent=cursor_intent,
-        target=rpc_target,
-        settle=params.settle,
-        return_diff=params.return_diff,
-        session_id=oc.session_id,
-        turn_id=oc.turn_id,
-        worker_id=oc.worker_id,
-        lease_id=oc.effective_lease_id,
-        cursor_scope=oc.cursor_scope,
+    receipt, lease_err = await _call_with_direct_input_lease_retry(
+        oc,
+        rpc_target,
+        lambda: oc.client.act(
+            action=parsed_action,
+            cursor_intent=cursor_intent,
+            target=rpc_target,
+            settle=params.settle,
+            return_diff=params.return_diff,
+            session_id=oc.session_id,
+            turn_id=oc.turn_id,
+            worker_id=oc.worker_id,
+            lease_id=oc.effective_lease_id,
+            cursor_scope=oc.cursor_scope,
+        ),
     )
+    if lease_err is not None:
+        return lease_err
+    assert receipt is not None
     receipt_dump = receipt.model_dump(mode="json")
     detail_suffix = (
         f": {json.dumps(receipt.details, ensure_ascii=False)}" if receipt.details else ""
@@ -3062,21 +3263,27 @@ async def _op_batch(oc: _OpContext) -> ToolResult:
             )
 
     assert rpc_target is not None
-    if lease_err := await _ensure_direct_input_lease(oc, rpc_target):
-        return lease_err
     cursor_intent = _cursor_intent(oc, rpc_target, parsed_actions, cached_obs)
-    result = await oc.client.batch(
-        actions=parsed_actions,
-        cursor_intent=cursor_intent,
-        target=rpc_target,
-        settle=params.settle,
-        return_diff=params.return_diff,
-        session_id=oc.session_id,
-        turn_id=oc.turn_id,
-        worker_id=oc.worker_id,
-        lease_id=oc.effective_lease_id,
-        cursor_scope=oc.cursor_scope,
+    batch_target = rpc_target
+    result, lease_err = await _call_with_direct_input_lease_retry(
+        oc,
+        batch_target,
+        lambda: oc.client.batch(
+            actions=parsed_actions,
+            cursor_intent=cursor_intent,
+            target=batch_target,
+            settle=params.settle,
+            return_diff=params.return_diff,
+            session_id=oc.session_id,
+            turn_id=oc.turn_id,
+            worker_id=oc.worker_id,
+            lease_id=oc.effective_lease_id,
+            cursor_scope=oc.cursor_scope,
+        ),
     )
+    if lease_err is not None:
+        return lease_err
+    assert result is not None
     completed = int(result.get("completed", len(parsed_actions)))
     text_parts = [f"Batch completed {completed}/{len(parsed_actions)} action(s)."]
 
@@ -3213,19 +3420,45 @@ async def _op_lease_update(oc: _OpContext) -> ToolResult:
 
 
 async def _op_lease_release(oc: _OpContext) -> ToolResult:
-    result = await oc.client.lease_release(
-        lease_id=oc.effective_lease_id,
-        session_id=oc.session_id,
-        turn_id=oc.turn_id,
-        worker_id=oc.worker_id,
-    )
+    released_id = oc.effective_lease_id
+    try:
+        result = await oc.client.lease_release(
+            lease_id=released_id,
+            session_id=oc.session_id,
+            turn_id=oc.turn_id,
+            worker_id=oc.worker_id,
+        )
+    except ComputerHostError as exc:
+        # Releasing this session's own already-expired bound lease is idempotent:
+        # clear local state so subsequent calls start clean. Explicit lease_id
+        # calls, unbound calls, user_interrupted, owner mismatches, and policy
+        # denials continue to surface errors normally.
+        if oc.params.lease_id is None and oc.lease is not None and exc.code in _EXPIRED_LEASE_CODES:
+            oc.clear_bound_lease()
+            oc.lease = None
+            if oc.worker_record is None:
+                oc.controller.pending_direct_cursor_scope = None
+            oc.record_event(
+                "lease_released",
+                summary=f"Lease {released_id or 'active'} already expired; cleared",
+                data={"lease_id": released_id, "already_expired": True},
+            )
+            return _ok_result(
+                content=[TextContent(text="Desktop lease already expired; cleared.")],
+                details={
+                    "released": True,
+                    "already_expired": True,
+                    "lease_id": released_id,
+                },
+            )
+        raise
     oc.clear_bound_lease()
     if oc.worker_record is None:
         oc.controller.pending_direct_cursor_scope = None
     oc.record_event(
         "lease_released",
-        summary=f"Released lease {oc.effective_lease_id or 'active'}",
-        data={"lease_id": oc.effective_lease_id},
+        summary=f"Released lease {released_id or 'active'}",
+        data={"lease_id": released_id},
     )
     return _ok_result(
         content=[TextContent(text="Released desktop lease.")],
