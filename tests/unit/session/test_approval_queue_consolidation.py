@@ -978,6 +978,34 @@ async def test_attached_session_old_owner_fallback_legacy_mirror_and_refusals() 
             await refusal_facade.answer_gate("r2", approved=True)
 
 
+@pytest.mark.asyncio
+async def test_attached_session_minimal_store_double_without_pending_gates() -> None:
+    """Minimal store doubles exposing only ``pending_gate`` still answer via ``answer_gate``."""
+
+    class _MinimalStore:
+        def __init__(self, gate: PendingGateState | None) -> None:
+            self.gate = gate
+
+        @property
+        def pending_gate(self) -> PendingGateState | None:
+            return self.gate
+
+    gate = PendingGateState.model_validate(_gate_dict("r-minimal"))
+    client = SimpleNamespace(
+        connected=True,
+        approval_answer=AsyncMock(return_value="approved"),
+    )
+    facade = AttachedSession.__new__(AttachedSession)
+    facade._frontend_store = _MinimalStore(gate)  # type: ignore[assignment]
+    facade._client = client  # type: ignore[assignment]
+
+    assert facade.pending_gates is None
+    assert await facade.answer_gate("r-minimal", approved=True) == "approved"
+    client.approval_answer.assert_awaited_once()
+    with pytest.raises(ValueError, match="no longer pending"):
+        await facade.answer_gate("r-other", approved=True)
+
+
 def test_attached_pending_request_roundtrips_new_descriptors() -> None:
     gate = PendingGateState.model_validate(
         stamp_gate_payload(

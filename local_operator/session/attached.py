@@ -11370,12 +11370,13 @@ class AttachedSession:
     def pending_gates(self) -> Any:
         """The blocking pending-gate queue without cloning canonical state.
 
-        Returns ``None`` when an older owner does not publish ``pending_gates``,
-        or an immutable tuple of ``PendingGateState`` rows once published.
+        Returns ``None`` when an older owner does not publish ``pending_gates``
+        or a minimal store double exposes only ``pending_gate``, or an
+        immutable tuple of ``PendingGateState`` rows once published.
         """
         if self._frontend_store is None:
             raise RuntimeError("frontend state has not synchronized")
-        return self._frontend_store.pending_gates
+        return getattr(self._frontend_store, "pending_gates", None)
 
     @property
     def queued_engine_live(self) -> bool:
