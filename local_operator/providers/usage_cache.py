@@ -68,6 +68,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import sqlite3
 import time
 import uuid
@@ -162,6 +163,10 @@ CREATE TABLE IF NOT EXISTS usage_fetch_leases (
 #: re-corrupts a fresh file every time would otherwise fill the config dir with
 #: ``.corrupt-*`` copies; past this the store goes back to plain "unavailable".
 USAGE_CACHE_MAX_HEALS = 3
+
+#: Longest a heal waits for a peer that is mid-quarantine before giving up
+#: (the next failing call retries).
+USAGE_CACHE_HEAL_LOCK_WAIT_S = 2.0
 
 #: SQLite primary result codes that mean the FILE is damaged (not busy, locked,
 #: full or an I/O hiccup — those are transient and never trigger a quarantine).
@@ -461,6 +466,10 @@ class UsageCacheStore:
         #: Quarantine-and-rebuild cycles done by THIS store (bounded, see
         #: :data:`USAGE_CACHE_MAX_HEALS`).
         self._heals = 0
+        #: ``(st_dev, st_ino)`` of the file the writable connection opened, so a
+        #: peer's quarantine-and-rebuild (a NEW inode at the same path) is noticed
+        #: instead of this process quietly working in the moved-aside file.
+        self._conn_identity: tuple[int, int] | None = None
 
     # -- connection ----------------------------------------------------------
     def _connect(self) -> sqlite3.Connection | None:
@@ -476,7 +485,10 @@ class UsageCacheStore:
             if self._conn is None:
                 return self._connect_routing_reader()
         if self._conn is not None:
-            return self._conn
+            if self._read_only or not self._file_replaced():
+                return self._conn
+            # A peer healed the file; drop our handle on the old inode and reopen.
+            self._drop_connection()
         if self._read_only:
             # Read-only open: no mkdir, no O_CREAT, no WAL PRAGMA, no schema
             # DDL, no commit, no chmod — a phone GET must not write. An absent
@@ -523,7 +535,28 @@ class UsageCacheStore:
                 logger.debug("usage cache: cannot open %s", self._db_path, exc_info=True)
                 return None
         self._conn = conn
+        self._conn_identity = self._file_identity()
         return conn
+
+    def _file_identity(self) -> tuple[int, int] | None:
+        try:
+            st = os.stat(self._db_path)
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino)
+
+    def _file_replaced(self) -> bool:
+        """True when the path no longer names the file this connection opened."""
+        return self._conn_identity is not None and self._file_identity() != self._conn_identity
+
+    def _drop_connection(self) -> None:
+        conn, self._conn = self._conn, None
+        self._conn_identity = None
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                logger.debug("usage cache: close failed", exc_info=True)
 
     def _open_writable(self) -> sqlite3.Connection:
         """Create/open the writable database (0600, WAL, schema); raises on failure."""
@@ -594,36 +627,43 @@ class UsageCacheStore:
         return not (len(rows) == 1 and str(rows[0][0]).lower() == "ok")
 
     def _quarantine_corrupt_db(self, exc: BaseException) -> bool:
-        """Move the db and its ``-wal``/``-shm`` to ``.corrupt-<ts>``; warn once.
+        """Keep the damaged files as ``.corrupt-<ts>``, clear the path, warn once.
 
         Serialised across processes by a ``flock`` on a sidecar lock file, and
         re-verified under the lock, so two sessions that notice the same damage
         at once cannot move a healthy file the first one just rebuilt.
+
+        The evidence is COPIED before any connection is closed: closing the last
+        WAL-mode connection checkpoints into the main file and deletes
+        ``-wal``/``-shm``, which would alter exactly the bytes worth keeping.
         """
-        conn, self._conn = self._conn, None
-        if conn is not None:
-            try:
-                conn.close()
-            except sqlite3.Error:
-                logger.debug("usage cache: close before quarantine failed", exc_info=True)
         lock_fd = self._acquire_heal_lock()
+        if lock_fd is None:
+            return False  # a peer is mid-heal and not finishing; try again later
+        copies: list[Path] = []
         try:
-            if not self._db_is_corrupt():
-                # A peer already healed it (or it was transient): nothing to move.
-                # Counts as healed so the caller reconnects to whatever is there now.
-                return True
             if not self._db_path.is_file():
-                return False  # only ever a regular FILE is moved, never a directory
-            stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}"
-            quarantine = self._db_path.with_name(f"{self._db_path.name}.corrupt-{stamp}")
-            os.replace(self._db_path, quarantine)
-            for suffix in ("-wal", "-shm"):
-                sidecar = self._db_path.with_name(self._db_path.name + suffix)
-                if sidecar.exists():
-                    os.replace(sidecar, quarantine.with_name(quarantine.name + suffix))
+                self._drop_connection()
+                return False  # only ever a regular FILE is touched, never a directory
+            quarantine = self._quarantine_path()
+            for suffix in ("", "-wal", "-shm"):
+                source = self._db_path.with_name(self._db_path.name + suffix)
+                if source.is_file():
+                    target = quarantine.with_name(quarantine.name + suffix)
+                    shutil.copy2(source, target)
+                    copies.append(target)
+            self._drop_connection()
+            if not self._db_is_corrupt():
+                # A peer already healed it (or it was transient): keep nothing,
+                # reconnect to whatever is on disk now.
+                for copy in copies:
+                    copy.unlink(missing_ok=True)
+                return True
+            for suffix in ("", "-wal", "-shm"):
+                self._db_path.with_name(self._db_path.name + suffix).unlink(missing_ok=True)
             self._heals += 1
             logger.warning(
-                "usage cache: %s was corrupt (%s); moved it aside to %s and rebuilt an empty "
+                "usage cache: %s was corrupt (%s); kept it as %s and rebuilt an empty "
                 "cache. Cached quota numbers refill on the next refresh.",
                 self._db_path,
                 exc,
@@ -633,12 +673,30 @@ class UsageCacheStore:
         finally:
             self._release_heal_lock(lock_fd)
 
+    def _quarantine_path(self) -> Path:
+        """A ``.corrupt-<ts>`` name no earlier quarantine already holds."""
+        stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}"
+        base = self._db_path.name + ".corrupt-" + stamp
+        candidate = self._db_path.with_name(base)
+        n = 1
+        while any(
+            candidate.with_name(candidate.name + suffix).exists() for suffix in ("", "-wal", "-shm")
+        ):
+            n += 1
+            candidate = self._db_path.with_name(f"{base}-{n}")
+        return candidate
+
     def _acquire_heal_lock(self) -> int | None:
-        """Best-effort exclusive ``flock`` on ``<db>.heal.lock``; None when unavailable."""
+        """Exclusive ``flock`` on ``<db>.heal.lock``, bounded wait.
+
+        Returns the held fd; ``-1`` when no lock mechanism exists here (the
+        ``quick_check`` re-verify still guards a healthy file); ``None`` when a
+        peer held it past the wait, so the caller does not heal this time.
+        """
         try:
             import fcntl
         except ImportError:  # pragma: no cover — Windows has no fcntl
-            return None
+            return -1
         try:
             fd = os.open(
                 self._db_path.with_name(self._db_path.name + ".heal.lock"),
@@ -646,17 +704,24 @@ class UsageCacheStore:
                 0o600,
             )
         except OSError:
-            return None
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        except OSError:
-            os.close(fd)
-            return None
-        return fd
+            return -1
+        deadline = time.monotonic() + USAGE_CACHE_HEAL_LOCK_WAIT_S
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(fd)
+                    return None
+                time.sleep(0.05)
+            except OSError:
+                os.close(fd)
+                return -1
 
     @staticmethod
     def _release_heal_lock(fd: int | None) -> None:
-        if fd is not None:
+        if fd is not None and fd >= 0:
             try:
                 os.close(fd)  # closing drops the flock
             except OSError:
@@ -712,6 +777,7 @@ class UsageCacheStore:
         if self._conn is not None:
             self._conn.close()
             self._conn = None
+        self._conn_identity = None
         # AuthStore closes its optional reader after each ranking. Retry a
         # temporary availability failure on the NEXT ranking, never per account.
         self._routing_read_unavailable = False
