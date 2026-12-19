@@ -1205,6 +1205,12 @@ def _param(form: str, env: Mapping[str, str], home: str, out: Expanded, depth: i
         inner = form[2:-1]
     else:
         inner = form[1:]
+    if inner == "$":
+        # POSIX ``$$`` (current shell PID) always expands to non-empty ASCII
+        # digits: it can never contain ``/``, ``..``, whitespace, or expand
+        # empty, and cannot be reassigned or unset in any POSIX shell.
+        out.opaque = True
+        return OPAQUE_MARK
     if _NAME_RE.fullmatch(inner):
         value = env.get(inner)
         if value is None or value == "":
