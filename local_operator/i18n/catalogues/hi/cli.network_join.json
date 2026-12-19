@@ -1,4 +1,8 @@
 {
+  "cli.network_join.attestation_missing_field": "प्रमाणन फ़ाइल {path} में गैर-खाली “{field}” फ़ील्ड नहीं है",
+  "cli.network_join.attestation_not_json": "प्रमाणन फ़ाइल {path} JSON नहीं है",
+  "cli.network_join.attestation_not_object": "प्रमाणन फ़ाइल {path} JSON ऑब्जेक्ट नहीं है",
   "cli.network_join.attestation_requires_automated": "--attestation एक पूल सदस्य को स्वीकार करता है, जिसके लिए इंतज़ार करने का कोई कोड नहीं होता; --automated जोड़ें",
+  "cli.network_join.attestation_unreadable": "प्रमाणन फ़ाइल {path} पढ़ी नहीं जा सकी ({error})",
   "cli.network_join.flag_attestation": "पूल अनुमति का प्रमाणन: वह फ़ाइल जिसे प्रोविज़निंग प्लेन ने लिखा (JSON जिसमें payload_b64, signature और key_id हों)। --automated आवश्यक"
 }

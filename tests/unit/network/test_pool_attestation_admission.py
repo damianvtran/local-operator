@@ -1391,3 +1391,66 @@ def test_attestation_cli_copy_localizes_help_and_usage_error(
     assert rc == 2
     assert "--attestation" in captured.err and "--automated" in captured.err
     assert "ajoutez --automated" in captured.err
+
+
+def test_read_pool_attestation_refusals_localize(tmp_path: Path) -> None:
+    """All four `_read_pool_attestation` MeshRefusal sentences render via `cli.network_join`."""
+    from local_operator.i18n.text import active_locale, set_active_locale
+    from local_operator.network import cli as network_cli
+
+    missing = tmp_path / "missing.json"
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not json", encoding="utf-8")
+    not_obj = tmp_path / "list.json"
+    not_obj.write_text("[]", encoding="utf-8")
+    missing_field = tmp_path / "partial.json"
+    missing_field.write_text(json.dumps({"payload_b64": "x", "signature": "y"}), encoding="utf-8")
+
+    previous = active_locale()
+    try:
+        set_active_locale("en")
+        with pytest.raises(types.MeshRefusal) as exc_en_read:
+            network_cli._read_pool_attestation(str(missing))  # noqa: SLF001
+        assert exc_en_read.value.code == "attestation_unreadable"
+        assert str(missing) in str(exc_en_read.value)
+        assert "FileNotFoundError" in str(exc_en_read.value)
+
+        with pytest.raises(types.MeshRefusal) as exc_en_json:
+            network_cli._read_pool_attestation(str(bad_json))  # noqa: SLF001
+        assert exc_en_json.value.code == "attestation_malformed"
+        assert str(bad_json) in str(exc_en_json.value) and "JSON" in str(exc_en_json.value)
+
+        with pytest.raises(types.MeshRefusal) as exc_en_obj:
+            network_cli._read_pool_attestation(str(not_obj))  # noqa: SLF001
+        assert exc_en_obj.value.code == "attestation_malformed"
+        assert "JSON object" in str(exc_en_obj.value)
+
+        with pytest.raises(types.MeshRefusal) as exc_en_field:
+            network_cli._read_pool_attestation(str(missing_field))  # noqa: SLF001
+        assert exc_en_field.value.code == "attestation_malformed"
+        assert "'key_id'" in str(exc_en_field.value)
+
+        set_active_locale("fr")
+        with pytest.raises(types.MeshRefusal) as exc_fr_read:
+            network_cli._read_pool_attestation(str(missing))  # noqa: SLF001
+        assert exc_fr_read.value.code == "attestation_unreadable"
+        assert str(exc_fr_read.value) != str(exc_en_read.value)
+        assert str(missing) in str(exc_fr_read.value)
+        assert "FileNotFoundError" in str(exc_fr_read.value)
+
+        with pytest.raises(types.MeshRefusal) as exc_fr_json:
+            network_cli._read_pool_attestation(str(bad_json))  # noqa: SLF001
+        assert str(exc_fr_json.value) != str(exc_en_json.value)
+        assert "JSON" in str(exc_fr_json.value)
+
+        with pytest.raises(types.MeshRefusal) as exc_fr_obj:
+            network_cli._read_pool_attestation(str(not_obj))  # noqa: SLF001
+        assert str(exc_fr_obj.value) != str(exc_en_obj.value)
+        assert "objet JSON" in str(exc_fr_obj.value)
+
+        with pytest.raises(types.MeshRefusal) as exc_fr_field:
+            network_cli._read_pool_attestation(str(missing_field))  # noqa: SLF001
+        assert str(exc_fr_field.value) != str(exc_en_field.value)
+        assert "key_id" in str(exc_fr_field.value) and "{field}" not in str(exc_fr_field.value)
+    finally:
+        set_active_locale(previous)

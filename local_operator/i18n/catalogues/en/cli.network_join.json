@@ -1,4 +1,8 @@
 {
+  "cli.network_join.attestation_missing_field": "the attestation file {path} has no non-empty ''{field}''",
+  "cli.network_join.attestation_not_json": "the attestation file {path} is not JSON",
+  "cli.network_join.attestation_not_object": "the attestation file {path} is not a JSON object",
   "cli.network_join.attestation_requires_automated": "--attestation admits a pool member, which has no code to wait for; add --automated",
+  "cli.network_join.attestation_unreadable": "the attestation file {path} could not be read ({error})",
   "cli.network_join.flag_attestation": "A pool grant's attestation: the file the provisioning plane wrote (JSON with payload_b64, signature and key_id). Requires --automated"
 }

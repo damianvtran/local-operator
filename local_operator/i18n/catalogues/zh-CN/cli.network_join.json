@@ -1,4 +1,8 @@
 {
+  "cli.network_join.attestation_missing_field": "证明文件{path}没有非空的“{field}”字段",
+  "cli.network_join.attestation_not_json": "证明文件{path}不是JSON",
+  "cli.network_join.attestation_not_object": "证明文件{path}不是JSON对象",
   "cli.network_join.attestation_requires_automated": "--attestation用于接纳池成员，没有可等待的验证码；请添加--automated",
+  "cli.network_join.attestation_unreadable": "无法读取证明文件{path}（{error}）",
   "cli.network_join.flag_attestation": "池授权的证明：置备平面写入的文件（包含payload_b64、signature和key_id的JSON）。需要--automated"
 }

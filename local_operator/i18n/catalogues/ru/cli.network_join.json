@@ -1,4 +1,8 @@
 {
+  "cli.network_join.attestation_missing_field": "в файле аттестации {path} нет непустого поля «{field}»",
+  "cli.network_join.attestation_not_json": "файл аттестации {path} не является JSON",
+  "cli.network_join.attestation_not_object": "файл аттестации {path} не является объектом JSON",
   "cli.network_join.attestation_requires_automated": "--attestation допускает участника пула — у него нет кода, который нужно ждать; добавьте --automated",
+  "cli.network_join.attestation_unreadable": "не удалось прочитать файл аттестации {path} ({error})",
   "cli.network_join.flag_attestation": "Аттестация разрешения пула: файл, записанный плоскостью провижининга (JSON с payload_b64, signature и key_id). Требует --automated"
 }
