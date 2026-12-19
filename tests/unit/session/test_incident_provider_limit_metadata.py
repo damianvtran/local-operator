@@ -359,6 +359,45 @@ async def test_matching_typed_failure_is_direct_billing_evidence(
 
 
 @pytest.mark.asyncio
+async def test_typed_failure_and_provider_limit_details_coexist_without_touching_prose(
+    tmp_path: Path,
+) -> None:
+    """Both additive blocks land from ONE call, under their own keys.
+
+    Main's ``details["provider_failure"]`` (typed request evidence for the
+    Switch Model CTA) and this PR's ``details["provider_limit"]`` (account-level
+    quota metadata) are independent consumers of the same typed failure. A merge
+    that kept only one writer would still pass every single-block test, so pin
+    the pair together, and pin that neither alters the prose ``text``/``raw``
+    that ``incidents.classify_incident`` and the model context replay.
+    """
+    raw = "out of credits (HTTP 402): insufficient credits"
+    failure = ProviderFailure(
+        provider="deepseek", model_id="deepseek-chat", kind="billing", status=402
+    )
+    (tmp_path / "typed").mkdir()
+    (tmp_path / "plain").mkdir()
+    typed = await _journal(
+        tmp_path / "typed",
+        raw,
+        provider="deepseek",
+        model="deepseek-chat",
+        provider_failure=failure,
+    )
+    plain = await _journal(tmp_path / "plain", raw, provider="deepseek", model="deepseek-chat")
+
+    _expect_direct(typed, provider="deepseek", model="deepseek-chat", brand="DeepSeek")
+    payload = typed["provider_failure"]
+    assert payload["version"] == 1
+    assert (payload["provider"], payload["model_id"]) == ("deepseek", "deepseek-chat")
+    assert (payload["kind"], payload["status"]) == ("billing", 402)
+    # The typed block is a PRODUCT of the typed failure; with none supplied it is
+    # absent, and the prose is byte-identical either way.
+    assert "provider_failure" not in plain
+    assert (typed["text"], typed["raw"]) == (plain["text"], plain["raw"])
+
+
+@pytest.mark.asyncio
 async def test_real_failed_turn_threads_typed_evidence_and_failover_attribution(
     tmp_path: Path,
 ) -> None:
