@@ -39,6 +39,9 @@ from tests.unit.session.runtime.test_serving import _AccessSession
 
 SELECTOR = "openai/gpt-6.1-sol"
 
+# THROWAWAY DIAGNOSTIC (do not merge): see tests/retention_probe.py.
+_RETENTION_DIAG_ITERATIONS = 15
+
 
 @pytest.fixture(autouse=True)
 def _fresh_receipts() -> Any:
@@ -475,41 +478,51 @@ async def test_disposing_session_directly_unsubscribes_handle_listeners(
 
         return _gen()
 
-    before_access = list(effective._listeners)
-    watcher = ConfigWatcher(tmp_path)
-    session = Session(
-        model=ModelSpec(provider="test", model_id="m", context_window=100_000),
-        stream_fn=_empty_stream,
-        tools=[],
-        transcript=Transcript(tmp_path / "sess"),
-        cwd=str(tmp_path),
-        system_blocks_provider=lambda: ["stable", "env"],
-    )
-    handle = ServingSessionHandle(
-        session, asyncio.get_running_loop(), cwd=str(tmp_path), config_dir=tmp_path
-    )
-    handle.follow_config(watcher)
-    secret_closed: list[bool] = []
-    handle._secret_registration = SimpleNamespace(  # type: ignore[assignment]
-        close=lambda: secret_closed.append(True)
-    )
-    handle_ref = weakref.ref(handle)
+    from tests import retention_probe  # THROWAWAY DIAGNOSTIC
 
-    assert len(effective._listeners) == len(before_access) + 1
-    assert len(watcher._listeners) == 1
+    # THROWAWAY DIAGNOSTIC: the original body, unchanged and with every assertion kept,
+    # runs ``_RETENTION_DIAG_ITERATIONS`` times in this one test (fresh objects each
+    # time, iteration 0 identical to the original) to raise the per-CI-run hit rate.
+    for iteration in range(_RETENTION_DIAG_ITERATIONS):
+        before_access = list(effective._listeners)
+        watcher = ConfigWatcher(tmp_path)
+        session = Session(
+            model=ModelSpec(provider="test", model_id="m", context_window=100_000),
+            stream_fn=_empty_stream,
+            tools=[],
+            transcript=Transcript(tmp_path / ("sess" if iteration == 0 else f"sess{iteration}")),
+            cwd=str(tmp_path),
+            system_blocks_provider=lambda: ["stable", "env"],
+        )
+        handle = ServingSessionHandle(
+            session, asyncio.get_running_loop(), cwd=str(tmp_path), config_dir=tmp_path
+        )
+        handle.follow_config(watcher)
+        secret_closed: list[bool] = []
+        handle._secret_registration = SimpleNamespace(  # type: ignore[assignment]
+            close=lambda: secret_closed.append(True)
+        )
+        handle_ref = weakref.ref(handle)
 
-    await session.dispose()
+        assert len(effective._listeners) == len(before_access) + 1
+        assert len(watcher._listeners) == 1
 
-    assert effective._listeners == before_access
-    assert len(watcher._listeners) == 0
-    assert secret_closed == [True]
-    assert handle._secret_registration is None
+        await session.dispose()
 
-    # Dropping local references must now allow the handle to be collected.
-    del handle
-    del session
-    gc.collect()
-    assert handle_ref() is None
+        assert effective._listeners == before_access
+        assert len(watcher._listeners) == 0
+        assert secret_closed == [True]
+        assert handle._secret_registration is None
+
+        # Dropping local references must now allow the handle to be collected.
+        del handle
+        del session
+        collected = gc.collect()
+        # THROWAWAY DIAGNOSTIC: replaces ``assert handle_ref() is None``; on a survivor it
+        # prints what holds it, then still raises AssertionError.
+        await retention_probe.assert_collected(
+            handle_ref, label="handle", iteration=iteration, first_collect=collected
+        )
 
 
 @pytest.mark.asyncio
