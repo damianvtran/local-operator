@@ -539,15 +539,16 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "segment, which a code is.",
     ),
     "local_operator/guardrails/provenance.py": (
-        4,
+        5,
         "LEDGER_DIRNAME ('guardrails'), LEDGER_FILENAME ('created.sqlite') and "
         "LINEAGE_FILENAME ('lineage.jsonl') name the delete guard's per-DEVICE records "
         "under <config>/guardrails/, never an entry of a session directory: the "
         "creation ledger pins this device's inodes and the lineage registry is written "
         "by this device's spawn sites, so neither may travel with a session copy. "
-        "_TERRAFORM_DATA_DIR ('.terraform') is the name of Terraform's data dir INSIDE "
-        "a worktree being removed, matched while judging ignored payload; nothing is "
-        "written under it and it is no entry of a session directory.",
+        "_TERRAFORM_DATA_DIR ('.terraform') and _HELM_CHARTS_DIR ('charts') name "
+        "Terraform's data dir and unpacked Helm chart cache dirs INSIDE a worktree "
+        "being removed, matched while judging ignored payload; nothing is written "
+        "under either and neither is an entry of a session directory.",
     ),
     "local_operator/guardrails/removals.py": (
         1,
