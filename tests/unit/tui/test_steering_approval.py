@@ -655,10 +655,27 @@ async def test_interrupt_denies_a_parked_approval() -> None:
         ask = await _booted_gate(pilot, session)
         session.streaming = True
         pending = asyncio.ensure_future(ask("bash", "run: sleep 99"))
-        await pilot.pause()
+        # Wait for the card to be mounted and focused — the condition wait its
+        # siblings use — so the interrupt lands on a genuinely parked approval
+        # (`_settle_live_approval` only has a prompt to resolve once it is live)
+        # rather than racing a single pause against the mount round trip.
+        for _ in range(100):
+            if isinstance(app.screen.focused, ApprovalPrompt):
+                break
+            await pilot.pause()
+        assert isinstance(app.screen.focused, ApprovalPrompt)
+        assert app._live_prompt() is app._approval, "the approval is not the live prompt"
 
         app.action_interrupt()
-        assert await asyncio.wait_for(pending, 2) is False
+        # Wait on the condition, not a fixed 2 s wall bound: the interrupt
+        # resolves the prompt synchronously, but the awaiting task only settles
+        # on later loop turns, and CI's shard timer expired before it did.
+        for _ in range(200):
+            if pending.done():
+                break
+            await pilot.pause()
+        assert pending.done(), "the parked approval never settled after the interrupt"
+        assert pending.result() is False
         assert session.aborts == ["interrupted"]
 
 
