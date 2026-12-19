@@ -23,6 +23,7 @@ from local_operator.computer_use.protocol import (
 )
 from local_operator.computer_use.system1 import (
     DANGER_ZONE_IMAGES_HEADER,
+    DEFAULT_VERTEX_VISION_MODEL,
     JEV_MAX_SIDE_PX,
     JEV_MIN_SIDE_PX,
     NormalizedBox,
@@ -721,7 +722,7 @@ async def test_route_status_is_strictly_local_and_honors_permits_local_oauth(
         assert info_denied["system1_available"] is False
         assert info_denied["available_routes"] == []
         assert denied_store.oauth_access_called is False
-        assert await adapter_denied._vertex_access("gemini-3.1-flash-lite") is None
+        assert await adapter_denied._vertex_access(DEFAULT_VERTEX_VISION_MODEL) is None
     finally:
         await adapter_denied.aclose()
 
@@ -737,7 +738,10 @@ async def test_route_status_is_strictly_local_and_honors_permits_local_oauth(
         info_allowed = await adapter_allowed.route_status()
         assert info_allowed["system1_available"] is True
         assert info_allowed["native_system1_available"] is False
-        assert info_allowed["preferred_system1_route"] == "google-vertex:gemini-3.1-flash-lite"
+        assert (
+            info_allowed["preferred_system1_route"]
+            == f"google-vertex:{DEFAULT_VERTEX_VISION_MODEL}"
+        )
         assert allowed_store.oauth_access_called is False
     finally:
         await adapter_allowed.aclose()
