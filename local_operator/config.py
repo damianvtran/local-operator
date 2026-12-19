@@ -1068,6 +1068,19 @@ DEFAULT_CONFIG = Config(
                 "inherit": [],
                 "exclude": [],
             },
+            # Local Operator Computer two-layer runtime defaults (arch spec §2 Fix #7).
+            # Empty ``model_effort`` triggers ComputerSession's automatic responsive
+            # policy (caps heavy global efforts high/xhigh/max to ``low`` when on the
+            # model ladder); explicit values win when valid on the model ladder.
+            # ``worker_tier`` selects the fast tier for ComputerUseWorker children
+            # ("mid" default, "mini" allowed). ``serial_headstart`` is a debugging
+            # kill-switch keeping parallel t=0 launch enabled by default.
+            "computer": {
+                "model_effort": "",
+                "worker_tier": "mid",
+                "escalation_timeout_s": 300,
+                "serial_headstart": False,
+            },
             # Radient Saver's ``radient.saver.mode`` deliberately has NO entry
             # here (agent review R-6): ``ConfigManager`` writes missing top-level
             # defaults to disk on any unrelated settings save, which would store

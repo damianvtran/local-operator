@@ -8,6 +8,7 @@ leaking raw intermediate tool narration or letting the model forge
 from __future__ import annotations
 
 import json
+import weakref
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -56,9 +57,14 @@ class ComputerHudParams(BaseModel):
 
 
 def build_computer_hud_tool(session: Any) -> AgentTool:
-    """Build the session-bound ``computer_hud`` tool for one :class:`ComputerSession`."""
+    """Build the session-bound ``computer_hud`` tool for one :class:`ComputerSession`.
+
+    Holds a weak reference to ``session`` so registering this tool in
+    ``session._tools`` never creates a strong reference cycle (arch spec Fix #7).
+    """
 
     schema = ComputerHudParams.model_json_schema()
+    session_ref = weakref.ref(session)
 
     async def _execute(
         tool_call_id: str,
@@ -68,6 +74,17 @@ def build_computer_hud_tool(session: Any) -> AgentTool:
         call_context: Any = None,
     ) -> ToolResult:
         del signal, on_update, call_context
+        live_session = session_ref()
+        if live_session is None or getattr(live_session, "_disposed", False):
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                content=[
+                    TextContent(
+                        text=json.dumps({"ok": False, "error": "computer session disposed"})
+                    )
+                ],
+                is_error=True,
+            )
         try:
             params = ComputerHudParams.model_validate(raw_params or {})
         except ValidationError as exc:
@@ -85,7 +102,7 @@ def build_computer_hud_tool(session: Any) -> AgentTool:
 
         # Host unconditionally stamps source="system2", turn_id, generation, and
         # monotonic hud_seq; the model can never forge system1 or backtrack seq.
-        event = session.emit_hud_display(
+        event = live_session.emit_hud_display(
             text=params.text,
             state=params.state,
             step=params.step,

@@ -1007,6 +1007,11 @@ class HostStatusResult(_WireModel):
     active_lease: LeaseInfo | None = None
     listening: bool = False
     capture_tier: Literal[0, 1, 2] = 0
+    # Optional companion-reported security/focus signals so DesktopContextCache
+    # can enforce Secure Input and focus-epoch freshness on the fast status()
+    # path without waiting for the slower apps(list) RPC.
+    secure_input: bool = False
+    focus_epoch: int | None = None
 
 
 class RecordStartResult(_WireModel):

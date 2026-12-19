@@ -456,8 +456,8 @@ def test_slice3_roster_model_ids_verified_in_registry_and_zero_io_cache(
                 assert model_id in catalog, f"{prov}/{model_id} missing from model/registry.py!"
 
     # Verify System1VisualAdapter defaults match model_tiers 2026 catalog!
-    assert DEFAULT_ANTHROPIC_VISION_MODEL == "claude-haiku-5-5"
-    assert DEFAULT_VERTEX_VISION_MODEL == "gemini-2.5-flash"
+    assert DEFAULT_ANTHROPIC_VISION_MODEL == "claude-haiku-4-5-20251001"
+    assert DEFAULT_VERTEX_VISION_MODEL == "gemini-3.8-flash"
     assert DEFAULT_OPENAI_VISION_MODEL == "gpt-4.1-mini"
 
 
@@ -494,12 +494,12 @@ def test_slice3_model_tier_resolution_same_provider_cooldown_and_single_provider
 
             return _Q()
 
-    # 1. Same-provider locality preferred (Anthropic Opus -> Haiku mini, Sonnet mid).
+    # 1. Same-provider locality preferred (Anthropic Opus -> Haiku 4.5 mini, Sonnet mid).
     store = _FakeAuthStore({"anthropic": [_Cred(1)], "google": [_Cred(2)]})
     resolver = ProviderModelTierResolver(config_dir=isolated_env, auth_store=store)
     tiers = resolver.resolve(ModelSpec(provider="anthropic", model_id="claude-opus-5-5"))
     assert tiers.large == TierTarget("anthropic", "claude-opus-5-5", None, "session_default")
-    assert tiers.mini == TierTarget("anthropic", "claude-haiku-5-5", None, "same_provider")
+    assert tiers.mini == TierTarget("anthropic", "claude-haiku-4-5-20251001", None, "same_provider")
     assert tiers.mid == TierTarget("anthropic", "claude-sonnet-5-5", None, "same_provider")
     assert any(t.provider == "google" for t in tiers.mini_fallbacks)
 
@@ -994,7 +994,9 @@ async def test_slice5_desktop_context_cache_respects_40ms_cap(isolated_env: Path
 
     slow_client.status = _slow_status
     slow_client.aclose = AsyncMock()
-    cache = DesktopContextCache(config_dir=isolated_env, session_id="s1", client=slow_client)
+    cache = DesktopContextCache(
+        config_dir=isolated_env, session_id="s1", client=slow_client, fetch_cap_s=0.040
+    )
     t0 = time.perf_counter_ns()
     snap = await cache.snapshot()
     dt_ms = (time.perf_counter_ns() - t0) / 1e6
@@ -1799,7 +1801,10 @@ async def test_wave1_m3_m5_sealed_disposed_reflex_lifecycle_escalation_and_ledge
         assert AgentStartEvent in event_types
         assert TurnStartEvent in event_types
         assert event_types.count(MessageStartEvent) >= 2
-        assert event_types.count(MessageEndEvent) >= 2
+        assert event_types.count(MessageEndEvent) >= 1
+        assert len(cs._context.messages) == 2
+        assert getattr(cs._context.messages[0], "role", None) == "user"
+        assert getattr(cs._context.messages[1], "role", None) == "assistant"
         assert TurnEndEvent in event_types
         assert AgentEndEvent in event_types
 
@@ -1990,6 +1995,7 @@ async def test_wave2_computer_turn_generation_isolated_and_headstart_cancel_clea
         system_blocks_provider=lambda _m=None: ["Head0", "Head1", "Tail"],
         cwd=str(isolated_env),
     )
+    assert cs._desktop_context_cache is not None
     cs._desktop_context_cache.seed(live_snap)
     fixed = ResolvedModelTiers(
         large=TierTarget("anthropic", "claude-opus-5-5", source="session_default"),

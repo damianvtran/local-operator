@@ -4425,6 +4425,32 @@ class ComputerHudDisplayEvent(AgentEvent[Literal["computer_hud_display"]]):
     source: ComputerHudSource = "system2"
 
 
+class ComputerWorkerEscalationEvent(AgentEvent[Literal["computer_worker_escalation"]]):
+    """Ephemeral live event emitted when a ComputerUseWorker calls ``ask_executive``."""
+
+    type: Literal["computer_worker_escalation"] = "computer_worker_escalation"
+    escalation_id: str
+    worker_id: str
+    session_id: str
+    generation: int = 0
+    question: str = ""
+    context_summary: str = ""
+    current_app_id: str | None = None
+
+
+class ComputerWorkerEscalationResolvedEvent(
+    AgentEvent[Literal["computer_worker_escalation_resolved"]]
+):
+    """Ephemeral live event emitted when a pending worker escalation resolves."""
+
+    type: Literal["computer_worker_escalation_resolved"] = "computer_worker_escalation_resolved"
+    escalation_id: str
+    worker_id: str
+    session_id: str
+    generation: int = 0
+    status: Literal["answered", "cancelled", "expired"] = "answered"
+
+
 EventHandler = Callable[[AgentEvent], Awaitable[None] | None]
 
 
@@ -4746,6 +4772,17 @@ class LoopConfig(BaseModel):
     #: ``Session.interrupt_stream_for_steer()`` to abort an obsolete non-tool
     #: stream in <20ms without marking the turn aborted or penalizing failover.
     register_stream_preempt: Callable[[AbortSignal | None], None] | None = Field(
+        default=None, exclude=True
+    )
+    #: Optional turn-scoped pre-output short-circuit signal armed for
+    #: ``ComputerSession`` parallel t=0 reflex resolution. Aborting it before
+    #: System 2 emits visible output ends the turn cleanly with
+    #: ``stop_reason="reflex_resolved"`` and zero provider-failure accounting.
+    reflex_preempt: AbortSignal | None = Field(default=None, exclude=True)
+    #: Polled once when ``stop_reason == "reflex_resolved"`` so the loop appends
+    #: and emits the single System-1 assistant message inside the normal
+    #: ``TurnEndEvent`` / ``AgentEndEvent`` lifecycle.
+    get_reflex_assistant_message: Callable[[], "AgentMessage | None"] | None = Field(
         default=None, exclude=True
     )
     has_steering_messages: Callable[[], bool] | None = Field(default=None, exclude=True)

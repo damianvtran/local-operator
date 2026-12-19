@@ -121,6 +121,8 @@ from local_operator.computer_use.worker import (
     ComputerLease,
     ComputerUseWorkerController,
     ComputerUseWorkerRecord,
+    StaleEscalationError,
+    find_live_worker,
 )
 from local_operator.harness.intent import apply_intent_schema, current_wire_intent
 from local_operator.harness.types import (
@@ -152,6 +154,7 @@ ComputerOp = Literal[
     "worker_status",
     "worker_steer",
     "worker_stop",
+    "ask_executive",
 ]
 
 READ_ONLY_OPS: frozenset[str] = frozenset(
@@ -162,6 +165,7 @@ READ_ONLY_OPS: frozenset[str] = frozenset(
         "permissions_guide",
         "record_status",
         "worker_status",
+        "ask_executive",
     }
 )
 
@@ -266,6 +270,26 @@ class ComputerParams(BaseModel):
         default=None, description="Steer command (worker_steer)."
     )
     instruction: str | None = Field(default=None, description="Instruction (worker_steer).")
+    escalation_id: str | None = Field(
+        default=None,
+        max_length=64,
+        description="Optional escalation id to answer/validate (worker_steer).",
+    )
+    executive_session_id: str | None = Field(
+        default=None,
+        max_length=128,
+        description="Optional Layer-2 Executive session id (worker_start only).",
+    )
+    question: str | None = Field(
+        default=None,
+        max_length=2000,
+        description="Question for Layer-2 Executive session (ask_executive, worker-only).",
+    )
+    context_summary: str | None = Field(
+        default=None,
+        max_length=1200,
+        description="Brief screen/task context for Executive (ask_executive, worker-only).",
+    )
     # System 1 visual grounding fields (op='ground')
     target_description: str | None = Field(default=None, description="Target description (ground).")
     observation_id: str | None = Field(default=None, description="Cached observation_id (ground).")
@@ -3494,6 +3518,33 @@ async def _op_permissions_guide(oc: _OpContext) -> ToolResult:
     )
 
 
+def _resolve_authorized_worker_controller(
+    oc: _OpContext, worker_id: str
+) -> tuple[ComputerUseWorkerController | None, ToolResult | None]:
+    """Resolve ``worker_id`` on the caller's controller or authorized executive cross-session.
+
+    Allows steering/inspecting a worker owned by another session ONLY when
+    ``record.executive_session_id == oc.session_id`` or
+    ``record.session_id == oc.session_id``; denies arbitrary cross-session access.
+    """
+    local = oc.controller.get_record(worker_id)
+    if local is not None:
+        return oc.controller, None
+    found = find_live_worker(worker_id)
+    if found is None:
+        return oc.controller, None
+    target_ctrl, target_rec = found
+    if target_rec.session_id == oc.session_id or target_rec.executive_session_id == oc.session_id:
+        return target_ctrl, None
+    return (
+        None,
+        _error_result(
+            ErrorCode.PERMISSION_DENIED.value,
+            f"session {oc.session_id!r} is not authorized to access worker {worker_id!r}.",
+        ),
+    )
+
+
 async def _op_worker_start(oc: _OpContext) -> ToolResult:
     params = oc.params
     if not params.goal:
@@ -3520,6 +3571,7 @@ async def _op_worker_start(oc: _OpContext) -> ToolResult:
         lease_mode=params.lease_mode,
         cursor_scope=params.cursor_scope or "app",
         max_steps=params.max_steps or DEFAULT_WORKER_MAX_STEPS,
+        executive_session_id=params.executive_session_id,
     )
     snap = record.snapshot()
     return _ok_result(
@@ -3549,7 +3601,11 @@ async def _op_worker_status(oc: _OpContext) -> ToolResult:
             ],
             details={"workers": workers},
         )
-    snap = oc.controller.status(
+    target_ctrl, refusal = _resolve_authorized_worker_controller(oc, params.worker_id)
+    if refusal is not None:
+        return refusal
+    assert target_ctrl is not None
+    snap = target_ctrl.status(
         params.worker_id,
         from_step=params.from_step,
         to_step=params.to_step,
@@ -3563,6 +3619,12 @@ async def _op_worker_status(oc: _OpContext) -> ToolResult:
         f"gen={snap['generation']} steps={snap['step_count']}/{snap['max_steps']} "
         f"lease={snap['lease_id'] or 'none'}"
     ]
+    pending_esc = snap.get("pending_escalation")
+    if isinstance(pending_esc, Mapping):
+        lines.append(
+            f"Pending escalation {pending_esc.get('escalation_id')}: "
+            f"{pending_esc.get('question')}"
+        )
     if snap.get("final_summary"):
         lines.append(f"Summary: {snap['final_summary']}")
     if snap.get("last_error"):
@@ -3579,11 +3641,24 @@ async def _op_worker_steer(oc: _OpContext) -> ToolResult:
             ErrorCode.INVALID_REQUEST.value,
             "op='worker_steer' requires worker_id and command.",
         )
-    snap = await oc.controller.steer(
-        params.worker_id,
-        command=params.command,
-        instruction=params.instruction,
-    )
+    target_ctrl, refusal = _resolve_authorized_worker_controller(oc, params.worker_id)
+    if refusal is not None:
+        return refusal
+    assert target_ctrl is not None
+    try:
+        snap = await target_ctrl.steer(
+            params.worker_id,
+            command=params.command,
+            instruction=params.instruction,
+            escalation_id=params.escalation_id,
+        )
+    except StaleEscalationError:
+        return ToolResult(
+            tool_call_id=_CURRENT_CALL_ID.get(),
+            content=[TextContent(text=json.dumps({"ok": False, "error": "stale_escalation"}))],
+            is_error=True,
+            details={"ok": False, "error": "stale_escalation"},
+        )
     return _ok_result(
         content=[
             TextContent(
@@ -3604,10 +3679,54 @@ async def _op_worker_stop(oc: _OpContext) -> ToolResult:
             ErrorCode.INVALID_REQUEST.value,
             "op='worker_stop' requires worker_id.",
         )
-    snap = await oc.controller.stop(params.worker_id)
+    target_ctrl, refusal = _resolve_authorized_worker_controller(oc, params.worker_id)
+    if refusal is not None:
+        return refusal
+    assert target_ctrl is not None
+    snap = await target_ctrl.stop(params.worker_id)
     return _ok_result(
         content=[TextContent(text=f"Stopped worker {snap['worker_id']} (state={snap['state']}).")],
         details=snap,
+    )
+
+
+async def _op_ask_executive(oc: _OpContext) -> ToolResult:
+    """Worker-only escalation ping to the Layer-2 Executive session."""
+    if oc.worker_record is None:
+        return _error_result(
+            ErrorCode.INVALID_REQUEST.value,
+            "ask_executive is worker-only.",
+        )
+    question = (oc.params.question or "").strip()
+    if not question:
+        return _error_result(
+            ErrorCode.INVALID_REQUEST.value,
+            "op='ask_executive' requires a non-empty question.",
+        )
+    outcome = await oc.controller.ask_executive(
+        oc.worker_record,
+        question=question,
+        context_summary=(oc.params.context_summary or "").strip(),
+    )
+    if not outcome.get("ok"):
+        return ToolResult(
+            tool_call_id=_CURRENT_CALL_ID.get(),
+            content=[TextContent(text=json.dumps(outcome))],
+            is_error=True,
+            details=outcome,
+        )
+    payload_json = json.dumps(outcome)
+    return _ok_result(
+        content=[
+            TextContent(
+                text=(
+                    f"{payload_json}\n"
+                    "Executive answered. Re-acquire your desktop lease and re-observe "
+                    "before executing the next action."
+                )
+            )
+        ],
+        details=outcome,
     )
 
 
@@ -3795,6 +3914,7 @@ _OP_HANDLERS: dict[str, Callable[[_OpContext], Any]] = {
     "worker_status": _op_worker_status,
     "worker_steer": _op_worker_steer,
     "worker_stop": _op_worker_stop,
+    "ask_executive": _op_ask_executive,
 }
 
 
@@ -3889,6 +4009,20 @@ def build_computer_tool(
             return _error_result(
                 ErrorCode.POLICY_DENIED.value,
                 f"op={params.op!r} is forbidden inside a computer_worker child.",
+            )
+        if worker_mode and params.executive_session_id is not None:
+            return _error_result(
+                ErrorCode.INVALID_REQUEST.value,
+                "executive_session_id is only accepted on parent worker_start calls.",
+            )
+        if (
+            not worker_mode
+            and params.op != "worker_start"
+            and params.executive_session_id is not None
+        ):
+            return _error_result(
+                ErrorCode.INVALID_REQUEST.value,
+                "executive_session_id is only accepted on op='worker_start'.",
             )
 
         controller = _get_controller(active_ctx)
@@ -4011,7 +4145,8 @@ def build_computer_tool(
             "Drive native desktop apps via the Local Operator Computer companion "
             "(AX-first observation, single-shot window screenshots, semantic AX and "
             "pointer/keyboard actions, verified batches, leases, and steerable background "
-            "workers). Use `browser` first for web work; never bypass denial. Use "
+            "workers with optional executive_session_id and worker ask_executive escalation). "
+            "Use `browser` first for web work; never bypass denial. Use "
             "`bash`/`console` for terminals. Choose background for one-window AX without "
             "activation; input for foreground control. Cursor: app only unless deliberately "
             "crossing apps. Keep `i` public. Playbook: `guide://computer`."

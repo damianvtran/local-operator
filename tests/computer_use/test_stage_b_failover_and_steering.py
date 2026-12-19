@@ -442,16 +442,22 @@ def test_low2_system1_route_bench_strict_rules_and_single_probe_recovery() -> No
     now = [1000.0]
     bench = System1RouteBench(clock=lambda: now[0])
 
-    # Single 5xx blip or 400 NEVER benches.
-    bench.record_failure("radient", status=503)
-    bench.record_failure("radient", status=503)
+    # Single 500/504 blip or 400 NEVER benches; 3rd consecutive 500 benches >=60s.
+    bench.record_failure("radient", status=500)
+    bench.record_failure("radient", status=504)
     assert bench.is_benched("radient") is False
     bench.record_failure("radient", status=400)
     assert bench.is_benched("radient") is False
 
-    # 3rd consecutive 5xx benches for >=60s.
-    bench.record_failure("radient", status=503)
+    # 3rd consecutive 500/504 benches for >=60s.
+    bench.record_failure("radient", status=500)
     assert bench.is_benched("radient") is True
+
+    # 502/503 (upstream gateway/service down) benches immediately for 60s (Fix #3).
+    assert bench.record_failure("gateway_down", status=502) == 60.0
+    assert bench.is_benched("gateway_down") is True
+    assert bench.record_failure("service_down", status=503) == 60.0
+    assert bench.is_benched("service_down") is True
 
     # 402 benches immediately for 300s.
     bench.record_failure("typesafe", status=402)
