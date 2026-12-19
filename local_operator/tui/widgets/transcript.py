@@ -4481,11 +4481,18 @@ class TransferNoticeBlock(PeerMessageBlock):
         if self._notice is None:
             return identity, self._snippet
         sender = _sanitize_sender_field(transfer_notice.sender_display(self._notice))
-        saved = _bt(
-            tui_bridge_card.transfer_saved_as(
-                name=transfer_notice.short_saved_name(self._notice["saved_name"])
-            )
-        )
+        full_name = self._notice["saved_name"]
+        short_name = transfer_notice.short_saved_name(full_name)
+        # `name` is a technical param: `_bt` makes it an LTR island in Urdu, and
+        # the island validator admits printable ASCII only, so the value must be
+        # the bare ASCII prefix (a trailing `…` raised and the row never painted).
+        # The cut is marked AFTER projection, directly behind the value: inside
+        # the island it trails the hex; outside it, the RTL run would paint it on
+        # the island's left, where it reads as a cut at the head of the handle.
+        # Every other locale gets the same bytes it had: `inbox.<hex8>…`.
+        saved = _bt(tui_bridge_card.transfer_saved_as(name=short_name))
+        if short_name != full_name:
+            saved = saved.replace(short_name, short_name + "…", 1)
         return identity, " · ".join(part for part in (sender, saved) if part)
 
     def _sender_name(self) -> tuple[str, bool]:

@@ -175,6 +175,13 @@ def notice_envelope(fields: Mapping[str, Any]) -> str:
 
 
 def short_saved_name(name: str) -> str:
-    """``inbox.<first 8 hex>…`` for compact surfaces; the full name stays in the body."""
+    """``inbox.<first 8 hex>`` for compact surfaces; the full name stays in the body.
 
-    return name[: len("inbox.") + 8] + "…" if len(name) > len("inbox.") + 8 else name
+    The prefix carries NO truncation mark, on purpose: compact surfaces paint it
+    as a technical ``{name}`` parameter, which right-to-left locales isolate as
+    an LTR island, and that island admits printable ASCII only
+    (``i18n.display.isolated_status_text``). A trailing ``…`` made the Urdu row
+    raise. The caller marks the cut itself when ``short_saved_name(name) != name``.
+    """
+
+    return name[: len("inbox.") + 8]

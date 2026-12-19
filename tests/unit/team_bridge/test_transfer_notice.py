@@ -27,6 +27,8 @@ from local_operator.harness.message_types import (
 )
 from local_operator.harness.render import _default_convert_to_llm
 from local_operator.harness.types import TextContent
+from local_operator.i18n import resolve
+from local_operator.i18n.text import set_active_locale
 from local_operator.mobile import peer_send
 from local_operator.mobile.peer_send import valid_peer_message_id
 from local_operator.redaction_shapes import scrub_shapes
@@ -322,6 +324,53 @@ def test_tui_notice_row_is_compact_and_opens_to_the_full_notice() -> None:
     # Unvalidated fields: the stored body only, no invented facts.
     bare = TransferNoticeBlock({"transfer_notice": {"v": 9}, "body": "stored body"})
     assert bare._summary() == ("Credential received", "stored body")
+
+
+_RLI, _LRI, _PDI = "\u2067", "\u2066", "\u2069"
+
+
+def _isolate_depths_balance(line: str) -> bool:
+    depth = 0
+    for char in line:
+        if char in (_RLI, _LRI):
+            depth += 1
+        elif char == _PDI:
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
+
+
+@pytest.mark.parametrize("locale", resolve.SUPPORTED_LOCALES)
+def test_tui_notice_row_paints_in_every_locale_with_the_name_an_ltr_island(
+    monkeypatch, locale: str
+) -> None:
+    """The real catalogues, every locale treated as shipped, must paint the row.
+
+    Regression: Urdu isolates the technical ``{name}`` as an LTR island and the
+    island admits ASCII only, so the old ``inbox.<hex8>…`` value (U+2026 inside)
+    raised ``invalid or overlapping technical status span`` and the row never
+    painted. The cut mark now follows the island's value INSIDE the island
+    (trailing the hex, not on the RTL side of it); LTR locales keep their bytes.
+    """
+    monkeypatch.setattr(resolve, "shipped_locales", lambda: tuple(resolve.SUPPORTED_LOCALES))
+    set_active_locale(locale)
+    block = TransferNoticeBlock({"transfer_notice": _fields()})
+    identity, snippet = block._summary()
+    shown = f"{SAVED[:14]}…"
+    if locale == "ur":
+        # RLI proves the translated ur copy resolved (projection is ur-only),
+        # not an English fallback; the whole shortened handle is ONE island.
+        assert identity.startswith(_RLI) and _RLI in snippet, (identity, snippet)
+        assert f"{_LRI}{shown}{_PDI}" in snippet, snippet
+    else:
+        assert not any(c in snippet for c in (_RLI, _LRI, _PDI)), snippet
+        assert shown in snippet, snippet
+    assert _isolate_depths_balance(snippet), snippet
+    for width in (40, 80, 160):
+        row = block._build_row(width).plain
+        assert _isolate_depths_balance(row), (width, row)
+    assert "3f" * 32 not in block._build_row(160).plain
 
 
 VAULT = "vlt_" + "1" * 24
