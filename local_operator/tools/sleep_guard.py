@@ -168,6 +168,20 @@ def check_long_sleep(command: str, *, offered: frozenset[str] | None = None) -> 
     plan-time hook does, because ``_plan_call`` holds ``context.tools``. It
     decides which replacements the refusal may name; see :func:`_block_message`.
     """
+    total = foreground_sleep_seconds(command)
+    if total > LONG_SLEEP_THRESHOLD_SECONDS:
+        return _block_message(total, offered)
+    return None
+
+
+def foreground_sleep_seconds(command: str) -> float:
+    """Seconds of top-level foreground ``sleep`` in ``command`` (rules 1-3 above).
+
+    Split out of :func:`check_long_sleep` so a caller with a different limit
+    (the owed-reply gate in ``session.owed_reply``, which asks "is the operator
+    left waiting" rather than "is this deaf to steering") reuses the one shell
+    parse instead of growing a second.
+    """
     total = 0.0
     depth = 0
     for segment, piped, terminator in search_guard._split(command):
@@ -189,9 +203,7 @@ def check_long_sleep(command: str, *, offered: frozenset[str] | None = None) -> 
         if seconds is None:
             continue
         total += seconds
-    if total > LONG_SLEEP_THRESHOLD_SECONDS:
-        return _block_message(total, offered)
-    return None
+    return total
 
 
 def _format_seconds(seconds: float) -> str:
