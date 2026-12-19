@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "cli.vault",
-  "history_sha256": "2d1b088d44e2c489cbaeb4ea55f64410c6f2a201e858fbc8e55b5095014bec7b",
+  "history_sha256": "aff6f98c68ec4495f0303c4fe50931716605239cb23cf9ac84cae7ea96d1212b",
   "entries": [
     {
       "locale": "zh-CN",
@@ -197,6 +197,27 @@
         "target_sha256": "de64cadf1340afdf919fb422ae232dc2079638cafb3c0221454dbd8862c1b61b"
       },
       "locale": "zh-CN"
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "cli.vault",
+      "source_sha256": "cd3d309309e7e495c773a1970a435a19cbe76d85f3933099ea85023f96d9025b",
+      "context_sha256": "6e9ac25b9415c4a3714e02da6871e1629df992d2c3ec5ba0cc0f3177ab3f754a",
+      "target_sha256": "3ac66e8851a4035cb5d9bb09864912e0e989effdf7407b4f46e428f7152abd3e",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5531 translator-only pass; independent of the English author)",
+        "session": "470ff8cc41c6",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-19"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt, PR #5531 (feat/transfer-plain-language-request) at English head 9b9f5cd449a. New keys translated: transfer_sent_title, transfer_sent_body (owner notification after a credential transfer). The other 55 cli.vault keys are byte-identical to this locale's last passed row (git diff of the locale file adds only these two keys). Placeholders {name}/{recipient} and the backticks around {name} preserved byte-for-byte (argument parity checked with local_operator.i18n.runtime.message_arguments; rendered with runtime.render_message using OPENAI_API_KEY / 'Anna Lee'). Per the en context: copy says only that it was sent to the teammate's agent — never that the teammate received or saved it — and shows no credential value. Title '凭据已发送' (state label, no sentence-final 。 per zh-CN guide); body '已将`{name}`发送给{recipient}的智能体。' — 凭据 is the catalogue-wide rendering (cli.vault_help, cli.credential_help, tui.info); 智能体 per glossary; no spaces between CJK and Latin/code runs per guide; full-width 。. Independent audit NOT completed: this locale must not be treated as carrying an audited cli.vault until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and the locale style guide. Hashes are of this checkout's file bytes (worktree .worktrees/transfer-plain-language). No rendered-frame, pseudo, RTL-visual or native-speaker audit claimed."
     }
   ]
 }

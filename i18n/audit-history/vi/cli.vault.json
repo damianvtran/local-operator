@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "cli.vault",
-  "history_sha256": "5172e0b44985c89aa503561c64272da06b303d7c2ab81a7332765a296c2a4b1c",
+  "history_sha256": "58074fe0092af1f0102532179f23c6eee839c1e3ab6afb1b279d1a14fd5caa81",
   "entries": [
     {
       "locale": "vi",
@@ -197,6 +197,27 @@
         "target_sha256": "ba39764de4e23956c9a9cf684b01533609602f6ded0da062f18b27e1b7d327a9"
       },
       "locale": "vi"
+    },
+    {
+      "locale": "vi",
+      "namespace": "cli.vault",
+      "source_sha256": "cd3d309309e7e495c773a1970a435a19cbe76d85f3933099ea85023f96d9025b",
+      "context_sha256": "6e9ac25b9415c4a3714e02da6871e1629df992d2c3ec5ba0cc0f3177ab3f754a",
+      "target_sha256": "6ddd73e6f557b05a48c58681b5c00e1d259ad4710f8b758c9a595a7eec6214c5",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5531 translator-only pass; independent of the English author)",
+        "session": "470ff8cc41c6",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-19"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt, PR #5531 (feat/transfer-plain-language-request) at English head 9b9f5cd449a. New keys translated: transfer_sent_title, transfer_sent_body (owner notification after a credential transfer). The other 55 cli.vault keys are byte-identical to this locale's last passed row (git diff of the locale file adds only these two keys). Placeholders {name}/{recipient} and the backticks around {name} preserved byte-for-byte (argument parity checked with local_operator.i18n.runtime.message_arguments; rendered with runtime.render_message using OPENAI_API_KEY / 'Anna Lee'). Per the en context: copy says only that it was sent to the teammate's agent — never that the teammate received or saved it — and shows no credential value. Title 'Đã gửi thông tin xác thực'; body 'Đã gửi `{name}` đến tác nhân của {recipient}.' — 'thông tin xác thực' and 'tác nhân' per glossary/vi guide; 'gửi … đến' matches wire.bridge_taint; no pronoun per vi guide. Independent audit NOT completed: this locale must not be treated as carrying an audited cli.vault until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and the locale style guide. Hashes are of this checkout's file bytes (worktree .worktrees/transfer-plain-language). No rendered-frame, pseudo, RTL-visual or native-speaker audit claimed."
     }
   ]
 }

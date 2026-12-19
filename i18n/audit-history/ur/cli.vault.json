@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "cli.vault",
-  "history_sha256": "2d2c1284b0eab2053cacfbde63faa9f1209c7c43ba797b99cfe123ddf17905f4",
+  "history_sha256": "4625af6fd0c6fc9448afd98f282c755dd1789bd355e2e4286f8fb2bf2e753496",
   "entries": [
     {
       "locale": "ur",
@@ -197,6 +197,27 @@
         "target_sha256": "cc885a6231a37117dff5a1c5fd2afeb0d165638ef962585d809b54ac56dc3a04"
       },
       "locale": "ur"
+    },
+    {
+      "locale": "ur",
+      "namespace": "cli.vault",
+      "source_sha256": "cd3d309309e7e495c773a1970a435a19cbe76d85f3933099ea85023f96d9025b",
+      "context_sha256": "6e9ac25b9415c4a3714e02da6871e1629df992d2c3ec5ba0cc0f3177ab3f754a",
+      "target_sha256": "3fd209e27639dbf19ba9574002f1102e257620150dd30567b87fcd10f7882fb9",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5531 translator-only pass; independent of the English author)",
+        "session": "470ff8cc41c6",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-19"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt, PR #5531 (feat/transfer-plain-language-request) at English head 9b9f5cd449a. New keys translated: transfer_sent_title, transfer_sent_body (owner notification after a credential transfer). The other 55 cli.vault keys are byte-identical to this locale's last passed row (git diff of the locale file adds only these two keys). Placeholders {name}/{recipient} and the backticks around {name} preserved byte-for-byte (argument parity checked with local_operator.i18n.runtime.message_arguments; rendered with runtime.render_message using OPENAI_API_KEY / 'Anna Lee'). Per the en context: copy says only that it was sent to the teammate's agent — never that the teammate received or saved it — and shows no credential value. Title 'کریڈینشل بھیج دی گئی'; body 'کریڈینشل `{name}`، {recipient} کے ایجنٹ کو بھیج دی گئی۔' — کریڈینشل (singular) as in cli.credential_help/cli.mcp_help/cli.failures, feminine agreement following the existing catalogue ('… موصول نہیں ہوئی', 'مالک کریڈینشل تبدیل نہیں ہوئی'); ایجنٹ per glossary. The string deliberately opens with an Urdu word so first-strong direction under the render layer's FSI isolation is RTL even when {recipient} is a Latin display name; the Urdu comma separates the two adjacent LTR islands. No manual bidi controls; Urdu ۔ full stop. Independent audit NOT completed: this locale must not be treated as carrying an audited cli.vault until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and the locale style guide. Hashes are of this checkout's file bytes (worktree .worktrees/transfer-plain-language). No rendered-frame, pseudo, RTL-visual or native-speaker audit claimed."
     }
   ]
 }

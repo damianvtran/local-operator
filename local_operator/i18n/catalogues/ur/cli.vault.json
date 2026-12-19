@@ -53,5 +53,7 @@
   "cli.vault.sync_title": "Vault کی منظور شدہ رسائی سنک کریں",
   "cli.vault.sync_receiving": "انتظار ہے کہ منظور شدہ رسائی Local Operator کو بھیجی جائے…",
   "cli.vault.sync_received": "رسائی Local Operator کو بھیج دی گئی ہے۔ نتیجہ جانچنے کے لیے ٹرمینل پر واپس جائیں۔",
-  "cli.vault.sync_receiver_failed": "رسائی Local Operator کو نہیں بھیجی جا سکی۔ دوبارہ کوشش کے لیے {command} چلائیں۔"
+  "cli.vault.sync_receiver_failed": "رسائی Local Operator کو نہیں بھیجی جا سکی۔ دوبارہ کوشش کے لیے {command} چلائیں۔",
+  "cli.vault.transfer_sent_title": "کریڈینشل بھیج دی گئی",
+  "cli.vault.transfer_sent_body": "کریڈینشل `{name}`، {recipient} کے ایجنٹ کو بھیج دی گئی۔"
 }

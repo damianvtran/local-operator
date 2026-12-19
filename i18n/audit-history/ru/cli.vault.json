@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ru",
   "namespace": "cli.vault",
-  "history_sha256": "dab08ea88b5a30942940652f45c0c9ef12909c99d924a550da7eab2637c8e2f2",
+  "history_sha256": "3303f51ee3ce9e6b98ec1402f5b5b90f6db00b4209252a197293301b22d37567",
   "entries": [
     {
       "locale": "ru",
@@ -197,6 +197,27 @@
         "target_sha256": "6ae92cc579fcc21c8fad18d19c571f57fbf9fa8b5caf3857e4c99f16539f8120"
       },
       "locale": "ru"
+    },
+    {
+      "locale": "ru",
+      "namespace": "cli.vault",
+      "source_sha256": "cd3d309309e7e495c773a1970a435a19cbe76d85f3933099ea85023f96d9025b",
+      "context_sha256": "6e9ac25b9415c4a3714e02da6871e1629df992d2c3ec5ba0cc0f3177ab3f754a",
+      "target_sha256": "764c59bbad03c410378238c08403d4587b8598bd307fdfcbf3558018844f967e",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5531 translator-only pass; independent of the English author)",
+        "session": "470ff8cc41c6",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-19"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt, PR #5531 (feat/transfer-plain-language-request) at English head 9b9f5cd449a. New keys translated: transfer_sent_title, transfer_sent_body (owner notification after a credential transfer). The other 55 cli.vault keys are byte-identical to this locale's last passed row (git diff of the locale file adds only these two keys). Placeholders {name}/{recipient} and the backticks around {name} preserved byte-for-byte (argument parity checked with local_operator.i18n.runtime.message_arguments; rendered with runtime.render_message using OPENAI_API_KEY / 'Anna Lee'). Per the en context: copy says only that it was sent to the teammate's agent — never that the teammate received or saved it — and shows no credential value. Title 'Учётные данные отправлены'; body 'Учётные данные `{name}` отправлены агенту коллеги {recipient}.' — glossary/ru-guide 'учётные данные'; the noun is added so the participle agrees (plural) instead of guessing the gender of an undeclinable code span; impersonal-style status per ru guide. 'коллеги' carries the genitive because the display-name placeholder cannot decline — same device as 'с устройства {owner}' and the teammate rendering 'коллеги' in cli.vault_help/cli.team_bridge. Independent audit NOT completed: this locale must not be treated as carrying an audited cli.vault until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and the locale style guide. Hashes are of this checkout's file bytes (worktree .worktrees/transfer-plain-language). No rendered-frame, pseudo, RTL-visual or native-speaker audit claimed."
     }
   ]
 }
