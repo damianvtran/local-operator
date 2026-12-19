@@ -59,12 +59,25 @@ from local_operator.computer_use.protocol import (
     ObserveMode,
     PermissionName,
     Receipt,
+    RecordScope,
+    RecordStartResult,
+    RecordStatusResult,
+    RecordStopResult,
     RpcSuccessResponse,
     SettleMode,
     Target,
     encode_strict_json,
     parse_health_bytes,
     parse_response_bytes,
+)
+from local_operator.computer_use.recording import (
+    RECORD_DEFAULT_FPS,
+    RECORD_DEFAULT_MAX_BYTES,
+    RECORD_DEFAULT_MAX_WIDTH,
+    RECORD_DEFAULT_TIMEOUT_S,
+    RECORD_STOP_MIN_RPC_TIMEOUT_S,
+    SCREEN_RECORDING_VIDEO_CAPABILITY,
+    clean_optional_id,
 )
 from local_operator.computer_use.state import BUNDLE_ID, ComputerHostState, Liveness
 
@@ -87,7 +100,9 @@ _PRE_DELIVERY_409_CODES: frozenset[str] = frozenset(
 
 #: Endpoints whose delivery may cause desktop side effects and therefore must
 #: NEVER be replayed after delivery begins.
-_MUTATING_ENDPOINTS: frozenset[str] = frozenset({"/act", "/batch", "/lease"})
+_MUTATING_ENDPOINTS: frozenset[str] = frozenset(
+    {"/act", "/batch", "/lease", "/record/start", "/record/stop"}
+)
 
 
 class ComputerHostUnreachable(RuntimeError):
@@ -1236,6 +1251,151 @@ class ComputerHostClient:
         if "supported" not in result:
             return {"supported": True, **result}
         return result
+
+    async def require_screen_recording_capability(
+        self,
+        *,
+        session_id: str,
+        turn_id: str | None = None,
+        worker_id: str | None = None,
+        timeout_s: float = 10.0,
+    ) -> str:
+        """Verify live ``/status`` advertises ``screen_recording_video`` on one instance."""
+        host = self._read_state()
+        if host is None:
+            raise ComputerHostUnreachable("Local Operator Computer is not running.")
+        instance = host.instance_id
+        status = await self.call(
+            "/status",
+            {},
+            session_id=session_id,
+            turn_id=turn_id,
+            worker_id=worker_id,
+            timeout_s=min(timeout_s, 10.0),
+            auto_start=False,
+            pinned_instance=instance,
+        )
+        capabilities = status.get("capabilities")
+        if (
+            not isinstance(capabilities, (list, tuple))
+            or SCREEN_RECORDING_VIDEO_CAPABILITY not in capabilities
+        ):
+            raise ComputerHostError(
+                ErrorCode.CAPABILITY_UNSUPPORTED.value,
+                "This host does not support computer screen recording "
+                "(`screen_recording_video`); update Local Operator desktop app "
+                "(currently macOS only).",
+            )
+        return instance
+
+    async def record_start(
+        self,
+        *,
+        path: str,
+        scope: RecordScope,
+        session_id: str,
+        app_id: str | None = None,
+        window_id: str | None = None,
+        fps: int = RECORD_DEFAULT_FPS,
+        max_width: int = RECORD_DEFAULT_MAX_WIDTH,
+        show_cursor: bool = True,
+        timeout_s: int = RECORD_DEFAULT_TIMEOUT_S,
+        max_bytes: int = RECORD_DEFAULT_MAX_BYTES,
+        record_events: bool = True,
+        turn_id: str | None = None,
+        worker_id: str | None = None,
+        rpc_timeout_s: float = DEFAULT_CALL_TIMEOUT_S,
+        pinned_instance: str | None = None,
+    ) -> RecordStartResult:
+        """Start an H.264 MP4 screen recording (``POST /record/start``)."""
+        instance = pinned_instance
+        if instance is None:
+            instance = await self.require_screen_recording_capability(
+                session_id=session_id,
+                turn_id=turn_id,
+                worker_id=worker_id,
+                timeout_s=rpc_timeout_s,
+            )
+        params: dict[str, Any] = {
+            "path": path,
+            "scope": scope,
+            "app_id": app_id,
+            "window_id": window_id,
+            "fps": fps,
+            "max_width": max_width,
+            "show_cursor": show_cursor,
+            "timeout_s": timeout_s,
+            "max_bytes": max_bytes,
+            "record_events": record_events,
+        }
+        raw = await self.call(
+            "/record/start",
+            params,
+            session_id=session_id,
+            turn_id=turn_id,
+            worker_id=worker_id,
+            auto_start=False,
+            timeout_s=rpc_timeout_s,
+            pinned_instance=instance,
+        )
+        return RecordStartResult.model_validate(raw)
+
+    async def record_stop(
+        self,
+        *,
+        session_id: str,
+        recording_id: str | None = None,
+        turn_id: str | None = None,
+        worker_id: str | None = None,
+        timeout_s: float = RECORD_STOP_MIN_RPC_TIMEOUT_S,
+    ) -> RecordStopResult:
+        """Stop an active recording or collect an auto-stopped receipt (``POST /record/stop``)."""
+        clean_id = clean_optional_id("recording_id", recording_id)
+        effective_timeout = max(timeout_s, RECORD_STOP_MIN_RPC_TIMEOUT_S)
+        instance = await self.require_screen_recording_capability(
+            session_id=session_id,
+            turn_id=turn_id,
+            worker_id=worker_id,
+            timeout_s=effective_timeout,
+        )
+        raw = await self.call(
+            "/record/stop",
+            {"recording_id": clean_id},
+            session_id=session_id,
+            turn_id=turn_id,
+            worker_id=worker_id,
+            auto_start=False,
+            timeout_s=effective_timeout,
+            pinned_instance=instance,
+        )
+        return RecordStopResult.model_validate(raw)
+
+    async def record_status(
+        self,
+        *,
+        session_id: str,
+        turn_id: str | None = None,
+        worker_id: str | None = None,
+        timeout_s: float = 10.0,
+    ) -> RecordStatusResult:
+        """Query live screen recording status (``POST /record/status``)."""
+        instance = await self.require_screen_recording_capability(
+            session_id=session_id,
+            turn_id=turn_id,
+            worker_id=worker_id,
+            timeout_s=timeout_s,
+        )
+        raw = await self.call(
+            "/record/status",
+            {},
+            session_id=session_id,
+            turn_id=turn_id,
+            worker_id=worker_id,
+            auto_start=False,
+            timeout_s=timeout_s,
+            pinned_instance=instance,
+        )
+        return RecordStatusResult.model_validate(raw)
 
     async def open_permissions_guide_direct(
         self,

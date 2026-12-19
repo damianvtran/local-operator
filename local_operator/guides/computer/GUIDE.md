@@ -137,6 +137,48 @@ Agents must never run `tccutil reset`, trigger prompts or operate consent UI.
   single printable ASCII. Never send `cmd` or `command` — use `meta` on macOS
   and `ctrl` on Windows/Linux.
 
+## Screen recording (`record_start`, `record_stop`, `record_status`)
+
+Record an H.264 MP4 video of a desktop window or full display on hosts
+advertising the `screen_recording_video` capability (currently macOS). Recording
+runs independently of `input`/`stream`/`background` leases, so you can record a
+clean product demo while driving an app with `act`/`batch` watch-and-act
+automation.
+
+- **Start (`op="record_start"`):**
+  - **Window vs display scope:** `scope` defaults to `"window"` when `app_id` or
+    `window_id` is supplied, and `"display"` otherwise. Window scope enforces
+    the hard security deny-list and user block list before starting; display
+    scope excludes hard-denied apps, user-blocked apps, and
+    `com.local-operator.computer`'s own host windows at the OS capture filter.
+  - **Output path:** Omit `path` to write a private timestamped `.mp4` under
+    `<config_dir>/computer-recordings/` (`0700`), or pass an explicit `.mp4`
+    path (relative to `cwd` or inside this session's own scratchpad). Existing
+    files, symlinks, `..` traversals, credential paths, and foreign config-dir
+    paths are refused.
+  - **Bounds & defaults:** `fps` (5–60, default 30), `max_width` (even integer
+    480–3840, default 1920), `show_cursor` (default `true`), `timeout_s`
+    (1–600, default 120), `max_bytes` (1–256 MiB, default 64 MiB). Zero capture
+    resources are allocated until `record_start`.
+- **Inspect (`op="record_status"`):** Read-only check returning active capture
+  stats (`elapsed_s`, `frame_count`, `bytes`) or the most recent completed
+  recording receipt (`last_stopped`, whether explicitly stopped or auto-stopped
+  on `timeout_s`, `max_bytes`, `secure_input_stopped`, or `stream_error`).
+- **Stop (`op="record_stop"`):** Finalizes the MP4 (`+faststart` `moov` atom)
+  and returns duration, frame count, measured FPS, file size, `capture_bounds`,
+  `backing_scale`, and `dropped_secure_frames`. Also collects an unconsumed
+  auto-stop receipt cleanly.
+- **Secure Input fail-closed:** Whenever macOS Secure Input is active (password
+  fields, authentication prompts), frames are never appended to the video
+  (`dropped_secure_frames` increments and a `secure_input_skipped` marker is
+  written with no sensitive data).
+- **`.events.jsonl` cursor/action sidecar (`record_events=true`):** Writes
+  `<stem>.events.jsonl` next to `<stem>.mp4` with timestamped metadata
+  (`t_ms`, `kind`, `app_id`, `window_id`, `x`, `y`, `capture_bounds`, `button`,
+  `text_len`, `key` — never raw typed text or secrets). Use this timeline with
+  `capture_bounds` and `backing_scale` in post-production to drive smooth zoom,
+  pan, and callout cuts for product demos.
+
 ## Steerable background workers (`worker_*`)
 
 For multi-step desktop tasks that benefit from dedicated execution and live
