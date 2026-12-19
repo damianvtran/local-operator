@@ -160,139 +160,112 @@ class ComputerParams(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    op: ComputerOp = Field(
-        description=(
-            "Operation: status, apps, observe, ground, act, batch, lease_acquire, "
-            "lease_release, permissions_guide, record_start, record_stop, "
-            "record_status, worker_start, worker_status, worker_steer, worker_stop."
-        )
-    )
+    op: ComputerOp = Field(description="Operation to perform.")
     # Target / apps fields
     operation: Literal["list", "focus", "launch"] | None = Field(
-        default=None, description="For op='apps': list, focus, or launch."
+        default=None, description="apps: list, focus, or launch."
     )
     app_id: str | None = Field(
         default=None,
-        description="Target application bundle/process id (e.g. 'com.apple.TextEdit').",
+        description="Target app bundle/process id.",
     )
-    window_id: str | None = Field(default=None, description="Optional window id within app_id.")
+    window_id: str | None = Field(default=None, description="Window id within app_id.")
     # Observe / lease fields
     mode: str | None = Field(
         default=None,
-        description=(
-            "For observe: ax, ax_diff, window_screenshot, screenshot, stream_frames. "
-            "For lease_acquire prefer lease_mode."
-        ),
+        description="observe mode; for lease_acquire use lease_mode.",
     )
     base_observation_id: str | None = Field(
-        default=None, description="Previous observation_id for mode='ax_diff'."
+        default=None, description="Base observation_id for ax_diff."
     )
     max_depth: int | None = Field(default=None, ge=1, le=64, description="AX traversal depth.")
     line_budget: int | None = Field(default=None, ge=1, le=4000, description="AX line budget.")
     scale: float | None = Field(default=None, gt=0.0, le=4.0, description="Screenshot scale.")
     display_id: str | None = Field(
-        default=None, min_length=1, max_length=128, description="Target display id for observe."
+        default=None, min_length=1, max_length=128, description="Target display id (observe)."
     )
     crop: dict[str, Any] | None = Field(
-        default=None, description="Optional {x, y, width, height} crop rectangle for observe."
+        default=None, description="{x,y,width,height} crop rect (observe)."
     )
-    format: ObserveFormat | None = Field(
-        default=None, description="Visual frame encoding format for observe: 'png' or 'jpeg'."
-    )
+    format: ObserveFormat | None = Field(default=None, description="observe frame format.")
     jpeg_quality: float | None = Field(
-        default=None, ge=0.1, le=1.0, description="JPEG quality (0.1..1.0) when format='jpeg'."
+        default=None, ge=0.1, le=1.0, description="JPEG quality (0.1..1.0)."
     )
     max_edge: int | None = Field(
-        default=None, ge=64, le=4096, description="Maximum frame edge pixels for native /observe."
+        default=None, ge=64, le=4096, description="Max frame edge px (observe)."
     )
-    count: int | None = Field(
-        default=None, ge=1, le=8, description="Frame burst count for mode='stream_frames'."
-    )
+    count: int | None = Field(default=None, ge=1, le=8, description="Burst count (stream_frames).")
     window_ms: int | None = Field(
-        default=None, ge=1, le=30_000, description="Burst time window ms for mode='stream_frames'."
+        default=None, ge=1, le=30_000, description="Burst window ms (stream_frames)."
     )
     wait_ms: int | None = Field(
-        default=None, ge=0, le=30_000, description="Long-poll wait ms for mode='stream_frames'."
+        default=None, ge=0, le=30_000, description="Long-poll wait ms (stream_frames)."
     )
     lease_mode: LeaseMode | None = Field(
         default=None,
-        description="Lease or worker: background AX only, foreground input, opt-in stream.",
+        description="Lease/worker mode: background, input, or stream.",
     )
     capture_stream: dict[str, Any] | None = Field(
         default=None,
-        description=(
-            "Optional HFR watch-and-act capture_stream config for mode='input' " "lease_acquire."
-        ),
+        description="HFR capture_stream config for input lease_acquire.",
     )
     lease_action: LeaseUpdateAction | None = Field(
         default=None,
-        description="Action for op='lease_update': renew, pause_stream, or resume_stream.",
+        description="lease_update action.",
     )
     cursor_scope: CursorScope | None = Field(
-        default=None, description="App only by default. Use desktop for deliberate cross-app work."
+        default=None, description="Default app; desktop for cross-app work."
     )
     lease_id: str | None = Field(default=None, description="Active desktop lease id.")
     ttl_s: int | None = Field(default=None, ge=5, le=300, description="Lease TTL seconds.")
     # Act / batch fields
-    action: dict[str, Any] | None = Field(
-        default=None, description="Single action object for op='act'."
-    )
+    action: dict[str, Any] | None = Field(default=None, description="Action object (act).")
     actions: list[dict[str, Any]] | None = Field(
-        default=None, description="Ordered action objects for op='batch' (same observation_id)."
+        default=None, description="Ordered actions (batch, same observation_id)."
     )
     settle: Literal["none", "change", "idle"] = Field(
-        default="change", description="Post-action settle policy for act/batch."
+        default="change", description="Post-action settle (act/batch)."
     )
     return_diff: bool = Field(
         default=False,
-        description="For act/batch: include a compact post-action AX diff observation.",
+        description="Include post-action AX diff (act/batch).",
     )
     # Permissions guide
     permission: Literal["accessibility", "screen_recording", "microphone", "input"] | None = Field(
-        default=None, description="Permission name for op='permissions_guide'."
+        default=None, description="Permission name (permissions_guide)."
     )
     # Worker orchestration & narrowing scope fields
-    goal: str | None = Field(default=None, description="Task goal for op='worker_start'.")
+    goal: str | None = Field(default=None, description="Task goal (worker_start).")
     app_ids: list[str] | None = Field(
         default=None,
-        description="Narrowing-only app_id scope for direct ops and worker_start.",
+        description="Narrowing-only app_id scope.",
     )
     max_steps: int | None = Field(
-        default=None, ge=1, le=200, description="Step cap for op='worker_start'."
+        default=None, ge=1, le=200, description="Step cap (worker_start)."
     )
-    worker_id: str | None = Field(
-        default=None, description="Worker id for worker_status/worker_steer/worker_stop."
-    )
+    worker_id: str | None = Field(default=None, description="Target worker id.")
     from_step: int | None = Field(default=None, ge=0, description="Trajectory start step.")
     to_step: int | None = Field(default=None, ge=0, description="Trajectory end step.")
     tail: int | None = Field(default=None, ge=1, le=500, description="Last N trajectory events.")
-    after_seq: int | None = Field(
-        default=None, ge=0, description="Return trajectory events with seq > after_seq."
-    )
+    after_seq: int | None = Field(default=None, ge=0, description="Events with seq > after_seq.")
     command: Literal["instruct", "pause", "resume", "cancel"] | None = Field(
-        default=None, description="Steer command for op='worker_steer'."
+        default=None, description="Steer command (worker_steer)."
     )
-    instruction: str | None = Field(default=None, description="Instruction text for worker_steer.")
+    instruction: str | None = Field(default=None, description="Instruction (worker_steer).")
     # System 1 visual grounding fields (op='ground')
-    target_description: str | None = Field(
-        default=None, description="Visual target description for op='ground'."
-    )
-    observation_id: str | None = Field(
-        default=None, description="Cached observation_id whose frame op='ground' inspects."
-    )
+    target_description: str | None = Field(default=None, description="Target description (ground).")
+    observation_id: str | None = Field(default=None, description="Cached observation_id (ground).")
     auto_observe: bool = Field(
         default=True,
-        description="For op='ground': capture a Tier 1 screenshot if no frame is cached.",
+        description="Capture screenshot if uncached (ground).",
     )
     min_confidence: float | None = Field(
         default=None,
         ge=0.0,
         le=1.0,
-        description="Minimum presence confidence for op='ground' (default 0.75).",
+        description="Min confidence (ground, default 0.75).",
     )
-    vet_action: str | None = Field(
-        default=None, description="Optional action summary to vet alongside op='ground'."
-    )
+    vet_action: str | None = Field(default=None, description="Action summary to vet (ground).")
     # Screen recording fields (op='record_start' / 'record_stop')
     path: str | None = Field(
         default=None,
