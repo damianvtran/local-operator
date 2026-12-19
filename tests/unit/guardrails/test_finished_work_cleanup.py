@@ -1199,8 +1199,11 @@ def test_finished_foreign_worktree_stays_low_when_another_session_recorded_dot_w
 ) -> None:
     """A foreign ``.worktrees`` container row must not re-escalate a cleared finished tree."""
     wt = _squashed_tree(home, repo, "finished-sibling")
-    # Simulate an earlier session having created ``<repo>/.worktrees`` on the first worktree add.
+    # Simulate an earlier session having created ``<repo>/.worktrees`` on the first worktree add,
+    # plus the ``WORKTREE_GITFILE_KIND`` companion ``commit_creations`` writes for ``wt`` so both
+    # ``_is_shared_worktree_container`` and ``_foreign_query``'s gitfile exclusion are exercised.
     _record(home, repo / ".worktrees", kind="worktree", creator=LIVE)
+    _record(home, wt / ".git", kind=prov.WORKTREE_GITFILE_KIND, creator=DONE)
     cmd = f"git -C {repo} worktree remove {wt}"
     verdict = _rank(home, cmd)
     assert verdict.risk is Risk.LOW, verdict.reasons
@@ -1208,6 +1211,16 @@ def test_finished_foreign_worktree_stays_low_when_another_session_recorded_dot_w
     ctx = CallContext(cwd=str(home), env=_env(home), scratchpad=None, session_id=ME)
     report = preview_tool_call("bash", {"command": cmd}, ctx, settings=GuardSettings())
     assert report.action == "allow" and report.builtin_effect == BUILTIN_PASS, report.render()
+    # A compound forced removal + follow-up target on ``wt/.git`` clears ``wt`` and then hits
+    # ``ForeignCreations.match`` — exercising both ``_is_shared_worktree_container`` (skipping
+    # ``LIVE``'s ``.worktrees`` row) and ``_foreign_query`` (skipping ``DONE``'s gitfile row).
+    follow_up = f"git -C {repo} worktree remove --force {wt} && rm -f {wt / '.git'}"
+    follow_verdict = _rank(home, follow_up)
+    assert follow_verdict.risk is Risk.LOW, follow_verdict.reasons
+    follow_report = preview_tool_call("bash", {"command": follow_up}, ctx, settings=GuardSettings())
+    assert (
+        follow_report.action == "allow" and follow_report.builtin_effect == BUILTIN_PASS
+    ), follow_report.render()
     # Removing the container itself still escalates and names its creator.
     container_verdict = _rank(home, f"rm -rf {repo / '.worktrees'}")
     assert container_verdict.risk is Risk.HIGH, container_verdict.reasons

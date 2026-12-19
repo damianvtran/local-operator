@@ -23,6 +23,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -842,7 +843,11 @@ def test_fresh_container_keeps_real_foreign_worktree_and_container_removal_high(
     """Skipping ``.worktrees`` as an enclosing ancestor never lowers real removals."""
     repo = _fresh_repo(home)
     _run(home, "git worktree add -q -b feat/first .worktrees/first main", sid=OTHER, cwd=repo)
-    (repo / ".worktrees" / "first" / "sub").mkdir()
+    # Only create ``sub`` for the child case: on Linux ext4, adding an entry inside
+    # ``first`` shifts its directory ``st_ctime_ns`` before ``_reached_worktrees`` calls
+    # ``recorded_creators(root)``, dropping ``OTHER`` from the worktree-reach reason.
+    if rel == ".worktrees/first/sub":
+        (repo / ".worktrees" / "first" / "sub").mkdir()
     target = f"{repo}/{rel}".rstrip("/")
 
     verdict = _verdict(home, f"rm -rf {target}", sid=SID)
@@ -985,3 +990,48 @@ def test_real_worktree_or_repo_literally_named_dot_worktrees_stays_protected(hom
     assert not prov.ForeignCreations._is_shared_worktree_container(
         str(real_dir), {"worktree"}, conn
     )
+
+
+def test_gitfile_holds_survives_worktree_ctime_drift_without_gitfile_rows_in_foreign_query(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Simulated Linux ``st_ctime_ns`` drift: excluding ``worktree-gitfile`` from
+    ``_foreign_query`` must still preserve ``_gitfile_holds`` in ``ForeignCreations.match``
+    and keep ``rm -f <wt>/.git`` HIGH naming ``OTHER``.
+    """
+    monkeypatch.setattr(prov, "creation_stamp", lambda st: int(st.st_ctime_ns))
+    repo = _repo_with_worktrees(home)
+    written = _run(
+        home, "git worktree add -q -b feat/first .worktrees/first main", sid=OTHER, cwd=repo
+    )
+    wt = repo / ".worktrees" / "first"
+    real_wt = os.path.realpath(wt)
+    real_gitfile = os.path.realpath(wt / ".git")
+    assert real_wt in written and real_gitfile in written
+    assert os.path.realpath(repo / ".worktrees") not in written
+
+    stamp_before = prov.creation_stamp(os.stat(wt))
+    time.sleep(0.02)
+    (wt / "sub").mkdir()
+    assert prov.creation_stamp(os.stat(wt)) != stamp_before
+
+    foreign = prov.ForeignCreations(SID, state_root=home / ".local-operator")
+    try:
+        for target, expected_relation in (
+            (wt, "at"),
+            (wt / "sub", "inside"),
+            (wt / ".git", "inside"),
+            (repo, "holds"),
+        ):
+            hit = foreign.match([str(target)])
+            assert hit is not None, str(target)
+            assert hit.owner == OTHER
+            assert hit.relation == expected_relation
+            assert hit.record.path == real_wt
+            assert hit.record.kind == "worktree"
+    finally:
+        foreign.close()
+
+    verdict = _verdict(home, f"rm -f {wt / '.git'}", sid=SID)
+    assert verdict.risk is Risk.HIGH, [(t.path, t.reason) for t in verdict.targets]
+    assert any(OTHER in t.reason for t in verdict.targets), [t.reason for t in verdict.targets]
