@@ -1635,6 +1635,7 @@ def _stamp_input_surface(message: Any, surface: str) -> None:
 def stamp_tui_composer_steer(message: Message) -> None:
     """Only the actual local composer can give Message-shaped steering this default."""
     _stamp_input_surface(message, "tui")
+    message._guard_direct_input = True
     message._inline_ui_viewer_capable = True
 
 
@@ -12424,6 +12425,9 @@ class Session:
         # true. Review round 1 caught a bare ``/team clear`` (no team attached)
         # wiping an attached profile through ``_release_team_agent_slot``.
         had_team = self.active_team is not None
+        if friction := getattr(self, "_work_friction", None):
+            # Detach and reattach is a discontinuity even for the same team.
+            friction.family.invalidate()
         self.active_team = team
         try:
             from local_operator.guard import work_runtime as _guard_rt
@@ -15339,6 +15343,8 @@ class Session:
             # pipeline head classifies it as delegated rather than as a person
             # typing (``_note_run_input``). Popped so a later prompt reusing
             # the id cannot inherit the mark.
+            if friction := getattr(self, "_work_friction", None):
+                friction.family.generation += 1
             delegated_prompt = self._delegated_prompts.pop(user.id, None)
             if delegated_prompt is not None:
                 user._delegated_input = delegated_prompt
@@ -15358,8 +15364,17 @@ class Session:
             # A harness-minted row is not human input, so it carries no stamp and
             # the run inherits the conversation's last driver.
             if not harness_injected:
-                _stamp_input_surface(user, input_surface or "tui")
-                if inline_ui is True or (inline_ui is None and input_surface in (None, "tui")):
+                effective_surface = input_surface or "tui"
+                _stamp_input_surface(user, effective_surface)
+                user._guard_direct_input = bool(
+                    owner_typed
+                    and not machine_input
+                    and not mesh_origin
+                    and not delegated_prompt
+                    and effective_surface in {"desktop", "tui"}
+                    and not (images or audio or documents)
+                )
+                if inline_ui is True or (inline_ui is None and effective_surface == "tui"):
                     user._inline_ui_viewer_capable = True
             if harness_injected:
                 user._loop_iteration = _loop_iteration
@@ -15583,11 +15598,21 @@ class Session:
         if not owner_typed or machine_input:
             _stamp_remote_prompt(message, machine_input=machine_input)
         _stamp_mesh_origin(message, mesh_origin)
+        if friction := getattr(self, "_work_friction", None):
+            friction.family.generation += 1
         # ADR 0009: a steer is human input, so it flips the run it lands in (a
         # phone steer into a desk-started run makes that run mobile-origin).
         if not harness_injected:
-            _stamp_input_surface(message, input_surface or "tui")
-            if inline_ui is True or (inline_ui is None and input_surface in (None, "tui")):
+            effective_surface = input_surface or "tui"
+            _stamp_input_surface(message, effective_surface)
+            message._guard_direct_input = bool(
+                owner_typed
+                and not machine_input
+                and not mesh_origin
+                and effective_surface in {"desktop", "tui"}
+                and not (images or audio or documents)
+            )
+            if inline_ui is True or (inline_ui is None and effective_surface == "tui"):
                 message._inline_ui_viewer_capable = True
         if harness_injected:
             # The stamp goes on the row THIS call mints, at the one place the
@@ -20053,6 +20078,14 @@ class Session:
             return False
         if len(self._user_messages) == _USER_MESSAGE_STAMP_CAP:
             self._user_message_stamp_truncated = True
+        if (
+            message._guard_direct_input
+            and not message._delegated_input
+            and getattr(self, "_work_friction", None)
+        ):
+            from local_operator.guard.work_friction import member_correction
+
+            member_correction(self, message.text)
         self._user_messages.append((key, self._operator_message_stamp_ms(message)))
         return True
 
@@ -30485,6 +30518,8 @@ class Session:
         _guard_ctx_token: Any = None
         _guard_team_token: Any = None
         _guard_turn_entered = False
+        from local_operator.guard import work_friction as _friction
+
         _guard_team_id = ""
         _guard_team_label = ""
         _guard_turn_tool_calls = 0
@@ -30501,6 +30536,11 @@ class Session:
         _guard_turn_settled_normally = False
         new_messages: list[AgentMessage] = []
         try:
+            # A pre-engaged desktop draft predates the initial recorded
+            # attachment. Adopt it once, before pinning or staging any input.
+            # A later restore/selection must never confer retroactive authority.
+            self._adopt_stored_attachment()
+            _friction.begin(self)
             # Imported HERE, once per real turn, rather than at module scope:
             # `harness.rows` gathers the chrome prompts from
             # `session.goal_loop`/`session.session` behind a function precisely
@@ -30722,14 +30762,12 @@ class Session:
             # boundary, so a transient detach inside a turn publishes no
             # ``[session-state]`` row (see ``GoalState.latch_interactivity``).
             self._goal_state.latch_interactivity()
-            # Adopt any stored attachment (e.g. a draft pre-engage whose
-            # ``attachment.json`` landed on send) before building
-            # ``tool_context`` so team/agent ids are current on turn 1. Full
+            # Retry unresolved attachments before building ``tool_context``.
+            # This cannot change the first-input pin established above. Full
             # ``_prepare_system_blocks`` (skill/memory/classification) runs ONCE
             # inside ``Loop._model_turn`` AFTER ``AgentStartEvent`` is emitted
             # so viewers transition immediately to thinking and never pay
             # system-block assembly twice per turn.
-            self._adopt_stored_attachment()
             self._reresolve_unresolved_attachment()
             # Decide only after existing restore retries, and never wait for
             # inbox/SQLite work on the dispatch path.
@@ -30741,6 +30779,7 @@ class Session:
             ):
                 self._queue_team_restore_update(self._unresolved_team_notice)
             self._context.tool_context = self._build_tool_context()
+            _friction.bind_turn(self)
 
             # EVIDENCE FOR ANY CUT-OFF VERDICT THE EXIT MIGHT OWE THIS RUN
             # (see ``_attention_run_has_evidence``): mark the run when the
@@ -31301,6 +31340,8 @@ class Session:
             async for event in self._loop.run(
                 initial, self._context, config, signal, generation=self._generation
             ):
+                if isinstance(event, (MessageStartEvent, MessageUpdateEvent, MessageEndEvent)):
+                    _friction.changed(self, streaming=not isinstance(event, MessageEndEvent))
                 if isinstance(event, RetryStartEvent):
                     _guard_last_retry_error = str(getattr(event, "error", "") or "")
                 elif isinstance(event, RetryEndEvent):
@@ -31703,6 +31744,7 @@ class Session:
             # ended. The inner ``finally`` runs that teardown exactly once whether the
             # join returns, raises or is cancelled, and a pending ``CancelledError``
             # still propagates to the caller afterwards (it is never swallowed here).
+            _friction.end_turn(self)
             _guard_friction_v1: dict[str, Any] | None = None
             try:
                 await self._stop_in_turn_keepalive(clear_tools=True)
@@ -54725,6 +54767,8 @@ class Session:
         task = self._disposal_task
         if task is None:
             self._disposed = True
+            if friction := getattr(self, "_work_friction", None):
+                friction.family.invalidate()
             task = asyncio.ensure_future(self._dispose_impl())
             self._disposal_task = task
         return task

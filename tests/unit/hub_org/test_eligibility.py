@@ -12,6 +12,7 @@ import os
 import time
 from pathlib import Path
 from typing import Any, Iterator
+from uuid import UUID
 
 import pytest
 
@@ -251,10 +252,36 @@ def test_never_raises_on_unexpected_error(tmp_path: Path, monkeypatch) -> None:
     assert el.refresh(tmp_path, boundary="test") == []
 
 
+def test_membership_incarnation_survives_only_continuous_authority(
+    tmp_path: Path, monkeypatch
+) -> None:
+    members = [_membership()]
+    monkeypatch.setattr(el, "_fetch_memberships", lambda *_: ("a", members))
+
+    def refresh() -> dict[str, str]:
+        el.refresh(tmp_path, boundary="test", force=True)
+        return _record(tmp_path)["membership_generations"]
+
+    first = refresh()
+    assert refresh() == first
+    members.clear()
+    assert refresh() == {}
+    members.append(_membership())
+    assert refresh()["t-1"] != first["t-1"]
+
+
 def test_record_never_holds_a_token(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr(el, "_fetch_memberships", lambda *_: ("a", [_membership()]))
+    member = dict(_membership(), access_token="not-a-real-credential")
+    monkeypatch.setattr(el, "_fetch_memberships", lambda *_: ("a", [member]))
     el.refresh(tmp_path, boundary="test", force=True)
-    assert set(json.loads(el.record_path(tmp_path).read_text())) <= {
+    raw = el.record_path(tmp_path).read_text()
+    assert member["access_token"] not in raw
+    record = json.loads(raw)
+    generations = record["membership_generations"]
+    assert set(generations) == {"t-1"}
+    assert UUID(generations["t-1"]).version == 4
+    assert set(record) <= {
+        "membership_generations",
         "schema",
         "account_id",
         "base_url",

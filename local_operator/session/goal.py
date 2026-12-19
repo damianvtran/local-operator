@@ -651,6 +651,11 @@ class GoalState:
     #: SETTLED goals, newest FIRST (see :meth:`_record` for why the order is
     #: storage rather than a view concern).
     history: list[GoalHistoryEntry] = field(default_factory=list)
+    # The history pane is deliberately lossy. A consumer requiring complete
+    # input coverage cannot treat a correction, deletion or clipped input as
+    # evidence that no previous objective existed. Keep only that fact, never
+    # the removed text, and do not change the persisted goal format.
+    unrecorded_input: bool = field(default=False, init=False, repr=False, compare=False)
     #: Minted per ARMING. The judge captures it before its call and drops a
     #: verdict whose token has moved: the identity `text` cannot provide, because
     #: the user may set the SAME text twice and the second arming is new work
@@ -777,11 +782,18 @@ class GoalState:
         """Store a trimmed, length-capped goal and return what was stored."""
         cleaned = (text or "").strip()
         if len(cleaned) > MAX_GOAL_CHARS:
+            self.unrecorded_input = True
             cleaned = cleaned[:MAX_GOAL_CHARS]
+        if self.text and self.text != cleaned:
+            # arm() records the outgoing objective first. A plain replacement
+            # without that entry cannot establish what was in the earlier turn.
+            if not self.history or self.history[0].text != self.text:
+                self.unrecorded_input = True
         self.text = cleaned
         return self.text
 
     def clear(self) -> None:
+        self.unrecorded_input |= bool(self.text)
         self.text = ""
 
     def is_set(self) -> bool:
@@ -835,6 +847,7 @@ class GoalState:
             return False
         cleaned = _goal_objective(text)
         if cleaned != self.text or not self.status:
+            self.unrecorded_input |= cleaned != self.text
             self.status = "active"
             self.text = cleaned
             self.token = _new_id()
@@ -915,6 +928,7 @@ class GoalState:
         because it belongs to the goal that just left.
         """
         went = self.text
+        self.unrecorded_input |= bool(went) and self.status != "done"
         self.vacant_revision = _new_id()
         self.text = ""
         self.status = ""

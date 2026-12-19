@@ -1,0 +1,36 @@
+{
+  "audit_date": "2026-12-15",
+  "audit_id": "gfp1b",
+  "auditor": {
+    "actual_model_source": "Task execution receipts and agent disclosure",
+    "agent": "i18n-auditor",
+    "audit_instance": "second-independent",
+    "date": "2026-12-15",
+    "fallback": "None observed; model history shown in model field.",
+    "findings": 0,
+    "independence": "Distinct translator and auditor session IDs; independent reports supplied by manager.",
+    "independent_from_first_auditor_session": "fd093f2c9331",
+    "independent_from_translator_session": "3149b34dd38c",
+    "model": "openai/gpt-6.3-astra",
+    "result": "passed",
+    "session": "528c13fd7537",
+    "unresolved_blocker_major": 0
+  },
+  "locale": "vi",
+  "namespace": "tui.guard",
+  "schema": 1,
+  "seals": [
+    {
+      "path": "i18n/audits/evidence/vi/tui.guard/gfp1b/audit.log",
+      "sha256": "a6fae69a2656906ad10543d4e18bf296ec691dfb2121f49288eae87c6909edbc"
+    },
+    {
+      "path": "i18n/audits/evidence/vi/tui.guard/gfp1b/report.md",
+      "sha256": "fdff837d4d385761947d85a3f291fd08b569ca7c103bc7d399db5946df517150"
+    },
+    {
+      "path": "i18n/audits/evidence/vi/tui.guard/gfp1b/record.json",
+      "sha256": "3a34d52f26ae1197ffd2fdb7e13cc39790634db0acdfb27bbcf93e979e2305e4"
+    }
+  ]
+}

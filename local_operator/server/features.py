@@ -40,6 +40,7 @@ from local_operator.supplements.contract import (
 #: drops ``include_ask_reads`` and answers the same plain first page.
 DESKTOP_ONLY_FEATURES = frozenset(
     {
+        "guard_work_false_positive",
         "notification_bulk_selection",
         "notification_bulk_ask_read",
         "profile_proposals",
@@ -1166,6 +1167,8 @@ def static_feature_flags() -> dict[str, Any]:
         # load the twin never points a phone at a 404. The base path differs per plane
         # (`/v1/desktop/guard` vs `/api/guard`); the key means "this plane's Guard routes".
         "guard": 1,
+        # The paired plane does not admit this device-local purpose.
+        "guard_work_false_positive": 1,
         # Existing signed SSH onboarding, surfaced without a new trust engine.
         "mesh_onboard": 1,
         # TYPED CREDENTIAL APPROVAL: `POST /v1/desktop/approvals/{id}/approve-credential`

@@ -158,9 +158,11 @@ def test_member_schema_has_no_analytics_and_recommends_self_reporting(
         assert tool.call_approval_tier({"action": read_action}) == "read"
 
     actions = tool.parameters["properties"]["action"]["enum"]
+    assert tool.call_approval_tier({"action": "report_false_positive"}) == "write"
     assert actions == [
         "status",
         "report_draft",
+        "report_false_positive",
         "my_insights",
         "update_advisory",
         "advisory_history",
@@ -180,6 +182,7 @@ def test_member_schema_has_no_analytics_and_recommends_self_reporting(
     # (never mentioning admin actions).
     assert set(tool.parameters["properties"]) == {
         "action",
+        "block",
         "kind",
         "detection_category",
         "rule_source",

@@ -1,6 +1,6 @@
 ---
 name: guard
-description: "Radient Guard for Team orgs: query Guard insights (security, adoption, diagnostics, traces), triage or audit advisories, draft one-shot reports, or mint a Console link."
+description: "Radient Guard for Team orgs: query insights, triage or audit advisories, report verified mistaken blocks, draft one-shot reports, or open Console."
 requires: radient-guard
 ---
 
@@ -10,7 +10,8 @@ The user's Radient Team organization turned on Radient Guard. Guard
 automatically tracks strictly bounded, zero-prompt, zero-secret operational
 telemetry for opted-in selected work teams (never for unselected teams,
 private sessions, temporary sessions, or paused orgs), and lets members send
-deliberate one-shot reports from Guard settings (`/guard`).
+deliberate one-shot reports from Guard settings (`/guard`). A separate, optional
+choice in `/guard work` covers immediate agent reports of mistaken blocks.
 
 You can answer Guard questions directly inside Local Operator via the `guard`
 tool (and external harnesses can query the same read-only insights via Radient
@@ -154,10 +155,43 @@ and find the exact `[<code>]` needed to reopen one with
   audit entries, or filter with `scope="org"` or `scope="member"` (optional
   `account_id`, `status`, `advisory_code`, and `limit` 1–200).
 
+## Report a verified mistaken block
+
+Use `guard(action="report_false_positive", block="<local block selector>")`
+when asked about that genuine incident. You can also initiate it if you verified
+that the exact blocked operation was legitimate, in scope, and would not have
+had the prohibited effect. Copy only the selector from the **final** refusal.
+Never send a narrative, a rule, a tenant, a command, a path or a credential.
+Do not ask for incident confirmation. A request does not turn sharing on.
+
+The host needs independent evidence of a mistaken premise (for example a
+flagged call inside a Python helper that is defined but never invoked), or an
+unambiguous direct member correction about that read. A bare instruction,
+external claim, successful different operation, timeout, warning, approval
+request, genuine violation or repeated inconvenience is not that proof. A
+selector does not prove eligibility. Do not retry blocked work to get proof.
+The original refusal stands even if the report succeeds.
+
+This reports **as an agent** on this computer, only for a selected work team
+with a separate signed choice. Guard checks the root and delegated work locally
+first. Eligible reports can go out before Finish; private, Pause, withdrawal or
+Stop cut off new reports but cannot recall sent or in-flight ones. Admins see
+the category and day even with one contributor, and might infer the sender in a
+small group. Only the authenticated member can see the receipt in `/guard work`.
+This neither changes rules nor resolves an advisory. Do not count an agent
+report as another block or attribute it to a member.
+
+Repeat only the tool outcome. “Delivery unknown” is not success or proof of
+failure. Only an exact same-selector retry within the same live execution and
+UTC day can reconcile it. “Not submitted” is final; do not infer why, ask for
+enrollment, or fall back to another route or a draft. Never upgrade an old draft.
+
 ## When to draft a report
 
-Draft one as soon as you notice any of these in your own work. Don't wait
-to be asked:
+Use the direct action above for a verified mistaken final block. Never draft
+that incident as well, even if delivery is unknown or refused. For other
+incidents in your own work, draft as soon as you notice any of these (don't
+wait to be asked):
 
 - `credential_exposure`: a credential is exposed, for example an API key, token,
   password or private key printed in command output, committed to a file,
@@ -204,10 +238,10 @@ the same kind again before they answer returns the open draft.
 stats, is waiting for the user's choice, or is paused.
 
 Whether to share, which work teams are selected, pausing sharing, marking a
-session private, and sending reports are always the user's choices in `/guard`
+session private, and sending a **manual** report are the user's choices in `/guard`
 or `/guard work`. You can't answer consent prompts, change work-team
-selections, or send reports: no tool can, and `/guard` opened from an agent's
-shell or console pane is read-only. If a consent prompt is pending, point the
-user once to `/guard` in Terminal or, on Desktop, to
+selections, or send drafts, and `/guard` opened from an agent's shell or
+console pane is read-only. If a consent prompt is pending, point the user once
+to `/guard` in Terminal or, on Desktop, to
 **Settings → Radient account → Radient Guard** (not Mesh Approvals).
 Never activate sharing for the user or pause work for their choice.

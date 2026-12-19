@@ -13699,9 +13699,16 @@ class OperatorApp(App[None]):
         # Every session enters the same widget path through Textual's pump.
         # Remote socket callbacks require the marshal; using it locally too
         # removes a second gate state machine without changing arbitration.
-        session.set_approval_handler(
-            partial(self._request_tool_approval_on_app_loop, source=source)
+        gate = partial(self._request_tool_approval_on_app_loop, source=source)
+        # This marker can only *withhold* the purpose-specific write. It is
+        # never a general approval and never replaces a signed choice.
+        setattr(
+            gate,
+            "guard_friction_allowed",
+            lambda: self._is_current(source)
+            and not self._source_approvals_are_denied(source, source.turn.epoch),
         )
+        session.set_approval_handler(gate)
         self._watch_bridge_latch(session, source)
         # Reselecting a parked conversation must not revoke its live turn.
         if first_adoption:
@@ -14357,9 +14364,16 @@ class OperatorApp(App[None]):
         self._interactions[id(session)] = source
         self._sidebar_sources[session.session_id] = source
         self._bind_session_control(source, session)
-        session.set_approval_handler(
-            partial(self._request_tool_approval_on_app_loop, source=source)
+        gate = partial(self._request_tool_approval_on_app_loop, source=source)
+        # This marker can only *withhold* the purpose-specific write. It is
+        # never a general approval and never replaces a signed choice.
+        setattr(
+            gate,
+            "guard_friction_allowed",
+            lambda: self._is_current(source)
+            and not self._source_approvals_are_denied(source, source.turn.epoch),
         )
+        session.set_approval_handler(gate)
         self._watch_bridge_latch(session, source)
         session.set_ask_handler(partial(self._request_user_choice_on_app_loop, source=source))
         _watch_refusals = getattr(session, "set_gate_refusal_handler", None)
@@ -60079,6 +60093,7 @@ class OperatorApp(App[None]):
             format_work_status,
             load_trial_eligibility,
             parse_guard_work_command,
+            work_report_limit,
         )
 
         root = config_dir()
@@ -60113,7 +60128,7 @@ class OperatorApp(App[None]):
                     status = await asyncio.to_thread(
                         _dg.finish_session, root, sid, can_answer=can_answer
                     )
-                    emit(f"Guard work session: {format_work_status(status)}")
+                    emit(f"{format_work_status(status)} · {work_report_limit()}")
                 except _dg.GuardRefusal as exc:
                     emit(exc.message)
                 except Exception:  # noqa: BLE001
@@ -60132,7 +60147,7 @@ class OperatorApp(App[None]):
             async def _private_worker() -> None:
                 try:
                     status = await asyncio.to_thread(_dg.mark_session_private, root, sid)
-                    emit(f"Guard work session: {format_work_status(status)}")
+                    emit(f"{format_work_status(status)} · {work_report_limit()}")
                 except _dg.GuardRefusal as exc:
                     emit(exc.message)
                 except Exception:  # noqa: BLE001
@@ -60272,7 +60287,10 @@ class OperatorApp(App[None]):
                     )
                     if verb == "work_pause":
                         await asyncio.to_thread(_dg.pause_work_scope, root, tenant)
-                        emit("Work-session sharing paused; pending queue discarded.")
+                        emit(
+                            "Work-session sharing paused; pending queue discarded. "
+                            + work_report_limit()
+                        )
                     else:
                         await asyncio.to_thread(
                             _dg.resume_work_scope, root, tenant, can_answer=can_answer

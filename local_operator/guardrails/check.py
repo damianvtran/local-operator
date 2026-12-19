@@ -291,6 +291,9 @@ class GuardOutcome:
     warnings: list[str] = field(default_factory=list)
     #: The bash classification, kept so the tool can annotate a timeout.
     destructive: bool = False
+    # Host facts, not names or refusal text (a user rule can collide with
+    # either). Never copied into the result or consulted by enforcement.
+    report_basis: str = ""
 
 
 #: The keys whose non-default value LOOSENS the guard (S5/R10). Each is
@@ -3469,6 +3472,8 @@ async def _verb_mismatch_review(
     settings: GuardSettings,
     judge: JudgeCall | None,
     system1: System1Reviewer | None,
+    *,
+    prior_destructive: bool = False,
 ) -> GuardOutcome:
     """Triage a pre-filtered irreversible-verb mismatch through System 1 (or fallback judge)."""
     operator = operator_of(ctx)
@@ -3528,6 +3533,10 @@ async def _verb_mismatch_review(
             destructive=True,
         )
     display_targets = f"{verb_targets} ({verb_detail})" if verb_detail else verb_targets
+    # Pure verb-mismatch blocks did not run a destructive filesystem delete;
+    # keep any earlier allowed delete classification while leaving pure eval
+    # verb-mismatch blocks eligible for work_friction_evidence, and withhold
+    # report_basis when the reviewer failed closed without a verdict.
     return GuardOutcome(
         blocked=True,
         text=review_text(
@@ -3539,7 +3548,8 @@ async def _verb_mismatch_review(
         ),
         rule=IRREVERSIBLE_VERB_MISMATCH_RULE,
         risk="high",
-        destructive=True,
+        destructive=prior_destructive,
+        report_basis="" if no_verdict else "verb",
     )
 
 
@@ -3842,6 +3852,7 @@ async def _check_tool_call(
                     settings,
                     judge,
                     system1,
+                    prior_destructive=bool(outcome and outcome.destructive),
                 )
                 if verb_outcome.blocked:
                     return verb_outcome
@@ -3916,6 +3927,7 @@ async def _check_tool_call(
                     settings,
                     judge,
                     system1,
+                    prior_destructive=bool(outcome and outcome.destructive),
                 )
                 if verb_outcome.blocked:
                     return verb_outcome
@@ -4012,6 +4024,7 @@ async def _check_tool_call(
             return GuardOutcome(
                 blocked=True,
                 text=rule_block_text(rule),
+                report_basis="rule",
                 rule=rule.name,
                 risk="rule",
                 destructive=bool(outcome and outcome.destructive),

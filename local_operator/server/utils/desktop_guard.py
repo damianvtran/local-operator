@@ -10,13 +10,11 @@ every decision here is one of the SAME functions the TUI calls --
 only (a) composes them into the wire models of ``server/models/desktop_guard.py``
 and (b) maps the engine's refusals onto the plane's ``{code, text}`` envelope.
 
-WHAT IT REFUSES TO DO. There is no grant here. A first grant or a widening is
-answered only by the typed ``guard_consent`` card (``guard/consent_op.py``);
-this module imports no ``accept``/``accept_signed``, takes no scope, digest or
-signature, and cannot send a ``/v1/guard`` grant. Report confirmation is
-likewise absent (it is the authority-increasing half of
-``guard.reports.GuardReports.confirm`` and has no typed card on this plane yet).
-``share_again`` is the one person-only write: it lifts a sticky "no" so the
+WHAT IT REFUSES TO DO. A first base grant or widening is answered only by
+``guard_consent``. The optional mistaken-block choice is bound to its own
+server offer and rendered terms. Neither a general signing endpoint nor a
+way to confirm an agent's existing draft is exposed. Like the settings
+choices, ``share_again`` is a person-only write: it lifts a sticky "no" so the
 org's prompt can return, so it is refused wherever the TUI's capability gate
 (``surface.host_can_answer``) refuses -- a backend started inside an agent's
 shell or a desktop console pane. The gate is a fact about how the daemon was STARTED,
@@ -460,6 +458,30 @@ def _resolved_account_id(root: Path) -> str:
     host = GuardConsentHost(root, transport=None, mirror=False)
     inst = host.install_id()
     return f"install:{inst}" if inst else "default"
+
+
+def false_positive_settings(
+    root: Path,
+    tenant_id: str,
+    *,
+    can_answer: bool,
+    action: str = "get",
+    offer_id: str = "",
+    disclosure_digest: str = "",
+    expected_viewer: object | None = None,
+) -> dict[str, Any]:
+    """Member settings only: no incident endpoint on the desktop or paired plane."""
+    from local_operator.guard.work_friction_consent import settings
+
+    return settings(
+        root,
+        tenant_id,
+        can_answer=can_answer,
+        action=action,
+        offer_id=offer_id,
+        disclosure_digest=disclosure_digest,
+        expected_viewer=expected_viewer,
+    )
 
 
 def work_scope(root: Path, tenant_id: str) -> dict[str, Any]:

@@ -788,7 +788,11 @@ MEASURED_TOKENS: dict[str, int] = {
     # report kind, closed ``friction_kind`` enum param, and friction advisory/event
     # codes to the deferred ``tool://guard`` doc (910 -> 1015; 0 upfront prompt
     # tokens, well under the 8 KiB soft cap; no other entry moved).
-    "guard": 1015,
+    # Agent mistaken-block reporting adds ``report_false_positive``, its
+    # ``block`` selector and guidance against duplicate manual drafts. The
+    # isolated default renderer measured 4,745 chars, 1015 -> 1075 tokens;
+    # no other entry moved.
+    "guard": 1075,
     # NEW (LOH-14 agent slice): the ``harness_import`` doc advertises the six
     # actions plus the preview-first/confirm/selection contract. Measured with
     # this test's canonical isolated renderer; no existing entry moved. Round-1

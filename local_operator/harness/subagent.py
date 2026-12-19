@@ -2619,6 +2619,10 @@ def run_subagent(
         # Before the runner can settle it: a delivery that raced this line
         # would inject the result the launcher is about to interpret itself.
         jobs_manager.mark_consumed(job_id)
+    if friction := getattr(parent_session, "_work_friction", None):
+        # Registration itself cuts outstanding content checks. Until the
+        # child is fully attached the family cannot prove complete coverage.
+        friction.family.generation += 1
     job = jobs_manager.get(job_id)
     launch_message_id = f"subagent-launch:{job_id}"
     if job is not None:
@@ -6050,6 +6054,9 @@ async def _construct_child_session(
     setattr(system_blocks_provider, "stable_head_blocks", STABLE_HEAD_BLOCK_COUNT)
     # Asks the child Session to install ``live_tools`` (read in the provider).
     setattr(system_blocks_provider, "session_tool_membership", True)
+    # The goal comes from the verified live parent; these instructions are
+    # captured independently for the child and must also be covered locally.
+    setattr(system_blocks_provider, "standing_instructions", user_instructions)
     setattr(system_blocks_provider, "repo_guidance", repo_guidance)
     setattr(system_blocks_provider, "injected_guidance", injected_guidance)
     setattr(system_blocks_provider, "knowledge_hooks", parent_hooks)

@@ -1,0 +1,13 @@
+Synthetic localization QA · ec7208ce721be70cfa2e2a7da06411e14db079aa + working delta · 2026-12-15
+Bidi isolates shown as <U+2066> (LRI), <U+2067> (RLI), <U+2068> (FSI), <U+2069> (PDI). Original SHA-256: c7540cdd6cf537b599455fca6e80473cd1839acbe04c1b45b47482b77b9c120d
+
+Worktree local_operator/tui/widgets/guard_view.py; isolated synthetic parameters; no actions
+eligible ('en', 'fr', 'es', 'zh-CN', 'ru', 'vi', 'ur', 'hi')
+es 29/29; generated helpers 29 other Msg 0 cells: review/retry/check 41 22 43 => Ver estado del envío de informes de agentes | Último informe de agente · 2026-12-15 · Entrega desconocida
+fr 29/29; generated helpers 29 other Msg 0 cells: review/retry/check 44 20 43 => Vérifier l’état des signalements des agents | Dernier signalement d’agent · 2026-12-15 · Livraison inconnue
+hi 29/29; generated helpers 29 other Msg 0 cells: review/retry/check 13 34 18 => एजेंट रिपोर्टिंग की स्थिति जाँचें | एजेंट की सबसे हाल की रिपोर्ट · 2026-12-15 · डिलीवरी की स्थिति अज्ञात
+ru 29/29; generated helpers 29 other Msg 0 cells: review/retry/check 36 42 41 => Проверить статус отправки отчётов агентов | Последний отчёт агента · 2026-12-15 · Доставка неизвестна
+ur 29/29; generated helpers 29 other Msg 0 cells: review/retry/check 27 51 28 => <U+2067>ایجنٹ رپورٹنگ کی حالت دیکھیں<U+2069> | <U+2067>ایجنٹ کی تازہ ترین رپورٹ · 2026-12-15 · ترسیل کا نتیجہ نامعلوم<U+2069>
+vi 29/29; generated helpers 29 other Msg 0 cells: review/retry/check 33 19 40 => Kiểm tra trạng thái báo cáo của tác nhân | Báo cáo gần nhất của tác nhân · 2026-12-15 · Chưa rõ kết quả gửi
+zh-CN 29/29; generated helpers 29 other Msg 0 cells: review/retry/check 20 22 22 => 查看智能体报告设置状态 | 最近一份智能体报告 · 2026-12-15 · 投递结果未知
+203/203 with expected source locale. Kill switch for all seven, unknown locale and unknown key controls passed. No live consent, report, organization or device accessed.

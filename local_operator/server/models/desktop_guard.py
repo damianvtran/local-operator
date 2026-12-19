@@ -367,6 +367,39 @@ class GuardTenantRequest(BaseModel):
     tenant_id: str = Field(min_length=1, max_length=128)
 
 
+class GuardFalsePositiveAccept(GuardTenantRequest):
+    """One displayed, process-bound offer. No user-supplied signing payload."""
+
+    offer_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    disclosure_digest: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+
+
+class GuardFalsePositiveDelivery(BaseModel):
+    status: Literal[
+        "submitted",
+        "already_submitted",
+        "pending",
+        "delivery_unknown",
+        "refused",
+        "expired",
+        "quota",
+        "failed",
+    ]
+    day: str
+    receipt_id: str | None = None
+
+
+class GuardFalsePositive(BaseModel):
+    tenant_id: str
+    state: Literal["unavailable", "off", "active", "withdrawal_pending", "granting"]
+    paused: bool
+    offer_id: str | None = None
+    disclosure_digest: str | None = None
+    disclosure: str | None = None
+    receipt_id: str | None = None
+    delivery: GuardFalsePositiveDelivery | None = None
+
+
 class GuardReportSendRequest(BaseModel):
     """``POST /v1/desktop/guard/reports/send``: deliberate settings-only one-shot report."""
 

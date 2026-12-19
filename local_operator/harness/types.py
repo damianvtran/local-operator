@@ -1233,6 +1233,9 @@ class Message(BaseModel):
     # Only the live driver's own prompt may self-stop. The durable harness
     # injection stamp also covers unrelated continuations and replayed rows.
     _loop_iteration: bool = PrivateAttr(default=False)
+    # Set only for direct, owner-typed local input; never serialized or
+    # recovered from model-visible text, transcript or provider metadata.
+    _guard_direct_input: bool = PrivateAttr(default=False)
     # Set by the harness on a row a delegating AGENT wrote (a parent's hub steer,
     # a child's launch prompt): not a person's message, plus the sender's own
     # person stamp (``intent.DelegatedInput``). In memory only, for the same
@@ -2750,6 +2753,9 @@ class ToolContext(BaseModel):
     # the host stamps its independently verified session ID; this marker is
     # neither constructor data nor serialized tool input.
     _bridge_roster_root_id: str | None = PrivateAttr(default=None)
+    # An unforgeable in-process edge to this turn. Never constructor input,
+    # provider metadata, transcript state, or a contextvar inherited by jobs.
+    _work_friction: Any = PrivateAttr(default=None)
 
     def bind_bridge_roster_root(self, session_id: str, raw_ancestry: object) -> None:
         """Bind the host's verified root ID to this context's uncoerced lineage."""

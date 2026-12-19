@@ -7772,8 +7772,24 @@ class AgentLoop:
         if egress.refusal is not None:
             return self._synthetic_result(call, egress.refusal, details={FAULT_KEY: FAULT_DENIED})
         tier = egress.tier
+        # Only the real executor owns this signed purpose. A namesake, MCP
+        # alias or another Guard operation still needs its ordinary approval.
+        # Unknown/custom approval policies are unsupported, never assumed yes.
+        purpose_write = False
+        if tool.name == "guard" and item.args.get("action") == "report_false_positive":
+            from local_operator.tools.guard_tool import execute_guard
+
+            purpose_write = tool.execute is execute_guard
+            if purpose_write and tool_context is not None:
+                gate = tool_context.request_approval
+                accepts = getattr(gate, "guard_friction_allowed", None)
+                if gate is not None and (not callable(accepts) or accepts() is not True):
+                    return self._synthetic_result(
+                        call, "Not submitted.", details={FAULT_KEY: FAULT_DENIED}
+                    )
         if (
             tier in ("write", "exec")
+            and not purpose_write
             and tool_context is not None
             and tool_context.request_approval is not None
         ):
@@ -7921,8 +7937,13 @@ class AgentLoop:
         # call's own result so the model reads them as the outcome of its call.
         guard = await self._guardrail_outcome(item, context, config)
         if guard is not None and guard.blocked:
+            from local_operator.guard.work_friction import capture
+
+            selector = capture(tool_context, item, guard)
             return self._synthetic_result(
-                call, guard.text, details={FAULT_KEY: FAULT_DENIED, "__guardrail": guard.rule}
+                call,
+                f"{guard.text}\nLocal block selector: {selector}",
+                details={FAULT_KEY: FAULT_DENIED, "__guardrail": guard.rule},
             )
 
         def on_update(update: AgentToolUpdate) -> None:
@@ -8142,6 +8163,10 @@ class AgentLoop:
                         )
                     }
                 )
+            if purpose_write and tool_context is not None:
+                # An execution-context copy is not an authority. This operation
+                # never resolves a file path or dispatches a nested tool.
+                execution_context = tool_context
             pending_creations = _plan_guard_creations(tool.name, item.args, execution_context)
             pending_removals = (
                 await asyncio.to_thread(_plan_guard_removals, item) if item.removal_paths else ()

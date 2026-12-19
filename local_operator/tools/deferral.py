@@ -214,7 +214,7 @@ DEFERRED_TOOL_PURPOSES: Mapping[str, str] = {
     "tags": "list/create/assign session tag categories",
     "harness_import": "preview and import sessions and memory from one or more harnesses",
     "integrations": "Team apps/tokens",
-    "guard": "query Guard Q1-Q4 insights/diagnostics, draft reports, or open Console",
+    "guard": "query Guard Q1-Q4, report mistaken blocks, draft reports, or open Console",
     "plugins": "connect Gmail or Outlook; guide://plugins first",
     "computer": "drive native desktop apps; guide://computer first",
 }

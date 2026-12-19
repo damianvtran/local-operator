@@ -1,0 +1,33 @@
+ur/tui.guard: 143 keys, unchanged 114 vs ec7208ce721be70cfa2e2a7da06411e14db079aa; added 29 fp_*
+CLDR ['one', 'other']; 209 integer samples verified via synthetic plural. Scratch ru request, en-only fixture: '21 items' (en); missing arg and unknown key -> code/None; malformed ICU rejected
+Offline runtime.render_message; Rich cells raw / pseudo (doubled text); not terminal layout or shaping.
+tui.guard.fp_accept 22/49 ایجنٹ رپورٹس فعال کریں
+tui.guard.fp_active 56/117 ایجنٹ رپورٹس · اس کمپیوٹر پر Example Labs 42 کے لیے فعال
+tui.guard.fp_already_submitted 20/45 پہلے ہی بھیجی جا چکی
+tui.guard.fp_busy 48/101 آپ کے ایجنٹ رپورٹنگ کے انتخاب کی جانچ ہو رہی ہے…
+tui.guard.fp_cancel 9/23 بند رکھیں
+tui.guard.fp_check 28/61 ایجنٹ رپورٹنگ کی حالت دیکھیں
+tui.guard.fp_delivery 51/107 ایجنٹ کی تازہ ترین رپورٹ · 2030-04-19 · بھیج دی گئی
+tui.guard.fp_delivery_unknown 22/49 ترسیل کا نتیجہ نامعلوم
+tui.guard.fp_expired 9/23 میعاد ختم
+tui.guard.fp_failed 5/15 ناکام
+tui.guard.fp_granting 111/227 ایجنٹ رپورٹس · Radient کی تصدیق کا انتظار ہے۔ جب تک آپ کے فیصلے کی تصدیق نہیں ہوتی، کچھ بھی نہیں بھیجا جائے گا۔
+tui.guard.fp_intro 168/341 Guard اس کمپیوٹر پر منتخب کام کے سیشنز کی جانچ کرتا ہے۔ شیئرنگ میں غیر منتخب ٹیمیں اور عارضی سیشنز شامل نہیں ہوتے۔ سیشن کو نجی نشان زد کرنے سے نئی ترسیل بند ہو جاتی ہے۔
+tui.guard.fp_label 35/75 ایجنٹس کو غلط روک کی رپورٹ کرنے دیں
+tui.guard.fp_limit 180/365 فعال ہونے پر ایجنٹس آپ کے ختم کرنے سے پہلے غلط روک کی رپورٹ کر سکتے ہیں۔ رازداری میں تبدیلی، روکنے یا بند کرنے سے پہلے سے بھیجی گئی یا راستے میں موجود رپورٹس واپس نہیں لی جا سکتیں۔
+tui.guard.fp_off 32/69 ایجنٹ رپورٹس · اس کمپیوٹر پر بند
+tui.guard.fp_pending 101/207 ایجنٹ رپورٹس · اس کمپیوٹر پر بند۔ ان رپورٹس کی اجازت واپس لینے کی تصدیق ابھی Radient سے ملنا باقی ہے۔
+tui.guard.fp_private 33/71 نجی · اس سیشن سے مزید شیئرنگ نہیں
+tui.guard.fp_quota 21/47 روزانہ حد پوری ہو گئی
+tui.guard.fp_receipt 39/83 ایجنٹ رپورٹنگ کا انتخاب · رسید SYN-0042
+tui.guard.fp_refused 14/33 نہیں بھیجی گئی
+tui.guard.fp_report_receipt 22/49 رپورٹ کی رسید SYN-0042
+tui.guard.fp_retry 51/107 ایجنٹ رپورٹس کی اجازت واپس لینے کی دوبارہ کوشش کریں
+tui.guard.fp_review 27/59 ایجنٹ رپورٹنگ کا جائزہ لیں…
+tui.guard.fp_sending 16/37 بھیجی جا رہی ہے…
+tui.guard.fp_separate 177/359 ایجنٹس کی غلط روک کی رپورٹس بند رہتی ہیں، جب تک آپ انہیں /guard work میں الگ سے منتخب نہ کریں۔ منتظمین صرف قسم اور دن دیکھتے ہیں، چاہے آپ دوسرے ایونٹس کے لیے اپنا نام شیئر کریں۔
+tui.guard.fp_submitted 11/27 بھیج دی گئی
+tui.guard.fp_terms 789/1583 اس کمپیوٹر پر ایجنٹس آپ کی منتخب کردہ کام کی ٹیموں کے لیے Guard کی غلط روک کی رپورٹ Example Labs 42 کو بھیج سکتے ہیں۔ وہ خود یا آپ کے کہنے پر رپورٹ کر سکتے ہیں، ہر بار تصدیق مانگے بغیر۔ رپورٹس فوراً بھیجی جا سکتی ہیں، آپ کے سیشن ختم کرنے سے پہلے۔ Guard پہلے اس کمپیوٹر پر گفتگو اور اس دوران دوسروں کو سونپے گئے کام کی جانچ کرتا ہے۔ اس جانچ میں کوئی مواد نہیں بھیجا جاتا۔ منتظمین ہر ایجنٹ رپورٹ کی قسم اور دن دیکھتے ہیں، چاہے حصہ ڈالنے والا صرف ایک شخص ہو۔ رپورٹ میں آپ کا نام، ٹیم، کمانڈ یا چیٹ نظر نہیں آتا، لیکن چھوٹے گروپ میں منتظمین اندازہ لگا سکتے ہیں کہ کون شامل تھا۔ رپورٹس رپورٹ کے دن کے بعد زیادہ سے زیادہ 180 دن تک رکھی جاتی ہیں۔ سیشن کو نجی بنانا، شیئرنگ روکنا یا اسے بند کرنا نئی رپورٹس بھیجنا روک دیتا ہے، لیکن پہلے سے بھیجی گئی یا راستے میں موجود رپورٹس واپس نہیں لی جا سکتیں۔
+tui.guard.fp_unavailable 34/73 ایجنٹ رپورٹس ابھی دستیاب نہیں ہیں۔
+tui.guard.fp_withdraw 21/47 ایجنٹ رپورٹس بند کریں
+OK ur: 143 ICU renders and signatures, zero plural arms/manual bidi controls, 29 expanded previews

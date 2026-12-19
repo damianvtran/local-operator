@@ -105,6 +105,134 @@ def card_title() -> Msg:
     return Msg("tui.guard.card_title", {})
 
 
+def fp_accept() -> Msg:
+    return Msg("tui.guard.fp_accept", {})
+
+
+def fp_active(*, org: str) -> Msg:
+    return Msg("tui.guard.fp_active", {"org": org})
+
+
+def fp_already_submitted() -> Msg:
+    return Msg("tui.guard.fp_already_submitted", {})
+
+
+def fp_busy() -> Msg:
+    return Msg("tui.guard.fp_busy", {})
+
+
+def fp_cancel() -> Msg:
+    return Msg("tui.guard.fp_cancel", {})
+
+
+def fp_check() -> Msg:
+    return Msg("tui.guard.fp_check", {})
+
+
+def fp_delivery(*, day: str, status: str) -> Msg:
+    return Msg("tui.guard.fp_delivery", {"day": day, "status": status})
+
+
+def fp_delivery_unknown() -> Msg:
+    return Msg("tui.guard.fp_delivery_unknown", {})
+
+
+def fp_expired() -> Msg:
+    return Msg("tui.guard.fp_expired", {})
+
+
+def fp_failed() -> Msg:
+    return Msg("tui.guard.fp_failed", {})
+
+
+def fp_granting() -> Msg:
+    return Msg("tui.guard.fp_granting", {})
+
+
+def fp_intro() -> Msg:
+    return Msg("tui.guard.fp_intro", {})
+
+
+def fp_label() -> Msg:
+    return Msg("tui.guard.fp_label", {})
+
+
+def fp_limit() -> Msg:
+    return Msg("tui.guard.fp_limit", {})
+
+
+def fp_off() -> Msg:
+    return Msg("tui.guard.fp_off", {})
+
+
+def fp_pending() -> Msg:
+    return Msg("tui.guard.fp_pending", {})
+
+
+def fp_private() -> Msg:
+    return Msg("tui.guard.fp_private", {})
+
+
+def fp_quota() -> Msg:
+    return Msg("tui.guard.fp_quota", {})
+
+
+def fp_receipt(*, receipt: str) -> Msg:
+    return Msg("tui.guard.fp_receipt", {"receipt": receipt})
+
+
+def fp_refused() -> Msg:
+    return Msg("tui.guard.fp_refused", {})
+
+
+def fp_report_receipt(*, receipt: str) -> Msg:
+    return Msg("tui.guard.fp_report_receipt", {"receipt": receipt})
+
+
+def fp_retry() -> Msg:
+    return Msg("tui.guard.fp_retry", {})
+
+
+def fp_review() -> Msg:
+    return Msg("tui.guard.fp_review", {})
+
+
+def fp_sending() -> Msg:
+    return Msg("tui.guard.fp_sending", {})
+
+
+def fp_separate() -> Msg:
+    return Msg("tui.guard.fp_separate", {})
+
+
+def fp_submitted() -> Msg:
+    return Msg("tui.guard.fp_submitted", {})
+
+
+def fp_terms(*, org: str) -> Msg:
+    return Msg("tui.guard.fp_terms", {"org": org})
+
+
+def fp_unavailable() -> Msg:
+    return Msg("tui.guard.fp_unavailable", {})
+
+
+def fp_usage_finished() -> Msg:
+    return Msg("tui.guard.fp_usage_finished", {})
+
+
+def fp_usage_not_shared() -> Msg:
+    return Msg("tui.guard.fp_usage_not_shared", {})
+
+
+def fp_usage_unshared() -> Msg:
+    return Msg("tui.guard.fp_usage_unshared", {})
+
+
+def fp_withdraw() -> Msg:
+    return Msg("tui.guard.fp_withdraw", {})
+
+
 def indicator_not_sharing(*, org: str) -> Msg:
     return Msg("tui.guard.indicator_not_sharing", {"org": org})
 
