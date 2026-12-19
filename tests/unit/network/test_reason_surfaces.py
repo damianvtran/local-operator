@@ -1158,6 +1158,35 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         "locally computed preview_link_push receipt code used as LinkError.code; "
         "the desktop push response carries the exception message separately",
     ),
+    # ``overview.py`` (#5527) joined this scan through the function-local
+    # ``from local_operator.network.types import row_needs_claim`` in ``_scan_runtimes``,
+    # the same way ``mobile/daemon.py`` did above — it names the mesh package, it
+    # renders no mesh value. It is the read-only ``overview`` agent tool's aggregator and
+    # is LOCAL STORES ONLY by contract (the tool's own scope line sends a caller who
+    # wants peers to ``sessions(op='list', scope='remote')``). Both reads are the one
+    # field, the session's OWN attention record's ``reason`` out of THIS device's
+    # ``attention.db``: the runtime writes it in ``Session._publish_attention_outcome``
+    # (the cut-off classifier's ``render_cut_off_reason`` sentence, the deliberate-stop
+    # sentence, or the turn's own provider/harness error text) — the same record the
+    # ``_projection_frame`` entry above declares. The mesh never writes it: its only
+    # touch of that store is ``net_session_receipt``, which acknowledges a completion
+    # token. ``_load_attention_states`` ``str()``-copies the stored value into the
+    # per-session row; ``collect_overview`` folds that row's reason into the payload's
+    # ``failure_reason`` (after the checkpoint's own failure summary). The consumer is
+    # the calling agent's tool result (``overview_tool`` clips it into the markdown
+    # ``Attention:`` line), never a peer or a mesh surface. The todo store's blocked
+    # reason, which the same module also reads, is not here: ``_consume`` passes it to
+    # ``_collapse`` rather than building text from it, so the scan never sees it.
+    ("local_operator/overview.py", "_load_attention_states", "reason"): (
+        1,
+        "this device's own attention record's reason (session runtime prose), copied "
+        "into the agent-facing overview row — never a peer's wire value",
+    ),
+    ("local_operator/overview.py", "collect_overview", "reason"): (
+        1,
+        "that same local attention row's reason, folded into the overview payload's "
+        "failure_reason for the calling agent — never a mesh token a person reads raw",
+    ),
 }
 
 _ROOT = Path(local_operator.__file__).parent
