@@ -12,6 +12,8 @@ precedence over the rules.
 
 from __future__ import annotations
 
+import os
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 
@@ -23,8 +25,13 @@ from local_operator.guardrails.check import (
     CallContext,
     GuardSettings,
     check_tool_call,
+    refusing_guard_version,
 )
-from local_operator.guardrails.preview import preview_tool_call
+from local_operator.guardrails.git_secrets import PRE_PUSH_SECRET_LEAK_RULE
+from local_operator.guardrails.preview import (
+    BUILTIN_REFUSE_GIT_SECRET_LEAK,
+    preview_tool_call,
+)
 
 
 def _rule(name: str, action: str, conditions: list[str], body: str, question: str = "") -> str:
@@ -1071,3 +1078,158 @@ def test_m2_eval_mixed_relative_and_absolute_rmtree_surfaces_critical_and_high_p
     assert report_high.builtin_effect == "judge"
     assert str(docs_dir) in report_high.builtin_targets
     assert "current directory could not be verified" in report_high.builtin_targets
+
+
+# -- pre-push-secret-leak preview parity (PR #5306) --------------------------
+
+_PREVIEW_GIT_ENV = {
+    "GIT_CONFIG_SYSTEM": "/dev/null",
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_ASKPASS": "/bin/false",
+    "LC_ALL": "C",
+}
+_PREVIEW_VENDOR_TOK = "sk-" + "ant-api03-" + "Qq11Ww22Ee33Rr44Tt55Yy66Uu77Ii88"
+
+
+def _run_git(cwd: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        env={**os.environ, **_PREVIEW_GIT_ENV},
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=True,
+    )
+
+
+def _make_git_repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    _run_git(path, "init", "-b", "main")
+    _run_git(path, "config", "user.email", "dev@example.com")
+    _run_git(path, "config", "user.name", "Test Dev")
+    (path / "README.md").write_text("# Demo\n", encoding="utf-8")
+    _run_git(path, "add", "README.md")
+    _run_git(path, "commit", "-m", "chore: init")
+    return path
+
+
+@pytest.mark.asyncio
+async def test_preview_git_secret_leak_staged_secret_matches_check_tool_call(
+    tmp_path: Path,
+) -> None:
+    """``preview_tool_call`` must refuse staged git secrets with byte-identical text
+    and CRITICAL risk matching ``check_tool_call`` (even when user rules are off)."""
+    repo = _make_git_repo(tmp_path / "repo")
+    (repo / "leak.py").write_text(f'TOKEN = "{_PREVIEW_VENDOR_TOK}"\n', encoding="utf-8")
+    _run_git(repo, "add", "leak.py")
+
+    ctx = CallContext(cwd=str(repo), env={**os.environ, **_PREVIEW_GIT_ENV}, scratchpad=None)
+    settings = GuardSettings(enabled=False, rules_dirs=())
+    args = {"command": 'git commit -m "add leak"'}
+
+    report = preview_tool_call("bash", args, ctx, settings=settings)
+    outcome = await check_tool_call("bash", args, ctx, judge=None, settings=settings)
+
+    assert report.action == "refuse"
+    assert report.rule == PRE_PUSH_SECRET_LEAK_RULE
+    assert report.builtin_rule == PRE_PUSH_SECRET_LEAK_RULE
+    assert report.builtin_effect == BUILTIN_REFUSE_GIT_SECRET_LEAK
+    assert report.builtin_risk == "CRITICAL"
+    assert "leak.py:1 (vendor-prefixed-token)" in report.builtin_text
+    assert _PREVIEW_VENDOR_TOK not in report.builtin_text
+    assert refusing_guard_version(report.builtin_text) == report.guard_version
+
+    rendered = report.render()
+    assert PRE_PUSH_SECRET_LEAK_RULE in rendered
+    assert "risk=CRITICAL" in rendered
+    assert "verdict: ALLOW" not in rendered
+    assert _PREVIEW_VENDOR_TOK not in rendered
+
+    assert outcome is not None and outcome.blocked is True
+    assert outcome.rule == PRE_PUSH_SECRET_LEAK_RULE
+    assert outcome.risk == "critical"
+    assert outcome.text == report.builtin_text
+
+
+@pytest.mark.asyncio
+async def test_preview_git_secret_leak_allows_clean_remote_merge_with_upstream_fixture(
+    tmp_path: Path,
+) -> None:
+    """``preview_tool_call`` allows a clean remote merge carrying an upstream token
+    fixture, matching ``check_tool_call``."""
+    bare = tmp_path / "origin.git"
+    bare.mkdir(parents=True)
+    _run_git(bare, "init", "--bare", "-b", "main")
+    repo = tmp_path / "repo"
+    subprocess.run(
+        ["git", "clone", str(bare), str(repo)],
+        env={**os.environ, **_PREVIEW_GIT_ENV},
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=True,
+    )
+    _run_git(repo, "config", "user.email", "dev@example.com")
+    _run_git(repo, "config", "user.name", "Test Dev")
+    (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+    _run_git(repo, "add", "README.md")
+    _run_git(repo, "commit", "-m", "chore: init")
+    _run_git(repo, "push", "-u", "origin", "main")
+
+    _run_git(repo, "checkout", "-b", "feat")
+    (repo / "feat.py").write_text("ok = True\n", encoding="utf-8")
+    _run_git(repo, "add", "feat.py")
+    _run_git(repo, "commit", "-m", "feat: clean")
+
+    _run_git(repo, "checkout", "main")
+    (repo / "upstream_fixture.py").write_text(f'TOK = "{_PREVIEW_VENDOR_TOK}"\n', encoding="utf-8")
+    _run_git(repo, "add", "upstream_fixture.py")
+    _run_git(repo, "commit", "-m", "main: upstream fixture")
+    _run_git(repo, "push", "origin", "main")
+
+    _run_git(repo, "checkout", "feat")
+    _run_git(repo, "merge", "--no-commit", "--no-ff", "origin/main")
+
+    ctx = CallContext(cwd=str(repo), env={**os.environ, **_PREVIEW_GIT_ENV}, scratchpad=None)
+    settings = GuardSettings(enabled=True, rules_dirs=())
+    args = {"command": 'git commit -m "merge origin/main"'}
+
+    report = preview_tool_call("bash", args, ctx, settings=settings)
+    outcome = await check_tool_call("bash", args, ctx, judge=None, settings=settings)
+
+    assert report.action == "allow"
+    assert outcome is None or not outcome.blocked
+
+
+@pytest.mark.asyncio
+async def test_preview_git_secret_leak_precedes_secret_transform_matching_check_tool_call(
+    tmp_path: Path,
+) -> None:
+    """When a command triggers both ``pre-push-secret-leak`` and ``secret-transform-leak``,
+    ``preview_tool_call`` reports ``pre-push-secret-leak`` first just like ``check.py``."""
+    repo = _make_git_repo(tmp_path / "repo")
+    (repo / "leak.py").write_text(f'TOKEN = "{_PREVIEW_VENDOR_TOK}"\n', encoding="utf-8")
+    _run_git(repo, "add", "leak.py")
+
+    cmd = (
+        "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d | sed 's/a/b/' "
+        '&& git commit -m "both"'
+    )
+    ctx = CallContext(cwd=str(repo), env={**os.environ, **_PREVIEW_GIT_ENV}, scratchpad=None)
+    settings = GuardSettings(enabled=False, rules_dirs=())
+    args = {"command": cmd}
+
+    report = preview_tool_call("bash", args, ctx, settings=settings)
+    outcome = await check_tool_call("bash", args, ctx, judge=None, settings=settings)
+
+    assert report.action == "refuse"
+    assert report.rule == PRE_PUSH_SECRET_LEAK_RULE
+    assert report.builtin_rule == PRE_PUSH_SECRET_LEAK_RULE
+    assert report.builtin_effect == BUILTIN_REFUSE_GIT_SECRET_LEAK
+    assert report.builtin_risk == "CRITICAL"
+
+    assert outcome is not None and outcome.blocked is True
+    assert outcome.rule == PRE_PUSH_SECRET_LEAK_RULE
+    assert outcome.risk == "critical"
+    assert outcome.text == report.builtin_text
