@@ -1921,7 +1921,11 @@ def test_helm_charts_case_folding_fails_closed_on_apfs(
     )
     assert not prov._plain_non_sensitive_sheds(real2, "charts/")
     assert not prov._merged_tree_sheds(real2, "charts/")
-    assert prov._classify_unverified_ignored(real2, "charts/") == "sensitive"
+    assert prov._classify_unverified_ignored(real2, "Charts/") == "sensitive"
+    expected_lower_kind = (
+        "sensitive" if os.path.exists(os.path.join(real2, "charts")) else "unreadable"
+    )
+    assert prov._classify_unverified_ignored(real2, "charts/") == expected_lower_kind
     for cmd, cwd in (
         (f"git worktree remove .worktrees/{wt2.name}", str(repo2)),
         (f"git worktree remove {wt2}", str(home)),
@@ -1929,3 +1933,200 @@ def test_helm_charts_case_folding_fails_closed_on_apfs(
         v = classify_bash(cmd, cwd=cwd, env=_env(home), scratchpad=None, session_id=S2)
         assert v.risk is Risk.HIGH, [t.reason for t in v.targets]
         assert "sensitive" in v.targets[0].reason
+
+
+def test_tracked_helm_charts_case_drift_fails_closed(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR-3: tracked ``Charts/my-app/Chart.yaml`` or
+    ``Apps/charts/my-app/Chart.yaml`` with lowercase ``charts/`` or
+    ``apps/charts/`` on disk (e.g. APFS ``core.ignorecase=true`` index/disk
+    case drift) plus gitignored ``values-secret.yaml`` MUST fail closed on
+    both exact-plain and legacy-plain routes."""
+    repo, wt = _merged_helm_wt(
+        home,
+        monkeypatch,
+        "helm-tracked-case-drift",
+        gitignore="values-secret.yaml\ncharts/\napps/charts/\n",
+    )
+    for rel_chart in ("Charts/my-app", "Apps/charts/my-app"):
+        chart_dir = wt / rel_chart
+        chart_dir.mkdir(parents=True)
+        (chart_dir / "Chart.yaml").write_text("apiVersion: v2\nname: my-app\nversion: 0.1.0\n")
+    _git(
+        "add",
+        "-f",
+        "Charts/my-app/Chart.yaml",
+        "Apps/charts/my-app/Chart.yaml",
+        cwd=wt,
+    )
+    _git("commit", "-qm", "track mixed-case first-party charts", cwd=wt)
+    _git("merge", "-q", "--ff-only", f"feat/{wt.name}", cwd=repo)
+    _git("push", "-q", "origin", "main", cwd=repo)
+    _git("fetch", "-q", "origin", cwd=repo)
+
+    if os.path.exists(wt / "charts"):
+        # Case-insensitive filesystem (APFS/Windows): rename tracked dirs on
+        # disk to lowercase so the index keeps Charts/ and Apps/charts/ while
+        # exact-case scandir sees charts/ and apps/charts/.
+        (wt / "Charts").rename(wt / "Charts_tmp")
+        (wt / "Charts_tmp").rename(wt / "charts")
+        (wt / "Apps").rename(wt / "Apps_tmp")
+        (wt / "Apps_tmp").rename(wt / "apps")
+    else:
+        # Case-sensitive filesystem (Linux ext4): keep tracked Charts/ and
+        # Apps/charts/ intact and materialize ignored lowercase charts/ and
+        # apps/charts/ trees alongside them.
+        for lower_chart in ("charts/my-app", "apps/charts/my-app"):
+            chart_dir = wt / lower_chart
+            chart_dir.mkdir(parents=True)
+            (chart_dir / "Chart.yaml").write_text("apiVersion: v2\nname: my-app\nversion: 0.1.0\n")
+
+    (wt / "charts" / "my-app" / "values-secret.yaml").write_text("value: synthetic\n")
+    (wt / "apps" / "charts" / "my-app" / "values-secret.yaml").write_text("value: synthetic\n")
+
+    real = os.path.realpath(wt)
+    # The on-disk witnesses themselves pass, proving only the tracked-file
+    # check (:(top,literal,icase)) keeps the tree fail-closed.
+    assert prov._is_helm_chart_cache_dir(os.path.join(real, "charts"))
+    assert prov._is_helm_chart_cache_dir(os.path.join(real, "apps", "charts"))
+    assert not prov._has_no_tracked_files_below(real, "charts")
+    assert not prov._has_no_tracked_files_below(real, ["charts"])
+    assert not prov._has_no_tracked_files_below(real, "apps/charts")
+    assert not prov._has_no_tracked_files_below(real, ["apps", "charts"])
+    assert not prov._in_verified_helm_charts_path(real, ["charts", "my-app", "values-secret.yaml"])
+    assert not prov._in_verified_helm_charts_path(
+        real, ["apps", "charts", "my-app", "values-secret.yaml"]
+    )
+    assert prov._sensitive_ignored_parts(["charts", "my-app", "values-secret.yaml"], real=real)
+    assert prov._sensitive_ignored_parts(
+        ["apps", "charts", "my-app", "values-secret.yaml"], real=real
+    )
+    for entry in ("charts/my-app/values-secret.yaml", "apps/charts/my-app/values-secret.yaml"):
+        assert not prov._plain_non_sensitive_sheds(real, entry)
+        assert not prov._merged_tree_sheds(real, entry)
+        assert prov._classify_unverified_ignored(real, entry) == "sensitive"
+    assert prov.registered_plain_payload(real, own=lambda: False) == "sensitive ignored payload"
+
+    exact = classify_bash(
+        f"git worktree remove .worktrees/{wt.name}",
+        cwd=str(repo),
+        env=_env(home),
+        scratchpad=None,
+        session_id=S2,
+    )
+    assert exact.risk is Risk.HIGH, [t.reason for t in exact.targets]
+    assert "sensitive ignored payload" in exact.targets[0].reason
+    assert (
+        preview_tool_call(
+            "bash",
+            {"command": f"git worktree remove .worktrees/{wt.name}"},
+            CallContext(cwd=str(repo), env=_env(home), scratchpad=None, session_id=S2),
+        ).action
+        != "allow"
+    )
+
+    legacy = classify_bash(
+        f"git worktree remove {wt}", cwd=str(home), env=_env(home), scratchpad=None, session_id=S2
+    )
+    assert legacy.risk is Risk.HIGH, [t.reason for t in legacy.targets]
+    assert "sensitive" in legacy.targets[0].reason
+    assert (
+        preview_tool_call(
+            "bash",
+            {"command": f"git worktree remove {wt}"},
+            CallContext(cwd=str(home), env=_env(home), scratchpad=None, session_id=S2),
+        ).action
+        != "allow"
+    )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="literal backslashes are path separators on Windows")
+def test_tracked_helm_charts_posix_backslash_dir_fails_closed(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MINOR-3: on POSIX, a tracked chart tree under a directory containing a
+    literal backslash (``foo\\bar/charts/my-app/Chart.yaml``) with gitignored
+    ``values-secret.yaml`` MUST keep the backslash intact in Git pathspec
+    checks and stay ``Risk.HIGH`` on both exact-plain and legacy-plain routes."""
+    repo, wt = _merged_helm_wt(
+        home,
+        monkeypatch,
+        "helm-tracked-backslash",
+        gitignore="values-secret.yaml\ntemplates/\n",
+    )
+    bs_dir = "foo\\bar"
+    app_dir = wt / bs_dir / "charts" / "my-app"
+    app_dir.mkdir(parents=True)
+    (app_dir / "Chart.yaml").write_text("apiVersion: v2\nname: my-app\nversion: 0.1.0\n")
+    _git("add", f"{bs_dir}/charts/my-app/Chart.yaml", cwd=wt)
+    _git("commit", "-qm", "track chart under backslash dir", cwd=wt)
+    _git("merge", "-q", "--ff-only", f"feat/{wt.name}", cwd=repo)
+    _git("push", "-q", "origin", "main", cwd=repo)
+    _git("fetch", "-q", "origin", cwd=repo)
+
+    (app_dir / "values-secret.yaml").write_text("value: synthetic\n")
+    (app_dir / "templates").mkdir()
+    (app_dir / "templates" / "secret.yaml").write_text("kind: Secret\n")
+
+    real = os.path.realpath(wt)
+    assert prov._is_helm_chart_cache_dir(os.path.join(real, bs_dir, "charts"))
+    assert not prov._has_no_tracked_files_below(real, f"{bs_dir}/charts")
+    assert not prov._has_no_tracked_files_below(real, [bs_dir, "charts"])
+    assert not prov._in_verified_helm_charts_path(
+        real, [bs_dir, "charts", "my-app", "values-secret.yaml"]
+    )
+    assert not prov._in_verified_helm_charts_path(real, [bs_dir, "charts", "my-app", "templates"])
+    assert prov._sensitive_ignored_parts(
+        [bs_dir, "charts", "my-app", "values-secret.yaml"], real=real
+    )
+    assert not prov._no_sensitive_below(
+        os.path.join(real, bs_dir),
+        in_helm_charts=False,
+        allow_nested_helm_charts=True,
+        real=real,
+    )
+    assert not prov._plain_non_sensitive_sheds(real, f"{bs_dir}/charts/my-app/values-secret.yaml")
+    assert not prov._merged_tree_sheds(real, f"{bs_dir}/charts/my-app/values-secret.yaml")
+    assert (
+        prov._classify_unverified_ignored(real, f"{bs_dir}/charts/my-app/values-secret.yaml")
+        == "sensitive"
+    )
+    assert not prov._plain_non_sensitive_sheds(real, f"{bs_dir}/charts/my-app/templates/")
+    assert not prov._merged_tree_sheds(real, f"{bs_dir}/charts/my-app/templates/")
+    assert (
+        prov._classify_unverified_ignored(real, f"{bs_dir}/charts/my-app/templates/") == "sensitive"
+    )
+    assert prov.registered_plain_payload(real, own=lambda: False) == "sensitive ignored payload"
+
+    exact = classify_bash(
+        f"git worktree remove .worktrees/{wt.name}",
+        cwd=str(repo),
+        env=_env(home),
+        scratchpad=None,
+        session_id=S2,
+    )
+    assert exact.risk is Risk.HIGH, [t.reason for t in exact.targets]
+    assert "sensitive ignored payload" in exact.targets[0].reason
+    assert (
+        preview_tool_call(
+            "bash",
+            {"command": f"git worktree remove .worktrees/{wt.name}"},
+            CallContext(cwd=str(repo), env=_env(home), scratchpad=None, session_id=S2),
+        ).action
+        != "allow"
+    )
+
+    legacy = classify_bash(
+        f"git worktree remove {wt}", cwd=str(home), env=_env(home), scratchpad=None, session_id=S2
+    )
+    assert legacy.risk is Risk.HIGH, [t.reason for t in legacy.targets]
+    assert "sensitive" in legacy.targets[0].reason
+    assert (
+        preview_tool_call(
+            "bash",
+            {"command": f"git worktree remove {wt}"},
+            CallContext(cwd=str(home), env=_env(home), scratchpad=None, session_id=S2),
+        ).action
+        != "allow"
+    )

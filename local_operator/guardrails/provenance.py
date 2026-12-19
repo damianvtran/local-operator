@@ -3773,19 +3773,32 @@ def _has_exact_dir_entry(parent: str, name: str) -> bool:
     return False
 
 
-def _has_no_tracked_files_below(real: str, rel_dir: str) -> bool:
+def _has_no_tracked_files_below(real: str, rel_dir: str | Sequence[str]) -> bool:
     """Fail-closed check that Git tracks zero files at or below ``rel_dir``.
 
     WHY: a repository tracking first-party Helm charts under
     ``charts/<app>/Chart.yaml`` with gitignored ``charts/<app>/values-secret.yaml``
     is a tracked source tree, not a regenerable third-party cache, and MUST
-    never relax ``*secret*``.
+    never relax ``*secret*``. Uses ``:(top,literal,icase)`` so APFS/Windows
+    ``core.ignorecase=true`` index/disk case drift (e.g. tracked ``Charts/`` or
+    ``Apps/charts/`` with lowercase ``charts/`` on disk) fails closed, and only
+    normalizes native path separators so literal backslashes in POSIX directory
+    names (e.g. ``foo\\bar/charts``) stay intact.
     """
-    normalized = rel_dir.replace("\\", "/").strip("/")
-    parts = normalized.split("/")
-    if not normalized or _has_unsafe_path_part(parts):
+    if isinstance(rel_dir, str):
+        normalized = rel_dir
+        if os.sep != "/":
+            normalized = normalized.replace(os.sep, "/")
+        if os.altsep and os.altsep != "/":
+            normalized = normalized.replace(os.altsep, "/")
+        normalized = normalized.strip("/")
+        parts = normalized.split("/") if normalized else []
+    else:
+        parts = list(rel_dir)
+    if not parts or _has_unsafe_path_part(parts):
         return False
-    out = _git_quiet(["ls-files", "-z", "--", f":(top,literal){'/'.join(parts)}"], real)
+    joined = "/".join(parts)
+    out = _git_quiet(["ls-files", "-z", "--", f":(top,literal,icase){joined}"], real)
     return out is not None and out == ""
 
 
@@ -3929,7 +3942,7 @@ def _in_verified_helm_charts_path(real: str, parts: Sequence[str]) -> bool:
         if (
             part == _HELM_CHARTS_DIR
             and _is_helm_chart_cache_dir(cur)
-            and _has_no_tracked_files_below(real, "/".join(rel_parts))
+            and _has_no_tracked_files_below(real, rel_parts)
         ):
             return True
     return False
@@ -4003,7 +4016,7 @@ def _sensitive_ignored_parts(parts: Sequence[str], *, real: str | None = None) -
                         part == _HELM_CHARTS_DIR
                         and real is not None
                         and _is_helm_chart_cache_dir(cur_path)
-                        and _has_no_tracked_files_below(real, "/".join(rel_parts))
+                        and _has_no_tracked_files_below(real, rel_parts)
                     ):
                         in_helm_charts = True
     return False
@@ -4379,11 +4392,14 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                             key_posix = key.replace(os.sep, "/")
                             if os.altsep:
                                 key_posix = key_posix.replace(os.altsep, "/")
-                            key_prefix = key_posix + "/"
-                            has_tracked = key_posix in tracked or any(
-                                td_p == key_posix or td_p.startswith(key_prefix)
+                            key_fold = key_posix.casefold()
+                            key_prefix = key_fold + "/"
+                            has_tracked = any(
+                                t.replace(os.sep, "/").casefold() == key_fold for t in tracked
+                            ) or any(
+                                td_p == key_fold or td_p.startswith(key_prefix)
                                 for td in tracked_dirs
-                                for td_p in (td.replace(os.sep, "/"),)
+                                for td_p in (td.replace(os.sep, "/").casefold(),)
                             )
                             child_helm_charts = not has_tracked and _in_verified_helm_charts_path(
                                 real, key_posix.split("/")
