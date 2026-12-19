@@ -20,5 +20,20 @@
   "relay.composer.inline_reply.optional": "Thêm nội dung (tùy chọn)",
   "relay.composer.inline_reply.choose_one": "Chọn một mục",
   "relay.composer.inline_reply.desktop": "Chỉ trên máy tính",
-  "relay.composer.inline_reply.sent": "Đã gửi"
+  "relay.composer.inline_reply.sent": "Đã gửi",
+  "relay.composer.dictation.pause": "Tạm dừng",
+  "relay.composer.dictation.resume": "Tiếp tục",
+  "relay.composer.dictation.stop": "Dừng",
+  "relay.composer.dictation.finish": "Hoàn tất",
+  "relay.composer.dictation.discard": "Bỏ",
+  "relay.composer.dictation.paused": "Đã tạm dừng {duration}",
+  "relay.composer.dictation.silence_saved": "Đã bỏ qua {seconds, number}s im lặng",
+  "relay.composer.dictation.long_transcript_words": "{count, plural, other {Đã đọc chính tả # từ}}",
+  "relay.composer.dictation.expand": "Mở rộng",
+  "relay.composer.dictation.collapse": "Thu gọn",
+  "relay.composer.dictation.chunk_failed": "Không thể chuyển một đoạn thành văn bản. Tiếp tục đọc chính tả hoặc dừng để xem lại.",
+  "relay.composer.dictation.pause_aria": "tạm dừng ghi âm",
+  "relay.composer.dictation.resume_aria": "tiếp tục ghi âm",
+  "relay.composer.dictation.finish_aria": "hoàn tất ghi âm",
+  "relay.composer.dictation.discard_aria": "bỏ bản ghi âm"
 }

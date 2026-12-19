@@ -20,5 +20,20 @@
   "relay.composer.inline_reply.optional": "Añade texto (opcional)",
   "relay.composer.inline_reply.choose_one": "Elige una opción",
   "relay.composer.inline_reply.desktop": "Solo en la app de escritorio",
-  "relay.composer.inline_reply.sent": "Enviada"
+  "relay.composer.inline_reply.sent": "Enviada",
+  "relay.composer.dictation.pause": "Pausar",
+  "relay.composer.dictation.resume": "Reanudar",
+  "relay.composer.dictation.stop": "Detener",
+  "relay.composer.dictation.finish": "Terminar",
+  "relay.composer.dictation.discard": "Descartar",
+  "relay.composer.dictation.paused": "En pausa {duration}",
+  "relay.composer.dictation.silence_saved": "{seconds, number} s de silencio omitido",
+  "relay.composer.dictation.long_transcript_words": "{count, plural, one {# palabra dictada} many {# de palabras dictadas} other {# palabras dictadas}}",
+  "relay.composer.dictation.expand": "Expandir",
+  "relay.composer.dictation.collapse": "Contraer",
+  "relay.composer.dictation.chunk_failed": "No se pudo transcribir un segmento. Sigue dictando o detén la grabación para revisar.",
+  "relay.composer.dictation.pause_aria": "pausar la grabación",
+  "relay.composer.dictation.resume_aria": "reanudar la grabación",
+  "relay.composer.dictation.finish_aria": "terminar la grabación",
+  "relay.composer.dictation.discard_aria": "descartar la grabación"
 }

@@ -20,5 +20,20 @@
   "relay.composer.inline_reply.optional": "Texte (facultatif)",
   "relay.composer.inline_reply.choose_one": "Choisissez une option",
   "relay.composer.inline_reply.desktop": "Sur ordinateur uniquement",
-  "relay.composer.inline_reply.sent": "Envoyée"
+  "relay.composer.inline_reply.sent": "Envoyée",
+  "relay.composer.dictation.pause": "Pause",
+  "relay.composer.dictation.resume": "Reprendre",
+  "relay.composer.dictation.stop": "Arrêter",
+  "relay.composer.dictation.finish": "Terminer",
+  "relay.composer.dictation.discard": "Abandonner",
+  "relay.composer.dictation.paused": "En pause {duration}",
+  "relay.composer.dictation.silence_saved": "{seconds, number} s de silence ignoré",
+  "relay.composer.dictation.long_transcript_words": "{count, plural, one {# mot dicté} many {# de mots dictés} other {# mots dictés}}",
+  "relay.composer.dictation.expand": "Déplier",
+  "relay.composer.dictation.collapse": "Replier",
+  "relay.composer.dictation.chunk_failed": "Un segment n’a pas pu être transcrit. Continuez à dicter ou arrêtez pour relire.",
+  "relay.composer.dictation.pause_aria": "suspendre la dictée",
+  "relay.composer.dictation.resume_aria": "reprendre la dictée",
+  "relay.composer.dictation.finish_aria": "terminer la dictée",
+  "relay.composer.dictation.discard_aria": "abandonner la dictée"
 }

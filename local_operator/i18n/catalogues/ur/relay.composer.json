@@ -20,5 +20,20 @@
   "relay.composer.inline_reply.optional": "متن شامل کریں (اختیاری)",
   "relay.composer.inline_reply.choose_one": "ایک چنیں",
   "relay.composer.inline_reply.desktop": "صرف ڈیسک ٹاپ پر",
-  "relay.composer.inline_reply.sent": "بھیج دیا گیا"
+  "relay.composer.inline_reply.sent": "بھیج دیا گیا",
+  "relay.composer.dictation.pause": "موقوف کریں",
+  "relay.composer.dictation.resume": "جاری رکھیں",
+  "relay.composer.dictation.stop": "روکیں",
+  "relay.composer.dictation.finish": "مکمل کریں",
+  "relay.composer.dictation.discard": "ضائع کریں",
+  "relay.composer.dictation.paused": "موقوف {duration}",
+  "relay.composer.dictation.silence_saved": "{seconds, number} سیکنڈ خاموشی چھوڑی گئی",
+  "relay.composer.dictation.long_transcript_words": "{count, plural, one {# لفظ ڈکٹیٹ ہوا} other {# الفاظ ڈکٹیٹ ہوئے}}",
+  "relay.composer.dictation.expand": "پھیلائیں",
+  "relay.composer.dictation.collapse": "سمیٹیں",
+  "relay.composer.dictation.chunk_failed": "ایک حصہ متن میں تبدیل نہیں ہو سکا۔ ڈکٹیشن جاری رکھیں یا جائزے کے لیے روکیں۔",
+  "relay.composer.dictation.pause_aria": "ریکارڈنگ موقوف کریں",
+  "relay.composer.dictation.resume_aria": "ریکارڈنگ جاری رکھیں",
+  "relay.composer.dictation.finish_aria": "ریکارڈنگ مکمل کریں",
+  "relay.composer.dictation.discard_aria": "ریکارڈنگ ضائع کریں"
 }

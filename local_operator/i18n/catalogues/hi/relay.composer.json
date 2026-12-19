@@ -20,5 +20,20 @@
   "relay.composer.inline_reply.optional": "टेक्स्ट जोड़ें (वैकल्पिक)",
   "relay.composer.inline_reply.choose_one": "एक चुनें",
   "relay.composer.inline_reply.desktop": "सिर्फ़ डेस्कटॉप पर",
-  "relay.composer.inline_reply.sent": "भेज दिया गया"
+  "relay.composer.inline_reply.sent": "भेज दिया गया",
+  "relay.composer.dictation.pause": "पॉज़ करें",
+  "relay.composer.dictation.resume": "जारी रखें",
+  "relay.composer.dictation.stop": "रोकें",
+  "relay.composer.dictation.finish": "पूरा करें",
+  "relay.composer.dictation.discard": "हटाएँ",
+  "relay.composer.dictation.paused": "पॉज़ {duration}",
+  "relay.composer.dictation.silence_saved": "{seconds, number} सेकंड मौन छोड़ा गया",
+  "relay.composer.dictation.long_transcript_words": "{count, plural, one {# शब्द डिक्टेट हुआ} other {# शब्द डिक्टेट हुए}}",
+  "relay.composer.dictation.expand": "फैलाएँ",
+  "relay.composer.dictation.collapse": "समेटें",
+  "relay.composer.dictation.chunk_failed": "एक खंड टेक्स्ट में नहीं बदल सका। डिक्टेशन जारी रखें या जाँचने के लिए रोकें।",
+  "relay.composer.dictation.pause_aria": "रिकॉर्डिंग पॉज़ करें",
+  "relay.composer.dictation.resume_aria": "रिकॉर्डिंग जारी रखें",
+  "relay.composer.dictation.finish_aria": "रिकॉर्डिंग पूरी करें",
+  "relay.composer.dictation.discard_aria": "रिकॉर्डिंग हटाएँ"
 }

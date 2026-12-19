@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import re
 import time
 import unicodedata
 import uuid
@@ -24,6 +25,7 @@ from local_operator.clients._http import (
     api_error_from_response,
     redact_secrets,
     response_body,
+    scrub_secrets,
     scrubbed_response_body,
 )
 
@@ -3798,6 +3800,373 @@ class RadientClient:
         except requests.exceptions.RequestException as e:
             raise self._voice_profile_request_error(e, prefix="Failed to test voice profile") from e
         return self._unwrap_voice_profile_result(response, action="test voice profile")
+
+    # ------------------------------------------------------------------
+    # Long-form chunked transcription sessions (``/v1/tools/transcriptions/sessions*``)
+    #
+    # Matches ``radient-ml/agent-server`` PR #782: accepts either a personal
+    # OAuth bearer or a Radient API key, refuses redirects so credentials and
+    # audio bytes are never replayed, and preserves upstream ``status_code``
+    # and machine ``code`` (including ``501 transcription_sessions_disabled``
+    # for dark-flag client fallback).
+    # ------------------------------------------------------------------
+
+    _TRANSCRIPTION_SESSION_ID_RE = re.compile(r"^tsess_[0-9a-fA-F-]+$")
+
+    @classmethod
+    def _require_transcription_session_id(cls, transcription_session_id: str) -> str:
+        # Reject newlines explicitly because Python's ``$`` matches before a trailing ``\n``.
+        if (
+            not isinstance(transcription_session_id, str)
+            or not transcription_session_id
+            or "\n" in transcription_session_id
+            or "\r" in transcription_session_id
+            or not cls._TRANSCRIPTION_SESSION_ID_RE.fullmatch(transcription_session_id)
+        ):
+            raise ValueError(
+                "transcription_session_id must match ^tsess_[0-9a-fA-F-]+$."
+            )
+        return quote(transcription_session_id, safe="")
+
+    def _transcription_session_error(
+        self,
+        response: Optional[requests.Response],
+        *,
+        fallback_message: str,
+    ) -> APIError:
+        """Build an ``APIError`` preserving ``status_code`` and machine ``code``.
+
+        Uses :func:`api_error_from_response` so raw upstream bodies and
+        credentials are never surfaced, while also recognizing ``error_code``
+        and ``detail.{code,error_code,message}`` shapes emitted by agent-server.
+        """
+        secrets = self._credential_values()
+        err = api_error_from_response(
+            response,
+            fallback_message=fallback_message,
+            secrets=secrets,
+        )
+        if response is None:
+            return err
+        try:
+            parsed = json.loads(response.content.decode(errors="replace"))
+        except (TypeError, ValueError):
+            return err
+        if not isinstance(parsed, dict):
+            return err
+
+        if not err.code:
+            raw_code = parsed.get("error_code") or parsed.get("code")
+            detail = parsed.get("detail")
+            if not raw_code and isinstance(detail, dict):
+                raw_code = detail.get("error_code") or detail.get("code")
+            if isinstance(raw_code, str) and raw_code.strip():
+                err.code = scrub_secrets(raw_code.strip(), secrets)
+
+        # If api_error_from_response fell back to the generic HTTP message because
+        # the server sent ``msg``/``message``/``detail`` instead of ``error``,
+        # surface that designed prose without quoting raw HTML or stack traces.
+        default_msg = f"{fallback_message} (HTTP {response.status_code})"
+        if str(err) == default_msg:
+            prose: Optional[str] = None
+            for key in ("msg", "message"):
+                val = parsed.get(key)
+                if isinstance(val, str) and val.strip():
+                    prose = val.strip()
+                    break
+            if prose is None:
+                detail = parsed.get("detail")
+                if isinstance(detail, str) and detail.strip():
+                    prose = detail.strip()
+                elif isinstance(detail, dict):
+                    for key in ("message", "error", "detail"):
+                        val = detail.get(key)
+                        if isinstance(val, str) and val.strip():
+                            prose = val.strip()
+                            break
+            if prose:
+                return APIError(
+                    scrub_secrets(prose, secrets),
+                    status_code=err.status_code,
+                    code=err.code,
+                    details=err.details,
+                )
+        return err
+
+    def _unwrap_transcription_session_result(
+        self, response: requests.Response, *, action: str
+    ) -> Dict[str, Any]:
+        """Parse a Radient ``{"result": ...}`` envelope for a transcription session call."""
+        self._refuse_redirect(response)
+        secrets = self._credential_values()
+        try:
+            payload = response.json()
+        except ValueError as e:
+            raise APIError(
+                f"Failed to {action}: unexpected response from Radient ({e})",
+                status_code=response.status_code,
+            ) from e
+        if not isinstance(payload, dict):
+            raise APIError(
+                f"Failed to {action}: Radient returned a non-object JSON payload.",
+                status_code=response.status_code,
+            )
+        if payload.get("error"):
+            raw_code = payload.get("error_code") or payload.get("code")
+            safe_code = (
+                scrub_secrets(raw_code.strip(), secrets)
+                if isinstance(raw_code, str) and raw_code.strip()
+                else None
+            )
+            raise APIError(
+                scrub_secrets(f"Failed to {action}: {payload.get('error')}", secrets),
+                status_code=response.status_code,
+                code=safe_code,
+            )
+        result = payload.get("result")
+        if not isinstance(result, dict):
+            raise APIError(
+                f"Failed to {action}: missing result object in Radient response.",
+                status_code=response.status_code,
+            )
+        return result
+
+    def create_transcription_session(
+        self,
+        *,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        language: Optional[str] = None,
+        vad_mode: Optional[str] = None,
+        remove_disfluencies: Optional[bool] = None,
+        include_audio_events: Optional[bool] = None,
+        idempotency_key: Optional[str] = None,
+        session_id: Optional[str] = None,
+        client_request_id: Optional[str] = None,
+        timeout_s: float = 30.0,
+    ) -> Dict[str, Any]:
+        """Start a chunked transcription session (``POST /v1/tools/transcriptions/sessions``)."""
+        if not self.api_key:
+            raise RuntimeError(
+                "RADIENT_API_KEY is not configured. Cannot create transcription session."
+            )
+
+        url = f"{self.base_url}/tools/transcriptions/sessions"
+        headers = self._get_headers(content_type="application/json", require_api_key=True)
+        headers.update(_correlation_headers(session_id, client_request_id))
+
+        body: Dict[str, Any] = {}
+        if provider:
+            body["provider"] = provider
+        if model:
+            body["model"] = model
+        if language:
+            body["language"] = language
+        if vad_mode:
+            body["vad_mode"] = vad_mode
+        for name, value in (
+            ("remove_disfluencies", remove_disfluencies),
+            ("include_audio_events", include_audio_events),
+        ):
+            if value is not None:
+                if not isinstance(value, bool):
+                    raise ValueError(f"{name} must be a boolean.")
+                body[name] = value
+        if idempotency_key is not None and idempotency_key.strip():
+            clean_key = idempotency_key.strip()
+            headers["Idempotency-Key"] = clean_key
+            body["idempotency_key"] = clean_key
+
+        try:
+            response = requests.post(
+                url,
+                headers=headers,
+                json=body,
+                allow_redirects=False,
+                timeout=timeout_s,
+            )
+            self._refuse_redirect(response)
+            response.raise_for_status()
+        except requests.exceptions.RequestException as e:
+            raise self._transcription_session_error(
+                e.response,
+                fallback_message="Failed to create transcription session",
+            ) from e
+        return self._unwrap_transcription_session_result(
+            response, action="create transcription session"
+        )
+
+    def append_transcription_session_chunk(
+        self,
+        transcription_session_id: str,
+        *,
+        file_path: str,
+        audio_bytes: bytes,
+        chunk_index: int,
+        idempotency_key: str,
+        content_type: Optional[str] = None,
+        session_id: Optional[str] = None,
+        client_request_id: Optional[str] = None,
+        post: Optional[Callable[..., requests.Response]] = None,
+        timeout_s: float = 180.0,
+    ) -> Dict[str, Any]:
+        """Upload one complete container chunk (``POST .../transcriptions/sessions/:id/chunks``)."""
+        if not self.api_key:
+            raise RuntimeError(
+                "RADIENT_API_KEY is not configured. Cannot upload transcription chunk."
+            )
+        encoded_id = self._require_transcription_session_id(transcription_session_id)
+        if not audio_bytes:
+            raise ValueError("audio_bytes must be non-empty.")
+        if not isinstance(chunk_index, int) or isinstance(chunk_index, bool) or chunk_index < 0:
+            raise ValueError("chunk_index must be a non-negative integer.")
+        clean_key = str(idempotency_key or "").strip()
+        if not clean_key:
+            raise ValueError("idempotency_key is required for transcription session chunks.")
+
+        url = f"{self.base_url}/tools/transcriptions/sessions/{encoded_id}/chunks"
+        headers = self._get_headers(content_type=None, require_api_key=True)
+        headers.update(_correlation_headers(session_id, client_request_id))
+        headers["Idempotency-Key"] = clean_key
+
+        form_data: Dict[str, str] = {
+            "chunk_index": str(chunk_index),
+            "idempotency_key": clean_key,
+        }
+        raw_name = os.path.basename((file_path or "").replace("\\", "/"))
+        filename = raw_name if raw_name and raw_name not in (".", "..") else "chunk.webm"
+        files = {
+            "file": (
+                filename,
+                audio_bytes,
+                content_type or "application/octet-stream",
+            )
+        }
+
+        try:
+            response = (post or requests.post)(
+                url,
+                headers=headers,
+                data=form_data,
+                files=files,
+                allow_redirects=False,
+                timeout=timeout_s,
+            )
+            self._refuse_redirect(response)
+            response.raise_for_status()
+        except requests.exceptions.RequestException as e:
+            raise self._transcription_session_error(
+                e.response,
+                fallback_message="Failed to append transcription session chunk",
+            ) from e
+        return self._unwrap_transcription_session_result(
+            response, action="append transcription session chunk"
+        )
+
+    def complete_transcription_session(
+        self,
+        transcription_session_id: str,
+        *,
+        session_id: Optional[str] = None,
+        client_request_id: Optional[str] = None,
+        timeout_s: float = 180.0,
+    ) -> Dict[str, Any]:
+        """Finalize a transcription session and flush trailing speech (``POST .../complete``)."""
+        if not self.api_key:
+            raise RuntimeError(
+                "RADIENT_API_KEY is not configured. Cannot complete transcription session."
+            )
+        encoded_id = self._require_transcription_session_id(transcription_session_id)
+        url = f"{self.base_url}/tools/transcriptions/sessions/{encoded_id}/complete"
+        headers = self._get_headers(content_type=None, require_api_key=True)
+        headers.update(_correlation_headers(session_id, client_request_id))
+        try:
+            response = requests.post(
+                url,
+                headers=headers,
+                allow_redirects=False,
+                timeout=timeout_s,
+            )
+            self._refuse_redirect(response)
+            response.raise_for_status()
+        except requests.exceptions.RequestException as e:
+            raise self._transcription_session_error(
+                e.response,
+                fallback_message="Failed to complete transcription session",
+            ) from e
+        return self._unwrap_transcription_session_result(
+            response, action="complete transcription session"
+        )
+
+    def get_transcription_session(
+        self,
+        transcription_session_id: str,
+        *,
+        session_id: Optional[str] = None,
+        client_request_id: Optional[str] = None,
+        timeout_s: float = 30.0,
+    ) -> Dict[str, Any]:
+        """Fetch current status and accumulated text for a transcription session."""
+        if not self.api_key:
+            raise RuntimeError(
+                "RADIENT_API_KEY is not configured. Cannot get transcription session."
+            )
+        encoded_id = self._require_transcription_session_id(transcription_session_id)
+        url = f"{self.base_url}/tools/transcriptions/sessions/{encoded_id}"
+        headers = self._get_headers(content_type="application/json", require_api_key=True)
+        headers.update(_correlation_headers(session_id, client_request_id))
+        try:
+            response = requests.get(
+                url,
+                headers=headers,
+                allow_redirects=False,
+                timeout=timeout_s,
+            )
+            self._refuse_redirect(response)
+            response.raise_for_status()
+        except requests.exceptions.RequestException as e:
+            raise self._transcription_session_error(
+                e.response,
+                fallback_message="Failed to get transcription session",
+            ) from e
+        return self._unwrap_transcription_session_result(
+            response, action="get transcription session"
+        )
+
+    def cancel_transcription_session(
+        self,
+        transcription_session_id: str,
+        *,
+        session_id: Optional[str] = None,
+        client_request_id: Optional[str] = None,
+        timeout_s: float = 30.0,
+    ) -> Dict[str, Any]:
+        """Cancel a transcription session and free buffers (``DELETE .../sessions/:id``)."""
+        if not self.api_key:
+            raise RuntimeError(
+                "RADIENT_API_KEY is not configured. Cannot cancel transcription session."
+            )
+        encoded_id = self._require_transcription_session_id(transcription_session_id)
+        url = f"{self.base_url}/tools/transcriptions/sessions/{encoded_id}"
+        headers = self._get_headers(content_type="application/json", require_api_key=True)
+        headers.update(_correlation_headers(session_id, client_request_id))
+        try:
+            response = requests.delete(
+                url,
+                headers=headers,
+                allow_redirects=False,
+                timeout=timeout_s,
+            )
+            self._refuse_redirect(response)
+            response.raise_for_status()
+        except requests.exceptions.RequestException as e:
+            raise self._transcription_session_error(
+                e.response,
+                fallback_message="Failed to cancel transcription session",
+            ) from e
+        return self._unwrap_transcription_session_result(
+            response, action="cancel transcription session"
+        )
 
     # Speech Generation Methods
     def create_speech(

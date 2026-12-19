@@ -749,6 +749,171 @@ export function transcribeAudio(
 	});
 }
 
+export interface TranscriptionSessionCreateResponse {
+	session_id: string;
+	state?: string;
+	status?: string;
+	idempotent?: boolean;
+	provider?: string;
+	model?: string | null;
+	vad_mode?: string;
+	expires_at?: string;
+}
+
+export interface TranscriptionSessionChunkResponse {
+	session_id?: string;
+	chunk_index?: number;
+	is_flush?: boolean;
+	idempotent?: boolean;
+	text?: string;
+	skipped_silence?: boolean;
+	silence_skipped_secs?: number;
+	silence_skipped_secs_total?: number;
+	total_silence_skipped_secs?: number;
+	voiced_secs?: number;
+	billed_secs?: number;
+	cost_usd?: number;
+	provider?: string;
+	model?: string | null;
+	path?: string;
+}
+
+export interface TranscriptionSessionCompleteResponse {
+	session_id?: string;
+	state?: string;
+	status?: string;
+	idempotent?: boolean;
+	text?: string;
+	full_text?: string;
+	chunks?: Array<TranscriptionSessionChunkResponse & { is_flush?: boolean }>;
+	silence_skipped_secs?: number;
+	silence_skipped_secs_total?: number;
+	total_silence_skipped_secs?: number;
+	billed_secs?: number;
+	billed_secs_total?: number;
+	total_billed_secs?: number;
+	cost_usd?: number;
+	cost_usd_total?: number;
+	provider?: string;
+	model?: string | null;
+	path?: string;
+}
+
+export interface TranscriptionSessionCancelResponse {
+	session_id?: string;
+	status?: string;
+}
+
+async function parseRelayJson<T>(res: Response): Promise<T> {
+	if (res.status === 401) {
+		handleUnauthorized();
+		throw new Error("unauthorized");
+	}
+	if (!res.ok) {
+		let detail = `${res.status}`;
+		let code = "";
+		let extras: Record<string, unknown> = {};
+		try {
+			const body = (await res.json()) as { error?: string; code?: string };
+			if (body.error) detail = body.error;
+			if (typeof body.code === "string") code = body.code;
+			if (body && typeof body === "object") extras = body as Record<string, unknown>;
+		} catch {
+			/* A non-JSON error body carries no more than the status did. */
+		}
+		throw new HttpError(res.status, detail, code, extras);
+	}
+	return (await res.json()) as T;
+}
+
+/** Create a chunked long-form transcription session through the local relay proxy. */
+export function createTranscriptionSession(
+	options: {
+		idempotencyKey?: string;
+		language?: string;
+		provider?: string;
+		model?: string;
+		vadMode?: string;
+		cleanup?: string;
+		sessionId?: string;
+		signal?: AbortSignal;
+	} = {},
+): Promise<TranscriptionSessionCreateResponse> {
+	const language =
+		options.language ?? (typeof navigator !== "undefined" ? navigator.language : "");
+	const payload: Record<string, unknown> = {};
+	if (options.provider) payload.provider = options.provider;
+	if (options.model) payload.model = options.model;
+	if (language) payload.language = language;
+	if (options.vadMode) payload.vad_mode = options.vadMode;
+	if (options.cleanup) payload.cleanup = options.cleanup;
+	if (options.idempotencyKey) payload.idempotency_key = options.idempotencyKey;
+	if (options.sessionId) payload.session_id = options.sessionId;
+	const headers: Record<string, string> = { "Content-Type": "application/json" };
+	if (options.idempotencyKey) headers["Idempotency-Key"] = options.idempotencyKey;
+	return fetch("/api/transcribe/sessions", {
+		method: "POST",
+		headers,
+		body: JSON.stringify(payload),
+		signal: options.signal,
+	}).then((res) => parseRelayJson<TranscriptionSessionCreateResponse>(res));
+}
+
+/** Upload one complete container audio chunk to an active transcription session. */
+export function appendTranscriptionSessionChunk(
+	transcriptionSessionId: string,
+	blob: Blob,
+	options: {
+		chunkIndex: number;
+		idempotencyKey: string;
+		chatSessionId?: string;
+		signal?: AbortSignal;
+	},
+): Promise<TranscriptionSessionChunkResponse> {
+	const form = new FormData();
+	form.append("audio", blob, recordingFilename(blob));
+	form.append("chunk_index", String(options.chunkIndex));
+	form.append("idempotency_key", options.idempotencyKey);
+	form.append("client", "web");
+	if (options.chatSessionId) form.append("chat_session_id", options.chatSessionId);
+	return fetch(
+		`/api/transcribe/sessions/${encodeURIComponent(transcriptionSessionId)}/chunks`,
+		{
+			method: "POST",
+			body: form,
+			signal: options.signal,
+		},
+	).then((res) => parseRelayJson<TranscriptionSessionChunkResponse>(res));
+}
+
+/** Finalize a transcription session and flush any trailing buffered speech. */
+export function completeTranscriptionSession(
+	transcriptionSessionId: string,
+	options: { chatSessionId?: string; signal?: AbortSignal } = {},
+): Promise<TranscriptionSessionCompleteResponse> {
+	const query = options.chatSessionId
+		? `?chat_session_id=${encodeURIComponent(options.chatSessionId)}`
+		: "";
+	return fetch(
+		`/api/transcribe/sessions/${encodeURIComponent(transcriptionSessionId)}/complete${query}`,
+		{
+			method: "POST",
+			signal: options.signal,
+		},
+	).then((res) => parseRelayJson<TranscriptionSessionCompleteResponse>(res));
+}
+
+/** Cancel a transcription session and release server-side buffers. */
+export function cancelTranscriptionSession(
+	transcriptionSessionId: string,
+	options: { signal?: AbortSignal } = {},
+): Promise<TranscriptionSessionCancelResponse> {
+	return fetch(`/api/transcribe/sessions/${encodeURIComponent(transcriptionSessionId)}`, {
+		method: "DELETE",
+		signal: options.signal,
+	}).then((res) => parseRelayJson<TranscriptionSessionCancelResponse>(res));
+}
+
 /** A command frame, plus the proof fields a paired phone adds to it.
 
     `operator_sig`/`operator_key_id`/`operator_cert` are SIGNATURE material the

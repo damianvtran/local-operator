@@ -20,5 +20,20 @@
   "relay.composer.inline_reply.optional": "Add text (optional)",
   "relay.composer.inline_reply.choose_one": "Choose one",
   "relay.composer.inline_reply.desktop": "Desktop only",
-  "relay.composer.inline_reply.sent": "Sent"
+  "relay.composer.inline_reply.sent": "Sent",
+  "relay.composer.dictation.pause": "Pause",
+  "relay.composer.dictation.resume": "Resume",
+  "relay.composer.dictation.stop": "Stop",
+  "relay.composer.dictation.finish": "Finish",
+  "relay.composer.dictation.discard": "Discard",
+  "relay.composer.dictation.paused": "Paused {duration}",
+  "relay.composer.dictation.silence_saved": "{seconds, number}s silence skipped",
+  "relay.composer.dictation.long_transcript_words": "{count, plural, one {# word dictated} other {# words dictated}}",
+  "relay.composer.dictation.expand": "Expand",
+  "relay.composer.dictation.collapse": "Collapse",
+  "relay.composer.dictation.chunk_failed": "A segment failed to transcribe. Keep dictating or stop to review.",
+  "relay.composer.dictation.pause_aria": "pause recording",
+  "relay.composer.dictation.resume_aria": "resume recording",
+  "relay.composer.dictation.finish_aria": "finish recording",
+  "relay.composer.dictation.discard_aria": "discard recording"
 }
