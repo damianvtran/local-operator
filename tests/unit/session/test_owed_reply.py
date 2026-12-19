@@ -363,7 +363,9 @@ async def test_d5_a_real_answer_in_the_same_batch_lets_the_wait_through(tmp_path
     "line",
     [
         "Idle until the job settles.",
-        "Standing by for the reviewer.",
+        # M1: ``for`` no longer qualifies ("Still waiting for CI on PR 5474"
+        # is a status); the measured idle shape is ``until``.
+        "Standing by until the reviewer posts.",
         "Records current.",
         "Record is up to date.",
         "I will report back when CI is green.",
@@ -545,3 +547,162 @@ def test_f_store_refusals_map_to_the_restart_advice():
     assert build_skew.is_store_skew(exc)
     assert "restart the thread" in build_skew.store_skew_text(exc)
     assert not build_skew.is_store_skew(RuntimeError("boom"))
+
+
+# -- review round 1 regressions ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "I'm waiting for your go on the prod flag change.",
+        "Standing by for your call on the merge.",
+        "Still waiting for CI on PR 5474.",
+        "The records are now updated for all 12 PEPs.",
+        "Report sent to #qa-coordination.",
+        # Deliberate (owed_reply.OWED_REPLY_BOOKKEEPING): states what runs and
+        # when it ends, which answers a status question.
+        "The watch is still running (ends ~3 PM); I'll bring the DONE and numbers "
+        "here when it lands.",
+    ],
+)
+def test_m1_short_real_answers_count(line):
+    assert owed.answers_operator(line, has_tool_calls=False)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Idle until the job settles.",
+        "Records current.",
+        'Records current; tonight\'s window and your "stored" are the next receipts.',
+        "Will report when it lands.",
+        "Sorry — my last reply to you was buried in tool work.",
+        "All five open items hold as verified; the 20:45Z window is the next receipt. "
+        "Nothing further is needed now.",
+    ],
+)
+def test_m1_measured_bookkeeping_still_does_not_count(line):
+    assert not owed.answers_operator(line, has_tool_calls=False)
+
+
+def _marker_open(tmp_path: Path) -> bool:
+    rows = [
+        json.loads(line)
+        for line in (tmp_path / "sess" / "transcript.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    markers = [r for r in rows if owed.OWED_REPLY_MARKER_TYPE in json.dumps(r)]
+    return (
+        bool(markers)
+        and owed.OWED_REPLY_MARKER_TYPE in json.dumps(markers[-1])
+        and bool((markers[-1].get("data") or markers[-1].get("details") or {}).get("messages"))
+    )
+
+
+@pytest.mark.asyncio
+async def test_m2_an_answer_beside_a_wait_closes_the_marker_before_a_respawn(tmp_path):
+    session, _ = make(tmp_path, Stream([]))
+    session._note_run_input(Message.user("where are we on ENG-2?"))
+    assert await session.journal_turn_failure(RuntimeError("boom"))
+    await session.dispose()
+
+    stream = Stream([calls(("wait", {"job_id": "j"}), narration=ANSWER), text("Done.")])
+    second, _ = make(tmp_path, stream)
+    await second.prompt("hello again")
+    assert ran(second) == ["wait"], "the answer rode the wait: the gate settled the debt"
+    assert second._owed_reply == []
+    assert second._owed_reply_marker_open is False
+    await second.dispose()
+
+    wake = Stream([text("Idle until the job settles.")])
+    third, _ = make(tmp_path, wake)
+    await third.prompt("wake", harness_injected=True)
+    assert len(wake.requests) == 1, "no forced step for an answered debt"
+    assert third._owed_reply == []
+    await third.dispose()
+
+
+@pytest.mark.asyncio
+async def test_m2_abort_closes_the_persisted_marker(tmp_path):
+    import asyncio
+
+    session, _ = make(tmp_path, Stream([]))
+    session._note_run_input(Message.user("where are we on ENG-3?"))
+    assert await session.journal_turn_failure(RuntimeError("boom"))
+    assert session._owed_reply_marker_open
+    session.abort()
+    for _ in range(20):
+        if not session._owed_reply_marker_open:
+            break
+        await asyncio.sleep(0.01)
+    assert session._owed_reply_marker_open is False
+    await session.dispose()
+
+    wake = Stream([text("Idle until the job settles.")])
+    successor, _ = make(tmp_path, wake)
+    await successor.prompt("wake", harness_injected=True)
+    assert len(wake.requests) == 1 and successor._owed_reply == []
+    await successor.dispose()
+
+
+@pytest.mark.asyncio
+async def test_m3_a_turn_that_dies_publishes_an_error_attention_outcome(tmp_path):
+    from local_operator.session.attention import ATTENTION_CUSTOM_TYPE
+
+    session, _ = make(tmp_path, Stream([]))
+
+    async def die(*_args, **_kwargs):
+        raise RuntimeError("turn setup exploded")
+
+    session._run_turn = die  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError):
+        await session.prompt("status?")
+    assert await session.journal_turn_failure(RuntimeError("turn setup exploded"))
+    rows = [
+        json.loads(line)
+        for line in (tmp_path / "sess" / "transcript.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    outcomes = [r for r in rows if ATTENTION_CUSTOM_TYPE in json.dumps(r)]
+    assert outcomes, "the dead run is settled, not left open"
+    last = json.dumps(outcomes[-1])
+    assert '"error"' in last and "turn setup exploded" in last
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_m1_minor_the_unanswered_incident_follows_the_assistant_rows(tmp_path):
+    stream = Stream([text("Records current.") for _ in range(6)])
+    session, _ = make(tmp_path, stream)
+    await session.prompt("status?")
+    order = []
+    for line in (tmp_path / "sess" / "transcript.jsonl").read_text().splitlines():
+        if not line.strip():
+            continue
+        blob = json.dumps(json.loads(line))
+        if "turn ended without answering" in blob:
+            order.append("incident")
+        elif '"role": "assistant"' in blob:
+            order.append("assistant")
+        elif '"role": "user"' in blob and "status?" in blob:
+            order.append("user")
+    assert order[0] == "user"
+    assert order[-1] == "incident" and order.count("assistant") == 3, order
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_m3_minor_every_run_turn_caller_resets_the_run_budget(tmp_path):
+    session, _ = make(tmp_path, Stream([text("Yes.")]))
+    session._owed_reply_forced_this_run = owed.MAX_OWED_REPLY_FORCED_STEPS_PER_RUN
+    session._continuation_queue.append(Message.user("continue"))
+    seen: list[int] = []
+
+    async def record(*_args, **_kwargs):
+        seen.append(session._owed_reply_forced_this_run)
+
+    session._run_turn = record  # type: ignore[method-assign]
+    await session._drain_continuation()
+    assert seen == [0]
+    await session.dispose()

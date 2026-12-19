@@ -143,6 +143,7 @@ from local_operator.harness.message_types import (
     ASK_WITHDRAWN_MESSAGE_TYPE,
     DIVERGENCE_NOTICE_MESSAGE_TYPE,
     HUB_MESSAGE_TYPE,
+    OWED_REPLY_REMINDER_MESSAGE_TYPE,
     PEER_DELIVERABLE_CUSTOM_TYPES,
     PEER_FAMILY_INPUT_TYPES,
     PEER_MESSAGE_MESSAGE_TYPE,
@@ -155,13 +156,10 @@ from local_operator.harness.message_types import (
     SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
     SESSION_MODEL_SWITCH_MESSAGE_TYPE,
     SESSION_SEND_NOTICE_MESSAGE_TYPE,
-    OWED_REPLY_REMINDER_MESSAGE_TYPE,
     TEAM_BRIDGE_MESSAGE_TYPE,
     TODO_REMINDER_MESSAGE_TYPE,
 )
 from local_operator.harness.redaction import current_tool_source, set_shape_hit_reporter
-from local_operator.session import owed_reply as _owed
-from local_operator.session.owed_reply import OwedMessage
 
 # Hoisted to the harness so the evaluation runner can render a transcript
 # through this same function without importing session code. Only these three
@@ -317,6 +315,7 @@ from local_operator.prompts_api import (
 )
 from local_operator.redaction_shapes import ShapeReport
 from local_operator.references import expand_references
+from local_operator.session import owed_reply as _owed
 from local_operator.session import roster_sidecar as _roster_sidecar
 from local_operator.session.attachment_hints import with_attachment_hints
 from local_operator.session.channel_spend import (
@@ -367,6 +366,7 @@ from local_operator.session.notice_guard import (
     NoticeGuard,
     fingerprint_text,
 )
+from local_operator.session.owed_reply import OwedMessage
 from local_operator.session.protocol import (
     CompactionOutcome,
     RuntimeLocality,
@@ -6060,6 +6060,9 @@ class Session:
         self._owed_reply_restored = False
         #: Whether an open-debt marker is on disk and needs a closing entry.
         self._owed_reply_marker_open = False
+        #: Messages the turn gave up on, journalled at turn end (``_run_turn``)
+        #: so the incident lands AFTER the assistant rows it describes.
+        self._owed_reply_unanswered: list[OwedMessage] = []
         #: Exceptions already journalled by :meth:`journal_turn_failure`, by id,
         #: so the serving drain and the background wrapper never narrate one
         #: failure twice.
@@ -20911,6 +20914,7 @@ class Session:
         # A person pressing stop has withdrawn the question: forcing a reply
         # to it on the next turn would answer something they cancelled.
         self._owed_reply.clear()
+        self._close_owed_reply_marker_soon()
         # Bumped on EVERY abort, before the signal fires. Work already queued
         # on ``_turn_lock`` samples this on arrival and compares here, so one
         # press stops the running turn AND the backlog behind it instead of
@@ -26278,6 +26282,7 @@ class Session:
         if not _owed.blocking_call(tool_name, arguments):
             return None
         if self._settle_owed_reply_if_answered():
+            self._close_owed_reply_marker_soon()
             return None
         newest = max(self._owed_reply, key=lambda item: item.received_at)
         return _owed.refusal_text(newest)
@@ -26291,9 +26296,13 @@ class Session:
         went unanswered, so it can never be silent again and never loop.
         """
         if not self._owed_reply:
+            # Another path (the tool gate, the held-answered filter) may have
+            # paid the debt: close its marker here, or a respawn resurrects it.
+            await self._sync_owed_reply_marker()
             return []
         if self._abort_requested or self._disposed:
             self._owed_reply.clear()
+            await self._sync_owed_reply_marker()
             return []
         # A runtime that is leaving (or a supervisor's boundary cancel) keeps
         # the debt: the successor's next turn is the one that must answer.
@@ -26301,6 +26310,7 @@ class Session:
             return []
         if self._body_turn_cut_for_person():
             self._owed_reply.clear()
+            await self._sync_owed_reply_marker()
             return []
         if self._output_contract is not None:
             return []
@@ -26311,13 +26321,11 @@ class Session:
         if spent or all(
             item.recoveries >= _owed.MAX_OWED_REPLY_RECOVERIES for item in self._owed_reply
         ):
-            pending = list(self._owed_reply)
+            self._owed_reply_unanswered.extend(self._owed_reply)
             self._owed_reply.clear()
             await self._sync_owed_reply_marker()
-            await self.journal_incident(
-                "turn ended without answering the operator's message",
-                rendered=_owed.unanswered_notice(pending),
-            )
+            # Journalled by ``_journal_owed_reply_unanswered`` at turn end: the
+            # assistant rows it describes are persisted after this boundary.
             return []
         for item in self._owed_reply:
             item.recoveries += 1
@@ -26330,6 +26338,25 @@ class Session:
             )
         ]
 
+    async def _journal_owed_reply_unanswered(self) -> None:
+        """Journal the deferred "did not answer" incident once the turn's rows are on disk."""
+        if not self._owed_reply_unanswered:
+            return
+        pending = list(self._owed_reply_unanswered)
+        self._owed_reply_unanswered.clear()
+        try:
+            await self.journal_incident(
+                "turn ended without answering the operator's message",
+                rendered=_owed.unanswered_notice(pending),
+            )
+        except Exception:  # noqa: BLE001 — a turn-end finally must not raise
+            logger.debug("could not journal the unanswered incident", exc_info=True)
+
+    def _close_owed_reply_marker_soon(self) -> None:
+        """Schedule the marker close from a synchronous path that paid the debt."""
+        if self._owed_reply_marker_open and not self._owed_reply:
+            self._spawn_background(self._sync_owed_reply_marker())
+
     async def _sync_owed_reply_marker(self) -> None:
         """Close an open transcript marker once the debt is gone (best-effort)."""
         if not self._owed_reply_marker_open or self._owed_reply:
@@ -26340,11 +26367,15 @@ class Session:
         except Exception:  # noqa: BLE001 — bookkeeping must never fail a turn
             logger.debug("could not close the owed-reply marker", exc_info=True)
 
-    async def _open_owed_reply_run(self) -> None:
-        """Per-run owed-reply setup: restore a respawn's debt, reset run budgets."""
+    def _reset_owed_reply_run(self) -> None:
+        """Reset the per-run budget and scan floor; every ``_run_turn`` caller runs it."""
         self._owed_reply_forced_this_run = 0
         tail = self._context.messages[-1] if self._context.messages else None
         self._owed_reply_run_floor_id = str(getattr(tail, "id", "") or "") or None
+
+    async def _open_owed_reply_run(self) -> None:
+        """Per-run owed-reply setup: restore a respawn's debt, reset run budgets."""
+        self._reset_owed_reply_run()
         if not self._owed_reply_restored:
             self._owed_reply_restored = True
             try:
@@ -26401,7 +26432,29 @@ class Session:
                 self._owed_reply_marker_open = True
             except Exception:  # noqa: BLE001 — the incident below still lands
                 logger.debug("could not write the owed-reply marker", exc_info=True)
-        return await self.journal_incident(str(exc) or type(exc).__name__, rendered=rendered)
+        journalled = await self.journal_incident(str(exc) or type(exc).__name__, rendered=rendered)
+        await self._publish_failed_run_outcome(rendered)
+        return journalled
+
+    async def _publish_failed_run_outcome(self, rendered: str) -> None:
+        """Settle a run that died before its end event as ``error``, so she is notified.
+
+        A turn that raises never emits ``AgentEndEvent``: the pipeline's
+        ``finally`` finds no outcome and publishes nothing, which left its
+        ``attention_started`` row open and no ``error`` notification. The
+        incident text is the reason, so the notification says what died.
+        """
+        if (
+            not self._attention_run_token
+            or self._attention_run_settled
+            or self._attention_outcome is not None
+        ):
+            return
+        try:
+            self._attention_outcome = AgentEndEvent(messages=[], error=rendered)
+            await self._publish_attention_outcome()
+        except Exception:  # noqa: BLE001 — the incident row above still stands
+            logger.debug("could not publish the failed run's outcome", exc_info=True)
 
     def _body_turn_cut_for_person(self) -> bool:
         """Whether the loop's boundary-cancel hook must END the body turn now.
@@ -29533,6 +29586,7 @@ class Session:
             self._owed_reply = [
                 item for item in self._owed_reply if item.message_id not in answered_ids
             ]
+            await self._sync_owed_reply_marker()
         # Use actual opening inputs, not _run_triggers: the latter also tracks
         # mid-turn steering and already-answered rows that did not open a run.
         opening = (*initial, *held.unanswered)
@@ -30506,6 +30560,7 @@ class Session:
                     "Harness quiet request was not accepted: " + refusal,
                     provider_payload={RENDERED_INJECTION_KEY: True},
                 )
+                self._reset_owed_reply_run()
                 await self._run_turn(
                     [correction],
                     drain_steering_on_open=True,
@@ -32031,6 +32086,7 @@ class Session:
             # write that fails must not replace the original exception (which
             # is what the caller and the incident journal need to see).
             await self._persist_progress(self._context.messages)
+            await self._journal_owed_reply_unanswered()
             self._settle_pending_body()
             # …and the notices that turn queued are DISCARDED rather than flushed. What
             # that means depends on how the turn ended, and there are three cases:
@@ -32549,6 +32605,7 @@ class Session:
                 )
                 return
             message = self._continuation_queue.pop(0)
+            self._reset_owed_reply_run()
             await self._run_turn([message], opener="continuation")
             continuations += 1
 

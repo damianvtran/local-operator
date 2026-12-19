@@ -71,14 +71,28 @@ OWED_TEXT_MAX_CHARS = 600
 OWED_PROMPT_MAX_MESSAGES = 3
 
 #: Status and bookkeeping lines that do NOT answer her. Applied per sentence,
-#: case-insensitive; the last alternative is anchored so "No changes." alone
-#: is bookkeeping while "No changes were needed to the parser because ..." is
-#: an answer.
+#: case-insensitive. Every arm is narrowed to the shape measured in the
+#: unanswered threads, because a short real answer caught here costs two
+#: forced steps and a false "did not answer" incident:
+#:
+#: * waiting/idle needs ``until`` -- "Idle until the job settles" is
+#:   housekeeping, "Still waiting for CI on PR 5474" is a status she asked
+#:   for -- and never carries her decision ("standing by until your go" asks
+#:   for the go her prod-change rule requires).
+#: * records/report arms are anchored to the whole short sentence (or its
+#:   first clause), like "No changes.": "Records current." is bookkeeping,
+#:   "The records are now updated for all 12 PEPs." reports work.
+#:
+#: Left as an ANSWER on purpose: "The watch is still running (ends ~3 PM);
+#: I'll bring the DONE and numbers here when it lands." It states what runs and
+#: when it ends, which answers a status question; only "will report when" with
+#: nothing else in the sentence is a promise without content.
 OWED_REPLY_BOOKKEEPING = re.compile(
-    r"\b(idle|standing by|waiting)\b.{0,20}\b(until|for)\b"
-    r"|\brecords?\b.{0,12}\b(current|up to date|updated)\b"
+    r"\b(idle|standing by|waiting)\b(?!.{0,30}\byour (go|call|approval|decision|ok)\b)"
+    r".{0,20}\buntil\b"
+    r"|^records? (are |is )?(now )?(current|up to date|updated)(\.|;|:|,|$)"
     r"|\bwill (report|reply|update|follow up|ping)\b.{0,20}\b(when|once|after|back)\b"
-    r"|\breport(ed)? (delivered|sent|posted)\b"
+    r"|^(the )?report(ed)? (was |is )?(delivered|sent|posted)\.?$"
     r"|\b(buried|lost) in (the )?tool\b"
     r"|\bnothing (further|more) is needed\b"
     r"|\b(all|every) .{0,30}\b(hold|remain)s? as verified\b"

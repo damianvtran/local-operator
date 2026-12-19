@@ -133,8 +133,8 @@ OWED_REPLY_RECOVERY_PROMPT = (
     "without a reply to them.\n"
     "{messages}\n"
     "Reply to them now, in text: answer the question or give the status they "
-    "asked for, in full. Status or bookkeeping lines (\"idle until\u2026\", "
-    "\"records current\", \"will report when\u2026\", \"report delivered\", an apology "
+    'asked for, in full. Status or bookkeeping lines ("idle until\u2026", '
+    '"records current", "will report when\u2026", "report delivered", an apology '
     "that a reply was buried) do not count. Do not call wait, sleep or other "
     "blocking tools before this reply."
 )
