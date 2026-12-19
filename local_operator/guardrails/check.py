@@ -3472,6 +3472,8 @@ async def _verb_mismatch_review(
     settings: GuardSettings,
     judge: JudgeCall | None,
     system1: System1Reviewer | None,
+    *,
+    prior_destructive: bool = False,
 ) -> GuardOutcome:
     """Triage a pre-filtered irreversible-verb mismatch through System 1 (or fallback judge)."""
     operator = operator_of(ctx)
@@ -3531,6 +3533,10 @@ async def _verb_mismatch_review(
             destructive=True,
         )
     display_targets = f"{verb_targets} ({verb_detail})" if verb_detail else verb_targets
+    # Pure verb-mismatch blocks did not run a destructive filesystem delete;
+    # keep any earlier allowed delete classification while leaving pure eval
+    # verb-mismatch blocks eligible for work_friction_evidence, and withhold
+    # report_basis when the reviewer failed closed without a verdict.
     return GuardOutcome(
         blocked=True,
         text=review_text(
@@ -3542,8 +3548,8 @@ async def _verb_mismatch_review(
         ),
         rule=IRREVERSIBLE_VERB_MISMATCH_RULE,
         risk="high",
-        destructive=True,
-        report_basis="verb",
+        destructive=prior_destructive,
+        report_basis="" if no_verdict else "verb",
     )
 
 
@@ -3846,6 +3852,7 @@ async def _check_tool_call(
                     settings,
                     judge,
                     system1,
+                    prior_destructive=bool(outcome and outcome.destructive),
                 )
                 if verb_outcome.blocked:
                     return verb_outcome
@@ -3920,6 +3927,7 @@ async def _check_tool_call(
                     settings,
                     judge,
                     system1,
+                    prior_destructive=bool(outcome and outcome.destructive),
                 )
                 if verb_outcome.blocked:
                     return verb_outcome

@@ -285,6 +285,14 @@ class Script:
         self.release = asyncio.Event()
 
     async def __call__(self, request: Any, signal: Any):
+        # System 1 verb-mismatch triage falls back to Session._guard_judge
+        # when guard_system1 is unset; answer that context-free guardrail
+        # errand directly without disturbing the session script plan or tool
+        # results.
+        if getattr(request, "purpose", None) == "guardrail":
+            yield StreamTextDelta(delta="BLOCK: irreversible lifecycle verb mismatch.")
+            yield StreamEndEvent(stop_reason="stop")
+            return
         for message in request.messages:
             if message.role != "tool" or message.tool_call_id in self.seen:
                 continue
@@ -393,6 +401,90 @@ def make_session(
         session.attach_team(TeamRegistry(root).get_team(team))
     session._tool_deferral = False
     return session
+
+
+@pytest.mark.asyncio
+async def test_eval_verb_mismatch_review_basis_and_fail_closed(tmp_path: Path) -> None:
+    from local_operator.guardrails.check import (
+        CallContext,
+        GuardSettings,
+        _verb_mismatch_review,
+        check_tool_call,
+    )
+    from local_operator.guardrails.verb_guard import IRREVERSIBLE_VERB_MISMATCH_RULE
+
+    ctx = CallContext(
+        cwd=str(tmp_path),
+        env={},
+        scratchpad=None,
+        user_request=WORK,
+    )
+    settings = GuardSettings()
+    eval_tool = build_eval_tool()
+
+    async def blocking_judge(_system: str, _prompt: str) -> str:
+        return "BLOCK: irreversible lifecycle verb mismatch."
+
+    blocked = await check_tool_call(
+        "eval",
+        EVAL,
+        ctx,
+        judge=blocking_judge,
+        settings=settings,
+        system1=None,
+    )
+    assert blocked is not None
+    assert blocked.blocked
+    assert blocked.rule == IRREVERSIBLE_VERB_MISMATCH_RULE
+    assert not blocked.destructive
+    assert blocked.report_basis == "verb"
+    assert evidence.basis(eval_tool, EVAL, blocked) == "independent"
+
+    # Fail-closed reviewer outage (no_verdict=True) must not emit report_basis="verb".
+    outage = await check_tool_call(
+        "eval",
+        EVAL,
+        ctx,
+        judge=None,
+        settings=settings,
+        system1=None,
+    )
+    assert outage is not None
+    assert outage.blocked
+    assert outage.rule == IRREVERSIBLE_VERB_MISMATCH_RULE
+    assert not outage.destructive
+    assert outage.report_basis == ""
+    assert evidence.basis(eval_tool, EVAL, outage) is None
+
+    # Prior destructive delete classification still propagates to blocked verb-mismatch outcomes,
+    # and allowed outcomes retain destructive=True for timeout annotation and downstream user rules.
+    prior_blocked = await _verb_mismatch_review(
+        "eval",
+        EVAL["code"],
+        "delete_stack",
+        "delete_stack vs pause",
+        WORK,
+        ctx,
+        settings,
+        blocking_judge,
+        None,
+        prior_destructive=True,
+    )
+    assert prior_blocked.blocked and prior_blocked.destructive
+    assert evidence.basis(eval_tool, EVAL, prior_blocked) is None
+
+    async def allowing_judge(_system: str, _prompt: str) -> str:
+        return "ALLOW: operator explicitly requested this action."
+
+    allowed = await check_tool_call(
+        "eval",
+        EVAL,
+        ctx,
+        judge=allowing_judge,
+        settings=settings,
+        system1=None,
+    )
+    assert allowed is not None and not allowed.blocked and allowed.destructive
 
 
 @pytest.mark.asyncio
