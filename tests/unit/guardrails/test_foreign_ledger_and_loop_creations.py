@@ -31,6 +31,7 @@ from local_operator.guardrails import evidence as ev_mod
 from local_operator.guardrails import provenance as prov
 from local_operator.guardrails.check import CallContext, GuardSettings, check_tool_call
 from local_operator.guardrails.classify import Risk, classify_bash
+from local_operator.guardrails.preview import BUILTIN_PASS, preview_tool_call
 from local_operator.guardrails.resolve import resolve_command
 
 SID = "aaaaaaaaaaaa"
@@ -766,3 +767,221 @@ def test_own_clean_worktree_glob_does_not_lower_a_foreign_dir_beside_it(home: Pa
     verdict = _verdict(home, "rm -rf ~/src/repo/.worktrees/*")
     assert verdict.risk is Risk.HIGH, [(t.path, t.reason) for t in verdict.targets]
     assert any(OTHER in t.reason for t in verdict.targets), [t.reason for t in verdict.targets]
+
+
+# -- Shared .worktrees container row (field case 0e565f3fa834, 2026-12-19) -------------
+
+
+def _fresh_repo(home: Path, rel: str = "src/scm") -> Path:
+    """A git repo with ``origin/main`` and NO pre-created ``.worktrees/`` dir."""
+    origin = home / "origin.git"
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    if not origin.exists():
+        subprocess.run([*git, "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    repo = home / rel
+    repo.mkdir(parents=True)
+    subprocess.run([*git, "init", "-q", "-b", "main"], cwd=repo, check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "init"], cwd=repo, check=True)
+    subprocess.run([*git, "remote", "add", "origin", str(origin)], cwd=repo, check=True)
+    subprocess.run([*git, "push", "-q", "origin", "main"], cwd=repo, check=True)
+    subprocess.run([*git, "fetch", "-q", "origin"], cwd=repo, check=True)
+    return repo
+
+
+def _rerecord_kind(home: Path, path: Path, sid: str, kind: str, command: str) -> None:
+    """Refresh ``sid``'s ledger row with ``kind`` after fixture changes (Linux ctime)."""
+    prov.write_records(
+        [(os.path.realpath(path), kind)],
+        owners=[sid],
+        creator=sid,
+        command=command,
+        state_root=home / ".local-operator",
+    )
+
+
+def test_field_repro_0e565f3fa834_nonexistent_sibling_worktree_add_is_low(home: Path) -> None:
+    """First worktree add records ``.worktrees``; a later sibling add must stay LOW/allow."""
+    repo = _fresh_repo(home)
+    written = _run(
+        home, "git worktree add -q -b feat/first .worktrees/first main", sid=OTHER, cwd=repo
+    )
+    container = os.path.realpath(repo / ".worktrees")
+    first = os.path.realpath(repo / ".worktrees" / "first")
+    assert container in written and first in written
+
+    wt = repo / ".worktrees" / "second"
+    assert not wt.exists()
+    command = (
+        f'SCM="{repo}" WT="{wt}"; '
+        'if [ -d "$WT" ]; then git -C "$SCM" worktree remove --force "$WT" 2>/dev/null || true; '
+        'fi; git -C "$SCM" worktree add -b feat/second "$WT" origin/main'
+    )
+    verdict = _verdict(home, command, sid=SID)
+    assert verdict.risk is Risk.LOW, [(t.path, t.reason) for t in verdict.targets]
+
+    ctx = CallContext(cwd=str(home), env=_env(home), scratchpad=None, session_id=SID)
+    report = preview_tool_call("bash", {"command": command}, ctx, settings=GuardSettings())
+    assert report.action == "allow", report.render()
+    assert report.builtin_effect == BUILTIN_PASS, report.render()
+
+
+@pytest.mark.parametrize(
+    ("rel", "expected_relation"),
+    [
+        (".worktrees/first", "at"),
+        (".worktrees/first/sub", "inside"),
+        (".worktrees", "at"),
+        (".worktrees/*", None),
+        ("", "holds"),
+    ],
+    ids=["checkout", "checkout-child", "container", "glob", "repo-root"],
+)
+def test_fresh_container_keeps_real_foreign_worktree_and_container_removal_high(
+    home: Path, rel: str, expected_relation: str | None
+) -> None:
+    """Skipping ``.worktrees`` as an enclosing ancestor never lowers real removals."""
+    repo = _fresh_repo(home)
+    _run(home, "git worktree add -q -b feat/first .worktrees/first main", sid=OTHER, cwd=repo)
+    (repo / ".worktrees" / "first" / "sub").mkdir()
+    target = f"{repo}/{rel}".rstrip("/")
+
+    verdict = _verdict(home, f"rm -rf {target}", sid=SID)
+    assert verdict.risk is Risk.HIGH, [(t.path, t.reason) for t in verdict.targets]
+    assert any(OTHER in t.reason for t in verdict.targets), [t.reason for t in verdict.targets]
+
+    if expected_relation is not None:
+        foreign = prov.ForeignCreations(SID, state_root=home / ".local-operator")
+        try:
+            hit = foreign.match([target])
+        finally:
+            foreign.close()
+        assert hit is not None
+        assert hit.owner == OTHER
+        assert hit.relation == expected_relation
+
+
+def test_cleared_finished_foreign_worktree_does_not_fall_back_to_container(home: Path) -> None:
+    """Clearing ``done`` must not immediately re-match ``OTHER``'s ``.worktrees`` row."""
+    (home / ".local-operator" / "sessions" / FRESH / "scratchpad").mkdir(parents=True)
+    repo = _fresh_repo(home)
+    _run(home, "git worktree add -q -b feat/first .worktrees/first main", sid=OTHER, cwd=repo)
+    _run(home, "git worktree add -q -b feat/done .worktrees/done main", sid=FRESH, cwd=repo)
+    # Keep OTHER's container row live on Linux after adding ``done`` moved its ctime.
+    _rerecord_kind(
+        home, repo / ".worktrees", OTHER, "worktree", "git worktree add .worktrees/first"
+    )
+    done = os.path.realpath(repo / ".worktrees" / "done")
+    container = os.path.realpath(repo / ".worktrees")
+
+    foreign = prov.ForeignCreations(SID, state_root=home / ".local-operator")
+    try:
+        # Preconditions: container itself is live+foreign, and ``done`` matches FRESH.
+        container_hit = foreign.match([container])
+        assert container_hit is not None and container_hit.owner == OTHER
+        assert container_hit.relation == "at"
+        before = foreign.match([done])
+        assert before is not None and before.owner == FRESH and before.relation == "at"
+
+        foreign.cleared.add(done)
+        assert foreign.match([done]) is None
+        # Container removal itself still matches OTHER.
+        after_container = foreign.match([container])
+        assert after_container is not None and after_container.owner == OTHER
+    finally:
+        foreign.close()
+
+
+@pytest.mark.parametrize("repo_kind", ["mkdir", "clone"])
+@pytest.mark.parametrize("wt_creator", [SID, OTHER], ids=["own-container", "foreign-container"])
+def test_enclosing_foreign_repo_still_protects_worktree_siblings(
+    home: Path, repo_kind: str, wt_creator: str
+) -> None:
+    """Skipping ``.worktrees`` exposes an enclosing foreign repo row rather than masking it."""
+    (home / "w").mkdir()
+    repo = _fresh_repo(home, rel="w/foreign-repo")
+    _rerecord_kind(home, repo, OTHER, repo_kind, f"{repo_kind} ~/w/foreign-repo")
+    _run(home, "git worktree add -q -b feat/mine .worktrees/mine main", sid=wt_creator, cwd=repo)
+    # Keep OTHER's repo row live on Linux after creating ``.worktrees`` moved its ctime.
+    _rerecord_kind(home, repo, OTHER, repo_kind, f"{repo_kind} ~/w/foreign-repo")
+
+    sibling = _verdict(home, "rm -rf ~/w/foreign-repo/.worktrees/other", sid=SID)
+    assert sibling.risk is Risk.HIGH, [(t.path, t.reason) for t in sibling.targets]
+    assert f"inside {os.path.realpath(repo)}, created by another session ({OTHER}, {repo_kind}" in (
+        sibling.targets[0].reason
+    )
+
+    if wt_creator == SID:
+        own = _verdict(home, "rm -rf ~/w/foreign-repo/.worktrees/mine", sid=SID)
+        assert own.risk is Risk.LOW, [(t.path, t.reason) for t in own.targets]
+
+
+def test_non_worktree_dot_worktrees_dir_stays_protected(home: Path) -> None:
+    """Fail-closed: a ``mkdir`` or mixed-kind ``.worktrees`` row is never a container."""
+    (home / "w" / "custom").mkdir(parents=True)
+    _run(home, "mkdir ~/w/custom/.worktrees", sid=OTHER)
+    verdict = _verdict(home, "rm -rf ~/w/custom/.worktrees/child", sid=SID)
+    assert verdict.risk is Risk.HIGH, [(t.path, t.reason) for t in verdict.targets]
+    assert f"created by another session ({OTHER}, mkdir" in verdict.targets[0].reason
+
+    # Mixed live kinds on the same path (worktree + mkdir) must also fail closed.
+    repo = _fresh_repo(home, rel="w/mixed")
+    _run(home, "git worktree add -q -b feat/first .worktrees/first main", sid=OTHER, cwd=repo)
+    (home / ".local-operator" / "sessions" / FRESH / "scratchpad").mkdir(parents=True)
+    _rerecord_kind(home, repo / ".worktrees", FRESH, "mkdir", "mkdir .worktrees")
+    mixed = _verdict(home, "rm -rf ~/w/mixed/.worktrees/other", sid=SID)
+    assert mixed.risk is Risk.HIGH, [(t.path, t.reason) for t in mixed.targets]
+
+
+def test_real_worktree_or_repo_literally_named_dot_worktrees_stays_protected(home: Path) -> None:
+    """Fail-closed: a real checkout named ``.worktrees`` stays HIGH via ``.git`` or gitfile row."""
+    repo = _fresh_repo(home, rel="w/base")
+    literal = home / "w" / "literal" / ".worktrees"
+    literal.parent.mkdir(parents=True)
+    _run(
+        home,
+        f"git worktree add -q -b feat/dotwt {literal} main",
+        sid=OTHER,
+        cwd=repo,
+    )
+    assert (literal / ".git").is_file()
+    # Both .git on disk AND worktree-gitfile row in SQLite protect children.
+    with_git = _verdict(home, f"rm -rf {literal}/sub", sid=SID)
+    assert with_git.risk is Risk.HIGH, [(t.path, t.reason) for t in with_git.targets]
+    assert OTHER in with_git.targets[0].reason
+
+    # Even after .git is deleted on disk, the worktree-gitfile ledger row fails closed.
+    (literal / ".git").unlink()
+    _rerecord_kind(home, literal, OTHER, "worktree", f"git worktree add {literal}")
+    without_git = _verdict(home, f"rm -rf {literal}/sub", sid=SID)
+    assert without_git.risk is Risk.HIGH, [(t.path, t.reason) for t in without_git.targets]
+    assert OTHER in without_git.targets[0].reason
+
+    # Legacy/plain repo named .worktrees (no gitfile row, only .git on disk) fails closed too.
+    plain = home / "w" / "plain-repo" / ".worktrees"
+    plain.mkdir(parents=True)
+    (plain / ".git").mkdir()
+    _rerecord_kind(home, plain, OTHER, "worktree", "git worktree add .worktrees")
+    plain_verdict = _verdict(home, f"rm -rf {plain}/sub", sid=SID)
+    assert plain_verdict.risk is Risk.HIGH, [(t.path, t.reason) for t in plain_verdict.targets]
+    assert OTHER in plain_verdict.targets[0].reason
+
+    # Direct fail-closed guards on missing/broken DB connection and symlinks.
+    real_dir = home / "w" / "real-container" / ".worktrees"
+    real_dir.mkdir(parents=True)
+    link_dir = home / "w" / "link-container" / ".worktrees"
+    link_dir.parent.mkdir(parents=True)
+    link_dir.symlink_to(real_dir)
+    conn = sqlite3.connect(prov.ledger_path(home / ".local-operator"))
+    try:
+        assert not prov.ForeignCreations._is_shared_worktree_container(
+            str(real_dir), {"worktree"}, None
+        )
+        assert not prov.ForeignCreations._is_shared_worktree_container(
+            str(link_dir), {"worktree"}, conn
+        )
+    finally:
+        conn.close()
+    # Closed connection raises sqlite3.ProgrammingError -> fails closed.
+    assert not prov.ForeignCreations._is_shared_worktree_container(
+        str(real_dir), {"worktree"}, conn
+    )

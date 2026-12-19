@@ -1194,6 +1194,26 @@ def test_squash_merged_tree_without_gh_is_low_for_plain_remove(home: Path, repo:
     assert "merged by content" in reason and "origin/main" in reason
 
 
+def test_finished_foreign_worktree_stays_low_when_another_session_recorded_dot_worktrees(
+    home: Path, repo: Path
+) -> None:
+    """A foreign ``.worktrees`` container row must not re-escalate a cleared finished tree."""
+    wt = _squashed_tree(home, repo, "finished-sibling")
+    # Simulate an earlier session having created ``<repo>/.worktrees`` on the first worktree add.
+    _record(home, repo / ".worktrees", kind="worktree", creator=LIVE)
+    cmd = f"git -C {repo} worktree remove {wt}"
+    verdict = _rank(home, cmd)
+    assert verdict.risk is Risk.LOW, verdict.reasons
+    assert "merged by content" in verdict.targets[0].reason
+    ctx = CallContext(cwd=str(home), env=_env(home), scratchpad=None, session_id=ME)
+    report = preview_tool_call("bash", {"command": cmd}, ctx, settings=GuardSettings())
+    assert report.action == "allow" and report.builtin_effect == BUILTIN_PASS, report.render()
+    # Removing the container itself still escalates and names its creator.
+    container_verdict = _rank(home, f"rm -rf {repo / '.worktrees'}")
+    assert container_verdict.risk is Risk.HIGH, container_verdict.reasons
+    assert LIVE in container_verdict.targets[0].reason
+
+
 @pytest.mark.asyncio
 async def test_incident_clear_needs_no_answer_even_with_a_relayed_one(
     home: Path, repo: Path
