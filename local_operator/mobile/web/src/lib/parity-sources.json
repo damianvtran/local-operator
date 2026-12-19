@@ -4,10 +4,10 @@
 		"repo": "damianvtran/local-operator-ui",
 		"path": "scripts/fixtures/condense.parity.json",
 		"manifest": "scripts/fixtures/condense.parity.manifest.json",
-		"revision": "6ffee0cf6710ed12d02c91d2439d389b9a7e4187",
-		"revisionNote": "Seven Desktop inputs since 645837a69064: inline-ui-parts added; desktop-control-contract, guard-consent, journal-order, transcript-reducer, trace-fold-model and turn-collapse-model changed. All 710 cases and latch unchanged. Relay counts loaded actions, not compressed history buckets. No opener or card port: actions/preferences invalidate the whole relay overlay, even with a chart; empty text leaves no prose fallback.",
-		"sha256": "fdea09065f9b9479e8a392ef1e1c4595e282870aac854e2d86fb122f706c617b",
-		"sourceHash": "b75bc92538ac543293de7c3765d19f39fd8703cbdb7134f1c23a6c117a96da89"
+		"revision": "612741b82cebe3a877f27c5b4a973f195951d775",
+		"revisionNote": "Ten Desktop model inputs moved since 6ffee0cf6710: computer-use and org-auto-sync added; inline-ui-parts, transcript-reducer, transcript-rows, tool-result-details, agent-messages-contract, desktop-contract, desktop-control-contract and guard-work-scope changed. All 710 cases and latch unchanged; no shared condensation decision moved. Relay keeps its existing condense code and overlay/notice behavior.",
+		"sha256": "35f5dbe09982a27747bf592c9261a933ff99ed988ef9db1822a251c69e1034a7",
+		"sourceHash": "474d05acf37e61fcb4ae8e54375761a8923812543dbdd9ce4636a788be08e3fa"
 	},
 	"quiet-groups.parity.json": {
 		"repo": "damianvtran/local-operator-ui",
