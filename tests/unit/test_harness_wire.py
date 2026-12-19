@@ -281,6 +281,10 @@ _FIELD_EXAMPLES: dict[str, Any] = {
     "job": "3f9c1a7e5b20",
     "version": 1,
     "state": "queued",
+    # ``ComputerWorkerEscalationEvent`` / ``ComputerWorkerEscalationResolvedEvent``:
+    "escalation_id": "esc-1",
+    "worker_id": "wrk-1",
+    "session_id": SESSION_ID,
 }
 
 

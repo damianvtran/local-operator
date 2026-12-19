@@ -47,7 +47,6 @@ from local_operator.harness.types import (
     AbortSignal,
     ChatRequest,
     Message,
-    ModelSpec,
     StreamTextDelta,
 )
 from local_operator.providers.model_tiers import TierTarget
@@ -97,9 +96,15 @@ SAFE_AX_ROLES: frozenset[str] = frozenset(
     }
 )
 
-#: Timing and confidence invariants (from arch spec §6).
+#: Timing and confidence invariants (from arch spec §2 Fixes #4 & #5).
 DESKTOP_CONTEXT_TTL_S: float = 1.5
-DESKTOP_CONTEXT_FETCH_CAP_S: float = 0.040
+DESKTOP_STATUS_CAP_S: float = 0.080
+#: Backward-compatible alias retained for callers/tests importing the old name.
+DESKTOP_CONTEXT_FETCH_CAP_S: float = DESKTOP_STATUS_CAP_S
+DESKTOP_APPS_TTL_S: float = 5.0
+DESKTOP_APPS_TIMEOUT_S: float = 0.8
+DESKTOP_APPS_RETRY_BACKOFF_S: float = 2.0
+DESKTOP_PREWARM_STATUS_CAP_S: float = 0.250
 HEAD_START_CAP_S: float = 0.220
 HEAD_START_MAX_CHARS: int = 60
 REFLEX_OUTER_TIMEOUT_S: float = 2.0
@@ -151,23 +156,20 @@ _CODE_FENCE_RE = re.compile(
 
 REFLEX_SYSTEM_PROMPT = (
     "You are Local Operator Computer's ultra-fast System-1 reflex router. "
-    "Return ONLY a single compact JSON object matching this exact schema (no markdown, no prose):\n"
-    "{\n"
-    '  "intent_class": "instant_answer" | "safe_immediate_action" | "delegate_or_plan",\n'
-    '  "action_kind": "hud_answer" | "focus_app" | "open_app" | "scroll" '
-    '| "click_ax" | "worker_start",\n'
-    '  "confidence": 0.0..1.0,\n'
-    '  "needs_system2": true | false,\n'
-    '  "hud_step": "2-5 word progress label",\n'
-    '  "hud_text": "1 short line for Skydive HUD",\n'
-    '  "speak": false,\n'
-    '  "target_app_id": null | "bundle.id",\n'
-    '  "target_label": null | "element label",\n'
-    '  "ax_role": null | "AXTab" | "AXRadioButton" | "AXDisclosureTriangle" | "AXButton",\n'
-    '  "scroll_dx": 0,\n'
-    '  "scroll_dy": 0,\n'
-    '  "worker_goal": null | "bounded safe UI goal"\n'
-    "}\n"
+    "Return ONLY one minified JSON object — no markdown, no code fences, no prose, "
+    "and OMIT any optional field that does not apply (never emit null fields).\n"
+    "Fields:\n"
+    '  intent_class: "instant_answer"|"safe_immediate_action"|"delegate_or_plan"\n'
+    '  action_kind: "hud_answer"|"focus_app"|"open_app"|"scroll"|"click_ax"|"worker_start"\n'
+    "  confidence: 0.0..1.0\n"
+    "  needs_system2: true|false\n"
+    '  hud_step: "2-5 word label"\n'
+    '  hud_text: "1 short line for Skydive HUD"\n'
+    '  target_app_id: "bundle.id" (optional)\n'
+    '  target_label: "element label" (optional)\n'
+    '  ax_role: "AXTab"|"AXRadioButton"|"AXDisclosureTriangle"|"AXButton" (optional)\n'
+    "  scroll_dx, scroll_dy: int (optional, omit when 0)\n"
+    '  worker_goal: "bounded safe UI goal" (optional)\n'
     "Rules:\n"
     "- NEVER attempt typing, sending messages, deleting, approving, billing, shell, or file edits; "
     'set intent_class="delegate_or_plan", action_kind="hud_answer", needs_system2=true.\n'
@@ -193,6 +195,7 @@ class FrontmostContextSnapshot:
     active_worker_goal: str | None
     aida_name: str | None
     companion_available: bool = True
+    apps_age_ms: int | None = None
 
 
 class ReflexDecision(BaseModel):
@@ -278,21 +281,51 @@ def deterministic_ack_step(utterance: str, aida_name: str | None = None) -> str:
     return "Thinking…"
 
 
+def initial_ack_step(
+    utterance: str,
+    app_name: str | None = None,
+    aida_name: str | None = None,
+) -> str:
+    """Return a calm 0 ms deterministic HUD ack label before any LLM call runs.
+
+    Strictly a progress cue (never a deterministic answer or OS action):
+    - Chief of Staff / Aida named -> ``"Checking with {Aida}…"``
+    - Frontmost app name known    -> ``"Checking {app_name}…"``
+    - Otherwise                   -> ``"On it…"``
+    """
+    folded = utterance.strip().lower()
+    display = (aida_name or "Aida").strip() or "Aida"
+    if (
+        "chief of staff" in folded
+        or "aida" in folded
+        or (display.lower() != "aida" and display.lower() in folded)
+    ):
+        return f"Checking with {display}…"
+    clean_app = (app_name or "").strip()
+    if clean_app:
+        return f"Checking {clean_app}…"
+    return "On it…"
+
+
 def classify_launch_track(
     utterance: str,
     *,
     has_mini: bool,
     aida_name: str | None = None,
+    serial_headstart: bool = False,
 ) -> tuple[LaunchTrack, str | None]:
     """Deterministic <1 ms pre-router selecting the dual-process launch track."""
     if not has_mini:
         return "no_mini_ack", deterministic_ack_step(utterance, aida_name)
+    if not serial_headstart:
+        # Default (Fix #5): launch Lane 1 and System 2 concurrently at t=0 with
+        # zero 220 ms headstart stall; trivial reflex turns short-circuit System 2
+        # cleanly before visible output.
+        return "parallel_t0", None
     clean = " ".join(utterance.strip().split())
     if not clean or len(clean) > HEAD_START_MAX_CHARS:
         return "parallel_t0", None
     if any(sep in utterance for sep in ("\n", ";", "?", "—", " -- ")):
-        # Multi-clause or complex questions benefit from System 2 starting at t=0
-        # unless it is a very short self-contained question without complex cues.
         if "\n" in utterance or ";" in utterance:
             return "parallel_t0", None
     if has_unsafe_utterance_tokens(clean, aida_name=aida_name):
@@ -470,8 +503,29 @@ async def evaluate_reflex_safety(
     return SafetyVerdict(False, "unhandled_action")
 
 
+@dataclass(frozen=True)
+class _AppsSnapshot:
+    """Background-refreshed running-app metadata merged into fast ``status()`` snapshots."""
+
+    running_apps: tuple[tuple[str, str], ...]
+    apps_by_id: Mapping[str, tuple[str, str | None]]
+    frontmost_app_id: str | None
+    frontmost_name: str | None
+    frontmost_window_title: str | None
+    secure_input: bool
+
+
 class DesktopContextCache:
-    """Lightweight, non-blocking cached desktop context snapshot (<=40 ms cap, 1.5 s TTL)."""
+    """Split fast-status + async stale-while-revalidate apps cache.
+
+    ``snapshot()`` runs ONLY ``client.status()`` synchronously under
+    :data:`DESKTOP_STATUS_CAP_S` (p50 ~2 ms) and merges cached app metadata
+    (``app_name``, ``window_title``, ``running_apps``, ``secure_input``).
+    ``client.apps(operation="list")`` (60-230 ms) runs strictly off the turn
+    critical path in a single-flight background task with TTL
+    :data:`DESKTOP_APPS_TTL_S` and failure backoff
+    :data:`DESKTOP_APPS_RETRY_BACKOFF_S`.
+    """
 
     def __init__(
         self,
@@ -480,7 +534,10 @@ class DesktopContextCache:
         session_id: str,
         client: ComputerHostClient | None = None,
         ttl_s: float = DESKTOP_CONTEXT_TTL_S,
-        fetch_cap_s: float = DESKTOP_CONTEXT_FETCH_CAP_S,
+        fetch_cap_s: float = DESKTOP_STATUS_CAP_S,
+        apps_ttl_s: float = DESKTOP_APPS_TTL_S,
+        apps_timeout_s: float = DESKTOP_APPS_TIMEOUT_S,
+        apps_retry_backoff_s: float = DESKTOP_APPS_RETRY_BACKOFF_S,
     ) -> None:
         self._config_dir = config_dir
         self._session_id = session_id
@@ -488,8 +545,24 @@ class DesktopContextCache:
         self._owned_client: ComputerHostClient | None = None
         self._ttl_s = max(0.05, float(ttl_s))
         self._fetch_cap_s = max(0.005, float(fetch_cap_s))
-        self._cached: FrontmostContextSnapshot | None = None
-        self._cached_mono: float = 0.0
+        self._apps_ttl_s = max(0.05, float(apps_ttl_s))
+        self._apps_timeout_s = max(0.05, float(apps_timeout_s))
+        self._apps_retry_backoff_s = max(0.05, float(apps_retry_backoff_s))
+        self._status_snapshot: FrontmostContextSnapshot | None = None
+        self._status_mono: float = 0.0
+        self._status_secure_input: bool = False
+        self._apps_snapshot: _AppsSnapshot | None = None
+        self._apps_mono: float = 0.0
+        self._apps_task: asyncio.Task[None] | None = None
+        self._apps_backoff_until: float = 0.0
+
+    @property
+    def _cached(self) -> FrontmostContextSnapshot | None:
+        return self._status_snapshot
+
+    @_cached.setter
+    def _cached(self, value: FrontmostContextSnapshot | None) -> None:
+        self._status_snapshot = value
 
     def _get_client(self) -> ComputerHostClient:
         if self._client is not None:
@@ -512,6 +585,11 @@ class DesktopContextCache:
             return None
 
     async def aclose(self) -> None:
+        task = self._apps_task
+        self._apps_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         if self._owned_client is not None:
             client = self._owned_client
             self._owned_client = None
@@ -520,8 +598,185 @@ class DesktopContextCache:
 
     def seed(self, snapshot: FrontmostContextSnapshot) -> None:
         """Seed or update the cached snapshot (used by tests and focus-epoch hooks)."""
-        self._cached = snapshot
-        self._cached_mono = time.monotonic()
+        now_mono = time.monotonic()
+        self._status_snapshot = snapshot
+        self._status_mono = now_mono
+        self._status_secure_input = bool(snapshot.secure_input)
+        if snapshot.running_apps or snapshot.app_name or snapshot.window_title:
+            apps_by_id: dict[str, tuple[str, str | None]] = {
+                aid: (name, None) for aid, name in snapshot.running_apps
+            }
+            if snapshot.app_id:
+                existing_name = apps_by_id.get(snapshot.app_id, (snapshot.app_id, None))[0]
+                apps_by_id[snapshot.app_id] = (
+                    snapshot.app_name or existing_name,
+                    snapshot.window_title,
+                )
+            self._apps_snapshot = _AppsSnapshot(
+                running_apps=snapshot.running_apps,
+                apps_by_id=apps_by_id,
+                frontmost_app_id=snapshot.app_id,
+                frontmost_name=snapshot.app_name,
+                frontmost_window_title=snapshot.window_title,
+                secure_input=bool(snapshot.secure_input),
+            )
+            self._apps_mono = now_mono
+
+    def _merge_with_apps(
+        self,
+        *,
+        frontmost_id: str | None,
+        status_secure_input: bool,
+        focus_epoch: int | None,
+        active_worker_id: str | None,
+        active_worker_goal: str | None,
+        aida_name: str | None,
+        companion_available: bool,
+        now_mono: float,
+    ) -> FrontmostContextSnapshot:
+        apps = self._apps_snapshot
+        app_name: str | None = None
+        window_title: str | None = None
+        running_apps: tuple[tuple[str, str], ...] = ()
+        secure_input = bool(status_secure_input)
+        apps_age_ms: int | None = None
+        effective_app_id = frontmost_id
+        if apps is not None:
+            running_apps = apps.running_apps
+            apps_age_ms = max(0, int((now_mono - self._apps_mono) * 1000))
+            # OR-merge keeps Secure Input strictly fail-closed across both sources.
+            secure_input = secure_input or bool(apps.secure_input)
+            if effective_app_id and effective_app_id in apps.apps_by_id:
+                app_name, window_title = apps.apps_by_id[effective_app_id]
+            elif not effective_app_id and apps.frontmost_app_id:
+                effective_app_id = apps.frontmost_app_id
+                app_name = apps.frontmost_name
+                window_title = apps.frontmost_window_title
+        return FrontmostContextSnapshot(
+            captured_at_ms=int(time.time() * 1000),
+            focus_epoch=focus_epoch,
+            app_id=effective_app_id,
+            app_name=app_name,
+            window_title=window_title,
+            secure_input=secure_input,
+            running_apps=running_apps,
+            active_worker_id=active_worker_id,
+            active_worker_goal=active_worker_goal,
+            aida_name=aida_name,
+            companion_available=companion_available,
+            apps_age_ms=apps_age_ms,
+        )
+
+    def _maybe_schedule_apps_refresh(self, now_mono: float) -> None:
+        """Fire-and-forget single-flight refresh of ``client.apps(list)`` when stale."""
+        if self._apps_task is not None and not self._apps_task.done():
+            return
+        if now_mono < self._apps_backoff_until:
+            return
+        if self._apps_snapshot is not None and (now_mono - self._apps_mono) <= self._apps_ttl_s:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._apps_task = loop.create_task(self._refresh_apps())
+
+    async def _refresh_apps(self) -> None:
+        """Background SWR refresh for ``client.apps(operation='list')``."""
+        client = self._get_client()
+        try:
+            apps_res = await asyncio.wait_for(
+                client.apps(
+                    operation="list",
+                    session_id=self._session_id,
+                    auto_start=False,
+                    timeout_s=self._apps_timeout_s,
+                ),
+                timeout=self._apps_timeout_s,
+            )
+            parsed = self._parse_apps_result(apps_res)
+            now_mono = time.monotonic()
+            self._apps_snapshot = parsed
+            self._apps_mono = now_mono
+            self._apps_backoff_until = 0.0
+            # Keep cached status snapshot up to date with fresh app metadata.
+            cached = self._status_snapshot
+            if cached is not None and cached.companion_available:
+                self._status_snapshot = self._merge_with_apps(
+                    frontmost_id=cached.app_id,
+                    status_secure_input=self._status_secure_input,
+                    focus_epoch=cached.focus_epoch,
+                    active_worker_id=cached.active_worker_id,
+                    active_worker_goal=cached.active_worker_goal,
+                    aida_name=cached.aida_name,
+                    companion_available=True,
+                    now_mono=now_mono,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — back off and retain any stale apps cache
+            self._apps_backoff_until = time.monotonic() + self._apps_retry_backoff_s
+            logger.debug("DesktopContextCache background apps refresh failed", exc_info=True)
+
+    @staticmethod
+    def _parse_apps_result(apps_res: Any) -> _AppsSnapshot:
+        running_pairs: list[tuple[str, str]] = []
+        apps_by_id: dict[str, tuple[str, str | None]] = {}
+        frontmost_app_id: str | None = None
+        frontmost_name: str | None = None
+        frontmost_window_title: str | None = None
+        secure_input = False
+        if isinstance(apps_res, Mapping):
+            raw_apps = apps_res.get("apps")
+            if isinstance(raw_apps, Sequence) and not isinstance(raw_apps, (str, bytes)):
+                for entry in raw_apps:
+                    if not isinstance(entry, Mapping):
+                        continue
+                    aid = str(entry.get("app_id") or "").strip()
+                    name = str(entry.get("name") or "").strip()
+                    if not aid:
+                        continue
+                    raw_title = entry.get("window_title")
+                    win_title = (
+                        raw_title.strip()
+                        if isinstance(raw_title, str) and raw_title.strip()
+                        else None
+                    )
+                    if len(running_pairs) < 12:
+                        running_pairs.append((aid, name or aid))
+                    apps_by_id[aid] = (name or aid, win_title)
+                    if entry.get("frontmost"):
+                        frontmost_app_id = aid
+                        frontmost_name = name or aid
+                        frontmost_window_title = win_title
+                    if entry.get("secure_input"):
+                        secure_input = True
+        return _AppsSnapshot(
+            running_apps=tuple(running_pairs),
+            apps_by_id=apps_by_id,
+            frontmost_app_id=frontmost_app_id,
+            frontmost_name=frontmost_name,
+            frontmost_window_title=frontmost_window_title,
+            secure_input=secure_input,
+        )
+
+    async def prewarm(self, *, status_cap_s: float = DESKTOP_PREWARM_STATUS_CAP_S) -> None:
+        """Warm both ``status()`` (generous cap) and background ``apps(list)`` off-path."""
+        aida_name = self._read_aida_name()
+        cap = max(self._fetch_cap_s, float(status_cap_s))
+        try:
+            await self._fetch_status_live(
+                focus_epoch=None,
+                active_worker_id=None,
+                active_worker_goal=None,
+                aida_name=aida_name,
+                timeout_s=cap,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — prewarm is best-effort
+            pass
+        self._maybe_schedule_apps_refresh(time.monotonic())
 
     async def snapshot(
         self,
@@ -531,9 +786,9 @@ class DesktopContextCache:
         active_worker_goal: str | None = None,
         force_refresh: bool = False,
     ) -> FrontmostContextSnapshot:
-        """Return a fresh or cached desktop snapshot, never blocking > ``fetch_cap_s``."""
+        """Return a fast desktop snapshot using sync ``status()`` + async SWR ``apps(list)``."""
         now_mono = time.monotonic()
-        cached = self._cached
+        cached = self._status_snapshot
         epoch_advanced = (
             focus_epoch is not None
             and cached is not None
@@ -544,41 +799,53 @@ class DesktopContextCache:
             not force_refresh
             and not epoch_advanced
             and cached is not None
-            and (now_mono - self._cached_mono) < self._ttl_s
+            and (now_mono - self._status_mono) < self._ttl_s
         ):
+            self._maybe_schedule_apps_refresh(now_mono)
             if (
                 active_worker_id != cached.active_worker_id
                 or active_worker_goal != cached.active_worker_goal
+                or self._apps_mono > self._status_mono
             ):
-                return replace(
-                    cached,
+                return self._merge_with_apps(
+                    frontmost_id=cached.app_id,
+                    status_secure_input=self._status_secure_input,
+                    focus_epoch=cached.focus_epoch,
                     active_worker_id=active_worker_id,
                     active_worker_goal=active_worker_goal,
+                    aida_name=cached.aida_name,
+                    companion_available=cached.companion_available,
+                    now_mono=now_mono,
                 )
             return cached
 
         aida_name = self._read_aida_name()
         try:
-            refreshed = await asyncio.wait_for(
-                self._fetch_live(
-                    focus_epoch=focus_epoch,
-                    active_worker_id=active_worker_id,
-                    active_worker_goal=active_worker_goal,
-                    aida_name=aida_name,
-                ),
-                timeout=self._fetch_cap_s,
+            refreshed = await self._fetch_status_live(
+                focus_epoch=focus_epoch,
+                active_worker_id=active_worker_id,
+                active_worker_goal=active_worker_goal,
+                aida_name=aida_name,
+                timeout_s=self._fetch_cap_s,
             )
-            self._cached = refreshed
-            self._cached_mono = time.monotonic()
+            self._maybe_schedule_apps_refresh(time.monotonic())
             return refreshed
-        except Exception:  # noqa: BLE001 — fail gracefully with cached or offline snapshot
+        except Exception:  # noqa: BLE001 — fail closed with companion_available=False
+            # Invalidate the cached status timestamp and downgrade any cached snapshot
+            # so an immediate non-forced snapshot() inside TTL cannot return stale
+            # companion_available=True after a live probe failure.
+            self._status_mono = 0.0
+            self._maybe_schedule_apps_refresh(time.monotonic())
             if cached is not None:
-                return replace(
+                downgraded = replace(
                     cached,
                     active_worker_id=active_worker_id,
                     active_worker_goal=active_worker_goal,
                     aida_name=aida_name or cached.aida_name,
+                    companion_available=False,
                 )
+                self._status_snapshot = downgraded
+                return downgraded
             return FrontmostContextSnapshot(
                 captured_at_ms=int(time.time() * 1000),
                 focus_epoch=focus_epoch,
@@ -593,76 +860,40 @@ class DesktopContextCache:
                 companion_available=False,
             )
 
-    async def _fetch_live(
+    async def _fetch_status_live(
         self,
         *,
         focus_epoch: int | None,
         active_worker_id: str | None,
         active_worker_goal: str | None,
         aida_name: str | None,
+        timeout_s: float,
     ) -> FrontmostContextSnapshot:
         client = self._get_client()
-        status_res, apps_res = await asyncio.gather(
-            client.status(session_id=self._session_id, timeout_s=self._fetch_cap_s),
-            client.apps(
-                operation="list",
-                session_id=self._session_id,
-                auto_start=False,
-                timeout_s=self._fetch_cap_s,
-            ),
-            return_exceptions=True,
+        status_res = await asyncio.wait_for(
+            client.status(session_id=self._session_id, timeout_s=timeout_s),
+            timeout=timeout_s,
         )
-        if isinstance(status_res, BaseException):
-            raise status_res
-
         frontmost_id = getattr(status_res, "frontmost_app_id", None)
-        secure_input = bool(getattr(status_res, "secure_input", False))
-        # Also inspect extra fields on HostStatusResult if companion reports them.
-        extra_fields = getattr(status_res, "model_extra", None)
-        if isinstance(extra_fields, Mapping):
-            if "secure_input" in extra_fields:
-                secure_input = bool(extra_fields["secure_input"])
-            if focus_epoch is None and isinstance(extra_fields.get("focus_epoch"), int):
-                focus_epoch = int(extra_fields["focus_epoch"])
+        status_secure_input = bool(getattr(status_res, "secure_input", False))
+        status_epoch = getattr(status_res, "focus_epoch", None)
+        effective_epoch = focus_epoch if focus_epoch is not None else status_epoch
 
-        running_pairs: list[tuple[str, str]] = []
-        app_name: str | None = None
-        window_title: str | None = None
-        if isinstance(apps_res, Mapping):
-            raw_apps = apps_res.get("apps")
-            if isinstance(raw_apps, Sequence):
-                for entry in raw_apps:
-                    if not isinstance(entry, Mapping):
-                        continue
-                    aid = str(entry.get("app_id") or "").strip()
-                    name = str(entry.get("name") or "").strip()
-                    if not aid:
-                        continue
-                    if len(running_pairs) < 12:
-                        running_pairs.append((aid, name or aid))
-                    if entry.get("frontmost") or (frontmost_id and aid == frontmost_id):
-                        if not frontmost_id:
-                            frontmost_id = aid
-                        app_name = name or app_name
-                        raw_title = entry.get("window_title")
-                        if isinstance(raw_title, str) and raw_title.strip():
-                            window_title = raw_title.strip()
-                    if entry.get("secure_input"):
-                        secure_input = True
-
-        return FrontmostContextSnapshot(
-            captured_at_ms=int(time.time() * 1000),
-            focus_epoch=focus_epoch,
-            app_id=frontmost_id,
-            app_name=app_name,
-            window_title=window_title,
-            secure_input=secure_input,
-            running_apps=tuple(running_pairs),
+        now_mono = time.monotonic()
+        self._status_secure_input = status_secure_input
+        merged = self._merge_with_apps(
+            frontmost_id=frontmost_id,
+            status_secure_input=status_secure_input,
+            focus_epoch=effective_epoch,
             active_worker_id=active_worker_id,
             active_worker_goal=active_worker_goal,
             aida_name=aida_name,
             companion_available=True,
+            now_mono=now_mono,
         )
+        self._status_snapshot = merged
+        self._status_mono = now_mono
+        return merged
 
 
 class TurnActionLedger:
@@ -890,17 +1121,17 @@ async def invoke_reflex_model(
     zero interference with System 2's active ``AccountRequestBoundary``,
     sticky failover ``route_state``, or ``prompt_cache_key``.
     """
+    # Build the ModelSpec via build_model_spec() so supports_sampling_params,
+    # reasoning_efforts, and supports_prompt_cache reflect the catalog (avoids
+    # sending temperature=0.0 to models that reject sampling params, and keeps
+    # adaptive thinking off when tier.reasoning_effort is None).
     request = ChatRequest(
-        model=ModelSpec(
-            provider=tier.provider,
-            model_id=tier.model_id,
-            reasoning_effort=tier.reasoning_effort,
-        ),
+        model=tier.to_model_spec(),
         system_blocks=[REFLEX_SYSTEM_PROMPT],
         messages=[Message.user(build_reflex_user_prompt(utterance, snapshot))],
         tools=[],
-        max_tokens=256,
-        temperature=0.0,
+        max_tokens=384,
+        temperature=None,
         tool_choice="none",
         isolated=True,
         purpose="computer_reflex",
@@ -1031,8 +1262,13 @@ def mint_receipt_id() -> str:
 
 __all__ = [
     "DEDUP_ACTION_WINDOW_MS",
+    "DESKTOP_APPS_RETRY_BACKOFF_S",
+    "DESKTOP_APPS_TIMEOUT_S",
+    "DESKTOP_APPS_TTL_S",
     "DESKTOP_CONTEXT_FETCH_CAP_S",
     "DESKTOP_CONTEXT_TTL_S",
+    "DESKTOP_PREWARM_STATUS_CAP_S",
+    "DESKTOP_STATUS_CAP_S",
     "DesktopContextCache",
     "FrontmostContextSnapshot",
     "HEAD_START_CAP_S",
@@ -1058,6 +1294,7 @@ __all__ = [
     "evaluate_reflex_safety",
     "execute_safe_reflex_action",
     "has_unsafe_utterance_tokens",
+    "initial_ack_step",
     "invoke_reflex_model",
     "mint_receipt_id",
     "parse_reflex_decision",

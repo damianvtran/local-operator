@@ -656,7 +656,11 @@ def _has_local_auth_store_credential(
             return False
 
     from local_operator.classification.vendors import storage_provider_id
-    from local_operator.providers.auth_store import default_db_path, shared_auth_store
+    from local_operator.providers.auth_store import (
+        credential_has_secret,
+        default_db_path,
+        shared_auth_store,
+    )
 
     try:
         storage = storage_provider_id(provider_id)
@@ -692,19 +696,14 @@ def _has_local_auth_store_credential(
             if getattr(cred, "credential_type", None) != "oauth":
                 continue
             project = data.get("project_id")
-            token = data.get("access_token") or data.get("refresh_token")
-            if (
-                isinstance(project, str)
-                and project.strip()
-                and isinstance(token, str)
-                and token.strip()
-            ):
+            has_token = any(
+                isinstance(data.get(k), str) and str(data.get(k)).strip()
+                for k in ("access", "access_token", "refresh", "refresh_token")
+            )
+            if isinstance(project, str) and project.strip() and has_token:
                 return True
         else:
-            if any(
-                isinstance(data.get(k), str) and str(data.get(k)).strip()
-                for k in ("key", "api_key", "access_token", "refresh_token", "token")
-            ):
+            if credential_has_secret(data):
                 return True
     return False
 
@@ -767,9 +766,10 @@ class System1RouteBench:
       * HTTP 429 -> if Retry-After > 10s, min(max(60s, Retry-After), 300s);
         otherwise bench 60s only after >= 2 consecutive 429s
       * Exhausted 401/403 (after refresh + tier advance failed) -> 300s cooldown
-      * >= 3 consecutive 5xx or transport timeouts -> 60s cooldown
-    - NEVER bench on: HTTP 200 malformed JSON, low confidence, single 5xx/timeout
-      blip, or HTTP 400 request errors.
+      * HTTP 502/503 (upstream gateway/service down) -> immediate 60s cooldown
+      * >= 3 consecutive 500/504/other 5xx or transport timeouts -> 60s cooldown
+    - NEVER bench on: HTTP 200 malformed JSON, low confidence, single 500/504/
+      timeout blip, or HTTP 400 request errors.
     """
 
     DEFAULT_COOLDOWN_S: float = 60.0
@@ -860,6 +860,14 @@ class System1RouteBench:
             return None
         if status is None or status >= 500:
             self._consecutive_429.pop(leg_key, None)
+            if status in (502, 503):
+                # Upstream gateway/service unavailable (e.g. a dead native leg)
+                # demotes immediately so subsequent turns don't pay ~335 ms on
+                # every call before falling through to the healthy leg.
+                cooldown = self.DEFAULT_COOLDOWN_S
+                self._bench_until[leg_key] = now + cooldown
+                self._consecutive_5xx[leg_key] = 0
+                return cooldown
             count = self._consecutive_5xx.get(leg_key, 0) + 1
             self._consecutive_5xx[leg_key] = count
             if count >= 3:
