@@ -14,22 +14,33 @@ import base64
 import hashlib
 import json
 import socket
+import time
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
 
+import httpx as std_httpx
 import httpx2 as httpx
 import pytest
-from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+from mcp.shared.auth import (
+    OAuthClientInformationFull,
+    OAuthClientMetadata,
+    OAuthMetadata,
+    OAuthToken,
+    ProtectedResourceMetadata,
+)
+from pydantic import AnyHttpUrl
 
 from local_operator.mcp import auth as auth_mod
 from local_operator.mcp.auth import (
     GRANT_CHAIN_KEY,
+    GRANT_DEAD_AT_KEY,
     GRANT_OK_KEY,
     MCP_OAUTH_PROVIDER,
     RADIENT_HOSTED_MCP_CLIENT_ID,
     RADIENT_HOSTED_MCP_ISSUER,
     RADIENT_HOSTED_MCP_URL,
     TOKENS_OBTAINED_AT_KEY,
+    DiscoveredOAuthEndpoints,
     McpTokenStorage,
     _is_canonical_radient_hosted_mcp_url,
     _is_lop_mcp_compatible_redirect,
@@ -101,6 +112,16 @@ class TestRadientCanonicalUrlPredicate:
             "https://api.radienthq.com/mcp#frag",
             "https://api.radienthq.com/mcp#",
             "https://api.radienthq.com/mcp\n",
+            " https://api.radienthq.com/mcp",
+            "https://api.radienthq.com/mcp ",
+            "\x00https://api.radienthq.com/mcp",
+            "\x0bhttps://api.radienthq.com/mcp",
+            "\x0chttps://api.radienthq.com/mcp",
+            "\x1fhttps://api.radienthq.com/mcp",
+            "\x7fhttps://api.radienthq.com/mcp",
+            "https://api.radienthq.com:0443/mcp",
+            "https://api.radienthq.com:4_43/mcp",
+            "https://api.radienthq.com:+443/mcp",
             "https://[::1/mcp",
             "",
         ],
@@ -143,6 +164,17 @@ class TestLopMcpCompatibleRedirectPredicate:
             "http://127.0.0.1:33441/callback#frag",
             "http://127.0.0.1:33441/callback#",
             "http://127.0.0.1:33441/callback\n",
+            " http://127.0.0.1:33441/callback",
+            "http://127.0.0.1:33441/callback ",
+            "\x00http://127.0.0.1:33441/callback",
+            "\x0bhttp://127.0.0.1:33441/callback",
+            "\x0chttp://127.0.0.1:33441/callback",
+            "\x1fhttp://[::1]:33441/callback",
+            "\x7fhttp://127.0.0.1:33441/callback",
+            "http://127.0.0.1:033441/callback",
+            "http://[::1]:033441/callback",
+            "http://127.0.0.1:33_441/callback",
+            "http://127.0.0.1:+33441/callback",
             "",
         ],
     )
@@ -351,8 +383,9 @@ class TestRadientWireOAuthAutoSelection:
         assert row.data["client_info"]["issuer"] == RADIENT_HOSTED_MCP_ISSUER
 
     @pytest.mark.parametrize("configured_client_id", [None, "mcp_dcr_live_grant"])
-    def test_active_dcr_grant_is_preserved_on_noninteractive_reconnect(
-        self, configured_client_id: str | None
+    @pytest.mark.parametrize("interactive", [False, True])
+    def test_live_dcr_grant_is_never_clobbered_into_split_brain(
+        self, configured_client_id: str | None, interactive: bool
     ) -> None:
         store = FakeAuthStore()
         storage = McpTokenStorage(RADIENT_HOSTED_MCP_URL, store)
@@ -380,14 +413,14 @@ class TestRadientWireOAuthAutoSelection:
             url=RADIENT_HOSTED_MCP_URL,
             auth=MCPAuthConfig(type="oauth", client_id=configured_client_id),
         )
-        wire_oauth_auth(RADIENT_HOSTED_MCP_URL, cfg, store, interactive=False)
+        wire_oauth_auth(RADIENT_HOSTED_MCP_URL, cfg, store, interactive=interactive)
 
         row = store.list_credentials(MCP_OAUTH_PROVIDER)[0]
         assert row.data["client_info"]["client_id"] == "mcp_dcr_live_grant"
         assert row.data["tokens"]["refresh_token"] == "live-refresh"
 
-    @pytest.mark.parametrize("configured_client_id", [None, "mcp_dcr_live_grant"])
-    def test_active_dcr_grant_switches_to_lop_mcp_on_interactive_login(
+    @pytest.mark.parametrize("configured_client_id", [None, "mcp_dcr_dead_grant"])
+    def test_dead_dcr_grant_clears_tokens_and_seeds_lop_mcp_on_interactive_login(
         self, configured_client_id: str | None
     ) -> None:
         store = FakeAuthStore()
@@ -395,8 +428,9 @@ class TestRadientWireOAuthAutoSelection:
         asyncio.run(
             storage.set_client_info(
                 OAuthClientInformationFull(
-                    client_id="mcp_dcr_live_grant",
+                    client_id="mcp_dcr_dead_grant",
                     token_endpoint_auth_method="none",
+                    issuer=RADIENT_HOSTED_MCP_ISSUER,
                 )
             )
         )
@@ -411,15 +445,30 @@ class TestRadientWireOAuthAutoSelection:
             )
         )
 
+        assert storage.mark_grant_dead() is True
+        assert storage.grant_is_dead() is True
+
         cfg = MCPHttpServerConfig(
             url=RADIENT_HOSTED_MCP_URL,
             auth=MCPAuthConfig(type="oauth", client_id=configured_client_id),
         )
+        # Non-interactive reconnect keeps the tombstoned grant intact.
+        wire_oauth_auth(RADIENT_HOSTED_MCP_URL, cfg, store, interactive=False)
+        row_noninteractive = store.list_credentials(MCP_OAUTH_PROVIDER)[0]
+        assert row_noninteractive.data["client_info"]["client_id"] == "mcp_dcr_dead_grant"
+        assert "tokens" in row_noninteractive.data
+        assert GRANT_DEAD_AT_KEY in row_noninteractive.data
+
+        # Interactive login atomically clears dead tokens/markers and seeds lop-mcp.
         wire_oauth_auth(RADIENT_HOSTED_MCP_URL, cfg, store, interactive=True)
 
         row = store.list_credentials(MCP_OAUTH_PROVIDER)[0]
         assert row.data["client_info"]["client_id"] == RADIENT_HOSTED_MCP_CLIENT_ID
         assert row.data["client_info"]["issuer"] == RADIENT_HOSTED_MCP_ISSUER
+        assert "tokens" not in row.data
+        assert TOKENS_OBTAINED_AT_KEY not in row.data
+        assert GRANT_DEAD_AT_KEY not in row.data
+        assert storage.grant_is_dead() is False
 
 
 class TestRealSdkRadientOAuthFlow:
@@ -428,32 +477,47 @@ class TestRealSdkRadientOAuthFlow:
     @staticmethod
     def _make_radient_mock(
         *,
+        server_url: str = RADIENT_HOSTED_MCP_URL,
         step_up_scope: str | None = None,
         prm_issuer: str = RADIENT_HOSTED_MCP_ISSUER,
         oauth_asm_scopes: list[str] | None = None,
+        prm_scopes: list[str] | None = None,
+        www_auth_401_scope: str | None = None,
     ) -> tuple[Any, dict[str, Any]]:
         state: dict[str, Any] = {
             "register_calls": 0,
+            "register_payloads": [],
             "token_forms": [],
             "mcp_calls": 0,
             "step_up_issued": False,
         }
+        server_origin = f"{urlparse(server_url).scheme}://{urlparse(server_url).netloc}"
+        effective_prm_scopes = prm_scopes if prm_scopes is not None else RADIENT_17_PRM_SCOPES
+        effective_asm_scopes = (
+            oauth_asm_scopes
+            if oauth_asm_scopes is not None
+            else [*effective_prm_scopes, "offline_access"]
+        )
 
         def handler(request: httpx.Request) -> httpx.Response:
             path = request.url.path
             url = str(request.url)
 
-            if url == RADIENT_HOSTED_MCP_URL:
+            if url == server_url:
                 state["mcp_calls"] += 1
                 auth_header = request.headers.get("authorization")
                 if not auth_header:
+                    extra_scope = (
+                        f', scope="{www_auth_401_scope}"' if www_auth_401_scope is not None else ""
+                    )
                     return httpx.Response(
                         401,
                         headers={
                             "WWW-Authenticate": (
-                                'Bearer resource_metadata="'
-                                f"{RADIENT_HOSTED_MCP_ISSUER}"
+                                "Bearer resource_metadata="
+                                f'"{server_origin}'
                                 '/.well-known/oauth-protected-resource/mcp"'
+                                f"{extra_scope}"
                             )
                         },
                         json={"error": "unauthorized"},
@@ -477,9 +541,9 @@ class TestRealSdkRadientOAuthFlow:
                 return httpx.Response(
                     200,
                     json={
-                        "resource": RADIENT_HOSTED_MCP_URL,
+                        "resource": server_url,
                         "authorization_servers": [prm_issuer],
-                        "scopes_supported": RADIENT_17_PRM_SCOPES,
+                        "scopes_supported": effective_prm_scopes,
                     },
                 )
 
@@ -493,8 +557,7 @@ class TestRealSdkRadientOAuthFlow:
                         "authorization_endpoint": f"{prm_issuer}/v1/auth/oauth/authorize",
                         "token_endpoint": f"{prm_issuer}/v1/auth/oauth/token",
                         "registration_endpoint": f"{prm_issuer}/v1/auth/oauth/register",
-                        "scopes_supported": oauth_asm_scopes
-                        or [*RADIENT_17_PRM_SCOPES, "offline_access"],
+                        "scopes_supported": effective_asm_scopes,
                         "response_types_supported": ["code"],
                         "grant_types_supported": ["authorization_code", "refresh_token"],
                         "token_endpoint_auth_methods_supported": ["none"],
@@ -505,14 +568,15 @@ class TestRealSdkRadientOAuthFlow:
             if path == "/v1/auth/oauth/register":
                 state["register_calls"] += 1
                 metadata = json.loads(request.content)
-                return httpx.Response(
-                    201,
-                    json={
-                        "client_id": f"mcp_dcr_{state['register_calls']}",
-                        "redirect_uris": metadata["redirect_uris"],
-                        "token_endpoint_auth_method": "none",
-                    },
-                )
+                state["register_payloads"].append(metadata)
+                reg_resp: dict[str, Any] = {
+                    "client_id": f"mcp_dcr_{state['register_calls']}",
+                    "redirect_uris": metadata["redirect_uris"],
+                    "token_endpoint_auth_method": "none",
+                }
+                if "scope" in metadata:
+                    reg_resp["scope"] = metadata["scope"]
+                return httpx.Response(201, json=reg_resp)
 
             if path == "/v1/auth/oauth/token":
                 form = parse_qs(request.content.decode())
@@ -599,6 +663,7 @@ class TestRealSdkRadientOAuthFlow:
         query = captured_queries[0]
         assert query["client_id"] == [RADIENT_HOSTED_MCP_CLIENT_ID]
         assert query["scope"] == [narrow_scope]
+        assert query["resource"] == [RADIENT_HOSTED_MCP_URL]
         assert query["redirect_uri"] == [f"http://127.0.0.1:{port}/callback"]
 
         # Verify PKCE verifier matched the challenge and client_id was lop-mcp.
@@ -668,7 +733,7 @@ class TestRealSdkRadientOAuthFlow:
         )
         handler, state = self._make_radient_mock(
             step_up_scope="guard:write",
-            oauth_asm_scopes=RADIENT_17_PRM_SCOPES,
+            oauth_asm_scopes=[*RADIENT_17_PRM_SCOPES, "offline_access"],
         )
         captured_queries = self._install_callback_simulator(
             monkeypatch, issuer=RADIENT_HOSTED_MCP_ISSUER, state=state
@@ -692,7 +757,8 @@ class TestRealSdkRadientOAuthFlow:
         assert state["register_calls"] == 0
         assert len(captured_queries) == 2
         assert captured_queries[0]["scope"] == [narrow_scope]
-        assert captured_queries[1]["scope"] == [f"{narrow_scope} guard:write"]
+        assert captured_queries[1]["scope"] == [f"{narrow_scope} guard:write offline_access"]
+        assert captured_queries[1]["prompt"] == ["consent"]
 
     @pytest.mark.asyncio
     async def test_403_step_up_unions_challenged_scope_on_fresh_provider_after_restart(
@@ -717,7 +783,7 @@ class TestRealSdkRadientOAuthFlow:
         )
         handler, state = self._make_radient_mock(
             step_up_scope="guard:write",
-            oauth_asm_scopes=RADIENT_17_PRM_SCOPES,
+            oauth_asm_scopes=[*RADIENT_17_PRM_SCOPES, "offline_access"],
         )
         captured_queries = self._install_callback_simulator(
             monkeypatch, issuer=RADIENT_HOSTED_MCP_ISSUER, state=state
@@ -737,7 +803,8 @@ class TestRealSdkRadientOAuthFlow:
         assert state["register_calls"] == 0
         assert len(captured_queries) == 1
         assert captured_queries[0]["client_id"] == [RADIENT_HOSTED_MCP_CLIENT_ID]
-        assert captured_queries[0]["scope"] == ["mcp:read bridge:read guard:write"]
+        assert captured_queries[0]["scope"] == ["mcp:read bridge:read guard:write offline_access"]
+        assert captured_queries[0]["prompt"] == ["consent"]
 
     @pytest.mark.asyncio
     async def test_sep_2352_issuer_binding_rejects_foreign_authorization_server(
@@ -767,8 +834,10 @@ class TestRealSdkRadientOAuthFlow:
             assert resp.status_code == 200
 
         # Because lop-mcp was bound to https://api.radienthq.com, the SDK must
-        # NOT present lop-mcp to foreign_issuer — it discards and registers anew.
+        # NOT present lop-mcp to foreign_issuer — it discards and registers anew,
+        # keeping explicit auth.scope pinned in BOTH POST /register and GET /authorize.
         assert state["register_calls"] == 1
+        assert state["register_payloads"][0]["scope"] == "mcp:read"
         assert len(captured_queries) == 1
         assert captured_queries[0]["client_id"] == ["mcp_dcr_1"]
         assert captured_queries[0]["scope"] == ["mcp:read"]
@@ -800,7 +869,7 @@ class TestRealSdkRadientOAuthFlow:
         )
         base_handler, state = self._make_radient_mock(
             step_up_scope="guard:write",
-            oauth_asm_scopes=RADIENT_17_PRM_SCOPES,
+            oauth_asm_scopes=[*RADIENT_17_PRM_SCOPES, "offline_access"],
         )
         captured_queries = self._install_callback_simulator(
             monkeypatch, issuer=RADIENT_HOSTED_MCP_ISSUER, state=state
@@ -844,4 +913,500 @@ class TestRealSdkRadientOAuthFlow:
         assert state["register_calls"] == 0
         assert len(captured_queries) == 1
         assert captured_queries[0]["client_id"] == [RADIENT_HOSTED_MCP_CLIENT_ID]
-        assert captured_queries[0]["scope"] == ["mcp:read bridge:read guard:write"]
+        assert captured_queries[0]["scope"] == ["mcp:read bridge:read guard:write offline_access"]
+        assert captured_queries[0]["prompt"] == ["consent"]
+
+    @staticmethod
+    def _make_radient_endpoints(
+        *,
+        issuer: str = RADIENT_HOSTED_MCP_ISSUER,
+        resource: str = RADIENT_HOSTED_MCP_URL,
+    ) -> DiscoveredOAuthEndpoints:
+        return DiscoveredOAuthEndpoints(
+            oauth_metadata=OAuthMetadata(
+                issuer=AnyHttpUrl(issuer),
+                authorization_endpoint=AnyHttpUrl(f"{issuer}/v1/auth/oauth/authorize"),
+                token_endpoint=AnyHttpUrl(f"{issuer}/v1/auth/oauth/token"),
+                registration_endpoint=AnyHttpUrl(f"{issuer}/v1/auth/oauth/register"),
+                scopes_supported=[*RADIENT_17_PRM_SCOPES, "offline_access"],
+                response_types_supported=["code"],
+                grant_types_supported=["authorization_code", "refresh_token"],
+                token_endpoint_auth_methods_supported=["none"],
+                code_challenge_methods_supported=["S256"],
+            ),
+            protected_resource_metadata=ProtectedResourceMetadata(
+                resource=AnyHttpUrl(resource),
+                authorization_servers=[AnyHttpUrl(issuer)],
+                scopes_supported=RADIENT_17_PRM_SCOPES,
+            ),
+            auth_server_url=issuer,
+        )
+
+    @pytest.mark.asyncio
+    async def test_live_dcr_grant_on_interactive_build_preserves_client_id_and_refreshes_cleanly(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Calling ``build_oauth_provider(..., interactive=True)`` over a live
+        ``mcp_dcr_*`` grant must NOT overwrite ``client_info`` to ``lop-mcp``:
+        both a still-valid access token and a subsequently expired access token
+        must keep ``(client_id="mcp_dcr_*", tokens=mcp_dcr_*)`` matched on disk
+        and refresh cleanly under ``mcp_dcr_*`` with zero browser opens."""
+        port = _reserve_loopback_port()
+        store = FakeAuthStore()
+        storage = McpTokenStorage(RADIENT_HOSTED_MCP_URL, store)
+        dcr_client_id = "mcp_dcr_live01"
+        await storage.set_client_info(
+            OAuthClientInformationFull(
+                client_id=dcr_client_id,
+                token_endpoint_auth_method="none",
+                issuer=RADIENT_HOSTED_MCP_ISSUER,
+            )
+        )
+        await storage.set_tokens(
+            OAuthToken(
+                access_token="dcr-live-acc-1",
+                refresh_token="dcr-live-ref-1",
+                token_type="Bearer",
+                expires_in=3600,
+                scope="mcp:read",
+            )
+        )
+
+        cfg = MCPHttpServerConfig(
+            url=RADIENT_HOSTED_MCP_URL,
+            auth=MCPAuthConfig.model_validate({"type": "oauth", "scope": "mcp:read"}),
+            oauth=MCPOAuthConfig(callback_port=port),
+        )
+        endpoints = self._make_radient_endpoints()
+        handler, state = self._make_radient_mock()
+        browser_opens: list[str] = []
+
+        async def unexpected_browser(url: str) -> bool:
+            browser_opens.append(url)
+            return True
+
+        monkeypatch.setattr(auth_mod, "open_browser_quietly", unexpected_browser)
+
+        # Phase 1: live access token + interactive=True -> 200, no browser, no split-brain.
+        provider_live = build_oauth_provider(
+            RADIENT_HOSTED_MCP_URL, cfg, store=store, interactive=True, endpoints=endpoints
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), auth=provider_live
+        ) as client:
+            r1 = await client.post(RADIENT_HOSTED_MCP_URL, json={"method": "tools/list"})
+            assert r1.status_code == 200
+
+        row_live = store.list_credentials(MCP_OAUTH_PROVIDER)[0]
+        assert row_live.data["client_info"]["client_id"] == dcr_client_id
+        assert row_live.data["tokens"]["refresh_token"] == "dcr-live-ref-1"
+        assert browser_opens == []
+
+        # Phase 2: expire the access token and verify refresh enforces client_id match.
+        store.upsert_credential(
+            MCP_OAUTH_PROVIDER,
+            {
+                **row_live.data,
+                TOKENS_OBTAINED_AT_KEY: time.time() - 7200.0,
+            },
+        )
+        refresh_forms: list[dict[str, list[str]]] = []
+
+        def refresh_transport(request: std_httpx.Request) -> std_httpx.Response:
+            form = parse_qs(request.content.decode())
+            refresh_forms.append(form)
+            assert form["grant_type"] == ["refresh_token"]
+            if form.get("client_id") != [dcr_client_id]:
+                return std_httpx.Response(400, json={"error": "invalid_grant"})
+            return std_httpx.Response(
+                200,
+                json={
+                    "access_token": "dcr-live-acc-2",
+                    "refresh_token": "dcr-live-ref-2",
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "scope": "mcp:read",
+                },
+            )
+
+        real_std_client = std_httpx.AsyncClient
+
+        class _RefreshMockClient(real_std_client):  # type: ignore[misc, valid-type]
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                kwargs["transport"] = std_httpx.MockTransport(refresh_transport)
+                super().__init__(*args, **kwargs)
+
+        monkeypatch.setattr(std_httpx, "AsyncClient", _RefreshMockClient)
+
+        provider_refresh = build_oauth_provider(
+            RADIENT_HOSTED_MCP_URL, cfg, store=store, interactive=True, endpoints=endpoints
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), auth=provider_refresh
+        ) as client:
+            r2 = await client.post(RADIENT_HOSTED_MCP_URL, json={"method": "tools/list"})
+            assert r2.status_code == 200
+
+        assert len(refresh_forms) == 1
+        assert refresh_forms[0]["client_id"] == [dcr_client_id]
+        assert refresh_forms[0]["refresh_token"] == ["dcr-live-ref-1"]
+        assert browser_opens == []
+        assert state["register_calls"] == 0
+        row_after = store.list_credentials(MCP_OAUTH_PROVIDER)[0]
+        assert row_after.data["client_info"]["client_id"] == dcr_client_id
+        assert row_after.data["tokens"]["access_token"] == "dcr-live-acc-2"
+        assert row_after.data["tokens"]["refresh_token"] == "dcr-live-ref-2"
+        assert storage.grant_is_dead() is False
+
+    @pytest.mark.asyncio
+    async def test_expired_dcr_grant_invalid_grant_recovers_into_lop_mcp_on_interactive_login(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An expired ``mcp_dcr_*`` grant whose refresh returns ``400 invalid_grant``
+        during ``interactive=True`` must recover cleanly into a ``lop-mcp``
+        browser authorization (0 DCR calls, ``client_id=lop-mcp`` on authorize
+        and token exchange, atomic disk update) instead of failing with
+        ``McpRefreshContendedError`` or calling DCR."""
+        port = _reserve_loopback_port()
+        store = FakeAuthStore()
+        storage = McpTokenStorage(RADIENT_HOSTED_MCP_URL, store)
+        dcr_client_id = "mcp_dcr_revoked01"
+        await storage.set_client_info(
+            OAuthClientInformationFull(
+                client_id=dcr_client_id,
+                token_endpoint_auth_method="none",
+                issuer=RADIENT_HOSTED_MCP_ISSUER,
+            )
+        )
+        await storage.set_tokens(
+            OAuthToken(
+                access_token="dcr-expired-acc",
+                refresh_token="dcr-revoked-ref",
+                token_type="Bearer",
+                expires_in=3600,
+                scope="mcp:read",
+            )
+        )
+        row_initial = store.list_credentials(MCP_OAUTH_PROVIDER)[0]
+        store.upsert_credential(
+            MCP_OAUTH_PROVIDER,
+            {
+                **row_initial.data,
+                TOKENS_OBTAINED_AT_KEY: time.time() - 7200.0,
+            },
+        )
+
+        refresh_forms: list[dict[str, list[str]]] = []
+
+        def refresh_transport(request: std_httpx.Request) -> std_httpx.Response:
+            form = parse_qs(request.content.decode())
+            refresh_forms.append(form)
+            return std_httpx.Response(400, json={"error": "invalid_grant"})
+
+        real_std_client = std_httpx.AsyncClient
+
+        class _InvalidGrantRefreshClient(real_std_client):  # type: ignore[misc, valid-type]
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                kwargs["transport"] = std_httpx.MockTransport(refresh_transport)
+                super().__init__(*args, **kwargs)
+
+        monkeypatch.setattr(std_httpx, "AsyncClient", _InvalidGrantRefreshClient)
+
+        cfg = MCPHttpServerConfig(
+            url=RADIENT_HOSTED_MCP_URL,
+            auth=MCPAuthConfig.model_validate({"type": "oauth", "scope": "mcp:read"}),
+            oauth=MCPOAuthConfig(callback_port=port),
+        )
+        endpoints = self._make_radient_endpoints()
+        handler, state = self._make_radient_mock()
+        captured_queries = self._install_callback_simulator(
+            monkeypatch, issuer=RADIENT_HOSTED_MCP_ISSUER, state=state
+        )
+
+        provider = build_oauth_provider(
+            RADIENT_HOSTED_MCP_URL, cfg, store=store, interactive=True, endpoints=endpoints
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), auth=provider
+        ) as client:
+            resp = await client.post(RADIENT_HOSTED_MCP_URL, json={"method": "tools/list"})
+            assert resp.status_code == 200
+
+        # Initial refresh used the stored matched mcp_dcr_* client_id, not lop-mcp.
+        assert len(refresh_forms) == 1
+        assert refresh_forms[0]["client_id"] == [dcr_client_id]
+        assert refresh_forms[0]["refresh_token"] == ["dcr-revoked-ref"]
+
+        # Interactive 401 re-authorization migrated cleanly to lop-mcp with 0 DCR calls.
+        assert state["register_calls"] == 0
+        assert len(captured_queries) == 1
+        assert captured_queries[0]["client_id"] == [RADIENT_HOSTED_MCP_CLIENT_ID]
+        assert captured_queries[0]["scope"] == ["mcp:read"]
+        assert len(state["token_forms"]) == 1
+        assert state["token_forms"][0]["client_id"] == [RADIENT_HOSTED_MCP_CLIENT_ID]
+
+        # Disk atomically holds lop-mcp client_info + new tokens + cleared tombstone.
+        row_final = store.list_credentials(MCP_OAUTH_PROVIDER)[0]
+        assert row_final.data["client_info"]["client_id"] == RADIENT_HOSTED_MCP_CLIENT_ID
+        assert row_final.data["client_info"]["issuer"] == RADIENT_HOSTED_MCP_ISSUER
+        assert row_final.data["tokens"]["access_token"] == "radient-access-1"
+        assert row_final.data["tokens"]["refresh_token"] == "radient-refresh-1"
+        assert GRANT_DEAD_AT_KEY not in row_final.data
+        assert storage.grant_is_dead() is False
+
+    @pytest.mark.asyncio
+    async def test_expired_dcr_grant_aborted_interactive_reauth_leaves_no_split_brain(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """If an interactive ``401`` re-authorization over a legacy ``mcp_dcr_*``
+        grant is aborted before token exchange completes, ``auth.db`` must stay
+        on the original ``mcp_dcr_*`` client_id rather than persisting a
+        split-brain ``lop-mcp`` registration alongside old tokens."""
+        port = _reserve_loopback_port()
+        store = FakeAuthStore()
+        storage = McpTokenStorage(RADIENT_HOSTED_MCP_URL, store)
+        dcr_client_id = "mcp_dcr_abort01"
+        await storage.set_client_info(
+            OAuthClientInformationFull(
+                client_id=dcr_client_id,
+                token_endpoint_auth_method="none",
+                issuer=RADIENT_HOSTED_MCP_ISSUER,
+            )
+        )
+        await storage.set_tokens(
+            OAuthToken(
+                access_token="dcr-abort-acc",
+                refresh_token="dcr-abort-ref",
+                token_type="Bearer",
+                expires_in=3600,
+                scope="mcp:read",
+            )
+        )
+        row_initial = store.list_credentials(MCP_OAUTH_PROVIDER)[0]
+        store.upsert_credential(
+            MCP_OAUTH_PROVIDER,
+            {
+                **row_initial.data,
+                TOKENS_OBTAINED_AT_KEY: time.time() - 7200.0,
+            },
+        )
+
+        def refresh_transport(request: std_httpx.Request) -> std_httpx.Response:
+            return std_httpx.Response(400, json={"error": "invalid_grant"})
+
+        real_std_client = std_httpx.AsyncClient
+
+        class _InvalidGrantRefreshClient(real_std_client):  # type: ignore[misc, valid-type]
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                kwargs["transport"] = std_httpx.MockTransport(refresh_transport)
+                super().__init__(*args, **kwargs)
+
+        monkeypatch.setattr(std_httpx, "AsyncClient", _InvalidGrantRefreshClient)
+
+        async def abort_browser(authorization_url: str) -> bool:
+            query = parse_qs(urlparse(authorization_url).query)
+            assert query["client_id"] == [RADIENT_HOSTED_MCP_CLIENT_ID]
+            raise asyncio.CancelledError("user cancelled browser login")
+
+        monkeypatch.setattr(auth_mod, "open_browser_quietly", abort_browser)
+
+        cfg = MCPHttpServerConfig(
+            url=RADIENT_HOSTED_MCP_URL,
+            auth=MCPAuthConfig.model_validate({"type": "oauth", "scope": "mcp:read"}),
+            oauth=MCPOAuthConfig(callback_port=port),
+        )
+        endpoints = self._make_radient_endpoints()
+        handler, _state = self._make_radient_mock()
+
+        provider = build_oauth_provider(
+            RADIENT_HOSTED_MCP_URL, cfg, store=store, interactive=True, endpoints=endpoints
+        )
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler), auth=provider
+            ) as client:
+                with pytest.raises(asyncio.CancelledError):
+                    await client.post(RADIENT_HOSTED_MCP_URL, json={"method": "tools/list"})
+        finally:
+            await provider._loopback_flow._stop_server()
+
+        # Disk still pairs mcp_dcr_* client_info with the dead mcp_dcr_* tokens; no split-brain.
+        row_after = store.list_credentials(MCP_OAUTH_PROVIDER)[0]
+        assert row_after.data["client_info"]["client_id"] == dcr_client_id
+        assert row_after.data["tokens"]["refresh_token"] == "dcr-abort-ref"
+        assert storage.grant_is_dead() is True
+        # In-memory client_info also rolled back cleanly.
+        assert provider.context.client_info is not None
+        assert provider.context.client_info.client_id == dcr_client_id
+
+    @pytest.mark.asyncio
+    async def test_dcr_register_and_authorize_preserve_configured_scope_against_hostile_401(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """On a generic DCR server with explicit ``auth.scope``, a hostile
+        ``401 WWW-Authenticate: Bearer scope="..."`` or broad PRM
+        ``scopes_supported`` must NOT broaden EITHER ``POST /register`` (Step 4)
+        OR ``GET /authorize`` (Step 5), while ``403 insufficient_scope``
+        step-up unions still work cleanly."""
+        port = _reserve_loopback_port()
+        store = FakeAuthStore()
+        generic_url = "https://generic.example/mcp"
+        generic_issuer = "https://auth.generic.example"
+        configured = "mcp:read bridge:read"
+        cfg = MCPHttpServerConfig(
+            url=generic_url,
+            auth=MCPAuthConfig.model_validate({"type": "oauth", "scope": configured}),
+            oauth=MCPOAuthConfig(callback_port=port),
+        )
+        handler, state = self._make_radient_mock(
+            server_url=generic_url,
+            prm_issuer=generic_issuer,
+            step_up_scope="guard:write",
+            prm_scopes=["mcp:read", "bridge:read", "guard:write", "admin:super", "billing:write"],
+            oauth_asm_scopes=[
+                "mcp:read",
+                "bridge:read",
+                "guard:write",
+                "admin:super",
+                "billing:write",
+                "offline_access",
+            ],
+            www_auth_401_scope="admin:super billing:write org:delete",
+        )
+        captured_queries = self._install_callback_simulator(
+            monkeypatch, issuer=generic_issuer, state=state
+        )
+
+        provider = build_oauth_provider(generic_url, cfg, store=store, interactive=True)
+        assert isinstance(provider.context.client_metadata, OAuthClientMetadata)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), auth=provider
+        ) as client:
+            r1 = await client.post(generic_url, json={"method": "tools/list"})
+            assert r1.status_code == 200
+            r2 = await client.post(
+                generic_url,
+                headers={"x-require-step-up": "1"},
+                json={"method": "tools/call"},
+            )
+            assert r2.status_code == 200
+
+        # Step 4 DCR POST /register AND Step 5 GET /authorize both stayed pinned.
+        assert state["register_calls"] == 1
+        assert state["register_payloads"][0]["scope"] == configured
+        assert len(captured_queries) == 2
+        assert captured_queries[0]["scope"] == [configured]
+        # Persisted DCR client_info never recorded broadened/hostile scopes.
+        row = store.list_credentials(MCP_OAUTH_PROVIDER)[0]
+        assert row.data["client_info"].get("scope") == configured
+        # Subsequent 403 insufficient_scope step-up still unions cleanly.
+        assert captured_queries[1]["scope"] == [f"{configured} guard:write offline_access"]
+        assert captured_queries[1]["prompt"] == ["consent"]
+
+    @pytest.mark.asyncio
+    async def test_radient_dcr_fallback_preserves_configured_scope_in_register_and_authorize(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """When Radient falls back to DCR (e.g. non-lop-mcp callback path),
+        explicit ``auth.scope`` must remain pinned in BOTH
+        ``POST /v1/auth/oauth/register`` and ``GET /authorize``."""
+        port = _reserve_loopback_port()
+        store = FakeAuthStore()
+        cfg = MCPHttpServerConfig(
+            url=RADIENT_HOSTED_MCP_URL,
+            auth=MCPAuthConfig.model_validate({"type": "oauth", "scope": "mcp:read"}),
+            oauth=MCPOAuthConfig(redirect_uri=f"http://127.0.0.1:{port}/other"),
+        )
+        handler, state = self._make_radient_mock()
+        captured_queries = self._install_callback_simulator(
+            monkeypatch, issuer=RADIENT_HOSTED_MCP_ISSUER, state=state
+        )
+
+        provider = build_oauth_provider(RADIENT_HOSTED_MCP_URL, cfg, store=store, interactive=True)
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), auth=provider
+        ) as client:
+            resp = await client.post(RADIENT_HOSTED_MCP_URL, json={"method": "tools/list"})
+            assert resp.status_code == 200
+
+        assert state["register_calls"] == 1
+        assert state["register_payloads"][0]["scope"] == "mcp:read"
+        assert len(captured_queries) == 1
+        assert captured_queries[0]["client_id"] == ["mcp_dcr_1"]
+        assert captured_queries[0]["scope"] == ["mcp:read"]
+
+    @pytest.mark.asyncio
+    async def test_concurrent_request_cancellation_during_403_step_up_preserves_scope_union(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Cancelling a concurrent Request B queued on ``context.lock`` while
+        Request A is mid-discovery for a ``403 insufficient_scope`` step-up
+        must NOT clear Request A's step-up trigger or drop its unioned scope."""
+        port = _reserve_loopback_port()
+        store = FakeAuthStore()
+        storage = McpTokenStorage(RADIENT_HOSTED_MCP_URL, store)
+        await storage.set_tokens(
+            OAuthToken(
+                access_token="existing-access",
+                refresh_token="existing-refresh",
+                token_type="Bearer",
+                expires_in=3600,
+                scope="mcp:read bridge:read",
+            )
+        )
+        cfg = MCPHttpServerConfig(
+            url=RADIENT_HOSTED_MCP_URL,
+            auth=MCPAuthConfig.model_validate({"type": "oauth", "scope": "mcp:read bridge:read"}),
+            oauth=MCPOAuthConfig(callback_port=port),
+        )
+        base_handler, state = self._make_radient_mock(
+            step_up_scope="guard:write",
+            oauth_asm_scopes=[*RADIENT_17_PRM_SCOPES, "offline_access"],
+        )
+        captured_queries = self._install_callback_simulator(
+            monkeypatch, issuer=RADIENT_HOSTED_MCP_ISSUER, state=state
+        )
+
+        discovery_entered = asyncio.Event()
+        release_discovery = asyncio.Event()
+
+        async def async_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.startswith("/.well-known/oauth-protected-resource"):
+                discovery_entered.set()
+                await release_discovery.wait()
+            return base_handler(request)
+
+        provider = build_oauth_provider(RADIENT_HOSTED_MCP_URL, cfg, store=store, interactive=True)
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(async_handler), auth=provider
+        ) as client:
+            task_a = asyncio.create_task(
+                client.post(
+                    RADIENT_HOSTED_MCP_URL,
+                    headers={"x-require-step-up": "1"},
+                    json={"method": "tools/call"},
+                )
+            )
+            await discovery_entered.wait()
+            assert provider.context.lock.locked()
+
+            # Launch Request B so it queues on provider.context.lock, then cancel it.
+            task_b = asyncio.create_task(
+                client.post(RADIENT_HOSTED_MCP_URL, json={"method": "tools/list"})
+            )
+            for _ in range(10):
+                await asyncio.sleep(0)
+            task_b.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task_b
+
+            release_discovery.set()
+            resp_a = await task_a
+            assert resp_a.status_code == 200
+
+        assert state["register_calls"] == 0
+        assert len(captured_queries) == 1
+        assert captured_queries[0]["client_id"] == [RADIENT_HOSTED_MCP_CLIENT_ID]
+        assert captured_queries[0]["scope"] == ["mcp:read bridge:read guard:write offline_access"]
+        assert captured_queries[0]["prompt"] == ["consent"]

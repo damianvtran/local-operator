@@ -46,6 +46,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import functools
 import ipaddress
 import json
 import logging
@@ -63,7 +64,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, runtime_checkable
 from urllib.parse import parse_qs, urlparse, urlsplit
 
-from pydantic import AnyUrl
+from pydantic import AnyUrl, PrivateAttr
 
 from local_operator.ansi import strip_control_sequences
 from local_operator.callback_page import callback_response
@@ -109,6 +110,28 @@ AUTHORIZATION_OBSERVER: contextvars.ContextVar[Any] = contextvars.ContextVar(
 # receipt is URL-bound and never contains token material or account assertions.
 _NATIVE_GRANT_RESPONSE: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
     "mcp_native_grant_response", default=None
+)
+# Per-task active OAuth trigger bound to the specific ``client_metadata``
+# instance being driven by ``_RefreshCoordinatingOAuthProvider.async_auth_flow``.
+# Isolating trigger state per asyncio task (instead of an instance attribute on
+# the provider) stops a concurrent request cancelled while waiting on
+# ``context.lock`` from wiping another task's ``403 insufficient_scope``
+# step-up union, and lets ``_ScopePinnedClientMetadata`` keep explicit
+# ``auth.scope`` pinned across SDK 2.3.0 Step 3, Step 4 DCR, and Step 5.
+_ACTIVE_AUTH_TRIGGER: contextvars.ContextVar[tuple[Any, Literal["401", "step_up"]] | None] = (
+    contextvars.ContextVar("mcp_active_auth_trigger", default=None)
+)
+# Per-task tracking for an in-memory ``lop-mcp`` promotion during an interactive
+# ``401`` re-authorization over a legacy non-``lop-mcp`` row. Value is
+# ``(server_url, promoted_client_info, persisted_flag_box)``; disk is NEVER
+# mutated unless ``_handle_token_response`` succeeds with that exact client, at
+# which point ``_PENDING_PROMOTED_CLIENT_INFO`` lets ``set_tokens`` write both
+# the new tokens and ``client_info`` atomically in one store upsert.
+_ACTIVE_PROMOTED_CLIENT_INFO: contextvars.ContextVar[tuple[str, Any, list[bool]] | None] = (
+    contextvars.ContextVar("mcp_active_promoted_client_info", default=None)
+)
+_PENDING_PROMOTED_CLIENT_INFO: contextvars.ContextVar[tuple[str, dict[str, Any]] | None] = (
+    contextvars.ContextVar("mcp_pending_promoted_client_info", default=None)
 )
 GRANT_PROVENANCE_KEY = "grant_provenance"
 
@@ -1634,6 +1657,9 @@ class McpTokenStorage:
                 "native_event_at": creds[TOKENS_OBTAINED_AT_KEY],
             }
             creds.pop("mesh_origin", None)
+        promoted = _PENDING_PROMOTED_CLIENT_INFO.get()
+        if promoted is not None and promoted[0] == self.server_url:
+            creds["client_info"] = dict(promoted[1])
         self._write(creds)
 
     def store_refresh_result(self, tokens: OAuthToken, *, presented_refresh_token: str) -> bool:
@@ -2225,9 +2251,10 @@ class McpTokenStorage:
     def has_grant_for_other_client(self, target_client_id: str) -> bool:
         """Whether this row holds stored tokens paired with a different ``client_id``.
 
-        Used by :func:`wire_oauth_auth` during non-interactive reconnects so
-        auto-selecting a pre-registered client (such as Radient's ``lop-mcp``)
-        never clobbers an active DCR grant that is still refreshing cleanly.
+        Used by :func:`wire_oauth_auth` so auto-selecting a pre-registered
+        client (such as Radient's ``lop-mcp``) never clobbers a live grant's
+        ``client_info`` on disk and leaves a split-brain
+        ``(client_id, refresh_token)`` pair.
         """
         creds = self._read()
         if not payload_carries_grant(creds):
@@ -2241,6 +2268,50 @@ class McpTokenStorage:
             and bool(existing_client_id)
             and existing_client_id != target_client_id
         )
+
+    def replace_dead_grant_with_client_info(
+        self,
+        client_id: str,
+        client_secret: str | None = None,
+        *,
+        issuer: str | None = None,
+    ) -> bool:
+        """Atomically clear a known-dead grant and seed ``client_info``.
+
+        Used when an interactive login migrates a tombstoned grant (such as a
+        revoked ``mcp_dcr_*`` grant) to a pre-registered public client like
+        ``lop-mcp``: writing ``client_info`` alone while leaving the old
+        client's dead ``tokens`` behind would create a mismatched
+        ``(client_id, refresh_token)`` pair on disk. Re-verifies
+        :data:`GRANT_DEAD_AT_KEY` on the same read so a concurrent live
+        replacement is never discarded.
+        """
+        from mcp.shared.auth import OAuthClientInformationFull
+
+        creds = self._read()
+        if not isinstance(creds, dict):
+            return False
+        dead = creds.get(GRANT_DEAD_AT_KEY)
+        if not (isinstance(dead, (int, float)) and not isinstance(dead, bool) and dead > 0):
+            return False
+        info = OAuthClientInformationFull(
+            client_id=client_id,
+            client_secret=client_secret,
+            token_endpoint_auth_method="client_secret_post" if client_secret else "none",
+            issuer=issuer,
+        )
+        for key in (
+            "tokens",
+            TOKENS_OBTAINED_AT_KEY,
+            GRANT_DEAD_AT_KEY,
+            GRANT_UNCONFIRMED_SEND_KEY,
+            GRANT_CHAIN_KEY,
+            GRANT_OK_KEY,
+            GRANT_PROVENANCE_KEY,
+        ):
+            creds.pop(key, None)
+        creds["client_info"] = info.model_dump(mode="json")
+        return self._write(creds)
 
     def seed_client_info(
         self,
@@ -5642,13 +5713,16 @@ def _is_canonical_radient_hosted_mcp_url(server_url: str) -> bool:
 
     Auto-selecting ``lop-mcp`` must only fire on the exact canonical HTTPS
     endpoint (``https://api.radienthq.com/mcp`` or explicit ``:443``), never on
-    non-HTTPS URLs, lookalike hosts, userinfo tricks, non-443 ports, subpaths
-    (``/mcp/``, ``/mcp/guard``), or URLs carrying queries, fragments, or control
-    characters that ``urlsplit`` silently strips.
+    non-HTTPS URLs, lookalike hosts, userinfo tricks, non-443 or zero-padded
+    ports, subpaths (``/mcp/``, ``/mcp/guard``), or URLs carrying queries,
+    fragments, whitespace, non-ASCII, or control characters that ``urlsplit``
+    silently strips.
     """
     if not isinstance(server_url, str) or not server_url:
         return False
-    if any(ch in server_url for ch in ("?", "#", "\t", "\r", "\n")):
+    if any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in server_url):
+        return False
+    if "?" in server_url or "#" in server_url:
         return False
     try:
         parsed = urlsplit(server_url)
@@ -5661,7 +5735,11 @@ def _is_canonical_radient_hosted_mcp_url(server_url: str) -> bool:
         return False
     if parsed.hostname is None or parsed.hostname.lower() != "api.radienthq.com":
         return False
-    if port not in (None, 443) or parsed.netloc.endswith(":"):
+    if port not in (None, 443):
+        return False
+    # Exact canonical netloc rejects empty ports (``:``), leading-zero ports
+    # (``:0443``), underscore-separated ints (``:4_43``), and userinfo forms.
+    if parsed.netloc.lower() not in ("api.radienthq.com", "api.radienthq.com:443"):
         return False
     if parsed.path != "/mcp":
         return False
@@ -5672,13 +5750,16 @@ def _is_lop_mcp_compatible_redirect(redirect_uri: str) -> bool:
     """Whether ``redirect_uri`` matches the loopback callback shape ``lop-mcp`` allows.
 
     Radient's pre-registered ``lop-mcp`` public client accepts HTTP loopback
-    callbacks on ``127.0.0.1`` or ``[::1]`` with an explicit port and exact
-    path ``/callback``. Any custom host (including ``localhost``), custom path,
-    missing/zero port, userinfo, query, or fragment falls back to standard DCR.
+    callbacks on ``127.0.0.1`` or ``[::1]`` with an explicit canonical port and
+    exact path ``/callback``. Any custom host (including ``localhost``), custom
+    path, missing/zero/zero-padded port, userinfo, query, fragment, whitespace,
+    non-ASCII, or control character falls back to standard DCR.
     """
     if not isinstance(redirect_uri, str) or not redirect_uri:
         return False
-    if any(ch in redirect_uri for ch in ("?", "#", "\t", "\r", "\n")):
+    if any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in redirect_uri):
+        return False
+    if "?" in redirect_uri or "#" in redirect_uri:
         return False
     try:
         parsed = urlsplit(redirect_uri)
@@ -5691,11 +5772,98 @@ def _is_lop_mcp_compatible_redirect(redirect_uri: str) -> bool:
         return False
     if parsed.hostname not in ("127.0.0.1", "::1"):
         return False
-    if port is None or port <= 0:
+    if port is None or not (1 <= port <= 65535):
+        return False
+    # Exact canonical netloc rejects leading-zero ports (``:033441``),
+    # non-canonical IPv6 literals, empty ports, and userinfo forms.
+    if parsed.netloc not in (f"127.0.0.1:{port}", f"[::1]:{port}"):
         return False
     if parsed.path != "/callback":
         return False
     return parsed.query == "" and parsed.fragment == ""
+
+
+def _should_auto_pin_lop_mcp(
+    server_url: str,
+    cfg: MCPServerConfig,
+    redirect_uri: str,
+) -> bool:
+    """Whether ``cfg`` at ``server_url`` is eligible to auto-select ``lop-mcp``."""
+    auth = cfg.auth
+    oauth = cfg.oauth
+    client_secret = (auth.client_secret if auth is not None else None) or (
+        oauth.client_secret if oauth is not None else None
+    )
+    if client_secret:
+        return False
+    if not (
+        _is_canonical_radient_hosted_mcp_url(server_url)
+        and _is_lop_mcp_compatible_redirect(redirect_uri)
+    ):
+        return False
+    configured_client_id = (auth.client_id if auth is not None else None) or (
+        oauth.client_id if oauth is not None else None
+    )
+    return not configured_client_id or configured_client_id.startswith("mcp_dcr_")
+
+
+@functools.lru_cache(maxsize=1)
+def _scope_pinned_client_metadata_cls() -> type[Any]:
+    """Cached ``OAuthClientMetadata`` subclass pinning explicit ``auth.scope`` on 401.
+
+    In ``mcp`` SDK 2.3.0, ``OAuthClientProvider._auth_flow`` Step 3
+    unconditionally runs ``self.context.client_metadata.scope = challenged_scope``
+    on ``401`` BEFORE Step 4 serializes ``client_metadata`` into RFC 7591
+    ``POST /register`` (DCR) and Step 5 builds ``GET /authorize``. Intercepting
+    the ``scope`` attribute write here preserves the operator's explicit
+    ``auth.scope`` across Step 3, Step 4 DCR, Step 5 authorization, and any
+    failure unwind, while still allowing SEP-2350 ``403 insufficient_scope``
+    step-up scope unions whenever :data:`_ACTIVE_AUTH_TRIGGER` marks
+    ``"step_up"`` for this metadata object.
+    """
+    from mcp.shared.auth import OAuthClientMetadata
+
+    class _ScopePinnedClientMetadata(OAuthClientMetadata):
+        _pinned_scope: str | None = PrivateAttr(default=None)
+
+        def __setattr__(self, name: str, value: Any) -> None:
+            if name == "scope":
+                private = object.__getattribute__(self, "__pydantic_private__")
+                pinned = private.get("_pinned_scope") if private else None
+                if pinned is not None:
+                    active = _ACTIVE_AUTH_TRIGGER.get()
+                    is_step_up = active is not None and active[0] is self and active[1] == "step_up"
+                    if not is_step_up:
+                        super().__setattr__(name, pinned)
+                        return
+            super().__setattr__(name, value)
+
+    return _ScopePinnedClientMetadata
+
+
+def _build_client_metadata(
+    *,
+    redirect_uri: str,
+    scope: str | None,
+    client_secret: str | None,
+) -> Any:
+    """Build ``OAuthClientMetadata`` (scope-pinned when explicit ``scope`` is set)."""
+    from mcp.shared.auth import OAuthClientMetadata
+
+    common_kwargs: dict[str, Any] = {
+        "client_name": "local-operator",
+        "redirect_uris": [AnyUrl(redirect_uri)],
+        "scope": scope,
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "client_secret_post" if client_secret else "none",
+    }
+    if scope is None:
+        return OAuthClientMetadata(**common_kwargs)
+    pinned_cls = _scope_pinned_client_metadata_cls()
+    metadata = pinned_cls(**common_kwargs)
+    metadata._pinned_scope = scope
+    return metadata
 
 
 def _configured_oauth_scope(cfg: MCPServerConfig) -> str | None:
@@ -5771,8 +5939,6 @@ def wire_oauth_auth(
     The returned dict is constructed eagerly but imports ``mcp`` lazily inside
     so config-only code paths never touch the SDK.
     """
-    from mcp.shared.auth import OAuthClientMetadata
-
     auth = cfg.auth
     oauth = cfg.oauth
 
@@ -5787,13 +5953,10 @@ def wire_oauth_auth(
         oauth.client_secret if oauth is not None else None
     )
 
-    client_metadata = OAuthClientMetadata(
-        client_name="local-operator",
-        redirect_uris=[AnyUrl(redirect_uri)],
+    client_metadata = _build_client_metadata(
+        redirect_uri=redirect_uri,
         scope=scope,
-        grant_types=["authorization_code", "refresh_token"],
-        response_types=["code"],
-        token_endpoint_auth_method="client_secret_post" if client_secret else "none",
+        client_secret=client_secret,
     )
 
     storage = McpTokenStorage(server_url, store)
@@ -5817,11 +5980,22 @@ def wire_oauth_auth(
                 issuer=RADIENT_HOSTED_MCP_ISSUER,
             )
         elif not configured_client_id or configured_client_id.startswith("mcp_dcr_"):
-            # Do not clobber a live non-lop-mcp grant (e.g. a pre-existing
-            # mcp_dcr_* grant still refreshing cleanly) during non-interactive
-            # reconnect; switch over once tokens are absent or an explicit
-            # interactive login runs.
-            if interactive or not storage.has_grant_for_other_client(RADIENT_HOSTED_MCP_CLIENT_ID):
+            # Never overwrite client_info to lop-mcp while a live grant for
+            # another client (e.g. an active mcp_dcr_* grant) exists on disk,
+            # on BOTH interactive=False and interactive=True — doing so creates
+            # a split-brain (client_id=lop-mcp, tokens=mcp_dcr_*) row whose
+            # refresh is rejected with invalid_grant. On interactive=True with
+            # an already-dead grant, atomically clear the dead tokens/markers
+            # alongside seeding lop-mcp; live grants that later fail refresh
+            # migrate in-memory during interactive 401 re-authorization.
+            if storage.has_grant_for_other_client(RADIENT_HOSTED_MCP_CLIENT_ID):
+                if interactive and storage.grant_is_dead():
+                    storage.replace_dead_grant_with_client_info(
+                        RADIENT_HOSTED_MCP_CLIENT_ID,
+                        None,
+                        issuer=RADIENT_HOSTED_MCP_ISSUER,
+                    )
+            else:
                 storage.seed_client_info(
                     RADIENT_HOSTED_MCP_CLIENT_ID,
                     None,
@@ -5850,7 +6024,8 @@ def _make_refresh_coordinating_provider(
     storage: "McpTokenStorage",
     endpoints: DiscoveredOAuthEndpoints | None,
     leaving: Callable[[], bool] | None = None,
-    configured_scope: str | None = None,
+    auto_pin_lop_mcp: bool = False,
+    interactive: bool = True,
 ) -> Any:
     """An ``OAuthClientProvider`` whose in-flow refresh is race-free across processes.
 
@@ -5921,8 +6096,8 @@ def _make_refresh_coordinating_provider(
         _refresh_coord_server_url = server_url
         _refresh_coord_storage = storage
         _refresh_coord_endpoints = endpoints
-        _configured_scope = configured_scope
-        _active_auth_trigger: Literal["401", "step_up"] | None = None
+        _auto_pin_lop_mcp = auto_pin_lop_mcp
+        _interactive = interactive
 
         #: The teardown gate, consulted before ANY exchange this provider could
         #: start (see :meth:`_is_leaving`), so a session on its way out cannot
@@ -5939,38 +6114,19 @@ def _make_refresh_coordinating_provider(
         #: in ``local_operator/logger.py``, which pins both for the same reason.
         _refresh_coord_leaving: "Callable[[], bool] | None"
 
-        def _note_auth_trigger(self, response: Any) -> None:
-            """Track whether the response entering SDK auth handling is a 401 or a 403 step-up.
-
-            In ``mcp`` SDK 2.3.0, ``OAuthClientProvider._auth_flow`` Step 3
-            unconditionally assigns ``client_metadata.scope = challenged_scope``
-            on a ``401`` (clobbering an explicitly configured narrower
-            ``auth.scope`` with all PRM ``scopes_supported``), whereas on a
-            ``403 insufficient_scope`` it unions scopes per SEP-2350. Recording
-            the exact trigger handed to ``inner.asend`` lets
-            :meth:`_perform_authorization_code_grant` restore the configured
-            scope on ``401`` while leaving ``403`` step-up unions untouched.
-            """
+        @staticmethod
+        def _classify_auth_trigger(response: Any) -> Literal["401", "step_up"] | None:
+            """Classify a response entering SDK auth handling as ``401`` or ``step_up``."""
             if response is None:
-                self._active_auth_trigger = None
-            elif response.status_code == 401:
-                self._active_auth_trigger = "401"
-            elif (
+                return None
+            if response.status_code == 401:
+                return "401"
+            if (
                 response.status_code == 403
                 and extract_field_from_www_auth(response, "error") == "insufficient_scope"
             ):
-                self._active_auth_trigger = "step_up"
-            else:
-                self._active_auth_trigger = None
-
-        async def _perform_authorization_code_grant(self) -> tuple[str, str]:
-            # Restore explicitly configured ``auth.scope`` before the SDK builds
-            # the authorization URL on initial 401 discovery (working around the
-            # mcp 2.3.0 Step 3 overwrite), while preserving SEP-2350 scope
-            # unions on 403 ``insufficient_scope`` step-up re-authorization.
-            if self._configured_scope is not None and self._active_auth_trigger != "step_up":
-                self.context.client_metadata.scope = self._configured_scope
-            return await super()._perform_authorization_code_grant()
+                return "step_up"
+            return None
 
         async def _handle_token_response(self, response: Any) -> None:
             # This SDK method is the authorization-code token response, NOT its
@@ -6000,9 +6156,27 @@ def _make_refresh_coordinating_provider(
                 if grant_type == ["authorization_code"]
                 else None
             )
+            active_promoted = _ACTIVE_PROMOTED_CLIENT_INFO.get()
+            persist_promoted = (
+                grant_type == ["authorization_code"]
+                and active_promoted is not None
+                and active_promoted[0] == server_url
+                and self.context.client_info is active_promoted[1]
+            )
+            promoted_write_token = (
+                _PENDING_PROMOTED_CLIENT_INFO.set(
+                    (server_url, active_promoted[1].model_dump(mode="json"))
+                )
+                if persist_promoted and active_promoted is not None
+                else None
+            )
             try:
                 await super()._handle_token_response(response)
+                if persist_promoted and active_promoted is not None:
+                    active_promoted[2][0] = True
             finally:
+                if promoted_write_token is not None:
+                    _PENDING_PROMOTED_CLIENT_INFO.reset(promoted_write_token)
                 _NATIVE_GRANT_RESPONSE.reset(receipt)
 
         def _is_leaving(self) -> bool:
@@ -6440,6 +6614,61 @@ def _make_refresh_coordinating_provider(
             # budget — a second 401 must pass through untouched.
             original_request: Any = request
             adoption_attempted = False
+            trigger_token: (
+                contextvars.Token[tuple[Any, Literal["401", "step_up"]] | None] | None
+            ) = None
+            promoted_client_info: Any = None
+            saved_client_info: Any = None
+            promoted_persisted: list[bool] = [False]
+            promoted_ctx_token: contextvars.Token[tuple[str, Any, list[bool]] | None] | None = None
+
+            def _prepare_sdk_auth_response(resp: Any) -> None:
+                nonlocal trigger_token, promoted_client_info, saved_client_info
+                nonlocal promoted_ctx_token
+                if trigger_token is not None:
+                    _ACTIVE_AUTH_TRIGGER.reset(trigger_token)
+                    trigger_token = None
+                trigger = self._classify_auth_trigger(resp)
+                if trigger is not None:
+                    trigger_token = _ACTIVE_AUTH_TRIGGER.set(
+                        (self.context.client_metadata, trigger)
+                    )
+                # When an interactive 401 falls through to full browser
+                # re-authorization on a canonical Radient Hosted MCP URL that
+                # held a legacy non-lop-mcp grant (e.g. an expired mcp_dcr_*
+                # grant whose refresh just failed with 400 invalid_grant),
+                # promote client_info to lop-mcp IN MEMORY ONLY so SDK Steps
+                # 1-5 run with lop-mcp (0 DCR calls, SEP-2352 issuer check
+                # intact). Disk stays untouched until _handle_token_response
+                # atomically persists both the new tokens and client_info, so
+                # a cancelled or failed login never leaves split-brain state.
+                if (
+                    trigger == "401"
+                    and self._auto_pin_lop_mcp
+                    and self._interactive
+                    and promoted_client_info is None
+                    and (
+                        self.context.client_info is None
+                        or self.context.client_info.client_id != RADIENT_HOSTED_MCP_CLIENT_ID
+                    )
+                ):
+                    from mcp.shared.auth import OAuthClientInformationFull
+
+                    saved_client_info = self.context.client_info
+                    promoted_client_info = OAuthClientInformationFull(
+                        client_id=RADIENT_HOSTED_MCP_CLIENT_ID,
+                        token_endpoint_auth_method="none",
+                        issuer=RADIENT_HOSTED_MCP_ISSUER,
+                    )
+                    self.context.client_info = promoted_client_info
+                    promoted_ctx_token = _ACTIVE_PROMOTED_CLIENT_INFO.set(
+                        (
+                            self._refresh_coord_server_url,
+                            promoted_client_info,
+                            promoted_persisted,
+                        )
+                    )
+
             try:
                 try:
                     outgoing = await inner.__anext__()
@@ -6533,7 +6762,7 @@ def _make_refresh_coordinating_provider(
                             # because only there has the connect already stood up.
                             # Guarded by
                             # ``test_a_recovery_inside_a_failing_connect_never_buys_a_retry``.
-                            self._note_auth_trigger(retry_response)
+                            _prepare_sdk_auth_response(retry_response)
                             try:
                                 outgoing = await inner.asend(retry_response)
                             except StopAsyncIteration:
@@ -6549,19 +6778,22 @@ def _make_refresh_coordinating_provider(
                     # type-narrowing artifact, not a reachable state.
                     assert response is not None  # noqa: S101 — httpx never sends None
                     if outgoing is original_request:
-                        self._note_auth_trigger(response)
+                        _prepare_sdk_auth_response(response)
                     try:
                         outgoing = await inner.asend(response)
                     except StopAsyncIteration:
                         return
             finally:
-                # If a 401 discovery failed after Step 3 overwrote
-                # client_metadata.scope (before _perform_authorization_code_grant
-                # ran), restore the configured scope so it does not leak into a
-                # subsequent step-up union. Leave 403 step-up scopes intact.
-                if self._configured_scope is not None and self._active_auth_trigger == "401":
-                    self.context.client_metadata.scope = self._configured_scope
-                self._active_auth_trigger = None
+                if promoted_ctx_token is not None:
+                    _ACTIVE_PROMOTED_CLIENT_INFO.reset(promoted_ctx_token)
+                if (
+                    promoted_client_info is not None
+                    and not promoted_persisted[0]
+                    and self.context.client_info is promoted_client_info
+                ):
+                    self.context.client_info = saved_client_info
+                if trigger_token is not None:
+                    _ACTIVE_AUTH_TRIGGER.reset(trigger_token)
                 # Unconditional: a normal return, a raise, or a GeneratorExit all
                 # pass through here, so the SDK generator (and its held lock) is
                 # never left suspended. Idempotent if already exhausted/closed.
@@ -6803,9 +7035,8 @@ def build_oauth_provider(
     # the ABANDONED_GRANTS ledger keyed by this object is what identifies it.
     # Its redirect URI must match the one wire_oauth_auth computes, which a
     # config override can change — one helper keeps the two from drifting.
-    flow = LoopbackAuthFlow(
-        _resolve_redirect_uri(cfg), server_url=server_url, interactive=interactive
-    )
+    redirect_uri = _resolve_redirect_uri(cfg)
+    flow = LoopbackAuthFlow(redirect_uri, server_url=server_url, interactive=interactive)
     kwargs = wire_oauth_auth(server_url, cfg, store=store, interactive=interactive, flow=flow)
     storage = kwargs["storage"]
     # A refresh-coordinating provider (not the bare SDK one): its in-flow
@@ -6818,7 +7049,8 @@ def build_oauth_provider(
         storage=storage,
         endpoints=endpoints,
         leaving=leaving,
-        configured_scope=_configured_oauth_scope(cfg),
+        auto_pin_lop_mcp=_should_auto_pin_lop_mcp(server_url, cfg, redirect_uri),
+        interactive=interactive,
     )
     provider._loopback_flow = flow  # type: ignore[attr-defined]
     if endpoints is not None:
