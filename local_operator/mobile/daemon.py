@@ -14166,6 +14166,7 @@ def build_app(daemon: MobileDaemon):
         from local_operator.clients._http import APIError
         from local_operator.clients.stt import SttBackendUnavailable
         from local_operator.mobile.stt import (
+            FallbackSttAPIError,
             describe_stt_failure,
             path_provider_label,
             stt_availability,
@@ -14209,11 +14210,12 @@ def build_app(daemon: MobileDaemon):
         # provider label and the dispatch both use is the SAME read (the module
         # caches anyway; passing it makes the route's view internally coherent).
         answer = await stt_availability()
-        provider = path_provider_label(
+        dispatch_path: str | None = (
             "provider_stt_radient"
             if effective_voice_lock.mode == "voiceprint"
-            else answer.get("path")
+            else (str(answer.get("path")) if answer.get("path") else None)
         )
+        provider = path_provider_label(dispatch_path)
         transcribe_kwargs: dict[str, Any] = {
             "language": _optional_field("language"),
             "prompt": _optional_field("prompt"),
@@ -14253,21 +14255,32 @@ def build_app(daemon: MobileDaemon):
                 upstream=type(exc).__name__,
             )
         except APIError as exc:
-            status, body = (
-                describe_stt_failure(exc, provider=provider, voiceprint=True)
-                if effective_voice_lock.mode == "voiceprint"
-                else describe_stt_failure(exc, provider=provider)
+            if isinstance(exc, FallbackSttAPIError):
+                dispatch_path = exc.fallback_path
+                provider = path_provider_label(dispatch_path)
+                use_voiceprint = False
+                source_exc = exc.original
+            else:
+                use_voiceprint = effective_voice_lock.mode == "voiceprint"
+                source_exc = exc
+            status, body = describe_stt_failure(
+                source_exc,
+                provider=provider,
+                voiceprint=use_voiceprint,
+                path=dispatch_path,
             )
             # A transport failure (no status) never reached the upstream: its own
             # sentence is the diagnostic and carries no body. A statused refusal
             # is named by the NUMBER only — its body can carry an account name.
-            transport = exc.status_code is None
+            transport = source_exc.status_code is None
             return refusal(
                 status,
                 str(body.get("code") or "stt_upstream"),
                 body,
-                upstream=str(exc.status_code) if not transport else type(exc).__name__,
-                detail=str(exc) if transport else "",
+                upstream=(
+                    str(source_exc.status_code) if not transport else type(source_exc).__name__
+                ),
+                detail=str(source_exc) if transport else "",
             )
         except ValueError as exc:
             # A pre-admission refusal from the client's own validators (prompt

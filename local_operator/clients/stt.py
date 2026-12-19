@@ -386,10 +386,14 @@ def _transcribe_radient_sync(
     raw_text = normalized.raw_text
     raw_unavailable = normalized.raw_unavailable
     removed = normalized.removed
-    if speaker_isolation is not None and speaker_isolation.applied:
+    if speaker_isolation is not None and (
+        speaker_isolation.applied
+        or speaker_isolation.background_words_filtered > 0
+        or speaker_isolation.unassigned_words_dropped > 0
+    ):
         raw_text = None
         raw_unavailable = raw_unavailable or RAW_UNAVAILABLE_VOICE_LOCK_FILTERED
-        if speaker_isolation.outcome in TERMINAL_EMPTY_OUTCOMES:
+        if speaker_isolation.applied and speaker_isolation.outcome in TERMINAL_EMPTY_OUTCOMES:
             text = ""
             removed = ()
 
@@ -512,19 +516,27 @@ def _adopt_outcome(raw: Any, path: str) -> SttOutcome:
     if not provider:
         row = STT_BACKENDS.get(path)
         provider = (row.provider if row is not None else "") or ""
+    speaker_isolation = SpeakerIsolationResult.from_mapping(getattr(raw, "speaker_isolation", None))
+    raw_text = getattr(raw, "raw_text", None)
+    raw_unavailable = str(getattr(raw, "raw_unavailable", "") or "")
+    if speaker_isolation is not None and (
+        speaker_isolation.applied
+        or speaker_isolation.background_words_filtered > 0
+        or speaker_isolation.unassigned_words_dropped > 0
+    ):
+        raw_text = None
+        raw_unavailable = raw_unavailable or RAW_UNAVAILABLE_VOICE_LOCK_FILTERED
     return SttOutcome(
         text=text,
         provider=provider,
         model=getattr(raw, "model", None),
         path=str(getattr(raw, "path", "") or path),
-        raw_text=getattr(raw, "raw_text", None),
-        raw_unavailable=str(getattr(raw, "raw_unavailable", "") or ""),
+        raw_text=raw_text,
+        raw_unavailable=raw_unavailable,
         language=getattr(raw, "language", None),
         cleanup=str(getattr(raw, "cleanup", "none") or "none"),
         removed=tuple(getattr(raw, "removed", ()) or ()),
-        speaker_isolation=SpeakerIsolationResult.from_mapping(
-            getattr(raw, "speaker_isolation", None)
-        ),
+        speaker_isolation=speaker_isolation,
     )
 
 

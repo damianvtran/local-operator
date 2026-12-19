@@ -6864,7 +6864,7 @@ SETTINGS: tuple[Setting, ...] = (
         section="voice_lock",
         label=_t(_wvl.fail_mode_label()),
         kind=Kind.ENUM,
-        default="closed",
+        default="degraded_passthrough",
         help=_t(_wvl.fail_mode_help()),
         choices=(
             Choice(

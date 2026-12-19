@@ -232,6 +232,10 @@ from local_operator.server.utils.voice_spend import emit_voice_spend
 from local_operator.stt import AudioPath, SpeakerIsolationResult
 from local_operator.stt import audio as stt_audio
 from local_operator.stt.errors import finite_non_negative
+from local_operator.stt.voice_lock import (
+    CODE_ISOLATION_UNAVAILABLE,
+    DEGRADED_PASSTHROUGH_OUTCOME,
+)
 from local_operator.tts import VoicePath
 from local_operator.voice import provider as speech_provider
 from local_operator.voice import segments as voice_segments
@@ -924,6 +928,22 @@ async def voice_utterance(
             raise _refuse(409, "approval_pending", _wv.approval_pending())
     else:
         spoken, path = text or "", text_origin
+    if speaker_isolation is not None and (
+        speaker_isolation.degraded or speaker_isolation.outcome == DEGRADED_PASSTHROUGH_OUTCOME
+    ):
+        # S-3 defense-in-depth: autonomous voice utterances admit directly to
+        # the agent without an attended composer review step and must NEVER
+        # admit degraded/unverified speech.
+        raise _refuse(
+            503,
+            CODE_ISOLATION_UNAVAILABLE,
+            _wv.stt_unavailable(
+                reason=(
+                    "Voice Lock rejected degraded unverified speech on an "
+                    "autonomous voice utterance."
+                )
+            ),
+        )
     spoken = spoken.strip()
     if not spoken:
         # When Voice Lock silently filtered bystander speech or saw too little

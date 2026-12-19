@@ -649,15 +649,60 @@ function recordingFilename(blob: Blob): string {
     so a report ("transcription failed") can be found in `mobile.log` and the
     request log's `reason` stops being blank. The daemon drops anything that is
     not its own session-id shape, so a value from an unexpected route is safe. */
-export function transcribeAudio(
-	blob: Blob,
-	options: { signal?: AbortSignal; sessionId?: string } = {},
-): Promise<{
+export type SpeakerIsolationOutcome = {
+	applied?: boolean;
+	mode?: string;
+	degraded?: boolean;
+	outcome?: string;
+	degraded_reason?: string;
+};
+
+export type TranscribeAudioResult = {
 	text: string;
 	provider: string;
 	model: string | null;
 	path: string;
-}> {
+	speaker_isolation?: SpeakerIsolationOutcome;
+};
+
+const DEGRADED_REASON_RE = /^[a-z0-9_]{1,64}$/i;
+
+function parseSpeakerIsolation(raw: unknown): SpeakerIsolationOutcome | undefined {
+	if (raw === undefined || raw === null) return undefined;
+	if (typeof raw !== "object" || Array.isArray(raw)) {
+		// Fail safe for auto-submit: malformed non-null isolation metadata is
+		// treated as degraded so the composer forces user review before sending.
+		return { degraded: true, outcome: "degraded_passthrough" };
+	}
+	const obj = raw as Record<string, unknown>;
+	const applied = typeof obj.applied === "boolean" ? obj.applied : undefined;
+	const mode = typeof obj.mode === "string" && obj.mode.trim() ? obj.mode.trim() : undefined;
+	const outcome =
+		typeof obj.outcome === "string" && obj.outcome.trim() ? obj.outcome.trim() : undefined;
+	const degraded =
+		typeof obj.degraded === "boolean"
+			? obj.degraded
+			: obj.degraded !== undefined
+				? true
+				: undefined;
+	const rawReason = obj.degraded_reason;
+	const degraded_reason =
+		degraded === true && typeof rawReason === "string" && DEGRADED_REASON_RE.test(rawReason)
+			? rawReason.toLowerCase()
+			: undefined;
+	const parsed: SpeakerIsolationOutcome = {};
+	if (applied !== undefined) parsed.applied = applied;
+	if (mode !== undefined) parsed.mode = mode;
+	if (degraded !== undefined) parsed.degraded = degraded;
+	if (outcome !== undefined) parsed.outcome = outcome;
+	if (degraded_reason !== undefined) parsed.degraded_reason = degraded_reason;
+	return parsed;
+}
+
+export function transcribeAudio(
+	blob: Blob,
+	options: { signal?: AbortSignal; sessionId?: string } = {},
+): Promise<TranscribeAudioResult> {
 	const form = new FormData();
 	form.append("audio", blob, recordingFilename(blob));
 	form.append("client", "web");
@@ -685,12 +730,22 @@ export function transcribeAudio(
 			}
 			throw new HttpError(res.status, detail, code);
 		}
-		return (await res.json()) as {
-			text: string;
-			provider: string;
-			model: string | null;
-			path: string;
+		const body = (await res.json()) as {
+			text?: unknown;
+			provider?: unknown;
+			model?: unknown;
+			path?: unknown;
+			speaker_isolation?: unknown;
 		};
+		const speaker_isolation = parseSpeakerIsolation(body.speaker_isolation);
+		const parsed: TranscribeAudioResult = {
+			text: typeof body.text === "string" ? body.text : "",
+			provider: typeof body.provider === "string" ? body.provider : "",
+			model: typeof body.model === "string" ? body.model : null,
+			path: typeof body.path === "string" ? body.path : "",
+		};
+		if (speaker_isolation !== undefined) parsed.speaker_isolation = speaker_isolation;
+		return parsed;
 	});
 }
 

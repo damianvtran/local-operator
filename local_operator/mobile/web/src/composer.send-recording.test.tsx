@@ -142,8 +142,17 @@ async function startRecording(): Promise<FakeRecorder> {
 	return recorder;
 }
 
-type Transcript = { text: string; provider: string; model: string | null; path: string };
-const transcript = (text: string): Transcript => ({ text, provider: "radient", model: null, path: "provider_stt_radient" });
+type Transcript = api.TranscribeAudioResult;
+const transcript = (
+	text: string,
+	speaker_isolation?: api.SpeakerIsolationOutcome,
+): Transcript => ({
+	text,
+	provider: "radient",
+	model: null,
+	path: "provider_stt_radient",
+	...(speaker_isolation ? { speaker_isolation } : {}),
+});
 
 /** A transcription that stays in flight until the test settles it. */
 function holdTranscription() {
@@ -390,6 +399,62 @@ describe("Send recording: when nothing is sent, the words stay in the box", () =
 		expect(mockedSendCommand).not.toHaveBeenCalled();
 		expect(roles()).toEqual(["send"]);
 		expect(screen.getByText("Transcript added")).toBeTruthy();
+	});
+
+	it("S-1: degraded passthrough transcript NEVER auto-submits; stays in draft with a visible warning", async () => {
+		renderComposer();
+		mockedTranscribe.mockResolvedValueOnce(
+			transcript("delete production database", {
+				applied: false,
+				mode: "voiceprint",
+				outcome: "degraded_passthrough",
+				degraded: true,
+				degraded_reason: "verifier_unavailable",
+			}),
+		);
+		await startRecording();
+		fireEvent.click(sendRecordingDisc());
+		await waitFor(() => expect(field().value).toBe("delete production database"));
+		await waitFor(() => expect(roles()).toEqual(["send"]));
+		expect(mockedSendCommand).not.toHaveBeenCalled();
+		const alert = screen.getByRole("alert");
+		expect(alert.textContent).toContain("Voice Lock couldn't verify your voice");
+	});
+
+	it("S-1: outcome='degraded_passthrough' blocks auto-submit even if degraded boolean is omitted", async () => {
+		renderComposer();
+		mockedTranscribe.mockResolvedValueOnce(
+			transcript("run terraform destroy", {
+				applied: false,
+				mode: "voiceprint",
+				outcome: "degraded_passthrough",
+			}),
+		);
+		await startRecording();
+		fireEvent.click(sendRecordingDisc());
+		await waitFor(() => expect(field().value).toBe("run terraform destroy"));
+		await waitFor(() => expect(roles()).toEqual(["send"]));
+		expect(mockedSendCommand).not.toHaveBeenCalled();
+		expect(screen.getByRole("alert").textContent).toContain("Voice Lock couldn't verify your voice");
+	});
+
+	it("S-1 positive control: verified voiceprint transcript still auto-submits on Send recording", async () => {
+		renderComposer();
+		mockedTranscribe.mockResolvedValueOnce(
+			transcript("ship the release", {
+				applied: true,
+				mode: "voiceprint",
+				outcome: "matched",
+				degraded: false,
+			}),
+		);
+		await startRecording();
+		fireEvent.click(sendRecordingDisc());
+		await waitFor(() => expect(mockedSendCommand).toHaveBeenCalledOnce());
+		expect(mockedSendCommand.mock.calls[0]?.[1]).toMatchObject({
+			op: "prompt",
+			text: "ship the release",
+		});
 	});
 
 	it("a transcript that is a slash command is left in the box, never run", async () => {

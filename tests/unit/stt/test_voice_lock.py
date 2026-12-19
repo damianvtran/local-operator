@@ -43,24 +43,35 @@ from local_operator.server import dependencies as deps
 from local_operator.server.app import _legacy_desktop_gated, app
 from local_operator.stt import AudioPath, VoiceLockConfig, cascade, clients
 from local_operator.stt.voice_lock import (
+    CODE_AUDIO_DURATION_EXCEEDED,
+    CODE_CONSENT_REQUIRED,
+    CODE_CONSENT_VERSION_STALE,
     CODE_ENROLLMENT_AUDIO_INVALID,
     CODE_ENROLLMENT_MULTI_SPEAKER_DETECTED,
     CODE_ISOLATION_UNACKNOWLEDGED,
     CODE_ISOLATION_UNAVAILABLE,
     CODE_PERSONAL_AUTH_REQUIRED,
+    CODE_SPEAKER_ISOLATION_UNSUPPORTED_MODEL,
     CODE_SPEAKER_ISOLATION_UNSUPPORTED_PROVIDER,
     CODE_VOICE_PROFILE_NOT_FOUND,
     CODE_VOICE_PROFILE_RECALIBRATION_REQUIRED,
+    DEFAULT_VOICE_LOCK_FAIL_MODE,
+    DEGRADED_PASSTHROUGH_OUTCOME,
+    DEGRADED_REASONS,
     ENROLLMENT_QUALITY_REASON_CODES,
     RAW_UNAVAILABLE_NO_VERBATIM_AND_VOICE_LOCK_FILTERED,
     RAW_UNAVAILABLE_VOICE_LOCK_FILTERED,
     InvalidVoiceLockConfig,
+    SpeakerIsolationResult,
     VoiceLockRejection,
     configured_voice_lock,
+    degraded_reason_for_voiceprint_api_error,
+    degraded_reason_for_voiceprint_error,
     extract_radient_enrollment_error,
     extract_radient_error_code,
     reconstruct_first_speaker,
     resolve_voice_lock_config,
+    resolve_voice_lock_fail_mode,
     validate_voiceprint_response,
 )
 
@@ -272,8 +283,13 @@ def _verified_isolation(**overrides: Any) -> dict[str, Any]:
 def test_voice_lock_settings_round_trip_and_defaults(tmp_path: Path) -> None:
     manager = ConfigManager(tmp_path)
     cfg = configured_voice_lock(manager)
+    assert DEFAULT_VOICE_LOCK_FAIL_MODE == "degraded_passthrough"
+    assert settings_io.BY_KEY["stt.voice_lock.fail_mode"].default == "degraded_passthrough"
     assert cfg == VoiceLockConfig(
-        mode="off", profile_id="default", sensitivity="standard", fail_mode="closed"
+        mode="off",
+        profile_id="default",
+        sensitivity="standard",
+        fail_mode="degraded_passthrough",
     )
 
     settings_io.write_setting(manager, settings_io.BY_KEY["stt.voice_lock.mode"], "voiceprint")
@@ -281,10 +297,19 @@ def test_voice_lock_settings_round_trip_and_defaults(tmp_path: Path) -> None:
         manager, settings_io.BY_KEY["stt.voice_lock.profile_id"], "vp_abcdef1234567890abcdef12"
     )
     settings_io.write_setting(manager, settings_io.BY_KEY["stt.voice_lock.sensitivity"], "strict")
+    settings_io.write_setting(manager, settings_io.BY_KEY["stt.voice_lock.fail_mode"], "closed")
+
+    strict_cfg = configured_voice_lock(tmp_path)
+    assert strict_cfg == VoiceLockConfig(
+        mode="voiceprint",
+        profile_id="vp_abcdef1234567890abcdef12",
+        sensitivity="strict",
+        fail_mode="closed",
+    )
+
     settings_io.write_setting(
         manager, settings_io.BY_KEY["stt.voice_lock.fail_mode"], "degraded_passthrough"
     )
-
     updated = configured_voice_lock(tmp_path)
     assert updated == VoiceLockConfig(
         mode="voiceprint",
@@ -793,6 +818,31 @@ async def test_server_stt_voiceprint_preserves_5334_attribution_and_fails_closed
                     },
                 },
             )
+        if mode_state["mode"] == "503":
+            # Only reject the voiceprint verification call with 503; a subsequent
+            # standard fallback request (mode="off", no speaker_isolation field)
+            # succeeds as plain Radient STT.
+            if b'name="speaker_isolation"' in req["body"]:
+                return (
+                    503,
+                    {
+                        "error": "Voice Lock service temporarily unavailable",
+                        "error_code": CODE_ISOLATION_UNAVAILABLE,
+                    },
+                )
+            return (
+                200,
+                {
+                    "msg": "Transcription completed successfully",
+                    "result": {
+                        "text": "Fallback composer transcript.",
+                        "provider": "elevenlabs",
+                        "status": "completed",
+                        "duration": 3.0,
+                        "model": "scribe_v3",
+                    },
+                },
+            )
         return (
             503,
             {
@@ -841,15 +891,64 @@ async def test_server_stt_voiceprint_preserves_5334_attribution_and_fails_closed
     assert empty_result["spend"]["amount_micro"] == 306
     assert empty_result["speaker_isolation"]["outcome"] == "no_target_speech"
 
-    # 3. Upstream 503 fails closed with 503 isolation_unavailable (no 409/BYOK).
+    # 3. Upstream 503 under strict opt-in (fail_mode="closed") fails closed with
+    #    503 isolation_unavailable (no 409/BYOK), and unattended (composer=false)
+    #    also stays strictly fail-closed even under the default fail_mode.
     mode_state["mode"] = "503"
-    resp_503 = await test_app_client.post(
+    reqs_before = len(hub.requests)
+    resp_503_closed = await test_app_client.post(
+        "/v1/stt/transcriptions",
+        files={"file": ("clip.wav", _WAV_BYTES, "audio/wav")},
+        data={
+            "composer": "true",
+            "speaker_isolation": "voiceprint",
+            "isolation_fail_mode": "closed",
+        },
+    )
+    assert resp_503_closed.status_code == 503
+    assert resp_503_closed.json()["detail"]["code"] == CODE_ISOLATION_UNAVAILABLE
+    assert len(hub.requests) == reqs_before + 1
+
+    resp_503_unattended = await test_app_client.post(
+        "/v1/stt/transcriptions",
+        files={"file": ("clip.wav", _WAV_BYTES, "audio/wav")},
+        data={"composer": "false", "speaker_isolation": "voiceprint"},
+    )
+    assert resp_503_unattended.status_code == 503
+    assert resp_503_unattended.json()["detail"]["code"] == CODE_ISOLATION_UNAVAILABLE
+    assert len(hub.requests) == reqs_before + 2
+
+    # 4. Under the new default fail_mode="degraded_passthrough", attended composer
+    #    (composer=true) falls back to standard transcription (mode="off") and
+    #    tags the response with degraded=True + degraded_reason="verifier_unavailable".
+    #    Drop the dummy ElevenLabs BYOK key used in steps 1-3 and expose the
+    #    personal Radient OAuth token via get_api_key("radient") (matching real
+    #    AuthStore). Standard Radient cascade (has_persisted_radient_credential /
+    #    resolve_radient_credential) only reads AuthStore for canonical Radient
+    #    destinations, so treat the local fake hub as canonical for this step.
+    oauth = _personal_oauth()
+    monkeypatch.setattr(
+        "local_operator.providers.radient_credentials.canonical_radient_destination",
+        lambda *args, **kwargs: True,
+    )
+    store_override(FakeStore({"radient": oauth.access_token}, oauth_access=oauth))
+    resp_fallback = await test_app_client.post(
         "/v1/stt/transcriptions",
         files={"file": ("clip.wav", _WAV_BYTES, "audio/wav")},
         data={"composer": "true", "speaker_isolation": "voiceprint"},
     )
-    assert resp_503.status_code == 503
-    assert resp_503.json()["detail"]["code"] == CODE_ISOLATION_UNAVAILABLE
+    assert resp_fallback.status_code == 200, resp_fallback.text
+    fallback_result = resp_fallback.json()["result"]
+    assert fallback_result["text"] == "Fallback composer transcript."
+    iso = fallback_result["speaker_isolation"]
+    assert iso["applied"] is False
+    assert iso["mode"] == "voiceprint"
+    assert iso["outcome"] == DEGRADED_PASSTHROUGH_OUTCOME
+    assert iso["degraded"] is True
+    assert iso["degraded_reason"] == "verifier_unavailable"
+    # Second request in the fallback pair must NOT send speaker_isolation.
+    assert b'name="speaker_isolation"' in hub.requests[-2]["body"]
+    assert b'name="speaker_isolation"' not in hub.requests[-1]["body"]
 
 
 @pytest.mark.asyncio
@@ -1864,3 +1963,597 @@ def test_extract_radient_enrollment_error_bounds_and_missing_details() -> None:
         body="<html>bad gateway</html>",
     )
     assert extract_radient_enrollment_error(err_malformed) == (CODE_ENROLLMENT_AUDIO_INVALID, None)
+
+
+# ---------------------------------------------------------------------------
+# 8. Best-effort default, S-7 fail_mode hardening, degraded_reason & S-2
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("yaml_value", "expected_fail_mode"),
+    [
+        (None, "degraded_passthrough"),
+        ("", "degraded_passthrough"),
+        ("   ", "degraded_passthrough"),
+        ("degraded_passthrough", "degraded_passthrough"),
+        ("DEGRADED_PASSTHROUGH", "degraded_passthrough"),
+        ("closed", "closed"),
+        ("CLOSED", "closed"),
+        # S-7: any non-empty malformed string or non-string YAML scalar fails closed.
+        ("closd", "closed"),
+        ("strict", "closed"),
+        ("open", "closed"),
+        ("passthrough", "closed"),
+        (True, "closed"),
+        (False, "closed"),
+        (0, "closed"),
+        (1, "closed"),
+        (["closed"], "closed"),
+        ({"mode": "degraded_passthrough"}, "closed"),
+    ],
+)
+def test_s7_configured_voice_lock_fail_mode_defaults_and_malformed_fails_closed(
+    tmp_path: Path,
+    yaml_value: Any,
+    expected_fail_mode: str,
+) -> None:
+    """S-7: unset/empty fail_mode defaults to degraded_passthrough; malformed fails closed."""
+    import yaml
+
+    vl_cfg: dict[str, Any] = {"mode": "voiceprint"}
+    if yaml_value is not None:
+        vl_cfg["fail_mode"] = yaml_value
+    (tmp_path / "config.yml").write_text(
+        yaml.safe_dump({"values": {"stt": {"voice_lock": vl_cfg}}}),
+        encoding="utf-8",
+    )
+    cfg = configured_voice_lock(tmp_path)
+    assert cfg.mode == "voiceprint"
+    assert cfg.fail_mode == expected_fail_mode
+
+    # Explicit null in YAML also resolves to the default.
+    if yaml_value is None:
+        (tmp_path / "config.yml").write_text(
+            "values:\n  stt:\n    voice_lock:\n      mode: voiceprint\n      fail_mode: null\n",
+            encoding="utf-8",
+        )
+        assert configured_voice_lock(tmp_path).fail_mode == "degraded_passthrough"
+
+    assert resolve_voice_lock_fail_mode(None) == "degraded_passthrough"
+    assert resolve_voice_lock_fail_mode("") == "degraded_passthrough"
+    assert resolve_voice_lock_fail_mode("  ") == "degraded_passthrough"
+    with pytest.raises(InvalidVoiceLockConfig):
+        resolve_voice_lock_fail_mode("closd")
+
+
+def test_s3_configured_voice_lock_unreadable_or_wrong_type_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-3: corrupted/unreadable config.yml or wrong-type stt/voice_lock sections fail closed."""
+    from local_operator import config as config_mod
+
+    # 1. Genuinely absent config.yml -> default best-effort fail_mode.
+    assert configured_voice_lock(tmp_path).fail_mode == "degraded_passthrough"
+
+    # 2. Empty file and explicitly null/missing stt or voice_lock sections -> default.
+    for valid_text in (
+        "",
+        "values: {}\n",
+        "values:\n  stt: null\n",
+        "values:\n  stt:\n    voice_lock: null\n",
+    ):
+        (tmp_path / "config.yml").write_text(valid_text, encoding="utf-8")
+        assert configured_voice_lock(tmp_path).fail_mode == "degraded_passthrough", valid_text
+
+    # 3. Corrupted YAML syntax -> fail closed.
+    (tmp_path / "config.yml").write_text("values:\n  stt: [unclosed\n", encoding="utf-8")
+    assert configured_voice_lock(tmp_path).fail_mode == "closed"
+
+    # 4. Unreadable non-UTF-8 bytes -> fail closed.
+    (tmp_path / "config.yml").write_bytes(b"\xff\xfe\x00not-utf8")
+    assert configured_voice_lock(tmp_path).fail_mode == "closed"
+
+    # 5. Non-mapping top-level YAML -> fail closed.
+    (tmp_path / "config.yml").write_text("- not-a-mapping\n", encoding="utf-8")
+    assert configured_voice_lock(tmp_path).fail_mode == "closed"
+
+    # 6. Wrong-type non-None ``stt`` or ``stt.voice_lock`` sections -> fail closed.
+    for bad_yaml in (
+        'values:\n  stt: "bad"\n',
+        "values:\n  stt: 123\n",
+        "values:\n  stt:\n    - item\n",
+        "values:\n  stt:\n    voice_lock: 123\n",
+        'values:\n  stt:\n    voice_lock: "closed"\n',
+        "values:\n  stt:\n    voice_lock:\n      - item\n",
+    ):
+        (tmp_path / "config.yml").write_text(bad_yaml, encoding="utf-8")
+        assert configured_voice_lock(tmp_path).fail_mode == "closed", bad_yaml
+
+    # 7. Exception raised by ``read_config_values`` -> fail closed.
+    def _boom(_path: Path) -> Any:
+        raise OSError("disk read failed")
+
+    monkeypatch.setattr(config_mod, "read_config_values", _boom)
+    assert configured_voice_lock(tmp_path).fail_mode == "closed"
+
+
+def test_degraded_reason_regex_clearing_and_serialization() -> None:
+    """``degraded_reason`` obeys ``^[a-z0-9_]{1,64}$``, clears when degraded=False, serializes."""
+    from local_operator.server.routes.stt import SttSpeakerIsolationPayload
+
+    # All canonical tokens parse and survive to_dict() + SttSpeakerIsolationPayload.
+    for token in sorted(DEGRADED_REASONS):
+        parsed = SpeakerIsolationResult.from_mapping(
+            {
+                "applied": False,
+                "mode": "voiceprint",
+                "outcome": DEGRADED_PASSTHROUGH_OUTCOME,
+                "degraded": True,
+                "degraded_reason": token.upper(),
+            }
+        )
+        assert parsed is not None
+        assert parsed.degraded_reason == token
+        wire = parsed.to_dict()
+        assert wire["degraded_reason"] == token
+        payload = SttSpeakerIsolationPayload(**wire)
+        assert payload.degraded_reason == token
+
+    # Exact 64-char boundary token is accepted; 65-char and malformed tokens are cleared.
+    exact_64 = "a" * 64
+    res_64 = SpeakerIsolationResult.from_mapping(
+        {
+            "applied": False,
+            "mode": "voiceprint",
+            "outcome": DEGRADED_PASSTHROUGH_OUTCOME,
+            "degraded": True,
+            "degraded_reason": exact_64,
+        }
+    )
+    assert res_64 is not None and res_64.degraded_reason == exact_64
+
+    for bad_reason in (
+        "",
+        " " * 4,
+        "a" * 65,
+        "verifier unavailable",
+        "verifier-unavailable",
+        "verifier.unavailable",
+        "verifier_unavailable\n",
+        "verifier_unavailable!",
+        " reason",
+        123,
+        True,
+        ["verifier_unavailable"],
+    ):
+        parsed = SpeakerIsolationResult.from_mapping(
+            {
+                "applied": False,
+                "mode": "voiceprint",
+                "outcome": DEGRADED_PASSTHROUGH_OUTCOME,
+                "degraded": True,
+                "degraded_reason": bad_reason,
+            }
+        )
+        assert parsed is not None
+        assert parsed.degraded_reason is None
+        assert "degraded_reason" not in parsed.to_dict()
+
+    # Cleared whenever degraded=False (both from_mapping AND direct construction).
+    non_degraded_map = SpeakerIsolationResult.from_mapping(
+        _verified_isolation(degraded=False, degraded_reason="verifier_unavailable")
+    )
+    assert non_degraded_map is not None
+    assert non_degraded_map.degraded is False
+    assert non_degraded_map.degraded_reason is None
+    assert "degraded_reason" not in non_degraded_map.to_dict()
+
+    non_degraded_direct = SpeakerIsolationResult(
+        applied=True,
+        mode="voiceprint",
+        outcome="matched",
+        degraded=False,
+        degraded_reason="verifier_unavailable",
+    )
+    assert non_degraded_direct.degraded_reason is None
+    assert "degraded_reason" not in non_degraded_direct.to_dict()
+    assert SttSpeakerIsolationPayload(**non_degraded_direct.to_dict()).degraded_reason is None
+
+
+@pytest.mark.parametrize(
+    ("code", "status_code", "expected"),
+    [
+        (CODE_PERSONAL_AUTH_REQUIRED, 403, "personal_auth_required"),
+        (CODE_PERSONAL_AUTH_REQUIRED, 400, "personal_auth_required"),
+        (CODE_SPEAKER_ISOLATION_UNSUPPORTED_PROVIDER, 400, "unsupported_provider"),
+        (CODE_SPEAKER_ISOLATION_UNSUPPORTED_MODEL, 400, "unsupported_provider"),
+        (CODE_VOICE_PROFILE_NOT_FOUND, 404, "profile_not_found"),
+        (CODE_VOICE_PROFILE_RECALIBRATION_REQUIRED, 409, "profile_recalibration_required"),
+        (CODE_CONSENT_REQUIRED, 403, "consent_required"),
+        (CODE_CONSENT_VERSION_STALE, 403, "consent_required"),
+        (CODE_ISOLATION_UNAVAILABLE, 503, "verifier_unavailable"),
+        (CODE_AUDIO_DURATION_EXCEEDED, 400, "audio_duration_exceeded"),
+        (CODE_ENROLLMENT_AUDIO_INVALID, 400, "audio_decode_failed"),
+        # Terminal / non-eligible failures MUST return None (never fall back).
+        (CODE_ISOLATION_UNACKNOWLEDGED, 502, None),
+        (CODE_ISOLATION_UNACKNOWLEDGED, 503, None),
+        (CODE_ISOLATION_UNACKNOWLEDGED, 200, None),
+        (CODE_ISOLATION_UNAVAILABLE, 402, None),
+        (CODE_ISOLATION_UNAVAILABLE, 413, None),
+        (CODE_ISOLATION_UNAVAILABLE, 429, None),
+        (CODE_ISOLATION_UNAVAILABLE, 200, None),
+        (CODE_ISOLATION_UNAVAILABLE, 302, None),
+        (CODE_ISOLATION_UNAVAILABLE, 307, None),
+        ("bad_request", 400, None),
+        ("rate_limited", 429, None),
+        ("stt_quota", 402, None),
+        ("unknown_error_code", 503, None),
+        ("", 503, None),
+    ],
+)
+def test_degraded_reason_for_voiceprint_error_classification(
+    code: str, status_code: int, expected: str | None
+) -> None:
+    got = degraded_reason_for_voiceprint_error(code, status_code)
+    assert got == expected
+    if expected is not None:
+        assert expected in DEGRADED_REASONS
+
+
+@pytest.mark.parametrize(
+    ("status_code", "body", "expected"),
+    [
+        # Explicit pre-STT Voice Lock error codes map cleanly.
+        (503, '{"error_code": "isolation_unavailable"}', "verifier_unavailable"),
+        (404, '{"error_code": "voice_profile_not_found"}', "profile_not_found"),
+        (
+            409,
+            '{"error_code": "voice_profile_recalibration_required"}',
+            "profile_recalibration_required",
+        ),
+        (403, '{"error_code": "consent_required"}', "consent_required"),
+        (403, '{"error_code": "personal_auth_required"}', "personal_auth_required"),
+        (400, '{"error_code": "audio_duration_exceeded"}', "audio_duration_exceeded"),
+        # S-2: bare/HTML 503 and bodyless 401/403/404/409 without an explicit
+        # allowlisted Voice Lock error_code MUST NOT trigger re-upload.
+        (503, "<html><body>503 Service Unavailable</body></html>", None),
+        (503, "{}", None),
+        (503, "", None),
+        (503, None, None),
+        (401, "{}", None),
+        (401, "", None),
+        (401, None, None),
+        (403, "{}", None),
+        (403, "", None),
+        (403, None, None),
+        (404, "{}", None),
+        (404, "", None),
+        (404, None, None),
+        (409, "{}", None),
+        (409, "", None),
+        (409, None, None),
+        # S-2: vendor credit/quota markers on 401/403 MUST NOT trigger re-upload
+        # even if a body also carries an allowlisted error_code.
+        (
+            401,
+            '{"detail":{"status":"quota_exceeded","message":"Insufficient quota"}}',
+            None,
+        ),
+        (
+            403,
+            '{"error_code":"personal_auth_required","error":"quota_exceeded"}',
+            None,
+        ),
+        (
+            401,
+            '{"error_code":"personal_auth_required","message":"Your credit balance is too low"}',
+            None,
+        ),
+        # S-2: 3xx redirects MUST NOT trigger re-upload even with an error_code.
+        (301, '{"error_code": "isolation_unavailable"}', None),
+        (302, '{"error_code": "personal_auth_required"}', None),
+        (307, '{"error_code": "isolation_unavailable"}', None),
+        (308, '{"error_code": "voice_profile_not_found"}', None),
+        # S-3: transport errors (status_code=None) and generic 5xx/400/402/413/429 never fall back.
+        (None, '{"error_code": "isolation_unavailable"}', None),
+        (None, "", None),
+        (500, "{}", None),
+        (502, "{}", None),
+        (504, "{}", None),
+        (400, "{}", None),
+        (402, '{"error_code": "isolation_unavailable"}', None),
+        (413, '{"error_code": "audio_duration_exceeded"}', None),
+        (429, '{"error_code": "isolation_unavailable"}', None),
+        (429, "{}", None),
+        (502, '{"error_code": "isolation_unacknowledged"}', None),
+    ],
+)
+def test_degraded_reason_for_voiceprint_api_error_classification(
+    status_code: int | None, body: str | None, expected: str | None
+) -> None:
+    exc = APIError("upstream", status_code=status_code, body=body)
+    assert degraded_reason_for_voiceprint_api_error(exc) == expected
+
+
+@pytest.mark.asyncio
+async def test_s2_mixed_cluster_degraded_passthrough_clears_raw_text_in_cascade_and_clients(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-2: ``raw_text`` is cleared whenever ``applied`` OR ``background_words_filtered > 0``."""
+    from local_operator.clients import stt as stt_backends
+    from local_operator.providers import radient_credentials
+
+    audio = tmp_path / "clip.wav"
+    audio.write_bytes(_WAV_BYTES)
+    store = FakeStore({}, oauth_access=_personal_oauth())
+
+    def mixed_cluster_response(self, *args, **kwargs):
+        return RadientTranscriptionResponseData.model_validate(
+            {
+                "text": "Keep this text.",
+                "raw_text": "Uh keep this text bystander leak.",
+                "provider": "elevenlabs",
+                "status": "completed",
+                "speaker_isolation": {
+                    "applied": False,
+                    "mode": "voiceprint",
+                    "outcome": DEGRADED_PASSTHROUGH_OUTCOME,
+                    "degraded": True,
+                    "degraded_reason": "low_confidence_short_audio",
+                    "background_words_filtered": 4,
+                },
+            }
+        )
+
+    monkeypatch.setattr(RadientClient, "create_transcription", mixed_cluster_response)
+    vl = VoiceLockConfig(mode="voiceprint", fail_mode="degraded_passthrough")
+
+    # 1. cascade._run_radient_rung via transcribe_audio.
+    cascade_outcome = await cascade.transcribe_audio(
+        audio,
+        config_dir=tmp_path,
+        store=cast(AuthStore, store),
+        voice_lock=vl,
+        attended_composer=True,
+    )
+    assert cascade_outcome.text == "Keep this text."
+    assert cascade_outcome.raw_text is None
+    assert cascade_outcome.raw_unavailable == RAW_UNAVAILABLE_VOICE_LOCK_FILTERED
+    assert cascade_outcome.speaker_isolation is not None
+    assert cascade_outcome.speaker_isolation.applied is False
+    assert cascade_outcome.speaker_isolation.degraded is True
+    assert cascade_outcome.speaker_isolation.degraded_reason == "low_confidence_short_audio"
+    assert cascade_outcome.speaker_isolation.background_words_filtered == 4
+
+    # 2. clients/stt.py::_transcribe_radient_sync via transcribe_with_backend.
+    async def fake_oauth(*args, **kwargs):
+        return _personal_oauth()
+
+    monkeypatch.setattr(radient_credentials, "resolve_radient_oauth_access", fake_oauth)
+    client_outcome = await stt_backends.transcribe_with_backend(
+        "provider_stt_radient",
+        _WAV_BYTES,
+        "audio/wav",
+        config_root=tmp_path,
+        store=cast(AuthStore, store),
+        voice_lock=vl,
+        attended_composer=True,
+    )
+    assert client_outcome.text == "Keep this text."
+    assert client_outcome.raw_text is None
+    assert client_outcome.raw_unavailable == RAW_UNAVAILABLE_VOICE_LOCK_FILTERED
+    assert client_outcome.speaker_isolation is not None
+    assert client_outcome.speaker_isolation.degraded_reason == "low_confidence_short_audio"
+    assert client_outcome.speaker_isolation.background_words_filtered == 4
+
+    # 3. cascade._run_elevenlabs_rung also clears raw_text when background_words_filtered > 0.
+    class _FakeElevenLabsClient:
+        def __init__(self, api_key: str) -> None:
+            pass
+
+        async def transcribe(self, audio_bytes: bytes, **kwargs: Any) -> Any:
+            return SimpleNamespace(
+                text="Filtered text",
+                raw_text="Filtered text plus bystander",
+                raw_unavailable="",
+                model="scribe_v3",
+                language="eng",
+                language_probability=0.99,
+                cleanup="none",
+                speaker_isolation=SpeakerIsolationResult(
+                    applied=False,
+                    mode="first_speaker",
+                    outcome=DEGRADED_PASSTHROUGH_OUTCOME,
+                    degraded=True,
+                    degraded_reason="no_speaker_spans",
+                    background_words_filtered=2,
+                ),
+            )
+
+    monkeypatch.setattr(cascade, "ElevenLabsSttClient", _FakeElevenLabsClient)
+    el_store = FakeStore({"elevenlabs": "el-key"})
+    el_rung = await cascade._run_elevenlabs_rung(
+        _WAV_BYTES,
+        mime="audio/wav",
+        store=cast(AuthStore, el_store),
+        session_id=None,
+        language="en",
+        prompt=None,
+        cleanup="off",
+        timeout_s=10.0,
+        voice_lock=VoiceLockConfig(mode="first_speaker"),
+    )
+    assert el_rung.text == "Filtered text"
+    assert el_rung.raw_text is None
+    assert el_rung.raw_unavailable == RAW_UNAVAILABLE_VOICE_LOCK_FILTERED
+
+
+@pytest.mark.asyncio
+async def test_server_stt_serializes_server_degraded_reason_in_payload(
+    test_app_client, store_override, fake_hub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``POST /v1/stt/transcriptions`` preserves ``speaker_isolation.degraded_reason``."""
+    from local_operator.env import EnvConfig
+
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
+
+    def hub_responder(req: dict[str, Any]) -> tuple[int, Any]:
+        return (
+            200,
+            {
+                "msg": "ok",
+                "result": {
+                    "text": "Short clip transcript.",
+                    "raw_text": "Should be cleared due to filtered bystander",
+                    "provider": "elevenlabs",
+                    "status": "completed",
+                    "duration": 1.2,
+                    "model": "scribe_v3",
+                    "speaker_isolation": {
+                        "applied": False,
+                        "mode": "voiceprint",
+                        "outcome": DEGRADED_PASSTHROUGH_OUTCOME,
+                        "degraded": True,
+                        "degraded_reason": "insufficient_audio",
+                        "background_words_filtered": 3,
+                    },
+                },
+            },
+        )
+
+    hub = fake_hub(hub_responder)
+    monkeypatch.setenv("RADIENT_API_BASE_URL", hub.base_url)
+    app.state.env_config = EnvConfig(radient_api_base_url=hub.base_url)
+    store_override(FakeStore({}, oauth_access=_personal_oauth()))
+
+    resp = await test_app_client.post(
+        "/v1/stt/transcriptions",
+        files={"file": ("clip.wav", _WAV_BYTES, "audio/wav")},
+        data={"composer": "true", "speaker_isolation": "voiceprint"},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()["result"]
+    assert body["text"] == "Short clip transcript."
+    assert body["raw_text"] is None
+    assert body["raw_unavailable"] == RAW_UNAVAILABLE_VOICE_LOCK_FILTERED
+    assert body["speaker_isolation"]["degraded"] is True
+    assert body["speaker_isolation"]["outcome"] == DEGRADED_PASSTHROUGH_OUTCOME
+    assert body["speaker_isolation"]["degraded_reason"] == "insufficient_audio"
+
+
+@pytest.mark.asyncio
+async def test_s4_unassigned_words_dropped_strips_raw_text_in_cascade_clients_and_adopt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-4: ``unassigned_words_dropped > 0`` strips ``raw_text`` across cascade and clients."""
+    from local_operator.clients import stt as stt_backends
+    from local_operator.providers import radient_credentials
+
+    audio = tmp_path / "clip.wav"
+    audio.write_bytes(_WAV_BYTES)
+    store = FakeStore({}, oauth_access=_personal_oauth())
+
+    def unassigned_dropped_response(self, *args, **kwargs):
+        return RadientTranscriptionResponseData.model_validate(
+            {
+                "text": "Assigned words only.",
+                "raw_text": "Assigned words plus unassigned leak.",
+                "provider": "elevenlabs",
+                "status": "completed",
+                "speaker_isolation": {
+                    "applied": False,
+                    "mode": "voiceprint",
+                    "outcome": DEGRADED_PASSTHROUGH_OUTCOME,
+                    "degraded": True,
+                    "degraded_reason": "low_confidence_short_audio",
+                    "background_words_filtered": 0,
+                    "unassigned_words_dropped": 2,
+                },
+            }
+        )
+
+    monkeypatch.setattr(RadientClient, "create_transcription", unassigned_dropped_response)
+    vl = VoiceLockConfig(mode="voiceprint", fail_mode="degraded_passthrough")
+
+    # 1. cascade._run_radient_rung via transcribe_audio.
+    cascade_outcome = await cascade.transcribe_audio(
+        audio,
+        config_dir=tmp_path,
+        store=cast(AuthStore, store),
+        voice_lock=vl,
+        attended_composer=True,
+    )
+    assert cascade_outcome.raw_text is None
+    assert cascade_outcome.raw_unavailable == RAW_UNAVAILABLE_VOICE_LOCK_FILTERED
+
+    # 2. clients/stt.py::_transcribe_radient_sync via transcribe_with_backend.
+    async def fake_oauth(*args, **kwargs):
+        return _personal_oauth()
+
+    monkeypatch.setattr(radient_credentials, "resolve_radient_oauth_access", fake_oauth)
+    client_outcome = await stt_backends.transcribe_with_backend(
+        "provider_stt_radient",
+        _WAV_BYTES,
+        "audio/wav",
+        config_root=tmp_path,
+        store=cast(AuthStore, store),
+        voice_lock=vl,
+        attended_composer=True,
+    )
+    assert client_outcome.raw_text is None
+    assert client_outcome.raw_unavailable == RAW_UNAVAILABLE_VOICE_LOCK_FILTERED
+
+    # 3. clients/stt.py::_adopt_outcome strips raw_text when unassigned_words_dropped > 0.
+    adopted = stt_backends._adopt_outcome(
+        SimpleNamespace(
+            text="Assigned words only.",
+            provider="elevenlabs",
+            model="scribe_v3",
+            path="provider_stt_elevenlabs",
+            raw_text="Unassigned raw text leak.",
+            raw_unavailable="",
+            language="eng",
+            cleanup="none",
+            removed=(),
+            speaker_isolation={
+                "applied": False,
+                "mode": "first_speaker",
+                "outcome": DEGRADED_PASSTHROUGH_OUTCOME,
+                "degraded": True,
+                "background_words_filtered": 0,
+                "unassigned_words_dropped": 3,
+            },
+        ),
+        "provider_stt_elevenlabs",
+    )
+    assert adopted.raw_text is None
+    assert adopted.raw_unavailable == RAW_UNAVAILABLE_VOICE_LOCK_FILTERED
+
+
+@pytest.mark.asyncio
+async def test_s5_empty_fallback_candidates_preserves_voiceprint_attempts_no_409_model_audio(
+    test_app_client,
+    store_override,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S-5: empty fallback candidates keep voiceprint attempts/code (no 409 model_audio)."""
+    from local_operator.env import EnvConfig
+
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
+    app.state.env_config = EnvConfig(radient_api_base_url="https://api.radienthq.com/v1")
+    # Zero credentials stored -> voiceprint fails with personal_auth_required (403),
+    # fallback candidate set is empty, and model_audio_capable is forced True to prove
+    # the route STILL never opens the 409 model_audio sidecar door.
+    store_override(FakeStore({}))
+    monkeypatch.setattr(cascade, "_model_capable", lambda *args, **kwargs: True)
+
+    resp = await test_app_client.post(
+        "/v1/stt/transcriptions",
+        files={"file": ("clip.wav", _WAV_BYTES, "audio/wav")},
+        data={"composer": "true", "speaker_isolation": "voiceprint"},
+    )
+    assert resp.status_code == 403, resp.text
+    detail = resp.json()["detail"]
+    assert detail["code"] == CODE_PERSONAL_AUTH_REQUIRED
+    assert "model_audio" not in detail

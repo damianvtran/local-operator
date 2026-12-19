@@ -1281,7 +1281,7 @@ LIVE_KEY_PROBES: dict[str, tuple[Any, Any]] = {
         lambda s, w: _voice_lock_config(w).sensitivity,
     ),
     "stt.voice_lock.fail_mode": (
-        "degraded_passthrough",
+        "closed",
         lambda s, w: _voice_lock_config(w).fail_mode,
     ),
 }
