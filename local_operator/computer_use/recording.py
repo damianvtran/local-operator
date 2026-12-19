@@ -101,18 +101,20 @@ def _check_config_dir_policy(
     session_id: str | None,
 ) -> None:
     """Enforce the browser_files config-dir gate (allow own scratchpad only)."""
-    # Reuse browser_files.own_scratchpad_root to validate session_id with the
-    # exact single-component fail-closed rules before building any pad root.
-    global_own_pad = (
-        browser_files.own_scratchpad_root(session_id)
-        if isinstance(session_id, str) and session_id
-        else None
-    )
+    try:
+        resolved_cfg = config_dir.expanduser().resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"Config directory {config_dir} could not be resolved: {exc}") from exc
 
-    resolved_cfg = config_dir.expanduser().resolve()
+    # Validate session_id directly against browser_files._SESSION_ID_RE so only
+    # a single safe path component unlocks the active config_dir's scratchpad,
+    # without coupling active-config resolution to default_config_dir().
     cfg_own_pad = (
         resolved_cfg / SESSIONS_DIRNAME / session_id / SCRATCHPAD_DIRNAME
-        if (isinstance(session_id, str) and session_id and global_own_pad is not None)
+        if (
+            isinstance(session_id, str)
+            and browser_files._SESSION_ID_RE.fullmatch(session_id) is not None
+        )
         else None
     )
 
@@ -122,7 +124,9 @@ def _check_config_dir_policy(
     except (OSError, RuntimeError):
         global_cfg = None
     if global_cfg is not None and global_cfg != resolved_cfg:
-        roots_to_check.append((global_cfg, global_own_pad))
+        # When config_dir is redirected, never allow writes into the host's
+        # foreign global config directory or its scratchpads.
+        roots_to_check.append((global_cfg, None))
 
     for cfg_root, allowed_pad in roots_to_check:
         if browser_files.is_inside_config(resolved, cfg_root):
@@ -135,33 +139,70 @@ def _check_config_dir_policy(
                 )
 
 
+def validate_default_recording_dir(config_dir: Path) -> Path:
+    """Validate ``<config_dir>/computer-recordings`` preconditions without creating it."""
+    try:
+        base_cfg = config_dir.expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"Config directory {config_dir} could not expand '~': {exc}") from exc
+    if not base_cfg.is_absolute():
+        base_cfg = Path.cwd() / base_cfg
+
+    # Reject symlinks anywhere along the config_dir ancestor chain before any mkdir.
+    _reject_symlink_ancestors(base_cfg)
+
+    try:
+        if base_cfg.exists() and not base_cfg.is_dir():
+            raise ValueError(f"Config directory path {base_cfg} exists and is not a directory.")
+        rec_dir = base_cfg / COMPUTER_RECORDINGS_DIRNAME
+        if rec_dir.is_symlink():
+            raise ValueError(
+                f"Recordings directory {rec_dir} is a symlink; "
+                "refusing to write recordings through it."
+            )
+        if rec_dir.exists() and not rec_dir.is_dir():
+            raise ValueError(f"Recordings directory path {rec_dir} exists and is not a directory.")
+    except OSError as exc:
+        raise ValueError(
+            f"Recordings directory under {base_cfg} could not be inspected: {exc.strerror or exc}"
+        ) from exc
+    return rec_dir
+
+
 def _generate_default_recording_path(config_dir: Path) -> Path:
     """Create ``<config_dir>/computer-recordings`` (0700) and pick a unique .mp4."""
-    base_cfg = config_dir.expanduser()
-    if base_cfg.is_symlink():
+    rec_dir = validate_default_recording_dir(config_dir)
+    try:
+        rec_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if rec_dir.is_symlink() or not rec_dir.is_dir():
+            raise ValueError(
+                f"Recordings directory {rec_dir} is not a real directory; "
+                "refusing to write recordings."
+            )
+        os.chmod(rec_dir, 0o700)
+        resolved_dir = rec_dir.resolve(strict=True)
+    except OSError as exc:
         raise ValueError(
-            f"Config directory {base_cfg} is a symlink; refusing to write recordings through it."
-        )
-    rec_dir = base_cfg / COMPUTER_RECORDINGS_DIRNAME
-    if rec_dir.is_symlink():
-        raise ValueError(
-            f"Recordings directory {rec_dir} is a symlink; refusing to write recordings through it."
-        )
-    rec_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(rec_dir, 0o700)
-    resolved_dir = rec_dir.resolve(strict=True)
+            f"Could not prepare recordings directory {rec_dir}: {exc.strerror or exc}"
+        ) from exc
 
     for _ in range(_MAX_AUTO_NAME_ATTEMPTS):
         stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
         name = f"computer-{stamp}-{secrets.token_hex(3)}.mp4"
         candidate = resolved_dir / name
         sidecar = candidate.with_suffix(".events.jsonl")
-        if (
-            not candidate.exists()
-            and not candidate.is_symlink()
-            and not sidecar.exists()
-            and not sidecar.is_symlink()
-        ):
+        try:
+            free = (
+                not candidate.exists()
+                and not candidate.is_symlink()
+                and not sidecar.exists()
+                and not sidecar.is_symlink()
+            )
+        except OSError as exc:
+            raise ValueError(
+                f"Could not inspect candidate recording path {candidate}: {exc.strerror or exc}"
+            ) from exc
+        if free:
             return candidate
     raise ValueError("Could not allocate a unique recording filename under computer-recordings.")
 
@@ -191,9 +232,7 @@ def resolve_recording_path(
     if _has_control_chars(cleaned):
         raise ValueError("Recording path must not contain NUL or control characters.")
     if "://" in cleaned:
-        raise ValueError(
-            "Recording path must be a local filesystem path, not a URL scheme."
-        )
+        raise ValueError("Recording path must be a local filesystem path, not a URL scheme.")
 
     try:
         expanded = Path(cleaned).expanduser()
@@ -213,8 +252,8 @@ def resolve_recording_path(
 
     if candidate.suffix.lower() != ".mp4":
         raise ValueError(f"Recording path must end with .mp4 (got {candidate.name!r}).")
-    if not candidate.stem or candidate.name.lower() == ".mp4":
-        raise ValueError("Recording path must include a filename before .mp4.")
+    if not candidate.stem or candidate.stem in (".", "..") or candidate.name.lower() == ".mp4":
+        raise ValueError("Recording path must include a valid filename stem before .mp4.")
 
     # Check the unresolved leaf first so dangling symlinks are caught before
     # resolve() / exists() can follow them.
@@ -246,9 +285,7 @@ def resolve_recording_path(
             f"Recording target {resolved} is a symlink; recordings are never written through one."
         )
     if resolved.exists():
-        raise ValueError(
-            f"Recording target already exists (refusing to overwrite): {resolved}"
-        )
+        raise ValueError(f"Recording target already exists (refusing to overwrite): {resolved}")
 
     if check_sidecar:
         sidecar = resolved.with_suffix(".events.jsonl")
@@ -294,7 +331,7 @@ def _require_bool(name: str, value: Any) -> bool:
     return value
 
 
-def _clean_optional_id(name: str, value: str | None) -> str | None:
+def clean_optional_id(name: str, value: str | None) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str):
@@ -309,6 +346,9 @@ def _clean_optional_id(name: str, value: str | None) -> str | None:
     if len(stripped) > 256:
         raise ValueError(f"'{name}' exceeds maximum length of 256 characters.")
     return stripped
+
+
+_clean_optional_id = clean_optional_id
 
 
 def validate_record_start_options(
@@ -409,6 +449,8 @@ def validate_record_start_args(
         raise ValueError(f"Recording path must be absolute (got {str(path)!r}).")
     if path_obj.suffix.lower() != ".mp4":
         raise ValueError(f"Recording path must end with .mp4 (got {path_obj.name!r}).")
+    if not path_obj.stem or path_obj.stem in (".", "..") or path_obj.name.lower() == ".mp4":
+        raise ValueError("Recording path must include a valid filename stem before .mp4.")
     if ".." in path_obj.parts:
         raise ValueError("Recording path must not contain '..' segments.")
 
@@ -496,10 +538,16 @@ def format_record_status_result(result: RecordStatusResult) -> str:
 
     if result.last_stopped is not None:
         last = result.last_stopped
+        if last.status == "stopped":
+            return (
+                f"No active computer recording. Last stopped recording: "
+                f"{last.recording_id} (status={last.status}, {last.duration_s:.2f}s, "
+                f"{_format_size(last.bytes)}) -> {last.path}"
+            )
         return (
-            f"No active computer recording. Unconsumed receipt available via op='record_stop': "
-            f"{last.recording_id} (status={last.status}, {last.duration_s:.2f}s, "
-            f"{_format_size(last.bytes)}) -> {last.path}"
+            f"No active computer recording. Last recording ended ({last.status}): "
+            f"{last.recording_id} ({last.duration_s:.2f}s, {_format_size(last.bytes)}) -> "
+            f"{last.path} (op='record_stop' can retrieve an unconsumed auto-stop receipt)."
         )
     return "No active computer recording."
 
@@ -520,10 +568,12 @@ __all__ = [
     "RECORD_MIN_WIDTH",
     "RECORD_STOP_MIN_RPC_TIMEOUT_S",
     "SCREEN_RECORDING_VIDEO_CAPABILITY",
+    "clean_optional_id",
     "format_record_start_result",
     "format_record_status_result",
     "format_record_stop_result",
     "resolve_recording_path",
+    "validate_default_recording_dir",
     "validate_record_start_args",
     "validate_record_start_options",
 ]

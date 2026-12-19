@@ -161,8 +161,9 @@ automation.
     (1–600, default 120), `max_bytes` (1–256 MiB, default 64 MiB). Zero capture
     resources are allocated until `record_start`.
 - **Inspect (`op="record_status"`):** Read-only check returning active capture
-  stats (`elapsed_s`, `frame_count`, `bytes`) or an unconsumed auto-stop
-  receipt (`last_stopped`) if the recording hit `timeout_s` or `max_bytes`.
+  stats (`elapsed_s`, `frame_count`, `bytes`) or the most recent completed
+  recording receipt (`last_stopped`, whether explicitly stopped or auto-stopped
+  on `timeout_s`, `max_bytes`, `secure_input_stopped`, or `stream_error`).
 - **Stop (`op="record_stop"`):** Finalizes the MP4 (`+faststart` `moov` atom)
   and returns duration, frame count, measured FPS, file size, `capture_bounds`,
   `backing_scale`, and `dropped_secure_frames`. Also collects an unconsumed

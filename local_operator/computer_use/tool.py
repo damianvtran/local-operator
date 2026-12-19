@@ -46,7 +46,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from local_operator.computer_use import state as state_store
 from local_operator.computer_use.backend import (
@@ -57,6 +57,7 @@ from local_operator.computer_use.backend import (
 from local_operator.computer_use.policy import (
     ComputerPolicyStore,
     PolicyDecision,
+    PolicyError,
     is_hard_denied_node,
     normalize_app_id,
 )
@@ -78,6 +79,7 @@ from local_operator.computer_use.protocol import (
     validate_action_for_observation,
 )
 from local_operator.computer_use.recording import (
+    COMPUTER_RECORDINGS_DIRNAME,
     RECORD_MAX_BYTES,
     RECORD_MAX_FPS,
     RECORD_MAX_TIMEOUT_S,
@@ -86,10 +88,12 @@ from local_operator.computer_use.recording import (
     RECORD_MIN_FPS,
     RECORD_MIN_TIMEOUT_S,
     RECORD_MIN_WIDTH,
+    clean_optional_id,
     format_record_start_result,
     format_record_status_result,
     format_record_stop_result,
     resolve_recording_path,
+    validate_default_recording_dir,
     validate_record_start_args,
     validate_record_start_options,
 )
@@ -293,6 +297,15 @@ class ComputerParams(BaseModel):
         default=None,
         description="record_stop: optional active recording id.",
     )
+
+    @field_validator("fps", "max_width", "timeout_s", "max_bytes", mode="before")
+    @classmethod
+    def _reject_bool_recording_ints(cls, value: Any) -> Any:
+        # Pydantic v2 coerces bool to int (True -> 1) on non-strict int fields;
+        # reject booleans before coercion so timeout_s=True never silently becomes 1.
+        if isinstance(value, bool):
+            raise ValueError("must be an integer, not a boolean")
+        return value
 
 
 def _computer_tier_for(args: Mapping[str, Any]) -> Literal["read", "write", "exec"]:
@@ -2255,14 +2268,10 @@ async def _op_record_start(oc: _OpContext) -> ToolResult:
 
     params = oc.params
     cfg_dir = (
-        oc.controller._config_dir
-        or _resolve_config_dir(oc.active_ctx)
-        or default_config_dir()
+        oc.controller._config_dir or _resolve_config_dir(oc.active_ctx) or default_config_dir()
     )
     cwd = (
-        Path(oc.active_ctx.cwd)
-        if (oc.active_ctx is not None and oc.active_ctx.cwd)
-        else Path.cwd()
+        Path(oc.active_ctx.cwd) if (oc.active_ctx is not None and oc.active_ctx.cwd) else Path.cwd()
     )
     raw_session_id: str | None = None
     if oc.active_ctx is not None and oc.active_ctx.session_id:
@@ -2295,23 +2304,64 @@ async def _op_record_start(oc: _OpContext) -> ToolResult:
         )
         if not decision.allowed:
             return _policy_denied_result(decision, session_id=oc.session_id)
-    elif oc.effective_allowed_apps is not None:
-        return _error_result(
-            ErrorCode.POLICY_DENIED.value,
-            "a narrowed app_ids scope requires an explicit allowed app_id for record_start.",
-        )
+    else:
+        # Display scope or window_id-only calls still read ComputerPolicyStore
+        # fail-closed so corrupt, unreadable, or symlinked policy files always
+        # block before any directory creation or host RPC.
+        try:
+            oc.policy.list_blocked_apps()
+        except PolicyError as exc:
+            return _error_result(exc.code.value, exc.message)
+        if oc.effective_allowed_apps is not None:
+            return _error_result(
+                ErrorCode.POLICY_DENIED.value,
+                "a narrowed app_ids scope requires an explicit allowed app_id for record_start.",
+            )
 
-    # 2. Resolve and validate output path (and optional confinement).
+    # 2. Enforce session confinement and read-only path preconditions BEFORE any
+    #    directory creation or host RPC.
     explicit_path = bool((params.path or "").strip())
-    resolved_path = resolve_recording_path(
-        params.path,
-        cwd=cwd,
-        config_dir=cfg_dir,
-        session_id=raw_session_id,
-        check_sidecar=options["record_events"],
-    )
+    confinement = confinement_of(oc.active_ctx)
+    pinned_instance: str | None = None
     if explicit_path:
-        confinement = confinement_of(oc.active_ctx)
+        resolved_path = resolve_recording_path(
+            params.path,
+            cwd=cwd,
+            config_dir=cfg_dir,
+            session_id=raw_session_id,
+            check_sidecar=options["record_events"],
+        )
+        if confinement is not None:
+            denial = confinement.path_denial(resolved_path, resolvable=True)
+            if denial is not None:
+                return _error_result(ErrorCode.POLICY_DENIED.value, denial)
+    else:
+        if confinement is not None:
+            try:
+                default_target_dir = cfg_dir.expanduser().resolve() / COMPUTER_RECORDINGS_DIRNAME
+                resolvable = True
+            except (OSError, RuntimeError):
+                default_target_dir = cfg_dir / COMPUTER_RECORDINGS_DIRNAME
+                resolvable = False
+            denial = confinement.path_denial(default_target_dir, resolvable=resolvable)
+            if denial is not None:
+                return _error_result(ErrorCode.POLICY_DENIED.value, denial)
+        # Validate default recording directory preconditions without creating it yet.
+        validate_default_recording_dir(cfg_dir)
+        # Verify host capability BEFORE creating <cfg_dir>/computer-recordings/ so
+        # unsupported or unavailable hosts leave zero disk side effects.
+        pinned_instance = await oc.client.require_screen_recording_capability(
+            session_id=oc.session_id,
+            turn_id=oc.turn_id,
+            worker_id=oc.worker_id,
+        )
+        resolved_path = resolve_recording_path(
+            None,
+            cwd=cwd,
+            config_dir=cfg_dir,
+            session_id=raw_session_id,
+            check_sidecar=options["record_events"],
+        )
         if confinement is not None:
             denial = confinement.path_denial(resolved_path, resolvable=True)
             if denial is not None:
@@ -2344,6 +2394,7 @@ async def _op_record_start(oc: _OpContext) -> ToolResult:
         session_id=oc.session_id,
         turn_id=oc.turn_id,
         worker_id=oc.worker_id,
+        pinned_instance=pinned_instance,
     )
     return _ok_result(
         content=[TextContent(text=format_record_start_result(result))],
@@ -2352,8 +2403,9 @@ async def _op_record_start(oc: _OpContext) -> ToolResult:
 
 
 async def _op_record_stop(oc: _OpContext) -> ToolResult:
+    recording_id = clean_optional_id("recording_id", oc.params.recording_id)
     result = await oc.client.record_stop(
-        recording_id=oc.params.recording_id,
+        recording_id=recording_id,
         session_id=oc.session_id,
         turn_id=oc.turn_id,
         worker_id=oc.worker_id,

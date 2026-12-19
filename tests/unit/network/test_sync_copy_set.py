@@ -1726,6 +1726,12 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "comparing app ids against the deny-list and block list; it names no file on disk "
         "and is never an entry of a session directory",
     ),
+    "local_operator/computer_use/recording.py": (
+        1,
+        "``COMPUTER_RECORDINGS_DIRNAME`` ('computer-recordings') is a local config-root "
+        "directory (``<config_dir>/computer-recordings/``) for desktop MP4 recordings, "
+        "never an entry inside a session directory",
+    ),
     "local_operator/ui_browser/backend.py": (
         1,
         "``HEALTH_FAILURE_LOG_NAME`` ('browser-health.log') is the per-DEVICE record of "

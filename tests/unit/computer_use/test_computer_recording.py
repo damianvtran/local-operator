@@ -73,6 +73,7 @@ class RecordingMockHost(MockComputerHostServer):
         self.advertise_recording = advertise_recording
         self.active_recording: dict[str, Any] | None = None
         self.unconsumed_stopped: dict[str, Any] | None = None
+        self.last_stopped: dict[str, Any] | None = None
         self.next_record_start_error: tuple[int, str, str, dict[str, Any]] | None = None
         self.dropped_secure_frames_on_stop: int = 0
         self.event_count_on_stop: int = 7
@@ -140,6 +141,7 @@ class RecordingMockHost(MockComputerHostServer):
             return self._ok(req_id, started)
 
         if path == "/record/status":
+            last_receipt = self.unconsumed_stopped or self.last_stopped
             if self.active_recording is not None:
                 rec = self.active_recording
                 return self._ok(
@@ -155,7 +157,7 @@ class RecordingMockHost(MockComputerHostServer):
                         "width": rec["width"],
                         "height": rec["height"],
                         "fps": rec["fps"],
-                        "last_stopped": self.unconsumed_stopped,
+                        "last_stopped": last_receipt,
                     },
                 )
             return self._ok(
@@ -171,7 +173,7 @@ class RecordingMockHost(MockComputerHostServer):
                     "width": None,
                     "height": None,
                     "fps": None,
-                    "last_stopped": self.unconsumed_stopped,
+                    "last_stopped": last_receipt,
                 },
             )
 
@@ -187,30 +189,30 @@ class RecordingMockHost(MockComputerHostServer):
                         f"Recording {requested_id!r} not found.",
                     )
                 self.active_recording = None
-                return self._ok(
-                    req_id,
-                    {
-                        "recording_id": rec["recording_id"],
-                        "path": rec["path"],
-                        "events_path": rec["events_path"],
-                        "status": "stopped",
-                        "duration_s": 4.2,
-                        "frame_count": 126,
-                        "measured_fps": 30.0,
-                        "bytes": 2_097_152,
-                        "width": rec["width"],
-                        "height": rec["height"],
-                        "codec": "h264",
-                        "dropped_secure_frames": self.dropped_secure_frames_on_stop,
-                        "event_count": self.event_count_on_stop,
-                        "capture_bounds": rec["capture_bounds"],
-                        "backing_scale": rec["backing_scale"],
-                    },
-                )
+                receipt = {
+                    "recording_id": rec["recording_id"],
+                    "path": rec["path"],
+                    "events_path": rec["events_path"],
+                    "status": "stopped",
+                    "duration_s": 4.2,
+                    "frame_count": 126,
+                    "measured_fps": 30.0,
+                    "bytes": 2_097_152,
+                    "width": rec["width"],
+                    "height": rec["height"],
+                    "codec": "h264",
+                    "dropped_secure_frames": self.dropped_secure_frames_on_stop,
+                    "event_count": self.event_count_on_stop,
+                    "capture_bounds": rec["capture_bounds"],
+                    "backing_scale": rec["backing_scale"],
+                }
+                self.last_stopped = receipt
+                return self._ok(req_id, receipt)
             if self.unconsumed_stopped is not None:
                 if requested_id is None or requested_id == self.unconsumed_stopped["recording_id"]:
                     receipt = self.unconsumed_stopped
                     self.unconsumed_stopped = None
+                    self.last_stopped = receipt
                     return self._ok(req_id, receipt)
             return self._err(
                 404,
@@ -350,9 +352,23 @@ def test_resolve_recording_path_rejects_bad_extensions_schemes_and_traversal(
 ) -> None:
     cfg, work = isolated_env
 
-    for bad in ("demo.mov", "demo.avi", "demo", ".mp4", "dir/.mp4"):
+    for bad in (
+        "demo.mov",
+        "demo.avi",
+        "demo",
+        ".mp4",
+        "dir/.mp4",
+        "..mp4",
+        "...mp4",
+        "dir/..mp4",
+        "dir/...mp4",
+    ):
         with pytest.raises(ValueError, match=r"\.mp4|stem"):
             resolve_recording_path(bad, cwd=work, config_dir=cfg, session_id="sess1")
+
+    for bad_stem in ("..mp4", "...mp4"):
+        with pytest.raises(ValueError, match="stem"):
+            validate_record_start_args(path=work / bad_stem)
 
     for scheme in ("file:///tmp/demo.mp4", "scratchpad://demo.mp4", "https://example.com/a.mp4"):
         with pytest.raises(ValueError, match="URL scheme"):
@@ -633,7 +649,24 @@ def test_recording_wire_models_enforce_contract() -> None:
     assert "timed_out" in stop_text
 
     status = RecordStatusResult(active=False, last_stopped=stop)
-    assert "Unconsumed receipt" in format_record_status_result(status)
+    status_text = format_record_status_result(status)
+    assert "Last recording ended (timed_out):" in status_text
+    assert "op='record_stop'" in status_text
+
+    for auto_status in ("max_bytes", "secure_input_stopped", "stream_error"):
+        auto_stop = stop.model_copy(update={"status": auto_status})
+        text = format_record_status_result(RecordStatusResult(active=False, last_stopped=auto_stop))
+        assert f"Last recording ended ({auto_status}):" in text
+        assert "op='record_stop'" in text
+
+    explicit_stop = stop.model_copy(update={"status": "stopped"})
+    explicit_text = format_record_status_result(
+        RecordStatusResult(active=False, last_stopped=explicit_stop)
+    )
+    assert "Last stopped recording:" in explicit_text
+    assert "record_stop" not in explicit_text
+    assert "Unconsumed receipt" not in explicit_text
+
     assert format_record_status_result(RecordStatusResult(active=False)) == (
         "No active computer recording."
     )
@@ -967,6 +1000,15 @@ async def test_record_lifecycle_end_to_end_alongside_active_input_lease(
         assert stop_res.details["dropped_secure_frames"] == 3
         assert "dropped_secure_frames=3" in stop_res.text
 
+        # Status after explicit stop retains last_stopped neutrally without prompting record_stop
+        after_stop_status = await tool.execute("tc-s2", {"op": "record_status"}, None, None, ctx)
+        assert not after_stop_status.is_error
+        assert after_stop_status.details is not None
+        assert after_stop_status.details["active"] is False
+        assert after_stop_status.details["last_stopped"]["status"] == "stopped"
+        assert "Last stopped recording:" in after_stop_status.text
+        assert "record_stop" not in after_stop_status.text
+
         # Second stop returns 404 recording_not_found
         stop_again = await tool.execute("tc-stop2", {"op": "record_stop"}, None, None, ctx)
         assert stop_again.is_error
@@ -996,7 +1038,8 @@ async def test_record_lifecycle_end_to_end_alongside_active_input_lease(
         assert status_auto.details is not None
         assert status_auto.details["active"] is False
         assert status_auto.details["last_stopped"]["recording_id"] == "rec-auto"
-        assert "Unconsumed receipt" in status_auto.text
+        assert "Last recording ended (max_bytes):" in status_auto.text
+        assert "op='record_stop'" in status_auto.text
 
         collect_res = await tool.execute("tc-collect", {"op": "record_stop"}, None, None, ctx)
         assert not collect_res.is_error
@@ -1040,6 +1083,285 @@ async def test_record_ops_blocked_in_worker_mode(
             assert res.is_error
             assert res.details is not None
             assert res.details["code"] == ErrorCode.POLICY_DENIED.value
+        assert recording_host.requests == []
+    finally:
+        await controller.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Wave 1 remediation regression tests (M1-M4, m1-m4)
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_recording_path_refuses_foreign_global_config_dir_scratchpad(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M3: Redirected config_dir never allows writing into default_config_dir() scratchpad."""
+    global_cfg = tmp_path / "global_cfg"
+    isolated_cfg = tmp_path / "isolated_cfg"
+    work = tmp_path / "work"
+    sid = "sess12345678"
+    global_pad = global_cfg / "sessions" / sid / "scratchpad"
+    isolated_pad = isolated_cfg / "sessions" / sid / "scratchpad"
+    for d in (global_pad, isolated_pad, work):
+        d.mkdir(parents=True)
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(global_cfg))
+
+    # Active config_dir's own scratchpad is permitted
+    ok = resolve_recording_path(
+        str(isolated_pad / "ok.mp4"),
+        cwd=work,
+        config_dir=isolated_cfg,
+        session_id=sid,
+    )
+    assert ok == (isolated_pad / "ok.mp4").resolve()
+
+    # Foreign default_config_dir() scratchpad with matching session_id is refused
+    with pytest.raises(ValueError, match="config directory"):
+        resolve_recording_path(
+            str(global_pad / "cross-cfg.mp4"),
+            cwd=work,
+            config_dir=isolated_cfg,
+            session_id=sid,
+        )
+
+
+@pytest.mark.asyncio
+async def test_default_recording_dir_symlink_ancestor_and_os_errors_fail_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M4: Symlinked ancestor, non-dir collision, and permission errors never crash tool."""
+    work = tmp_path / "work"
+    work.mkdir()
+
+    # 1. Symlinked ancestor above config_dir
+    real_parent = tmp_path / "real_parent"
+    real_parent.mkdir()
+    link_parent = tmp_path / "link_parent"
+    link_parent.symlink_to(real_parent)
+    cfg_via_link = link_parent / "nested_cfg"
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(cfg_via_link))
+
+    with pytest.raises(ValueError, match="symlink"):
+        resolve_recording_path(None, cwd=work, config_dir=cfg_via_link, session_id="sess-m4")
+    assert not (real_parent / "nested_cfg" / COMPUTER_RECORDINGS_DIRNAME).exists()
+
+    # 2. Regular file colliding with <cfg_dir>/computer-recordings
+    cfg_file_collision = tmp_path / "cfg_file"
+    cfg_file_collision.mkdir()
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(cfg_file_collision))
+    host_file = RecordingMockHost(cfg_file_collision, advertise_recording=True)
+    controller_file = ComputerUseWorkerController(
+        session_id="sess-m4-file", config_dir=cfg_file_collision
+    )
+    ctx_file = ToolContext(
+        session_id="sess-m4-file", cwd=str(work), memory_config_dir=str(cfg_file_collision)
+    )
+    tool_file = build_computer_tool(ctx_file, controller_override=controller_file)
+    assert tool_file is not None
+    try:
+        (cfg_file_collision / COMPUTER_RECORDINGS_DIRNAME).write_text("not a dir", encoding="utf-8")
+        with pytest.raises(ValueError, match="not a directory"):
+            resolve_recording_path(
+                None, cwd=work, config_dir=cfg_file_collision, session_id="sess-m4-file"
+            )
+        res_file = await tool_file.execute(
+            "tc-m4-file", {"op": "record_start"}, None, None, ctx_file
+        )
+        assert res_file.is_error
+        assert res_file.details is not None
+        assert res_file.details["code"] == ErrorCode.INVALID_REQUEST.value
+        assert host_file.requests == []
+    finally:
+        await controller_file.dispose()
+        host_file.close()
+
+    # 3. Read-only config_dir (0o500) converts PermissionError into structured ToolResult error
+    if os.geteuid() != 0:
+        cfg_ro = tmp_path / "cfg_ro"
+        cfg_ro.mkdir()
+        monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(cfg_ro))
+        host_ro = RecordingMockHost(cfg_ro, advertise_recording=True)
+        controller_ro = ComputerUseWorkerController(session_id="sess-m4-ro", config_dir=cfg_ro)
+        ctx_ro = ToolContext(session_id="sess-m4-ro", cwd=str(work), memory_config_dir=str(cfg_ro))
+        tool_ro = build_computer_tool(ctx_ro, controller_override=controller_ro)
+        assert tool_ro is not None
+        os.chmod(cfg_ro, 0o500)
+        try:
+            with pytest.raises(ValueError, match="Could not prepare recordings directory"):
+                resolve_recording_path(None, cwd=work, config_dir=cfg_ro, session_id="sess-m4-ro")
+            res_ro = await tool_ro.execute("tc-m4-ro", {"op": "record_start"}, None, None, ctx_ro)
+            assert res_ro.is_error
+            assert res_ro.details is not None
+            assert res_ro.details["code"] == ErrorCode.INVALID_REQUEST.value
+            assert [req["path"] for req in host_ro.requests] == ["/status"]
+        finally:
+            os.chmod(cfg_ro, 0o700)
+            await controller_ro.dispose()
+            host_ro.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy_mode", ["corrupt", "symlink"])
+async def test_record_start_fails_closed_on_bad_policy_when_app_id_omitted(
+    recording_host: RecordingMockHost,
+    isolated_env: tuple[Path, Path],
+    policy_mode: str,
+) -> None:
+    """M1: Corrupt or symlinked computer-use-policy.json fails closed without app_id."""
+    cfg, work = isolated_env
+    policy_path = cfg / "computer-use-policy.json"
+    if policy_mode == "corrupt":
+        policy_path.write_text("{corrupt json", encoding="utf-8")
+    else:
+        target = work / "real-policy.json"
+        target.write_text('{"version": 2, "blocked_apps": []}\n', encoding="utf-8")
+        policy_path.symlink_to(target)
+
+    controller = ComputerUseWorkerController(session_id="sess-m1", config_dir=cfg)
+    ctx = ToolContext(session_id="sess-m1", cwd=str(work), memory_config_dir=str(cfg))
+    tool = build_computer_tool(ctx, controller_override=controller)
+    assert tool is not None
+    try:
+        for call_args in (
+            {"op": "record_start"},
+            {"op": "record_start", "scope": "window", "window_id": "w1"},
+        ):
+            res = await tool.execute("tc-m1", call_args, None, None, ctx)
+            assert res.is_error
+            assert res.details is not None
+            assert res.details["code"] == ErrorCode.POLICY_DENIED.value
+        assert not (cfg / COMPUTER_RECORDINGS_DIRNAME).exists()
+        assert recording_host.requests == []
+    finally:
+        await controller.dispose()
+
+
+@pytest.mark.asyncio
+async def test_record_start_enforces_confinement_root_when_path_omitted(
+    recording_host: RecordingMockHost,
+    isolated_env: tuple[Path, Path],
+    tmp_path: Path,
+) -> None:
+    """M2: Session confinement refuses omitted path when default recordings dir is outside jail."""
+    cfg, work = isolated_env
+    jail = tmp_path / "jail"
+    jail.mkdir()
+
+    controller = ComputerUseWorkerController(session_id="sess-m2", config_dir=cfg)
+    ctx = ToolContext(
+        session_id="sess-m2",
+        cwd=str(jail),
+        memory_config_dir=str(cfg),
+        confinement_root=str(jail),
+    )
+    tool = build_computer_tool(ctx, controller_override=controller)
+    assert tool is not None
+    try:
+        # Omitted path targets <cfg>/computer-recordings outside jail -> refused before mkdir/RPC
+        res_omitted = await tool.execute("tc-m2-omit", {"op": "record_start"}, None, None, ctx)
+        assert res_omitted.is_error
+        assert res_omitted.details is not None
+        assert res_omitted.details["code"] == ErrorCode.POLICY_DENIED.value
+        assert "confined" in res_omitted.text.lower()
+        assert not (cfg / COMPUTER_RECORDINGS_DIRNAME).exists()
+
+        # Explicit path outside jail -> refused
+        res_ext = await tool.execute(
+            "tc-m2-ext",
+            {"op": "record_start", "path": str(work / "outside.mp4")},
+            None,
+            None,
+            ctx,
+        )
+        assert res_ext.is_error
+        assert res_ext.details is not None
+        assert res_ext.details["code"] == ErrorCode.POLICY_DENIED.value
+        assert recording_host.requests == []
+
+        # Explicit path inside jail -> allowed
+        res_in = await tool.execute(
+            "tc-m2-in",
+            {"op": "record_start", "path": str(jail / "inside.mp4")},
+            None,
+            None,
+            ctx,
+        )
+        assert not res_in.is_error, res_in.text
+        assert res_in.details is not None
+        assert res_in.details["path"] == str((jail / "inside.mp4").resolve())
+    finally:
+        await controller.dispose()
+
+
+@pytest.mark.asyncio
+async def test_record_start_omitted_path_creates_no_dir_on_unsupported_host(
+    isolated_env: tuple[Path, Path],
+) -> None:
+    """m1: Missing screen_recording_video capability leaves zero computer-recordings dir."""
+    cfg, work = isolated_env
+    host = RecordingMockHost(cfg, advertise_recording=False)
+    controller = ComputerUseWorkerController(session_id="sess-m1-cap", config_dir=cfg)
+    ctx = ToolContext(session_id="sess-m1-cap", cwd=str(work), memory_config_dir=str(cfg))
+    tool = build_computer_tool(ctx, controller_override=controller)
+    assert tool is not None
+    try:
+        res = await tool.execute("tc-cap", {"op": "record_start"}, None, None, ctx)
+        assert res.is_error
+        assert res.details is not None
+        assert res.details["code"] == ErrorCode.CAPABILITY_UNSUPPORTED.value
+        assert not (cfg / COMPUTER_RECORDINGS_DIRNAME).exists()
+        assert [req["path"] for req in host.requests] == ["/status"]
+    finally:
+        await controller.dispose()
+        host.close()
+
+
+@pytest.mark.asyncio
+async def test_record_start_rejects_booleans_for_integer_fields_and_invalid_stop_id(
+    recording_host: RecordingMockHost,
+    isolated_env: tuple[Path, Path],
+) -> None:
+    """m3 & m4: Reject booleans on int recording fields and malformed recording_id on stop."""
+    cfg, work = isolated_env
+    controller = ComputerUseWorkerController(session_id="sess-m3m4", config_dir=cfg)
+    ctx = ToolContext(session_id="sess-m3m4", cwd=str(work), memory_config_dir=str(cfg))
+    tool = build_computer_tool(ctx, controller_override=controller)
+    assert tool is not None
+    try:
+        for field_name, bad_val in (
+            ("fps", True),
+            ("max_width", False),
+            ("timeout_s", True),
+            ("max_bytes", True),
+        ):
+            res = await tool.execute(
+                f"tc-bool-{field_name}",
+                {"op": "record_start", field_name: bad_val},
+                None,
+                None,
+                ctx,
+            )
+            assert res.is_error
+            assert res.details is not None
+            assert res.details["code"] == ErrorCode.INVALID_REQUEST.value
+
+        for bad_id in ("", "   ", "rec\x001", "rec\n1", "x" * 257):
+            res_stop = await tool.execute(
+                "tc-bad-id",
+                {"op": "record_stop", "recording_id": bad_id},
+                None,
+                None,
+                ctx,
+            )
+            assert res_stop.is_error
+            assert res_stop.details is not None
+            assert res_stop.details["code"] == ErrorCode.INVALID_REQUEST.value
+
+        assert not (cfg / COMPUTER_RECORDINGS_DIRNAME).exists()
         assert recording_host.requests == []
     finally:
         await controller.dispose()

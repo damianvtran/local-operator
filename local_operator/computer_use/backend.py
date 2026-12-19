@@ -77,6 +77,7 @@ from local_operator.computer_use.recording import (
     RECORD_DEFAULT_TIMEOUT_S,
     RECORD_STOP_MIN_RPC_TIMEOUT_S,
     SCREEN_RECORDING_VIDEO_CAPABILITY,
+    clean_optional_id,
 )
 from local_operator.computer_use.state import BUNDLE_ID, ComputerHostState, Liveness
 
@@ -1251,7 +1252,7 @@ class ComputerHostClient:
             return {"supported": True, **result}
         return result
 
-    async def _require_screen_recording_capability(
+    async def require_screen_recording_capability(
         self,
         *,
         session_id: str,
@@ -1304,14 +1305,17 @@ class ComputerHostClient:
         turn_id: str | None = None,
         worker_id: str | None = None,
         rpc_timeout_s: float = DEFAULT_CALL_TIMEOUT_S,
+        pinned_instance: str | None = None,
     ) -> RecordStartResult:
         """Start an H.264 MP4 screen recording (``POST /record/start``)."""
-        instance = await self._require_screen_recording_capability(
-            session_id=session_id,
-            turn_id=turn_id,
-            worker_id=worker_id,
-            timeout_s=rpc_timeout_s,
-        )
+        instance = pinned_instance
+        if instance is None:
+            instance = await self.require_screen_recording_capability(
+                session_id=session_id,
+                turn_id=turn_id,
+                worker_id=worker_id,
+                timeout_s=rpc_timeout_s,
+            )
         params: dict[str, Any] = {
             "path": path,
             "scope": scope,
@@ -1346,8 +1350,9 @@ class ComputerHostClient:
         timeout_s: float = RECORD_STOP_MIN_RPC_TIMEOUT_S,
     ) -> RecordStopResult:
         """Stop an active recording or collect an auto-stopped receipt (``POST /record/stop``)."""
+        clean_id = clean_optional_id("recording_id", recording_id)
         effective_timeout = max(timeout_s, RECORD_STOP_MIN_RPC_TIMEOUT_S)
-        instance = await self._require_screen_recording_capability(
+        instance = await self.require_screen_recording_capability(
             session_id=session_id,
             turn_id=turn_id,
             worker_id=worker_id,
@@ -1355,7 +1360,7 @@ class ComputerHostClient:
         )
         raw = await self.call(
             "/record/stop",
-            {"recording_id": recording_id},
+            {"recording_id": clean_id},
             session_id=session_id,
             turn_id=turn_id,
             worker_id=worker_id,
@@ -1374,7 +1379,7 @@ class ComputerHostClient:
         timeout_s: float = 10.0,
     ) -> RecordStatusResult:
         """Query live screen recording status (``POST /record/status``)."""
-        instance = await self._require_screen_recording_capability(
+        instance = await self.require_screen_recording_capability(
             session_id=session_id,
             turn_id=turn_id,
             worker_id=worker_id,
