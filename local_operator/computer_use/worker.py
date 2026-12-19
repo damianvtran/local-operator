@@ -375,6 +375,9 @@ class ComputerUseWorkerController:
         #: Direct (non-worker) lease held by the parent session in the current turn.
         self.direct_lease: ComputerLease | None = None
         self.direct_interrupted = False
+        #: Preserved direct cursor_scope when a desktop-scoped switch released its
+        #: previous lease and could not immediately re-acquire on either target.
+        self.pending_direct_cursor_scope: CursorScope | None = None
         #: Recent observation cache for coordinate/ref validation (`observation_id -> dict`).
         self._recent_observations: dict[str, dict[str, Any]] = {}
         #: Bounded in-memory frame cache for ``op="ground"`` (`observation_id -> CachedFrame`).
@@ -440,6 +443,7 @@ class ComputerUseWorkerController:
         obs_id = obs_data.get("observation_id")
         if not isinstance(obs_id, str) or not obs_id:
             return
+        self._recent_observations.pop(obs_id, None)
         self._recent_observations[obs_id] = dict(obs_data)
         # Keep bounded (last 32 observations) so memory stays tiny.
         if len(self._recent_observations) > 32:
@@ -497,14 +501,22 @@ class ComputerUseWorkerController:
     def get_cached_frame(self, observation_id: str) -> CachedFrame | None:
         return self._recent_frames.get(observation_id)
 
-    def get_latest_cached_frame(self, *, app_id: str | None = None) -> CachedFrame | None:
-        """Return the most recent cached screenshot frame (optionally filtered by ``app_id``)."""
+    def get_latest_cached_frame(
+        self,
+        *,
+        app_id: str | None = None,
+        window_id: str | None = None,
+    ) -> CachedFrame | None:
+        """Return the most recent cached screenshot frame matching optional target filters."""
         norm_filter = normalize_app_id(app_id) if app_id else None
         for cached in reversed(list(self._recent_frames.values())):
-            if norm_filter is None:
-                return cached
-            if cached.app_id and normalize_app_id(cached.app_id) == norm_filter:
-                return cached
+            if norm_filter is not None and (
+                not cached.app_id or normalize_app_id(cached.app_id) != norm_filter
+            ):
+                continue
+            if window_id and cached.window_id != window_id:
+                continue
+            return cached
         return None
 
     def get_record(self, worker_id: str) -> ComputerUseWorkerRecord | None:
@@ -1135,6 +1147,7 @@ class ComputerUseWorkerController:
         """Attention-turn teardown hook: release direct leases and optionally cancel workers."""
         lease = self.direct_lease
         self.direct_interrupted = False
+        self.pending_direct_cursor_scope = None
         if lease is not None and (turn_id is None or lease.turn_id in (None, turn_id)):
             lease_id = lease.lease_id
             self.direct_lease = None

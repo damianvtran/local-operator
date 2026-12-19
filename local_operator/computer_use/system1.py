@@ -112,7 +112,7 @@ DEFAULT_VISION_FALLBACK_ORDER: tuple[str, ...] = (
 #: Allowed action kinds returned by :meth:`System1VisualAdapter.vet_action`.
 ACTION_KINDS: tuple[str, ...] = ("read", "click", "type", "navigate", "destructive")
 ActionKind = Literal["read", "click", "type", "navigate", "destructive"]
-GroundingMode = Literal["system1_decision", "fast_vision_fallback"]
+GroundingMode = Literal["vision_ocr", "system1_decision", "fast_vision_fallback"]
 VetMode = Literal["system1_decision", "fast_vision_fallback", "unavailable"]
 
 _ERROR_BODY_CHARS = 400
@@ -268,6 +268,11 @@ def _resolve_coordinate_span(
     """
     if frame_geometry is not None:
         if isinstance(frame_geometry, FrameGeometry):
+            # Native companion hosts (e.g. macOS ScreenCaptureKit) emit exact
+            # logical desktop capture_bounds; prefer it over legacy origin/crop.
+            if frame_geometry.capture_bounds is not None:
+                cb = frame_geometry.capture_bounds
+                return (float(cb.x), float(cb.y), float(cb.width), float(cb.height))
             ox = float(frame_geometry.origin_x)
             oy = float(frame_geometry.origin_y)
             if frame_geometry.crop_rect is not None:
@@ -284,6 +289,9 @@ def _resolve_coordinate_span(
                 float(frame_geometry.model_visible.height),
             )
         if isinstance(frame_geometry, Mapping):
+            cb = _extract_rect(frame_geometry.get("capture_bounds"))
+            if cb is not None:
+                return cb.x, cb.y, cb.width, cb.height
             ox = float(frame_geometry.get("origin_x", 0.0) or 0.0)
             oy = float(frame_geometry.get("origin_y", 0.0) or 0.0)
             crop = _extract_rect(frame_geometry.get("crop_rect"))
@@ -295,6 +303,9 @@ def _resolve_coordinate_span(
             if "width" in frame_geometry and "height" in frame_geometry:
                 return ox, oy, float(frame_geometry["width"]), float(frame_geometry["height"])
         else:
+            cb = _extract_rect(getattr(frame_geometry, "capture_bounds", None))
+            if cb is not None:
+                return cb.x, cb.y, cb.width, cb.height
             ox = float(getattr(frame_geometry, "origin_x", 0.0) or 0.0)
             oy = float(getattr(frame_geometry, "origin_y", 0.0) or 0.0)
             crop = _extract_rect(getattr(frame_geometry, "crop_rect", None))

@@ -370,6 +370,23 @@ def _cursor_intent_header(
     return base64.b64encode(intent.encode("utf-8")).decode("ascii")
 
 
+def _serialize_action_for_host(action: ComputerAction) -> dict[str, Any]:
+    """Serialize a ``ComputerAction`` for ``/act`` and ``/batch`` wire delivery.
+
+    The Swift macOS companion validates every incoming action with strict
+    ``checkAllowedKeys`` allowlists and rejects unknown fields with
+    ``400 invalid_params``. Omitting default ``KeyAction.simultaneous=True``
+    and ``DragAction.cancel=False`` preserves wire compatibility with strict
+    hosts while keeping explicit non-default overrides intact.
+    """
+    payload = action.model_dump(mode="json", exclude_none=True)
+    if isinstance(action, KeyAction) and payload.get("simultaneous") is True:
+        payload.pop("simultaneous", None)
+    if isinstance(action, DragAction) and payload.get("cancel") is False:
+        payload.pop("cancel", None)
+    return payload
+
+
 class ComputerHostClient:
     """Authenticated ``proto: 1`` loopback HTTP/1.1 client for agent tool calls."""
 
@@ -1029,9 +1046,11 @@ class ComputerHostClient:
         jpeg_quality: float | None = None,
         max_edge: int | None = None,
         count: int | None = None,
+        max_frames: int | None = None,
         after_seq: int | None = None,
         window_ms: int | None = None,
         wait_ms: int | None = None,
+        include_ocr: bool | None = None,
         turn_id: str | None = None,
         worker_id: str | None = None,
         lease_id: str | None = None,
@@ -1063,12 +1082,20 @@ class ComputerHostClient:
             params["max_edge"] = int(max_edge)
         if count is not None:
             params["count"] = int(count)
+            if max_frames is None:
+                # Native Swift ObserveParams decodes ``max_frames`` while older
+                # hosts read ``count``; mirror cleanly so burst caps take effect.
+                params["max_frames"] = int(count)
+        if max_frames is not None:
+            params["max_frames"] = int(max_frames)
         if after_seq is not None:
             params["after_seq"] = int(after_seq)
         if window_ms is not None:
             params["window_ms"] = int(window_ms)
         if wait_ms is not None:
             params["wait_ms"] = int(wait_ms)
+        if include_ocr is not None:
+            params["include_ocr"] = bool(include_ocr)
         raw = await self.call(
             "/observe",
             params,
@@ -1101,7 +1128,7 @@ class ComputerHostClient:
     ) -> Receipt:
         self._validate_actions_for_host([action])
         params: dict[str, Any] = {
-            "action": action.model_dump(mode="json", exclude_none=True),
+            "action": _serialize_action_for_host(action),
             "settle": settle,
         }
         if target is not None:
@@ -1140,7 +1167,7 @@ class ComputerHostClient:
     ) -> dict[str, Any]:
         self._validate_actions_for_host(actions)
         params: dict[str, Any] = {
-            "actions": [a.model_dump(mode="json", exclude_none=True) for a in actions],
+            "actions": [_serialize_action_for_host(a) for a in actions],
             "settle": settle,
         }
         if target is not None:

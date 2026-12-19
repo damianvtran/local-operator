@@ -659,7 +659,12 @@ MEASURED_TOKENS: dict[str, int] = {
     # 1911 -> 1946 (+35 net deferred tokens in tool://computer after tightening
     # verbose parameter prose to keep combined #5494 + #5447 docs under the
     # 8 KiB soft cap; 0 upfront prompt tokens; no other tool moved).
-    "computer": 1946,
+    # RE-MEASURED 2026-12-19 via this ledger (computer dogfood UX + Vision OCR):
+    # 1946 -> 2072 (+126 deferred tokens for include_ocr, mode='ocr', Vision OCR
+    # grounding, all 9 compact 1-line action schemas, seamless multi-app desktop
+    # switching, window_off_space recovery, and display demo recording recipe;
+    # 8,055 chars of 8,192 cap; deferred so start-of-session wire budget unchanged).
+    "computer": 2072,
     "console": 1228,
     # The ordered-hunks and anchor-line descriptions were shortened without
     # changing their contract; this is the measured tool://edit cost (347 -> 326).

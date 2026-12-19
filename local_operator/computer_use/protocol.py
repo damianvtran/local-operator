@@ -76,7 +76,7 @@ PermissionName: TypeAlias = Literal[
 ]
 SettleMode: TypeAlias = Literal["none", "change", "idle"]
 ObserveMode: TypeAlias = Literal[
-    "ax", "ax_diff", "window_screenshot", "screenshot", "stream_frames"
+    "ax", "ax_diff", "window_screenshot", "screenshot", "stream_frames", "ocr"
 ]
 ObserveFormat: TypeAlias = Literal["png", "jpeg"]
 KeyPhase: TypeAlias = Literal["press", "down", "up"]
@@ -160,6 +160,7 @@ class ErrorCode(str, enum.Enum):
     BATCH_FAILED = "batch_failed"
     APP_NOT_FOUND = "app_not_found"
     WINDOW_NOT_FOUND = "window_not_found"
+    WINDOW_OFF_SPACE = "window_off_space"
     RECORDING_ACTIVE = "recording_active"
     RECORDING_NOT_FOUND = "recording_not_found"
     CAPABILITY_UNSUPPORTED = "capability_unsupported"
@@ -345,6 +346,9 @@ class Window(_WireModel):
     focused: bool = False
     minimized: bool = False
     onscreen: bool = True
+    is_main: bool | None = None
+    has_ax_window: bool | None = None
+    layer: int | None = None
 
 
 class App(_WireModel):
@@ -445,9 +449,11 @@ class CoordinateSpace(_WireModel):
 class FrameGeometry(_WireModel):
     native: CoordinateSpace
     model_visible: CoordinateSpace
-    # Optional logical display origin and crop sub-rectangle for multi-display /
-    # window-cropped frames. Defaults preserve 100% backwards compatibility with
-    # existing proto: 1 payloads that omit these fields.
+    # Optional logical desktop capture bounds emitted by native companion hosts
+    # (e.g. macOS ScreenCaptureKit window/display bounds) alongside legacy
+    # display origin and crop sub-rectangle fields. Defaults preserve 100%
+    # backwards compatibility with existing proto: 1 payloads that omit them.
+    capture_bounds: Rect | None = None
     origin_x: float = 0.0
     origin_y: float = 0.0
     crop_rect: Rect | None = None
@@ -482,8 +488,14 @@ class StreamTelemetry(_WireModel):
 
     target_fps: int | None = Field(default=None, ge=1, le=60)
     actual_fps: float | None = Field(default=None, ge=0.0)
+    delivered_fps: float | None = Field(default=None, ge=0.0)
     dropped_frames: int = Field(default=0, ge=0)
     ring_capacity: int | None = Field(default=None, ge=1)
+    latest_seq: int | None = Field(default=None, ge=0)
+    dropped_ring_overwrite: int | None = Field(default=None, ge=0)
+    dropped_secure_input: int | None = Field(default=None, ge=0)
+    capture_to_encode_ms: float | None = Field(default=None, ge=0.0)
+    ring_bytes: int | None = Field(default=None, ge=0)
     paused: bool = False
 
 
@@ -515,9 +527,11 @@ class ObserveParams(_WireModel):
     jpeg_quality: float | None = Field(default=None, ge=0.1, le=1.0)
     max_edge: int | None = Field(default=None, ge=64, le=4096)
     count: int | None = Field(default=None, ge=1, le=8)
+    max_frames: int | None = Field(default=None, ge=1, le=8)
     after_seq: int | None = Field(default=None, ge=0)
     window_ms: int | None = Field(default=None, ge=1, le=30_000)
     wait_ms: int | None = Field(default=None, ge=0, le=30_000)
+    include_ocr: bool | None = None
 
 
 class LeaseParams(_WireModel):
@@ -554,6 +568,35 @@ class Frame(_WireModel):
     pts_ns: int | None = Field(default=None, ge=0)
 
 
+class StreamFrameItem(_WireModel):
+    """Sequenced stream frame item emitted by native hosts in ``Observation.frames``."""
+
+    seq: int = Field(ge=0)
+    pts_ns: int = Field(ge=0)
+    captured_at: float
+    frame: Frame
+
+
+class OcrBlock(_WireModel):
+    """On-device Vision OCR text block with top-left coordinates.
+
+    ``bounds`` lives in ``frame.geometry.model_visible`` pixel space,
+    ``normalized_bounds`` is top-left ``[0..1]`` normalized, and optional
+    ``desktop_bounds`` is in top-left logical desktop space.
+    """
+
+    text: str
+    confidence: float = Field(ge=0.0, le=1.0)
+    bounds: Rect
+    normalized_bounds: Rect
+    desktop_bounds: Rect | None = None
+
+
+def unwrap_stream_frame(item: Frame | StreamFrameItem) -> Frame:
+    """Return the underlying :class:`Frame` for either raw or wrapped stream items."""
+    return item.frame if isinstance(item, StreamFrameItem) else item
+
+
 class Observation(_WireModel):
     observation_id: Identifier
     target: Target | None = None
@@ -561,8 +604,10 @@ class Observation(_WireModel):
     mode: ObserveMode
     tree: Tree | None = None
     frame: Frame | None = None
-    frames: tuple[Frame, ...] | None = None
+    frames: tuple[Frame | StreamFrameItem, ...] | None = None
     stream_telemetry: StreamTelemetry | None = None
+    ocr_blocks: tuple[OcrBlock, ...] | None = None
+    ocr_latency_ms: float | None = Field(default=None, ge=0.0)
     window_title: str | None = None
     secure_input: bool = False
 
@@ -859,9 +904,9 @@ def validate_action_for_observation(
             f"current observation {observation.observation_id!r}"
         )
     if isinstance(action, (ClickAction, DoubleClickAction, DragAction, ScrollAction)):
-        candidate_frames = ([observation.frame] if observation.frame is not None else []) + list(
-            observation.frames or ()
-        )
+        candidate_frames = ([observation.frame] if observation.frame is not None else []) + [
+            unwrap_stream_frame(item) for item in (observation.frames or ())
+        ]
         frame = next((f for f in candidate_frames if f.frame_id == action.frame_id), None)
         if frame is None:
             raise ValueError(
@@ -1143,9 +1188,12 @@ __all__ = [
     "Node",
     "ObserveFormat",
     "ObserveParams",
+    "OcrBlock",
     "Point",
+    "StreamFrameItem",
     "StreamTelemetry",
     "unsupported_keys_for_platform",
+    "unwrap_stream_frame",
     "Observation",
     "ObserveMode",
     "PasteTextAction",
