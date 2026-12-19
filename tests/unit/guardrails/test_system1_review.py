@@ -40,6 +40,8 @@ def test_dangerous_delete_instructions_cover_known_safe_developer_patterns() -> 
     assert "glab mr merge ... && git worktree remove ..." in instructions
     # Worktree safety and real empty-expansion recursive delete invariants remain blocked.
     assert "currently BUSY" in instructions
+    assert "owning session running" in instructions
+    assert "locked" in instructions
     assert "uncommitted source work" in instructions
     assert "sensitive ignored files (.env/key/pem/secret)" in instructions
     assert "nested git repositories" in instructions
@@ -59,12 +61,16 @@ def test_dangerous_delete_verdict_and_empty_expansion_criteria_are_calibrated() 
     assert "sourced-script" in allow_criterion
     assert "single-file redirections" in allow_criterion
     assert "post-merge idle worktree removal" in allow_criterion
+    assert "owning session running" in allow_criterion
+    assert "not locked" in allow_criterion
     assert (
         "'non-sensitive ignored entries; no sensitive files or nested repos detected'"
         in allow_criterion
     )
     assert "cannot prove regenerable" not in allow_criterion
 
+    assert "owning session running" in block_criterion
+    assert "locked" in block_criterion
     assert "sensitive ignored files (.env/key/pem/secret)" in block_criterion
     assert "nested git repositories" in block_criterion
     assert "unreadable ignored payload" in block_criterion

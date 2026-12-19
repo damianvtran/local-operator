@@ -1869,6 +1869,12 @@ def _regenerable(name: str) -> bool:
 #: file named ``.DS_Store`` is someone's data and stays held.
 _OS_METADATA_FILES = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})
 
+#: Dependency/package-store directories on :data:`_REGENERABLE` that commonly
+#: hold tens of thousands of third-party files with names like ``secrets.pyi``
+#: or ``cacert.pem``; skip sensitive-filename matching inside them while still
+#: scanning for nested repositories and readability.
+_PACKAGE_STORE_DIRS = frozenset({"node_modules", ".venv", "venv", ".pnpm-store", ".eggs", ".tox"})
+
 
 def _own_tree_sheds(physical: str) -> bool:
     """May removal of a ledger-proven OWN tree take this ignored entry? (#4493)
@@ -4205,11 +4211,23 @@ def _classify_unverified_ignored(
     """
     trimmed = entry.rstrip("/")
     parts = [p for p in trimmed.split("/") if p]
+    if not parts:
+        return "unreadable"
+    physical = os.path.join(real, trimmed)
+    # Fail closed if a symlinked parent (or path traversal) escapes the
+    # worktree root so we never walk or classify files outside the checkout.
+    try:
+        real_root = os.path.realpath(real)
+        parent = os.path.realpath(os.path.dirname(physical))
+    except (OSError, ValueError):
+        return "unreadable"
+    root_prefix = real_root.rstrip(os.sep) + os.sep
+    if parent != real_root and not parent.startswith(root_prefix):
+        return "unreadable"
     if _sensitive_ignored_parts(parts):
         return "sensitive"
     if any(p.casefold() == ".git" for p in parts):
         return "nested_repo"
-    physical = os.path.join(real, trimmed)
     try:
         st = os.lstat(physical)
     except OSError:
@@ -4232,19 +4250,44 @@ def _classify_unverified_ignored(
                 limit=_MERGED_WALK_ENTRIES,
             )
         return "other"
-    if not stat.S_ISDIR(st.st_mode):
-        return "other"
     name = os.path.basename(physical)
-    # Known regenerable build/cache dirs (node_modules, .venv, target, ...) can
-    # hold tens of thousands of package files (e.g. ``secret.py``), so only
-    # scan for nested repos and readability there (matching
-    # ``_plain_non_sensitive_sheds``). Exclude ``_OS_METADATA_FILES`` so a
-    # spoofed directory named ``.DS_Store`` still undergoes sensitive scanning.
-    if name in _REGENERABLE and name not in _OS_METADATA_FILES:
+    type_bound = name in _OS_METADATA_FILES or name.startswith("._") or name == "next-env.d.ts"
+    if not stat.S_ISDIR(st.st_mode):
+        # Type-bound OS/framework metadata names are only safe as regular files;
+        # a FIFO, socket, or device under that name fails closed.
+        if type_bound and not stat.S_ISREG(st.st_mode):
+            return "unreadable"
+        return "other"
+    if type_bound:
+        # A spoofed directory under a type-bound file name (e.g. ``.DS_Store/``
+        # or ``next-env.d.ts/``) still scans for sensitive files and nested
+        # repos first, then fails closed to ``"unreadable"`` rather than
+        # labeling non-matching contents as harmless non-sensitive output.
+        kind = _scan_dir_kind(
+            physical,
+            check_sensitive=True,
+            in_terraform=_TERRAFORM_DATA_DIR in parts,
+            limit=_PYCACHE_SCAN_LIMIT,
+        )
+        return "unreadable" if kind == "other" else kind
+    # Package-store directories (node_modules, .venv, ...) hold tens of
+    # thousands of third-party files with names like ``secrets.pyi`` or
+    # ``cacert.pem``; scan only for nested repositories and readability there.
+    if name in _PACKAGE_STORE_DIRS:
         return _scan_dir_kind(
             physical,
             check_sensitive=False,
             in_terraform=False,
+            limit=_MERGED_WALK_ENTRIES,
+        )
+    # Non-package-store regenerable build/cache dirs (build, dist, target, ...)
+    # still undergo sensitive-file scanning with the larger walk bound so a
+    # hand-placed ``build/.env`` is caught without overflowing large build trees.
+    if name in _REGENERABLE:
+        return _scan_dir_kind(
+            physical,
+            check_sensitive=True,
+            in_terraform=_TERRAFORM_DATA_DIR in parts,
             limit=_MERGED_WALK_ENTRIES,
         )
     return _scan_dir_kind(

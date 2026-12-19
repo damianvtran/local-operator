@@ -3429,6 +3429,44 @@ def _rank_target(
                 return _plain_tracked_deletions_hold(
                     target, unstaged_only=plain_payload.get("unstaged_deletions_only", False)
                 )
+            idle = activity.pr_state == "none" and not activity.owners_running
+            # OWN + CLEAN does not need the forge (operator escalation
+            # 2026-11-11, session 99c51054bdbd): ``git worktree remove --force``
+            # of its own clean tree for MERGED #1858 was refused twice, once
+            # because "PR state unknown (gh lookup timed out)" sent it to the
+            # judge and the judge then timed out (20 s). What the PR lookup
+            # protects is OTHER people's work in the tree (the 2026-11-09
+            # incident: a tree under QA); for a tree the ledger proves this
+            # session created, with nothing uncommitted and no other running
+            # owner, removal loses nothing (the branch ref survives) whatever
+            # gh says. A KNOWN open PR still refuses above; only an unknown
+            # state is waived, and only here. A dirty own tree, a foreign tree
+            # and an unproven path keep the judge, and a judge timeout there
+            # stays a refusal.
+            own_idle = not activity.owners_running and activity.pr_state in ("none", "unknown")
+            if relation == "kin":
+                # A sibling's tree never gets #3816's unknown-PR waiver: that
+                # waiver rests on the caller having made the tree itself.
+                own_idle = own_idle and activity.pr_state == "none"
+            busy_hold_eligible = (
+                not notes
+                and not _finished_route_barred(path, prot)
+                and (idle or (own is not None and relation != "kin" and own_idle))
+            )
+            if state == "busy" and transient_busy and busy_hold_eligible:
+                # Deterministically hold an otherwise-eligible compound
+                # ``git worktree remove`` while a confirmed live process holds
+                # a cwd inside (no open PR, no running owner, no unreadable
+                # inventory/hidden pid) without spending a judge call — checked
+                # before ignored-entry inventory so ``HOLD_BUSY`` is never
+                # shadowed by ``_plain_ignored_hold``.
+                return RankedTarget(
+                    target,
+                    Risk.HIGH,
+                    f"a git repository root; linked worktree state: {state_text}; {facts}",
+                    cleanup_hold=True,
+                    hold_conditions=(HOLD_BUSY,),
+                )
             if plain_payload is not None:
                 # Own trees (this session, its descendants, or an ancestor that
                 # delegated the cleanup: ``owned_record``'s family) may shed
@@ -3515,6 +3553,14 @@ def _rank_target(
                         hold_conditions=(HOLD_IGNORED_UNREADABLE,),
                     )
                 if inventory.unverified_ignored:
+                    detail_parts: list[str] = []
+                    if own is not None:
+                        detail_parts.append(own[0])
+                    if state not in ("clean", "dirty"):
+                        detail_parts.append(state_text)
+                    if facts:
+                        detail_parts.append(facts)
+                    detail = "".join(f"; {part}" for part in detail_parts)
                     # Route remaining sensitive/nested-repo ignored entries to
                     # Risk.HIGH (judge) without ``cleanup_hold=True`` so the
                     # judge/operator can review them normally; keep
@@ -3523,41 +3569,16 @@ def _rank_target(
                         target,
                         inventory.unverified_ignored,
                         inventory.changes,
+                        detail=detail,
                         sensitive=inventory.sensitive_ignored,
                         nested_repo=inventory.nested_repo_ignored,
                         unreadable=inventory.unreadable_ignored,
                         classified=True,
                     )
-            idle = activity.pr_state == "none" and not activity.owners_running
-            # OWN + CLEAN does not need the forge (operator escalation
-            # 2026-11-11, session 99c51054bdbd): ``git worktree remove --force``
-            # of its own clean tree for MERGED #1858 was refused twice, once
-            # because "PR state unknown (gh lookup timed out)" sent it to the
-            # judge and the judge then timed out (20 s). What the PR lookup
-            # protects is OTHER people's work in the tree (the 2026-11-09
-            # incident: a tree under QA); for a tree the ledger proves this
-            # session created, with nothing uncommitted and no other running
-            # owner, removal loses nothing (the branch ref survives) whatever
-            # gh says. A KNOWN open PR still refuses above; only an unknown
-            # state is waived, and only here. A dirty own tree, a foreign tree
-            # and an unproven path keep the judge, and a judge timeout there
-            # stays a refusal.
-            own_idle = not activity.owners_running and activity.pr_state in ("none", "unknown")
-            if relation == "kin":
-                # A sibling's tree never gets #3816's unknown-PR waiver: that
-                # waiver rests on the caller having made the tree itself.
-                own_idle = own_idle and activity.pr_state == "none"
-            if (
-                state == "busy"
-                and transient_busy
-                and not notes
-                and not _finished_route_barred(path, prot)
-                and (idle or (own is not None and relation != "kin" and own_idle))
-            ):
-                # Deterministically hold an otherwise-eligible compound
-                # ``git worktree remove`` while a confirmed live process holds
-                # a cwd inside (no open PR, no running owner, no unreadable
-                # inventory/hidden pid) without spending a judge call.
+            if state == "busy" and transient_busy and busy_hold_eligible:
+                # Re-check after ``plain_payload`` in case a live cwd holder
+                # entered between the first ``worktree_state`` call and the
+                # post-relaxation re-verification above.
                 return RankedTarget(
                     target,
                     Risk.HIGH,
