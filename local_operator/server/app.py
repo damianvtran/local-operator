@@ -90,6 +90,7 @@ from local_operator.server.routes import (
     desktop_radient,
     desktop_remote_compute,
     desktop_runtimes,
+    desktop_search,
     desktop_session_files,
     desktop_sessions,
     desktop_settings_intents,
@@ -1815,6 +1816,7 @@ app.include_router(desktop_lifecycle.router)
 # `/v1/desktop/mcp` and its two POSTs: literal paths, no collision with the
 # session-scoped `/v1/desktop/sessions/{id}/mcp` above.
 app.include_router(desktop_mcp.router)
+app.include_router(desktop_search.router)
 app.include_router(desktop_radient.router)
 app.include_router(desktop_account_profile.router)
 # `/v1/desktop/tunnel` is a literal path, so it collides with nothing above it

@@ -7,7 +7,6 @@ import hashlib
 import inspect
 import json
 import os
-import uuid
 from typing import Any, Callable
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -33,7 +32,8 @@ from local_operator.web_search.models import (
     SearchResponse,
     WebSearchSettings,
 )
-from local_operator.web_search.providers import PROVIDERS, tavily_response_from_payload
+from local_operator.web_search.oauth import signed_in_endpoints
+from local_operator.web_search.providers import PROVIDERS
 from local_operator.web_search.service import (
     WebSearchService,
     coerce_search_settings,
@@ -73,7 +73,7 @@ class WebSearchParams(BaseModel):
     max_results: int = Field(default=5, ge=1, le=20, description="Results to return.")
     provider: SearchProviderId | None = Field(
         default=None,
-        description="Use one enabled provider instead of load balancing.",
+        description="Use only this enabled provider.",
     )
 
 
@@ -226,115 +226,6 @@ async def _search_or_abort(service_call, signal: AbortSignal | None):
         await asyncio.gather(search_task, abort_task, return_exceptions=True)
 
 
-def _parse_tavily_mcp_text(text: str) -> dict[str, Any]:
-    """Parse the official Tavily MCP's unescaped ``formatResults`` text."""
-    answer: list[str] = []
-    results: list[dict[str, str]] = []
-    current: dict[str, str] = {}
-    in_results = False
-    phase: str | None = None
-    previous_blank = False
-
-    def finish() -> None:
-        nonlocal current
-        if current.get("url"):
-            content = current.get("content")
-            if content is not None:
-                current["content"] = content.strip()
-            results.append(current)
-        current = {}
-
-    for raw_line in text.replace("\r\n", "\n").splitlines():
-        line = raw_line.strip()
-        if not line:
-            if phase == "content" and current.get("content"):
-                current["content"] += "\n"
-            previous_blank = True
-            continue
-        if line == "Detailed Results:":
-            in_results = True
-            phase = None
-        elif not in_results and line.startswith("Answer:"):
-            answer.append(line.removeprefix("Answer:").strip())
-            phase = "answer"
-        elif not in_results and phase == "answer":
-            answer.append(line)
-        elif in_results and previous_blank and line.startswith("Title:"):
-            # Official records begin with a blank line before Title. Content is
-            # unescaped, so Title:/URL: text inside an ordinary snippet must
-            # remain content rather than becoming a forged source record.
-            finish()
-            current["title"] = line.removeprefix("Title:").strip()
-            phase = "metadata"
-        elif phase == "metadata" and line.startswith("ID:"):
-            pass
-        elif phase == "metadata" and line.startswith("URL:"):
-            current["url"] = line.removeprefix("URL:").strip()
-        elif phase == "metadata" and line.startswith("Content:"):
-            current["content"] = line.removeprefix("Content:").strip()
-            phase = "content"
-        elif phase == "content":
-            current["content"] = " ".join(part for part in (current.get("content"), line) if part)
-        previous_blank = False
-    finish()
-    if not results:
-        raise RuntimeError("Tavily OAuth MCP returned no parseable results")
-    return {"answer": " ".join(answer).strip() or None, "results": results}
-
-
-def _tavily_mcp_payload(result: ToolResult) -> dict[str, Any]:
-    """Normalize official prose plus structured payloads from other servers."""
-    server_result = (result.details or {}).get("server_result")
-    if isinstance(server_result, dict):
-        structured = server_result.get("structuredContent")
-        if not isinstance(structured, dict):
-            structured = server_result.get("structured_content")
-        if isinstance(structured, dict):
-            return structured
-    try:
-        payload = json.loads(result.text)
-    except json.JSONDecodeError:
-        return _parse_tavily_mcp_text(result.text)
-    if not isinstance(payload, dict):
-        raise RuntimeError("Tavily OAuth MCP returned a non-object response")
-    return payload
-
-
-def _tavily_oauth_delegate(
-    context: ToolContext | None,
-    signal: AbortSignal | None,
-    on_update: Callable[[AgentToolUpdate], None] | None,
-):
-    """Reuse the session's connected Tavily MCP tool when OAuth is configured."""
-    if context is None:
-        return None
-    tool = context.delegated_tools.get("mcp__tavily_search")
-    if not isinstance(tool, AgentTool):
-        return None
-
-    async def search(query: str, limit: int) -> SearchResponse:
-        result = await tool.execute(
-            f"web-search-tavily-{uuid.uuid4().hex}",
-            {"query": query, "max_results": limit, "search_depth": "basic"},
-            signal,
-            on_update,
-            # ``_tavily_mcp_payload`` parses this result's text (JSON first,
-            # then the official server's prose), so the MCP manager must hand
-            # it back exactly as the server wrote it: were a strict server
-            # schema ever to stop declaring one of the three keys above, the
-            # manager's dropped-argument note would trail the body, defeat the
-            # JSON parse and end up inside the last result's snippet. A
-            # per-call copy, so the caller's own context is left as it was.
-            context.model_copy(update={"result_parsed_by_harness": True}),
-        )
-        if result.is_error:
-            raise RuntimeError(result.text or "Tavily OAuth MCP search failed")
-        payload = _tavily_mcp_payload(result)
-        return tavily_response_from_payload(payload, auth_mode="oauth-mcp", limit=limit)
-
-    return search
-
-
 #: The refusal a call gets while ``web_search.enabled`` is false. Names the
 #: key and the page that flips it, so the model (and the human reading the
 #: card) can tell a policy refusal from a provider outage.
@@ -473,7 +364,6 @@ async def execute_web_search(
     service = WebSearchService(
         settings,
         config_dir(),
-        tavily_oauth_search=_tavily_oauth_delegate(context, signal, on_update),
         io=context.web_io if context is not None else None,
         restrict_to=restrict_to,
     )
@@ -486,10 +376,10 @@ async def execute_web_search(
     try:
         # Credentials are resolved anew for each invocation. Only a digest
         # scopes duplicate work; no secret values enter keys or diagnostics.
-        # OAuth delegates capture per-call signals/events, so they retain
-        # independent calls rather than borrowing another caller's lifecycle.
+        # Never reuse another caller's signed-in work across account or
+        # refresh changes. OAuth grants do not enter the coalescing digest.
         io = context.web_io if context is not None else None
-        if io is not None and service.tavily_oauth_search is None:
+        if io is not None and not signed_in_endpoints(service.config_dir):
             # The restriction is part of the key: a latched session's query
             # must never coalesce onto (or lend its query to) an unrestricted
             # call walking an answer engine.
@@ -555,9 +445,8 @@ def build_web_search_tool(context: ToolContext | None = None) -> AgentTool | Non
         name="web_search",
         label="Web Search",
         description=(
-            # "load balancing" lives only in the ``provider`` parameter's
-            # description, which names it as the default that parameter
-            # overrides; repeating it here cost ~10 billed tokens per turn.
+            # The tool explains the default; the provider field explains the
+            # override. Both descriptions are billed on every turn.
             "Search the public web with automatic provider fallback. "
             # "with `query`" carries the web_fetch passage steer to the moment
             # a search result is about to be opened; kept to three words
@@ -565,12 +454,6 @@ def build_web_search_tool(context: ToolContext | None = None) -> AgentTool | Non
             "Results include bounded snippets and source URLs; use `web_fetch` with "
             "`query` (or `read <url>`) for a result's full page. Run independent "
             "searches in one turn, in parallel."
-            # No provider sentence here: the ``provider`` parameter's own
-            # description already says it forces one enabled source instead of
-            # load balancing. Dropping the duplicate (-77 chars) pays for the
-            # nine native vendor ids PR #4569 adds to that enum, so the start
-            # context stays under scripts/bench_context_budget.py's ceiling;
-            # the second trim (-41 chars) restores headroom after main grew.
         ),
         parameters=WebSearchParams.model_json_schema(),
         approval_tier="read",

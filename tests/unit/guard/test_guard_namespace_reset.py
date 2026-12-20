@@ -30,6 +30,12 @@ from local_operator.guard import posture as pst
 from local_operator.guard import producers as P
 from local_operator.network import approvals as A
 
+if __name__ != "__main__":
+    # Only pytest needs the fixture. Standalone crash children may not have the tests package.
+    from tests.unit.guard._prompt_login import (  # noqa: F401 - autouse
+        synthetic_guard_login,
+    )
+
 _DAY = dt.date(2026, 11, 27)
 
 
@@ -400,10 +406,10 @@ def test_two_observers_reject_lower_status_and_stale_cleanup(tmp_path: Path) -> 
     marker_committed, let_slow_finish = threading.Event(), threading.Event()
     reconcile = slower._reconcile_namespace
 
-    def paused_reconcile(epoch: int) -> bool:
+    def paused_reconcile(status: C._AuthenticatedNamespaceStatus) -> bool:
         marker_committed.set()
         assert let_slow_finish.wait(10)
-        return reconcile(epoch)
+        return reconcile(status)
 
     with patch.object(slower, "_reconcile_namespace", side_effect=paused_reconcile):
         with ThreadPoolExecutor(max_workers=1) as executor:

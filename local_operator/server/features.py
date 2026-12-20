@@ -457,6 +457,8 @@ def static_feature_flags() -> dict[str, Any]:
         # `/mcp ` argument list against a document with no verbs, where
         # every row would be invented client-side.
         "mcp_catalog": 2,
+        # Sessionless search credentials, including browser sign-in and cancellation.
+        "search_providers": 1,
         # The curated desktop Plugins shelf and its fixed, local-only installs.
         "plugins": 1,
         "radient": 1,

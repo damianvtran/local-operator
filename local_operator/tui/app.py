@@ -54094,6 +54094,7 @@ class OperatorApp(App[None]):
             SearchProviderId,
             SearchStrategy,
         )
+        from local_operator.web_search.oauth import OAUTH_ENDPOINTS
         from local_operator.web_search.providers import (
             provider_landing_line,
             provider_order_note,
@@ -54159,7 +54160,8 @@ class OperatorApp(App[None]):
                         ),
                         (
                             "setup (shell)",
-                            "local-operator search setup tavily --oauth|--api-key",
+                            "local-operator search setup <provider> --oauth "
+                            f"({', '.join(OAUTH_ENDPOINTS)})",
                         ),
                         (
                             "API keys (shell)",
@@ -54266,9 +54268,16 @@ class OperatorApp(App[None]):
                 if provider not in PROVIDER_IDS:
                     notice(f"unknown search provider: {provider}", "warning")
                     return
-                if provider == "tavily":
+                if provider in OAUTH_ENDPOINTS:
+                    # A sign-in is optional for the keyless MCP services. Keep
+                    # those free defaults visible beside both paid alternatives.
+                    prefix = (
+                        f"{provider} works keyless (free MCP tier); "
+                        if provider in ("exa", "parallel")
+                        else ""
+                    )
                     notice(
-                        "run in a shell: local-operator search setup tavily "
+                        f"{prefix}run in a shell: local-operator search setup {provider} "
                         "--oauth (or --api-key)"
                     )
                 elif provider == "searxng":
@@ -54285,18 +54294,8 @@ class OperatorApp(App[None]):
                         "deepseek`; it joins the chain automatically in the paid "
                         "band, after every free provider"
                     )
-                elif provider in ("brave", "exa", "serpapi", "parallel", "perplexity"):
-                    if provider in ("exa", "parallel"):
-                        # Their keyless MCP tier is the default, so `--api-key` is an
-                        # upgrade rather than a requirement -- saying otherwise would
-                        # send a user hunting for a credential they do not need.
-                        notice(
-                            f"{provider} works keyless (free MCP tier); run in a shell: "
-                            f"local-operator search setup {provider} --api-key to raise "
-                            "the limits"
-                        )
-                    else:
-                        notice(f"run in a shell: local-operator search setup {provider} --api-key")
+                elif provider in ("brave", "serpapi"):
+                    notice(f"run in a shell: local-operator search setup {provider} --api-key")
                 else:
                     notice("DuckDuckGo needs no setup; use /search enable duckduckgo")
                 return

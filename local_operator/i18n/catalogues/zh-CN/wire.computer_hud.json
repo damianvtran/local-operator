@@ -1,0 +1,4 @@
+{
+  "wire.computer_hud.turn_failed.step": "未能完成",
+  "wire.computer_hud.turn_failed.text": "在我回答之前出了问题。请重试，或查看会话了解详情。"
+}

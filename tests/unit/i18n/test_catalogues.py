@@ -262,6 +262,8 @@ def test_shipped_wire_namespaces_exist() -> None:
         # no audited catalogue's hash moves; all seven locales carry it with
         # independent audit ledger receipts.
         "wire.vpn",
+        # Computer HUD failure card (turn ended with no answer); all seven locales audited.
+        "wire.computer_hud",
     }
     for namespace in _PENDING_EXTRACTION:
         assert catalogues.load_catalogue("en", namespace) == {}

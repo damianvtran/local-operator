@@ -1,0 +1,4 @@
+{
+  "wire.computer_hud.turn_failed.step": "Impossible de terminer",
+  "wire.computer_hud.turn_failed.text": "Un problème est survenu avant que je puisse répondre. Réessayez ou consultez la session pour plus de détails."
+}

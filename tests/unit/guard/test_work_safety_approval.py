@@ -54,6 +54,7 @@ from local_operator.teams import TeamEditFields, TeamRegistry
 from local_operator.tools.builtin import execute_ask
 from local_operator.tui.theme import tcss_variable_map
 from local_operator.tui.widgets.guard_view import DEBOUNCE_S, GuardScreen
+from tests.unit.guard._prompt_login import synthetic_guard_login  # noqa: F401 - autouse
 
 TENANT = "ten_acme"
 ACCOUNT = "acct_alice"
@@ -919,6 +920,21 @@ def test_sqlite_v4_to_v5_migration_and_offers_negotiation_never_sends_processor(
         # Offer persisted; non-admitted caller refused before signing.
         offer = host.optional_offer(TENANT)
         assert offer is not None and offer.item == C.SCOPE_WORK_SAFETY
+        with monkeypatch.context() as switched:
+            switched.setattr(C, "_prompt_account", lambda *_: "another-member")
+            assert host.optional_offer(TENANT) is None
+            assert not host.decline_optional(TENANT, expected_digest=offer.local_digest)
+            assert (
+                host.accept_optional(
+                    TENANT,
+                    C.SCOPE_WORK_SAFETY,
+                    capability=True,
+                    signature=None,
+                    source="tui",
+                    expected_digest=offer.local_digest,
+                ).status
+                == "refused"
+            )
         refused = host.accept_optional(
             TENANT,
             C.SCOPE_WORK_SAFETY,

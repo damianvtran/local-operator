@@ -746,6 +746,8 @@ export type MessageParams = {
   "wire.computer.opened": undefined;
   "wire.computer.opening": undefined;
   "wire.computer.unverified": undefined;
+  "wire.computer_hud.turn_failed.step": undefined;
+  "wire.computer_hud.turn_failed.text": undefined;
   "wire.console.description": undefined;
   "wire.console.max_live.help": undefined;
   "wire.console.max_live.label": undefined;

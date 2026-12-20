@@ -4096,6 +4096,7 @@ async def _op_worker_steer(oc: _OpContext) -> ToolResult:
     except StaleEscalationError:
         return ToolResult(
             tool_call_id=_CURRENT_CALL_ID.get(),
+            tool_name="computer",
             content=[TextContent(text=json.dumps({"ok": False, "error": "stale_escalation"}))],
             is_error=True,
             details={"ok": False, "error": "stale_escalation"},
@@ -4152,6 +4153,7 @@ async def _op_ask_executive(oc: _OpContext) -> ToolResult:
     if not outcome.get("ok"):
         return ToolResult(
             tool_call_id=_CURRENT_CALL_ID.get(),
+            tool_name="computer",
             content=[TextContent(text=json.dumps(outcome))],
             is_error=True,
             details=outcome,

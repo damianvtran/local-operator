@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "locale": "ru",
+  "namespace": "wire.computer_hud",
+  "history_sha256": "4c1ec56b556e05d481d006f62dc6eaa4e2aa912c0ccf0a34bbf41109323d32ef",
+  "entries": [
+    {
+      "locale": "ru",
+      "namespace": "wire.computer_hud",
+      "source_sha256": "ea7d3180e6ebd1ada5281d67f60e11e83a97ee4a76807f47833417bf77c7617f",
+      "context_sha256": "4a8cfb591d5f78a78e6b2ad96157910f9dfe9f0987fe850e1c5d07806d3b6743",
+      "target_sha256": "b6429673a6affddf6d153e9cc21f489ac9fa2624ae35a3ed572794c42ad2422c",
+      "translator": {
+        "agent": "coder (lopdev task subagent, PR #5538 implementing job; translated the 7 locales in that job — no separate i18n-translator job observed)",
+        "job": "b08e641e404f",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-19"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team, PR #5538 consolidated 7-locale delta audit)",
+        "session": "7b7e6fe4e02a",
+        "job": "67a9c7de4fc5",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-19",
+        "fallback": "none observed",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 2,
+        "unresolved_blocker_major": 0,
+        "severity_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 2,
+          "nit": 0
+        }
+      },
+      "status": "passed",
+      "note": "Independent audit PR #5538 @2ff67eb0eca: 2 new HUD keys. 0 blocker/major. 2 MINOR: text wraps to 3 HUD lines (en 2); 'до того, как удалось ответить' stiff. Non-gating. вы/impersonal, сессия ok."
+    }
+  ]
+}

@@ -18,6 +18,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal, NamedTuple, cast
 from urllib.parse import parse_qs, urlparse
@@ -43,6 +44,7 @@ from local_operator.web_search.native.anthropic_wire import (
     messages_usage,
     parse_messages_search,
 )
+from local_operator.web_search.oauth import OAUTH_ENDPOINTS, signed_in_endpoints
 from local_operator.web_search.pages import PAGE_CONTEXTS
 from local_operator.web_search.radient import (
     radient_credit_refusal_remaining,
@@ -1262,6 +1264,9 @@ async def _search_brave(
 EXA_MCP_ENDPOINT = "https://mcp.exa.ai/mcp"
 PARALLEL_MCP_ENDPOINT = "https://search.parallel.ai/mcp"
 
+#: Keyed only: this is the sole destination for the API key and query.
+KEENABLE_MCP_ENDPOINT = "https://api.keenable.ai/mcp"
+
 #: Both media types are REQUIRED by Exa: a JSON-only ``Accept`` is refused with
 #: 406 "Client must accept both application/json and text/event-stream"
 #: (reproduced 2026-09-18). Parallel accepts the same header.
@@ -1277,8 +1282,14 @@ async def _mcp_call(
     *,
     label: str,
     headers: dict[str, str] | None = None,
+    private_headers: bool = False,
 ) -> dict[str, Any]:
-    """One JSON-RPC ``tools/call`` against an MCP search server."""
+    """One JSON-RPC ``tools/call`` against an MCP search server.
+
+    A custom key header can travel on redirects and be echoed by an error
+    response. Keep it at the original endpoint and keep upstream diagnostics
+    out of the failure list, even when a later provider succeeds.
+    """
     response = await client.post(
         endpoint,
         headers={
@@ -1293,12 +1304,18 @@ async def _mcp_call(
             "method": "tools/call",
             "params": {"name": tool, "arguments": arguments},
         },
+        follow_redirects=False if private_headers else httpx.USE_CLIENT_DEFAULT,
     )
-    _ensure_success(label, response)
-    return _mcp_payload(response, label)
+    if not response.is_success:
+        if private_headers:
+            raise RuntimeError(f"{label} returned HTTP {response.status_code}")
+        raise _http_error(label, response)
+    return _mcp_payload(response, label, include_error_details=not private_headers)
 
 
-def _mcp_payload(response: httpx.Response, label: str) -> dict[str, Any]:
+def _mcp_payload(
+    response: httpx.Response, label: str, *, include_error_details: bool
+) -> dict[str, Any]:
     """The JSON-RPC envelope, from either framing these servers use.
 
     Exa answers SSE (``event: message`` + ``data: {...}``) and Parallel answers
@@ -1328,10 +1345,15 @@ def _mcp_payload(response: httpx.Response, label: str) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise RuntimeError(f"{label} MCP returned an unparseable response")
     error = payload.get("error")
+    if error is not None and not include_error_details:
+        # Even the JSON-RPC code is untrusted, not necessarily a number.
+        raise RuntimeError(f"{label} MCP JSON-RPC error")
     if isinstance(error, dict):
         raise RuntimeError(f"{label} MCP error {error.get('code')}: {error.get('message')}")
     result = payload.get("result")
     if isinstance(result, dict) and result.get("isError"):
+        if not include_error_details:
+            raise RuntimeError(f"{label} MCP tool error")
         raise RuntimeError(f"{label} MCP error: {_mcp_text(payload) or 'unknown error'}")
     return payload
 
@@ -1377,6 +1399,8 @@ def parse_exa_mcp_text(text: str, limit: int) -> list[SearchSource]:
                 value = stripped[len("Published:") :].strip()
                 published = None if value in ("", "N/A") else value
             elif stripped.startswith("Highlights:"):
+                # The first highlight can start on the heading's own line.
+                snippet_lines.append(stripped.removeprefix("Highlights:").strip())
                 in_highlights = True
         source = _source(
             title=title,
@@ -1535,6 +1559,93 @@ async def _search_parallel(
     )
 
 
+def parse_keenable_mcp_json(text: str, limit: int) -> list[SearchSource]:
+    """Map Keenable's documented ``output_format=json`` payload onto sources.
+
+    The documented JSON shape (docs.keenable.ai/mcp-server.md#search-results)
+    is ``{query, mode, results}``, and each result has ``title``, ``url`` and
+    ``description``, plus ``snippet``, ``published_at``, ``acquired_at`` and
+    media fields when present. Only ``published_at`` maps to
+    ``published_date``: ``acquired_at`` is an indexing date, so an
+    acquired-only record leaves publication unset. Snippet text is taken as
+    a literal (then the description), so text that happens to look like
+    ``Title:`` / ``Published:`` headers is preserved.
+    """
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        # JSONDecodeError retains the entire input. Raise outside its context.
+        payload = None
+    if not isinstance(payload, dict):
+        raise RuntimeError("Keenable MCP returned an unparseable response")
+    if limit <= 0:
+        return []
+    results = payload.get("results")
+    if results is None:
+        results = []
+    elif not isinstance(results, list):
+        raise RuntimeError("Keenable MCP returned an unparseable response")
+    sources: list[SearchSource] = []
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        published = item.get("published_at")
+        if published in ("", "N/A", None):
+            published = None
+        else:
+            published = str(published)
+        snippet = item.get("snippet")
+        if snippet is None or not str(snippet).strip():
+            snippet = item.get("description")
+        source = _source(
+            title=item.get("title"),
+            url=item.get("url"),
+            snippet=None if snippet is None or not str(snippet).strip() else str(snippet),
+            published_date=published,
+        )
+        if source is None:
+            continue
+        sources.append(source)
+        if len(sources) >= limit:
+            break
+    return sources
+
+
+async def _search_keenable(
+    client: httpx.AsyncClient,
+    config_dir: Path | None,
+    _settings: WebSearchSettings,
+    query: str,
+    limit: int,
+) -> SearchResponse:
+    # Recheck at dispatch: the key can disappear after the chain was resolved.
+    key = _credential(config_dir, "KEENABLE_API_KEY")
+    if not key:
+        raise RuntimeError("Keenable: KEENABLE_API_KEY is not configured")
+    try:
+        payload = await _mcp_call(
+            client,
+            KEENABLE_MCP_ENDPOINT,
+            "search_web_pages",
+            {"query": query, "max_results": limit, "output_format": "json"},
+            label="Keenable",
+            headers={"X-API-Key": key},
+            private_headers=True,
+        )
+    except (httpx.HTTPError, httpx.InvalidURL, UnicodeError):
+        # Header validation and transport failures can include the raw header.
+        # Do not chain a request-bearing exception into the public diagnostic.
+        payload = None
+    if payload is None:
+        raise RuntimeError("Keenable MCP transport error")
+    return SearchResponse(
+        provider="keenable",
+        auth_mode="api-key",
+        sources=parse_keenable_mcp_json(_mcp_text(payload), limit),
+        usage=SearchUsage(),
+    )
+
+
 async def _search_serpapi(
     client: httpx.AsyncClient,
     config_dir: Path | None,
@@ -1646,7 +1757,7 @@ PROVIDERS: dict[SearchProviderId, ProviderDefinition] = {
     "perplexity": ProviderDefinition(
         "perplexity",
         "Perplexity",
-        "anonymous / key",
+        "anonymous / key / OAuth MCP",
         "Best-effort anonymous search; PERPLEXITY_API_KEY uses Sonar",
         ("PERPLEXITY_API_KEY",),
         _search_perplexity,
@@ -1662,7 +1773,7 @@ PROVIDERS: dict[SearchProviderId, ProviderDefinition] = {
     "exa": ProviderDefinition(
         "exa",
         "Exa",
-        "free keyless MCP / API key",
+        "free keyless MCP / API key / OAuth MCP",
         (
             "Keyless MCP search (free, rate-limited); EXA_API_KEY switches to the "
             "REST API with query summaries"
@@ -1673,7 +1784,7 @@ PROVIDERS: dict[SearchProviderId, ProviderDefinition] = {
     "parallel": ProviderDefinition(
         "parallel",
         "Parallel",
-        "free keyless MCP / API key",
+        "free keyless MCP / API key / OAuth MCP",
         "Keyless MCP search (free, rate-limited); PARALLEL_API_KEY raises the limits",
         ("PARALLEL_API_KEY",),
         _search_parallel,
@@ -1685,6 +1796,14 @@ PROVIDERS: dict[SearchProviderId, ProviderDefinition] = {
         "Google-backed results; requires SERPAPI_API_KEY",
         ("SERPAPI_API_KEY", "SERP_API_KEY"),
         _search_serpapi,
+    ),
+    "keenable": ProviderDefinition(
+        "keenable",
+        "Keenable",
+        web_search_copy.native_access_key_signin(),
+        "KEENABLE_API_KEY / OAuth MCP",
+        ("KEENABLE_API_KEY",),
+        _search_keenable,
     ),
     "searxng": ProviderDefinition(
         "searxng",
@@ -1725,6 +1844,7 @@ AUTO_PROVIDER_TIERS: dict[SearchProviderId, ProviderTier] = {
     "radient": "radient",
     "brave": "metered",
     "serpapi": "metered",
+    "keenable": "metered",
 }
 
 #: Auth modes that spend a credential -- money, or a model turn billed to one. A
@@ -1732,7 +1852,7 @@ AUTO_PROVIDER_TIERS: dict[SearchProviderId, ProviderTier] = {
 #: a keyed exa or tavily the user never listed must not be rotated into the free
 #: pool, because that would spend on their behalf. ``radient-credits`` spends the
 #: user's Radient balance.
-METERED_AUTH_MODES = frozenset({"api-key", "login", "radient-credits"})
+METERED_AUTH_MODES = frozenset({"api-key", "login", "radient-credits", "oauth-mcp"})
 
 #: The free mode each dual-mode provider serves WITHOUT a key. A stored key never
 #: removes this leg: "first use free providers where available" means the keyless
@@ -1853,6 +1973,8 @@ class ChainLeg:
         Only a dual-mode provider's KEYED leg is qualified, because only there
         can one id name two different attempts in one digest.
         """
+        if self.mode == "oauth-mcp":
+            return f"{self.provider} (OAuth)"
         if self.provider in DUAL_MODE_FREE_MODES and self.mode in METERED_AUTH_MODES:
             return f"{self.provider} (key)"
         return self.provider
@@ -1897,6 +2019,15 @@ def provider_legs(
     if not mode:
         return []
     free_mode = DUAL_MODE_FREE_MODES.get(provider_id)
+    if mode == "oauth-mcp":
+        # The login and an explicitly stored key can coexist. Neither is a
+        # substitute for the anonymous leg, even on a plan with free credits.
+        legs = [_leg(provider_id, mode, "metered")]
+        if free_mode:
+            legs.insert(0, _leg(provider_id, free_mode, AUTO_PROVIDER_TIERS[provider_id]))
+        if _credential(config_dir, *PROVIDERS[provider_id].credential_keys):
+            legs.append(_leg(provider_id, "api-key", "metered"))
+        return legs
     if free_mode is not None:
         free = _leg(provider_id, free_mode, AUTO_PROVIDER_TIERS[provider_id])
         if mode in METERED_AUTH_MODES:
@@ -1932,6 +2063,30 @@ class ProviderBands(NamedTuple):
         ]
 
 
+# The synchronous catalog walk asks for a provider's mode several times.
+# Take one local snapshot per walk, never a process cache: sign-out must take
+# effect on the very next search. Actual dispatch rechecks the URL-bound row.
+_OAUTH_ROWS: contextvars.ContextVar[frozenset[str] | None] = contextvars.ContextVar(
+    "web_search_oauth_rows", default=None
+)
+
+
+def _with_grants[T](
+    resolve: Callable[[WebSearchSettings, Path | None], T],
+) -> Callable[[WebSearchSettings, Path | None], T]:
+    @wraps(resolve)
+    def walk(settings: WebSearchSettings, config_dir: Path | None) -> T:
+        if _OAUTH_ROWS.get() is not None:
+            return resolve(settings, config_dir)
+        token = _OAUTH_ROWS.set(frozenset(signed_in_endpoints(config_dir)))
+        try:
+            return resolve(settings, config_dir)
+        finally:
+            _OAUTH_ROWS.reset(token)
+
+    return walk
+
+
 def provider_auth_mode(
     provider_id: SearchProviderId,
     config_dir: Path | None,
@@ -1945,16 +2100,13 @@ def provider_auth_mode(
     is not in play. For a dual-mode provider with a key this is ``api-key``; its
     free leg still exists (:func:`provider_legs` splits them).
 
-    N3 (round 1) asked whether Tavily's OAuth MCP transport belongs here. It does
-    not, deliberately: the delegate that serves it is injected by the harness
-    (``WebSearchService.tavily_oauth_search``) and the MCP server entry lives in
-    ``mcp.json``, so neither is visible to a function that reads config_dir and
-    search settings -- and reading ``mcp.json`` per call would put a filesystem
-    probe inside the status loop. It also cannot change the tier: Tavily's OAuth
-    MCP is the user's own free tier, so it classifies ``rotate`` either way. If a
-    future change makes an OAuth transport cost money, the mode has to be added
-    here and the mcp config read once per session, not per call.
+    Only a local grant for the fixed service URL counts. No session tool or
+    ambient plugin configuration is evidence of authentication.
     """
+    if provider_id in OAUTH_ENDPOINTS:
+        grants = _OAUTH_ROWS.get()
+        if provider_id in (grants if grants is not None else signed_in_endpoints(config_dir)):
+            return "oauth-mcp"
     if provider_id == "duckduckgo":
         return "credential-free"
     if provider_id == "tavily":
@@ -2033,6 +2185,7 @@ def _native_order(legs: list[ChainLeg]) -> list[ChainLeg]:
     return [*plan, *paid]
 
 
+@_with_grants
 def resolve_provider_bands(
     settings: WebSearchSettings,
     config_dir: Path | None,
@@ -2204,7 +2357,7 @@ def provider_state_code(status: ProviderStatus) -> str:
             leg.cost_class == "paid" and leg.band == "native" for leg in status.legs
         ):
             return "enabled (paid)"
-        if any(leg.band == "metered" for leg in status.legs):
+        if any(leg.mode == "api-key" for leg in status.legs):
             # A LISTED keyed dual-mode provider (Tavily is in the default order)
             # is tried free first and spends its key later in the API-key band;
             # plain `enabled` hid that second, paid leg. Listed twin of
@@ -2224,7 +2377,7 @@ def provider_state_code(status: ProviderStatus) -> str:
         if status.legs and all(leg.cost_class == "plan" for leg in status.legs):
             return "auto native plan"
         return "auto native paid"
-    if status.tier in ("rotate", "fallback") and any(leg.band == "metered" for leg in status.legs):
+    if status.tier in ("rotate", "fallback") and any(leg.mode == "api-key" for leg in status.legs):
         # A stored key no longer replaces the free tier: the provider is tried
         # free first and its key later, and the row has to say both.
         return "auto free, then key"
@@ -2462,7 +2615,7 @@ def chain_leg_entries(statuses: list[ProviderStatus]) -> list[tuple[str, str, st
     the marker in its token, so both surfaces read this one function.
     """
     legs = [
-        (leg.position, status.label, leg.cost_class)
+        (leg.position, status.label + (" OAuth" if leg.mode == "oauth-mcp" else ""), leg.cost_class)
         for status in statuses
         if status.enabled
         for leg in status.legs
@@ -2570,6 +2723,7 @@ def _provider_detail(
     return PROVIDERS[provider_id].detail
 
 
+@_with_grants
 def provider_statuses(
     settings: WebSearchSettings,
     config_dir: Path | None,

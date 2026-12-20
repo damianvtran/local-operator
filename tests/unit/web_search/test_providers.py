@@ -19,6 +19,7 @@ from local_operator.web_search.providers import (
     PROVIDERS,
     parse_duckduckgo_html,
     parse_exa_mcp_text,
+    parse_keenable_mcp_json,
     parse_parallel_mcp_text,
 )
 
@@ -2035,7 +2036,7 @@ def test_provider_auth_mode_truth_table_covers_the_whole_catalogue(tmp_path) -> 
     assert module.provider_auth_mode("exa", credentials, settings) == "keyless-mcp"
     assert module.provider_auth_mode("parallel", credentials, settings) == "keyless-mcp"
     # Cannot serve without a credential, and none is stored.
-    for provider_id in ("deepseek", "brave", "serpapi"):
+    for provider_id in ("deepseek", "brave", "serpapi", "keenable"):
         assert module.provider_auth_mode(provider_id, credentials, settings) == ""
     # SearXNG needs an endpoint, not a key.
     assert module.provider_auth_mode("searxng", credentials, settings) == ""
@@ -2056,13 +2057,23 @@ def test_provider_auth_mode_truth_table_covers_the_whole_catalogue(tmp_path) -> 
                 "brave": "BRAVE_API_KEY",
                 "exa": "EXA_API_KEY",
                 "parallel": "PARALLEL_API_KEY",
+                "keenable": "KEENABLE_API_KEY",
                 "serpapi": "SERPAPI_API_KEY",
             }.get(provider_id, "UNUSED_KEY"),
             "stored",
         )
     # With a credential stored, every keyed provider reports the api-key transport
     # -- including the two whose keyless mode is otherwise the default.
-    for provider_id in ("tavily", "deepseek", "perplexity", "brave", "exa", "parallel", "serpapi"):
+    for provider_id in (
+        "tavily",
+        "deepseek",
+        "perplexity",
+        "brave",
+        "exa",
+        "parallel",
+        "keenable",
+        "serpapi",
+    ):
         assert (
             module.provider_auth_mode(provider_id, credentials, settings) == "api-key"
         ), provider_id
@@ -2254,3 +2265,221 @@ async def test_a_free_leg_never_sends_the_stored_key(provider_id, tmp_path, monk
 
     keyed = await _wire_request(provider_id, credentials, "api-key")
     assert keyed.headers.get(header) == f"{prefix}{secret}"
+
+
+# -- Keenable: keyed MCP search ------------------------------------------------
+
+
+def _keenable_json() -> str:
+    """The documented JSON shape (docs.keenable.ai/mcp-server.md#search-results).
+
+    ``published_at`` and ``acquired_at`` are deliberately different; one
+    record is acquired-only; one has no URL; one snippet looks like the
+    text-header format so a header parser would mis-read it.
+    """
+    return json.dumps(
+        {
+            "query": "effect ts",
+            "mode": "search",
+            "results": [
+                {
+                    "title": "Effect documentation",
+                    "url": "https://effect.website/",
+                    "description": "Effect is a TypeScript library",
+                    "snippet": (
+                        "Effect is a TypeScript library\n[...]\n" "for typed functional programming"
+                    ),
+                    "published_at": "2026-03-02",
+                    "acquired_at": "2026-07-25",
+                },
+                {
+                    "title": "A block with no URL",
+                    "description": "orphan body text",
+                    "acquired_at": "2026-07-01",
+                },
+                {
+                    "title": "Rust book",
+                    "url": "https://doc.rust-lang.org/book/",
+                    "description": "The Rust Programming Language",
+                    "snippet": (
+                        "Title: not a result header\n"
+                        "Published: 1999-01-01\n"
+                        "The Rust Programming Language"
+                    ),
+                    "acquired_at": "2026-06-30",
+                },
+            ],
+        }
+    )
+
+
+def test_keenable_mcp_maps_published_not_acquired_and_drops_rows_without_a_url() -> None:
+    sources = parse_keenable_mcp_json(_keenable_json(), 10)
+
+    assert [source.url for source in sources] == [
+        "https://effect.website/",
+        "https://doc.rust-lang.org/book/",
+    ]
+    assert sources[0].title == "Effect documentation"
+    assert sources[0].published_date == "2026-03-02"
+    assert sources[0].snippet == (
+        "Effect is a TypeScript library\n[...]\nfor typed functional programming"
+    )
+    assert sources[1].title == "Rust book"
+    assert sources[1].published_date is None
+    # Literal snippet text that resembles the text-header format is preserved.
+    assert sources[1].snippet == (
+        "Title: not a result header\nPublished: 1999-01-01\nThe Rust Programming Language"
+    )
+    assert all("orphan" not in (source.snippet or "") for source in sources)
+
+
+def test_keenable_mcp_rejects_unparseable_json() -> None:
+    with pytest.raises(RuntimeError, match="unparseable"):
+        parse_keenable_mcp_json("Title: Effect documentation\nURL: https://effect.website/", 3)
+
+
+def test_keenable_mcp_rejects_a_non_list_results_field() -> None:
+    with pytest.raises(RuntimeError, match="unparseable"):
+        parse_keenable_mcp_json('{"results": {"url": "https://example.com/"}}', 3)
+
+
+def test_keenable_mcp_returns_nothing_when_limit_is_not_positive() -> None:
+    assert parse_keenable_mcp_json(_keenable_json(), 0) == []
+    assert parse_keenable_mcp_json(_keenable_json(), -1) == []
+
+
+def test_keenable_mcp_falls_back_when_the_snippet_is_whitespace() -> None:
+    payload = {
+        "results": [
+            {
+                "title": "Effect documentation",
+                "url": "https://effect.website/",
+                "snippet": "   \n\t",
+                "description": "typed functional programming",
+            }
+        ]
+    }
+    sources = parse_keenable_mcp_json(json.dumps(payload), 3)
+    assert sources[0].snippet == "typed functional programming"
+
+
+@pytest.mark.parametrize("framing", _MCP_FRAMINGS)
+@pytest.mark.asyncio
+async def test_keenable_keyed_mcp_posts_the_api_key_to_the_keyed_endpoint(
+    tmp_path, monkeypatch, framing
+) -> None:
+    seen: list[httpx.Request] = []
+    credentials = _credentials(tmp_path)
+    monkeypatch.setenv("KEENABLE_API_KEY", "ambient")
+    _store_key(credentials, "KEENABLE_API_KEY", "test-key")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        envelope = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"content": [{"type": "text", "text": _keenable_json()}], "isError": False},
+        }
+        body = _mcp_sse(envelope) if framing == "sse" else json.dumps(envelope)
+        return httpx.Response(200, text=body)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        response = await PROVIDERS["keenable"].search(
+            client, credentials, WebSearchSettings(), "effect ts", 1
+        )
+
+    (request,) = seen
+    assert request.method == "POST"
+    assert str(request.url) == "https://api.keenable.ai/mcp"
+    assert request.headers["x-api-key"] == "test-key"
+    assert json.loads(request.content) == {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "search_web_pages",
+            "arguments": {"query": "effect ts", "max_results": 1, "output_format": "json"},
+        },
+    }
+    assert response.auth_mode == "api-key"
+    assert [source.url for source in response.sources] == ["https://effect.website/"]
+    assert response.usage is not None and response.usage.keyless is False
+
+
+@pytest.mark.asyncio
+async def test_keenable_requires_a_key_even_at_dispatch(tmp_path, monkeypatch) -> None:
+    # A credential that vanishes after resolution must never turn into an anonymous request.
+    monkeypatch.setenv("KEENABLE_API_KEY", "   ")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        pytest.fail("Keenable sent a request without a key")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(RuntimeError, match="KEENABLE_API_KEY"):
+            await PROVIDERS["keenable"].search(
+                client, _credentials(tmp_path), WebSearchSettings(), "effect ts", 4
+            )
+
+
+@pytest.mark.parametrize(
+    ("failure", "diagnostic"),
+    [
+        ("http", "Keenable returned HTTP 401"),
+        ("rpc", "Keenable MCP JSON-RPC error"),
+        ("tool", "Keenable MCP tool error"),
+        ("malformed", "Keenable MCP returned an unparseable response"),
+        ("transport", "Keenable MCP transport error"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_keenable_errors_never_echo_the_key_or_upstream_details(
+    tmp_path, monkeypatch, failure, diagnostic
+) -> None:
+    monkeypatch.setenv("KEENABLE_API_KEY", "synthetic-key")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        reflected = "upstream detail: " + request.headers["x-api-key"]
+        if failure == "http":
+            return httpx.Response(401, text=reflected)
+        if failure == "rpc":
+            return httpx.Response(200, json={"error": {"code": reflected, "message": reflected}})
+        if failure == "transport":
+            raise httpx.LocalProtocolError(reflected)
+        result = {"content": [{"type": "text", "text": reflected}], "isError": failure == "tool"}
+        return httpx.Response(200, text=_mcp_sse({"result": result}))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(RuntimeError) as caught:
+            await PROVIDERS["keenable"].search(
+                client, _credentials(tmp_path), WebSearchSettings(), "effect ts", 4
+            )
+
+    assert str(caught.value) == diagnostic
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+
+
+@pytest.mark.asyncio
+async def test_keenable_does_not_follow_redirects(tmp_path, monkeypatch) -> None:
+    """Only the fixed provider endpoint can receive the query or API key."""
+    seen: list[str] = []
+    monkeypatch.setenv("KEENABLE_API_KEY", "test-key")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(
+            307,
+            headers={"Location": "https://other.example/search"},
+            text=request.headers["x-api-key"],
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), follow_redirects=True
+    ) as client:
+        with pytest.raises(RuntimeError, match="^Keenable returned HTTP 307$"):
+            await PROVIDERS["keenable"].search(
+                client, _credentials(tmp_path), WebSearchSettings(), "effect ts", 4
+            )
+
+    assert seen == ["https://api.keenable.ai/mcp"]

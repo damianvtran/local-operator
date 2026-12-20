@@ -131,7 +131,12 @@ async def _local(request: Request, work: Any) -> Any:
     """
     async with errors(request):
         try:
-            return await asyncio.to_thread(work)
+            from local_operator.hub_org.team_catalogue import desktop_login
+
+            # Use the same OAuth selection as the Guard snapshot on this daemon.
+            auth = getattr(request.app.state, "desktop_auth", None)
+            with desktop_login(getattr(auth, "store", None), refresh=False):
+                return await asyncio.to_thread(work)
         except MeshRefusal as error:
             raise _http_refusal(error) from None
 

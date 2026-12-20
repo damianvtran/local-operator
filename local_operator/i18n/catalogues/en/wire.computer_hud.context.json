@@ -1,0 +1,12 @@
+{
+  "wire.computer_hud.turn_failed.step": {
+    "role": "Computer HUD: the short label on the on-screen card when a Computer turn ended without an answer",
+    "tone": "plain, calm, first person implied; at most ~4 words",
+    "note": "Shown as the card's progress label beside the failure text. Must stay very short: the HUD clamps labels to 120 characters and shows them on one line."
+  },
+  "wire.computer_hud.turn_failed.text": {
+    "role": "Computer HUD: the card body when a Computer turn failed (for example a provider error) before any answer was shown",
+    "tone": "plain, calm, first person (the assistant speaking); no blame, no jargon",
+    "note": "The only thing the user sees on the floating HUD for that turn, so it must say that no answer is coming and what to do next. 'session' is the conversation the request ran in (glossary term)."
+  }
+}

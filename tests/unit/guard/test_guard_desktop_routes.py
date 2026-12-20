@@ -40,6 +40,7 @@ from local_operator.server.features import DESKTOP_ONLY_FEATURES, feature_flags
 from local_operator.server.routes import desktop_approvals as approval_routes
 from local_operator.server.routes import desktop_guard as guard_routes
 from local_operator.server.utils.desktop_sessions import DesktopSessions
+from tests.unit.guard._prompt_login import synthetic_guard_login  # noqa: F401 - autouse
 from tests.unit.guard.test_guard_consent import (
     TENANT,
     CountingKeyStore,
@@ -370,6 +371,7 @@ async def test_a_waiting_prompt_is_display_only_and_names_its_approvals_card(
         body = _body(await client.get(BASE))
         cards = await client.get("/v1/desktop/approvals")
     assert body["mode"] == "orgs" and body["badge"] == "waiting"
+    assert body["prompt_account_bound"] is True
     org = body["orgs"][0]
     assert (org["tenant"], org["org"], org["state"]) == (TENANT, "Acme", "waiting")
     assert org["scopes_shared"] == [] and not org["can_revoke"] and not org["can_share_again"]

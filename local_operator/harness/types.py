@@ -4425,6 +4425,22 @@ class ComputerHudDisplayEvent(AgentEvent[Literal["computer_hud_display"]]):
     generation: int = 0
     hud_seq: int = 0
     source: ComputerHudSource = "system2"
+    # Only host-issued initial/steer ACKs opt into the live completion fence.
+    # Missing/false preserves the legacy generic-end behavior on older peers.
+    await_settlement: bool = False
+
+
+class ComputerTurnSettledEvent(AgentEvent[Literal["computer_turn_settled"]]):
+    """Live-only boundary after Computer HUD delivery, not a display update.
+
+    The generic step/run boundaries can precede both tool continuations and
+    the final HUD card. Match the latest negotiated ACK, including a steer.
+    """
+
+    type: Literal["computer_turn_settled"] = "computer_turn_settled"
+    turn_id: str = Field(min_length=1)
+    generation: int = Field(gt=0, strict=True)
+    outcome: Literal["complete", "stopped"]
 
 
 class ComputerWorkerEscalationEvent(AgentEvent[Literal["computer_worker_escalation"]]):

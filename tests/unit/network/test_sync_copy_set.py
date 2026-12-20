@@ -1751,6 +1751,12 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "directory (``<config_dir>/computer-recordings/``) for desktop MP4 recordings, "
         "never an entry inside a session directory",
     ),
+    "local_operator/computer_use/hud_tool.py": (
+        1,
+        "``COMPUTER_HUD_TOOL_NAME`` ('computer_hud') is the HUD tool's wire name, stamped "
+        "on its ToolResults and sent as Gemini's ``functionResponse.name``; it names no "
+        "file and is never an entry of a session directory",
+    ),
     "local_operator/computer_use/backend.py": (
         1,
         "``_COMPANION_EXE_NAME`` ('LocalOperatorComputer') is the native companion "

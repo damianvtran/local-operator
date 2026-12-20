@@ -81,6 +81,7 @@ PROVIDER_USD_PER_SEARCH: dict[str, float | None] = {
     # rather than "free": the credential-free MCP tier is free (see the keyless
     # branch below), but the metered one must never render as $0.00.
     "parallel": None,
+    "keenable": 0.004,  # $4 per 1,000 after the monthly free allowance (docs.keenable.ai/credits)
     "serpapi": 0.015,  # ≈$15 per 1,000 at the 5,000-search plan
     # Radient's hosted Tavily search: $0.01 per search from Radient credits. Only
     # the FALLBACK when a response arrives without the server's ``cost`` object --
@@ -116,6 +117,7 @@ PROVIDER_PRICE_NOTES: dict[str, str] = {
         "≈$5 per 1,000 searches on the REST API; the keyless MCP tier is free within its rate limit"
     ),
     "parallel": ("keyless MCP tier is free; no published rate for the keyed Search API"),
+    "keenable": "$4 per 1,000 searches after the monthly allowance",
     "radient": "$0.01 per search from Radient credits (Tavily), billed by Radient",
     "serpapi": "subscription plans; ≈$15 per 1,000 searches",
     "searxng": "self-hosted; costs no money",

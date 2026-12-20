@@ -78,6 +78,7 @@ from local_operator.tui.widgets.guard_view import (
     format_work_status,
     parse_guard_work_command,
 )
+from tests.unit.guard._prompt_login import synthetic_guard_login  # noqa: F401 - autouse
 
 ACCOUNT = "acct_c4_launch"
 ORG_A = "tenant_org_a"
@@ -2153,15 +2154,16 @@ def test_wave1_wire_limits_and_stage2_loopback_hardening(
     pinned = WS.validate_loopback_ollama_url("http://localhost:11434")
     assert pinned in ("http://127.0.0.1:11434", "http://[::1]:11434")
     assert WS.validate_loopback_ollama_url("http://[::1]:11434") == "http://[::1]:11434"
-    monkeypatch.setattr(
-        socket,
-        "getaddrinfo",
-        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 11434))],
-    )
-    with pytest.raises(WS.WorkScopeRefused) as exc_dns:
-        WS.validate_loopback_ollama_url("http://localhost:11434")
-    assert exc_dns.value.code == "invalid_local_checker_url"
-    monkeypatch.undo()
+    # Restore DNS without undoing the synthetic login needed by _grant_org below.
+    with monkeypatch.context() as dns:
+        dns.setattr(
+            socket,
+            "getaddrinfo",
+            lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 11434))],
+        )
+        with pytest.raises(WS.WorkScopeRefused) as exc_dns:
+            WS.validate_loopback_ollama_url("http://localhost:11434")
+        assert exc_dns.value.code == "invalid_local_checker_url"
 
     _write_org_hub_record(tmp_path, [(ORG_A, "Org Alpha", "member")])
     key_store = MemoryKeyStore()

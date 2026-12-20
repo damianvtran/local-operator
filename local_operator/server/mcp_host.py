@@ -164,6 +164,9 @@ class McpHost:
         #: Which cwd each operation ran against, so a list for one folder does
         #: not paint another folder's same-named server as "connecting".
         self._op_cwd: dict[str, str] = {}
+        # Share the one callback listener, idle-update guard and teardown, not
+        # the catalog's authority to read or cancel built-in search grants.
+        self._search_ids: set[str] = set()
         self._closed = False
 
     # -- reads -------------------------------------------------------------
@@ -194,7 +197,11 @@ class McpHost:
     ) -> dict[str, Any]:
         probes = {name: result for (where, name), result in self.probes.items() if where == cwd}
         running = self._running_for(cwd)
-        operations = [op for op in self.ops.records() if self._op_cwd.get(op["id"], cwd) == cwd]
+        operations = [
+            op
+            for op in self.ops.records()
+            if op["id"] not in self._search_ids and self._op_cwd.get(op["id"], cwd) == cwd
+        ]
         base = self._base()
         return await asyncio.to_thread(
             lambda: describe_servers(
@@ -225,6 +232,36 @@ class McpHost:
             self.ops.ensure_idle()
             return await asyncio.to_thread(install_desktop_plugin, plugin_id, cwd, self._base())
 
+    @property
+    def search_base(self) -> Path:
+        return self._base()
+
+    def search_operations(self) -> list[dict[str, Any]]:
+        return [op for op in self.ops.records() if op["id"] in self._search_ids]
+
+    async def search_grant(
+        self, action: str, provider: str = "", operation_id: str = ""
+    ) -> dict[str, Any]:
+        from local_operator.web_search.oauth import OAUTH_ENDPOINTS, run_operation
+
+        self._ensure_open()
+        if action in ("status", "cancel"):
+            if operation_id not in self._search_ids:
+                raise MCPRefusal("operation_unavailable")
+            if action == "cancel":
+                return dict(await self.ops.cancel(operation_id))
+            return dict(self.ops.record(operation_id))
+        if provider not in OAUTH_ENDPOINTS or action not in ("login", "logout"):
+            raise MCPRefusal("oauth_unsupported")
+        async with self.ops.lock:
+            self._ensure_open()
+            self.ops.ensure_idle()
+            self._invalidate_probes()
+            op = self.ops.start(provider, action, lambda op: run_operation(op, self._base()))
+            self._search_ids.intersection_update(self.ops.operations)
+            self._search_ids.add(op["id"])
+            return op
+
     async def execute(self, body: MCPControl, cwd: str) -> dict[str, Any] | None:
         """Run one control; return the operation it started or named, if any.
 
@@ -239,6 +276,8 @@ class McpHost:
             )
         if body.action == "list":
             return None
+        if body.operation_id in self._search_ids:
+            raise MCPRefusal("operation_unavailable")
         if body.action == "status":
             return dict(self.ops.record(body.operation_id))
         if body.action == "cancel":
