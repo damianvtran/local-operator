@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "cli.vault",
-  "history_sha256": "de1c2d12ee74c9dfecc61b9b0a11dc8d99f88e83aa32e847153cf25c498f7f44",
+  "history_sha256": "bb9de551d5769ce4967ae2828db91f5e73a7b5ba1432bae33b995734d2bb58df",
   "entries": [
     {
       "locale": "vi",
@@ -252,6 +252,81 @@
       },
       "status": "passed",
       "note": "Independent audit PR #5531 @3df0983d82a: 2 new keys (transfer_sent_title/body), 55 carried. 0 blocker/major/minor/nit. Says sent to {recipient}'s agent, never received/saved; placeholders+backticks intact; render ok. Glossary terms; no pronoun."
+    },
+    {
+      "locale": "vi",
+      "namespace": "cli.vault",
+      "source_sha256": "ff8a22b72eab50199af0f35601dac6c9dedba91dc63e80cb662f82c71d09d001",
+      "context_sha256": "c207c6eed837ff1a124f1eb964fbbe73fd16b141de9858d96ff3d42fce4bc8d2",
+      "target_sha256": "36412f3e2c44f2f603ecae35f506e9a8bf26710589fc3c0eb3823e106d5d13a5",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5541 translator-only pass; independent of the English author)",
+        "session": "27c73b5d39fc",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-20"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt, PR #5541 (feat/transfer-signin-readiness) at English head b7fb19131c2. New keys translated: transfer_setup_title, transfer_setup_body, status_transfers_signin (one-time Radient sign-in prompt for credential transfers with teammates). The other 57 cli.vault keys are byte-identical to this locale's last passed row (git diff of the locale file only appends these three keys). {command} (= lop login radient) preserved byte-for-byte, kept inside backticks in the body and at the very end of the status line (argument parity checked with local_operator.i18n.runtime.message_arguments; rendered with runtime.render_message). Per the en context the copy names only the Radient sign-in, says the agent may run the command and the person only finishes the sign-in in the browser, and mentions no other product. bạn register used sparingly; thông tin xác thực per vi guide; 'đăng nhập'/'đăng nhập lại'/'hoàn tất đăng nhập' per shipped copy; 'máy tính này' for this computer; 'trao đổi' renders send-and-receive. NFC precomposed text verified. Status line shortened to '… để bật: {command}' (71 cells) so the command stays on an 80-column line. Independent audit NOT completed: this locale must not be treated as carrying an audited cli.vault until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and the locale style guide. Hashes are of this checkout's file bytes (throwaway worktree .worktrees/i18n-transfer-signin). No rendered-frame, pseudo, RTL-visual or native-speaker audit claimed."
+    },
+    {
+      "locale": "vi",
+      "namespace": "cli.vault",
+      "source_sha256": "314deb5ca10db6dad921a078d3262258bbc443514c857e6ea3384a8673513c86",
+      "context_sha256": "808f1132bca40e9b5a73b43659a0558c22e6ada64665c655e1887f446450a448",
+      "target_sha256": "73b9265e4ee5a94cae0597b2db1bbcff88160cfa6379e6134c2ba7c53286e4eb",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5541 round 2)",
+        "session": "b78a4fce6a50",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none observed",
+        "date": "2026-12-20"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator only, PR #5541 round 2, English 6205292445c. Updated transfer_setup_title and status_transfers_signin for one more sign-in. Carried transfer_setup_body unchanged from translator session 27c73b5d39fc at 57002a0708c7; all other values unchanged. Isolated locale fixture: title 43/47 cells, complete in the 74-cell inbox row; status 70 cells, one colon, literal {command} last. Stored body keeps `{command}`; both render lop login radient byte-for-byte. Independent audit pending."
+    },
+    {
+      "locale": "vi",
+      "namespace": "cli.vault",
+      "source_sha256": "314deb5ca10db6dad921a078d3262258bbc443514c857e6ea3384a8673513c86",
+      "context_sha256": "808f1132bca40e9b5a73b43659a0558c22e6ada64665c655e1887f446450a448",
+      "target_sha256": "73b9265e4ee5a94cae0597b2db1bbcff88160cfa6379e6134c2ba7c53286e4eb",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5541 round 2)",
+        "session": "b78a4fce6a50",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none observed",
+        "date": "2026-12-20"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team, PR #5541 round 2)",
+        "session": "43c59fffa613",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none observed",
+        "date": "2026-12-20",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "severity_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 0,
+          "nit": 0
+        }
+      },
+      "status": "passed",
+      "note": "#5541 @0bdc911a331d: audited 3 new keys, 57 unchanged. Repeat sign-in to send; body covers send/receive, agent starts, user finishes in browser (body by 27c73b5d39fc). Title 43/47 cells; status 70 cells, one colon. `lop login radient` intact, last on status."
     }
   ]
 }

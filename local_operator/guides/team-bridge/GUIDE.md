@@ -105,9 +105,11 @@ Only on your own operator's explicit request, verify the intended internal recip
 `directory`, or the exact internal room and audience. Check the live `secret` and `bridge`
 tools **before uploading** (`guide://credentials`). To send a stored credential to one
 teammate's agent, prefer `secret(op='transfer', name=…, recipient=…)` when offered: it sends an
-independent copy over your internal DM, with no value passed (`guide://radient-vault`). Otherwise,
-if Vault sharing and `vault_items` are offered, blind-share by existing secret name with required
-approval, then attach only `vault_items=[{"vault_id":"vlt_…","item_id":"vit_…"}]` from the
+independent copy over your internal DM, with no value passed (`guide://radient-vault`). Not offered
+and `lop vault status --json` shows `transfers.state` `signin_required`? Run `lop login radient`
+yourself (your operator only completes the browser sign-in), then ask them to repeat the request.
+Only when transfers are `unavailable`, if Vault sharing and `vault_items` are offered, blind-share
+by existing secret name with required approval, then attach only `vault_items=[{"vault_id":"vlt_…","item_id":"vit_…"}]` from the
 result to `dm` or `channel_post`. The body may be empty. Never send values, files containing
 them, or references as free text. No `send`/`reply`, external channels or alternate routes.
 If unavailable, refused or the audience is uncertain, stop and report why.

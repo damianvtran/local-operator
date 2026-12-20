@@ -259,6 +259,39 @@ def _refresh(root: Path) -> Any:
     return eligibility.refresh(root, boundary="explicit", force=True)
 
 
+def _bridge_status_features(root: Path, owner: Any) -> Any:
+    """One owner-pinned ``/v1/messaging/status`` read for its ``features`` map.
+
+    A CLI process has no status cache, and "is transfer sign-in needed" must
+    come from the hub's own advertisement (absent: never prompt). Only the
+    plain client read the session admission makes: no status discipline, so
+    no default-on enrolment and no identity publish. Failure is ``None``.
+    """
+
+    import asyncio
+
+    from local_operator.team_bridge.client import TeamBridgeClient
+
+    try:
+        client = TeamBridgeClient(config_dir=root, credential_id=owner.credential_id)
+        payload = asyncio.run(client.status(expected_account_id=owner.account_id))
+    except Exception:  # noqa: BLE001 - unknown is "unavailable", never a prompt
+        return None
+    return payload.get("features") if isinstance(payload, dict) else None
+
+
+def _transfers_state(root: Path, *, local_stopped: bool) -> str:
+    """``ready | signin_required | unavailable`` for ``status`` (never raises)."""
+
+    if local_stopped:
+        # Zero network/disk writes while locally stopped (MINOR-2), and a
+        # stopped device sends nothing, transfers included.
+        return "unavailable"
+    from local_operator.vault_agent.transfer_runtime import transfer_setup_state
+
+    return transfer_setup_state(root, features=lambda owner: _bridge_status_features(root, owner))
+
+
 def _link(url: str, out: Any) -> str:
     """``url`` on its own line, as one OSC 8 hyperlink when that is safe.
 
@@ -853,6 +886,9 @@ def status(
             revision = eligibility.grant_cache_revision(root)
         observation = _refresh(root)
         gate = eligibility.gate(root)
+    # Independent of the Vault gate: transfers ride Team Bridge plus a device
+    # made by a fresh Radient sign-in, never by `lop vault enroll`.
+    transfers = _transfers_state(root, local_stopped=local_stopped)
     owner: Any | None = gate
     if owner is None and enr is not None:
         owner = type("_EnrOwner", (), {"tenant_id": enr.tenant_id, "endpoint_id": enr.eid})()
@@ -979,8 +1015,13 @@ def status(
             payload["generation"] = enr.generation
             payload["endpoint_state"] = enr.state
             payload["claimed_bridge_hint"] = enr.claimed_bridge_hint or None
+        payload["transfers"] = {"ready": transfers == "ready", "state": transfers}
         print(json.dumps(payload, indent=2), file=out)
         return EXIT_OK
+    if transfers == "signin_required":
+        # First, on its own line: the rest of this output is about Vault access
+        # (whose own remedy, e.g. `lop vault enroll`, does NOT enable transfers).
+        print(_t(_v.status_transfers_signin(command="lop login radient")), file=out)
     if unreadable:
         message = (
             _v.sync_key_unreadable(command="lop vault enroll")

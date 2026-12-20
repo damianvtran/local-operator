@@ -1520,6 +1520,8 @@ def test_bridge_guide_distinguishes_internal_references_from_external_policy() -
     assert "transfers and ordinary `vault_items` are always refused" in prose
     assert "prefer `secret(op='transfer', name=…, recipient=…)` when offered" in prose
     assert "Receiving is automatic" in prose
+    assert "`transfers.state` `signin_required`? Run `lop login radient` yourself" in prose
+    assert "Only when transfers are `unavailable`" in prose
     assert "off by default in each direction" in prose
     assert "your own organization's admin about the policy" in prose
     assert "admin or owner" not in prose
@@ -1575,6 +1577,15 @@ def test_radient_vault_guide_is_gated_concise_and_keeps_local_first(monkeypatch,
     assert "reported on the same DM" in prose
     assert "credentials go only into the secret store" in prose
     assert "Don't echo, save or send them" not in prose
+    # Transfer sign-in readiness (operator request, 2026-12): a missing
+    # `transfer` verb is checked via `transfers.state`; `signin_required` means
+    # the agent runs the one sign-in itself, and never Vault-shares instead.
+    assert "`transfers.state`" in prose and "`signin_required`" in prose
+    assert "run `lop login radient` yourself" in prose
+    assert "your operator only completes the browser sign-in" in prose
+    assert "don't Vault-share it instead" in prose
+    assert "Vault access, not transfers" in prose
+    assert "Guard" not in prose
     # Two flows were added; the bound moved from 40 to keep the guide concise.
     assert len(body.splitlines()) <= 60
 

@@ -55,5 +55,8 @@
   "cli.vault.sync_received": "L’accès a été envoyé à Local Operator. Revenez au terminal pour vérifier le résultat.",
   "cli.vault.sync_receiver_failed": "L’accès n’a pas été envoyé à Local Operator. Exécutez {command} pour réessayer.",
   "cli.vault.transfer_sent_title": "Identifiant envoyé",
-  "cli.vault.transfer_sent_body": "Identifiant `{name}` envoyé à l’agent de {recipient}."
+  "cli.vault.transfer_sent_body": "Identifiant `{name}` envoyé à l’agent de {recipient}.",
+  "cli.vault.transfer_setup_title": "Reconnectez-vous pour envoyer des identifiants",
+  "cli.vault.transfer_setup_body": "Pour échanger des identifiants avec votre équipe depuis cet ordinateur, reconnectez-vous une fois : `{command}`. Votre agent peut lancer cette commande pour vous ; il vous suffit de terminer la connexion dans votre navigateur.",
+  "cli.vault.status_transfers_signin": "Reconnectez-vous une fois pour transférer des identifiants : {command}"
 }
