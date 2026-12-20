@@ -73,8 +73,8 @@ _SQLITE_MAX_INTEGER: Final = (1 << 63) - 1
 _NAMESPACE_WRITER_UNAVAILABLE: Final = "guard_namespace_writer_unavailable"
 
 #: Optional-capability negotiation tokens and scope identifiers (C4 RFC 433f0efb §2).
-#: NEVER include ``advisory_processor`` in ``SUPPORTED_OPTIONAL_OFFERS`` until a
-#: verified 8-locale processor card ships.
+#: A status reader does not acquire processor capability just by having an install id.
+#: Keep the safety-only contract for untyped callers and pending withdrawal retries.
 OFFER_TEAM_ATTRIBUTION_V1: Final = "team_attribution_v1"
 OFFER_WORK_SAFETY_V1: Final = "guard_work_safety_v1"
 SCOPE_TEAM_ATTRIBUTION: Final = "team_attribution"
@@ -83,6 +83,11 @@ SCOPE_ADVISORY_PROCESSOR: Final = "advisory_processor"
 SUPPORTED_OPTIONAL_OFFERS: Final[tuple[str, ...]] = (
     OFFER_TEAM_ATTRIBUTION_V1,
     OFFER_WORK_SAFETY_V1,
+)
+TYPED_OPTIONAL_OFFERS: Final = (
+    OFFER_WORK_SAFETY_V1,
+    SCOPE_ADVISORY_PROCESSOR,
+    "guard_ai_review_v1",
 )
 _OPTIONAL_ITEM_TO_KEY: Final[Mapping[str, str]] = {
     SCOPE_WORK_SAFETY: OFFER_WORK_SAFETY_V1,
@@ -841,6 +846,48 @@ class AcceptOutcome:
 # ---------------------------------------------------------------------------
 
 
+def signed_grant(
+    key: Any,
+    row: PromptRow,
+    install_id: str,
+    now: float,
+    *,
+    enroll: bool = False,
+    optional: bool = False,
+) -> dict[str, Any]:
+    """Only add-one/remove-one signs an epoch. Preserve the original wire."""
+    from local_operator.guard import install_key
+
+    public = install_key.public_raw(key)
+    payload: dict[str, Any] = {
+        "tenant": row.tenant,
+        "collection_rev": row.collection_rev,
+        "revocation_gen": row.revocation_gen,
+        "scopes": list(row.grant_scopes),
+        "terms_digest": row.terms_digest,
+        "install_id": install_id,
+        "nonce": secrets.token_hex(16),
+        "ts": int(now),
+    }
+    if optional:
+        if (
+            enroll
+            or type(row.namespace_epoch) is not int
+            or row.namespace_epoch < 1
+            or row.reason != "optional"
+        ):
+            raise GuardConsentRefused("guard_offer_invalid", "invalid optional Guard grant")
+        payload["namespace_epoch"] = row.namespace_epoch
+    elif enroll:
+        payload["enroll"] = {"public_key": _b64(public)}
+    return {
+        "payload": payload,
+        "alg": "Ed25519",
+        "key_id": hashlib.sha256(public).hexdigest()[:32],
+        "signature": _b64(key.sign(SIGNING_DOMAIN + canonical_json(payload))),
+    }
+
+
 class GuardConsentHost:
     """Offer, decline, accept and revoke for one config root."""
 
@@ -979,6 +1026,14 @@ class GuardConsentHost:
             )
             conn.execute("DELETE FROM consents WHERE state IN ('live', 'device_revoked')")
             conn.execute("DELETE FROM prompts")
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='guard_optional'").fetchone():
+                from . import consent_op
+
+                for card in conn.execute(
+                    "SELECT approval_id FROM guard_optional WHERE approval_id != ''"
+                ):
+                    consent_op._retire_reset_mirror(self._config_dir, card[0])
+                conn.execute("DELETE FROM guard_optional")
             conn.execute("DELETE FROM notices WHERE shown = 0 AND kind IN ('grant', 'widen')")
             conn.execute("DELETE FROM guard_optional_cards")
             conn.execute("DELETE FROM guard_active_grants")
@@ -1220,6 +1275,19 @@ class GuardConsentHost:
             conn.close()
         return None if found is None else str(found["install_id"])
 
+    @staticmethod
+    def _forget_optional(conn: sqlite3.Connection, tenant: str | None = None) -> list[str]:
+        """Remove the collection lease with the base stop, retire mirrors after commit."""
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='guard_optional'").fetchone():
+            return []
+        target = " WHERE tenant=?" if tenant is not None else ""
+        args = (tenant,) if tenant is not None else ()
+        ids = [
+            row[0] for row in conn.execute("SELECT approval_id FROM guard_optional" + target, args)
+        ]
+        conn.execute("DELETE FROM guard_optional" + target, args)
+        return ids
+
     def observe_device_revoked(self, *, namespace_epoch: int | None = None) -> None:
         """The server refused this install's key as ``guard_device_revoked``.
 
@@ -1255,6 +1323,7 @@ class GuardConsentHost:
             conn.execute("UPDATE install SET enrolled = 0 WHERE id = 1")
             conn.execute("UPDATE consents SET state = 'device_revoked' WHERE state = 'live'")
             self._retire_agent_reports()
+            mirrors = self._forget_optional(conn)
             if state is not None:
                 conn.execute("DELETE FROM guard_optional_cards")
                 conn.execute("DELETE FROM guard_active_grants")
@@ -1265,6 +1334,8 @@ class GuardConsentHost:
             raise
         finally:
             conn.close()
+        for mirror in mirrors:
+            self._withdraw_card(mirror)
         if found is None:
             return
         self._strip_all_local_work_safety(self._config_dir)
@@ -1726,6 +1797,21 @@ class GuardConsentHost:
         payload = (verified.get("what") or {}).get("guard_consent") or {}
         tenant = str(payload.get("tenant") or "")
         rev = payload.get("collection_rev")
+        if payload.get("version") == 2:
+            from . import consent_op
+            from .optional_consent import OptionalConsent
+
+            opt = OptionalConsent(self)
+            shown = opt.settings(tenant).prompt
+            if (
+                source != "desktop"
+                or not shown
+                or shown.approval_id != approval_id
+                or payload != consent_op._payload(shown)
+                or expected.get("prompt_digest") != shown.digest
+            ):
+                return AcceptOutcome("refused", "guard_prompt_changed")
+            return opt.answer(shown, yes=True, capability=False, signature=True, source=source)
         row = self.prompt(tenant, rev) if isinstance(rev, int) else None
         if (
             row is None
@@ -1865,29 +1951,7 @@ class GuardConsentHost:
         except install_key.GuardKeyStoreError:
             # Nothing was sent; the row goes back to pending for the next answer.
             return AcceptOutcome("failed", "guard_key_store_unavailable")
-        public = install_key.public_raw(key)
-        payload: dict[str, Any] = {
-            "tenant": row.tenant,
-            "collection_rev": row.collection_rev,
-            "revocation_gen": row.revocation_gen,
-            "scopes": list(row.grant_scopes),
-            "terms_digest": row.terms_digest,
-            "install_id": install_id,
-            "nonce": secrets.token_hex(16),
-            "ts": int(self._clock()),
-        }
-        # NOTE (BLOCKER-3): Do NOT emit ``namespace_epoch`` on ``POST /v1/guard/consents``.
-        # ``agent-server``'s ``GrantPayload`` decodes with ``DisallowUnknownFields`` and
-        # carries no ``namespace_epoch`` field; epoch tracking stays local on ``prompts``
-        # and is sent on v2 ingest, traces, report actions, and stop headers.
-        if created or not enrolled:
-            payload["enroll"] = {"public_key": _b64(public)}
-        envelope = {
-            "payload": payload,
-            "alg": "Ed25519",
-            "key_id": hashlib.sha256(public).hexdigest()[:32],
-            "signature": _b64(key.sign(SIGNING_DOMAIN + canonical_json(payload))),
-        }
+        envelope = signed_grant(key, row, install_id, self._clock(), enroll=created or not enrolled)
         if not self._matches_row_namespace(row):
             return AcceptOutcome("failed", _NAMESPACE_WRITER_UNAVAILABLE)
         try:
@@ -2102,6 +2166,10 @@ class GuardConsentHost:
             conn.close()
         if source != "desktop":
             self._settle_mirror(row)
+        if row.namespace_epoch is not None and "trace_detail" in row.grant_scopes:
+            from .optional_consent import OptionalConsent
+
+            OptionalConsent(self).refresh(row.tenant, row.org_display_name)
         return AcceptOutcome("granted")
 
     # -- revoke ------------------------------------------------------------
@@ -2144,6 +2212,7 @@ class GuardConsentHost:
                 "UPDATE prompts SET state = ? WHERE tenant = ? AND state IN (?, ?)",
                 (PROMPT_SUPERSEDED, tenant, PROMPT_PENDING, PROMPT_COMMITTING),
             )
+            mirrors = self._forget_optional(conn, tenant)
             if namespace is not None:
                 conn.execute("DELETE FROM guard_optional_cards WHERE tenant = ?", (tenant,))
                 conn.execute("DELETE FROM guard_active_grants WHERE tenant = ?", (tenant,))
@@ -2155,6 +2224,8 @@ class GuardConsentHost:
             raise
         finally:
             conn.close()
+        for mirror in mirrors:
+            self._withdraw_card(mirror)
         self._withdraw_superseded_mirrors(tenant, None)
         try:
             from local_operator.guard.v2_queue import GuardV2Queue
@@ -2310,6 +2381,7 @@ class GuardConsentHost:
                 return  # An old or stale-epoch reply must not create stop history or a receipt.
             conn.execute("UPDATE consents SET state = 'revoked' WHERE tenant = ?", (row.tenant,))
             self._retire_agent_reports(row.tenant)
+            mirrors = self._forget_optional(conn, row.tenant)
             conn.execute("DELETE FROM declined_scopes WHERE tenant = ?", (row.tenant,))
             conn.execute(
                 "INSERT OR REPLACE INTO sticky (tenant, state, origin, at) VALUES (?, ?, ?, ?)",
@@ -2334,6 +2406,8 @@ class GuardConsentHost:
             raise
         finally:
             conn.close()
+        for mirror in mirrors:
+            self._withdraw_card(mirror)
         self._settle_mirror(row)
         self._strip_local_work_safety(self._config_dir, row.tenant)
 
@@ -2575,6 +2649,13 @@ class GuardConsentHost:
         except Exception:  # noqa: BLE001 -- local consent update is already committed
             logger.debug("could not strip all local work_safety state", exc_info=True)
 
+    @staticmethod
+    def _typed_binding(conn: sqlite3.Connection, tenant: str) -> bool:
+        return bool(
+            conn.execute("SELECT 1 FROM sqlite_master WHERE name='guard_optional'").fetchone()
+            and conn.execute("SELECT 1 FROM guard_optional WHERE tenant=?", (tenant,)).fetchone()
+        )
+
     def sync_optional_status(
         self,
         tenant: str,
@@ -2650,6 +2731,9 @@ class GuardConsentHost:
             state = self._store._namespace(conn)
             if state != _NamespaceState(namespace_epoch, False):
                 conn.execute("ROLLBACK")
+                return
+            if self._typed_binding(conn, tenant):
+                # Never recreate a parallel safety ledger from a late legacy read.
                 return
             declined_row = conn.execute(
                 "SELECT state, was_active FROM guard_optional_declined"
@@ -3258,6 +3342,10 @@ class GuardConsentHost:
             if state is None or state.pending:
                 conn.execute("ROLLBACK")
                 return AcceptOutcome("failed", _NAMESPACE_WRITER_UNAVAILABLE)
+            # The typed handoff may have committed since the legacy stop was
+            # displayed. Never start a parallel retry ledger for that decision.
+            if self._typed_binding(conn, tenant):
+                return AcceptOutcome("refused", "guard_prompt_changed")
             epoch = state.epoch
             active_row = conn.execute(
                 "SELECT 1 FROM guard_active_grants"
@@ -3637,6 +3725,7 @@ def check_point(
     transport_factory: Callable[[], GuardTransport | None] | None = None,
     key_store: Any = None,
     admit: Callable[[], bool] | None = None,
+    typed_choices: bool = False,
 ) -> list[OfferOutcome]:
     """One admission point (sign-in, daemon start, the 6 h tick). Never raises.
 
@@ -3680,12 +3769,25 @@ def check_point(
         for tenant_id, _name in tenants:
             if admit is not None and not admit():
                 return outcomes
+            # A pending remove-only retry owns this binding until acknowledged.
+            choices = None
+            if install_id and typed_choices and not host.optional_withdraw_pending(tenant_id):
+                from .optional_consent import OptionalConsent
+
+                choices = OptionalConsent(host)
+            # A status read can outlive another checkpoint, a flush or a member
+            # decision. Pin even the absence of a typed row before issuing it.
+            version = choices.pin_refresh(tenant_id) if choices else None
             try:
                 answer = _call_guard_status(
                     transport,
                     tenant_id,
                     install_id=install_id,
-                    offers=SUPPORTED_OPTIONAL_OFFERS if install_id else None,
+                    offers=(
+                        TYPED_OPTIONAL_OFFERS
+                        if choices
+                        else SUPPORTED_OPTIONAL_OFFERS if install_id else None
+                    ),
                 )
             except Exception as exc:  # noqa: BLE001 -- e.g. 404 before A2 ships
                 logger.debug(
@@ -3709,7 +3811,10 @@ def check_point(
                 )
                 if admission is None:
                     continue
-                host.sync_optional_status(tenant_id, answer, namespace_epoch=admission.epoch)
+                if choices:
+                    choices.observe(tenant_id, _name, answer, version=version)
+                else:
+                    host.sync_optional_status(tenant_id, answer, namespace_epoch=admission.epoch)
             if answer.get("status") != "consent_required":
                 continue
             try:
@@ -3735,7 +3840,11 @@ def check_point(
 
 
 def read_observability_enrichment(
-    transport: GuardTransport, tenant_id: str, install_id: str
+    transport: GuardTransport,
+    tenant_id: str,
+    install_id: str,
+    *,
+    on_status: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> bool | None:
     """Read the wire capability via the same authenticated client as the write.
 
@@ -3744,7 +3853,12 @@ def read_observability_enrichment(
     """
 
     try:
-        answer = transport.guard_status(tenant_id, install_id=install_id)
+        answer = _call_guard_status(
+            transport,
+            tenant_id,
+            install_id=install_id,
+            offers=TYPED_OPTIONAL_OFFERS if install_id and on_status else None,
+        )
     except Exception:  # noqa: BLE001 -- no capability evidence from a failed status read
         return None
     if not isinstance(answer, Mapping) or answer.get("status") not in (
@@ -3755,6 +3869,10 @@ def read_observability_enrichment(
         "membership_ended",
     ):
         return None
+    if on_status is not None:
+        # A work upload checks the original witnesses against this same live
+        # bearer observation. This must never confer authority on an old trace.
+        on_status(answer)
     if "observability_enrichment_v1" not in answer:
         return False
     # The contract is true-or-absent. False and non-booleans cannot prove rollback.

@@ -232,6 +232,12 @@ class JudgeResult:
     #: still a real BLOCK (review R2-n2).
     no_verdict: bool = False
     context_free: bool = False
+    #: The guard's private wrapper replaced a failed call with its fail-closed
+    #: "BLOCK" (``note_judge_error``). Local evidence only, set AFTER the retry
+    #: decision: such a call is never re-asked and ``no_verdict`` stays False
+    #: (#5077), but it is not a model judgement either, so an outage is never
+    #: counted as a discretionary denial (optional Guard work-safety, #5306).
+    unavailable: bool = False
 
 
 def _clip(text: str, limit: int) -> str:
@@ -765,7 +771,9 @@ async def _judge_with_retry(
     result = _verdict(first.answer, time.monotonic() - started, brief.system)
     attempts.append(_attempt(1, first, result))
     if not result.no_verdict:
-        return result
+        # The retry decision above reads ``parse_answer`` alone; a wrapped
+        # error parses as BLOCK and is never re-asked. Only then mark it.
+        return replace(result, unavailable=True) if first.wrapped_error else result
     remaining = timeout - (time.monotonic() - started)
     if remaining < RETRY_MIN_REMAINING_S:
         attempts.append(JudgeAttempt(2, OUTCOME_RETRY_SKIPPED, 0.0, first.model, first.path))

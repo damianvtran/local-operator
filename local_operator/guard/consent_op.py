@@ -69,8 +69,12 @@ def _request_id(row: PromptRow) -> str:
 
 
 def _payload(row: PromptRow) -> dict[str, Any]:
+    from .optional_consent import Choice
+
+    optional = isinstance(row, Choice)
     return {
-        "version": 1,
+        "version": 2 if optional else 1,
+        **(row.extra() if isinstance(row, Choice) else {}),
         "tenant": row.tenant,
         "org_display_name": row.org_display_name,
         "collection_rev": row.collection_rev,
@@ -194,10 +198,29 @@ def require_deny_safe(record: Mapping[str, Any], root: Path | None) -> None:
     rev = payload.get("collection_rev")
     if not tenant or not isinstance(rev, int) or isinstance(rev, bool):
         return
+    if payload.get("version") == 2 and record.get("state") in ("approved", "connecting"):
+        # Refresh may have replaced the tenant's single current card. Under
+        # the decision lock the settled per-id receipt is still authoritative:
+        # only a pending card can be skipped. Stop is a distinct choice.
+        raise _refuse(
+            "approval_decision_conflict", "this optional Guard choice has already been answered"
+        )
     try:
         # ``root`` may be the store's default (None): the queue lives beside ``network/``.
         queue_root = network_root(root).parent
-        row = GuardConsentHost(queue_root, transport=None, mirror=False).prompt(tenant, rev)
+        host = GuardConsentHost(queue_root, transport=None, mirror=False)
+        if payload.get("version") == 2:
+            from .optional_consent import OptionalConsent
+
+            if OptionalConsent(host).locked(tenant, str(record.get("approval_id") or "")):
+                raise _refuse(
+                    "approval_decision_conflict",
+                    "this optional Guard choice has already been answered",
+                )
+            return
+        row = host.prompt(tenant, rev)
+    except MeshRefusal:
+        raise
     except Exception:  # noqa: BLE001 - see above: the safe direction is not blocked by a read error
         return
     if row is None or row.approval_id != str(record.get("approval_id") or ""):
@@ -237,10 +260,42 @@ def _intent(record: Mapping[str, Any]) -> dict[str, Any]:
             "rendered_terms_digest",
             "prompt_digest",
         }
-        if not isinstance(payload, dict) or set(payload) != expected_keys:
-            raise ValueError("guard consent payload is not exact")
-        if payload["version"] != 1:
+        if not isinstance(payload, dict) or type(payload.get("version")) is not int:
+            raise ValueError("invalid guard consent version")
+        if payload["version"] == 2:
+            from .consent import _TERMS_DIGEST, SCOPES
+            from .optional_consent import AI, KEYS, PROCESSOR, display_name, positive
+
+            expected_keys.add("item")
+            item = payload["item"]
+            scopes = payload["grant_scopes"]
+            if (
+                item not in KEYS
+                or payload["reason"] != "optional"
+                or payload["asked_scopes"] != [item]
+                or not isinstance(scopes, list)
+                or scopes != sorted(set(scopes))
+                or scopes != payload["scopes"]
+                or not {"trace_detail", item} <= set(scopes) <= SCOPES | set(KEYS)
+                or not positive(payload["collection_rev"])
+                or type(payload["revocation_gen"]) is not int
+                or payload["revocation_gen"] < 0
+                or not payload["org_display_name"]
+                or payload["org_display_name"] != display_name(payload["org_display_name"])
+                or not _TERMS_DIGEST.fullmatch(payload["rendered_terms_digest"])
+                or not _TERMS_DIGEST.fullmatch(payload["prompt_digest"])
+            ):
+                raise ValueError("invalid optional disclosure")
+            if item == AI:
+                expected_keys.update(PROCESSOR, {"processing_consent_gen"})
+                if not positive(payload["processing_consent_gen"]) or any(
+                    payload[k] != v for k, v in PROCESSOR.items()
+                ):
+                    raise ValueError("unknown processor terms")
+        elif payload["version"] != 1 or payload["reason"] == "optional":
             raise ValueError("unknown guard consent version")
+        if set(payload) != expected_keys:
+            raise ValueError("guard consent payload is not exact")
         return dict(payload)
     except (KeyError, TypeError, ValueError) as exc:
         raise _refuse(
@@ -253,7 +308,18 @@ def disclosure(record: dict[str, Any]) -> dict[str, Any]:
 
     payload = _intent(record)
     return {
-        "version": 1,
+        "version": payload["version"],
+        **{
+            k: payload[k]
+            for k in (
+                "item",
+                "processor_id",
+                "route_region",
+                "processor_terms_version",
+                "processing_consent_gen",
+            )
+            if k in payload
+        },
         "operation": OP,
         "approval_id": str(record.get("approval_id") or ""),
         "tenant": payload["tenant"],

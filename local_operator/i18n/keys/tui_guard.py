@@ -265,6 +265,94 @@ def notice_org_on(*, org: str) -> Msg:
     return Msg("tui.guard.notice_org_on", {"org": org})
 
 
+def optional_ai_allow() -> Msg:
+    return Msg("tui.guard.optional_ai_allow", {})
+
+
+def optional_ai_details() -> Msg:
+    return Msg("tui.guard.optional_ai_details", {})
+
+
+def optional_ai_off(*, org: str, device: str) -> Msg:
+    return Msg("tui.guard.optional_ai_off", {"org": org, "device": device})
+
+
+def optional_ai_on(*, org: str, device: str) -> Msg:
+    return Msg("tui.guard.optional_ai_on", {"org": org, "device": device})
+
+
+def optional_ai_skip() -> Msg:
+    return Msg("tui.guard.optional_ai_skip", {})
+
+
+def optional_ai_stop() -> Msg:
+    return Msg("tui.guard.optional_ai_stop", {})
+
+
+def optional_ai_summary() -> Msg:
+    return Msg("tui.guard.optional_ai_summary", {})
+
+
+def optional_ai_title() -> Msg:
+    return Msg("tui.guard.optional_ai_title", {})
+
+
+def optional_details() -> Msg:
+    return Msg("tui.guard.optional_details", {})
+
+
+def optional_device(*, org: str, device: str) -> Msg:
+    return Msg("tui.guard.optional_device", {"org": org, "device": device})
+
+
+def optional_failed() -> Msg:
+    return Msg("tui.guard.optional_failed", {})
+
+
+def optional_less() -> Msg:
+    return Msg("tui.guard.optional_less", {})
+
+
+def optional_review() -> Msg:
+    return Msg("tui.guard.optional_review", {})
+
+
+def optional_safety_allow() -> Msg:
+    return Msg("tui.guard.optional_safety_allow", {})
+
+
+def optional_safety_details() -> Msg:
+    return Msg("tui.guard.optional_safety_details", {})
+
+
+def optional_safety_off(*, org: str, device: str) -> Msg:
+    return Msg("tui.guard.optional_safety_off", {"org": org, "device": device})
+
+
+def optional_safety_on(*, org: str, device: str) -> Msg:
+    return Msg("tui.guard.optional_safety_on", {"org": org, "device": device})
+
+
+def optional_safety_skip() -> Msg:
+    return Msg("tui.guard.optional_safety_skip", {})
+
+
+def optional_safety_stop() -> Msg:
+    return Msg("tui.guard.optional_safety_stop", {})
+
+
+def optional_safety_summary() -> Msg:
+    return Msg("tui.guard.optional_safety_summary", {})
+
+
+def optional_safety_title() -> Msg:
+    return Msg("tui.guard.optional_safety_title", {})
+
+
+def optional_stop_help() -> Msg:
+    return Msg("tui.guard.optional_stop_help", {})
+
+
 def prompt_background() -> Msg:
     return Msg("tui.guard.prompt_background", {})
 

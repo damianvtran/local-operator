@@ -29,6 +29,7 @@ import json
 import logging
 import re
 import secrets
+import sys
 import threading
 import time
 import unicodedata
@@ -1952,6 +1953,8 @@ class ServingSessionHandle(SessionHandle):
             if session_grant_covers(
                 self._approval_grant(), title=tool_name, sensitive_reference=sensitive_reference
             ):
+                if evidence := sys.modules.get("local_operator.guard.approval_evidence"):
+                    evidence.gate_result(self._session, automatic=True)
                 return True
             if upload and self._auto_approve:
                 # The implicit grant didn't cover this turn. No substitute
@@ -2001,6 +2004,10 @@ class ServingSessionHandle(SessionHandle):
                 # wait begins, so this is the wait that applies even if a surface
                 # attaches later and flips the policy (see `_record_gate_timeout`).
                 timeout_s = self._gate_timeout_s()
+                if not future.done() and (
+                    evidence := sys.modules.get("local_operator.guard.approval_evidence")
+                ):
+                    evidence.gate_result(self._session, automatic=False)
                 return await asyncio.wait_for(future, timeout=timeout_s)
             except TimeoutError:
                 await self._record_gate_timeout(tool_name, description, waited_s=timeout_s or 0.0)
@@ -2104,7 +2111,14 @@ class ServingSessionHandle(SessionHandle):
                     # Read once per question, for the same reason as the approval
                     # gate: the deadline `wait_for` enforces is fixed right here.
                     timeout_s = self._gate_timeout_s()
-                    answer = await asyncio.wait_for(future, timeout=timeout_s)
+                    evidence = sys.modules.get("local_operator.guard.approval_evidence")
+                    wait = (
+                        evidence.ask_wait(self._session)
+                        if evidence is not None and not future.done()
+                        else contextlib.nullcontext()
+                    )
+                    with wait:
+                        answer = await asyncio.wait_for(future, timeout=timeout_s)
                 except TimeoutError:
                     await self._record_gate_timeout(
                         "ask", prose, kind="ask", waited_s=timeout_s or 0.0

@@ -1610,6 +1610,8 @@ class RadientClient:
 
         params = {"tenant": tenant_id}
         if install_id:
+            # Only this install can receive signed cards and prospective witnesses.
+            # Legacy servers ignore the additive negotiation, never infer a grant.
             params["install_id"] = install_id
         if offers:
             # Deduplicate while preserving deterministic caller order; never send
