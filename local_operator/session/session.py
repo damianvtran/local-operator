@@ -4204,6 +4204,15 @@ _WIRE_BUDGET_RATCHET = 0.75
 #: at least says plainly that images are gone.
 _WIRE_BUDGET_FLOOR = 4_000_000
 
+#: Session-local per-request image-count recovery bounds (used by
+#: ``Session._recover_if_image_count_exceeded``). Snaps 4 images below a
+#: provider-reported cap (e.g. OpenRouter/Azure's 50-image limit -> 46), or
+#: ratchets by 30% when unparsed, floored at 12 frames before handing off to
+#: sticky degrade.
+_REQUEST_IMAGES_BUDGET_FLOOR = 12
+_REQUEST_IMAGES_BUDGET_MARGIN = 4
+_REQUEST_IMAGES_BUDGET_RATCHET = 0.70
+
 #: Minimum and maximum plausible request-body byte ceilings accepted from a
 #: provider HTTP 413 message (64 KiB .. 1 GiB). Rejects absurd figures such as
 #: error codes, port numbers, or multi-terabyte artifacts while covering every
@@ -4720,6 +4729,63 @@ def _fit_frames_to_budget(
     except ImportError:
         return messages, 0, 0, None
     return fit_frames_to_wire_budget(messages, budget=budget)
+
+
+def _fit_frames_to_image_count(
+    messages: list[Message], *, max_images: int
+) -> tuple[list[Message], int]:
+    """Shed oldest reclaimable frames on the rendered copy until ``<= max_images``.
+
+    Render-time sibling of :func:`_fit_frames_to_budget` used ONLY after a
+    provider has refused a request for carrying too many images (``Session``'s
+    ``_request_images_budget_override``). Protects user uploads, compaction
+    markers, and each capture stream's latest frame (matching
+    :func:`~local_operator.compaction.pruning.partition_captures`). Never
+    mutates the transcript.
+    """
+    if max_images <= 0:
+        return messages, 0
+    total_images = sum(
+        1 for message in messages for block in message.content if isinstance(block, ImageContent)
+    )
+    if total_images <= max_images:
+        return messages, 0
+    try:
+        from local_operator.compaction.marker import marker_exists
+        from local_operator.compaction.pruning import (
+            _reclaimable_frame_positions,
+            count_frame_messages,
+            prune_stale_frames,
+        )
+    except ImportError:
+        return messages, 0
+    reclaimable = _reclaimable_frame_positions(messages)
+    if reclaimable is None:
+        # Legacy unannotated mode: only tool-role non-marker images may be shed
+        # so user-authored uploads and compaction archives stay intact.
+        reclaimable = frozenset(
+            (idx, pos)
+            for idx, msg in enumerate(messages)
+            if msg.role == "tool" and not marker_exists([msg])
+            for pos, blk in enumerate(msg.content)
+            if isinstance(blk, ImageContent)
+        )
+    if not reclaimable:
+        return messages, 0
+    keep = count_frame_messages(messages)
+    working = list(messages)
+    dropped = 0
+    while keep > 0:
+        keep -= 1
+        candidate, candidate_dropped = prune_stale_frames(
+            messages, keep_recent_frames=keep, reclaimable=reclaimable
+        )
+        if candidate_dropped <= dropped:
+            break
+        working, dropped = candidate, candidate_dropped
+        if total_images - dropped <= max_images:
+            break
+    return working, dropped
 
 
 def _without_unresolvable_frames(messages: list[Message]) -> tuple[list[Message], int]:
@@ -7054,6 +7120,12 @@ class Session:
         #: records what one provider did on one connection, not a user
         #: preference.
         self._wire_budget_override: int | None = None
+        #: Session-local tightening of the per-request image count ceiling, set
+        #: only by an actual provider image-count refusal
+        #: (``_recover_if_image_count_exceeded``). ``None`` means "use the
+        #: route's normal ceiling"; reset on ``set_model()`` because the limit
+        #: belongs to the provider/proxy that refused, not the conversation.
+        self._request_images_budget_override: int | None = None
         self._compaction_settings = _coerce_compaction_settings(compaction_settings)
         self._yolo = yolo
         #: This session's DECLARED tool inventory, or ``None`` for the default:
@@ -8644,6 +8716,7 @@ class Session:
         *,
         keep_images: bool = False,
         read_only: bool = False,
+        apply_image_count_cap: bool = True,
     ) -> list[Message]:
         """The configured transcript→LLM conversion, minus anything the active
         model cannot be sent.
@@ -8820,6 +8893,18 @@ class Session:
         # full fidelity until no protected rung fits, then descends the same
         # ladder as the last thing sacrificed; only a walk that cannot fit
         # drops any.
+        if (
+            apply_image_count_cap
+            and not keep_images
+            and not required_media
+            and self._request_images_budget_override is not None
+            and self._request_images_budget_override > 0
+        ):
+            rendered, count_shed = _fit_frames_to_image_count(
+                rendered, max_images=self._request_images_budget_override
+            )
+            if count_shed:
+                self._announce_frames_shed_once(count_shed)
         wire_budget = self._wire_bytes_budget()
         rendered, downscaled, shed, rung = _fit_frames_to_budget(rendered, budget=wire_budget)
         if downscaled:
@@ -9891,6 +9976,7 @@ class Session:
             ],
             keep_images=keep_images,
             read_only=True,
+            apply_image_count_cap=False,
         )
 
     def _restore_custom_sources(self, kept: list[Message]) -> list[AgentMessage]:
@@ -10254,6 +10340,114 @@ class Session:
                 kind="warning",
             )
         )
+        return True
+
+    async def _recover_if_image_count_exceeded(self, error: BaseException | str) -> bool:
+        """Graduated recovery from a provider per-request image-COUNT refusal.
+
+        Sibling of :meth:`_recover_if_request_too_large` for refusals such as
+        OpenRouter/Azure's ``Expected a maximum of 50 images (inclusive)`` or
+        Anthropic's ``Too much media: ... 101 images > 100``. Rather than
+        immediately applying sticky ``_images_rejected`` (which blinds the
+        session to 0 images), ratchets ``_request_images_budget_override`` below
+        the provider ceiling and triggers one immediate stale-frame flush so the
+        newest ``<= target_cap`` frames remain sharp and visible.
+
+        Progress invariant: returns ``True`` ONLY when shedding reclaimable
+        frames strictly lowers the rendered image count (``images_after <
+        current_images``). If already at ``_REQUEST_IMAGES_BUDGET_FLOOR`` or
+        zero reclaimable frames remain (e.g. only user uploads), restores the
+        prior override and returns ``False`` so :meth:`_degrade_if_image_rejected`
+        applies the terminal sticky strip instead of looping.
+        """
+        from local_operator.providers.failover import (
+            is_image_count_rejection,
+            parse_provider_image_count_limit,
+        )
+
+        if not is_image_count_rejection(error):
+            return False
+        if self._images_rejected:
+            return False
+
+        rendered_before = self._render_history(list(self._context.messages), read_only=True)
+        current_images = sum(
+            1
+            for message in rendered_before
+            for block in message.content
+            if isinstance(block, ImageContent)
+        )
+        if current_images <= 0:
+            return False
+
+        prev_override = self._request_images_budget_override
+        if (
+            prev_override is not None
+            and prev_override <= _REQUEST_IMAGES_BUDGET_FLOOR
+            and current_images <= _REQUEST_IMAGES_BUDGET_FLOOR
+        ):
+            return False
+
+        parsed_cap = parse_provider_image_count_limit(error)
+        if parsed_cap is not None:
+            snapped = max(_REQUEST_IMAGES_BUDGET_FLOOR, parsed_cap - _REQUEST_IMAGES_BUDGET_MARGIN)
+            target_cap = min(prev_override, snapped) if prev_override is not None else snapped
+        else:
+            ratcheted = max(
+                _REQUEST_IMAGES_BUDGET_FLOOR,
+                int(current_images * _REQUEST_IMAGES_BUDGET_RATCHET),
+            )
+            target_cap = min(prev_override, ratcheted) if prev_override is not None else ratcheted
+
+        if (prev_override is not None and target_cap >= prev_override) or (
+            target_cap >= current_images
+        ):
+            ceiling = (
+                min(prev_override, current_images) if prev_override is not None else current_images
+            )
+            if ceiling <= _REQUEST_IMAGES_BUDGET_FLOOR:
+                return False
+            target_cap = max(
+                _REQUEST_IMAGES_BUDGET_FLOOR,
+                min(ceiling - 1, int(ceiling * _REQUEST_IMAGES_BUDGET_RATCHET)),
+            )
+
+        self._request_images_budget_override = target_cap
+        try:
+            from local_operator.compaction import api as compaction_api
+        except ImportError:
+            compaction_api = None
+        if compaction_api is not None:
+            settings = self._compaction_settings or compaction_api.CompactionSettings()
+            if getattr(settings, "enabled", True):
+                try:
+                    llm_history = self._render_for_compaction()
+                    await self._sweep_stale_outputs(
+                        compaction_api, settings, llm_history, only_if_due=True
+                    )
+                except Exception:  # noqa: BLE001 — render-time shed remains backstop
+                    logger.debug("immediate image-count stale flush failed", exc_info=True)
+
+        rendered_after = self._render_history(list(self._context.messages), read_only=True)
+        images_after = sum(
+            1
+            for message in rendered_after
+            for block in message.content
+            if isinstance(block, ImageContent)
+        )
+        if images_after >= current_images:
+            self._request_images_budget_override = prev_override
+            return False
+
+        logger.warning(
+            "provider refused %d image(s) (parsed limit=%s); tightened session image-count "
+            "ceiling to %d and shed to %d visible image(s)",
+            current_images,
+            parsed_cap if parsed_cap is not None else "unknown",
+            target_cap,
+            images_after,
+        )
+        await self._emit(_notice(_nt.request_too_large_dropped(), kind="warning"))
         return True
 
     async def _degrade_if_image_rejected(self, error: BaseException | str) -> None:
@@ -11836,6 +12030,7 @@ class Session:
         # same-pair early return above, so an `/effort` keystroke does not
         # discard a limit that is still in force (round 1 review, R4a).
         self._wire_budget_override = None
+        self._request_images_budget_override = None
         self._images_accepted_live_route = None
         if self._images_rejected_for_size:
             # Same argument, same evidence, so the same lifetime: a strip we
@@ -32139,12 +32334,14 @@ class Session:
                         if event.aborted:
                             _guard_user_aborted = True
                         if event.error is not None:
-                            # Size first: a 413 is a different diagnosis with
-                            # a far cheaper remedy than the sticky image
-                            # degrade, and must not be read as a poisoned
-                            # block. When it handles the error the degrade is
-                            # skipped entirely.
-                            if not await self._recover_if_request_too_large(event.error):
+                            # Size and per-request image-count recovery run
+                            # BEFORE the sticky image degrade: neither means a
+                            # poisoned block, and tightening the byte or image
+                            # count cap keeps vision alive instead of blinding
+                            # the rest of the session.
+                            if not await self._recover_if_request_too_large(
+                                event.error
+                            ) and not await self._recover_if_image_count_exceeded(event.error):
                                 await self._degrade_if_image_rejected(event.error)
                             # Journal WHY the run died after persistence: the
                             # model (this session or a resumed one) must see
@@ -40858,6 +41055,19 @@ class Session:
                 # 1s-coarse-mtime / same-4ms-tick race where an explicit write
                 # immediately after a screenshot has ``st_mtime_ns <= last_img_ns``.
                 direct_write_seq = explicit_write_file_seqs.get(raw_path)
+                rel_norm = _relative_gate_display_path(resolved, cwd=self._cwd or None)
+                if self._turn_baseline_stats and direct_write_seq is None:
+                    # Skip unmodified turn-start read-only files (matching Step
+                    # 2.25) so pre-existing workspace PDFs/images opened for
+                    # inspection never trigger visual_gate when last_img_ns == 0.
+                    stat_sig = (st.st_mtime_ns, st.st_size)
+                    baseline_entry = (
+                        self._turn_baseline_stats.get(rel_norm)
+                        or self._turn_baseline_stats.get(raw_path)
+                        or self._turn_baseline_stats.get(str(resolved))
+                    )
+                    if baseline_entry == stat_sig:
+                        continue
                 if (
                     last_img_ns > 0
                     and st.st_mtime_ns <= last_img_ns
@@ -45270,6 +45480,23 @@ class Session:
                         due_extra["max_frames"] = max_frames
                     if _accepts_kwarg(due, "max_text_bytes"):
                         due_extra["max_text_bytes"] = max_text_bytes
+            # Honor any session-local image-count ceiling learned from a
+            # provider refusal (``_recover_if_image_count_exceeded``) across
+            # every route/ceiling branch so mid-turn stale flushes fire BEFORE
+            # hitting the same cap again.
+            image_count_override = getattr(self, "_request_images_budget_override", None)
+            if (
+                isinstance(image_count_override, int)
+                and image_count_override > 0
+                and _accepts_kwarg(due, "max_request_images")
+            ):
+                current_req_cap = due_extra.get("max_request_images", default_max_request_images)
+                effective_req_cap = min(int(current_req_cap), image_count_override)
+                if (
+                    effective_req_cap != default_max_request_images
+                    or "max_request_images" in due_extra
+                ):
+                    due_extra["max_request_images"] = effective_req_cap
             wire_trigger_fn: Any = self._wire_trigger_bytes
             if _accepts_kwarg(wire_trigger_fn, "cache_ratio"):
                 wire_trigger = (

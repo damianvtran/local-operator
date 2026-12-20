@@ -3735,6 +3735,8 @@ class ExecutionArtifactLedger:
 
         exists_regular = False
         mtime_ns: int | None = None
+        file_size: int | None = None
+        disk_path_str: str | None = None
         try:
             expanded = Path(cleaned).expanduser()
             disk_path = (
@@ -3742,20 +3744,48 @@ class ExecutionArtifactLedger:
                 if expanded.is_absolute()
                 else ((self._cwd / expanded) if self._cwd is not None else expanded)
             )
+            disk_path_str = str(disk_path)
             st = disk_path.stat()
             if stat.S_ISREG(st.st_mode):
                 exists_regular = True
                 mtime_ns = st.st_mtime_ns
+                file_size = st.st_size
         except OSError:
             pass
 
-        modified_this_turn = (
-            exists_regular and mtime_ns is not None and mtime_ns >= self._turn_start_ns
-        )
-        if modified_this_turn or (
-            is_write_target and not is_error and (not from_eval or exists_regular)
+        scrubbed_norm = scrub_secrets(normalized, self._secrets).strip()
+        # Compare against the turn-start baseline snapshot so unmodified
+        # read-only workspace inputs (e.g. a PDF opened by `pdftotext` or
+        # Python) are classified as source reads and NEVER promoted into
+        # `_explicit_mutated_files` (preventing Step 2.30 visual_gate FPs).
+        # Explicit `write`/`edit` calls bypass `_record_extracted_path` and
+        # remain unaffected.
+        unchanged_from_baseline = False
+        if (
+            exists_regular
+            and mtime_ns is not None
+            and file_size is not None
+            and self._baseline_stats
         ):
-            scrubbed_norm = scrub_secrets(normalized, self._secrets).strip()
+            stat_sig = (mtime_ns, file_size)
+            baseline_entry = self._baseline_stats.get(scrubbed_norm)
+            if baseline_entry is None:
+                baseline_entry = self._baseline_stats.get(normalized)
+            if baseline_entry is None and disk_path_str is not None:
+                baseline_entry = self._baseline_stats.get(disk_path_str)
+            if baseline_entry == stat_sig:
+                unchanged_from_baseline = True
+
+        modified_this_turn = (
+            exists_regular
+            and mtime_ns is not None
+            and mtime_ns >= self._turn_start_ns
+            and not unchanged_from_baseline
+        )
+        if not unchanged_from_baseline and (
+            modified_this_turn
+            or (is_write_target and not is_error and (not from_eval or exists_regular))
+        ):
             # Only bump ``mutated_file_seqs`` on non-error steps that actually
             # mutated this file: either this path is an explicit write target of
             # a mutating call, or the file was modified this turn and either has
@@ -3790,10 +3820,9 @@ class ExecutionArtifactLedger:
 
         if is_error:
             return
-        if from_eval and is_write_target:
+        if from_eval and is_write_target and not unchanged_from_baseline:
             # Non-existent write target in mock/dry eval code: do not invent a read.
             return
-        scrubbed_norm = scrub_secrets(normalized, self._secrets).strip()
         if scrubbed_norm in self._mutated_files:
             return
         if _is_primary_source_path(cleaned) or exists_regular:

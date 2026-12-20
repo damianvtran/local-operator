@@ -312,3 +312,461 @@ def _block_message(seconds: float, offered: frozenset[str] | None = None) -> str
     lines.extend(f"{bullet};" for bullet in bullets)
     lines.append(f"{hatch}.")
     return "\n".join(lines)
+
+
+#: Inline escape hatch matching ``LOCAL_OPERATOR_ALLOW_LONG_SLEEP=1`` (or truthy).
+_ALLOW_INLINE_RE = re.compile(
+    r"(?:^|[\s;&|(])" + re.escape(ALLOW_ENV) + r"=(['\"]?)(1|true|yes|on)\1(?=$|[\s;&|)])",
+    re.IGNORECASE,
+)
+#: Canonical bracket-escape idiom (`[s]eqfit.py`) that prevents `pgrep -f` from
+#: matching the shell's own `bash -c` command string.
+_BRACKET_ESCAPE_RE = re.compile(r"\[[^\]]+\]")
+#: Self-PID exclusion patterns inside a loop condition (`$$`, `${$}`, `$PPID`,
+#: `${PPID}`, or `grep` with `-v` / combined short flag containing `v` / `--invert-match`).
+_SELF_PID_EXCLUSION_RE = re.compile(
+    r"\$\$|\$\{\$\}|\$PPID\b|\$\{PPID\}"
+    r"|(?:^|[\s|&;(`])(?:/\S*/)?(?:e|f|r)?grep\b[^;\n|&)`]*"
+    r"(?:\s--invert-match\b|\s-[A-Za-z]*v[A-Za-z]*\b)",
+)
+#: ``pgrep`` short flags that consume the NEXT token as their argument (so a
+#: flag value like ``pgrep -u fuser foo`` is never mistaken for ``-f`` or pattern).
+_PGREP_SHORT_VALUE_FLAGS = frozenset({"d", "F", "g", "G", "P", "s", "t", "u", "U", "O"})
+_PGREP_LONG_VALUE_FLAGS = frozenset(
+    {
+        "--delimiter",
+        "--pidfile",
+        "--pgroup",
+        "--group",
+        "--parent",
+        "--session",
+        "--terminal",
+        "--euid",
+        "--uid",
+        "--older",
+        "--ns",
+        "--nslist",
+        "--cgroup",
+        "--signal",
+    }
+)
+
+
+def _scan_shell_tokens(command: str) -> list[tuple[str, str, int, int]]:
+    """Lightweight quote- and comment-aware shell tokenizer for loop analysis.
+
+    Returns ``(kind, text, start, end)`` where ``kind`` is ``"word"`` or ``"op"``.
+    Distinguishes true background ``&`` from redirections (``2>&1``, ``>&2``,
+    ``&>``) and logical ``&&``, and keeps ``$(...)`` inside its enclosing word so
+    command-substitution parentheses never look like subshell ``( ... )`` groups.
+    """
+    tokens: list[tuple[str, str, int, int]] = []
+    n = len(command)
+    i = 0
+    at_word_start = True
+    while i < n:
+        ch = command[i]
+        if ch in " \t\r":
+            i += 1
+            continue
+        if ch == "\n":
+            tokens.append(("op", "\n", i, i + 1))
+            i += 1
+            at_word_start = True
+            continue
+        if ch == "#" and at_word_start:
+            while i < n and command[i] != "\n":
+                i += 1
+            continue
+        # Two-char control/redirection operators
+        two = command[i : i + 2]
+        if two in ("&&", "||", ";;"):
+            tokens.append(("op", two, i, i + 2))
+            i += 2
+            at_word_start = True
+            continue
+        if two in (">&", "<&", "&>", ">>", "<<"):
+            # Consume the redirection operator plus any immediately attached target
+            # word so ``2>&1`` / ``&>/dev/null`` never produces a standalone ``&``.
+            start = i
+            i += 2
+            while i < n and command[i] not in " \t\r\n;|&()<>":
+                i += 1
+            tokens.append(("word", command[start:i], start, i))
+            at_word_start = False
+            continue
+        if ch in ";|&()":
+            tokens.append(("op", ch, i, i + 1))
+            i += 1
+            at_word_start = True
+            continue
+        if ch in "<>":
+            start = i
+            i += 1
+            while i < n and command[i] not in " \t\r\n;|&()<>":
+                i += 1
+            tokens.append(("word", command[start:i], start, i))
+            at_word_start = False
+            continue
+        # Ordinary word (may include quotes, escapes, `$(...)`, backticks, or `2>&1`)
+        start = i
+        paren_depth = 0
+        while i < n:
+            c = command[i]
+            if c == "\\":
+                i += 2 if i + 1 < n else 1
+                continue
+            if c == "'":
+                i += 1
+                while i < n and command[i] != "'":
+                    i += 1
+                if i < n:
+                    i += 1
+                continue
+            if c == '"':
+                i += 1
+                while i < n and command[i] != '"':
+                    if command[i] == "\\" and i + 1 < n:
+                        i += 2
+                    else:
+                        i += 1
+                if i < n:
+                    i += 1
+                continue
+            if c == "`":
+                i += 1
+                while i < n and command[i] != "`":
+                    if command[i] == "\\" and i + 1 < n:
+                        i += 2
+                    else:
+                        i += 1
+                if i < n:
+                    i += 1
+                continue
+            if c == "$" and i + 1 < n and command[i + 1] == "(":
+                paren_depth += 1
+                i += 2
+                continue
+            if paren_depth > 0:
+                if c == "(":
+                    paren_depth += 1
+                elif c == ")":
+                    paren_depth -= 1
+                i += 1
+                continue
+            # Keep fd-prefixed redirections like `2>&1` or `1>/dev/null` as one word.
+            if c in "<>" and command[start:i].isdigit():
+                i += 1
+                if i < n and command[i] in "&<>":
+                    i += 1
+                continue
+            if c in " \t\r\n;|&()<>":
+                break
+            i += 1
+        word = command[start:i]
+        if word in ("{", "}"):
+            tokens.append(("op", word, start, i))
+            at_word_start = True
+        else:
+            tokens.append(("word", word, start, i))
+            at_word_start = False
+    return tokens
+
+
+def _token_followed_by_background(tokens: list[tuple[str, str, int, int]], close_idx: int) -> bool:
+    """Return True if token at ``close_idx`` is terminated by a background ``&``."""
+    j = close_idx + 1
+    while j < len(tokens):
+        kind, text, _s, _e = tokens[j]
+        if kind == "op":
+            return text == "&"
+        # Skip trailing redirections such as `>/dev/null 2>&1` before `&`.
+        if _REDIRECT_RE.match(text) or text.startswith((">", "<", "&>")):
+            j += 1
+            continue
+        if text in (">", ">>", "<", "2>", "1>", "&>") and j + 1 < len(tokens):
+            j += 2
+            continue
+        return False
+    return False
+
+
+def _extract_foreground_while_loops(command: str) -> list[tuple[str, str]]:
+    """Return ``(condition_text, body_text)`` for each foreground ``while``/``until`` loop."""
+    tokens = _scan_shell_tokens(command)
+    # Track open grouping frames `(` / `{` with the loops nested inside them so
+    # `( while ...; done ) &` marks every enclosed loop as backgrounded.
+    group_stack: list[tuple[str, list[int]]] = []
+    # Pending loops: (cond_start, do_start_or_None, body_start_or_None)
+    loop_stack: list[list[int | None]] = []
+    # Completed loops: [cond_text, body_text, is_backgrounded]
+    completed: list[list[object]] = []
+    # Tracks whether the next word sits in command position (where keywords like
+    # `while`/`until`/`do`/`done` are recognised by bash).
+    cmd_pos = True
+
+    for idx, (kind, text, start, end) in enumerate(tokens):
+        if kind == "op":
+            if text in ("(", "{"):
+                group_stack.append((text, []))
+                cmd_pos = True
+            elif text in (")", "}"):
+                expected_open = "(" if text == ")" else "{"
+                if group_stack and group_stack[-1][0] == expected_open:
+                    _opener, enclosed = group_stack.pop()
+                    if _token_followed_by_background(tokens, idx):
+                        for comp_idx in enclosed:
+                            completed[comp_idx][2] = True
+                    elif group_stack:
+                        group_stack[-1][1].extend(enclosed)
+                cmd_pos = False
+            else:
+                cmd_pos = True
+            continue
+
+        if cmd_pos and text in ("while", "until"):
+            loop_stack.append([end, None, None])
+            cmd_pos = True
+            continue
+        if cmd_pos and text == "do" and loop_stack and loop_stack[-1][1] is None:
+            loop_stack[-1][1] = start
+            loop_stack[-1][2] = end
+            cmd_pos = True
+            continue
+        if cmd_pos and text == "done" and loop_stack:
+            cond_start, do_start, body_start = loop_stack.pop()
+            if cond_start is not None and do_start is not None and body_start is not None:
+                is_bg = _token_followed_by_background(tokens, idx)
+                comp_idx = len(completed)
+                completed.append([command[cond_start:do_start], command[body_start:start], is_bg])
+                if group_stack:
+                    group_stack[-1][1].append(comp_idx)
+            cmd_pos = False
+            continue
+        # Words in command position after `do`/`then`/`else`/`!` keep cmd_pos for
+        # prefix modifiers (`!`), while regular command words move to arg position.
+        if cmd_pos and text == "!":
+            cmd_pos = True
+        elif cmd_pos and "=" in text and not text.startswith(("'", '"', "=")):
+            # Inline env assignment before a command keeps command position.
+            cmd_pos = True
+        else:
+            cmd_pos = False
+
+    return [(str(cond), str(body)) for cond, body, is_bg in completed if not bool(is_bg)]
+
+
+def _body_contains_sleep(body: str) -> bool:
+    """Return True if ``body`` invokes ``sleep`` outside quotes/comments."""
+    tokens = _scan_shell_tokens(body)
+    cmd_pos = True
+    for kind, text, _start, _end in tokens:
+        if kind == "op":
+            cmd_pos = True
+            continue
+        if cmd_pos:
+            if text in ("!", "do", "then", "else", "elif", "time", "nohup", "command"):
+                cmd_pos = True
+                continue
+            if "=" in text and not text.startswith(("'", '"', "=")):
+                cmd_pos = True
+                continue
+            prog = os.path.basename(search_guard._unquote(text))
+            if prog == "sleep":
+                return True
+            cmd_pos = False
+    return False
+
+
+def _pgrep_segments_from_condition(condition: str) -> list[list[str]]:
+    """Extract word lists for every ``pgrep`` invocation inside a loop condition.
+
+    Descends into ``$(...)`` and backtick command substitutions so patterns such
+    as ``while [ $(pgrep -fc "python3 seqfit2.py") -gt 0 ]`` are inspected cleanly.
+    """
+    found: list[list[str]] = []
+
+    def _collect(snippet: str, depth: int) -> None:
+        if depth > 4 or "pgrep" not in snippet:
+            return
+        tokens = _scan_shell_tokens(snippet)
+        # First descend into any command substitutions embedded inside tokens.
+        for kind, text, _s, _e in tokens:
+            if kind != "word":
+                continue
+            if "$(" in text:
+                i = 0
+                while i < len(text):
+                    pos = text.find("$(", i)
+                    if pos == -1:
+                        break
+                    # Skip arithmetic `(( ... ))` outer wrapper while still
+                    # descending into inner `$(...)` inside it.
+                    j = pos + 2
+                    pdepth = 1
+                    while j < len(text) and pdepth > 0:
+                        c = text[j]
+                        if c == "'":
+                            j += 1
+                            while j < len(text) and text[j] != "'":
+                                j += 1
+                        elif c == '"':
+                            j += 1
+                            while j < len(text) and text[j] != '"':
+                                if text[j] == "\\" and j + 1 < len(text):
+                                    j += 2
+                                else:
+                                    j += 1
+                        elif c == "(":
+                            pdepth += 1
+                        elif c == ")":
+                            pdepth -= 1
+                        j += 1
+                    inner = text[pos + 2 : j - 1] if pdepth == 0 else text[pos + 2 :]
+                    _collect(inner, depth + 1)
+                    i = j
+            if "`" in text:
+                for match in re.finditer(r"`([^`]+)`", text):
+                    _collect(match.group(1), depth + 1)
+
+        # Now scan simple commands in ``snippet`` for direct ``pgrep`` calls.
+        current_cmd: list[str] = []
+
+        def _flush() -> None:
+            if not current_cmd:
+                return
+            idx = 0
+            while idx < len(current_cmd) and (
+                current_cmd[idx] == "!"
+                or ("=" in current_cmd[idx] and not current_cmd[idx].startswith(("'", '"', "=")))
+            ):
+                idx += 1
+            if idx < len(current_cmd):
+                prog = os.path.basename(search_guard._unquote(current_cmd[idx]))
+                if prog == "pgrep":
+                    found.append(current_cmd[idx + 1 :])
+            current_cmd.clear()
+
+        for kind, text, _s, _e in tokens:
+            if kind == "op":
+                _flush()
+            else:
+                current_cmd.append(text)
+        _flush()
+
+    _collect(condition, 0)
+    return found
+
+
+def _is_self_matching_pgrep_args(args: list[str]) -> bool:
+    """Return True if ``pgrep`` args use ``-f``/``--full`` without bracket-escaping."""
+    has_full = False
+    patterns: list[str] = []
+    i = 0
+    end_of_opts = False
+    while i < len(args):
+        raw = args[i]
+        i += 1
+        # Ignore shell redirections attached to the command (`>/dev/null`, `2>&1`).
+        if _REDIRECT_RE.match(raw) or raw.startswith((">", "<", "&>")):
+            continue
+        if raw in (">", ">>", "<", "2>", "1>", "&>"):
+            i += 1
+            continue
+        word = search_guard._unquote(raw)
+        if not end_of_opts and word == "--":
+            end_of_opts = True
+            continue
+        if not end_of_opts and word.startswith("--"):
+            if word == "--full":
+                has_full = True
+            elif word in _PGREP_LONG_VALUE_FLAGS:
+                i += 1
+            continue
+        if not end_of_opts and word.startswith("-") and len(word) > 1:
+            flags = word[1:]
+            if "f" in flags:
+                has_full = True
+            # If the final short flag in a cluster takes an argument, skip next token.
+            if flags[-1] in _PGREP_SHORT_VALUE_FLAGS:
+                i += 1
+            continue
+        patterns.append(word)
+
+    if not has_full or not patterns:
+        return False
+    # Bracket-escape idiom (`pgrep -f "[s]eqfit.py"`) prevents self-matching.
+    return not any(_BRACKET_ESCAPE_RE.search(pat) is not None for pat in patterns)
+
+
+def _pgrep_loop_block_message(offered: frozenset[str] | None = None) -> str:
+    """Clear refusal explaining why ``while pgrep -f ...; do sleep ...`` hangs forever."""
+    head = (  # i18n: ignore model-facing tool refusal
+        "blocked: this foreground loop polls `pgrep -f` with `sleep`, which "
+        "always self-matches the enclosing `bash -c` command line and loops "
+        "until timeout."
+    )
+    bullets = [
+        (  # i18n: ignore model-facing tool refusal
+            "  - `wait $pid` (for a child started in this shell) or "
+            "`tail --pid=$pid -f /dev/null` (for an existing PID)"
+        ),
+    ]
+    if offered is None or "wait" in offered:
+        bullets.append(  # i18n: ignore model-facing tool refusal
+            "  - `background: true` for the long-running command + `wait` on its job id"
+        )
+    bullets.append(  # i18n: ignore model-facing tool refusal
+        "  - `pgrep -f '[p]attern'` (bracket-escape the first character so "
+        "`pgrep -f` cannot match its own shell command line) or exclude `$$`/`$PPID`"
+    )
+    bullets.append(  # i18n: ignore model-facing tool refusal
+        f"  - `{ALLOW_ENV}=1` prefixed inline if you intentionally want this loop as written"
+    )
+    return "\n".join(
+        [
+            head,
+            "Do one of:",  # i18n: ignore model-facing tool refusal
+            *(f"{b};" for b in bullets[:-1]),
+            f"{bullets[-1]}.",
+        ]
+    )
+
+
+def check_self_matching_pgrep_loop(
+    command: str, *, offered: frozenset[str] | None = None
+) -> str | None:
+    """Refuse a foreground ``while``/``until`` sleep loop polling unescaped ``pgrep -f``.
+
+    Why: ``bash`` executes every tool command as ``bash -c "<command>"``, so the
+    entire command text lives in the shell process's own ``/proc/<pid>/cmdline``.
+    A foreground loop such as ``while pgrep -f seqfit.py; do sleep 5; done`` or
+    ``while [ $(pgrep -fc "python3 seqfit2.py") -gt 0 ]; do sleep 10; done``
+    matches its own ``bash -c`` process on every iteration and hangs until the
+    command timeout expires.
+
+    Zero-FP posture — fires ONLY when ALL four hold:
+    1. foreground ``while``/``until`` loop with ``sleep`` in its body (skipped
+       when backgrounded via ``done &`` or ``( while ...; done ) &``, when
+       ``background=True`` at the caller, or when ``LOCAL_OPERATOR_ALLOW_LONG_SLEEP=1``
+       is present inline);
+    2. loop condition invokes ``pgrep`` with ``-f`` / combined short flag
+       containing ``f`` (``-fc``, ``-fl``, ``-fa``, ``-fx``) / ``--full``;
+    3. pattern does NOT use the bracket-escape idiom ``[x]foo``;
+    4. loop condition does NOT exclude ``$$`` / ``$PPID`` / ``grep -v``.
+    """
+    if "pgrep" not in command or "sleep" not in command:
+        return None
+    if _ALLOW_INLINE_RE.search(command) is not None:
+        return None
+    for condition, body in _extract_foreground_while_loops(command):
+        if "pgrep" not in condition or "sleep" not in body:
+            continue
+        if not _body_contains_sleep(body):
+            continue
+        if _SELF_PID_EXCLUSION_RE.search(condition) is not None:
+            continue
+        for pgrep_args in _pgrep_segments_from_condition(condition):
+            if _is_self_matching_pgrep_args(pgrep_args):
+                return _pgrep_loop_block_message(offered)
+    return None

@@ -264,9 +264,10 @@ _MAX_RESET_RECEIPTS = 4096
 # output fields; tool-bridge requests have their smaller own protocol budget.
 _PROTOCOL_FRAME_LIMIT = 32 * 1024 * 1024
 #: Parent-side bounds for inline ``show_image()`` attachments. Explicit
-#: ``max_edge`` clamps to ``[EVAL_IMAGE_MIN_EDGE, min(IMAGE_SCREEN_MAX_EDGE,
-#: IMAGE_MAX_EDGE)]`` (``[256, 1280]``); omitted ``max_edge`` defaults to
-#: ``IMAGE_INGEST_MAX_EDGE`` (``1024``).
+#: ``max_edge`` clamps to ``[EVAL_IMAGE_MIN_EDGE, IMAGE_MAX_EDGE]``
+#: (``[256, 1568]``); omitted ``max_edge`` defaults to
+#: ``IMAGE_INGEST_MAX_EDGE`` (``1024``) or ``IMAGE_SCREEN_MAX_EDGE`` (``1280``)
+#: for high-DPI/tall document renders.
 EVAL_IMAGE_MIN_EDGE = 256
 EVAL_IMAGE_MAX_COUNT = 4
 
@@ -1878,12 +1879,18 @@ def _process_eval_images(
     from local_operator.imaging import (
         IMAGE_INGEST_MAX_EDGE,
         IMAGE_MAX_EDGE,
+        IMAGE_MAX_PIXELS,
         IMAGE_SCREEN_MAX_EDGE,
+        PNG_WIRE_COMPRESS_MIN_BYTES,
         bound_image_for_model,
+        maybe_compress_opaque_png_to_jpeg,
     )
     from local_operator.media import sniff_image
 
-    max_allowed_edge = min(IMAGE_SCREEN_MAX_EDGE, IMAGE_MAX_EDGE)
+    # Explicit ``max_edge`` hints clamp up to IMAGE_MAX_EDGE (1568) so callers
+    # requesting high-res document renders get full legibility while remaining
+    # safely below Anthropic's 2000px many-image wall.
+    max_allowed_edge = IMAGE_MAX_EDGE
     blocks: list[ImageContent] = []
     lines: list[str] = []
 
@@ -1938,6 +1945,18 @@ def _process_eval_images(
         raw_edge = entry.get("max_edge")
         if isinstance(raw_edge, int) and not isinstance(raw_edge, bool) and raw_edge > 0:
             clamped_edge = max(EVAL_IMAGE_MIN_EDGE, min(raw_edge, max_allowed_edge))
+        elif (
+            info.width is not None
+            and info.height is not None
+            and (
+                (info.height > info.width and info.height >= 1300)
+                or max(info.width, info.height) >= 1600
+            )
+        ):
+            # Preserve legibility on high-DPI portrait document renders (e.g.
+            # 1034x1462 or 1654x2339 PDF pages) and >=1600px contact sheets
+            # without raising global IMAGE_INGEST_MAX_EDGE for ordinary crops.
+            clamped_edge = IMAGE_SCREEN_MAX_EDGE
         else:
             clamped_edge = IMAGE_INGEST_MAX_EDGE
 
@@ -1948,6 +1967,34 @@ def _process_eval_images(
                 f"[{label} error: cannot decode image ({exc})]"
             )
             continue
+
+        # Apply the same >=64 KiB opaque PNG->JPEG wire compression used by MCP
+        # and ``read`` (identical pixel dimensions, >=2x byte reduction, line-art
+        # and transparency safe) while keeping source_sha256 on pre-compression raw.
+        if wire_mime == "image/png" and len(payload) >= PNG_WIRE_COMPRESS_MIN_BYTES:
+            jpeg_bytes = maybe_compress_opaque_png_to_jpeg(payload, max_pixels=IMAGE_MAX_PIXELS)
+            if jpeg_bytes is not None:
+                payload = jpeg_bytes
+                wire_mime = "image/jpeg"
+                head, sep, tail = summary.partition("; ")
+                parts = head.split(", ")
+                if len(parts) == 3 and parts[0] == "image/png":
+                    dims = parts[1]
+                    new_head = f"image/jpeg, {dims}, {len(jpeg_bytes)} bytes"
+                    if tail.startswith("source "):
+                        summary = f"{new_head}; {tail}"
+                    else:
+                        source_dims = (
+                            f"{info.width}x{info.height}" if info.width and info.height else dims
+                        )
+                        source_clause = f"source {source_dims} {info.mime_type}"
+                        summary = (
+                            f"{new_head}; {source_clause}; {tail}"
+                            if sep
+                            else f"{new_head}; {source_clause}"
+                        )
+                else:
+                    summary = f"image/jpeg, {len(jpeg_bytes)} bytes; source {info.mime_type}"
 
         source_sha256 = hashlib.sha256(raw).hexdigest()
         blocks.append(

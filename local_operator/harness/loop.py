@@ -421,6 +421,63 @@ def _is_content_string(value: str) -> bool:
     return "=" in value or ":" in value or any(char.isspace() for char in value)
 
 
+#: Minimum base64 payload length for skipping text-secret regex scanning on a
+#: verified image block inside ``details`` (e.g. legacy/third-party MCP
+#: ``server_result`` payloads). Mirrors ``_redact_content``, which already
+#: excludes ``ImageContent`` from secret-shape regexes, while keeping short
+#: strings and spoofed payloads under full secret scanning.
+_IMAGE_DATA_REDACTION_SKIP_MIN_CHARS = 4096
+#: Valid base64 body bytes (excluding trailing ``=`` padding, validated separately).
+_BASE64_VALID_BODY_BYTES = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/\r\n"
+
+
+def _is_image_block_dict(value: Mapping[str, Any]) -> bool:
+    """Return True when ``value`` is an MCP/wire image content dict."""
+    if value.get("type") != "image":
+        return False
+    mime = str(value.get("mimeType") or value.get("mime_type") or "").strip().lower()
+    return mime.startswith("image/")
+
+
+def _is_magic_verified_base64_image(data: str) -> bool:
+    """Return True iff ``data`` is >=4 KiB valid base64 with an image magic header.
+
+    Decodes only the prefix to verify PNG/JPEG/GIF/WEBP/BMP container magic,
+    then verifies strict base64 padding and ASCII base64 charset across the full
+    body in C (``bytes.translate``, ~2-3 ms for 1.5 MB) so a spoofed dict with
+    an image prefix followed by plaintext credentials (``sk-...``, ``ghp_...``,
+    ``KEY=value``, PEM blocks) is still rejected and redacted.
+    """
+    if len(data) < _IMAGE_DATA_REDACTION_SKIP_MIN_CHARS:
+        return False
+    # Fast prefix magic check first so non-images reject in microseconds.
+    prefix_raw = "".join(data[:64].split())
+    prefix_len = (len(prefix_raw) // 4) * 4
+    if prefix_len < 16:
+        return False
+    try:
+        header = base64.b64decode(prefix_raw[:prefix_len], validate=True)
+    except (ValueError, TypeError):
+        return False
+    is_known_magic = (
+        header.startswith(b"\x89PNG\r\n\x1a\n")
+        or header.startswith(b"\xff\xd8\xff")
+        or header.startswith((b"GIF87a", b"GIF89a"))
+        or (len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP")
+        or header.startswith(b"BM")
+    )
+    if not is_known_magic:
+        return False
+    trimmed = data.rstrip("\r\n")
+    body = trimmed.rstrip("=")
+    pad_len = len(trimmed) - len(body)
+    if pad_len > 2 or not body or not body.isascii():
+        return False
+    # Pure-C single-pass charset check (~2.8 ms on 1.5 MB) ensures no
+    # non-base64 delimiter (`=`, `-`, `_`, `:`, whitespace) can hide mid-body.
+    return not body.encode("ascii").translate(None, _BASE64_VALID_BODY_BYTES)
+
+
 def _redact_nested_strings(
     value: Any, redact: Callable[[str], str], *, content_only: bool = False
 ) -> Any:
@@ -449,8 +506,18 @@ def _redact_nested_strings(
                 return redact(value)
         return redact(value)
     if isinstance(value, dict):
+        skip_image_data = _is_image_block_dict(value)
         return {
-            key: _redact_nested_strings(item, redact, content_only=content_only)
+            key: (
+                item
+                if (
+                    skip_image_data
+                    and key == "data"
+                    and isinstance(item, str)
+                    and _is_magic_verified_base64_image(item)
+                )
+                else _redact_nested_strings(item, redact, content_only=content_only)
+            )
             for key, item in value.items()
         }
     if isinstance(value, tuple):
@@ -926,11 +993,15 @@ NO_PROGRESS_MAX_PERIOD = 3
 # non-destructive appended user injections (zero prefix wipe) and capped per
 # run while leaving hard-abort limits conservative.
 VISUAL_STAGNATION_WARNING = 6
-MAX_VISUAL_STAGNATION_NUDGES = 2
+MAX_VISUAL_STAGNATION_NUDGES = 3
 VISUAL_OSCILLATION_WINDOW = 10
 VISUAL_OSCILLATION_MAX_STATES = 2
 VISUAL_OSCILLATION_MIN_TRANSITIONS = 5
 MAX_VISUAL_OSCILLATION_NUDGES = 2
+#: Consecutive single-action GUI turns before emitting a concise batching nudge
+#: (at most once per run/turn, zero prefix wipe via ``RENDERED_INJECTION_KEY``).
+GUI_SINGLE_ACTION_BATCH_WARNING = 12
+MAX_GUI_BATCHING_NUDGES = 1
 SLEEP_POLL_WARNING = 4
 #: Threshold (seconds) above which consecutive compound ``sleep`` polling turns
 #: trigger an earlier pivot nudge (at :data:`LONG_SLEEP_POLL_WARNING` turns).
@@ -1072,6 +1143,18 @@ VISUAL_STAGNATION_PIVOT_PROMPT = (
     "Stop repeating this GUI sequence; inspect the root blocker via "
     "shell/accessibility tree, try a different mechanism, or switch "
     "to a direct programmatic approach."
+)
+VISUAL_STAGNATION_ESCALATION_PIVOT_PROMPT = (
+    f"{VISUAL_STAGNATION_PIVOT_PROMPT} "
+    "Verify exact coordinates via `ui_tree`/`inspect_region`, try "
+    "keyboard/menu shortcuts, or inspect the underlying app/DOM/file "
+    "directly rather than repeating the same failed drag/click or giving up."
+)
+GUI_SINGLE_ACTION_BATCH_NUDGE_PROMPT = (
+    "Efficiency note: you ran 12+ consecutive single-action GUI steps. "
+    "Batch predictable UI sequences (scroll+click, drag, typing, multi-key "
+    "or pan steps) into one `actions` call per visual check to cut turns "
+    "and latency."
 )
 VISUAL_OSCILLATION_PIVOT_PROMPT = (
     f"Screen state is oscillating between the same 2 views across the last "
@@ -2367,6 +2450,53 @@ class _BatchProgress:
     visual_stagnation_warn: bool = False
     visual_oscillation_warn: bool = False
     sleep_poll_warn: bool = False
+    gui_single_action_batch_warn: bool = False
+
+
+def _is_multi_action_gui_batch(calls: Sequence[ToolCall], results: Sequence[ToolResult]) -> bool:
+    """Return True when a GUI step batched >=2 actions or >=2 GUI calls."""
+    gui_calls: list[ToolCall] = []
+    call_by_id = {call.id: call for call in calls}
+    seen_ids: set[str] = set()
+    for call in calls:
+        if _is_gui_tool_name(call.name):
+            gui_calls.append(call)
+            seen_ids.add(call.id)
+    for index, result in enumerate(results):
+        if not any(isinstance(block, ImageContent) for block in result.content):
+            continue
+        call = call_by_id.get(result.tool_call_id) or (calls[index] if index < len(calls) else None)
+        if call is None or call.id in seen_ids:
+            continue
+        if _is_gui_driving_visual_call(call.name):
+            gui_calls.append(call)
+            seen_ids.add(call.id)
+    if len(gui_calls) >= 2:
+        return True
+    for call in gui_calls:
+        args = call.arguments
+        if isinstance(args, Mapping):
+            actions = args.get("actions")
+            if isinstance(actions, (list, tuple)) and len(actions) >= 2:
+                return True
+    return False
+
+
+def _has_single_action_gui_call(calls: Sequence[ToolCall], results: Sequence[ToolResult]) -> bool:
+    """Return True when a batch contains a single-action GUI-driving call."""
+    if _is_multi_action_gui_batch(calls, results):
+        return False
+    call_by_id = {call.id: call for call in calls}
+    for call in calls:
+        if _is_gui_tool_name(call.name):
+            return True
+    for index, result in enumerate(results):
+        if not any(isinstance(block, ImageContent) for block in result.content):
+            continue
+        call = call_by_id.get(result.tool_call_id) or (calls[index] if index < len(calls) else None)
+        if call is not None and _is_gui_driving_visual_call(call.name):
+            return True
+    return False
 
 
 @dataclass
@@ -2398,6 +2528,7 @@ class _NoProgressGuard:
     last_sleep_poll_sig: str | None = None
     sleep_poll_streak: int = 0
     long_sleep_poll_streak: int = 0
+    consecutive_single_action_gui_steps: int = 0
 
     def observe_batch(
         self,
@@ -2587,6 +2718,19 @@ class _NoProgressGuard:
             else:
                 self.last_sleep_poll_sig = None
                 self.sleep_poll_streak = 0
+            # Track consecutive single-action GUI turns: reset on any multi-action
+            # GUI batch (`len(actions) >= 2`), non-GUI workspace progress, or
+            # non-GUI turn; increment on single-action GUI driving steps.
+            if (
+                not had_non_gui_work_call
+                and not has_errors
+                and _has_single_action_gui_call(calls, results)
+            ):
+                self.consecutive_single_action_gui_steps += 1
+                if self.consecutive_single_action_gui_steps >= GUI_SINGLE_ACTION_BATCH_WARNING:
+                    batch.gui_single_action_batch_warn = True
+            else:
+                self.consecutive_single_action_gui_steps = 0
         batch.error_fingerprint = errors.hexdigest() if errors is not None else None
         return batch
 
@@ -2671,6 +2815,7 @@ class _NoProgressGuard:
         self.last_sleep_poll_sig = None
         self.sleep_poll_streak = 0
         self.long_sleep_poll_streak = 0
+        self.consecutive_single_action_gui_steps = 0
 
 
 # ``AgentLoop._model_turn`` sits at pyright's code-flow complexity ceiling
@@ -3731,6 +3876,7 @@ class AgentLoop:
         visual_stagnation_nudges = 0
         visual_oscillation_nudges = 0
         sleep_poll_nudges = 0
+        gui_batching_nudges = 0
         tool_steps = 0
         gui_tool_steps = 0
         checkpoint_steps_fired: set[int] = set()
@@ -5371,8 +5517,13 @@ class AgentLoop:
                         )
 
                         visual_stagnation_nudges += 1
+                        stagnation_prompt = (
+                            VISUAL_STAGNATION_PIVOT_PROMPT
+                            if visual_stagnation_nudges == 1
+                            else VISUAL_STAGNATION_ESCALATION_PIVOT_PROMPT
+                        )
                         recovery = Message.user(
-                            VISUAL_STAGNATION_PIVOT_PROMPT,
+                            stagnation_prompt,
                             provider_payload={RENDERED_INJECTION_KEY: True},
                         )
                         context.messages.append(recovery)
@@ -5404,6 +5555,23 @@ class AgentLoop:
                         sleep_poll_nudges += 1
                         recovery = Message.user(
                             SLEEP_POLL_PIVOT_PROMPT,
+                            provider_payload={RENDERED_INJECTION_KEY: True},
+                        )
+                        context.messages.append(recovery)
+                        new_messages.append(recovery)
+                        yield MessageStartEvent(message=recovery)
+                        yield MessageEndEvent(message=recovery)
+                    elif (
+                        progress.gui_single_action_batch_warn
+                        and gui_batching_nudges < MAX_GUI_BATCHING_NUDGES
+                    ):
+                        from local_operator.compaction.cutpoint import (
+                            RENDERED_INJECTION_KEY,
+                        )
+
+                        gui_batching_nudges += 1
+                        recovery = Message.user(
+                            GUI_SINGLE_ACTION_BATCH_NUDGE_PROMPT,
                             provider_payload={RENDERED_INJECTION_KEY: True},
                         )
                         context.messages.append(recovery)

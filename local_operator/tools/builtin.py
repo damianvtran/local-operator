@@ -5218,6 +5218,45 @@ def _redact_tool_text(text: str, context: ToolContext | None) -> str:
 _REDACT_STREAM_LIMIT_CHARS = SPILL_ENTRY_LIMIT_BYTES
 
 
+def _collapse_cr_progress_lines(text: str, *, min_segments: int = 3) -> str:
+    """Collapse progress-bar lines with ``>= min_segments`` bare ``\\r`` overwrites.
+
+    Why: progress bars (``ffmpeg``, ``tqdm``, ``curl``, ``uv``, ``pip``) emit
+    hundreds of ``frame=1\\rframe=2\\r...\\rframe=99`` overwrites on one line,
+    filling the inline result buffer and inflating cached prompt tokens.
+    Only lines containing ``>= min_segments`` bare ``\\r`` segments (never
+    ordinary ``\\r\\n`` CRLF line endings or 1-2 segment lines) collapse to
+    their final non-empty segment so normal output stays byte-identical.
+    """
+    if not text or "\r" not in text:
+        return text
+    lines = text.split("\n")
+    last_idx = len(lines) - 1
+    out_lines: list[str] = []
+    changed = False
+    for idx, line in enumerate(lines):
+        if "\r" not in line:
+            out_lines.append(line)
+            continue
+        had_crlf = idx < last_idx and line.endswith("\r")
+        body = line[:-1] if had_crlf else line
+        if "\r" not in body:
+            out_lines.append(line)
+            continue
+        segments = body.split("\r")
+        if len(segments) < min_segments:
+            out_lines.append(line)
+            continue
+        kept = ""
+        for seg in reversed(segments):
+            if seg:
+                kept = seg
+                break
+        out_lines.append(f"{kept}\r" if had_crlf else kept)
+        changed = True
+    return "\n".join(out_lines) if changed else text
+
+
 def _redact_settled_stream(text: str, context: ToolContext | None) -> str:
     """Redact one settled `bash` stream, THEN cap what is published.
 
@@ -5243,7 +5282,11 @@ def _redact_settled_stream(text: str, context: ToolContext | None) -> str:
     the only text the pass may safely be denied is text that is not published,
     and a tighter cap here would deny it text that is.
     """
-    return truncate_output(_redact_tool_text(text, context), _REDACT_STREAM_LIMIT_CHARS)
+    redacted = _redact_tool_text(text, context)
+    collapsed = _collapse_cr_progress_lines(redacted)
+    if collapsed != redacted:
+        collapsed = _redact_tool_text(collapsed, context)
+    return truncate_output(collapsed, _REDACT_STREAM_LIMIT_CHARS)
 
 
 def _decode_and_redact_streams(
@@ -5301,7 +5344,8 @@ def _decode_and_redact_streams(
 
     def _scrub_stream(raw: str) -> str:
         redacted = _redact_tool_text(raw, context)
-        cleaned = clean_terminal_output(redacted)
+        collapsed = _collapse_cr_progress_lines(redacted)
+        cleaned = clean_terminal_output(collapsed)
         if cleaned != redacted:
             # Re-run redaction whenever ANSI/CR stripping altered the text so
             # credentials that were ANSI-adjacent (breaking token boundaries)
@@ -5850,6 +5894,8 @@ async def execute_bash(
     # rewrites; see tools/sleep_guard.py for the predicate and the escape hatch.
     if not params.background:
         long_sleep = sleep_guard.check_long_sleep(params.command)
+        if long_sleep is None:
+            long_sleep = sleep_guard.check_self_matching_pgrep_loop(params.command)
         if long_sleep is not None:
             # The SAME fault marker the plan-time hook reports, so the two paths
             # of one guard cannot land the same call in two different buckets —
@@ -8024,8 +8070,8 @@ async def execute_bash(
 def _bash_partial_summary(stdout_chunks: _BashOutput, stderr_chunks: _BashOutput) -> str:
     """Both streams' partial text under the abort receipt's framing."""
     return _bash_output_summary(
-        truncate_output(stdout_chunks.decode()),
-        truncate_output(stderr_chunks.decode()),
+        truncate_output(_collapse_cr_progress_lines(stdout_chunks.decode())),
+        truncate_output(_collapse_cr_progress_lines(stderr_chunks.decode())),
     )
 
 
@@ -8226,7 +8272,10 @@ def _long_foreground_sleep_refusal(args: dict[str, Any], offered: frozenset[str]
         return None
     # ``offered`` is the calling session's live inventory (the loop passes it),
     # so the refusal names only replacements this reader actually holds.
-    return sleep_guard.check_long_sleep(params.command, offered=offered)
+    refusal = sleep_guard.check_long_sleep(params.command, offered=offered)
+    if refusal is not None:
+        return refusal
+    return sleep_guard.check_self_matching_pgrep_loop(params.command, offered=offered)
 
 
 # ---------------------------------------------------------------------------

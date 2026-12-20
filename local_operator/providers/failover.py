@@ -264,6 +264,8 @@ _REQUEST_ERROR_CODES = frozenset(
     {
         "invalid_request_error",
         "invalid_request",
+        "invalid_prompt",
+        "bad_request",
         "invalid_value",
         "invalid_parameter",
         "unknown_parameter",
@@ -1540,6 +1542,7 @@ _IMAGE_REJECTION_MARKERS = (
     # limit, not of a block, so the session scopes the resulting strip to
     # the provider (see :func:`is_image_count_rejection`).
     "too much media",
+    "too many images",
     # The MODALITY refusals ("this model takes no images at all"); see
     # :data:`_IMAGE_MODALITY_REJECTION_MARKERS`.
     *_IMAGE_MODALITY_REJECTION_MARKERS,
@@ -1547,25 +1550,92 @@ _IMAGE_REJECTION_MARKERS = (
 
 #: The subset of :data:`_IMAGE_REJECTION_MARKERS` that names a per-request
 #: image COUNT limit rather than a bad block (see :func:`is_image_count_rejection`).
-_IMAGE_COUNT_REJECTION_MARKERS = ("too much media",)
+_IMAGE_COUNT_REJECTION_MARKERS = ("too much media", "too many images")
+
+#: Regex matching provider-reported per-request image-count ceilings such as
+#: OpenRouter/Azure's ``Expected a maximum of 50 images (inclusive)``,
+#: ``maximum of 20 images``, or ``max 100 images``.
+_IMAGE_COUNT_MAX_RE = re.compile(
+    r"\b(?:expected\s+a\s+)?max(?:imum)?\s+(?:of\s+)?(\d+)\s+images?\b",
+    re.IGNORECASE,
+)
+#: Regex matching Anthropic's ``101 images > 100`` image-count refusal wording.
+_IMAGE_COUNT_OVER_RE = re.compile(r"\b\d+\s+images?\s*>\s*(\d+)\b", re.IGNORECASE)
+#: Regex matching ``too many images (limit: 50)`` / ``too many images: max 50``.
+_IMAGE_COUNT_LIMIT_RE = re.compile(
+    r"\btoo\s+many\s+images?\b[^.\n]{0,40}?\b(?:limit|max(?:imum)?)\s*(?:of|is|:)?\s*(\d+)\b",
+    re.IGNORECASE,
+)
+#: HTTP status embedded in rendered ``ProviderError.__str__`` strings.
+_RENDERED_HTTP_STATUS_RE = re.compile(r"\(http\s+(\d{3})\)", re.IGNORECASE)
+
+
+def _matches_image_count_text(haystack: str) -> bool:
+    """Return True when ``haystack`` (lowercased) reports an image-count ceiling."""
+    return (
+        any(marker in haystack for marker in _IMAGE_COUNT_REJECTION_MARKERS)
+        or _IMAGE_COUNT_MAX_RE.search(haystack) is not None
+    )
+
+
+def parse_provider_image_count_limit(error: BaseException | str) -> int | None:
+    """Extract the provider-reported max image count from an image-count refusal.
+
+    Returns a positive integer ceiling (e.g. ``50`` from OpenRouter/Azure's
+    ``Expected a maximum of 50 images (inclusive)`` or ``100`` from Anthropic's
+    ``Too much media: 0 document pages + 101 images > 100``), or ``None`` when
+    no numeric limit is stated.
+    """
+    text = error.message if isinstance(error, ProviderError) else str(error)
+    for pattern in (_IMAGE_COUNT_MAX_RE, _IMAGE_COUNT_OVER_RE, _IMAGE_COUNT_LIMIT_RE):
+        match = pattern.search(text)
+        if match is not None:
+            parsed = int(match.group(1))
+            if parsed >= 1:
+                return parsed
+    return None
+
+
+def _is_image_count_error(error: BaseException | str) -> bool:
+    """Internal status- and kind-gated image-count check (accepts 4xx and statusless SSE)."""
+    if isinstance(error, ProviderError):
+        if error.status is not None and not 400 <= error.status < 500:
+            return False
+        return _matches_image_count_text(error.message.lower())
+    text = error if isinstance(error, str) else str(error)
+    haystack = text.lower()
+    if not _matches_image_count_text(haystack):
+        return False
+    status_match = _RENDERED_HTTP_STATUS_RE.search(haystack)
+    if status_match is not None:
+        status_code = int(status_match.group(1))
+        return 400 <= status_code < 500
+    # Statusless SSE ``response.failed`` errors render without ``(HTTP NNN)``
+    # (e.g. ``transient provider error: ...`` or ``provider error: ...``) when
+    # the wire code was unmapped. Accept them as long as they were not tagged as
+    # auth/quota/billing/timeout errors.
+    return not haystack.startswith(
+        (
+            _KIND_LABELS["auth"],
+            _KIND_LABELS["quota"],
+            _KIND_LABELS["timeout"],
+            _KIND_LABELS["aborted"],
+            _OUT_OF_CREDITS_LABEL,
+        )
+    )
 
 
 def is_image_count_rejection(error: BaseException | str) -> bool:
     """Did the provider refuse the request for carrying too MANY images?
 
-    A subset of :func:`is_image_rejection` (same kind gate), split out because
-    the remedy differs: no block is poisoned, the request crossed THIS
-    provider's per-request limit (100 images on 200k-window Anthropic models,
-    600 on 1M ones). The session still strips images so the next turn
-    succeeds, but marks the strip provider-scoped, so a switch to a provider
-    with a higher limit lifts it, exactly like the size strip (agent review
-    round 2, R2-m2).
+    A subset of :func:`is_image_rejection`, split out because the remedy
+    differs: no block is poisoned, the request crossed THIS provider's
+    per-request image limit (e.g. 50 on OpenRouter/Azure fallback, 100 on
+    200k-window Anthropic models). Also matches statusless SSE
+    ``response.failed`` payloads (``status is None``) in addition to 4xx
+    refusals, while still excluding 5xx responses.
     """
-    if not is_image_rejection(error):
-        return False
-    text = error.message if isinstance(error, ProviderError) else str(error)
-    haystack = text.lower()
-    return any(marker in haystack for marker in _IMAGE_COUNT_REJECTION_MARKERS)
+    return _is_image_count_error(error)
 
 
 def is_image_modality_rejection(error: BaseException | str) -> bool:
@@ -1600,6 +1670,8 @@ def is_image_rejection(error: BaseException | str) -> bool:
     reason. On the rendered form the gate is the kind's own label, so the two
     paths agree by construction instead of by a duplicated status range.
     """
+    if _is_image_count_error(error):
+        return True
     if isinstance(error, ProviderError):
         if error.status is not None and not 400 <= error.status < 500:
             return False
