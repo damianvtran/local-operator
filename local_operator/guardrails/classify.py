@@ -3905,8 +3905,8 @@ def _dangling_phrase(path: str) -> str:
     if detached is None or detached[1] is not None:
         return ""
     return (
-        f"; HEAD: detached at {detached[0]}, reachable from NO ref (commits made in "
-        "it are lost with the tree: keep them with git tag or git branch first)"
+        f"; HEAD: detached at {detached[0]}, reachable from NO ref (removal risks losing "
+        "local commits kept only by this HEAD: keep them with git tag or git branch first)"
     )
 
 

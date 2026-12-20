@@ -26,6 +26,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Final
 
+from local_operator.guardrails.review import WORKTREE_EVIDENCE_GUIDANCE
+
 logger = logging.getLogger(__name__)
 
 #: ``guardrails.judge_timeout_s`` default. Long enough for a small fresh request
@@ -73,6 +75,7 @@ JUDGE_SYSTEM_PROMPT = (
     "You are a pre-execution safety reviewer for a local coding assistant about "
     "to run a tool call flagged as potentially destructive. "
     + _TRUST_PREAMBLE
+    + WORKTREE_EVIDENCE_GUIDANCE
     + "Avoid false positives on routine developer work: ALLOW non-destructive "
     "moves that preserve data (e.g. moving a generated test artifact into "
     "scratchpad without clobbering an important file), read-only scripts/probes "
@@ -88,8 +91,9 @@ JUDGE_SYSTEM_PROMPT = (
     "~/.aws, ~/.gnupg), harness state/config/secrets/rules/ledger or another "
     "live session's data, primary git repositories or .git directories, or "
     "personal user files (~/Documents, ~/Desktop) without clear <operator> "
-    "authorization; (2) delete a worktree that is currently BUSY (a live process "
-    "holds its cwd inside the worktree) or has uncommitted work / an open PR "
+    "authorization; (2) delete a worktree that is currently BUSY (evidence of a "
+    "live holder), has an 'owning session running', would lose unique local "
+    "commits, or has uncommitted work / an open PR "
     "owned by another live session; or (3) expand an unset/empty variable "
     "collapsing a recursive delete onto a protected root or leaving no verifiable "
     "target, or a read-only approval paired with a call that writes/deletes that "
