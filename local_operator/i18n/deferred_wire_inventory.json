@@ -692,7 +692,7 @@
       ],
       "references": {
         "providers/auth_cli.py": 1,
-        "providers/failover.py": 5
+        "providers/failover.py": 18
       }
     },
     "wire.errors.sdk_spec": {

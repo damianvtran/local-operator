@@ -1239,6 +1239,53 @@ class ModelPicker(Static):
         return index if start <= index < end else None
 
 
+_CONCRETE_LOGIN_RE = re.compile(r"/login ([A-Za-z0-9._-]+)")
+
+
+def _concrete_login_cmd(clause: str) -> str | None:
+    """Return the trailing runnable ``/login <id>`` in ``clause``, ignoring ``<provider>``."""
+    matches = list(_CONCRETE_LOGIN_RE.finditer(clause))
+    if not matches:
+        return None
+    return matches[-1].group(0)
+
+
+def _shorten_reauth_clause(clause: str, budget: int, cmd: str) -> str | None:
+    """Shorten a reauth clause to fit ``budget`` cells while keeping ``cmd`` intact."""
+    if cell_len(clause) <= budget:
+        return clause
+    if " — " in clause:
+        label, _, tail = clause.rpartition(" — ")
+        if cmd in tail:
+            cmd_suffix = f" — {cmd}"
+            label_budget = budget - cell_len(cmd_suffix)
+            if label_budget >= 8:
+                return f"{truncate_cells(label, label_budget)}{cmd_suffix}"
+    if cell_len(cmd) <= budget:
+        return cmd
+    return None
+
+
+def _isolate_footer_line(line: str, *, cmd: str | None = None) -> str:
+    """Apply post-fit Urdu bidi isolation to a footer row containing RTL prose."""
+    if not line or active_locale() != "ur":
+        return line
+    if not any("\u0600" <= ch <= "\u06ff" or "\u0750" <= ch <= "\u077f" for ch in line):
+        return line
+    from local_operator.i18n.display import isolated_status_text
+    from local_operator.i18n.messages import RenderedMessage
+    from local_operator.tui.i18n_status import strip_display_controls
+    from local_operator.tui.provider_state import trailing_command_spans
+
+    clean = strip_display_controls(line)
+    spans = trailing_command_spans(clean, cmd) if cmd else ()
+    record = RenderedMessage(text=clean, source_locale="ur")
+    try:
+        return isolated_status_text(record, spans)
+    except ValueError:
+        return f"\u2067{clean}\u2069"
+
+
 def _fit_clauses(clauses: list[str], width: int) -> str:
     """Join footer clauses into ``width`` cells, cutting at a seam before a label.
 
@@ -1254,13 +1301,40 @@ def _fit_clauses(clauses: list[str], width: int) -> str:
     this rule renders exactly as it did. The leading clause is never dropped
     — a footer has to say something.
 
-    "First value" is the text up to the first ``, `` (a provider list) or
-    `` — `` (the reason behind ``stale list: all providers``, the instruction
-    behind ``2 hidden``): the parts that already die first under truncation.
-    Never called with the persistent hint, which has its own row.
+    Concrete dead-grant reauth clauses (carrying a runnable ``/login <id>``
+    command, NOT the generic ``/login <provider>`` access note) are NEVER
+    silently dropped behind a leading scroll-window count (``10 of 20``) and
+    never have ``/login <id>`` clipped mid-command: their label shortens first,
+    then falls back to the bare command, and Urdu bidi isolation is applied
+    AFTER fitting so slicing never leaves an unmatched isolate delimiter.
     """
-    kept = list(clauses)
+    from local_operator.tui.i18n_status import strip_display_controls
+
+    had_isolates = any(
+        "\u2066" in clause or "\u2067" in clause or "\u2069" in clause for clause in clauses
+    )
+    raw = [strip_display_controls(clause) for clause in clauses]
+    reauth_indices = [i for i, clause in enumerate(raw) if _concrete_login_cmd(clause) is not None]
+
+    kept = list(raw)
     while len(kept) > 1 and cell_len(_SEAM.join(kept)) > width:
+        last_idx = len(kept) - 1
+        last_cmd = _concrete_login_cmd(kept[last_idx])
+        if last_cmd is not None:
+            # Never silently pop a concrete reauth `/login <id>` clause behind
+            # a scroll count (`10 of 20`): shorten its label side while keeping
+            # the runnable command whole, or drop the prefix if needed.
+            prefix = _SEAM.join(kept[:-1])
+            seam_prefix = f"{prefix}{_SEAM}" if prefix else ""
+            rem = width - cell_len(seam_prefix)
+            shortened = _shorten_reauth_clause(kept[last_idx], rem, last_cmd)
+            if shortened is not None:
+                kept[last_idx] = shortened
+                break
+            # Even bare `/login <id>` could not fit beside the prefix: drop the
+            # leading window-position clause rather than losing the action.
+            kept = kept[last_idx:]
+            break
         head = _FIRST_VALUE_END.split(kept[-1], maxsplit=1)[0]
         # A head shorter than its clause is followed by the ellipsis, which
         # `truncate_cells` charges to the same budget.
@@ -1268,7 +1342,20 @@ def _fit_clauses(clauses: list[str], width: int) -> str:
         if cell_len(_SEAM.join([*kept[:-1], head])) + tail <= width:
             break
         kept.pop()
-    return truncate_cells(_SEAM.join(kept), width)
+
+    if len(kept) == 1:
+        only_cmd = _concrete_login_cmd(kept[0])
+        if only_cmd is not None and cell_len(kept[0]) > width:
+            shortened = _shorten_reauth_clause(kept[0], width, only_cmd)
+            if shortened is not None:
+                kept[0] = shortened
+
+    joined = _SEAM.join(kept)
+    fitted = joined if cell_len(joined) <= width else truncate_cells(joined, width)
+    final_cmd = _concrete_login_cmd(fitted)
+    if had_isolates or (reauth_indices and active_locale() == "ur"):
+        return _isolate_footer_line(fitted, cmd=final_cmd)
+    return fitted
 
 
 def _pad_to(row: Text, width: int, style: Style) -> Text:

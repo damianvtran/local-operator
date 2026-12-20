@@ -365,6 +365,36 @@ class RadientTunnels:
             # body (even JSON claiming to be a helpful upgrade instruction).
             if response.status_code == 426 and api_path is None:
                 raise ClientUpgradeRequired()
+            # Hybrid org-MFA 403 on an unexpired access token: inspect JSON ONLY
+            # for the closed org-MFA code allowlist + sanitized org_name (never
+            # reflect raw body prose), and raise LoginRequired with CLI re-login
+            # guidance so tunnel commands direct the operator to `lop login radient`.
+            if response.status_code == 403:
+                try:
+                    err_body = response.json()
+                except ValueError:
+                    err_body = None
+                if isinstance(err_body, dict):
+                    from local_operator.providers.oauth.callback_server import (
+                        ORG_MFA_403_CODES,
+                        extract_org_mfa_org_name,
+                    )
+
+                    raw_code = err_body.get("code")
+                    nested_err = err_body.get("error")
+                    if not isinstance(raw_code, str) and isinstance(nested_err, dict):
+                        raw_code = nested_err.get("code")
+                    if isinstance(raw_code, str) and raw_code in ORG_MFA_403_CODES:
+                        from local_operator.providers.auth_cli import (
+                            org_mfa_cli_guidance,
+                        )
+
+                        clean_org = extract_org_mfa_org_name(err_body)
+                        raise LoginRequired(
+                            org_mfa_cli_guidance(raw_code, org_name=clean_org),
+                            code=raw_code,
+                            org_name=clean_org,
+                        )
             # 404 gets a TYPE, not just the generic sentence: it is the one status
             # the tunnel commands translate, because under an owner-pinned
             # request it usually means the selected login does not own this

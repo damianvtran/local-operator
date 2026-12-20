@@ -271,11 +271,19 @@ REFRESH_SEND_UNCONFIRMED_KEY = "refresh_send_unconfirmed"
 GRANT_DEAD_AT_KEY = "grant_dead_at"
 
 #: Payload key: WHY the grant died, when the IdP said so in a way worth telling
-#: the user (today only ``callback_server.REAUTH_REASON_SESSION_POLICY``, Google
-#: Cloud session control's ``invalid_rapt``). Written with, and cleared with,
-#: :data:`GRANT_DEAD_AT_KEY`; it is never a verdict on its own -- a row without
-#: the tombstone is alive whatever this says.
+#: the user (e.g. ``callback_server.REAUTH_REASON_SESSION_POLICY`` for Google
+#: Cloud session control's ``invalid_rapt``, or Radient org-MFA subtypes
+#: ``mfa_enrollment_required`` / ``mfa_reauth_required``). Written with, and
+#: cleared with, :data:`GRANT_DEAD_AT_KEY`; it is never a verdict on its own --
+#: a row without the tombstone is alive whatever this says.
 GRANT_DEAD_REASON_KEY = "grant_dead_reason"
+
+#: Payload key: sanitized organization name supplied by the IdP alongside
+#: :data:`GRANT_DEAD_REASON_KEY` (e.g. Radient org-MFA refresh refusal). Written
+#: and cleared alongside :data:`GRANT_DEAD_REASON_KEY` so copy can name the
+#: enforcing org ("Acme requires two-step verification") without re-posting the
+#: dead refresh token. Never stored raw: sanitized at write and read time.
+GRANT_DEAD_ORG_NAME_KEY = "grant_dead_org_name"
 
 #: Payload key: an operator-signed delegation is IN FORCE for this login, so this
 #: device must not present its refresh token (design §3.2, Fence 1). Written by the
@@ -3130,6 +3138,7 @@ class AuthStore:
         if provider != "mcp-oauth":
             payload.pop(GRANT_DEAD_AT_KEY, None)
             payload.pop(GRANT_DEAD_REASON_KEY, None)
+            payload.pop(GRANT_DEAD_ORG_NAME_KEY, None)
         payload.pop(REFRESH_SEND_UNCONFIRMED_KEY, None)
         # Unlike updated_at this is a login event, not a refresh timestamp.
         # MCP refresh also uses upsert, so it cannot attest an incarnation yet.
@@ -4560,12 +4569,28 @@ class AuthStore:
         reason = row.data.get(GRANT_DEAD_REASON_KEY)
         return reason if isinstance(reason, str) and reason else None
 
+    def grant_dead_org_name(self, credential_id: int) -> str | None:
+        """Sanitized org name recorded alongside :data:`GRANT_DEAD_REASON_KEY`, or ``None``.
+
+        Read-only and gated on the tombstone, like :meth:`grant_dead_reason`:
+        if the grant is alive, any stale org-name metadata is ignored.
+        """
+        row = self.get_credential(credential_id)
+        if row is None or not isinstance(row.data, dict):
+            return None
+        if self._grant_dead_at(row.data) is None:
+            return None
+        from local_operator.providers.oauth.callback_server import sanitize_org_name
+
+        return sanitize_org_name(row.data.get(GRANT_DEAD_ORG_NAME_KEY))
+
     def _mark_grant_dead(
         self,
         credential_id: int,
         *,
         rejected_refresh_token: str | None,
         reason: str | None = None,
+        org_name: str | None = None,
     ) -> bool:
         """Record that this row's refresh token was refused by the IdP for good.
 
@@ -4621,6 +4646,14 @@ class AuthStore:
                 data[GRANT_DEAD_REASON_KEY] = reason
             else:
                 data.pop(GRANT_DEAD_REASON_KEY, None)
+            # Lazy import: callback_server pulls in OAuth/HTTP deps.
+            from local_operator.providers.oauth.callback_server import sanitize_org_name
+
+            clean_org = sanitize_org_name(org_name) if reason else None
+            if clean_org:
+                data[GRANT_DEAD_ORG_NAME_KEY] = clean_org
+            else:
+                data.pop(GRANT_DEAD_ORG_NAME_KEY, None)
             # The refusal IS the definitive answer to the send marker: the IdP
             # told us what happened to the presented token, so there is nothing
             # left for the marker to protect. This pop is deliberately NOT
@@ -5405,9 +5438,10 @@ class AuthStore:
                     self._mark_grant_dead(
                         row.id,
                         rejected_refresh_token=presented,
-                        # ``ReauthRequiredError`` carries the policy cause; a
-                        # plain dead grant has none.
+                        # ``ReauthRequiredError`` carries the policy cause and
+                        # optional enforcing org name; a plain dead grant has none.
                         reason=getattr(exc, "reason", None),
+                        org_name=getattr(exc, "org_name", None),
                     )
                     # §3.5's node-side stop (R1-5): past the race guard the token we
                     # presented was this row's OWN current token, so the family moved
@@ -5571,6 +5605,10 @@ class AuthStore:
                     # so what it drops is dead for every process rather than live
                     # for a peer.
                     current.pop(REFRESH_SEND_UNCONFIRMED_KEY, None)
+                    # Successful refresh guarantees the row is alive; drop any
+                    # orphaned reason/org_name metadata left behind by older writes.
+                    current.pop(GRANT_DEAD_REASON_KEY, None)
+                    current.pop(GRANT_DEAD_ORG_NAME_KEY, None)
                     outcome["committed"] = True
                     outcome["merged"] = (
                         {**current, **plugin_token_source} if is_plugin else dict(current)
@@ -7331,16 +7369,25 @@ class AuthStore:
                     row.id,
                     provider,
                 )
+                # Re-read the row so ``access.raw`` reflects the tombstone,
+                # ``grant_dead_reason``, and ``grant_dead_org_name`` that
+                # ``_ensure_oauth_fresh`` just persisted on refusal.
+                refreshed_row = self.get_credential(row.id)
+                dead_data = (
+                    refreshed_row.data
+                    if refreshed_row is not None and isinstance(refreshed_row.data, dict)
+                    else data
+                )
                 accesses.append(
                     OAuthAccess(
                         access_token="",
                         credential_id=row.id,
-                        account_id=data.get("account_id"),
-                        email=data.get("email"),
-                        org_id=data.get("org_id"),
-                        api_endpoint=data.get("api_endpoint"),
+                        account_id=dead_data.get("account_id"),
+                        email=dead_data.get("email"),
+                        org_id=dead_data.get("org_id"),
+                        api_endpoint=dead_data.get("api_endpoint"),
                         kind="oauth",
-                        raw=data,
+                        raw=dead_data,
                         credential_invalid=True,
                         account_ref=self._account_ref_for_row(row),
                     )

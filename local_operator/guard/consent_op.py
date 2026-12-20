@@ -318,6 +318,17 @@ def apply(approval_id: str, expected_block: dict[str, Any], root: Path) -> dict[
             "sent, so Guard kept that later choice. Nothing new is being shared.",
         )
     if outcome.status != "granted":
+        if outcome.code in ("org_mfa_enrollment_required", "org_mfa_reauth_required"):
+            from local_operator.providers.failover import org_mfa_guidance
+
+            raise _refuse(
+                outcome.code,
+                org_mfa_guidance(
+                    outcome.code,
+                    org_name=outcome.org_name,
+                    surface="desktop",
+                ),
+            )
         raise _refuse(
             outcome.code or "guard_consent_not_granted",
             "Radient did not record this Guard answer; nothing new is being shared. "

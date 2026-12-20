@@ -18,7 +18,12 @@ from local_operator.model.defaults import (
     suggested_model_for,
 )
 from local_operator.providers import key_check
-from local_operator.providers.auth_store import AuthStore, credential_identity
+from local_operator.providers.auth_store import (
+    GRANT_DEAD_ORG_NAME_KEY,
+    GRANT_DEAD_REASON_KEY,
+    AuthStore,
+    credential_identity,
+)
 from local_operator.providers.registry import (
     PROVIDER_REGISTRY,
     credential_provider_id,
@@ -339,6 +344,89 @@ async def providers(host: DesktopAuth = Depends(get_desktop_auth)):
         controller.close()
 
 
+def _dead_radient_reason_and_org(
+    rows: list[Any],
+) -> tuple[str | None, str | None]:
+    """Agreed allowlisted reauth reason and sanitized org_name across dead rows."""
+    from local_operator.providers.oauth.callback_server import (
+        KNOWN_REAUTH_REASONS,
+        sanitize_org_name,
+    )
+
+    reasons: set[str | None] = set()
+    for row in rows:
+        raw_reason = row.data.get(GRANT_DEAD_REASON_KEY) if isinstance(row.data, dict) else None
+        reasons.add(
+            raw_reason
+            if isinstance(raw_reason, str) and raw_reason in KNOWN_REAUTH_REASONS
+            else None
+        )
+    agreed_reason = reasons.pop() if len(reasons) == 1 else None
+    if not agreed_reason:
+        return None, None
+    org_names: set[str | None] = set()
+    for row in rows:
+        raw_org = row.data.get(GRANT_DEAD_ORG_NAME_KEY) if isinstance(row.data, dict) else None
+        org_names.add(sanitize_org_name(raw_org))
+    agreed_org = org_names.pop() if len(org_names) == 1 else None
+    return agreed_reason, agreed_org
+
+
+def _radient_login_with_fallback(rows: list[Any], tunnel: dict[str, Any]) -> Any:
+    """Enrich ``radient_login`` for dead Radient grants without altering tunnel reports.
+
+    ``tunnels/report.py:local_payload`` stays strictly tunnel-scoped (emitting
+    ``remedy: None`` when no tunnel is configured). Desktop users without a
+    tunnel still need the sign-in-required banner when their Radient OAuth
+    grant dies (e.g. org-enforced MFA), so this read-only projection reads the
+    persisted dead-grant tombstone/reason/org_name directly from ``rows``:
+
+    * When no tunnel is configured and all enabled Radient OAuth rows carry
+      ``GRANT_DEAD_AT_KEY``, emit ``{credential_id, state: "login_required",
+      reason, org_name?}`` while keeping ``tunnel_remedy: None``.
+    * When a tunnel IS configured and already reports ``state == "login_required"``,
+      enrich a shallow copy with ``reason`` (and optional ``org_name``) from the
+      matching credential row so Desktop UI can render org-MFA copy verbatim.
+    """
+    login = tunnel.get("login")
+    radient_oauth = [
+        row
+        for row in rows
+        if row.provider == "radient"
+        and row.credential_type == "oauth"
+        and row.disabled_cause is None
+    ]
+    if tunnel.get("configured") is True:
+        if not isinstance(login, dict) or login.get("state") != "login_required":
+            return login
+        cred_id = login.get("credential_id")
+        matching = [
+            row
+            for row in radient_oauth
+            if row.id == cred_id and AuthStore._grant_dead_at(row.data) is not None
+        ]
+        reason, org_name = _dead_radient_reason_and_org(matching) if matching else (None, None)
+        enriched = dict(login)
+        enriched["reason"] = reason
+        if org_name:
+            enriched["org_name"] = org_name
+        return enriched
+
+    if not radient_oauth or not all(
+        AuthStore._grant_dead_at(row.data) is not None for row in radient_oauth
+    ):
+        return login
+    reason, org_name = _dead_radient_reason_and_org(radient_oauth)
+    fallback: dict[str, Any] = {
+        "credential_id": radient_oauth[0].id,
+        "state": "login_required",
+        "reason": reason,
+    }
+    if org_name:
+        fallback["org_name"] = org_name
+    return fallback
+
+
 @router.get(
     "/v1/auth/status", response_model=CRUDResponse[AuthStatus], response_model_exclude_unset=True
 )
@@ -371,7 +459,8 @@ async def account_status(host: DesktopAuth = Depends(get_desktop_auth)):
                 ),
                 "state": (
                     "sign_in_required"
-                    if row.provider == "google-ai-ultra"
+                    if row.provider in ("google-ai-ultra", "radient")
+                    and row.credential_type == "oauth"
                     and AuthStore._grant_dead_at(row.data) is not None
                     else (
                         "refresh_due"
@@ -404,8 +493,9 @@ async def account_status(host: DesktopAuth = Depends(get_desktop_auth)):
     from local_operator.tunnels import report
 
     tunnel = await report.local_payload(reachable=False)
+    radient_login = _radient_login_with_fallback(rows, tunnel)
     return _reply(
-        {"accounts": accounts, "radient_login": tunnel["login"], "tunnel_remedy": tunnel["remedy"]}
+        {"accounts": accounts, "radient_login": radient_login, "tunnel_remedy": tunnel["remedy"]}
     )
 
 

@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "wire.providers.reauth",
-  "history_sha256": "222b3cb631c6eb059b864835c5e4dd39b4e23f9cc980113b9930794dc346c9bf",
+  "history_sha256": "27a0262bc076ab5a6e1ebc1556f667ab42ee582a0085f4b96b4bc3b708972a33",
   "entries": [
     {
       "locale": "hi",
@@ -69,6 +69,51 @@
       "status": "passed",
       "note": "Independent audit (single round) of the new key wire.providers.reauth.partial_sign_out for PR #5457 at commit 76e07dd06; the English source changed, so the whole carried namespace (5 keys) is re-receipted at source sha256 6671c106dc206ea79869f2622ab87bdb2c4dad29591f639396a6d0bd0df91887. The four pre-existing keys are unchanged and were re-read. Accepted unchanged: native SOV order with the untranslated product label ({label}) and साइन-इन/साइन आउट matching sibling keys. Placeholders {total} {label} {identity} {provider} and the /login {provider} / lop login {provider} literals verified byte-exact. Warning/recovery copy, not destructive or safety copy: one independent audit. Native-speaker review and rendered-frame certification not claimed.",
       "round": "pso1"
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.providers.reauth",
+      "source_sha256": "7103674a7d1d02905bd4312c73f1ceb1db8fe84c69845af151667a8a62750015",
+      "context_sha256": "5908c7f94c6b9c4b3ffff745719f5c3fc3141b50165f272e64d2c13663e5adc7",
+      "target_sha256": "5f9b7ea4d810f12fa30fa955053c67bac228dfa67c7eafcf5e58b333a9305ddc",
+      "translator": {
+        "agent": "i18n-translator (subagent, single-pass translator-only; independent of English author)",
+        "session": "a162b93f-59b8-4cd0-b8d4-ed0ffb51a58a",
+        "model": "unknown (not exposed in subagent session context)",
+        "date": "2026-12-20"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt (direct LLM reasoning, no MT service), Slice S4a (feat/org-mfa-s4-hooks) over base cb85b5a08e6. 14 new keys (mfa_enrollment_required[_generic], mfa_reauth_required[_generic], status_mfa_enrollment_required, status_mfa_reauth_required, org_mfa_enrollment_required[_generic], org_mfa_reauth_required[_generic], desktop_org_mfa_enrollment_required[_generic], desktop_org_mfa_reauth_required[_generic]); 5 pre-existing keys byte-identical to cb85b5a08e6. Plain-language two-step verification term used; placeholders, Radient brand, literal /login radient & lop login radient commands, and local-operator-ui localized Sign in to Radient Desktop CTA preserved verbatim. NFC & zero manual bidi control characters verified. Independent i18n-auditor pass NOT completed; status stays translated (never self-audited) until an independent auditor appends a passed receipt against this source hash."
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.providers.reauth",
+      "source_sha256": "7103674a7d1d02905bd4312c73f1ceb1db8fe84c69845af151667a8a62750015",
+      "context_sha256": "5908c7f94c6b9c4b3ffff745719f5c3fc3141b50165f272e64d2c13663e5adc7",
+      "target_sha256": "5f9b7ea4d810f12fa30fa955053c67bac228dfa67c7eafcf5e58b333a9305ddc",
+      "translator": {
+        "agent": "i18n-translator (subagent, single-pass translator-only; independent of English author)",
+        "session": "a162b93f-59b8-4cd0-b8d4-ed0ffb51a58a",
+        "model": "unknown (not exposed in subagent session context)",
+        "date": "2026-12-20"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent consolidated Wave 1 pass; did not author English source or translator bytes)",
+        "session": "e9081c0e-db1b-4cf9-b6e6-a653a896f57a",
+        "model": "unknown (not exposed in subagent session context)",
+        "fallback": "none observed",
+        "date": "2026-12-20",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent Wave 1 audit (base cb85b5a08e6): 14 new org-MFA keys passed, 0 findings. Plain-language 2-step terms, {org_name}/Radient/commands, UI CTA, style/punctuation/RTL verified; 5 prior keys unchanged. Single LLM audit; no native-speaker claim."
     }
   ]
 }

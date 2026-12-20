@@ -83,7 +83,22 @@ def _require_available(root: Path) -> None:
 
 
 def _engine(error: Exception) -> GuardRefusal:
-    return GuardRefusal(409, getattr(error, "code", "") or "guard_refused", str(error))
+    code = getattr(error, "code", "") or "guard_refused"
+    if code in ("org_mfa_enrollment_required", "org_mfa_reauth_required"):
+        from local_operator.providers.failover import org_mfa_guidance
+
+        # Desktop Guard surface: instruct ``Sign in to Radient`` (never terminal
+        # or slash commands) and preserve HTTP 403 + code.
+        return GuardRefusal(
+            403,
+            code,
+            org_mfa_guidance(
+                code,
+                org_name=getattr(error, "org_name", None),
+                surface="desktop",
+            ),
+        )
+    return GuardRefusal(409, code, str(error))
 
 
 def _scopes(values: Any) -> list[str]:

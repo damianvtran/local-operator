@@ -428,6 +428,8 @@ REFUSAL_CODES: frozenset[str] = frozenset(
         "capacity_unavailable",
         "admission_unavailable",
         "not_configured",
+        "org_mfa_enrollment_required",
+        "org_mfa_reauth_required",
     }
 )
 
@@ -488,6 +490,8 @@ ERROR_BY_CODE: dict[str, type[RemoteComputeError] | _LoginRequiredSentinel] = {
     "capacity_unavailable": CapacityUnavailable,
     "admission_unavailable": CapacityUnavailable,
     "not_configured": Conflict,
+    "org_mfa_enrollment_required": LOGIN_REQUIRED,
+    "org_mfa_reauth_required": LOGIN_REQUIRED,
 }
 
 #: Status → type, one row per status the public contract names EXCEPT 401,
@@ -658,6 +662,7 @@ def refusal_for(
     code: str | None = None,
     message: str | None = None,
     retry_after: float | None = None,
+    org_name: str | None = None,
 ) -> RemoteComputeError | LoginRequired:
     """The typed failure for an HTTP answer, by CODE first and status second.
 
@@ -690,6 +695,16 @@ def refusal_for(
         )
     error_type = _error_for(status, code=code, message=message)
     if isinstance(error_type, _LoginRequiredSentinel):
+        if code in ("org_mfa_enrollment_required", "org_mfa_reauth_required"):
+            from local_operator.providers.auth_cli import org_mfa_cli_guidance
+            from local_operator.providers.oauth.callback_server import sanitize_org_name
+
+            clean_org = sanitize_org_name(org_name)
+            return LoginRequired(
+                org_mfa_cli_guidance(code, org_name=clean_org),
+                code=code,
+                org_name=clean_org,
+            )
         return LoginRequired(
             "The Radient login for this remote-compute request is no longer valid; log in "
             "again with `lop login radient`."

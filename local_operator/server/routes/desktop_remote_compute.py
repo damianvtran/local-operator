@@ -455,6 +455,14 @@ def refusal_from(failure: BaseException) -> ClientRefusal:
             status_for(failure), code, refusal_message(failure), retry_after=retry_after
         )
     if isinstance(failure, LoginRequired):
+        if failure.code in ("org_mfa_enrollment_required", "org_mfa_reauth_required"):
+            from local_operator.providers.failover import org_mfa_guidance
+
+            return ClientRefusal(
+                403,
+                failure.code,
+                org_mfa_guidance(failure.code, org_name=failure.org_name, surface="desktop"),
+            )
         return ClientRefusal(401, CODE_SIGNED_OUT, refusal_message(failure))
     if isinstance(failure, ValueError):
         # A locally refused body (``RunSpec``'s invariants, a run id that is not
@@ -1353,6 +1361,14 @@ def _stepup_refusal(failure: BaseException) -> ClientRefusal:
             f"Radient refused the tunnel grant request (HTTP {failure.status}).",
         )
     if isinstance(failure, LoginRequired):
+        if failure.code in ("org_mfa_enrollment_required", "org_mfa_reauth_required"):
+            from local_operator.providers.failover import org_mfa_guidance
+
+            return ClientRefusal(
+                403,
+                failure.code,
+                org_mfa_guidance(failure.code, org_name=failure.org_name, surface="desktop"),
+            )
         return ClientRefusal(401, CODE_SIGNED_OUT, refusal_message(failure))
     if isinstance(failure, httpx.TimeoutException):
         return ClientRefusal(

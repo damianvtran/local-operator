@@ -599,9 +599,29 @@ def _iso(seconds: float | None) -> str | None:
 
 
 def _refusal_detail(refusal: "BridgeRefusal") -> dict[str, Any]:
-    detail: dict[str, Any] = {"code": refusal.code, "message": refusal.message}
-    if refusal.details:
-        detail["details"] = refusal.details
+    message = refusal.message
+    details = dict(refusal.details) if isinstance(refusal.details, dict) else None
+    if refusal.http_status == 403 and refusal.code in (
+        "org_mfa_enrollment_required",
+        "org_mfa_reauth_required",
+    ):
+        from local_operator.providers.failover import org_mfa_guidance
+        from local_operator.providers.oauth.callback_server import (
+            extract_org_mfa_org_name,
+        )
+
+        # Desktop surface: instruct ``Sign in to Radient`` (never terminal or
+        # slash commands) and sanitize any org_name passed through details.
+        clean_org = extract_org_mfa_org_name(details)
+        if details is not None:
+            if clean_org:
+                details["org_name"] = clean_org
+            else:
+                details.pop("org_name", None)
+        message = org_mfa_guidance(refusal.code, org_name=clean_org, surface="desktop")
+    detail: dict[str, Any] = {"code": refusal.code, "message": message}
+    if details:
+        detail["details"] = details
     if refusal.retry_after_seconds is not None:
         detail["retry_after_seconds"] = refusal.retry_after_seconds
     return detail

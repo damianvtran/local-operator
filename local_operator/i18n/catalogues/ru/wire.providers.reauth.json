@@ -1,7 +1,21 @@
 {
   "wire.providers.reauth.sign_in_expired": "Срок действия входа в {label} истёк, и продлить его автоматически нельзя. Войдите снова: /login {provider} в приложении или lop login {provider} в терминале.",
   "wire.providers.reauth.session_policy": "Ваша организация в Google Workspace требует повторного входа в {label} («Управление сеансами Google Cloud»), поэтому продлить срок действия входа автоматически нельзя. Войдите снова: /login {provider} в приложении или lop login {provider} в терминале.",
+  "wire.providers.reauth.mfa_enrollment_required": "{org_name} требует двухэтапной проверки, поэтому продлить ваш вход в Radient автоматически нельзя. Войдите снова, чтобы настроить приложение-аутентификатор: /login radient в приложении или lop login radient в терминале.",
+  "wire.providers.reauth.mfa_enrollment_required_generic": "Ваша организация требует двухэтапной проверки, поэтому продлить ваш вход в Radient автоматически нельзя. Войдите снова, чтобы настроить приложение-аутентификатор: /login radient в приложении или lop login radient в терминале.",
+  "wire.providers.reauth.mfa_reauth_required": "{org_name} требует входа в Radient, подтверждённого двухэтапной проверкой, поэтому продлить эту сессию автоматически нельзя. Войдите снова с кодом аутентификатора: /login radient в приложении или lop login radient в терминале.",
+  "wire.providers.reauth.mfa_reauth_required_generic": "Ваша организация требует входа в Radient, подтверждённого двухэтапной проверкой, поэтому продлить эту сессию автоматически нельзя. Войдите снова с кодом аутентификатора: /login radient в приложении или lop login radient в терминале.",
   "wire.providers.reauth.status_sign_in_required": "нужен повторный вход",
   "wire.providers.reauth.status_session_policy": "нужен повторный вход (политика Workspace)",
-  "wire.providers.reauth.partial_sign_out": "1 из {total} входов в {label} больше не действует ({identity}). Войдите снова: /login {provider} в приложении или lop login {provider} в терминале."
+  "wire.providers.reauth.status_mfa_enrollment_required": "нужен повторный вход (настроить двухэтапную проверку)",
+  "wire.providers.reauth.status_mfa_reauth_required": "нужен повторный вход (пройти двухэтапную проверку)",
+  "wire.providers.reauth.partial_sign_out": "1 из {total} входов в {label} больше не действует ({identity}). Войдите снова: /login {provider} в приложении или lop login {provider} в терминале.",
+  "wire.providers.reauth.org_mfa_enrollment_required": "{org_name} требует двухэтапной проверки для доступа к этой организации. Войдите снова, чтобы настроить приложение-аутентификатор: /login radient в приложении или lop login radient в терминале.",
+  "wire.providers.reauth.org_mfa_enrollment_required_generic": "Ваша организация требует двухэтапной проверки для доступа к этой организации. Войдите снова, чтобы настроить приложение-аутентификатор: /login radient в приложении или lop login radient в терминале.",
+  "wire.providers.reauth.org_mfa_reauth_required": "{org_name} требует входа в Radient, подтверждённого двухэтапной проверкой, для доступа к этой организации. Войдите снова с кодом аутентификатора: /login radient в приложении или lop login radient в терминале.",
+  "wire.providers.reauth.org_mfa_reauth_required_generic": "Ваша организация требует входа в Radient, подтверждённого двухэтапной проверкой, для доступа к этой организации. Войдите снова с кодом аутентификатора: /login radient в приложении или lop login radient в терминале.",
+  "wire.providers.reauth.desktop_org_mfa_enrollment_required": "{org_name} требует двухэтапной проверки для доступа к этой организации. Выберите «Войти в Radient», чтобы настроить приложение-аутентификатор и восстановить доступ.",
+  "wire.providers.reauth.desktop_org_mfa_enrollment_required_generic": "Ваша организация требует двухэтапной проверки для доступа к этой организации. Выберите «Войти в Radient», чтобы настроить приложение-аутентификатор и восстановить доступ.",
+  "wire.providers.reauth.desktop_org_mfa_reauth_required": "{org_name} требует входа в Radient, подтверждённого двухэтапной проверкой, для доступа к этой организации. Выберите «Войти в Radient», чтобы подтвердить вход кодом аутентификатора и восстановить доступ.",
+  "wire.providers.reauth.desktop_org_mfa_reauth_required_generic": "Ваша организация требует входа в Radient, подтверждённого двухэтапной проверкой, для доступа к этой организации. Выберите «Войти в Radient», чтобы подтвердить вход кодом аутентификатора и восстановить доступ."
 }

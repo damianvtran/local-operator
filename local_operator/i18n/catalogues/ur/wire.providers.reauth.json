@@ -1,7 +1,21 @@
 {
   "wire.providers.reauth.sign_in_expired": "آپ کے {label} سائن اِن کی میعاد ختم ہو چکی ہے اور اس کی خودکار تجدید ممکن نہیں۔ دوبارہ سائن اِن کریں: ایپ میں /login {provider} یا ٹرمینل میں lop login {provider} چلائیں۔",
   "wire.providers.reauth.session_policy": "آپ کی Google Workspace تنظیم {label} میں دوبارہ سائن اِن لازمی قرار دیتی ہے (Google Cloud session control)، اس لیے سائن اِن کی خودکار تجدید ممکن نہیں۔ دوبارہ سائن اِن کریں: ایپ میں /login {provider} یا ٹرمینل میں lop login {provider} چلائیں۔",
+  "wire.providers.reauth.mfa_enrollment_required": "{org_name} کے لیے دو مرحلہ تصدیق لازمی ہے، اس لیے آپ کے Radient سائن اِن کی خودکار تجدید ممکن نہیں۔ آتھنٹیکیٹر ایپ سیٹ اپ کرنے کے لیے دوبارہ سائن اِن کریں: ایپ میں /login radient یا ٹرمینل میں lop login radient چلائیں۔",
+  "wire.providers.reauth.mfa_enrollment_required_generic": "آپ کی تنظیم کے لیے دو مرحلہ تصدیق لازمی ہے، اس لیے آپ کے Radient سائن اِن کی خودکار تجدید ممکن نہیں۔ آتھنٹیکیٹر ایپ سیٹ اپ کرنے کے لیے دوبارہ سائن اِن کریں: ایپ میں /login radient یا ٹرمینل میں lop login radient چلائیں۔",
+  "wire.providers.reauth.mfa_reauth_required": "{org_name} کے لیے دو مرحلہ تصدیق سے تصدیق شدہ Radient سائن اِن لازمی ہے، اس لیے اس سیشن کی خودکار تجدید ممکن نہیں۔ اپنے آتھنٹیکیٹر کوڈ کے ساتھ دوبارہ سائن اِن کریں: ایپ میں /login radient یا ٹرمینل میں lop login radient چلائیں۔",
+  "wire.providers.reauth.mfa_reauth_required_generic": "آپ کی تنظیم کے لیے دو مرحلہ تصدیق سے تصدیق شدہ Radient سائن اِن لازمی ہے، اس لیے اس سیشن کی خودکار تجدید ممکن نہیں۔ اپنے آتھنٹیکیٹر کوڈ کے ساتھ دوبارہ سائن اِن کریں: ایپ میں /login radient یا ٹرمینل میں lop login radient چلائیں۔",
   "wire.providers.reauth.status_sign_in_required": "دوبارہ سائن اِن درکار",
   "wire.providers.reauth.status_session_policy": "دوبارہ سائن اِن درکار (Workspace پالیسی)",
-  "wire.providers.reauth.partial_sign_out": "آپ کے {total} {label} سائن اِنز میں سے 1 سائن آؤٹ ہو چکا ہے ({identity})۔ دوبارہ سائن اِن کریں: ایپ میں /login {provider} یا ٹرمینل میں lop login {provider} چلائیں۔"
+  "wire.providers.reauth.status_mfa_enrollment_required": "دوبارہ سائن اِن درکار (دو مرحلہ تصدیق سیٹ اپ کریں)",
+  "wire.providers.reauth.status_mfa_reauth_required": "دوبارہ سائن اِن درکار (دو مرحلہ تصدیق کریں)",
+  "wire.providers.reauth.partial_sign_out": "آپ کے {total} {label} سائن اِنز میں سے 1 سائن آؤٹ ہو چکا ہے ({identity})۔ دوبارہ سائن اِن کریں: ایپ میں /login {provider} یا ٹرمینل میں lop login {provider} چلائیں۔",
+  "wire.providers.reauth.org_mfa_enrollment_required": "اس تنظیم تک رسائی کے لیے {org_name} کی جانب سے دو مرحلہ تصدیق لازمی ہے۔ آتھنٹیکیٹر ایپ سیٹ اپ کرنے کے لیے دوبارہ سائن اِن کریں: ایپ میں /login radient یا ٹرمینل میں lop login radient چلائیں۔",
+  "wire.providers.reauth.org_mfa_enrollment_required_generic": "اس تنظیم تک رسائی کے لیے آپ کی تنظیم کی جانب سے دو مرحلہ تصدیق لازمی ہے۔ آتھنٹیکیٹر ایپ سیٹ اپ کرنے کے لیے دوبارہ سائن اِن کریں: ایپ میں /login radient یا ٹرمینل میں lop login radient چلائیں۔",
+  "wire.providers.reauth.org_mfa_reauth_required": "اس تنظیم تک رسائی کے لیے {org_name} کی جانب سے دو مرحلہ تصدیق سے تصدیق شدہ Radient سائن اِن لازمی ہے۔ اپنے آتھنٹیکیٹر کوڈ کے ساتھ دوبارہ سائن اِن کریں: ایپ میں /login radient یا ٹرمینل میں lop login radient چلائیں۔",
+  "wire.providers.reauth.org_mfa_reauth_required_generic": "اس تنظیم تک رسائی کے لیے آپ کی تنظیم کی جانب سے دو مرحلہ تصدیق سے تصدیق شدہ Radient سائن اِن لازمی ہے۔ اپنے آتھنٹیکیٹر کوڈ کے ساتھ دوبارہ سائن اِن کریں: ایپ میں /login radient یا ٹرمینل میں lop login radient چلائیں۔",
+  "wire.providers.reauth.desktop_org_mfa_enrollment_required": "اس تنظیم تک رسائی کے لیے {org_name} کی جانب سے دو مرحلہ تصدیق لازمی ہے۔ آتھنٹیکیٹر ایپ سیٹ اپ کرنے اور رسائی بحال کرنے کے لیے “Radient میں سائن ان کریں” منتخب کریں۔",
+  "wire.providers.reauth.desktop_org_mfa_enrollment_required_generic": "اس تنظیم تک رسائی کے لیے آپ کی تنظیم کی جانب سے دو مرحلہ تصدیق لازمی ہے۔ آتھنٹیکیٹر ایپ سیٹ اپ کرنے اور رسائی بحال کرنے کے لیے “Radient میں سائن ان کریں” منتخب کریں۔",
+  "wire.providers.reauth.desktop_org_mfa_reauth_required": "اس تنظیم تک رسائی کے لیے {org_name} کی جانب سے دو مرحلہ تصدیق سے تصدیق شدہ Radient سائن اِن لازمی ہے۔ اپنے آتھنٹیکیٹر کوڈ سے تصدیق کرنے اور رسائی بحال کرنے کے لیے “Radient میں سائن ان کریں” منتخب کریں۔",
+  "wire.providers.reauth.desktop_org_mfa_reauth_required_generic": "اس تنظیم تک رسائی کے لیے آپ کی تنظیم کی جانب سے دو مرحلہ تصدیق سے تصدیق شدہ Radient سائن اِن لازمی ہے۔ اپنے آتھنٹیکیٹر کوڈ سے تصدیق کرنے اور رسائی بحال کرنے کے لیے “Radient میں سائن ان کریں” منتخب کریں۔"
 }

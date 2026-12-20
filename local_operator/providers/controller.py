@@ -1507,6 +1507,7 @@ class ProviderController:
             identity=None,
             notes=notes,
             credential_ref=report.credential_ref if keep_ref else None,
+            grant_dead_org_name=None,
         )
 
     @staticmethod
@@ -2816,6 +2817,8 @@ class ProviderController:
         # cached row said about it is stale by definition. Clearing here is
         # what makes the state self-healing after the user re-logs in.
         report.credential_invalid = False
+        report.grant_dead_reason = None
+        report.grant_dead_org_name = None
         return report
 
     def _mark_account_invalid(
@@ -2825,6 +2828,8 @@ class ProviderController:
         provider: str,
         identity: str,
         now_ms: int,
+        reason: str | None = None,
+        org_name: str | None = None,
     ) -> UsageReport:
         """The grant is dead: state it, and stop spending retries on it.
 
@@ -2843,6 +2848,8 @@ class ProviderController:
         stay on the report: they remain the last true reading of a login the
         user still owns.
         """
+        from local_operator.providers.oauth.callback_server import sanitize_org_name
+
         report = (
             previous
             if previous is not None
@@ -2851,6 +2858,10 @@ class ProviderController:
         report.credential_invalid = True
         report.usage_unavailable = False
         report.next_probe_at_ms = None
+        report.grant_dead_reason = reason if isinstance(reason, str) and reason else None
+        report.grant_dead_org_name = (
+            sanitize_org_name(org_name) if report.grant_dead_reason else None
+        )
         return report
 
     def _mark_account_failure(
@@ -2890,6 +2901,8 @@ class ProviderController:
         report.consecutive_failures = failures
         report.usage_unavailable = unavailable
         report.credential_invalid = False
+        report.grant_dead_reason = None
+        report.grant_dead_org_name = None
         report.next_probe_at_ms = (
             now_ms + self._jittered_unavailable_retry_ms()
             if unavailable
@@ -3075,7 +3088,13 @@ class ProviderController:
             return self._muse_usage_reports()
         if provider != "google-ai-ultra":
             return []
-        from local_operator.providers.auth_store import AuthStore, credential_identity
+        from local_operator.providers.auth_store import (
+            GRANT_DEAD_ORG_NAME_KEY,
+            GRANT_DEAD_REASON_KEY,
+            AuthStore,
+            credential_identity,
+        )
+        from local_operator.providers.oauth.callback_server import sanitize_org_name
         from local_operator.providers.usage import google_ai_ultra_usage_report
 
         reports = []
@@ -3083,7 +3102,18 @@ class ProviderController:
             if row.credential_type == "oauth" and row.disabled_cause is None:
                 report = google_ai_ultra_usage_report(row.data)
                 report.identity = credential_identity(row)
-                report.credential_invalid = AuthStore._grant_dead_at(row.data) is not None
+                dead = AuthStore._grant_dead_at(row.data) is not None
+                report.credential_invalid = dead
+                if dead:
+                    raw_reason = row.data.get(GRANT_DEAD_REASON_KEY)
+                    report.grant_dead_reason = (
+                        raw_reason if isinstance(raw_reason, str) and raw_reason else None
+                    )
+                    report.grant_dead_org_name = (
+                        sanitize_org_name(row.data.get(GRANT_DEAD_ORG_NAME_KEY))
+                        if report.grant_dead_reason
+                        else None
+                    )
                 reports.append(report)
         return reports
 
@@ -3422,8 +3452,21 @@ class ProviderController:
                     # defensive spelling only ever covered test doubles that
                     # omitted the field, and ``configure.py`` reads the same
                     # field the same way (#618 R12).
+                    from local_operator.providers.auth_store import (
+                        GRANT_DEAD_ORG_NAME_KEY,
+                        GRANT_DEAD_REASON_KEY,
+                    )
+
+                    raw_data = access.raw if isinstance(access.raw, dict) else {}
+                    raw_reason = raw_data.get(GRANT_DEAD_REASON_KEY)
+                    raw_org = raw_data.get(GRANT_DEAD_ORG_NAME_KEY)
                     live[identity] = self._mark_account_invalid(
-                        prior, provider=provider, identity=identity, now_ms=now_ms
+                        prior,
+                        provider=provider,
+                        identity=identity,
+                        now_ms=now_ms,
+                        reason=raw_reason if isinstance(raw_reason, str) else None,
+                        org_name=raw_org if isinstance(raw_org, str) else None,
                     )
                     continue
                 try:
@@ -3431,8 +3474,22 @@ class ProviderController:
                 except CredentialInvalidError:
                     # Only a terminal grant verdict, not the usage GET's 401,
                     # means the user needs to sign in again.
+                    dead_reason = None
+                    dead_org = None
+                    if access.credential_id is not None:
+                        reason_fn = getattr(self.auth_store, "grant_dead_reason", None)
+                        org_fn = getattr(self.auth_store, "grant_dead_org_name", None)
+                        if callable(reason_fn):
+                            dead_reason = reason_fn(access.credential_id)
+                        if callable(org_fn):
+                            dead_org = org_fn(access.credential_id)
                     live[identity] = self._mark_account_invalid(
-                        prior, provider=provider, identity=identity, now_ms=now_ms
+                        prior,
+                        provider=provider,
+                        identity=identity,
+                        now_ms=now_ms,
+                        reason=dead_reason if isinstance(dead_reason, str) else None,
+                        org_name=dead_org if isinstance(dead_org, str) else None,
                     )
                     continue
                 except Exception:  # noqa: BLE001 — one bad account, not the provider

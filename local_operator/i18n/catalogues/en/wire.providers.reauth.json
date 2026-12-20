@@ -1,7 +1,21 @@
 {
   "wire.providers.reauth.sign_in_expired": "Your {label} sign-in has expired and can't be renewed automatically. Sign in again: /login {provider} in the app, or lop login {provider} in a terminal.",
   "wire.providers.reauth.session_policy": "Your Google Workspace requires you to sign in to {label} again (Google Cloud session control), so the sign-in can't be renewed automatically. Sign in again: /login {provider} in the app, or lop login {provider} in a terminal.",
+  "wire.providers.reauth.mfa_enrollment_required": "{org_name} requires two-step verification, so your Radient sign-in can't be renewed automatically. Sign in again to set up an authenticator app: /login radient in the app, or lop login radient in a terminal.",
+  "wire.providers.reauth.mfa_enrollment_required_generic": "Your organization requires two-step verification, so your Radient sign-in can't be renewed automatically. Sign in again to set up an authenticator app: /login radient in the app, or lop login radient in a terminal.",
+  "wire.providers.reauth.mfa_reauth_required": "{org_name} requires a Radient sign-in verified with two-step verification, so this session can't be renewed automatically. Sign in again with your authenticator code: /login radient in the app, or lop login radient in a terminal.",
+  "wire.providers.reauth.mfa_reauth_required_generic": "Your organization requires a Radient sign-in verified with two-step verification, so this session can't be renewed automatically. Sign in again with your authenticator code: /login radient in the app, or lop login radient in a terminal.",
   "wire.providers.reauth.status_sign_in_required": "sign-in required",
   "wire.providers.reauth.status_session_policy": "sign-in required (Workspace policy)",
-  "wire.providers.reauth.partial_sign_out": "1 of {total} {label} sign-ins is signed out ({identity}). Sign in again: /login {provider} in the app, or lop login {provider} in a terminal."
+  "wire.providers.reauth.status_mfa_enrollment_required": "sign-in required (set up two-step verification)",
+  "wire.providers.reauth.status_mfa_reauth_required": "sign-in required (verify two-step)",
+  "wire.providers.reauth.partial_sign_out": "1 of {total} {label} sign-ins is signed out ({identity}). Sign in again: /login {provider} in the app, or lop login {provider} in a terminal.",
+  "wire.providers.reauth.org_mfa_enrollment_required": "{org_name} requires two-step verification to access this organization. Sign in again to set up an authenticator app: /login radient in the app, or lop login radient in a terminal.",
+  "wire.providers.reauth.org_mfa_enrollment_required_generic": "Your organization requires two-step verification to access this organization. Sign in again to set up an authenticator app: /login radient in the app, or lop login radient in a terminal.",
+  "wire.providers.reauth.org_mfa_reauth_required": "{org_name} requires a Radient sign-in verified with two-step verification to access this organization. Sign in again with your authenticator code: /login radient in the app, or lop login radient in a terminal.",
+  "wire.providers.reauth.org_mfa_reauth_required_generic": "Your organization requires a Radient sign-in verified with two-step verification to access this organization. Sign in again with your authenticator code: /login radient in the app, or lop login radient in a terminal.",
+  "wire.providers.reauth.desktop_org_mfa_enrollment_required": "{org_name} requires two-step verification to access this organization. Choose Sign in to Radient to set up an authenticator app and restore access.",
+  "wire.providers.reauth.desktop_org_mfa_enrollment_required_generic": "Your organization requires two-step verification to access this organization. Choose Sign in to Radient to set up an authenticator app and restore access.",
+  "wire.providers.reauth.desktop_org_mfa_reauth_required": "{org_name} requires a Radient sign-in verified with two-step verification to access this organization. Choose Sign in to Radient to verify with your authenticator code and restore access.",
+  "wire.providers.reauth.desktop_org_mfa_reauth_required_generic": "Your organization requires a Radient sign-in verified with two-step verification to access this organization. Choose Sign in to Radient to verify with your authenticator code and restore access."
 }

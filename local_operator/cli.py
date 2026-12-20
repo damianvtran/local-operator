@@ -15613,6 +15613,14 @@ def _hub_cause(exc: BaseException) -> str:
     if not code:
         return str(exc)
     details = getattr(exc, "details", None) or {}
+    if code in ("org_mfa_enrollment_required", "org_mfa_reauth_required"):
+        from local_operator.providers.auth_cli import org_mfa_cli_guidance
+        from local_operator.providers.oauth.callback_server import (
+            extract_org_mfa_org_name,
+        )
+
+        clean_org = extract_org_mfa_org_name(details)
+        return f"{org_mfa_cli_guidance(code, org_name=clean_org)} [{code}]"
     if code == "name_taken":
         existing = details.get("existing_agent_id") or details.get("existing_team_id")
         if existing:

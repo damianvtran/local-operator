@@ -32,6 +32,7 @@ offset and the focus.
 from __future__ import annotations
 
 import bisect
+import re
 import uuid
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
@@ -706,7 +707,17 @@ def _account_status_note(  # noqa: ANN001
         # without a vintage a two-day-old 100% sits unmarked under a title
         # reading `just now`. `_fit_status_note` sheds it first on a narrow
         # card, since the command is the actionable half.
-        note = f"sign-in expired \u2014 /login {report.provider}"
+        dead_reason = getattr(report, "grant_dead_reason", None)
+        dead_org = getattr(report, "grant_dead_org_name", None)
+        mfa_note: str | None = None
+        if dead_reason:
+            from local_operator.tui.provider_state import mfa_reauth_banner
+
+            # Keep raw prose (display=False) here so ``_fit_status_note`` never
+            # slices through Urdu RLI/LRI/PDI isolate pairs; display bidi
+            # isolation is applied AFTER fitting at paint time.
+            mfa_note = mfa_reauth_banner(dead_reason, dead_org, display=False)
+        note = mfa_note or f"sign-in expired \u2014 /login {report.provider}"
         if fetched_at and report.limits:
             return f"{note} \u00b7 numbers {format_age(max(0.0, now_ms - fetched_at))}"
         return note
@@ -741,7 +752,103 @@ def _account_status_note(  # noqa: ANN001
     return ""
 
 
-def _fit_status_note(note: str, width: int) -> str:
+#: Provider-id token after ``/login ``: strictly ASCII so CJK prose glued
+#: immediately after the id (``/login radient进行设置并登录。``) never bleeds
+#: into the extracted runnable command.
+_LOGIN_PROVIDER_RE = re.compile(r"[A-Za-z0-9._-]+")
+
+#: Localized sentence terminators separating the status clause from the
+#: actionable ``/login ...`` sentence across English/European (``. ``),
+#: Chinese (``。``), Hindi (``। ``), and Urdu (``۔ ``).
+_SENTENCE_SEPARATORS: tuple[str, ...] = (". ", "。", "। ", "۔ ")
+
+
+def _extract_bare_login_cmd(text: str, *, provider: str | None = None) -> str | None:
+    """Extract the trailing runnable ASCII ``/login <provider>`` command from ``text``.
+
+    Matches from the RIGHT (``rpartition`` / exact ``f"/login {provider}"``) so a
+    hostile ``org_name`` containing ``"/login fake"`` at the start of the sentence
+    cannot spoof the extracted command.
+    """
+    if provider:
+        exact = f"/login {provider}"
+        if exact in text:
+            return exact
+    if "/login " not in text:
+        return None
+    _, _, after = text.rpartition("/login ")
+    match = _LOGIN_PROVIDER_RE.match(after)
+    if match is None:
+        return None
+    return f"/login {match.group(0)}"
+
+
+def _split_action_sentence(note: str, *, provider: str | None = None) -> tuple[str, str] | None:
+    """Split ``(status_sentence, action_sentence)`` before the trailing ``/login `` command."""
+    login_pos = -1
+    if provider:
+        login_pos = note.rfind(f"/login {provider}")
+    if login_pos < 0:
+        login_pos = note.rfind("/login ")
+    if login_pos < 0:
+        return None
+    prefix = note[:login_pos]
+    best_idx = -1
+    best_sep = ""
+    for sep in _SENTENCE_SEPARATORS:
+        idx = prefix.rfind(sep)
+        if idx > best_idx:
+            best_idx = idx
+            best_sep = sep
+    if best_idx < 0:
+        return None
+    label = note[:best_idx]
+    tail = note[best_idx + len(best_sep) :].lstrip()
+    if not tail or "/login " not in tail:
+        return None
+    return label, tail
+
+
+def _isolate_status_note(
+    note: str, *, locale: str | None = None, provider: str | None = None
+) -> str:
+    """Apply Urdu bidi display isolation AFTER fitting so slicing never splits isolates.
+
+    Plain English fallbacks and bare ASCII commands (such as ``/login radient``)
+    contain no RTL prose and stay byte-identical. Uses trailing-token matching
+    so hostile ``org_name`` prefixes cannot steal the LTR span or crash paint.
+    """
+    if not note:
+        return note
+    from local_operator.i18n.text import active_locale
+
+    target_locale = locale if locale is not None else active_locale()
+    if target_locale != "ur":
+        return note
+    if not any("\u0600" <= ch <= "\u06ff" or "\u0750" <= ch <= "\u077f" for ch in note):
+        return note
+    from local_operator.i18n.display import isolated_status_text
+    from local_operator.i18n.messages import RenderedMessage
+    from local_operator.tui.i18n_status import strip_display_controls
+    from local_operator.tui.provider_state import trailing_command_spans
+
+    bare_cmd = _extract_bare_login_cmd(note, provider=provider)
+    spans = trailing_command_spans(note, bare_cmd) if bare_cmd else ()
+    record = RenderedMessage(text=note, source_locale="ur")
+    try:
+        return isolated_status_text(record, spans)
+    except ValueError:
+        clean = strip_display_controls(note)
+        return "\n".join(f"\u2067{line}\u2069" for line in clean.split("\n"))
+
+
+def _fit_status_note(
+    note: str,
+    width: int,
+    *,
+    provider: str | None = None,
+    short_label: str | None = None,
+) -> str:
     """The status note, shortened rather than clipped when the card is narrow.
 
     ``usage unavailable — last known 2h ago`` is 37 cells and truncates from the
@@ -754,14 +861,13 @@ def _fit_status_note(note: str, width: int) -> str:
     The dead-grant note descends a further ladder, because its tail is a
     COMMAND and a truncated command is worse than no command: it still looks
     like an instruction and then fails when followed. The age yields first,
-    then the verb — ``/login <id>`` is runnable as printed and survives to the
-    32-col ``PANEL_MIN_WIDTH`` floor for every id in ``USAGE_PROVIDERS`` but
-    the longest (``alibaba-token-plan-oauth`` needs 31 cells against the
+    then a self-contained short state + command (when ``short_label`` is given,
+    avoiding dangling pronouns on org-MFA banners), then the localized action
+    sentence, then the bare runnable ``/login <id>`` command — which survives to
+    the 32-col ``PANEL_MIN_WIDTH`` floor for every id in ``USAGE_PROVIDERS``
+    but the longest (``alibaba-token-plan-oauth`` needs 31 cells against the
     floor's 25 budget). Where even that does not fit, the STATE is kept and
-    the command dropped: the id is already on the heading directly above, so
-    a bare id repeated the line above it and said nothing about what happened
-    (#618 D6). ``sign-in expired`` is 15 cells, fits the floor, and sends the
-    reader to ``/login``, which the panel vocabulary already teaches.
+    the command dropped (#618 D6).
     """
     if cell_len(note) <= width:
         return note
@@ -772,17 +878,47 @@ def _fit_status_note(note: str, width: int) -> str:
         note = note.partition(" \u00b7 numbers ")[0]
         if cell_len(note) <= width:
             return note
+        bare_cmd = _extract_bare_login_cmd(note, provider=provider)
+        # Check multi-sentence dead-grant notes BEFORE checking `" — "` so an
+        # org_name containing `" — "` (e.g. `"Acme — West"`) never hijacks the
+        # em-dash split intended for `"sign-in expired — /login <provider>"`.
+        split = _split_action_sentence(note, provider=provider)
+        if split is not None:
+            if short_label and bare_cmd is not None:
+                compact = f"{short_label} \u2014 {bare_cmd}"
+                if cell_len(compact) <= width:
+                    return compact
+            _label, tail = split
+            if cell_len(tail) <= width:
+                return tail
+            if bare_cmd is not None and cell_len(bare_cmd) <= width:
+                return bare_cmd
+            return note
     if " — " not in note:
+        if dead_grant:
+            bare_cmd = _extract_bare_login_cmd(note, provider=provider)
+            if short_label and bare_cmd is not None:
+                compact = f"{short_label} \u2014 {bare_cmd}"
+                if cell_len(compact) <= width:
+                    return compact
+            if bare_cmd is not None and cell_len(bare_cmd) <= width:
+                return bare_cmd
         return note
-    label, _, tail = note.partition(" — ")
+    label, _, tail = note.rpartition(" — ")
     if dead_grant:
-        # `sign-in expired — /login kimi` gains nothing from the generic
-        # rewrite below (both halves are already minimal), so go straight to
-        # the tail. Past that the label is what survives, NOT the bare id: the
-        # heading renders the id whole at every width that reaches this rung,
-        # while the state — that the sign-in died — is on no other row.
+        if short_label:
+            bare_cmd = _extract_bare_login_cmd(tail, provider=provider) or _extract_bare_login_cmd(
+                note, provider=provider
+            )
+            if bare_cmd is not None:
+                compact = f"{short_label} \u2014 {bare_cmd}"
+                if cell_len(compact) <= width:
+                    return compact
         if cell_len(tail) <= width:
             return tail
+        bare_cmd = _extract_bare_login_cmd(tail, provider=provider)
+        if bare_cmd is not None and bare_cmd != tail and cell_len(bare_cmd) <= width:
+            return bare_cmd
         return label
     # `last known 2h ago` -> `2h ago`; the `·` keeps the two facts separable.
     short = f"{label.replace('usage ', '')} · {tail.replace('last known ', '')}"
@@ -1281,7 +1417,28 @@ def build_usage_body(  # noqa: ANN001
                     muse_note = f"Unknown{vintage}; r won't query Muse"
         if account_note:
             # The two-cell indent is part of the budget the note has to fit in.
-            account_note = _fit_status_note(account_note, max(1, width - 2))
+            budget = max(1, width - 2)
+            short_label: str | None = None
+            dead_reason = getattr(report, "grant_dead_reason", None)
+            if getattr(report, "credential_invalid", False) and dead_reason in (
+                "mfa_enrollment_required",
+                "mfa_reauth_required",
+            ):
+                from local_operator.i18n.text import active_locale
+                from local_operator.providers.auth_cli import _sign_in_required_state
+
+                short_label = _sign_in_required_state(dead_reason, locale=active_locale())
+            account_note = _fit_status_note(
+                account_note,
+                budget,
+                provider=report.provider,
+                short_label=short_label,
+            )
+            # Apply Urdu bidi isolation AFTER fitting (and only when the fitted
+            # line fits in ``budget``) so neither fitting nor ``Text.truncate``
+            # can split an RLI/LRI/PDI pair open.
+            if cell_len(account_note) <= budget:
+                account_note = _isolate_status_note(account_note, provider=report.provider)
             note = Text(f"  {account_note}", style=warning)
             note.truncate(max(1, width), overflow="ellipsis")
             lines.append(note)

@@ -1072,6 +1072,14 @@ class GuardScreen(ModalScreen[str]):
                     self._message = _t(_keys.screen_prompt_changed(org=safety_offer_org))
                 else:
                     self._message = _t(_keys.screen_failed())
+            elif exc.code in ("org_mfa_enrollment_required", "org_mfa_reauth_required"):
+                from local_operator.tui.provider_state import org_mfa_tui_guidance
+
+                self._message = org_mfa_tui_guidance(
+                    exc.code,
+                    org_name=getattr(exc, "org_name", None),
+                    display=True,
+                )
             else:
                 self._message = _t(_keys.screen_failed())
         except Exception:  # noqa: BLE001 - say so
@@ -1123,6 +1131,17 @@ class GuardScreen(ModalScreen[str]):
             return _t(_keys.screen_shared(org=org))
         if outcome.status == "refused" and outcome.code == "guard_answer_not_admitted":
             return _t(_keys.readonly_agent())
+        if outcome.status == "failed" and outcome.code in (
+            "org_mfa_enrollment_required",
+            "org_mfa_reauth_required",
+        ):
+            from local_operator.tui.provider_state import org_mfa_tui_guidance
+
+            return org_mfa_tui_guidance(
+                outcome.code,
+                org_name=outcome.org_name or org,
+                display=True,
+            )
         return _t(_keys.screen_failed())
 
     async def _answer_safety_offer(self, yes: bool) -> str:
@@ -1151,6 +1170,17 @@ class GuardScreen(ModalScreen[str]):
             )
         if outcome.status == "refused" and outcome.code == "guard_answer_not_admitted":
             return _t(_keys.readonly_agent())
+        if outcome.status == "failed" and outcome.code in (
+            "org_mfa_enrollment_required",
+            "org_mfa_reauth_required",
+        ):
+            from local_operator.tui.provider_state import org_mfa_tui_guidance
+
+            return org_mfa_tui_guidance(
+                outcome.code,
+                org_name=outcome.org_name or state.org,
+                display=True,
+            )
         return _t(_keys.screen_failed())
 
     async def _answer_withdraw_safety(self, state: surface.OrgState) -> str:
@@ -1176,6 +1206,14 @@ class GuardScreen(ModalScreen[str]):
             except GuardReportRefused as exc:
                 if exc.code == "report_answer_not_admitted":
                     return _t(_keys.readonly_agent())
+                if exc.code in ("org_mfa_enrollment_required", "org_mfa_reauth_required"):
+                    from local_operator.tui.provider_state import org_mfa_tui_guidance
+
+                    return org_mfa_tui_guidance(
+                        exc.code,
+                        org_name=getattr(exc, "org_name", None) or org,
+                        display=True,
+                    )
                 raise
             return _t(_keys.report_confirmed(kind=kind, org=org))
         reports.discard(draft.id, surface="tui")
