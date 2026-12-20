@@ -30,6 +30,11 @@ from local_operator.harness.types import (
 #: is how one ``computer_hud`` call left Vertex System 2 turns silently empty.
 COMPUTER_HUD_TOOL_NAME = "computer_hud"
 
+#: Maximum character length accepted for HUD card body text.
+HUD_TEXT_MAX_CHARS: int = 2000
+#: Maximum character length accepted for short Skydive progress labels.
+HUD_STEP_MAX_CHARS: int = 120
+
 #: Inline markdown the HUD would otherwise paint literally. The HUD card is
 #: plain text, so ``**10** of 12`` arrives as asterisks around the number. Only
 #: INLINE syntax is handled (emphasis, strike, code spans, links, images):
@@ -37,53 +42,98 @@ COMPUTER_HUD_TOOL_NAME = "computer_hud"
 #: Emphasis follows CommonMark's flanking rule -- the delimiter must touch
 #: non-space text on its inner side -- and ``_``/``*`` emphasis must not sit
 #: inside a word, so ``6 * 7 * 8`` and ``snake_case_name`` are left alone.
-_MD_CODE_SPAN_RE = re.compile(r"(`+)(.+?)\1", re.DOTALL)
-_MD_IMAGE_RE = re.compile(r"!\[([^\]\n]*)\]\([^)\s]*(?:\s+\"[^\"\n]*\")?\)")
-_MD_LINK_RE = re.compile(r"\[([^\]\n]+)\]\([^)\s]*(?:\s+\"[^\"\n]*\")?\)")
+#:
+#: COST IS BOUNDED, because this runs on the event loop (a stall freezes the
+#: HUD, Stop and steer): the input is clamped before any regex work (the HUD
+#: paints at most ``HUD_TEXT_MAX_CHARS`` anyway), every repeated group has an
+#: upper bound so a delimiter that never closes scans a bounded window rather
+#: than the rest of the text, code spans are paired by a linear run scan
+#: instead of a backtracking pattern, and the unwrap loop has a fixed cap.
+#: Unbounded, 10k ``_`` took 5.3 s and 10k backticks 146 s (review M2).
+_MD_SPAN_MAX = 400
+# Labels and emphasis bodies EXCLUDE their own delimiter, so a scan that
+# starts at an opener stops at the next delimiter instead of running a full
+# window per opener: ``[[[[``, ``*a *a *a`` and ``_a _a`` all stay linear.
+_MD_IMAGE_RE = re.compile(r"!\[([^\[\]\n]{0,400})\]\([^()\s]{0,500}(?:\s+\"[^\"\n]{0,200}\")?\)")
+_MD_LINK_RE = re.compile(r"\[([^\[\]\n]{1,400})\]\([^()\s]{0,500}(?:\s+\"[^\"\n]{0,200}\")?\)")
 _MD_EMPHASIS_RES: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*", re.DOTALL),
-    re.compile(r"(?<![\w_])__(?=\S)(.+?)(?<=\S)__(?![\w_])", re.DOTALL),
-    re.compile(r"~~(?=\S)(.+?)(?<=\S)~~", re.DOTALL),
-    re.compile(r"(?<![\w*])\*(?=[^\s*])(.+?)(?<=[^\s*])\*(?![\w*])", re.DOTALL),
-    re.compile(r"(?<![\w_])_(?=[^\s_])(.+?)(?<=[^\s_])_(?![\w_])", re.DOTALL),
+    re.compile(r"\*\*(?=[^\s*])([^*]{1,%d}?)(?<=[^\s*])\*\*" % _MD_SPAN_MAX),
+    re.compile(r"(?<![\w_])__(?=[^\s_])([^_]{1,%d}?)(?<=[^\s_])__(?![\w_])" % _MD_SPAN_MAX),
+    re.compile(r"~~(?=[^\s~])([^~]{1,%d}?)(?<=[^\s~])~~" % _MD_SPAN_MAX),
+    re.compile(r"(?<![\w*])\*(?=[^\s*])([^*]{1,%d}?)(?<=[^\s*])\*(?![\w*])" % _MD_SPAN_MAX),
+    re.compile(r"(?<![\w_])_(?=[^\s_])([^_]{1,%d}?)(?<=[^\s_])_(?![\w_])" % _MD_SPAN_MAX),
 )
+#: Passes over the whole pattern list: one for the outer delimiter, one for a
+#: nested one (``***x***`` -> ``*x*`` -> ``x``; ``**a *b* c**`` unwraps its
+#: inner span first, then the outer), one spare. Fixed, never "until stable".
+_MD_UNWRAP_PASSES = 3
+_MD_BACKTICK_RUN_RE = re.compile(r"`+")
 #: Private-use sentinels holding a code span's content while the emphasis and
 #: link passes run, so ``**`` INSIDE backticks stays literal text.
 _MD_SPAN_OPEN, _MD_SPAN_CLOSE = "\ue000", "\ue001"
 _MD_SPAN_TOKEN_RE = re.compile(f"{_MD_SPAN_OPEN}(\\d+){_MD_SPAN_CLOSE}")
 
 
-def plain_hud_text(text: str) -> str:
+def _hold_code_spans(text: str, spans: list[str]) -> str:
+    """Swap each code span for a sentinel token, in ONE linear pass.
+
+    A span opens on a run of N backticks and closes on the next run of exactly
+    N (CommonMark); a run with no partner stays literal. The partner of every
+    run is precomputed right-to-left, so pairing is O(runs), never a rescan.
+    """
+    runs = [(m.start(), m.end()) for m in _MD_BACKTICK_RUN_RE.finditer(text)]
+    if len(runs) < 2:
+        return text
+    partner: list[int | None] = [None] * len(runs)
+    last_by_len: dict[int, int] = {}
+    for index in range(len(runs) - 1, -1, -1):
+        length = runs[index][1] - runs[index][0]
+        partner[index] = last_by_len.get(length)
+        last_by_len[length] = index
+    pieces: list[str] = []
+    cursor = 0
+    index = 0
+    while index < len(runs):
+        close = partner[index]
+        if close is None:
+            index += 1
+            continue
+        open_start, open_end = runs[index]
+        close_start, close_end = runs[close]
+        pieces.append(text[cursor:open_start])
+        spans.append(text[open_end:close_start])
+        pieces.append(f"{_MD_SPAN_OPEN}{len(spans) - 1}{_MD_SPAN_CLOSE}")
+        cursor = close_end
+        index = close + 1
+    pieces.append(text[cursor:])
+    return "".join(pieces)
+
+
+def plain_hud_text(text: str, *, max_chars: int = 2 * HUD_TEXT_MAX_CHARS) -> str:
     """Return ``text`` with inline markdown reduced to the words it decorates.
 
     Pure, and applied only to what the HUD paints: the stored transcript keeps
     the model's markdown (the chat view renders it). ``**10** of the 12`` ->
     ``10 of the 12``; ``[Docs](https://x)`` -> ``Docs``; `` `ls` `` -> ``ls``.
+    ``text`` is first clamped to ``max_chars`` (twice what the HUD paints, so a
+    span cut at the edge still has room to close); the caller clamps again.
     """
     if not text:
         return text
+    text = text[:max_chars]
     spans: list[str] = []
-
-    def _hold_span(match: re.Match[str]) -> str:
-        spans.append(match.group(2))
-        return f"{_MD_SPAN_OPEN}{len(spans) - 1}{_MD_SPAN_CLOSE}"
-
-    out = _MD_CODE_SPAN_RE.sub(_hold_span, text)
+    out = _hold_code_spans(text, spans)
     out = _MD_IMAGE_RE.sub(r"\1", out)
     out = _MD_LINK_RE.sub(r"\1", out)
-    for pattern in _MD_EMPHASIS_RES:
-        # Repeat until stable so nested emphasis (``***x***``) unwraps fully.
-        previous = None
-        while previous != out:
-            previous = out
+    for _ in range(_MD_UNWRAP_PASSES):
+        before = out
+        for pattern in _MD_EMPHASIS_RES:
             out = pattern.sub(r"\1", out)
+        if out == before:
+            break
+    if not spans:
+        return out
     return _MD_SPAN_TOKEN_RE.sub(lambda m: spans[int(m.group(1))], out)
-
-
-#: Maximum character length accepted for HUD card body text.
-HUD_TEXT_MAX_CHARS: int = 2000
-#: Maximum character length accepted for short Skydive progress labels.
-HUD_STEP_MAX_CHARS: int = 120
 
 
 class ComputerHudParams(BaseModel):

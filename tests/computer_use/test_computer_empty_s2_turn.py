@@ -24,14 +24,21 @@ Pinned here, scripted and offline:
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 import os
+import random
+import time
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
-from local_operator.computer_use.hud_tool import COMPUTER_HUD_TOOL_NAME, plain_hud_text
+from local_operator.computer_use.hud_tool import (
+    COMPUTER_HUD_TOOL_NAME,
+    HUD_TEXT_MAX_CHARS,
+    plain_hud_text,
+)
 from local_operator.computer_use.session import ComputerSession
 from local_operator.harness.intent import INTENT_FIELD, intent_is_injected
 from local_operator.harness.types import (
@@ -404,6 +411,157 @@ async def test_hud_paints_plain_text_but_transcript_keeps_markdown(isolated_env:
         if getattr(m, "role", None) == "assistant"
     ]
     assert stored[-1] == answer
+
+
+# -- review round 1: compaction, cost bound, card overwrite, steer ---------------
+
+
+@pytest.mark.asyncio()
+async def test_answer_reaches_hud_after_end_of_turn_compaction(isolated_env: Path) -> None:
+    """M1: compaction replaces the context before the finalizer runs.
+
+    The answer is read from the run's own end event, so a compacted context
+    (here: replaced by one summary row) still puts the answer on the HUD.
+    """
+    sdir = isolated_env / "sessions" / "hudcompact01"
+    sdir.mkdir(parents=True)
+    cs = _computer_session(sdir, _scripted_stream([_text("**7** apps have windows.")]))
+    compactions: list[int] = []
+
+    async def _compact_everything() -> None:
+        compactions.append(len(cs._context.messages))
+        cs._context.messages = [Message.user("[summary of earlier conversation]")]
+
+    cs._maybe_compact = _compact_everything  # type: ignore[method-assign]
+    huds, _ends = _record(cs)
+    try:
+        await cs.prompt("How many apps have windows?")
+        done_at_return = [(h.state, h.text) for h in huds if h.state == "done"]
+    finally:
+        await cs.dispose()
+    assert compactions, "the simulated compaction must have run"
+    assert done_at_return == [("done", "7 apps have windows.")]
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["underscores", "backticks", "stars", "brackets", "tildes", "open_em", "spans", "mixed"],
+)
+def test_plain_hud_text_cost_is_bounded(name: str) -> None:
+    """M2: pathological 100k-char inputs finish in well under 50 ms per call."""
+    rng = random.Random(5538)
+    inputs = {
+        "underscores": "_" * 100_000,
+        "backticks": "`" * 100_000,
+        "stars": "*" * 100_000,
+        "brackets": "[" * 100_000,
+        "tildes": "~" * 100_000,
+        "open_em": "*a _b " * 17_000,
+        "spans": "` a" * 34_000,
+        "mixed": "".join(rng.choice("_*`~[]()! a\n") for _ in range(100_000)),
+    }
+    text = inputs[name]
+    best = min(_timed(plain_hud_text, text) for _ in range(3))
+    assert best < 0.050, f"{name}: {best * 1000:.1f} ms"
+    assert len(plain_hud_text(text)) <= 2 * HUD_TEXT_MAX_CHARS
+
+
+@pytest.mark.asyncio()
+async def test_painted_answering_card_is_settled_not_overwritten(isolated_env: Path) -> None:
+    """M3: the card System 2 chose stays; the trailing chat line does not replace it."""
+    sdir = isolated_env / "sessions" / "hudkeep0001"
+    sdir.mkdir(parents=True)
+    script = [
+        # ``answering`` is the tool's default state: a content card, not terminal.
+        _tool_call("call_card", "computer_hud", {"text": "Safari is frontmost with 3 tabs."}),
+        _text("I showed it on the HUD."),
+    ]
+    cs = _computer_session(sdir, _scripted_stream(script))
+    huds, _ends = _record(cs)
+    try:
+        await cs.prompt("What is frontmost?")
+    finally:
+        await cs.dispose()
+    s2 = [(h.state, h.text) for h in huds if h.source == "system2"]
+    assert s2 == [
+        ("answering", "Safari is frontmost with 3 tabs."),
+        ("done", "Safari is frontmost with 3 tabs."),
+    ]
+    assert all("I showed it" not in h.text for h in huds)
+
+
+@pytest.mark.asyncio()
+async def test_appended_card_is_settled_whole(isolated_env: Path) -> None:
+    """An ``append`` card settles with everything it showed, not its last piece."""
+    sdir = isolated_env / "sessions" / "hudappend01"
+    sdir.mkdir(parents=True)
+    script = [
+        _tool_call("c1", "computer_hud", {"text": "Safari: 3 tabs."}),
+        _tool_call("c2", "computer_hud", {"text": " Notes: 1 window.", "mode": "append"}),
+        _text("Done."),
+    ]
+    cs = _computer_session(sdir, _scripted_stream(script))
+    huds, _ends = _record(cs)
+    try:
+        await cs.prompt("Summarize the open apps.")
+    finally:
+        await cs.dispose()
+    done = [h.text for h in huds if h.state == "done"]
+    assert done == ["Safari: 3 tabs. Notes: 1 window."]
+
+
+@pytest.mark.asyncio()
+async def test_steered_turn_ends_with_exactly_one_final_card(isolated_env: Path) -> None:
+    """Minor: a steer mid-turn moves the generation; the continuation still
+    ends with ONE final card, at the new generation, and the superseded
+    generation gets none."""
+    sdir = isolated_env / "sessions" / "hudsteer0001"
+    sdir.mkdir(parents=True)
+    steered = asyncio.Event()
+    calls = 0
+
+    async def _stream_fn(request: Any, signal: Any = None) -> Any:
+        nonlocal calls
+        del signal
+        calls += 1
+        if calls == 1:
+            # A slow first answer, superseded by the steer before it finishes.
+            yield StreamStartEvent()
+            await steered.wait()
+            await asyncio.sleep(0.05)
+            yield StreamTextDelta(delta="Stale answer.")
+            yield StreamEndEvent(stop_reason="stop")
+            return
+        for event in _text("Only the total: 12 apps."):
+            yield event
+
+    cs = _computer_session(sdir, _stream_fn)
+    huds, _ends = _record(cs)
+
+    async def _steer_soon() -> None:
+        await asyncio.sleep(0.2)
+        cs.steer("Actually just tell me the total.")
+        steered.set()
+
+    try:
+        steer_task = asyncio.create_task(_steer_soon())
+        await cs.prompt("List every open app with its windows.")
+        await steer_task
+        finals_at_return = [
+            (h.generation, h.state, h.text)
+            for h in huds
+            if h.state in ("done", "delegated", "error")
+        ]
+    finally:
+        await cs.dispose()
+    assert cs.turn_generation == 2
+    assert finals_at_return == [(2, "done", "Only the total: 12 apps.")]
+
+
+def _timed(fn: Any, arg: str) -> float:
+    started = time.perf_counter()
+    fn(arg)
+    return time.perf_counter() - started
 
 
 # -- helpers ---------------------------------------------------------------------
