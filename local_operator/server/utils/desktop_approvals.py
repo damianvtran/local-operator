@@ -109,7 +109,18 @@ def approve(root: Path | None, approval_id: str) -> dict[str, Any]:
 
 def deny(root: Path | None, approval_id: str) -> dict[str, Any]:
     """Write the operator's no. Ordinary, write-once, safe direction (§2.4)."""
-    return _decision(approval_store.deny(approval_id, root=root))
+    record = approval_store.deny(approval_id, root=root)
+    if root is not None and record.get("kind") == "guard_consent":
+        payload = (record.get("what") or {}).get("guard_consent", {})
+        if payload.get("version") == 2:
+            from local_operator.guard.consent import GuardConsentHost, default_transport
+            from local_operator.guard.optional_consent import OptionalConsent
+
+            # The no is durable already; refresh to expose the other choice now,
+            # rather than leaving the member waiting for the background tick.
+            host = GuardConsentHost(root, transport=lambda: default_transport(root))
+            OptionalConsent(host).desktop_skipped(payload["tenant"], approval_id)
+    return _decision(record)
 
 
 def _decision(record: dict[str, Any]) -> dict[str, Any]:

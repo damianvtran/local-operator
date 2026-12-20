@@ -1330,6 +1330,62 @@ def test_failed_write_exec_and_read_tool_receipts_degrade_mutation_coverage(
         WR.discard_all_buffers(config_dir)
 
 
+@pytest.mark.asyncio
+async def test_friction_counts_asks_and_tools_on_traces_without_safety_ownership(
+    tmp_path: Path,
+) -> None:
+    """#5306 restricts the compatibility approval partition to a pinned
+    safety-only trace. That restriction must not drop friction_v1 receipts:
+    an ordinary eligible trace (no optional choice at all) still counts the
+    real blocking ``execute_ask`` and a dispatcher-disowned tool milestone,
+    while the approval tracker records nothing for either."""
+    from local_operator.tools.builtin import execute_ask
+
+    config_dir, teams = _setup_guard_org(tmp_path / "cfg_unowned")
+    selected_id = teams[TEAM_SELECTED]
+    session_id = "sess_friction_unowned"
+    _make_session_dir(config_dir, session_id)
+    WR.discard_all_buffers(config_dir)
+
+    async def _blocking_ask(_qs: Any) -> dict[str, list[str]]:
+        return {"q1": ["Yes"]}
+
+    try:
+        with WR.active_work_session(config_dir, session_id, team_id=selected_id):
+            WR.set_session_team(config_dir, session_id, selected_id)
+            builder = WR.begin_active_trace(workflow_class="coder", team_id=selected_id)
+            assert builder is not None
+            assert builder.safety is None and builder.safety_only is False
+            res = await execute_ask(
+                "tc-ask",
+                {
+                    "questions": [
+                        {
+                            "id": "q1",
+                            "question": "Continue?",
+                            "options": [{"label": "Yes"}, {"label": "No"}],
+                        }
+                    ]
+                },
+                None,
+                None,
+                ToolContext(ask_user=_blocking_ask),
+            )
+            assert not res.is_error
+            WR.observe_tool_milestone(
+                "read", {}, is_error=False, approval_tier="read", compatibility=False
+            )
+            buf = WR.get_session_buffer(config_dir, session_id)
+            assert buf is not None
+            receipts = buf.snapshot_friction_receipts(outcome=ACT.TERMINAL_DONE)
+            assert receipts.ask_calls == 1
+            assert receipts.successful_tool_calls == 1
+            assert buf.approval_tracker.has_observation is False
+            WR.end_active_trace(outcome=ACT.TERMINAL_DONE, team_id=selected_id)
+    finally:
+        WR.discard_all_buffers(config_dir)
+
+
 def test_friction_v1_legacy_projection_and_enrichment_detection() -> None:
     """Capability-false projection strips friction_v1; enriched keeps distinct batch_id."""
 

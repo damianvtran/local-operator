@@ -107,6 +107,8 @@ REFUSED = [
             "python3 -c 'import runpy;runpy.run_path(\"/dev/stdin\")'"
         },
     ),
+    ("eval", {"code": "from local_operator.guard import optional_consent"}),
+    ("eval", {"code": "OptionalConsent(host).answer(row, yes=True, capability=True)"}),
     # L2b review round 2, R2-2: the bare glob of the temp after a ``cd``.
     ("bash", {"command": "cd ~/.local-operator/guard && cat install.key.*.tmp"}),
     ("bash", {"command": "cd ~/.local-operator/guard && cat install.key.[0-9a-f]*.tmp"}),

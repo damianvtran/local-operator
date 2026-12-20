@@ -192,10 +192,14 @@ def _guard_check_point(config_dir: Path, boundary: str, *, read: el.TeamRead | N
         from local_operator.guard import consent as guard_consent
 
         if read is None:
-            guard_consent.check_point(config_dir, boundary=boundary)
+            guard_consent.check_point(config_dir, boundary=boundary, typed_choices=True)
         else:
             guard_consent.check_point(
-                config_dir, boundary=boundary, transport_factory=read.client, admit=read.current
+                config_dir,
+                boundary=boundary,
+                transport_factory=read.client,
+                admit=read.current,
+                typed_choices=True,
             )
     except Exception:  # noqa: BLE001 - a Guard read never fails a boundary
         logger.debug("guard consent check point failed (%s)", boundary, exc_info=True)

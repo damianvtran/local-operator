@@ -295,6 +295,9 @@ class GuardOutcome:
     # Host facts, not names or refusal text (a user rule can collide with
     # either). Never copied into the result or consulted by enforcement.
     report_basis: str = ""
+    # Local evidence only. A static block, error or missing verdict is never a
+    # discretionary policy denial, even if it has a user-defined rule name.
+    discretionary_denial: bool = field(default=False, repr=False, compare=False)
 
 
 #: The keys whose non-default value LOOSENS the guard (S5/R10). Each is
@@ -3158,8 +3161,13 @@ async def _run_review(
     system1: System1Reviewer | None,
     judge: JudgeCall | None,
     timeout_s: float,
-) -> tuple[bool, str, float, bool, str, str]:
+) -> tuple[bool, str, float, bool, str, str, bool]:
     """Run System 1 first, falling back to the context-free chat ``judge`` on ``None``.
+
+    The last element is ``JudgeResult.unavailable``: the fallback judge call
+    failed and the guard's wrapper answered its fail-closed BLOCK. It never
+    changes ``no_verdict`` (and so the refusal text or ``report_basis``); only
+    the discretionary-denial evidence reads it.
 
     Enforces one end-to-end deadline across System 1 and the fallback judge:
     * When both ``system1`` and ``judge`` are present, split the total budget
@@ -3202,6 +3210,7 @@ async def _run_review(
                     False,
                     s1_res.category,
                     note,
+                    False,
                 )
     fb_remaining = deadline - time.monotonic()
     if fb_remaining <= 0:
@@ -3213,6 +3222,7 @@ async def _run_review(
             True,
             "",
             "no-verdict",
+            False,
         )
     fallback = await run_judge(fallback_brief, judge, timeout=fb_remaining)
     return (
@@ -3222,6 +3232,7 @@ async def _run_review(
         fallback.no_verdict,
         "",
         "fallback-judge" if not fallback.no_verdict else "no-verdict",
+        fallback.unavailable,
     )
 
 
@@ -3427,7 +3438,7 @@ async def _decide_delete(
         target_facts=review_facts,
         evidence=case.evidence.describe(),
     )
-    allowed, reason, latency_s, no_verdict, category, reviewer_note = await _run_review(
+    allowed, reason, latency_s, no_verdict, category, reviewer_note, _ = await _run_review(
         s1_request=s1_request,
         fallback_brief=fallback_brief,
         system1=system1,
@@ -3533,7 +3544,7 @@ async def _verb_mismatch_review(
         target_facts=facts,
         system=VERB_MISMATCH_SYSTEM_PROMPT,
     )
-    allowed, reason, latency_s, no_verdict, _category, reviewer_note = await _run_review(
+    allowed, reason, latency_s, no_verdict, _category, reviewer_note, _ = await _run_review(
         s1_request=s1_request,
         fallback_brief=fallback_brief,
         system1=system1,
@@ -3627,7 +3638,7 @@ async def _policy_write_review(
         target_facts=facts,
         system=POLICY_WRITE_SYSTEM_PROMPT,
     )
-    allowed, reason, latency_s, no_verdict, _category, reviewer_note = await _run_review(
+    allowed, reason, latency_s, no_verdict, _category, reviewer_note, _ = await _run_review(
         s1_request=s1_request,
         fallback_brief=fallback_brief,
         system1=system1,
@@ -4093,13 +4104,14 @@ async def _check_tool_call(
             operator_words=operator_words,
             excluded=excluded,
         )
-        allowed, reason, latency_s, no_verdict, _category, reviewer_note = await _run_review(
+        review = await _run_review(
             s1_request=s1_request,
             fallback_brief=fallback_brief,
             system1=system1,
             judge=judge,
             timeout_s=settings.judge_timeout_s,
         )
+        allowed, reason, latency_s, no_verdict, _category, reviewer_note, unavailable = review
         _journal(
             rule.name,
             "rule",
@@ -4121,6 +4133,10 @@ async def _check_tool_call(
                 rule=rule.name,
                 risk="rule",
                 destructive=bool(outcome and outcome.destructive),
+                # A failed review call (no verdict, or the wrapper's
+                # fail-closed BLOCK) is an outage, never friction.
+                discretionary_denial=not (no_verdict or unavailable)
+                and not (outcome and outcome.destructive),
             )
     if warnings or outcome is not None:
         base = outcome or GuardOutcome(blocked=False)
@@ -4186,8 +4202,9 @@ _DESKTOP_SIGN_ROUTES = re.compile(
 )
 #: The consent engine's in-process entry points (security S-2).
 _GUARD_ENGINE = re.compile(
-    r"(?i)\b(GuardConsentHost|accept_signed|guard\.(consent|consent_op|install_key)\b|"
-    r"guard\s+import\s+[\w\s,()]*\b(consent|consent_op|install_key)\b)"
+    r"(?i)\b(GuardConsentHost|OptionalConsent|accept_signed|signed_grant|"
+    r"guard\.(consent|optional_consent|consent_op|install_key)\b|"
+    r"guard\s+import\s+[\w\s,()]*\b(consent|optional_consent|consent_op|install_key)\b)"
 )
 #: A shell running an interpreter on inline code: ``python -c``, ``python -``,
 #: a heredoc, or a pipe into python. A bare ``grep``/``rg``/``pytest`` is not.
