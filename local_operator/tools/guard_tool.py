@@ -78,6 +78,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 
 from local_operator.harness.types import AbortSignal, AgentTool, ToolContext, ToolResult
 
@@ -104,6 +105,7 @@ _ADMIN_ONLY_FIELDS = (
     "severity",
     "guardrail_id",
     "account_id",
+    "outcome",
 )
 
 _DAY_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
@@ -334,6 +336,7 @@ FrictionKindLiteral = Literal[
 
 EffortLiteral = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 SeverityLiteral = Literal["critical", "high", "medium", "low"]
+OutcomeLiteral = Literal["done", "cancelled", "dropped", "blocked"]
 WorkflowClassLiteral = Literal[
     "general", "coder", "reviewer", "architect", "manager", "designer", "scout", "other"
 ]
@@ -463,6 +466,10 @@ class GuardParams(BaseModel):
         default=None, description="Admin filter (security_events): guardrail rule id."
     )
     account_id: str | None = Field(default=None, description="Admin filter: member account id.")
+    # Omission means all traces. An explicit null must not silently widen the query.
+    outcome: OutcomeLiteral | SkipJsonSchema[None] = Field(
+        default_factory=lambda: None, description="Admin filter (traces only): terminal outcome."
+    )
     limit: int | None = Field(
         default=None,
         ge=1,
@@ -655,6 +662,8 @@ class GuardParams(BaseModel):
                     )
             elif self.friction_kind is not None:
                 raise ValueError("friction_kind is only valid when kind='unnecessary_blocking'")
+        if "outcome" in self.model_fields_set and (self.action != "traces" or self.outcome is None):
+            raise ValueError("outcome requires a terminal state and action='traces'")
         if self.action == "traces" and self.limit is not None and self.limit > _MAX_TRACES_LIMIT:
             raise ValueError(f"limit for traces must be between 1 and {_MAX_TRACES_LIMIT}")
         if self.action == "advisory_history":
@@ -2543,6 +2552,26 @@ def _format_wait_observations(summary: Mapping[str, Any]) -> str | None:
     )
 
 
+_SESSION_METRICS = ("dropped_sessions", "p95_duration_ms", "total_retries")
+
+
+def _session_metrics(row: Mapping[str, Any]) -> list[str]:
+    # Older servers omit these fields. Never infer zero (or a total from capped rows).
+    parts = []
+    if "dropped_sessions" in row:
+        parts.append(f"dropped_sessions={_diagnostic_count(row['dropped_sessions'])}")
+    if "p95_duration_ms" in row:
+        ms = _finite_number(row["p95_duration_ms"])
+        parts.append(f"p95={_fmt_ms(ms) if ms is not None and ms >= 0 else 'n/a'}")
+    if "total_retries" in row:
+        parts.append(f"retries={_diagnostic_count(row['total_retries'])}")
+    return parts
+
+
+def _session_suffix(row: Mapping[str, Any]) -> str:
+    return "".join(f", {part}" for part in _session_metrics(row))
+
+
 def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
     lines = [f"Personal Guard insights for {_org_label(org_name)}:"]
     lines.extend(_format_coverage(data, label="Scan coverage"))
@@ -2569,8 +2598,7 @@ def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
         parts.extend(prices.summary_parts())
         if "median_duration_ms" in summary:
             parts.append(f"p50={_fmt_ms(summary['median_duration_ms'])}")
-        if "p95_duration_ms" in summary:
-            parts.append(f"p95={_fmt_ms(summary['p95_duration_ms'])}")
+        parts.extend(_session_metrics(summary))
         if parts:
             lines.append("Summary: " + ", ".join(parts))
         if wait_line := _format_wait_observations(summary):
@@ -2595,7 +2623,7 @@ def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
             lines.append(
                 f"- {label}: sessions={_row_count(row.get('sessions'))}, "
                 f"cache_hit={_fmt_ratio_pct(row.get('cache_hit_rate'))}, "
-                f"est_cost={prices.group_cost(row)}"
+                f"est_cost={prices.group_cost(row)}{_session_suffix(row)}"
             )
         breakdowns.append(_InsightRows("Models:", lines, len(by_model)))
 
@@ -2614,8 +2642,7 @@ def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
             )
             harness_line = (
                 f"- {harness}: sessions={_row_count(row.get('sessions'))}, versions=[{ver_str}], "
-                f"p50={_fmt_ms(row.get('median_duration_ms'))}, "
-                f"p95={_fmt_ms(row.get('p95_duration_ms'))}"
+                f"p50={_fmt_ms(row.get('median_duration_ms'))}{_session_suffix(row)}"
             )
             if row.get("estimated_usd_cost") is not None:
                 harness_line += f", est_cost={prices.group_cost(row)}"
@@ -2635,7 +2662,7 @@ def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
             f"stale_teams={health.get('stale_teams_count')}, "
             f"stale_skills={health.get('stale_skills_count')}, "
             f"errors={health.get('total_errors', 0)}, "
-            f"retries={health.get('total_retries', 0)}, "
+            f"retries={_diagnostic_count(health.get('total_retries', 0))}, "
             f"mcp_unhealthy={health.get('mcp_unhealthy_count', 0)}"
         )
         h_mcp = _format_mcp_unhealthy_servers(
@@ -2787,7 +2814,9 @@ def _format_usage_adoption(
         # Coverage comes late in the wire DTO. Keep it alongside the amount
         # even when the generic summary display is already full.
         parts = prices.summary_parts()
+        parts.extend(_session_metrics(summary))
         skip_summary_keys = {
+            *_SESSION_METRICS,
             "estimated_usd_cost",
             "unpriced_sessions",
             "billed_usd_cost",
@@ -2835,7 +2864,7 @@ def _format_usage_adoption(
                 f"top_model={top_model}, "
                 f"cache_hit={_fmt_ratio_pct(row.get('cache_hit_rate'))}, "
                 f"est_cost={prices.group_cost(row)}, "
-                f"p50={_fmt_ms(row.get('median_duration_ms'))}"
+                f"p50={_fmt_ms(row.get('median_duration_ms'))}{_session_suffix(row)}"
             )
 
     by_model = data.get("by_model")
@@ -2869,7 +2898,7 @@ def _format_usage_adoption(
                 p50 = _fmt_ms(row.get("median_duration_ms"))
                 if p50 != "n/a":
                     model_line += f", p50={p50}"
-            lines.append(model_line)
+            lines.append(model_line + _session_suffix(row))
 
     by_member = data.get("by_member")
     if isinstance(by_member, list) and by_member:
@@ -2884,15 +2913,27 @@ def _format_usage_adoption(
                 f"top_harness={_safe_text(row.get('top_harness') or 'n/a', cap=32)}, "
                 f"client_version={_safe_text(row.get('client_version') or 'n/a', cap=32)}, "
                 f"last_active={_safe_text(row.get('last_active_at') or 'n/a', cap=32)}"
+                f"{_session_suffix(row)}"
             )
 
-    if wait_line:
-        # Budget the observation and caveat ahead of bulky rollups. Usage has
-        # no advisory surface; don't start rendering unrecognized fields here.
-        return _format_insight_view({}, lead, *breakdowns)
-    for section in breakdowns:
-        lead.extend([section.heading, *section.rows])
-    return "\n".join(lead)
+    days = data.get("timeseries")
+    if isinstance(days, list):
+        lines = []
+        for row in days[:_MAX_DISPLAY_ROWS]:
+            if not isinstance(row, Mapping) or "dropped_sessions" not in row:
+                continue
+            day = row.get("day")
+            if isinstance(day, str) and _DAY_RE.fullmatch(day):
+                lines.append(
+                    f"- {day}: sessions={_diagnostic_count(row.get('sessions'))}"
+                    f"{_session_suffix(row)}"
+                )
+        if lines:
+            breakdowns.append(_InsightRows("By day:", lines, len(days)))
+
+    # Share the existing whole-row budget across rollups. Usage has no advisory
+    # surface; don't start rendering unrecognized fields here.
+    return _format_insight_view({}, lead, *breakdowns)
 
 
 def _format_diagnostic_member_stats(m: Mapping[str, Any], *, compact: bool = False) -> str:
@@ -2924,7 +2965,8 @@ def _format_diagnostic_member_stats(m: Mapping[str, Any], *, compact: bool = Fal
         ("total_errors", f"errors={m.get('total_errors', 0)}"),
         ("credential_exposures", f"exposures={m.get('credential_exposures', 0)}"),
     ]
-    return ", ".join(field for key, field in fields if not compact or m.get(key) is not None)
+    stats = [field for key, field in fields if not compact or m.get(key) is not None]
+    return ", ".join([*stats, *_session_metrics(m)])
 
 
 def _format_diagnostic_member_breakdowns(m: Mapping[str, Any]) -> tuple[list[str], list[str]]:
@@ -2975,7 +3017,12 @@ def _format_diagnostics(
     summary = data.get("summary")
     summary_line = ""
     if isinstance(summary, Mapping):
-        parts = [f"{_safe_text(k, cap=48)}={v}" for k, v in list(summary.items())[:12]]
+        parts = _session_metrics(summary)
+        parts.extend(
+            f"{_safe_text(k, cap=48)}={v}"
+            for k, v in list(summary.items())[:12]
+            if k not in _SESSION_METRICS
+        )
         if parts:
             summary_line = "Summary: " + ", ".join(parts)
             lines.append(summary_line)
@@ -3413,6 +3460,8 @@ def _format_traces(org_name: str, data: Mapping[str, Any]) -> str:
             if tr_missed is not None and tr_missed > 0:
                 parts.append(f"cache_missed={_safe_count(tr_missed)}")
             parts.append(f"errors={_safe_count(tr.get('error_count'))}")
+            if "retry_count" in tr:
+                parts.append(f"retries={_diagnostic_count(tr['retry_count'])}")
             blocks_num = _finite_number(tr.get("guardrail_blocks"))
             if blocks_num is not None and blocks_num > 0:
                 blocks_int = int(blocks_num)
@@ -3898,6 +3947,7 @@ def _execute(
                 effort=params.effort,
                 team=params.team,
                 workflow_class=params.workflow_class,
+                outcome=params.outcome,
                 limit=params.limit,
             ),
             formatter=_format_traces,
