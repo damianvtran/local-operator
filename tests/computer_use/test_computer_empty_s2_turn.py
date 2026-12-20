@@ -592,6 +592,169 @@ async def test_redact_before_lossy_markdown_window(isolated_env: Path) -> None:
 
 
 @pytest.mark.asyncio()
+async def test_mask_conflicting_views_and_the_live_append(isolated_env: Path) -> None:
+    sdir = isolated_env / "sessions" / "hudmasked001"
+    sdir.mkdir(parents=True)
+    prefix, suffix = "ghp_" + "Q9b" * 8, "X73CloudNine"
+    script = [
+        _tool_call("c1", "computer_hud", {"text": "Summer"}),
+        _tool_call("c2", "computer_hud", {"text": "Atlas", "mode": "append"}),
+        _text("Shown."),
+        _text(prefix + f"`{suffix}`"),
+        _tool_call("c3", "computer_hud", {"text": prefix + f"**{suffix}**"}),
+        _text("Shown."),
+    ]
+    cs = _computer_session(sdir, _scripted_stream(script))
+    cs._variables = VariableStore(env={})
+    cs._variables.register_redaction("Summer Atlas")
+    cs._variables.register_redaction(prefix + suffix)
+    huds, _ = _record(cs)
+    try:
+        for _i in range(3):
+            await cs.prompt("Show the answer.")
+        updates = [h for h in huds if h.source == "system2"]
+        assert [(h.text, h.mode) for h in updates[:3]] == [
+            ("Summer", "replace"),
+            (REDACTION_MARKER, "replace"),
+            (REDACTION_MARKER, "replace"),
+        ]
+        assert len(updates[3:]) == 3
+        assert all(suffix not in h.text and REDACTION_MARKER in h.text for h in updates[3:])
+        assert (
+            suffix
+            not in cs._build_hud_display(text=prefix + f"[{suffix}](https://example.test)").text
+        )
+        # URL collapse makes the old outer boundary visible. The space
+        # is a raw word boundary but splits the *normalized* known value.
+        links = ("[PR](https://example.org/" + "x" * 350 + ") ") * 15
+        for edge in (5700, 6000):
+            raw = links.ljust(edge - len("**Summer**")) + "**Summer** Atlas tail"
+            body = cs._build_hud_display(text=raw).text
+            assert "Summer" not in body and REDACTION_MARKER in body
+            if edge == 5700:
+                assert body.startswith("PR PR")
+    finally:
+        await cs.dispose()
+
+
+@pytest.mark.asyncio()
+async def test_exhausted_output_limit_is_not_a_deliberate_stop(isolated_env: Path) -> None:
+    sdir = isolated_env / "sessions" / "hudcutoff001"
+    sdir.mkdir(parents=True)
+    cut = [StreamStartEvent(), StreamEndEvent(stop_reason="length")]
+    cs = _computer_session(sdir, _scripted_stream([cut] * 15))
+    events: list[Any] = []
+    cs.subscribe(events.append)
+    try:
+        await cs.prompt("Count the apps.")
+        end = next(e for e in events if isinstance(e, AgentEndEvent))
+        assert end.cut_off_cause == "output-limit" and end.error and not end.aborted
+        _assert_settled(events, "complete")
+        assert [e.state for e in events if isinstance(e, ComputerHudDisplayEvent)] == [
+            "ack",
+            "error",
+        ]
+    finally:
+        await cs.dispose()
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("boundary", ["snapshot", "tool", "compact", "agent_end", "marker"])
+async def test_steer_is_owned_only_by_the_run_that_consumes_it(
+    isolated_env: Path, boundary: str
+) -> None:
+    """The last drain may be behind us: the real consumer is then a wake."""
+    sdir = isolated_env / "sessions" / "hudhandoff01"
+    sdir.mkdir(parents=True)
+    entered, resume = asyncio.Event(), asyncio.Event()
+    fresh_end, settled = asyncio.Event(), asyncio.Event()
+    correction = "Only the final count."
+    requests: list[list[str]] = []
+    events: list[Any] = []
+
+    async def _stream(request: Any, signal: Any = None) -> Any:
+        users = [m.text for m in request.messages if m.role == "user"]
+        requests.append(users)
+        if users and users[-1] == correction:
+            reply = _text("Fresh: five.")
+        elif boundary == "tool":
+            reply = _tool_call("old", "computer_hud", {"text": "Old: seven.", "state": "done"})
+        else:
+            reply = _text("Old: seven.")
+        for event in reply:
+            yield event
+
+    async def _pause() -> None:
+        if not entered.is_set():
+            entered.set()
+            await resume.wait()
+
+    async def _observer(ev: Any) -> None:
+        if (
+            (boundary == "tool" and ev.type == "message_end" and ev.message.tool_calls)
+            or (boundary == "marker" and ev.type == "computer_turn_settled")
+            or (boundary == "agent_end" and isinstance(ev, AgentEndEvent))
+        ):
+            await _pause()
+        events.append(ev)
+        if isinstance(ev, AgentEndEvent) and any(
+            getattr(m, "text", "") == "Fresh: five." for m in ev.messages
+        ):
+            fresh_end.set()
+        if ev.type == "computer_turn_settled" and ev.generation == 2:
+            settled.set()
+
+    cs = _computer_session(sdir, _stream)
+    cs.subscribe(_observer)
+    if boundary == "compact":
+        cs._maybe_compact = _pause  # type: ignore[method-assign]
+    if boundary == "snapshot":
+        from unittest.mock import AsyncMock, MagicMock
+
+        cache = MagicMock()
+        cache.peek.return_value = None
+
+        async def _snapshot(**kwargs: Any) -> Any:
+            await _pause()
+            return MagicMock(app_name=None, aida_name=None, companion_available=False)
+
+        cache.snapshot = _snapshot
+        cache.aclose = AsyncMock()
+        cache.prewarm = AsyncMock()
+        cs._desktop_context_cache = cache
+    task = asyncio.create_task(cs.prompt("How many windows?", input_surface="desktop"))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        cs.steer(correction, input_surface="desktop", input_mode="dictated")
+        if boundary == "snapshot":
+            # The wake owns the lock while the original prologue resumes.
+            await asyncio.wait_for(fresh_end.wait(), timeout=10)
+        resume.set()
+        await task
+        await asyncio.wait_for(settled.wait(), timeout=10)
+        assert requests[-1][-1] == correction
+        ack = next(e for e in events if getattr(e, "await_settlement", False) and e.generation == 2)
+        second = [
+            e for e in events if getattr(e, "turn_id", None) == ack.turn_id and e.generation == 2
+        ]
+        assert [(e.state, e.text) for e in second if isinstance(e, ComputerHudDisplayEvent)] == [
+            ("ack", ""),
+            ("done", "Fresh: five."),
+        ]
+        assert [e.outcome for e in second if e.type == "computer_turn_settled"] == ["complete"]
+        assert second[-1].type == "computer_turn_settled"
+        assert events.index(second[-2]) > next(
+            i for i, ev in enumerate(events) if ev.type == "steering_delivered"
+        )
+    finally:
+        resume.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await cs.dispose()
+
+
+@pytest.mark.asyncio()
 async def test_steered_turn_ends_with_exactly_one_final_card(isolated_env: Path) -> None:
     """Minor: a steer mid-turn moves the generation; the continuation still
     ends with ONE final card, at the new generation, and the superseded

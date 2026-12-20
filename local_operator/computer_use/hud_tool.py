@@ -219,6 +219,16 @@ def build_computer_hud_tool(session: Any) -> AgentTool:
                 is_error=True,
             )
 
+        # A steer can arrive after the old assistant message was emitted but
+        # before its tool is dispatched. Don't stamp that call as a new answer.
+        if getattr(live_session, "_pending_hud_steer", None) is not None:
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name=COMPUTER_HUD_TOOL_NAME,
+                content=[TextContent(text=json.dumps({"ok": False, "superseded": True}))],
+                is_error=True,
+            )
+
         # Host unconditionally stamps source="system2", turn_id, generation, and
         # monotonic hud_seq; the model can never forge system1 or backtrack seq.
         event = live_session.emit_hud_display(
