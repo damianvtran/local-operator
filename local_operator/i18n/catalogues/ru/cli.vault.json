@@ -56,7 +56,7 @@
   "cli.vault.sync_receiver_failed": "Не удалось отправить данные доступа в Local Operator. Выполните {command}, чтобы повторить попытку.",
   "cli.vault.transfer_sent_title": "Учётные данные отправлены",
   "cli.vault.transfer_sent_body": "Учётные данные `{name}` отправлены агенту коллеги {recipient}.",
-  "cli.vault.transfer_setup_title": "Войдите один раз, чтобы отправлять учётные данные команде",
+  "cli.vault.transfer_setup_title": "Войдите снова, чтобы отправлять учётные данные",
   "cli.vault.transfer_setup_body": "Чтобы на этом компьютере обмениваться учётными данными с командой, войдите ещё раз: `{command}`. Ваш агент может начать вход за вас — вам останется только завершить его в браузере.",
-  "cli.vault.status_transfers_signin": "Передача учётных данных: войдите один раз, чтобы включить её: {command}"
+  "cli.vault.status_transfers_signin": "Для передачи учётных данных войдите ещё раз: {command}"
 }
