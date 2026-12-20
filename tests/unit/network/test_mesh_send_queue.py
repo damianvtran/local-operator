@@ -2687,7 +2687,9 @@ def _cache_unreachable(rig: _QueueRig) -> None:
     assert cached is not None and cached.reachable is False
 
 
-def _stall_catalogue(rig: _QueueRig, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+def _stall_catalogue(
+    rig: _QueueRig, monkeypatch: pytest.MonkeyPatch, *, facts: bool = True
+) -> dict[str, Any]:
     """A's relay takes longer to answer a catalogue read than the client waits.
 
     A REAL control-socket timeout (the sender's relay too loaded to answer in
@@ -2695,12 +2697,25 @@ def _stall_catalogue(rig: _QueueRig, monkeypatch: pytest.MonkeyPatch) -> dict[st
     and the client deadline every catalogue reader shares
     (``relay.LISTING_CLIENT_TIMEOUT_S``) is cut to one second so it expires.
     ``state["stall"]`` toggles it; ``state["reads"]`` counts the reads that hit it.
+
+    ``facts`` (default) stalls the EXACT-ID ask too (``peer_session_facts``,
+    which ``peer_rows.owner_session_row`` sends when the listing misses), so
+    "every catalogue read fails" still means the owner could not be read at
+    all. ``facts=False`` leaves that ask answering: the listing failed but the
+    owner can still be asked about the one id. ``state["facts"]`` counts the
+    exact asks that hit the stall.
     """
     import threading
 
     server = rig.server_a
     real = relay.RelayServer._ctl_peer_session_rows.__get__(server)  # noqa: SLF001
-    state: dict[str, Any] = {"stall": True, "reads": 0, "release": threading.Event()}
+    real_facts = relay.RelayServer._ctl_peer_facts.__get__(server)  # noqa: SLF001
+    state: dict[str, Any] = {
+        "stall": True,
+        "reads": 0,
+        "facts": 0,
+        "release": threading.Event(),
+    }
 
     def _slow(frame: dict[str, Any]) -> Any:
         if state["stall"]:
@@ -2708,7 +2723,15 @@ def _stall_catalogue(rig: _QueueRig, monkeypatch: pytest.MonkeyPatch) -> dict[st
             state["release"].wait(10.0)
         return real(frame)
 
+    def _slow_facts(frame: dict[str, Any]) -> Any:
+        if state["stall"]:
+            state["facts"] += 1
+            state["release"].wait(10.0)
+        return real_facts(frame)
+
     server.__dict__["_ctl_peer_session_rows"] = _slow
+    if facts:
+        server.__dict__["_ctl_peer_facts"] = _slow_facts
     monkeypatch.setattr(relay, "LISTING_CLIENT_TIMEOUT_S", 1.0)
     return state
 
@@ -2717,6 +2740,7 @@ def _unstall(rig: _QueueRig, state: dict[str, Any]) -> None:
     state["stall"] = False
     state["release"].set()
     rig.server_a.__dict__.pop("_ctl_peer_session_rows", None)
+    rig.server_a.__dict__.pop("_ctl_peer_facts", None)
 
 
 def _log_rows(root: Path, event: str) -> list[dict[str, Any]]:
@@ -2890,6 +2914,8 @@ def test_doubt_an_unresolved_id_whose_catalogue_read_failed_is_queued(
         queued = json.loads(capsys.readouterr().out)
         assert queued["outcome"] == "queued_for_peer", queued
         assert queued["session_id"] == rig.created.session_id and rig.rows() == 0
+        # The exact-id ask was tried and failed too: "could not find out".
+        assert stall["facts"] >= 1, "the exact-id ask never reached the relay"
         (row,) = _log_rows(rig.server_a.root, "session.send_queued")
         assert row["detail"]["basis"] == "read_failed:relay_unavailable"
 
@@ -2898,6 +2924,43 @@ def test_doubt_an_unresolved_id_whose_catalogue_read_failed_is_queued(
         assert rig.verdicts[-1] == ("delivered", "delivered"), rig.verdicts
         assert net_fixtures.wait_for(lambda: rig.rows() == 1)
         assert rig.pending_ids() == []
+    finally:
+        if stall:
+            _unstall(rig, stall)
+        rig.close()
+
+
+def test_doubt_a_failed_listing_whose_exact_ask_the_owner_answers_is_delivered_once(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Every LISTING read times out, but the owner answers the exact-id ask.
+
+    The ask is the owner's own word that it holds the id (round 1, M-2), so the
+    send is resolved and delivered live — exactly once, and never queued.
+    """
+    from local_operator.session import peer_rows
+    from tests.unit.network import conftest as net_fixtures
+
+    rig = _QueueRig(
+        request, monkeypatch, capsys, "doubt-exact", "the owner answered", prequeue=False
+    )
+    stall: dict[str, Any] = {}
+    try:
+        peer_rows.clear_cache()
+        rig.direct_as_a()
+        stall = _stall_catalogue(rig, monkeypatch, facts=False)
+        assert rig.cli() == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["ok"] is True and payload["outcome"] == "delivered", payload
+        assert payload["session_id"] == rig.created.session_id, payload
+        assert stall["reads"] >= 1, "the listing read never stalled; nothing is pinned"
+        assert mailqueue.pending(rig.server_a.root) == []
+        assert _log_rows(rig.server_a.root, "session.send_queued") == []
+        assert net_fixtures.wait_for(lambda: rig.rows() == 1)
+        time.sleep(0.5)
+        assert rig.rows() == 1, "the message landed more than once"
     finally:
         if stall:
             _unstall(rig, stall)

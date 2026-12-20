@@ -68,8 +68,20 @@ def peer_pair(request: pytest.FixtureRequest) -> Devices:
 
 
 def _age(root: Path, session_id: str, when: float) -> None:
-    """Date every file of a seeded session, so the catalogue ranks it by ``when``."""
-    for path in (root / "sessions" / session_id).rglob("*"):
+    """Date a seeded session at ``when``, in the field the catalogue RANKS by.
+
+    The rank key is the session's BIRTH (``creation.session_created_at``:
+    ``created_at.json``, then ``st_birthtime``), not a file mtime. Linux has no
+    ``st_birthtime``, so a fixture that only set mtimes left every row at 0.0
+    there, ties broke by id, and the target stayed INSIDE the cap (round 1,
+    M-1). Stamping ``created_at.json`` makes the order platform-independent;
+    the mtimes still date the activity clock the row's ``started`` reads.
+    """
+    from local_operator.session import creation
+
+    directory = root / "sessions" / session_id
+    creation.ensure_session_created_at(directory, when)
+    for path in directory.rglob("*"):
         if path.is_file():
             os.utime(path, (when, when))
 
