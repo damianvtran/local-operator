@@ -183,6 +183,28 @@ def test_quoted_heredoc_body_ends_where_bash_ends_it(tw_home: Path) -> None:
     assert _rank(tw_home, command) >= Risk.HIGH
 
 
+#: Quoted-delimiter shapes PR #5079 verified against real bash 5.2
+#: (``test_arith_shift_not_heredoc.MISREAD``): inside ``((`` the ``<<`` is a
+#: shift, so the "body" lines RUN. The lexer still records a quoted span there
+#: and marks the line ``open``; the tripwire must not strip that span as data.
+ARITH_FRAMED_OPENERS = {
+    "dparen_sq": "(( x = 1 <<'E' ))\n{row}\nE",
+    "dparen_dq": '(( x = 1 <<"E" ))\n{row}\nE',
+    "for_dparen_dq": 'for ((i=1<<"E";i<0;)); do :; done\n{row}\nE',
+}
+
+
+@pytest.mark.parametrize("shape", list(ARITH_FRAMED_OPENERS))
+def test_arith_framed_quoted_opener_is_not_stripped(tw_home: Path, shape: str) -> None:
+    """Fail closed after #5079: an ``open`` lex keeps every "body" as code."""
+    command = ARITH_FRAMED_OPENERS[shape].replace("{row}", "echo `touch marker` rm")
+    lexed = lex(command)
+    assert lexed.open and lexed.quoted_body_spans  # the misread this guards
+    assert expansion_tripwire.without_quoted_heredoc_data(command) == command
+    assert expansion_tripwire.scan(command).fires
+    assert _rank(tw_home, command) >= Risk.HIGH
+
+
 @pytest.mark.parametrize(
     ("command", "tier"),
     [
