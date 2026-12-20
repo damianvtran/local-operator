@@ -40,7 +40,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from local_operator import settings_io
-from local_operator.settings_io import ConfigUnreadableError, KeenableActivationUnconfirmed
+from local_operator.settings_io import (
+    ConfigUnreadableError,
+    KeenableActivationUnconfirmed,
+)
 
 if TYPE_CHECKING:
     from local_operator.config import ConfigManager

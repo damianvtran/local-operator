@@ -691,8 +691,8 @@ def test_config_edit_clear_that_would_activate_needs_its_own_yes(
 
 
 def _search_test(monkeypatch, tmp_path, *, locale: str | None = None, as_json: bool = False):
-    from local_operator.web_search.cli import search_command
     from local_operator.cli import build_cli_parser
+    from local_operator.web_search.cli import search_command
 
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
     if locale is not None:

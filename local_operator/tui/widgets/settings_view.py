@@ -62,8 +62,8 @@ from local_operator.i18n import catalogues
 from local_operator.i18n.keys import tui_settings_view as _sv
 from local_operator.i18n.keys import tui_settings_view_chrome as _svc
 from local_operator.i18n.keys import tui_small as _x
-from local_operator.i18n.keys import web_search as _ws
 from local_operator.i18n.keys import tui_sound as _sound_keys
+from local_operator.i18n.keys import web_search as _ws
 from local_operator.i18n.messages import Msg, _namespace_for
 from local_operator.i18n.text import active_locale, register_refresh, tr, tr_record
 from local_operator.settings_io import Kind, Scope, Section, Setting
@@ -2732,7 +2732,7 @@ class SettingsView(Vertical):
         value: Any = None,
         resetting: bool = False,
     ) -> settings_io.KeenableActivationRequest | None:
-        """The disclosure and its bound token when this write or reset would first activate Keenable."""
+        """The disclosure and its bound token when this write or reset first activates Keenable."""
         return settings_io.keenable_activation_request(
             self._manager.get_config().values,
             setting,
