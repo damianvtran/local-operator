@@ -2,33 +2,36 @@
 
 Real legs (``RadientVendor`` / ``OpenRouterVendor``) over the real service, so the
 cap, the meter's ledger row and the breaker are exercised on the shipped path.
-``GUARDRAIL_LEG_CAP_S`` is patched down so the suite stays fast; the cap is read
-at call time, so the patch reaches the walk exactly as the constant would.
+Advance the real loop's clock only after a POST arrives: setup, credential
+lookups and socket scheduling must not spend the deadline under test.
 
 The last block uses a REAL localhost socket (httpx + httpcore + anyio, no mock
-transport) to pin that a cutoff returns control promptly, and that a request
-abandoned mid-flight never leaves a hung keep-alive connection in the pool.
+transport) to check that a cutoff closes the abandoned keep-alive connection.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-import time
-from collections.abc import Callable
+import threading
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import pytest
 
 from local_operator.classification import service as service_module
 from local_operator.classification.service import ClassificationService
-from local_operator.classification.types import DecisionRequest, Question
+from local_operator.classification.types import (
+    DecisionRequest,
+    DecisionResponse,
+    Question,
+)
 from local_operator.classification.vendors import (
     OPENROUTER_ENDPOINT,
     RADIENT_ENDPOINT,
-    TYPESAFE_ENDPOINT,
     RadientVendor,
     TypeSafeVendor,
 )
@@ -75,12 +78,71 @@ def keys(monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
     return _set
 
 
-@pytest.fixture
-def cap(monkeypatch: pytest.MonkeyPatch) -> Callable[[float], None]:
-    def _set(seconds: float) -> None:
-        monkeypatch.setattr(service_module, "GUARDRAIL_LEG_CAP_S", seconds)
+class _Clock:
+    """Observe actual loop timers, not just the budgets passed to the vendor."""
 
-    return _set
+    def __init__(self, patch: pytest.MonkeyPatch) -> None:
+        loop = asyncio.get_running_loop()
+        # An integral epoch makes the .5 s and whole-second offsets exact.
+        self.now = float(round(loop.time()))
+        self.timers: dict[asyncio.TimerHandle, asyncio.Task[Any] | None] = {}
+        call_at = loop.call_at
+
+        def observe(when: float, *args: Any, **kwargs: Any) -> asyncio.TimerHandle:
+            handle = call_at(when, *args, **kwargs)
+            self.timers[handle] = asyncio.current_task()
+            return handle
+
+        patch.setattr(loop, "time", lambda: self.now)
+        patch.setattr(loop, "call_at", observe)
+
+    def next_timer(self, after: float) -> asyncio.TimerHandle:
+        active = [h for h in self.timers if not h.cancelled() and h.when() > self.now]
+        assert active, "no deadline armed for the in-flight POST"
+        timer = min(active, key=lambda h: h.when())
+        delay = timer.when() - self.now
+        assert delay == after, "wrong next deadline for the in-flight POST"
+        return timer
+
+
+@contextmanager
+def _deadlines() -> Iterator[_Clock]:
+    # A frozen loop cannot time out a broken test. Use the same 30 s deadlock
+    # backstop as tests/unit/harness/test_comms.py, independent of loop time.
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    assert task is not None
+    guard = threading.Timer(30, loop.call_soon_threadsafe, (task.cancel, "deadline test wedged"))
+    guard.start()
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            yield _Clock(patch)
+    finally:
+        guard.cancel()
+        guard.join()
+
+
+@asynccontextmanager
+async def _in_flight(
+    svc: ClassificationService,
+    started: asyncio.Event,
+    *,
+    timeout_s: float,
+    lane: Literal["typed", "guardrail"] = "guardrail",
+) -> AsyncIterator[asyncio.Task[DecisionResponse | None]]:
+    """Synchronize on a real POST and also surface a premature return before it."""
+    started.clear()
+    call = asyncio.create_task(svc.decide_batch(REQUEST, timeout_s=timeout_s, lane=lane))
+    posted = asyncio.create_task(started.wait())
+    try:
+        await asyncio.wait((call, posted), return_when=asyncio.FIRST_COMPLETED)
+        assert started.is_set() and not call.done(), "decision ended before the blocked POST"
+        assert not call.cancelling(), "decision cut before advancing to the first deadline"
+        yield call
+    finally:
+        posted.cancel()
+        call.cancel()
+        await asyncio.gather(posted, call, return_exceptions=True)
 
 
 def _service(
@@ -97,51 +159,41 @@ def _service(
 
 
 class _Wire:
-    """Per-endpoint behaviour plus the ordered record of what reached the wire."""
+    """Radient blocks until released or cancelled; other endpoints answer."""
 
-    def __init__(self, **delays: float | None) -> None:
-        # endpoint -> seconds before answering; ``None`` hangs until cancelled.
-        self.delays = {
-            RADIENT_ENDPOINT: delays.get("radient", 0.0),
-            TYPESAFE_ENDPOINT: delays.get("typesafe", 0.0),
-            OPENROUTER_ENDPOINT: delays.get("openrouter", 0.0),
-        }
+    def __init__(self) -> None:
         self.calls: list[str] = []
-        #: When each request reached the wire, so a cut is timed from the POST and
-        #: not from the cold first-call setup (credential/store resolution).
-        self.sent_at: list[float] = []
         self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.cancelled_at: list[float] = []
 
     async def __call__(self, req: httpx.Request) -> httpx.Response:
         url = str(req.url)
         self.calls.append(url)
-        self.sent_at.append(time.monotonic())
-        self.started.set()
-        delay = self.delays[url]
-        if delay is None:
-            await asyncio.Event().wait()
-        elif delay:
-            await asyncio.sleep(delay)
+        if url == RADIENT_ENDPOINT:
+            self.started.set()
+            try:
+                await self.release.wait()
+            except asyncio.CancelledError:
+                self.cancelled_at.append(asyncio.get_running_loop().time())
+                raise
         return httpx.Response(200, json=_answer(json.loads(req.content)["model"]))
 
 
 async def test_a_hung_radient_leg_is_cut_at_the_cap_and_the_next_jev_leg_answers(
-    tmp_path: Path, keys: Callable[..., None], cap: Callable[[float], None]
+    tmp_path: Path, keys: Callable[..., None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     keys("radient", "openrouter")
-    cap(0.2)
-    wire = _Wire(radient=None)
+    monkeypatch.setattr(service_module, "GUARDRAIL_LEG_CAP_S", 2.0)
+    wire = _Wire()
     svc, rows = _service(tmp_path, wire)
     try:
-        response = await svc.decide_batch(REQUEST, timeout_s=15.0, lane="guardrail")
-        # From the hung POST, not the call: a cold first call also resolves
-        # credentials, and the cut itself looks up the later legs' (thread hops
-        # that are slow on a loaded shared host). The real-socket test below pins
-        # the warm cut to cap + 300 ms.
-        elapsed = time.monotonic() - wire.sent_at[0]
-
+        with _deadlines() as clock:
+            async with _in_flight(svc, wire.started, timeout_s=15.0) as call:
+                clock.now = clock.next_timer(2.0).when()
+                response = await call
+                assert wire.cancelled_at == [clock.now]
         assert response is not None and response.vendor == "openrouter"
-        assert elapsed < 1.0, f"cut at the 0.2 s cap, not the 15 s deadline ({elapsed:.2f}s)"
         assert wire.calls == [RADIENT_ENDPOINT, OPENROUTER_ENDPOINT]
         # Exactly one row per POST: the abandoned leg is cancelled with no amount.
         by_provider = {row.provider: row for row in rows}
@@ -157,7 +209,11 @@ async def test_a_hung_radient_leg_is_cut_at_the_cap_and_the_next_jev_leg_answers
         # ... and keeps the resolved legs (no credential re-resolution next call).
         legs = svc._guardrail_legs
         assert legs is not None and legs[0].name == "radient"
-        again = await svc.decide_batch(REQUEST, timeout_s=15.0, lane="guardrail")
+        with _deadlines() as clock:
+            async with _in_flight(svc, wire.started, timeout_s=15.0) as call:
+                clock.now = clock.next_timer(2.0).when()
+                again = await call
+                assert len(wire.cancelled_at) == 2 and wire.cancelled_at[1] == clock.now
         assert again is not None and again.vendor == "openrouter"
         assert svc._guardrail_legs is legs
         assert svc._guardrail_consecutive_failures == 0
@@ -167,21 +223,29 @@ async def test_a_hung_radient_leg_is_cut_at_the_cap_and_the_next_jev_leg_answers
 
 @pytest.mark.parametrize("pinned", [True, False], ids=["pinned-radient", "no-later-credential"])
 async def test_the_last_usable_leg_keeps_the_full_deadline(
-    tmp_path: Path, keys: Callable[..., None], cap: Callable[[float], None], pinned: bool
+    tmp_path: Path, keys: Callable[..., None], pinned: bool
 ) -> None:
     """No usable leg after it: cutting would trade a slow answer for none."""
     keys("radient")
-    cap(0.1)
-    wire = _Wire(radient=None)
+    wire = _Wire()
     settings = {"classification": {"vendor": "radient"}} if pinned else {}
     svc, rows = _service(tmp_path, wire, settings=settings)
     try:
-        started = time.monotonic()
-        response = await svc.decide_batch(REQUEST, timeout_s=0.8, lane="guardrail")
-        elapsed = time.monotonic() - started
-
+        with _deadlines() as clock:
+            async with _in_flight(svc, wire.started, timeout_s=15.0) as call:
+                if not pinned:
+                    # Wait for the real lazy credential check to finish before
+                    # crossing the overall deadline, or an early cut could hide.
+                    cap = clock.next_timer(8.0)
+                    watchdog = clock.timers[cap]
+                    assert watchdog is not None and watchdog is not call
+                    clock.now = cap.when()
+                    await watchdog
+                    assert not call.cancelling() and not call.done()
+                clock.now = clock.next_timer(15.0 if pinned else 7.0).when()
+                response = await call
+                assert wire.cancelled_at == [clock.now]
         assert response is None
-        assert 0.75 <= elapsed < 1.3, f"waited for the 0.8 s deadline, not the cap ({elapsed:.2f}s)"
         assert wire.calls == [RADIENT_ENDPOINT], "one POST, never abandoned and re-sent"
         (row,) = rows
         assert (row.provider, row.status, row.amount_micro) == ("radient", STATUS_CANCELLED, None)
@@ -191,33 +255,38 @@ async def test_the_last_usable_leg_keeps_the_full_deadline(
 
 
 async def test_a_leg_answering_under_the_cap_is_used_and_the_next_leg_is_never_called(
-    tmp_path: Path, keys: Callable[..., None], cap: Callable[[float], None]
+    tmp_path: Path, keys: Callable[..., None]
 ) -> None:
     keys("radient", "openrouter")
-    cap(0.6)
-    wire = _Wire(radient=0.3)
+    wire = _Wire()
     svc, rows = _service(tmp_path, wire)
     try:
-        response = await svc.decide_batch(REQUEST, timeout_s=15.0, lane="guardrail")
+        with _deadlines() as clock:
+            async with _in_flight(svc, wire.started, timeout_s=15.0) as call:
+                cap = clock.next_timer(8.0)
+                clock.now = cap.when() - 0.5
+                wire.release.set()
+                response = await call
+                assert cap.cancelled(), "the successful leg left a watchdog running"
         assert response is not None and response.vendor == "radient"
         assert wire.calls == [RADIENT_ENDPOINT]
         assert [(row.provider, row.status) for row in rows] == [("radient", STATUS_OK)]
-        # Let any stray watchdog run: it must have been cancelled with the leg.
-        await asyncio.sleep(0.4)
-        assert wire.calls == [RADIENT_ENDPOINT]
+        assert not wire.cancelled_at
     finally:
         await svc.aclose()
 
 
-async def test_the_typed_lane_is_never_capped(
-    tmp_path: Path, keys: Callable[..., None], cap: Callable[[float], None]
-) -> None:
+async def test_the_typed_lane_is_never_capped(tmp_path: Path, keys: Callable[..., None]) -> None:
     keys("radient", "openrouter")
-    cap(0.1)
-    wire = _Wire(radient=0.5)
+    wire = _Wire()
     svc, rows = _service(tmp_path, wire, settings={"classification": {"auto": True}})
     try:
-        response = await svc.decide_batch(REQUEST, timeout_s=3.0, lane="typed")
+        with _deadlines() as clock:
+            async with _in_flight(svc, wire.started, timeout_s=15.0, lane="typed") as call:
+                clock.next_timer(15.0)  # no guardrail watchdog before the outer deadline
+                clock.now += 9.0  # after the guardrail cap, still within the typed budget
+                wire.release.set()
+                response = await call
         assert response is not None and response.vendor == "radient"
         assert wire.calls == [RADIENT_ENDPOINT]
         assert [(row.provider, row.status) for row in rows] == [("radient", STATUS_OK)]
@@ -226,18 +295,19 @@ async def test_the_typed_lane_is_never_capped(
 
 
 async def test_a_caller_cancel_during_a_capped_leg_propagates_and_is_not_converted(
-    tmp_path: Path, keys: Callable[..., None], cap: Callable[[float], None]
+    tmp_path: Path, keys: Callable[..., None]
 ) -> None:
     keys("radient", "openrouter")
-    cap(5.0)  # armed (5 s < 15 s deadline) but never reached
-    wire = _Wire(radient=None)
+    wire = _Wire()
     svc, rows = _service(tmp_path, wire)
     try:
-        call = asyncio.create_task(svc.decide_batch(REQUEST, timeout_s=15.0, lane="guardrail"))
-        await asyncio.wait_for(wire.started.wait(), timeout=5)
-        call.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await call
+        with _deadlines() as clock:
+            async with _in_flight(svc, wire.started, timeout_s=15.0) as call:
+                cap = clock.next_timer(8.0)
+                call.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await call
+                assert cap.cancelled() and wire.cancelled_at == [clock.now]
 
         assert wire.calls == [RADIENT_ENDPOINT], "a caller cancel is not a leg miss"
         (row,) = rows
@@ -248,7 +318,7 @@ async def test_a_caller_cancel_during_a_capped_leg_propagates_and_is_not_convert
         await svc.aclose()
 
 
-# -- real socket: prompt cutoff, and no stale connection left behind -----------
+# -- real socket: cancellation at the nominated timer, no stale connection ------
 
 
 class _LocalDecisionServer:
@@ -264,9 +334,10 @@ class _LocalDecisionServer:
         self.hang_after = hang_after
         self.connections = 0
         self.paths: list[str] = []
-        self.received_at: list[float] = []
+        self.request_connections: list[int] = []
+        self.blocked = asyncio.Event()
+        self.closed: asyncio.Queue[tuple[int, bytes]] = asyncio.Queue()
         self._server: asyncio.base_events.Server | None = None
-        self._release = asyncio.Event()
 
     async def __aenter__(self) -> str:
         self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
@@ -274,12 +345,13 @@ class _LocalDecisionServer:
         return f"http://127.0.0.1:{port}"
 
     async def __aexit__(self, *_: object) -> None:
-        self._release.set()
         assert self._server is not None
         self._server.close()
+        await self._server.wait_closed()
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self.connections += 1
+        connection = self.connections
         served = 0
         try:
             while True:
@@ -292,10 +364,13 @@ class _LocalDecisionServer:
                 )
                 body = json.loads(await reader.readexactly(length))
                 self.paths.append(path)
-                self.received_at.append(time.monotonic())
+                self.request_connections.append(connection)
                 served += 1
                 if path == "/radient" and served > self.hang_after:
-                    await self._release.wait()
+                    self.blocked.set()
+                    # EOF proves the client actually closed this connection;
+                    # another request on it would give us a byte instead.
+                    self.closed.put_nowait((connection, await reader.read(1)))
                     return
                 payload = json.dumps(_answer(body["model"])).encode()
                 writer.write(
@@ -316,22 +391,14 @@ def no_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
             monkeypatch.delenv(name, raising=False)
 
 
-async def test_a_real_socket_cap_returns_control_within_the_cap_plus_300ms(
+async def test_a_real_socket_cap_closes_the_hung_leg_and_typesafe_wins(
     tmp_path: Path,
     keys: Callable[..., None],
-    cap: Callable[[float], None],
     monkeypatch: pytest.MonkeyPatch,
     no_proxy: None,
 ) -> None:
-    """Every Radient POST hangs; TypeSafe (the next Jev leg) answers.
-
-    The first call is cold, so it also pays the later legs' first credential
-    lookups. The SECOND call is the measured one: with credentials memoized, what
-    remains between the hung POST and the answer is the cap, the cut and the next
-    leg's request, all of which must fit in cap + 300 ms.
-    """
+    """Cold and warm: fire only the leg timer, leaving the overall deadline untouched."""
     keys("radient", "typesafe")
-    cap(0.3)
     server = _LocalDecisionServer(hang_after=0)
     async with server as base:
         monkeypatch.setattr(RadientVendor, "endpoint", f"{base}/radient")
@@ -339,22 +406,24 @@ async def test_a_real_socket_cap_returns_control_within_the_cap_plus_300ms(
         # The service's own production client (no mock transport, real pool).
         svc = ClassificationService(config_dir=tmp_path, settings={})
         try:
-            cold = await svc.decide_batch(REQUEST, timeout_s=15.0, lane="guardrail")
-            assert cold is not None and cold.vendor == "typesafe"
-            response = await svc.decide_batch(REQUEST, timeout_s=15.0, lane="guardrail")
-            # Timed from the hung POST's arrival, so pre-POST setup is excluded.
-            elapsed = time.monotonic() - server.received_at[2]
+            with _deadlines() as clock:
+                for _ in range(2):
+                    async with _in_flight(svc, server.blocked, timeout_s=15.0) as call:
+                        abandoned = server.request_connections[-1]
+                        clock.now = clock.next_timer(8.0).when()
+                        response = await call
+                        assert response is not None and response.vendor == "typesafe"
+                        # Check before aclose(): teardown must not supply the EOF.
+                        assert await server.closed.get() == (abandoned, b"")
         finally:
             await svc.aclose()
 
-    assert response is not None and response.vendor == "typesafe"
     assert server.paths == ["/radient", "/typesafe"] * 2
-    # Each abandoned Radient POST was on its own connection (closed by the cut).
-    assert server.connections >= 3
-    assert elapsed < 0.3 + 0.3, f"control returned {elapsed:.3f}s after the hung POST"
+    first, fallback, warm, last = server.request_connections
+    assert first != fallback and warm != last and first != warm
 
 
-async def test_a_real_socket_overall_deadline_returns_promptly_and_leaves_no_stale_connection(
+async def test_a_real_socket_overall_deadline_closes_the_reused_connection(
     tmp_path: Path,
     keys: Callable[..., None],
     monkeypatch: pytest.MonkeyPatch,
@@ -364,32 +433,35 @@ async def test_a_real_socket_overall_deadline_returns_promptly_and_leaves_no_sta
 
     Call 1 answers and leaves its connection in the keep-alive pool; call 2 reuses
     that connection and the server never answers (a stale connection). Its deadline
-    must return control promptly, and call 3 must get a FRESH connection that
-    answers, not the hung one.
+    must close that socket, and call 3 must get a FRESH connection that answers.
     """
     keys("radient")
     server = _LocalDecisionServer(hang_after=1)
     async with server as base:
         monkeypatch.setattr(RadientVendor, "endpoint", f"{base}/radient")
         svc = ClassificationService(config_dir=tmp_path, settings={"vendor": "radient"})
+        rows: list[Any] = []
+        svc.bind_spend_sink(rows.append)
         try:
-            first = await svc.decide_batch(REQUEST, timeout_s=5.0, lane="guardrail")
-            assert first is not None
+            with _deadlines() as clock:
+                first = await svc.decide_batch(REQUEST, timeout_s=5.0, lane="guardrail")
+                assert first is not None and first.vendor == "radient"
 
-            started = time.monotonic()
-            hung = await svc.decide_batch(REQUEST, timeout_s=0.5, lane="guardrail")
-            elapsed = time.monotonic() - started
-            assert hung is None
-            # Warm call, so this is the deadline itself plus the unwind.
-            assert elapsed < 0.5 + 0.3, f"control returned {elapsed:.3f}s after start"
+                async with _in_flight(svc, server.blocked, timeout_s=0.5) as call:
+                    assert server.request_connections == [1, 1]
+                    clock.now = clock.next_timer(0.5).when()
+                    assert await call is None
+                    # httpx also has a read timeout: a transport error is not
+                    # proof the service's overall cancellation actually fired.
+                    assert rows[-1].status == STATUS_CANCELLED
+                    assert "interrupted-in-flight" in rows[-1].detail
+                    assert await server.closed.get() == (1, b"")
 
-            started = time.monotonic()
-            third = await svc.decide_batch(REQUEST, timeout_s=5.0, lane="guardrail")
-            assert third is not None and third.vendor == "radient"
-            assert time.monotonic() - started < 0.5
+                third = await svc.decide_batch(REQUEST, timeout_s=5.0, lane="guardrail")
+                assert third is not None and third.vendor == "radient"
         finally:
             await svc.aclose()
     # Call 2 really did reuse call 1's connection (else it would have answered),
     # and call 3 opened a second one: the abandoned connection was discarded.
-    assert server.connections == 2
+    assert server.request_connections == [1, 1, 2]
     assert server.paths == ["/radient"] * 3
