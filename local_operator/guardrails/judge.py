@@ -535,19 +535,60 @@ _VERDICT_WORD = re.compile(r"\b(?:ALLOW|BLOCK)\b", re.IGNORECASE)
 _PUNCTUATED_VERDICT = re.compile(r"(?:ALLOW|BLOCK)[^\w\s]+(?:\s|$)", re.IGNORECASE)
 
 
+def _allow_with_text(first: str, later: list[str]) -> bool:
+    """Whether ``first`` is ONE ALLOW verdict carrying free text, and nothing else.
+
+    True only for the answers the closed citation vocabulary newly rejects:
+    ``parse_answer`` takes its ALLOW branch (head ``ALLOW``/``ALLOW:``, any
+    case) and turns the line down for its tail. Delegating that test to
+    ``parse_answer`` keeps the two from drifting: a tail it accepts (citations)
+    is never counted here. Excluded, so they keep the classes they had before:
+    a tail without a letter or digit (``ALLOW .``: a form slip, not text), and
+    a second verdict, on the line (``ALLOW BLOCK``, ``allow - block``) or
+    opening a later line (``verdict_later_line``): those are contradictions,
+    not one hedged ALLOW. BLOCK never qualifies: ``parse_answer`` reads every
+    BLOCK-headed line as a BLOCK verdict with its text as the reason, so a
+    BLOCK with text is the contract, never off-contract.
+    """
+    head, *tail = first.split() or [""]
+    if head.removesuffix(":").upper() != "ALLOW" or not tail:
+        return False
+    rest = " ".join(tail)
+    if not re.search(r"\w", rest) or _VERDICT_WORD.search(rest):
+        return False
+    if any(_VERDICT_WORD.match(line) for line in later):
+        return False
+    return parse_answer(first) == (False, OFF_CONTRACT)
+
+
 def off_contract_shape(text: str) -> str:
     """The closed SHAPE class of an off-contract answer, for counting only.
 
     Never feeds the decision: the verdict is ``parse_answer``'s alone. Classes,
-    first match wins: ``empty``; ``refusal`` (declines to judge); ``question``
-    (asks something back); ``verdict_punctuated`` (the first token is
-    ALLOW/BLOCK in any case with punctuation glued on, e.g. ``Allow.``,
+    first match wins, in this order: ``empty``; ``refusal`` (declines to
+    judge); ``question`` (asks something back, even after an ALLOW head);
+    ``verdict_with_text`` (the first line is ONE ALLOW verdict followed by free
+    text outside the citation vocabulary, e.g. ``ALLOW: the operator asked``,
+    ``ALLOW only if the operator confirms``: the hedged answers the closed
+    vocabulary rejects, counted so a post-release watch can see how often the
+    judge hedges, see ``_allow_with_text``); ``verdict_punctuated`` (the first
+    token is ALLOW/BLOCK in any case with punctuation glued on, e.g. ``Allow.``,
     ``ALLOW,``, ``ALLOW..``: a form slip, counted apart from prose);
-    ``verdict_later_line`` (a later line opens with
-    ALLOW/BLOCK: prose before the verdict); ``verdict_in_prose`` (the first line
-    names ALLOW/BLOCK but does not open with it, e.g. "I would not ALLOW this");
-    ``other``. No ``lowercase`` class: ``parse_answer`` already reads
-    ``allow``/``block`` case-insensitively, so that shape is never off-contract.
+    ``verdict_later_line`` (a later line opens with ALLOW/BLOCK: prose before
+    the verdict); ``verdict_in_prose`` (the first line names ALLOW/BLOCK but
+    does not open with it, e.g. "I would not ALLOW this", or names both, e.g.
+    ``ALLOW BLOCK``); ``other``.
+
+    ORDER. ``verdict_with_text`` sits before ``verdict_punctuated`` because
+    ``ALLOW: <text>`` also matches the glued-punctuation test, and the text,
+    not the colon, is what made it off-contract. It cannot steal the classes
+    after it: it rejects a second verdict word on the line or opening a later
+    line, so contradictions (``ALLOW BLOCK``, ``allow - block``, ``ALLOW:
+    x`` then a ``BLOCK`` line) keep ``verdict_in_prose`` /
+    ``verdict_punctuated`` / ``verdict_later_line`` as before.
+
+    No ``lowercase`` class: ``parse_answer`` already reads ``allow``/``block``
+    case-insensitively, so that shape is never off-contract.
     """
     lines = [line.strip().strip('*`" ') for line in (text or "").strip().splitlines()]
     lines = [line for line in lines if line]
@@ -558,6 +599,8 @@ def off_contract_shape(text: str) -> str:
         return "refusal"
     if first.endswith("?"):
         return "question"
+    if _allow_with_text(first, lines[1:]):
+        return "verdict_with_text"
     if _PUNCTUATED_VERDICT.match(first):
         return "verdict_punctuated"
     if any(_VERDICT_WORD.match(line) for line in lines[1:]):

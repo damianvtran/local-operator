@@ -1301,12 +1301,17 @@ class DeleteCase:
     fast-allow (``evidence_basis``).
     """
 
-    #: Concrete on-disk paths an ALLOW must cover (globs expanded to matches).
+    #: Concrete on-disk paths of the flagged targets (globs expanded to
+    #: matches): the targets the fast-allow checks (``evidence_basis``) must
+    #: re-verify. Only ``verify()`` (a test-only helper, never a post-judge
+    #: veto) asks a judge answer's citations to cover them.
     paths: list[str]
     #: Paths only the operator's own words can cover (overridden CRITICAL).
     operator_only: frozenset[str]
-    #: Flagged targets no citation can cover (opaque, unresolved, a glob with
-    #: no match). Judged as before this change: context-free, plain ALLOW.
+    #: Flagged targets no deterministic check can cover (opaque, unresolved, a
+    #: glob with no match): they keep the call off the fast-allow paths, so the
+    #: judge decides it. That no citation covers them matters only inside
+    #: ``verify()`` (test-only helper, not a post-judge veto).
     unverifiable: list[str]
     operator: Any
     evidence: Any
@@ -1317,7 +1322,10 @@ class DeleteCase:
     stop: tuple[str, ...]
     home: str
     cwd: str | None
-    #: Whose creation ledger an ``ALLOW ledger`` citation is checked against.
+    #: The calling session: whose asks the deterministic approval checks read
+    #: (``_approving_ask``, ``evidence_basis``). Only ``verify()`` (test-only
+    #: helper, not a post-judge veto) checks an ``ALLOW ledger`` citation
+    #: against this session's creation ledger.
     session_id: str = ""
     #: Every protected state root (``ledger_record``'s refusal bar).
     state_roots: tuple[str, ...] = ()
