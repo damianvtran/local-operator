@@ -482,7 +482,14 @@ async def test_serving_dictation_without_title_model(
         assert not session.is_streaming and not session.frontend_state.streaming
         assert not handle.frontend_state_seed.streaming
         await handle.prompt("Hey, open up Numbers!", command_id="another", wait_complete=True)
-        assert len(session._context.messages) == 4
+        # The model switch can also journal a notice; only dialogue is a turn.
+        dialogue = [
+            m
+            for m in session._context.messages
+            if isinstance(m, Message) and m.role in {"user", "assistant"}
+        ]
+        assert [m.role for m in dialogue] == ["user", "assistant", "user", "assistant"]
+        assert [m.text for m in dialogue[::2]] == ["Can you open Numbers?", "Hey, open up Numbers!"]
         assert sum(p.get("operation") == "launch" for _, p, _ in host.calls) == 2
     finally:
         await handle.dispose()
@@ -537,6 +544,82 @@ async def test_serving_replacement_uses_one_durable_native_turn(
         assert effects == ["acquire", "release"] + (
             [] if stop else ["acquire", "launch", "release"]
         )
+    finally:
+        host.proceed.set()
+        await owner.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("before_stop", "after_stop"),
+    [(True, False), (False, True), (True, True)],
+)
+async def test_stop_fences_each_correction_at_its_own_admission(
+    native: tuple[ComputerSession, Host], tmp_path: Path, before_stop: bool, after_stop: bool
+) -> None:
+    from local_operator.session.runtime.serving import ServingSessionHandle
+
+    session, host = native
+    calculator = "com.example.Calculator"
+    install(tmp_path / "Applications", "Calculator", calculator)
+    host.returned_front = calculator
+    owner = ServingSessionHandle(
+        session,
+        asyncio.get_running_loop(),
+        cwd=str(tmp_path),
+        config_dir=tmp_path / "config",
+        auto_approve=True,
+    )
+    host.proceed.clear()
+    stale = "Open Calculator and show it to me"
+    fresh = "Open Calculator"
+
+    async def correct(text: str, command_id: str) -> str:
+        return await owner.steer(
+            text,
+            command_id=command_id,
+            input_surface="desktop",
+            input_mode="dictated",
+            input_path="radient_voice_lock_live",
+        )
+
+    try:
+        await owner.prompt("Hey, open up Numbers", command_id="original")
+        await host.acquiring.wait()
+        if before_stop:
+            assert await correct(stale, "stale") == "steering queued"
+        await owner.abort()
+        if after_stop:
+            assert await correct(fresh, "fresh") == "steering queued"
+        host.proceed.set()
+        assert owner._prompt_drain_task is not None
+        await owner._prompt_drain_task
+
+        # A stopped ordinary correction must settle here, not escape to a
+        # later provider wake. Retrying either producer must be a no-op.
+        assert not session.queued_steering() and not owner.frontend_state_seed.streaming
+        expected = [("original", "Hey, open up Numbers")]
+        if before_stop:
+            expected.append(("stale", stale))
+        if after_stop:
+            expected.append(("fresh", fresh))
+        rows = [m for m in session._context.messages if isinstance(m, Message)]
+        assert [m.role for m in rows] == ["user", "assistant"] * len(expected)
+        assert [(m.id, m.text) for m in rows[::2]] == expected
+        for command_id, text in expected[1:]:
+            assert session._transcript.has_entry(command_id)
+            assert await correct(text, command_id) == "already admitted"
+        if before_stop:
+            assert rows[3].text == rows[1].text
+        effects = [p["operation"] for _, p, _ in host.calls if "operation" in p]
+        assert effects == ["acquire", "release"] + (
+            ["acquire", "launch", "release"] if after_stop else []
+        )
+        if after_stop:
+            assert evidence_for(session)["outcome"] == "succeeded"
+            launch = next(p for _, p, _ in host.calls if p.get("operation") == "launch")
+            assert launch["target"]["app_id"] == calculator
+        assert host.lease is None
     finally:
         host.proceed.set()
         await owner.dispose()

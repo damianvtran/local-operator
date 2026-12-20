@@ -219,6 +219,7 @@ class ComputerSession(Session):
         self._computer_turn_generation: int = 0
         self._current_turn_id: str = ""
         self._active_ledger: TurnActionLedger | None = None
+        self._app_steer_epochs: dict[int, int] | None = None
         self._reflex_task: asyncio.Task[None] | asyncio.Task[str | None] | None = None
         self._reflex_abort: AbortSignal | None = None
         self._reflex_bench = ReflexRouteBench()
@@ -1533,7 +1534,42 @@ class ComputerSession(Session):
         finally:
             self.refresh_frontend_state()
 
-    async def _drain_app_replacements(self, epoch: int) -> None:
+    def _record_steer_delivery(self, message: AgentMessage, delivery: str | None) -> None:
+        super()._record_steer_delivery(message, delivery)
+        # Both steer doors run this synchronously at insertion. A single native
+        # lease cleanup can span Stop and a new command, even with identical text.
+        if (
+            self._app_steer_epochs is not None
+            and isinstance(message, Message)
+            and message.role == "user"
+            and message._guard_direct_input
+        ):
+            self._app_steer_epochs[id(message)] = self._abort_epoch
+
+    def _ensure_steering_wake(self) -> None:
+        epochs = self._app_steer_epochs
+        if epochs is None:
+            super()._ensure_steering_wake()
+            return
+        # The native turn owns the drain until it releases its lock, even when
+        # publishing a terminal event temporarily clears the streaming flag.
+        if self._turn_lock.locked() or self._leaving_deliveries or self._one_shot_exit:
+            return
+
+        async def still_pending() -> bool:
+            # Stop can win the gap between spawning the ordinary wake and the
+            # wake taking the lock. Check the original admissions under that lock.
+            if any(epoch != self._abort_epoch for epoch in epochs.values()):
+                await self._drain_app_replacements(epochs)
+            return not self._steering_queue.empty()
+
+        self._spawn_background(
+            self._prompt_messages(
+                [], guard=still_pending, drain_steering_on_open=True, opener="steering_wake"
+            )
+        )
+
+    async def _drain_app_replacements(self, epochs: dict[int, int]) -> None:
         """Finish direct app steers under the previous turn's lock, after release.
 
         Don't re-submit them as prompts: a steer already has an accepted producer
@@ -1543,31 +1579,57 @@ class ComputerSession(Session):
             queued = self.queued_steering()
             if not queued:
                 return
+            # An unrelated parked delivery must neither get cancelled nor carry
+            # stopped input into its wake. Move only stopped corrections ahead
+            # for settlement, preserving FIFO within both groups without yielding.
             head = queued[0]
+            queued.sort(key=lambda m: epochs.get(id(m), self._abort_epoch) == self._abort_epoch)
+            if queued[0] is not head:
+                for _ in queued:
+                    self._steering_queue.get_nowait()
+                for item in queued:
+                    self._steering_queue.put_nowait(item)
+                head = queued[0]
             if not isinstance(head, Message) or head.role != "user" or not head._guard_direct_input:
                 return
-            request = parse_app_request(head.text)
-            if request is None:
+            epoch = epochs.get(id(head))
+            if epoch is None:
                 return
+            request = parse_app_request(head.text)
             started = time.monotonic()
             # If several corrections are already queued, settle older ones as
             # superseded without ever giving them desktop authority.
             generation = self._computer_turn_generation if len(queued) == 1 else -1
-            try:
-                app_ids = await asyncio.to_thread(installed_app_ids, request.name)
-            except Exception:  # noqa: BLE001 — malformed matching bundle, as on prompt
-                app_ids = set()
-            else:
-                if not app_ids:
-                    return
-            # A recall or newer steer can arrive while resolving the bundle.
-            if not (current := self.queued_steering()) or current[0] is not head:
-                continue
+            app_ids: set[str] = set()
+            if request is not None and epoch == self._abort_epoch:
+                try:
+                    app_ids = await asyncio.to_thread(installed_app_ids, request.name)
+                except Exception:  # noqa: BLE001 — malformed matching bundle, as on prompt
+                    pass
+                else:
+                    if not app_ids:
+                        request = None
+                # A recall or newer steer can arrive while resolving the bundle.
+                if not (current := self.queued_steering()) or current[0] is not head:
+                    continue
+            # Only a still-live ordinary correction may open a provider turn.
+            # A wake samples the epoch too late to distinguish stopped input.
+            if request is None and epoch == self._abort_epoch:
+                return
             self._check_base_prompt_admission(owns_lock=True)
             self._is_streaming = True
             delivered = await self._drain_steering(single=True)
+            epochs.pop(id(head), None)
             if not delivered:
-                return
+                continue
+            if request is None:
+                self._active_ledger = None
+                await self._record_reflex_only_turn(
+                    user_text=head.text,
+                    delivered=head,
+                    assistant_text=render_resolved(_app_copy.interrupted()),
+                )
+                continue
             ledger = TurnActionLedger(
                 turn_id=f"ct-{uuid.uuid4().hex[:10]}", generation=generation, utterance=head.text
             )
@@ -1577,7 +1639,7 @@ class ComputerSession(Session):
                 await self._record_reflex_only_turn(
                     user_text=head.text,
                     delivered=head,
-                    resolve=lambda request=request: self._finish_app_request(
+                    resolve=lambda request=request, epoch=epoch: self._finish_app_request(
                         request, app_ids, ledger, started=started, epoch=epoch
                     ),
                 )
@@ -1727,9 +1789,11 @@ class ComputerSession(Session):
                         request = None
                 if request is not None:
                     self._check_base_prompt_admission()
-                    async with self._turn_lock:
-                        self._is_streaming = True
-                        try:
+                    epochs: dict[int, int] = {}
+                    try:
+                        async with self._turn_lock:
+                            self._is_streaming = True
+                            self._app_steer_epochs = epochs
                             await self._record_reflex_only_turn(
                                 user_text=text,
                                 message_id=message_id,
@@ -1741,12 +1805,13 @@ class ComputerSession(Session):
                                     request, app_ids, ledger, started=started, epoch=epoch
                                 ),
                             )
-                            await self._drain_app_replacements(epoch)
-                        finally:
-                            self._is_streaming = False
-                            self.refresh_frontend_state()
-                    if not self._steering_queue.empty():
-                        self._ensure_steering_wake()
+                            await self._drain_app_replacements(epochs)
+                        if not self._steering_queue.empty():
+                            self._ensure_steering_wake()
+                    finally:
+                        self._app_steer_epochs = None
+                        self._is_streaming = False
+                        self.refresh_frontend_state()
                     return
 
             # 3. Desktop snapshot for Lane 1 (joins an in-flight first-turn prewarm
