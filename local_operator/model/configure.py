@@ -44,7 +44,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional, cast
 
 from pydantic import BaseModel, SecretStr
 
@@ -6832,20 +6832,30 @@ class SessionStreamFn:
         *,
         code: str = "",
         params: dict[str, Any] | None = None,
+        headline: str = "",
     ) -> None:
         if self._notice_handler is None:
             return
-        if code:
+        if code or headline:
             try:
                 sig = inspect.signature(self._notice_handler)
-                accepts_code = any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD or p.name == "code"
-                    for p in sig.parameters.values()
+                param_names = set(sig.parameters)
+                has_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
                 )
+                accepts_code = has_var_kw or {"code", "params"}.issubset(param_names)
+                accepts_headline = has_var_kw or "headline" in param_names
             except (TypeError, ValueError):
                 accepts_code = False
-            if accepts_code:
-                result = self._notice_handler(text, kind, code=code, params=dict(params or {}))
+                accepts_headline = False
+            extra: dict[str, Any] = {}
+            if code and accepts_code:
+                extra["code"] = code
+                extra["params"] = dict(params or {})
+            if headline and accepts_headline:
+                extra["headline"] = headline
+            if extra:
+                result = cast(Any, self._notice_handler)(text, kind, **extra)
             else:
                 result = self._notice_handler(text, kind)
         else:
@@ -6862,6 +6872,7 @@ class SessionStreamFn:
         *,
         code: str = "",
         params: dict[str, Any] | None = None,
+        headline: str = "",
     ) -> None:
         """Emit a quota notice once per distinct CONDITION for ``selector``.
 
@@ -6889,7 +6900,7 @@ class SessionStreamFn:
             announced = set()
             self._last_quota_state[selector] = announced
         announced.add(token)
-        await self._notice(text, kind, code=code, params=params)
+        await self._notice(text, kind, code=code, params=params, headline=headline)
 
     async def _announce_pinned_strand(self, selector: str, lead: str, pin: str) -> None:
         """Announce that a STRICT pinned route has no same-family fallback to move to.
@@ -7038,7 +7049,10 @@ class SessionStreamFn:
             # while headless/CLI callers still receive ``text``.
             notice_code = ""
             notice_params: dict[str, Any] = {}
+            notice_headline = ""
             if cause == REAUTH_REASON_MFA_ENROLLMENT_REQUIRED:
+                from local_operator.providers.auth_cli import _sign_in_required_state
+
                 notice_code = (
                     "tui.provider_state.mfa_enrollment_required"
                     if org_name
@@ -7046,7 +7060,10 @@ class SessionStreamFn:
                 )
                 if org_name:
                     notice_params = {"org_name": org_name}
+                notice_headline = _sign_in_required_state(cause, locale=resolve_language())
             elif cause == REAUTH_REASON_MFA_REAUTH_REQUIRED:
+                from local_operator.providers.auth_cli import _sign_in_required_state
+
                 notice_code = (
                     "tui.provider_state.mfa_reauth_required"
                     if org_name
@@ -7054,12 +7071,14 @@ class SessionStreamFn:
                 )
                 if org_name:
                     notice_params = {"org_name": org_name}
+                notice_headline = _sign_in_required_state(cause, locale=resolve_language())
             await self._announce_quota_change(
                 primary,
                 SIGN_IN_REQUIRED_TOKEN,
                 text,
                 code=notice_code,
                 params=notice_params,
+                headline=notice_headline,
             )
         except Exception as exc:  # noqa: BLE001 - a notice must never fail the turn
             logger.debug("sign-in notice failed (%s)", type(exc).__name__)

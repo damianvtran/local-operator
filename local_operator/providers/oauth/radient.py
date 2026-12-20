@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import hashlib
 import logging
+import math
 import os
 import time
 import urllib.parse
@@ -556,8 +557,11 @@ async def refresh_radient_token(
     if isinstance(raw_expires, bool) or not isinstance(raw_expires, (int, float, str)):
         raw_expires = 3600
     try:
-        expires_in_ms = int(float(raw_expires) * 1000)
-    except (ValueError, TypeError):
+        expires_s = float(raw_expires)
+        if not math.isfinite(expires_s):
+            raise ValueError("non-finite expires_in")
+        expires_in_ms = int(expires_s * 1000)
+    except (ValueError, TypeError, OverflowError):
         expires_in_ms = 3600 * 1000
     if expires_in_ms <= 0:
         expires_in_ms = 3600 * 1000

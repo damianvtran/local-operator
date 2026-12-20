@@ -8365,31 +8365,34 @@ def org_mfa_guidance(
     )
     if surface == "desktop":
         if is_enrollment:
-            key = (
-                wire_providers_reauth.desktop_org_mfa_enrollment_required
-                if clean_org
-                else wire_providers_reauth.desktop_org_mfa_enrollment_required_generic
-            )
+            if clean_org:
+                fn = wire_providers_reauth.desktop_org_mfa_enrollment_required
+                message = fn(org_name=clean_org)
+            else:
+                fn_g = wire_providers_reauth.desktop_org_mfa_enrollment_required_generic
+                message = fn_g()
         else:
-            key = (
-                wire_providers_reauth.desktop_org_mfa_reauth_required
-                if clean_org
-                else wire_providers_reauth.desktop_org_mfa_reauth_required_generic
-            )
+            if clean_org:
+                fn = wire_providers_reauth.desktop_org_mfa_reauth_required
+                message = fn(org_name=clean_org)
+            else:
+                fn_g = wire_providers_reauth.desktop_org_mfa_reauth_required_generic
+                message = fn_g()
     else:
         if is_enrollment:
-            key = (
-                wire_providers_reauth.org_mfa_enrollment_required
-                if clean_org
-                else wire_providers_reauth.org_mfa_enrollment_required_generic
-            )
+            if clean_org:
+                fn = wire_providers_reauth.org_mfa_enrollment_required
+                message = fn(org_name=clean_org)
+            else:
+                fn_g = wire_providers_reauth.org_mfa_enrollment_required_generic
+                message = fn_g()
         else:
-            key = (
-                wire_providers_reauth.org_mfa_reauth_required
-                if clean_org
-                else wire_providers_reauth.org_mfa_reauth_required_generic
-            )
-    message = key(org_name=clean_org) if clean_org else key()
+            if clean_org:
+                fn = wire_providers_reauth.org_mfa_reauth_required
+                message = fn(org_name=clean_org)
+            else:
+                fn_g = wire_providers_reauth.org_mfa_reauth_required_generic
+                message = fn_g()
     if locale is not None:
         return render(message.code, dict(message.params), locale=locale)
     return render_resolved(message)

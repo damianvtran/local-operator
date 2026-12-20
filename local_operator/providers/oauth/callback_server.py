@@ -1337,9 +1337,13 @@ class OAuthCallbackFlow(ABC):
         if path == opts.callback_path and method == "GET":
             denial = opts.callback_denial_message
             denial_text = denial.text if isinstance(denial, RenderedMessage) else denial
-            fields = urllib.parse.parse_qsl(
-                urllib.parse.urlsplit(target).query, keep_blank_values=denial is not None
-            )
+            raw_query = urllib.parse.urlsplit(target).query
+            # Inspect raw query pairs with keep_blank_values=True so an empty
+            # `state=` parameter or duplicate `state` parameter is recognized as
+            # present and checked against `_sent_state`, rather than silently
+            # dropped by parse_qsl(keep_blank_values=False).
+            raw_fields = urllib.parse.parse_qsl(raw_query, keep_blank_values=True)
+            fields = raw_fields if denial is not None else urllib.parse.parse_qsl(raw_query)
             query = dict(fields)
             error = query.get("error")
             if denial is not None and (
@@ -1368,49 +1372,64 @@ class OAuthCallbackFlow(ABC):
                 )
             elif error:
                 desc = query.get("error_description", "")
-                state = query.get("state")
-                # If a callback explicitly carried a state that does not match
-                # this attempt, treat it as a forged/stale redirect rather than
-                # an intentional user cancellation (LoginDeniedError).
-                if (
-                    state is not None
+                state_values = [value for key, value in raw_fields if key == "state"]
+                state_present = bool(state_values)
+                # Compare UTF-8 bytes so non-ASCII query values (e.g. %C3%A9)
+                # never raise TypeError inside secrets.compare_digest.
+                state_matches = (
+                    len(state_values) == 1
                     and self._sent_state is not None
-                    and not secrets.compare_digest(state, self._sent_state)
-                ):
+                    and secrets.compare_digest(
+                        state_values[0].encode("utf-8"), self._sent_state.encode("utf-8")
+                    )
+                )
+                if state_present and not state_matches:
+                    # Reject any present-but-mismatched (including empty `state=`
+                    # or duplicate `state`) callback as a forged/stale redirect
+                    # without reflecting attacker-supplied `error_description`.
                     self._finish_error(
                         "Authorization callback state mismatch — stale tab or forged redirect. "
                         "Restart the login."
                     )
+                    body = self._page(
+                        "Sign-in failed",
+                        "Authorization callback state mismatch — stale tab or forged redirect. "
+                        "You can start the login again from Local Operator.",
+                        tone="danger",
+                    )
+                    await self._respond(writer, 200, body)
                 else:
                     # The raw error code is preserved verbatim (it is the string a
                     # user searches for), but a bare `access_denied` left the
                     # terminal with a verdict and no next step. Naming the remedy
-                    # matches the paste-fallback path's message above, and raising
-                    # typed LoginDeniedError lets Desktop/CLI distinguish an
-                    # intentional browser cancel from a provider failure (RFC §5.3).
+                    # matches the paste-fallback path's message above. Raise typed
+                    # LoginDeniedError ONLY when `state` is present AND matches
+                    # `_sent_state` so an unauthenticated local GET without state
+                    # cannot masquerade as a verified user denial (and legacy
+                    # stateless tests still receive plain LoginError).
                     error_message = (
                         f"Authorization failed: {error} {desc}".strip()
                         + ". Nothing was connected — run the login again to retry."
                     )
                     self._finish_error(
                         LoginDeniedError(error_message)
-                        if error == "access_denied"
+                        if error == "access_denied" and state_matches
                         else error_message
                     )
-                # The provider's words go in their own labelled trough rather
-                # than into our sentence — same voice boundary the MCP flow
-                # draws, and where a bare `access_denied` reads as data rather
-                # than as broken English. Stripped `desc` falls back to the
-                # error code so a `error_description=%20%20%20` redirect still
-                # names what went wrong.
-                body = self._page(
-                    "Sign-in failed",
-                    "The provider did not grant this sign-in, so nothing was "
-                    "connected. You can start the login again from Local Operator.",
-                    tone="danger",
-                    provider_message=desc.strip() or error,
-                )
-                await self._respond(writer, 200, body)
+                    # The provider's words go in their own labelled trough rather
+                    # than into our sentence — same voice boundary the MCP flow
+                    # draws, and where a bare `access_denied` reads as data rather
+                    # than as broken English. Stripped `desc` falls back to the
+                    # error code so a `error_description=%20%20%20` redirect still
+                    # names what went wrong.
+                    body = self._page(
+                        "Sign-in failed",
+                        "The provider did not grant this sign-in, so nothing was "
+                        "connected. You can start the login again from Local Operator.",
+                        tone="danger",
+                        provider_message=desc.strip() or error,
+                    )
+                    await self._respond(writer, 200, body)
             else:
                 code = query.get("code", "")
                 state = query.get("state", "")

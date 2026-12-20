@@ -28896,9 +28896,18 @@ class Session:
         *,
         code: str = "",
         params: dict[str, Any] | None = None,
+        headline: str = "",
     ) -> None:
         """Bridge provider-routing diagnostics onto the session event stream."""
-        await self._emit(NoticeEvent(text=text, kind=kind, code=code, params=dict(params or {})))
+        await self._emit(
+            NoticeEvent(
+                text=text,
+                kind=kind,
+                code=code,
+                params=dict(params or {}),
+                headline=headline,
+            )
+        )
 
     async def _on_fast_refused(self, selector: str, message: str) -> None:
         """A provider refused fast mode; take the session's own dial off.

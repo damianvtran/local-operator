@@ -1326,10 +1326,51 @@ def _status_rows(info: WelcomeInfo, width: int) -> list[tuple[int, Text]]:
         # print an instruction nobody can follow.
         glyph = NOTICE_GLYPHS.get(info.notice_kind, NOTICE_GLYPHS["info"])
         style = warn if info.notice_kind in ("warning", "error") else ok
-        body = info.notice
-        if not body.startswith(glyph):
-            body = f"{glyph} {body}"
-        rows.append((_PRIORITY_NOTICE, Text(body, style=style, no_wrap=True)))
+        from local_operator.i18n.text import active_locale
+        from local_operator.tui.i18n_status import strip_display_controls
+
+        raw_notice = strip_display_controls(info.notice)
+        has_glyph = raw_notice.startswith(glyph)
+        plain_body = raw_notice[len(glyph) :].lstrip() if has_glyph else raw_notice
+        login_cmd: str | None = None
+        if "/login " in plain_body:
+            _, _, after_login = plain_body.rpartition("/login ")
+            token_match = re.match(r"[A-Za-z0-9._-]+", after_login)
+            if token_match is not None:
+                login_cmd = f"/login {token_match.group(0)}"
+        has_urdu = any(
+            "\u0600" <= ch <= "\u06ff" or "\u0750" <= ch <= "\u077f" for ch in plain_body
+        )
+        if login_cmd is not None or (has_urdu and active_locale() == "ur"):
+            # Wrap actionable `/login <id>` and Urdu notices with `/login <id>`
+            # as an unbreakable atom and apply Urdu bidi isolation PER LINE
+            # after wrapping so narrow terminals neither clip the command nor
+            # split RLI/LRI/PDI pairs across rows (D-2).
+            from local_operator.i18n.display import isolated_status_text
+            from local_operator.i18n.messages import RenderedMessage
+            from local_operator.tui.provider_state import trailing_command_spans
+            from local_operator.tui.widgets.transcript import _wrap_notice_atoms
+
+            prefix_cells = cell_len(f"{glyph} ")
+            wrap_budget = max(1, width - prefix_cells)
+            atoms = (login_cmd,) if login_cmd else ()
+            wrapped_notice = _wrap_notice_atoms(plain_body, wrap_budget, atoms) or [plain_body]
+            for index, line in enumerate(wrapped_notice):
+                painted = line
+                if has_urdu and active_locale() == "ur" and cell_len(line) <= wrap_budget:
+                    if any("\u0600" <= ch <= "\u06ff" or "\u0750" <= ch <= "\u077f" for ch in line):
+                        spans = trailing_command_spans(line, login_cmd) if login_cmd else ()
+                        rec = RenderedMessage(text=line, source_locale="ur")
+                        try:
+                            painted = isolated_status_text(rec, spans)
+                        except ValueError:
+                            painted = f"\u2067{line}\u2069"
+                if index == 0:
+                    painted = f"{glyph} {painted}"
+                rows.append((_PRIORITY_NOTICE, Text(painted, style=style, no_wrap=True)))
+        else:
+            body = raw_notice if has_glyph else f"{glyph} {raw_notice}"
+            rows.append((_PRIORITY_NOTICE, Text(body, style=style, no_wrap=True)))
     if info.quota_notice is not None:
         # The pre-emptive no-quota advisory, in the same amber family as the
         # login warning below it. The sentence is the verdict's own (never
@@ -1670,12 +1711,11 @@ def build_welcome_lines(
     # "refund" special case whose truth changes when the mark crosses its tier.
     while status and total() > height:
         victim = min(range(len(status)), key=lambda index: status[index][0])
-        if status[victim][0] == _PRIORITY_UPDATE:
-            # The update sentence can WRAP into several rows. They are one fact,
-            # and shedding one line left a contextless tail ("/update" without
-            # the sentence) at tiny heights — the half-drawn defect this ladder
-            # exists to prevent. The group is kept whole or dropped whole.
-            remaining = [row for row in status if row[0] != _PRIORITY_UPDATE]
+        if status[victim][0] in (_PRIORITY_UPDATE, _PRIORITY_NOTICE):
+            # Wrapped update or notice sentences are one fact; shed the whole
+            # group atomically rather than leaving a contextless wrapped tail.
+            target_priority = status[victim][0]
+            remaining = [row for row in status if row[0] != target_priority]
             if len(remaining) == len(status):
                 break
             status = remaining
@@ -1729,16 +1769,33 @@ def build_welcome_lines(
     # whole stack left by half the row (design round 1, D1: measured as a
     # 280 px jump at 96 cells, on the cold-boot path this feature exists for).
     status_texts = [line for _, line in status]
-    quota_index = next(
-        (index for index, (priority, _) in enumerate(status) if priority == _PRIORITY_QUOTA),
-        None,
+    base_max = max(
+        (
+            cell_len(line.plain)
+            for priority, line in status
+            if priority not in (_PRIORITY_QUOTA, _PRIORITY_NOTICE)
+        ),
+        default=0,
     )
-    if quota_index is None:
+    hints_max = max((cell_len(line.plain) for line in hints), default=0)
+    hosted_cap = max(base_max, hints_max)
+    # Center _PRIORITY_QUOTA and any wide _PRIORITY_NOTICE rows independently
+    # on `width` (just like `tip`) so a long notice sentence never slams the
+    # status+hints stack flush-left (D-2).
+    independent_indices = [
+        index
+        for index, (priority, line) in enumerate(status)
+        if priority == _PRIORITY_QUOTA
+        or (priority == _PRIORITY_NOTICE and cell_len(line.plain) > hosted_cap)
+    ]
+    if not independent_indices:
         status_lines, hints = _center_blocks([status_texts, hints], width)
     else:
-        hosted = [line for index, line in enumerate(status_texts) if index != quota_index]
+        indep_set = set(independent_indices)
+        hosted = [line for index, line in enumerate(status_texts) if index not in indep_set]
         status_lines, hints = _center_blocks([hosted, hints], width)
-        status_lines.insert(quota_index, _center(status_texts[quota_index], width))
+        for index in independent_indices:
+            status_lines.insert(index, _center(status_texts[index], width))
     lines: list[Text] = []
     if show_mark:
         lines.extend(mark)
