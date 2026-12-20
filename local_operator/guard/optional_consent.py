@@ -701,12 +701,22 @@ class OptionalConsent:
             return result
         finally:
             skip = shown.item if result.status in ("skipped", "revoked") else ""
+            # Retire the claimed row only for an answer the server confirmed
+            # (or a skip, which needs no server). Anything else -- offline, a
+            # failed or unreadable reply, a changed card -- restores the
+            # unchanged snapshot as pending under the claim stamp: the member
+            # still sees what the server last confirmed (e.g. safety active,
+            # with its Stop), never a local "off" that the next checkpoint
+            # silently undoes. A grant applied but whose reply was lost is
+            # narrowed by the next status read, as for any stale snapshot.
+            if result.status == "granted":
+                settled = c.PROMPT_ACCEPTED
+            elif result.status in ("skipped", "revoked"):
+                settled = c.PROMPT_SUPERSEDED
+            else:
+                settled = c.PROMPT_PENDING
             self.host._exec(
                 "UPDATE guard_optional SET state=? WHERE tenant=? AND stamp=?",
-                (
-                    c.PROMPT_ACCEPTED if result.status == "granted" else c.PROMPT_SUPERSEDED,
-                    tenant,
-                    stamp,
-                ),
+                (settled, tenant, stamp),
             )
             self.refresh(tenant, shown.org_display_name, skipped=skip, stamp=stamp)

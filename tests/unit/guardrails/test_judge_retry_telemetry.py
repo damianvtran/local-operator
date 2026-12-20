@@ -385,6 +385,29 @@ async def test_error_converted_by_private_wrapper_is_counted_as_error(
 
 
 @pytest.mark.asyncio
+async def test_failed_review_is_asked_once_and_marked_unavailable(
+    records: list[_Record],
+) -> None:
+    # #5306 on #5077: the wrapper's fail-closed BLOCK is never re-asked (one
+    # provider call during an outage) and keeps ``no_verdict`` False, but it is
+    # marked ``unavailable`` after the retry decision so Guard never counts an
+    # outage as a discretionary denial. A real BLOCK is not marked.
+    from local_operator.guardrails import check
+
+    calls: list[str] = []
+
+    async def broken(system: str, prompt: str) -> str:
+        calls.append(prompt)
+        raise ConnectionError("provider down")
+
+    result = await run_judge(BRIEF, check._private_judge(broken), timeout=30)
+    assert (result.allowed, result.no_verdict, result.unavailable) == (False, False, True)
+    assert len(calls) == 1 and [a.outcome for a in records[-1]] == ["error"]
+    real = await run_judge(BRIEF, check._private_judge(_Script("BLOCK: user data")), timeout=30)
+    assert (real.allowed, real.no_verdict, real.unavailable) == (False, False, False)
+
+
+@pytest.mark.asyncio
 async def test_default_sink_writes_a_bounded_local_store(tmp_path, monkeypatch) -> None:
     from local_operator.guardrails import judge_outcomes
 

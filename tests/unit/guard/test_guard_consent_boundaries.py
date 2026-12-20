@@ -90,7 +90,10 @@ async def test_review_outage_is_not_friction(selected, monkeypatch, outage):
     signed._grant(optin)
     signed._grant(optin)
 
+    calls = []
+
     async def judge(*_):
+        calls.append(1)
         if outage:
             raise ConnectionError("private fixture error")
         return "BLOCK"
@@ -101,6 +104,8 @@ async def test_review_outage_is_not_friction(selected, monkeypatch, outage):
         for _ in range(4):
             result, ran = await runner._run(cwd, "echo review-sample", judge=judge, session_id=SID)
             assert not ran and "private fixture error" not in str(result)
+    # #5077: a failed review call is asked exactly once (never re-asked).
+    assert len(calls) == 4
     assert rt.settle_auto_work_turn(
         optin.root,
         SID,
@@ -452,8 +457,10 @@ async def test_desktop_stops_only_the_typed_safety_choice(selected, monkeypatch,
         def unavailable(*args, **kwargs):
             raise ConnectionError("private fixture details")
 
+        grants = len(server.grants)
         if mode in ("failed", "offline"):
             method = "guard_grant" if mode == "failed" else "guard_status"
+            original = getattr(server, method)
             monkeypatch.setattr(server, method, unavailable)
         response = await client.post(path)
         assert org["work_safety_active"] and org["can_withdraw_work_safety"], (
@@ -467,8 +474,15 @@ async def test_desktop_stops_only_the_typed_safety_choice(selected, monkeypatch,
             assert response.status_code == 409 and routes._code(response) == "guard_withdraw_failed"
             assert "withdraw_pending" not in response.text
             assert "private fixture details" not in response.text and server.held == before
-            if mode == "failed":
-                assert after["work_safety_active"] and after["can_withdraw_work_safety"]
+            # R6/M1: an unconfirmed stop, even offline, still reads as active
+            # with its Stop offered; nothing resumes behind a false "off".
+            assert after["work_safety_active"] and after["can_withdraw_work_safety"]
+            monkeypatch.setattr(server, method, original)  # back online: one retry
+            retry = await client.post(path)
+            assert retry.status_code == 200 and routes._body(retry)["status"] == "revoked"
+            assert opt.SAFETY not in server.held and len(server.grants) == grants + 1
+            (done,) = routes._body(await client.get(routes.BASE))["orgs"]
+            assert not done["work_safety_active"] and not done["can_withdraw_work_safety"]
             return
         assert response.status_code == 200 and routes._body(response)["status"] == "revoked"
         assert routes._body(response)["org"] == after
@@ -478,6 +492,23 @@ async def test_desktop_stops_only_the_typed_safety_choice(selected, monkeypatch,
         assert {x.item for x in optin.settings(TENANT).stops} == set(before)
         assert (await client.post(path)).status_code == 409
     _next_turn(optin, server, None)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_desktop_safety_stops_report_one_revoke(selected, monkeypatch):
+    """m1: a double click stops once; the twin says "not active", not a failure."""
+    optin, server, _, _ = selected
+    signed._grant(optin)
+    path = f"{routes.BASE}/orgs/{TENANT}/withdraw-safety"
+    grants = len(server.grants)
+    async with routes._http(optin.root, monkeypatch, can_answer=True) as client:
+        first, second = await asyncio.gather(client.post(path), client.post(path))
+    codes = sorted(
+        (r.status_code, routes._body(r)["status"] if r.status_code == 200 else routes._code(r))
+        for r in (first, second)
+    )
+    assert codes == [(200, "revoked"), (409, "guard_work_safety_not_active")]
+    assert opt.SAFETY not in server.held and len(server.grants) == grants + 1
 
 
 def test_old_status_cannot_overwrite_reopt_or_add_authority(selected):

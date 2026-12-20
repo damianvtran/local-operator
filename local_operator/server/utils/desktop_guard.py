@@ -38,6 +38,7 @@ read for ``share_again`` and ``revoke``); the routes run it with
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -57,6 +58,12 @@ SURFACE = "desktop"
 #: is already said on the screen that made it) -- the same filter ``guard_view.receipt_text``
 #: applies.
 RECEIPT_KINDS = frozenset({"grant", "widen"})
+
+#: One standalone safety stop at a time in this server (routes run on worker
+#: threads). Unserialized, a double click loses the claim race to its twin and
+#: reports a failure for a stop that succeeded; serialized, the second request
+#: reads the first one's settled state and is refused as "not active".
+_SAFETY_STOP = threading.Lock()
 
 
 class GuardRefusal(Exception):
@@ -306,6 +313,11 @@ def revoke(root: Path, tenant: str, *, can_answer: bool) -> dict[str, Any]:
 
 def withdraw_work_safety(root: Path, tenant: str, *, can_answer: bool) -> dict[str, Any]:
     """``POST .../orgs/{tenant}/withdraw-safety``: standalone remove-only safety withdrawal."""
+    with _SAFETY_STOP:
+        return _withdraw_work_safety(root, tenant, can_answer=can_answer)
+
+
+def _withdraw_work_safety(root: Path, tenant: str, *, can_answer: bool) -> dict[str, Any]:
 
     from local_operator.guard.consent import (
         SCOPE_WORK_SAFETY,
