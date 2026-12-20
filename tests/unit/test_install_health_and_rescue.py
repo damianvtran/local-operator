@@ -13,9 +13,11 @@ import asyncio
 import gc
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
+import time
 import venv
 import warnings
 from contextlib import contextmanager
@@ -34,6 +36,15 @@ from local_operator.install_health import (
 )
 from local_operator.server import app as server_app_mod
 from local_operator.update import InstallKind, UpdateError
+
+
+def _write_stub_interpreter(root: Path, script: str) -> Path:
+    """Create a POSIX shell stub as the venv's ``bin/python3`` interpreter."""
+    py = root / "bin" / "python3"
+    py.parent.mkdir(parents=True)
+    py.write_text(script, encoding="utf-8")
+    py.chmod(0o755)
+    return root
 
 
 def _write_dist_info(
@@ -437,6 +448,98 @@ class TestVerifyInstallRootSubprocess:
         assert "timed out" in report.runtime_error
         resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
         assert resource_warnings == [], [str(w.message) for w in resource_warnings]
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX shell stub interpreter")
+    def test_progress_lines_keep_verification_alive_past_stall_window(
+        self, tmp_path: Path
+    ) -> None:
+        # Regression: under host load a healthy probe runs longer than the old
+        # fixed wall-clock deadline; progress lines must keep it alive until it
+        # prints its result. The body is ONE Python process ticking every 50 ms
+        # (forking a `sleep` per tick is far too noisy on a heavily loaded host,
+        # where a single fork can take hundreds of ms).
+        root = tmp_path / "chatty-venv"
+        body = root / "probe_body.py"
+        body.parent.mkdir(parents=True)
+        payload = json.dumps(
+            {
+                "ok": True,
+                "version": "9.9.9",
+                "dependency_issues": [],
+                "runtime_error": "",
+                "checks": ["server /health: ok (HTTP 200)"],
+            }
+        )
+        body.write_text(
+            "import sys\n"
+            "import time\n"
+            "for i in range(50):\n"
+            "    sys.stdout.write('\\n__LOP_INSTALL_HEALTH_PROGRESS__:tick-%d\\n' % i)\n"
+            "    sys.stdout.flush()\n"
+            "    time.sleep(0.05)\n"
+            f"sys.stdout.write('\\n__LOP_INSTALL_HEALTH_JSON__:' + {payload!r} + '\\n')\n"
+            "sys.stdout.flush()\n",
+            encoding="utf-8",
+        )
+        stub = root / "bin" / "python3"
+        stub.parent.mkdir(parents=True)
+        stub.write_text(
+            "#!/bin/sh\n"
+            "printf '__LOP_INSTALL_HEALTH_PROGRESS__:probe started\\n'\n"
+            f"exec {shlex.quote(sys.executable)} -S {shlex.quote(str(body))}\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        started = time.monotonic()
+        report = verify_install_root(root, timeout_s=2.0)
+        elapsed = time.monotonic() - started
+        # The probe ran past the 2.0 s stall window; a fixed wall bound would
+        # have killed it and rolled back a healthy build.
+        assert elapsed > 2.0, elapsed
+        assert report.ok, report.detail_lines()
+        assert report.version == "9.9.9"
+        assert report.runtime_error == ""
+        assert report.checks == ("server /health: ok (HTTP 200)",)
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX shell stub interpreter")
+    def test_probe_that_stalls_after_progress_times_out_by_stall_window(
+        self, tmp_path: Path
+    ) -> None:
+        root = _write_stub_interpreter(
+            tmp_path / "stall-venv",
+            "#!/bin/sh\n"
+            "printf '__LOP_INSTALL_HEALTH_PROGRESS__:probe started\\n'\n"
+            "sleep 30\n",
+        )
+        started = time.monotonic()
+        report = verify_install_root(root, timeout_s=0.4)
+        elapsed = time.monotonic() - started
+        assert not report.ok
+        assert "timed out" in report.runtime_error
+        assert "without progress" in report.runtime_error
+        assert report.checks == ("probe: timed out (0.4s without progress)",)
+        assert elapsed < 10.0, elapsed
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX shell stub interpreter")
+    def test_probe_reporting_progress_forever_times_out_at_ceiling(
+        self, tmp_path: Path
+    ) -> None:
+        root = _write_stub_interpreter(
+            tmp_path / "forever-venv",
+            "#!/bin/sh\n"
+            "while true; do\n"
+            "  printf '__LOP_INSTALL_HEALTH_PROGRESS__:heartbeat\\n'\n"
+            "  sleep 0.05\n"
+            "done\n",
+        )
+        started = time.monotonic()
+        report = verify_install_root(root, timeout_s=1.0, ceiling_s=0.6)
+        elapsed = time.monotonic() - started
+        assert not report.ok
+        assert "timed out" in report.runtime_error
+        assert "kept reporting progress but never finished" in report.runtime_error
+        assert report.checks == ("probe: timed out (0.6s ceiling)",)
+        assert elapsed < 10.0, elapsed
 
 
 class TestGenerationPrePromotionAndRescueRetry:
