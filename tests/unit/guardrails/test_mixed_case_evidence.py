@@ -155,13 +155,15 @@ def _case(home: Path, command: str, sid: str) -> DeleteCase:
     return build_delete_case(verdict, ctx)
 
 
-async def _check(home: Path, command: str, sid: str, judge: _Judge | None) -> Any:
+async def _check(
+    home: Path, command: str, sid: str, judge: _Judge | None, *, timeout_s: float = 5.0
+) -> Any:
     return await check_tool_call(
         "bash",
         {"command": command},
         _ctx(home, command, sid),
         judge=judge,
-        settings=GuardSettings(judge_timeout_s=5.0),
+        settings=GuardSettings(judge_timeout_s=timeout_s),
     )
 
 
@@ -228,6 +230,51 @@ async def test_b2_only_evidence_still_needs_the_citation(home: Path) -> None:
     assert outcome is not None
     assert f"e1: subagent {CHILD} call call-mk" in judge.prompts[0]
     assert not outcome.blocked, outcome.text
+
+
+class _Scripted(_Judge):
+    """A stub judge answering a script in order (the first answer, then the retry)."""
+
+    def __init__(self, *answers: str) -> None:
+        super().__init__(answers[0])
+        self.answers = list(answers)
+
+    async def __call__(self, system: str, prompt: str) -> str:
+        self.prompts.append(prompt)
+        return self.answers.pop(0)
+
+
+@pytest.mark.asyncio
+async def test_retry_rescues_a_citation_form_allow(home: Path) -> None:
+    """(3b) PR #5077: the ONE retry recovers a cited ALLOW.
+
+    The first answer is off-contract; the host reminder defers to the prompt's
+    own answer form, the retry answers ``ALLOW evidence=e1`` and the call runs.
+    A reminder that said "exactly ALLOW or BLOCK" invited a bare ``ALLOW``,
+    which ``DeleteCase.verify`` refuses for this target. Since #5464 the check
+    path no longer re-verifies a reviewer ALLOW, so (as in (3)/(4) above) the
+    citation contract is asserted on ``DeleteCase.verify`` directly.
+    """
+    from local_operator.guardrails.judge import RETRY_REMINDER
+
+    _child_of(home, CHILD, PARENT)
+    packet = _packet(home, CHILD, "node gen.mjs logs")  # B2: needs the citation
+    judge = _Scripted("These look like the subagent's logs.", "ALLOW evidence=e1")
+    # 30 s (the default): the retry needs RETRY_MIN_REMAINING_S (5 s) left.
+    outcome = await _check(home, _incident(packet), PARENT, judge, timeout_s=30.0)
+    assert outcome is not None
+    assert len(judge.prompts) == 2
+    assert judge.prompts[1] == judge.prompts[0] + "\n\n" + RETRY_REMINDER
+    assert not outcome.blocked, outcome.text
+
+    # Control: the retry's cited form verifies on this B2 target; a bare ALLOW
+    # (what a form-restating reminder invited) does not.
+    ev_mod._TREE_CACHE.clear()
+    case = _case(home, _incident(packet), PARENT)
+    cited_basis, cited_missing = case.verify("ALLOW evidence=e1")
+    assert cited_basis and not cited_missing
+    basis, missing = case.verify("ALLOW")
+    assert not basis and missing
 
 
 @pytest.mark.asyncio

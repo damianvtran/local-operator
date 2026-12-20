@@ -308,3 +308,267 @@ def test_empty_expansion_is_unchanged(home: Path) -> None:
     assert _verdict(home, 'rm -rf "$UNSET_VAR_X"/q1029').risk is Risk.HIGH
     assert _verdict(home, "rm -rf $HOME/q1029$UNSET_VAR_X").risk is Risk.HIGH
     assert _verdict(home, "rm -rf $HOME/q1029").risk is Risk.LOW  # the control
+
+
+# -- symlink pointing to a git repository / worktree / .git directory -----------------
+
+
+def _git_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        GIT_CONFIG_SYSTEM="/dev/null",
+        GIT_CONFIG_GLOBAL="/dev/null",
+        GIT_TERMINAL_PROMPT="0",
+    )
+    return env
+
+
+def _init_git_repo(repo: Path) -> Path:
+    repo.mkdir(parents=True, exist_ok=True)
+    git = ["git", "-c", "user.name=test", "-c", "user.email=test@example.com"]
+    env = _git_env()
+    subprocess.run([*git, "init", "-q", "-b", "main"], cwd=repo, check=True, env=env)
+    (repo / "README.md").write_text("repo\n")
+    subprocess.run([*git, "add", "README.md"], cwd=repo, check=True, env=env)
+    subprocess.run([*git, "commit", "-q", "-m", "init"], cwd=repo, check=True, env=env)
+    return repo
+
+
+def _add_linked_worktree(repo: Path, wt: Path, branch: str = "feat/wt") -> Path:
+    wt.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["git", "worktree", "add", "-q", "-b", branch, str(wt), "main"],
+        cwd=repo,
+        check=True,
+        env=_git_env(),
+    )
+    return wt
+
+
+def _is_case_insensitive_fs(path: Path) -> bool:
+    probe = path / "CaseProbe"
+    probe.mkdir()
+    try:
+        return (path / "caseprobe").exists()
+    finally:
+        probe.rmdir()
+
+
+@pytest.mark.asyncio
+async def test_unlink_and_rm_of_symlink_to_primary_git_repo_are_low(home: Path) -> None:
+    """Field case (session a652c7346bc5, guard 0.129.4): bare unlink/rm of a
+    symlink pointing to a primary git repo removes only the symlink entry."""
+    primary_repo = _init_git_repo(home / "hyperplane-cpp" / "vcpkg")
+    wt = home / "projects" / "wt"
+    wt.mkdir(parents=True)
+    link = wt / "vcpkg"
+    os.symlink(primary_repo, link)
+
+    for cmd in (
+        f'unlink "{link}"',
+        f'rm "{link}"',
+        f'rm -f "{link}"',
+        f'rm -rf "{link}"',
+        f'WT="{wt}"; test -L "$WT/vcpkg"; unlink "$WT/vcpkg"',
+    ):
+        verdict = _verdict(home, cmd)
+        assert verdict.risk is Risk.LOW, (cmd, verdict.targets)
+        assert all("a git repository root" not in t.reason for t in verdict.targets), cmd
+
+    # Real-path check_tool_call allows the compound command without invoking the judge.
+    compound = f'WT="{wt}"; test -L "$WT/vcpkg"; unlink "$WT/vcpkg"'
+    judge = _Judge("BLOCK: should not be called")
+    outcome = await _check(home, compound, judge)
+    assert outcome is None or not outcome.blocked
+    assert judge.prompts == []
+
+
+def test_unlink_and_rm_of_symlink_to_linked_worktree_and_git_dir(home: Path) -> None:
+    """Bare unlink/rm of symlinks to a linked worktree (.git pointer file) or
+    a .git directory rank LOW; trailing-slash deletes stay HIGH."""
+    repo = _init_git_repo(home / "repos" / "app")
+    linked_wt = _add_linked_worktree(repo, home / "repos" / "app-wt")
+    holder = home / "projects" / "holder"
+    holder.mkdir(parents=True)
+
+    wt_link = holder / "wt-link"
+    os.symlink(linked_wt, wt_link)
+    dotgit_link = holder / "dotgit-link"
+    os.symlink(repo / ".git", dotgit_link)
+    named_dotgit_dir = holder / "named"
+    named_dotgit_dir.mkdir()
+    named_dotgit_link = named_dotgit_dir / ".git"
+    os.symlink(repo / ".git", named_dotgit_link)
+
+    for target_link in (wt_link, dotgit_link, named_dotgit_link):
+        for cmd in (
+            f'unlink "{target_link}"',
+            f'rm "{target_link}"',
+            f'rm -f "{target_link}"',
+            f'rm -rf "{target_link}"',
+        ):
+            verdict = _verdict(home, cmd)
+            assert verdict.risk is Risk.LOW, (cmd, verdict.targets)
+        trailing = _verdict(home, f'rm -rf "{target_link}/"')
+        assert trailing.risk is Risk.HIGH, (target_link, trailing.targets)
+
+
+def test_symlink_to_git_repo_fail_closed_forms_stay_high(home: Path) -> None:
+    """Trailing slash, glob, dot component, real repo, mv, shred, find, and
+    top-level $HOME symlinks all keep fail-closed HIGH protection."""
+    primary_repo = _init_git_repo(home / "hyperplane-cpp" / "vcpkg")
+    wt = home / "projects" / "wt"
+    wt.mkdir(parents=True)
+    link = wt / "vcpkg"
+    os.symlink(primary_repo, link)
+    home_link = home / "repo-link"
+    os.symlink(primary_repo, home_link)
+
+    for cmd in (
+        f'rm -rf "{link}/"',
+        f'rm -rf "{link}/"*',
+        f'rm -rf "{link}/."',
+        f'rm -rf "{primary_repo}"',
+        f'mv "{link}" "{wt / "vcpkg2"}"',
+        f'shred "{link}"',
+        f'find "{link}" -delete',
+    ):
+        verdict = _verdict(home, cmd)
+        assert verdict.risk is Risk.HIGH, (cmd, verdict.targets)
+        assert any("a git repository root" in t.reason for t in verdict.targets), (
+            cmd,
+            verdict.targets,
+        )
+
+    for cmd in (f'rm "{home_link}"', f'unlink "{home_link}"'):
+        verdict = _verdict(home, cmd)
+        assert verdict.risk is Risk.HIGH, (cmd, verdict.targets)
+        assert (
+            verdict.targets[0].reason
+            == "a symlink at the top level of the home directory; only the link is removed"
+        )
+
+
+def test_symlink_to_git_repo_ancestor_link_case_fold_and_own_worktree(
+    home: Path, tmp_path: Path
+) -> None:
+    """Symlinked ancestor (e.g. /var -> /private/var), APFS case-folded spelling,
+    and a symlink sitting inside a real linked worktree all stay LOW on bare unlink/rm."""
+    primary_repo = _init_git_repo(home / "hyperplane-cpp" / "vcpkg")
+    host_repo = _init_git_repo(home / "repos" / "host")
+    own_wt = _add_linked_worktree(host_repo, home / "repos" / "host" / ".worktrees" / "own")
+    os.symlink(primary_repo, own_wt / "vcpkg")
+    prov.write_records(
+        [(os.path.realpath(own_wt), "worktree")],
+        owners=[SID],
+        creator=SID,
+        command="git worktree add",
+        state_root=home / ".local-operator",
+    )
+
+    # Inside a real own linked worktree: _reached_worktrees skips symlinks and
+    # _high_reason skips git-repo check for link=True.
+    assert _verdict(home, f'unlink "{own_wt / "vcpkg"}"').risk is Risk.LOW
+    assert _verdict(home, f'rm -rf "{own_wt / "vcpkg"}"').risk is Risk.LOW
+
+    # Reached through a symlinked ancestor directory (models /var -> /private/var).
+    alias_parent = tmp_path / "var-alias"
+    os.symlink(home / "repos", alias_parent)
+    aliased_link = alias_parent / "host" / ".worktrees" / "own" / "vcpkg"
+    assert _verdict(home, f'unlink "{aliased_link}"').risk is Risk.LOW
+    assert _verdict(home, f'rm -f "{aliased_link}"').risk is Risk.LOW
+
+    # Case-folded spelling on case-insensitive filesystems (APFS).
+    if _is_case_insensitive_fs(home):
+        folded = home / "REPOS" / "HOST" / ".worktrees" / "OWN" / "VCPKG"
+        assert _verdict(home, f'unlink "{folded}"').risk is Risk.LOW
+        assert _verdict(home, f'rm -f "{folded}"').risk is Risk.LOW
+
+
+def test_symlink_to_git_repo_inside_foreign_dir_stays_high(home: Path) -> None:
+    """A symlink inside another session's created directory stays HIGH naming the
+    foreign creator; a symlink outside pointing into a foreign dir stays LOW on
+    bare unlink/rm and HIGH with a trailing slash."""
+    primary_repo = _init_git_repo(home / "hyperplane-cpp" / "vcpkg")
+    foreign_dir = home / "projects" / "other-dir"
+    foreign_dir.mkdir(parents=True)
+    foreign_link = foreign_dir / "vcpkg"
+    os.symlink(primary_repo, foreign_link)
+    # Record after populating foreign_dir so Linux st_ctime_ns matches.
+    prov.write_records(
+        [(os.path.realpath(foreign_dir), "mkdir")],
+        owners=[OTHER],
+        creator=OTHER,
+        command="mkdir ~/projects/other-dir",
+        state_root=home / ".local-operator",
+    )
+
+    for cmd in (f'unlink "{foreign_link}"', f'rm "{foreign_link}"', f'rm -rf "{foreign_link}"'):
+        verdict = _verdict(home, cmd)
+        assert verdict.risk is Risk.HIGH, (cmd, verdict.targets)
+        assert f"created by another session ({OTHER}" in verdict.targets[0].reason
+        assert "a git repository root" not in verdict.targets[0].reason
+
+    if _is_case_insensitive_fs(home):
+        folded = home / "PROJECTS" / "OTHER-DIR" / "VCPKG"
+        verdict = _verdict(home, f'unlink "{folded}"')
+        assert verdict.risk is Risk.HIGH
+        assert f"created by another session ({OTHER}" in verdict.targets[0].reason
+
+    # Symlink in a non-foreign directory pointing INTO OTHER's directory:
+    # bare unlink/rm removes only the local link; trailing slash targets OTHER's dir.
+    local_dir = home / "projects" / "local"
+    local_dir.mkdir(parents=True)
+    pointer = local_dir / "to-foreign"
+    os.symlink(foreign_dir, pointer)
+    assert _verdict(home, f'unlink "{pointer}"').risk is Risk.LOW
+    assert _verdict(home, f'rm -f "{pointer}"').risk is Risk.LOW
+    trailing = _verdict(home, f'rm -rf "{pointer}/"')
+    assert trailing.risk is Risk.HIGH
+    assert f"created by another session ({OTHER}" in trailing.targets[0].reason
+
+    # Symlink inside a foreign linked worktree stays HIGH naming the foreign creator.
+    host_repo = _init_git_repo(home / "repos" / "foreign-host")
+    foreign_wt = _add_linked_worktree(
+        host_repo, host_repo / ".worktrees" / "other-wt", branch="feat/other"
+    )
+    os.symlink(primary_repo, foreign_wt / "vcpkg")
+    prov.write_records(
+        [(os.path.realpath(foreign_wt), "worktree")],
+        owners=[OTHER],
+        creator=OTHER,
+        command="git worktree add .worktrees/other-wt",
+        state_root=home / ".local-operator",
+    )
+    wt_verdict = _verdict(home, f'unlink "{foreign_wt / "vcpkg"}"')
+    assert wt_verdict.risk is Risk.HIGH
+    assert f"created by another session ({OTHER}" in wt_verdict.targets[0].reason
+    assert "a git repository root" not in wt_verdict.targets[0].reason
+
+
+def test_symlink_to_git_repo_inside_state_root_stays_high_or_critical(home: Path) -> None:
+    """Symlinks inside ~/.local-operator keep state-root HIGH/CRITICAL protection."""
+    primary_repo = _init_git_repo(home / "hyperplane-cpp" / "vcpkg")
+    state = home / ".local-operator"
+
+    state_link = state / "repo-link"
+    os.symlink(primary_repo, state_link)
+    verdict = _verdict(home, f'unlink "{state_link}"')
+    assert verdict.risk is Risk.HIGH
+    assert verdict.targets[0].reason == "inside the local-operator state root"
+
+    other_pad_link = state / "sessions" / OTHER / "scratchpad" / "repo-link"
+    os.symlink(primary_repo, other_pad_link)
+    verdict = _verdict(home, f'unlink "{other_pad_link}"')
+    assert verdict.risk is Risk.HIGH
+    assert verdict.targets[0].reason == "another session's files"
+
+    other_session_link = state / "sessions" / OTHER / "repo-link"
+    os.symlink(primary_repo, other_session_link)
+    assert _verdict(home, f'unlink "{other_session_link}"').risk is Risk.CRITICAL
+
+    rules_dir = state / "rules"
+    rules_dir.mkdir()
+    rules_link = rules_dir / "repo-link"
+    os.symlink(primary_repo, rules_link)
+    assert _verdict(home, f'unlink "{rules_link}"').risk is Risk.CRITICAL

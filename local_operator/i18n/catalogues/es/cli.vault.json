@@ -53,5 +53,7 @@
   "cli.vault.sync_title": "Sincronizar el acceso aprobado a Vault",
   "cli.vault.sync_receiving": "Esperando a que se envíe el acceso aprobado a Local Operator…",
   "cli.vault.sync_received": "El acceso se envió a Local Operator. Vuelve a tu terminal para comprobar el resultado.",
-  "cli.vault.sync_receiver_failed": "El acceso no se envió a Local Operator. Ejecuta {command} para volver a intentarlo."
+  "cli.vault.sync_receiver_failed": "El acceso no se envió a Local Operator. Ejecuta {command} para volver a intentarlo.",
+  "cli.vault.transfer_sent_title": "Credencial enviada",
+  "cli.vault.transfer_sent_body": "Se envió `{name}` al agente de {recipient}."
 }

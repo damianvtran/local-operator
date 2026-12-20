@@ -53,5 +53,7 @@
   "cli.vault.sync_title": "Đồng bộ quyền truy cập Vault đã phê duyệt",
   "cli.vault.sync_receiving": "Đang chờ gửi quyền truy cập đã phê duyệt đến Local Operator…",
   "cli.vault.sync_received": "Đã gửi quyền truy cập đến Local Operator. Quay lại cửa sổ dòng lệnh để kiểm tra kết quả.",
-  "cli.vault.sync_receiver_failed": "Chưa gửi được quyền truy cập đến Local Operator. Chạy {command} để thử lại."
+  "cli.vault.sync_receiver_failed": "Chưa gửi được quyền truy cập đến Local Operator. Chạy {command} để thử lại.",
+  "cli.vault.transfer_sent_title": "Đã gửi thông tin xác thực",
+  "cli.vault.transfer_sent_body": "Đã gửi `{name}` đến tác nhân của {recipient}."
 }

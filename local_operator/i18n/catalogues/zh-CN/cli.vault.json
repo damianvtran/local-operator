@@ -53,5 +53,7 @@
   "cli.vault.sync_title": "同步已批准的Vault访问权限",
   "cli.vault.sync_receiving": "正在等待将已批准的访问权限发送到Local Operator……",
   "cli.vault.sync_received": "访问权限已发送到Local Operator。请返回终端查看结果。",
-  "cli.vault.sync_receiver_failed": "访问权限未能发送到Local Operator。请运行{command}重试。"
+  "cli.vault.sync_receiver_failed": "访问权限未能发送到Local Operator。请运行{command}重试。",
+  "cli.vault.transfer_sent_title": "凭据已发送",
+  "cli.vault.transfer_sent_body": "已将`{name}`发送给{recipient}的智能体。"
 }

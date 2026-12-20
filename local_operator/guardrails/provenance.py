@@ -1238,12 +1238,17 @@ class ForeignCreations:
             return False
         return row is None
 
-    def match(self, paths: Iterable[str]) -> ForeignHit | None:
+    def match(self, paths: Iterable[str], *, follow_symlinks: bool = True) -> ForeignHit | None:
         """The foreign live directory at, under or above any of ``paths``.
 
         ``None`` when nothing foreign relates — or when the ledger is unreadable.
+        When ``follow_symlinks=False`` (bare ``rm``/``unlink`` of a symlink
+        entry via ``link_entry``), resolve only each path's parent so the link
+        entry is matched against its containing directory instead of
+        dereferencing into the pointee.
         """
-        reals = sorted({os.path.realpath(p).rstrip("/") or "/" for p in paths if p})
+        resolve = os.path.realpath if follow_symlinks else link_path
+        reals = sorted({resolve(p).rstrip("/") or "/" for p in paths if p})
         live = self._live_rows(reals)
         if live is None:
             return None
@@ -1273,6 +1278,8 @@ class ForeignCreations:
                 if rec is not None:
                     relation = "at" if nearest == real else "inside"
                     return ForeignHit(rec.creator, rec, relation)
+            if not follow_symlinks:
+                continue
             prefix = real.rstrip("/") + "/"
             for p in sorted(p for p in live if p.startswith(prefix)):
                 rec = foreign(p)
