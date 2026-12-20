@@ -42,7 +42,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 from local_operator.network import approval_ops
 from local_operator.network.types import MeshRefusal
@@ -69,8 +69,12 @@ def _request_id(row: PromptRow) -> str:
 
 
 def _payload(row: PromptRow) -> dict[str, Any]:
+    from .optional_consent import Choice
+
+    optional = isinstance(row, Choice)
     return {
-        "version": 1,
+        "version": 2 if optional else 1,
+        **(row.extra() if isinstance(row, Choice) else {}),
         "tenant": row.tenant,
         "org_display_name": row.org_display_name,
         "collection_rev": row.collection_rev,
@@ -130,19 +134,43 @@ def retire_mirror(root: Path, row: PromptRow, *, reset_pending: bool = False) ->
     Unlike background settlement, any uncertainty must leave the queue link
     intact for retry. Nonterminal conflicts can still receive a desktop deny.
     """
+    return _retire_link(
+        root, row.approval_id, lambda record: _matches_mirror(record, row), reset_pending
+    )
+
+
+def retire_optional_reset(root: Path, tenant: str, approval_id: str) -> None:
+    """Reset owns the entire typed ledger. Never fold an optional skip into base consent."""
+
+    def matches(record: Mapping[str, Any]) -> bool:
+        payload = _intent(record)
+        return (
+            record.get("approval_id") == approval_id
+            and payload["version"] == 2
+            and payload["tenant"] == tenant
+        )
+
+    _retire_link(root, approval_id, matches, reset_pending=True)
+
+
+def _retire_link(
+    root: Path,
+    approval_id: str,
+    matches: Callable[[Mapping[str, Any]], bool],
+    reset_pending: bool,
+) -> bool:
     from local_operator.network import approvals as A
 
     state = ""
 
     def check(record: Mapping[str, Any]) -> None:
         nonlocal state
-        if not _matches_mirror(record, row):
+        if not matches(record):
             raise _refuse("guard_consent_expected_mismatch", "this is not the linked Guard card")
         # Keep the winner observed under the lock; a second, unlocked read
         # could lose the evidence to an intervening I/O failure or sweep.
         state = record["state"]
 
-    approval_id = row.approval_id
     try:
         A.withdraw(approval_id, requested_by=dict(_REQUESTED_BY), root=root, _check_record=check)
     except MeshRefusal as exc:
@@ -207,7 +235,14 @@ def require_current(record: Mapping[str, Any], root: Path | None) -> PromptRow:
     try:
         payload = _intent(record)
         host = GuardConsentHost(network_root(root).parent, mirror=False)
-        row = host.prompt(payload["tenant"], payload["collection_rev"])
+        if payload["version"] == 2:
+            from .optional_consent import OptionalConsent
+
+            # The base and both optional purposes can have the same revision.
+            # Only the exact current optional mirror can authorize this card.
+            row = OptionalConsent(host).settings(payload["tenant"]).prompt
+        else:
+            row = host.prompt(payload["tenant"], payload["collection_rev"])
         if row and row.approval_id == record.get("approval_id") and _payload(row) == payload:
             return row
     except Exception:  # noqa: BLE001 - no verifiable link, no disclosure or decision
@@ -235,6 +270,22 @@ def require_deny_safe(record: Mapping[str, Any], root: Path | None) -> None:
     """
     from local_operator.guard.consent import PROMPT_ACCEPTED, PROMPT_COMMITTING
 
+    payload = _intent(record)
+    if payload["version"] == 2:
+        from local_operator.network.identity import network_root
+
+        from .consent import GuardConsentHost
+        from .optional_consent import OptionalConsent
+
+        # A refresh can replace a settled card. Its per-id receipt still wins,
+        # even though it can no longer be the current prompt.
+        host = GuardConsentHost(network_root(root).parent, mirror=False)
+        if record.get("state") in ("approved", "connecting") or OptionalConsent(host).locked(
+            payload["tenant"], str(record.get("approval_id") or "")
+        ):
+            raise _refuse(
+                "approval_decision_conflict", "this optional Guard choice has already been answered"
+            )
     row = require_current(record, root)
     if row.state in (PROMPT_COMMITTING, PROMPT_ACCEPTED):
         raise _refuse(
@@ -271,10 +322,42 @@ def _intent(record: Mapping[str, Any]) -> dict[str, Any]:
             "rendered_terms_digest",
             "prompt_digest",
         }
-        if not isinstance(payload, dict) or set(payload) != expected_keys:
-            raise ValueError("guard consent payload is not exact")
-        if payload["version"] != 1:
+        if not isinstance(payload, dict) or type(payload.get("version")) is not int:
+            raise ValueError("invalid guard consent version")
+        if payload["version"] == 2:
+            from .consent import _TERMS_DIGEST, SCOPES
+            from .optional_consent import AI, KEYS, PROCESSOR, display_name, positive
+
+            expected_keys.add("item")
+            item = payload["item"]
+            scopes = payload["grant_scopes"]
+            if (
+                item not in KEYS
+                or payload["reason"] != "optional"
+                or payload["asked_scopes"] != [item]
+                or not isinstance(scopes, list)
+                or scopes != sorted(set(scopes))
+                or scopes != payload["scopes"]
+                or not {"trace_detail", item} <= set(scopes) <= SCOPES | set(KEYS)
+                or not positive(payload["collection_rev"])
+                or type(payload["revocation_gen"]) is not int
+                or payload["revocation_gen"] < 0
+                or not payload["org_display_name"]
+                or payload["org_display_name"] != display_name(payload["org_display_name"])
+                or not _TERMS_DIGEST.fullmatch(payload["rendered_terms_digest"])
+                or not _TERMS_DIGEST.fullmatch(payload["prompt_digest"])
+            ):
+                raise ValueError("invalid optional disclosure")
+            if item == AI:
+                expected_keys.update(PROCESSOR, {"processing_consent_gen"})
+                if not positive(payload["processing_consent_gen"]) or any(
+                    payload[k] != v for k, v in PROCESSOR.items()
+                ):
+                    raise ValueError("unknown processor terms")
+        elif payload["version"] != 1 or payload["reason"] == "optional":
             raise ValueError("unknown guard consent version")
+        if set(payload) != expected_keys:
+            raise ValueError("guard consent payload is not exact")
         return dict(payload)
     except (KeyError, TypeError, ValueError) as exc:
         raise _refuse(
@@ -287,7 +370,18 @@ def disclosure(record: dict[str, Any]) -> dict[str, Any]:
 
     payload = _intent(record)
     return {
-        "version": 1,
+        "version": payload["version"],
+        **{
+            k: payload[k]
+            for k in (
+                "item",
+                "processor_id",
+                "route_region",
+                "processor_terms_version",
+                "processing_consent_gen",
+            )
+            if k in payload
+        },
         "operation": OP,
         "approval_id": str(record.get("approval_id") or ""),
         "tenant": payload["tenant"],
@@ -352,6 +446,17 @@ def apply(approval_id: str, expected_block: dict[str, Any], root: Path) -> dict[
             "sent, so Guard kept that later choice. Nothing new is being shared.",
         )
     if outcome.status != "granted":
+        if outcome.code in ("org_mfa_enrollment_required", "org_mfa_reauth_required"):
+            from local_operator.providers.failover import org_mfa_guidance
+
+            raise _refuse(
+                outcome.code,
+                org_mfa_guidance(
+                    outcome.code,
+                    org_name=outcome.org_name,
+                    surface="desktop",
+                ),
+            )
         raise _refuse(
             outcome.code or "guard_consent_not_granted",
             "Radient did not record this Guard answer; nothing new is being shared. "

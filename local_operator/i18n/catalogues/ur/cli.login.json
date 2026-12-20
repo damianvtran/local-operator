@@ -5,5 +5,10 @@
   "cli.login.local_setup_failed_cta": "{label} کے لیے مقامی سیٹ اپ ناکام: {error}\nاس کمانڈ سے دوبارہ کوشش کریں: lop login {provider}",
   "cli.login.unavailable_build": "خرابی: اس بلڈ میں فراہم کنندہ لاگ اِن کی سہولت دستیاب نہیں۔ `lop-update` یا `pip install -e '.[all]'` سے دوبارہ انسٹال کریں اور پھر کوشش کریں۔",
   "cli.login.non_chat_unchanged": "کچھ نہیں بدلا — `lop login <provider>` یا `lop config edit hosting <provider>` کے ذریعے کوئی چیٹ فراہم کنندہ جوڑیں۔",
-  "cli.login.not_chat_hint": "چیٹ فراہم کنندہ جوڑنے کے لیے `lop login radient` چلائیں، یا `lop config edit hosting <provider>` استعمال کریں۔"
+  "cli.login.not_chat_hint": "چیٹ فراہم کنندہ جوڑنے کے لیے `lop login radient` چلائیں، یا `lop config edit hosting <provider>` استعمال کریں۔",
+  "cli.login.denied": "آپ کے براؤزر میں سائن اِن منسوخ کر دیا گیا تھا۔ جب آپ تیار ہوں، دوبارہ شروع کریں۔",
+  "cli.login.org_mfa_enrollment_required": "{org_name} تک رسائی سے پہلے دو مرحلہ تصدیق لازمی ہے۔ آتھنٹیکیٹر ایپ سیٹ اپ کرنے اور دوبارہ سائن اِن کرنے کے لیے lop login radient چلائیں۔",
+  "cli.login.org_mfa_enrollment_required_generic": "آپ کی تنظیم تک رسائی سے پہلے دو مرحلہ تصدیق لازمی ہے۔ آتھنٹیکیٹر ایپ سیٹ اپ کرنے اور دوبارہ سائن اِن کرنے کے لیے lop login radient چلائیں۔",
+  "cli.login.org_mfa_reauth_required": "{org_name} کے لیے دو مرحلہ تصدیق سے تصدیق شدہ Radient سائن اِن لازمی ہے۔ اپنے آتھنٹیکیٹر کوڈ کے ساتھ دوبارہ سائن اِن کرنے کے لیے lop login radient چلائیں۔",
+  "cli.login.org_mfa_reauth_required_generic": "آپ کی تنظیم کے لیے دو مرحلہ تصدیق سے تصدیق شدہ Radient سائن اِن لازمی ہے۔ اپنے آتھنٹیکیٹر کوڈ کے ساتھ دوبارہ سائن اِن کرنے کے لیے lop login radient چلائیں۔"
 }

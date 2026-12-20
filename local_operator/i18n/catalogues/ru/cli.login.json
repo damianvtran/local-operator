@@ -5,5 +5,10 @@
   "cli.login.local_setup_failed_cta": "Не удалось выполнить локальную настройку для {label}: {error}\nПовторите командой: lop login {provider}",
   "cli.login.unavailable_build": "Ошибка: поддержка входа у провайдеров недоступна в этой сборке. Переустановите через `lop-update` или `pip install -e '.[all]'` и попробуйте снова.",
   "cli.login.non_chat_unchanged": "Ничего не изменилось — подключите провайдера чата с помощью `lop login <provider>` или `lop config edit hosting <provider>`.",
-  "cli.login.not_chat_hint": "Выполните `lop login radient`, чтобы подключить провайдера чата, или `lop config edit hosting <provider>`."
+  "cli.login.not_chat_hint": "Выполните `lop login radient`, чтобы подключить провайдера чата, или `lop config edit hosting <provider>`.",
+  "cli.login.denied": "Вход был отменён в браузере. Начните заново, когда будете готовы.",
+  "cli.login.org_mfa_enrollment_required": "{org_name} требует двухэтапной проверки для получения доступа. Выполните lop login radient, чтобы настроить приложение-аутентификатор и войти снова.",
+  "cli.login.org_mfa_enrollment_required_generic": "Ваша организация требует двухэтапной проверки для получения доступа. Выполните lop login radient, чтобы настроить приложение-аутентификатор и войти снова.",
+  "cli.login.org_mfa_reauth_required": "{org_name} требует входа в Radient, подтверждённого двухэтапной проверкой. Выполните lop login radient, чтобы войти снова с кодом аутентификатора.",
+  "cli.login.org_mfa_reauth_required_generic": "Ваша организация требует входа в Radient, подтверждённого двухэтапной проверкой. Выполните lop login radient, чтобы войти снова с кодом аутентификатора."
 }

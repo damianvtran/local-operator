@@ -33,5 +33,30 @@
     "role": "CLI recovery hint",
     "tone": "plain, actionable",
     "note": "Printed after a non-chat hosting preflight error when hosting came from config.yml. Keep `lop login radient` and `lop config edit hosting <provider>` untranslated."
+  },
+  "cli.login.denied": {
+    "role": "sign-in canceled notice",
+    "tone": "plain, calm, neutral",
+    "note": "Shown in CLI and Desktop when the OAuth loopback callback receives `error=access_denied` (for example, the user clicked Cancel in their browser during consent or inline two-step verification setup). Must stay generic and never claim two-step verification failed."
+  },
+  "cli.login.org_mfa_enrollment_required": {
+    "role": "CLI error guidance",
+    "tone": "plain, calm, actionable",
+    "note": "Printed by CLI commands (Vault, Bridge, org, tunnel, remote-compute) when Radient returns HTTP 403 `org_mfa_enrollment_required`. {org_name} is the sanitized organization display name (single-brace placeholder). Keep `Radient` and `lop login radient` verbatim."
+  },
+  "cli.login.org_mfa_enrollment_required_generic": {
+    "role": "CLI error guidance",
+    "tone": "plain, calm, actionable",
+    "note": "Generic fallback for cli.login.org_mfa_enrollment_required when no organization name is present. Keep `lop login radient` verbatim."
+  },
+  "cli.login.org_mfa_reauth_required": {
+    "role": "CLI error guidance",
+    "tone": "plain, calm, actionable",
+    "note": "Printed by CLI commands when Radient returns HTTP 403 `org_mfa_reauth_required` because the user's current session predates two-step verification. {org_name} is the sanitized organization display name (single-brace placeholder). Keep `Radient` and `lop login radient` verbatim."
+  },
+  "cli.login.org_mfa_reauth_required_generic": {
+    "role": "CLI error guidance",
+    "tone": "plain, calm, actionable",
+    "note": "Generic fallback for cli.login.org_mfa_reauth_required when no organization name is present. Keep `Radient` and `lop login radient` verbatim."
   }
 }

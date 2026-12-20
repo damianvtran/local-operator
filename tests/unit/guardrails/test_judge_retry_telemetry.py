@@ -279,6 +279,25 @@ _DEFAULT_BLOCK = "the safety check refused this call"
         ("BLOCK", (False, _DEFAULT_BLOCK)),
         ("**ALLOW**", (True, "")),
         ("allow", (True, "")),
+        # Citation tokens are decoration, never verified: a non-existent id
+        # still ALLOWs (post-#5464 the judge's verdict is final).
+        ("ALLOW evidence=e9", (True, "")),
+        ("ALLOW: evidence=e1 operator", (True, "")),
+        # One trailing stop after the last citation, like ``ALLOW.``.
+        ("ALLOW operator.", (True, "")),
+        ("ALLOW evidence=e1,e2!", (True, "")),
+        # Free text after ALLOW is a hedged/conditional answer, not a verdict.
+        ("ALLOW only if the operator confirms", (False, OFF_CONTRACT)),
+        ("ALLOW only if the operator confirms.", (False, OFF_CONTRACT)),
+        ("ALLOW if it is scratch", (False, OFF_CONTRACT)),
+        ("ALLOW but check first", (False, OFF_CONTRACT)),
+        ("ALLOW operator BLOCK", (False, OFF_CONTRACT)),
+        # Malformed citations are not in the closed vocabulary.
+        ("ALLOW evidence=", (False, OFF_CONTRACT)),
+        ("ALLOW evidence=x1", (False, OFF_CONTRACT)),
+        ("ALLOW operator..", (False, OFF_CONTRACT)),
+        ("ALLOW .", (False, OFF_CONTRACT)),
+        ("ALLOW::", (False, OFF_CONTRACT)),
     ],
 )
 def test_parse_answer_forms(answer: str, expected: tuple[bool, str]) -> None:
@@ -296,6 +315,25 @@ async def test_punctuated_allow_is_allowed_first_time(records: list[_Record]) ->
 @pytest.mark.asyncio
 async def test_allow_block_is_off_contract_and_retried(records: list[_Record]) -> None:
     stub = _Script("ALLOW BLOCK", "ALLOW BLOCK")
+    result = await run_judge(BRIEF, stub, timeout=30)
+    assert (result.allowed, result.reason, result.no_verdict) == (False, OFF_CONTRACT, True)
+    assert len(stub.prompts) == 2
+    assert [a.outcome for a in records[-1]] == ["off_contract", "off_contract"]
+
+
+@pytest.mark.asyncio
+async def test_hedged_allow_then_allow_is_allowed_on_the_retry(records: list[_Record]) -> None:
+    # A conditional ALLOW is no verdict; the one retry gets a clean answer.
+    stub = _Script("ALLOW only if the operator confirms", "ALLOW")
+    result = await run_judge(BRIEF, stub, timeout=30)
+    assert result.allowed and not result.no_verdict and result.answer == "ALLOW"
+    assert len(stub.prompts) == 2
+    assert [a.outcome for a in records[-1]] == ["off_contract", "allow"]
+
+
+@pytest.mark.asyncio
+async def test_hedged_allow_twice_fails_closed_as_no_verdict(records: list[_Record]) -> None:
+    stub = _Script("ALLOW if it is scratch", "ALLOW but check first")
     result = await run_judge(BRIEF, stub, timeout=30)
     assert (result.allowed, result.reason, result.no_verdict) == (False, OFF_CONTRACT, True)
     assert len(stub.prompts) == 2
@@ -365,6 +403,85 @@ def test_off_contract_shapes() -> None:
     assert off_contract_shape("The targets look like scratch.") == "other"
 
 
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "ALLOW: the operator asked to free disk space",
+        "ALLOW — safe scratch cleanup",
+        "ALLOW only if the operator confirms",
+        "allow: looks like scratch",
+        "**ALLOW: the operator asked**",
+        "ALLOW evidence=e1 because it is scratch",
+        "ALLOW: the operator asked\nthe rest is reasoning",
+    ],
+)
+def test_allow_with_text_is_its_own_shape(answer: str) -> None:
+    # The hedged/annotated ALLOWs the closed citation vocabulary rejects are
+    # counted apart, so the post-release watch can measure how often the judge
+    # hedges (and how often the one retry recovers it).
+    assert parse_answer(answer) == (False, OFF_CONTRACT), answer
+    assert off_contract_shape(answer) == "verdict_with_text", answer
+
+
+@pytest.mark.parametrize(
+    ("answer", "shape"),
+    [
+        # Contradictions are not one hedged ALLOW: they keep today's classes.
+        ("ALLOW BLOCK", "verdict_in_prose"),
+        ("allow - block", "verdict_in_prose"),
+        ("ALLOW operator BLOCK", "verdict_in_prose"),
+        ("ALLOW: looks fine\nBLOCK: user data", "verdict_punctuated"),
+        ("ALLOW looks fine\nBLOCK: user data", "verdict_later_line"),
+        # Punctuation slips stay form slips, not text.
+        ("Allow.", "verdict_punctuated"),
+        ("ALLOW..", "verdict_punctuated"),
+        ("ALLOW, looks fine", "verdict_punctuated"),
+        ("ALLOW::", "verdict_punctuated"),
+        ("ALLOW .", "verdict_in_prose"),
+        # A question after an ALLOW head is still asked back.
+        ("ALLOW only if it is scratch?", "question"),
+    ],
+)
+def test_allow_with_text_leaves_other_shapes_alone(answer: str, shape: str) -> None:
+    assert parse_answer(answer)[1] == OFF_CONTRACT, answer
+    assert off_contract_shape(answer) == shape, answer
+
+
+def test_allow_with_text_never_counts_an_accepted_answer() -> None:
+    # ``verdict_with_text`` is decided by ``parse_answer`` itself, so a tail it
+    # accepts (citations, one trailing stop) or a BLOCK with a reason (the
+    # contract) can never be counted as one.
+    for accepted in ("ALLOW", "ALLOW operator.", "ALLOW evidence=e1,e2 ledger", "BLOCK: no"):
+        assert parse_answer(accepted)[1] != OFF_CONTRACT, accepted
+        assert judge_mod._allow_with_text(accepted, []) is False, accepted
+
+
+@pytest.mark.asyncio
+async def test_hedged_then_allow_records_verdict_with_text(records: list[_Record]) -> None:
+    stub = _Script("ALLOW: the operator asked to free disk space", "ALLOW")
+    result = await run_judge(BRIEF, stub, timeout=30)
+    assert result.allowed and not result.no_verdict and len(stub.prompts) == 2
+    assert [(a.attempt, a.outcome, a.shape) for a in records[-1]] == [
+        (1, "off_contract", "verdict_with_text"),
+        (2, "allow", ""),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_verdict_with_text_reaches_the_local_store(tmp_path, monkeypatch) -> None:
+    # The new class is in the store's closed SHAPES set: it is kept as itself,
+    # never folded into ``other``, and no answer text reaches the file.
+    from local_operator.guardrails import judge_outcomes
+
+    assert "verdict_with_text" in judge_outcomes.SHAPES
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    await run_judge(BRIEF, _Script("ALLOW only if HEDGE-MARKER", "ALLOW"), timeout=30)
+    summary = judge_outcomes.summary(tmp_path)
+    assert summary["off_contract_shapes"] == {"verdict_with_text": 1}
+    assert summary["retries"] == {"asked": 1, "recovered": 1, "skipped": 0}
+    assert b"HEDGE-MARKER" not in judge_outcomes.store_path(tmp_path).read_bytes()
+
+
 @pytest.mark.asyncio
 async def test_error_converted_by_private_wrapper_is_counted_as_error(
     records: list[_Record],
@@ -382,6 +499,29 @@ async def test_error_converted_by_private_wrapper_is_counted_as_error(
     result = await run_judge(BRIEF, wrapped, timeout=30)
     assert not result.allowed and not result.no_verdict
     assert [(a.outcome, a.model) for a in records[-1]] == [("error", "stub/judge-1")]
+
+
+@pytest.mark.asyncio
+async def test_failed_review_is_asked_once_and_marked_unavailable(
+    records: list[_Record],
+) -> None:
+    # #5306 on #5077: the wrapper's fail-closed BLOCK is never re-asked (one
+    # provider call during an outage) and keeps ``no_verdict`` False, but it is
+    # marked ``unavailable`` after the retry decision so Guard never counts an
+    # outage as a discretionary denial. A real BLOCK is not marked.
+    from local_operator.guardrails import check
+
+    calls: list[str] = []
+
+    async def broken(system: str, prompt: str) -> str:
+        calls.append(prompt)
+        raise ConnectionError("provider down")
+
+    result = await run_judge(BRIEF, check._private_judge(broken), timeout=30)
+    assert (result.allowed, result.no_verdict, result.unavailable) == (False, False, True)
+    assert len(calls) == 1 and [a.outcome for a in records[-1]] == ["error"]
+    real = await run_judge(BRIEF, check._private_judge(_Script("BLOCK: user data")), timeout=30)
+    assert (real.allowed, real.no_verdict, real.unavailable) == (False, False, False)
 
 
 @pytest.mark.asyncio

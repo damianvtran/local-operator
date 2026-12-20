@@ -3302,6 +3302,26 @@ def _refusal(response: httpx.Response) -> BridgeRefusal:
         message = f"Radient refused the request (HTTP {status})."  # i18n: ignore, no code
     if not isinstance(details, dict):
         details = None
+    if status == 403 and code in ("org_mfa_enrollment_required", "org_mfa_reauth_required"):
+        from local_operator.providers.failover import org_mfa_guidance
+        from local_operator.providers.oauth.callback_server import (
+            extract_org_mfa_org_name,
+        )
+
+        # Hybrid org-MFA 403 on an unexpired access token: replace raw server
+        # text with actionable re-login guidance and sanitize ``org_name`` in
+        # ``details`` so downstream CLI/Desktop/TUI renderers never echo control
+        # sequences or unbounded strings.
+        clean_org = extract_org_mfa_org_name(details) or extract_org_mfa_org_name(body)
+        if details is not None:
+            details = dict(details)
+            if clean_org:
+                details["org_name"] = clean_org
+            else:
+                details.pop("org_name", None)
+        elif clean_org:
+            details = {"org_name": clean_org}
+        message = org_mfa_guidance(code, org_name=clean_org, surface="wire", locale="en")
     retry_after: int | None = None
     if isinstance(details, dict):
         raw_retry = details.get("retry_after_seconds")
@@ -9494,6 +9514,9 @@ class StatusDiscipline:
             "team_bridge_message_lookup",
             "team_bridge_endpoint_member_removal",
             "team_bridge_leave_withdraws_agent",
+            # Transfers-live advertisement: read by the desktop status route
+            # to decide whether a "sign in once" prompt may appear at all.
+            "team_bridge_transfer_inbox",
         ):
             version = features.get(key)
             if type(version) is int and (

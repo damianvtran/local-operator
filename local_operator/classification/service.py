@@ -247,6 +247,25 @@ RETRYABLE_KINDS = frozenset({"transport", "server", "overloaded", "rate-limit"})
 #: automatically without losing fast pre-execution triage for the whole session.
 GUARDRAIL_CIRCUIT_COOLDOWN_S = 60.0
 
+#: Per-leg cap for a native Jev leg in the GUARDRAIL lane while a later leg is
+#: usable (:meth:`ClassificationService._walk_cascade`). Typed/advisory legs get none.
+#:
+#: MEASURED BEFORE CAPPED (2026-12-19, 24 h, 235 guardrail-lane calls to
+#: ``radient/jev-1.16.0``): p50 0.33 s, p90 1.51 s, p95 2.87 s, p99 7.25 s,
+#: p99.5 7.51 s. Exactly one completed call took longer than 8 s (50.3 s, far past
+#: the 15 s System 1 share of the guard budget), and three more hung until the
+#: caller cancelled them 16.5-27.7 s in. Without a cap, a hung Radient POST spent
+#: that whole 15 s share (``guardrails.judge_timeout_s`` 30 s, halved by
+#: ``check._run_review``). The cascade never reached the configured next Jev leg,
+#: so the guard fell back to the slower context-free chat judge (~25 s each).
+#: 8.0 s is above the p99.5 and above every call that finished inside the
+#: budget, so only the hung tail gets cut.
+#:
+#: SOFT, not a timeout: at the cap the leg is abandoned only if a later leg has a
+#: usable credential. The last usable leg keeps the full remaining deadline,
+#: because cutting it would just trade a slow answer for none.
+GUARDRAIL_LEG_CAP_S = 8.0
+
 #: Cache entries before the oldest is evicted (§4: 64).
 CACHE_SIZE = 64
 
@@ -361,6 +380,16 @@ class _NoUsableLeg(DecisionVendorError):
 
     def __init__(self, message: str) -> None:
         super().__init__(message, kind="auth", status=401)
+
+
+class _LegDeadlineMiss(DecisionVendorError):
+    """A leg cut off by a per-leg deadline THIS service imposed, not by the caller.
+
+    Same ``kind`` / ``attempts`` / ``outcome_lost`` as any other leg failure, so the
+    ledger row and the walk are unchanged. The type exists so the guardrail lane can
+    tell "we stopped waiting" apart from a real leg failure when it decides whether
+    to drop its resolved legs: a cutoff we chose says nothing about a credential.
+    """
 
 
 class ClassificationService:
@@ -1115,6 +1144,7 @@ class ClassificationService:
             for index, vendor in enumerate(legs):
                 dispatch.structured = isinstance(vendor, AdvisoryVendor)
                 leg_deadline = None
+                leg_cutover: Callable[[], Awaitable[bool]] | None = None
                 if isinstance(vendor, GeminiDecisionVendor):
                     if auto_route and guard is None:
                         # Radient resolved but the call failed. Fence a new login
@@ -1124,6 +1154,25 @@ class ClassificationService:
                     if google_deadlines is None:
                         google_deadlines = await self._google_deadlines(legs[index + 1 :], deadline)
                     leg_deadline = google_deadlines.get(vendor.name)
+                elif (
+                    guardrail
+                    and isinstance(vendor, _HttpDecisionVendor)
+                    and index + 1 < len(legs)
+                    and loop.time() + GUARDRAIL_LEG_CAP_S < deadline
+                ):
+                    # A hung native POST must not spend System 1's whole share of
+                    # the guard budget while another Jev leg could answer (see
+                    # GUARDRAIL_LEG_CAP_S). Whether a later leg is usable is only
+                    # checked once the cap is reached, so the normal path pays
+                    # nothing. A credential-less leg is not memoized, so checking
+                    # up front would cost a store read on every guard call.
+                    leg_deadline = loop.time() + GUARDRAIL_LEG_CAP_S
+                    later = legs[index + 1 :]
+
+                    async def later_leg_usable() -> bool:
+                        return await self._any_leg_usable(later)
+
+                    leg_cutover = later_leg_usable
                 try:
                     fallback_note = self._fallback_note(advisory=advisory, guardrail=guardrail)
                     if guardrail:
@@ -1139,6 +1188,7 @@ class ClassificationService:
                         note=note,
                         check_radient=guard,
                         leg_deadline=leg_deadline,
+                        leg_cutover=leg_cutover,
                     )
                 except DecisionSchemaError:
                     raise
@@ -1153,7 +1203,19 @@ class ClassificationService:
                     last = exc
                     attempts.append(f"{vendor.name}:{exc.kind}")
                     attempts_walk.append(f"{vendor.name}:{exc.kind}")
-                    if advisory:
+                    if guardrail and isinstance(exc, _LegDeadlineMiss):
+                        # Keep the guardrail legs cached when the only problem was a
+                        # cutoff we imposed. A timeout says nothing about a revoked or
+                        # topped-up key (a 401/403 is handled inside the leg), and
+                        # dropping the cache costs real time: the next guard call
+                        # re-resolves every leg. That means fresh instances with empty
+                        # credential memos, an auth-store read and, when fenced, two
+                        # Radient stamp thread hops. Measured on the shipped stack
+                        # (py3.14, httpx 0.29, load ~36, n=20): 0.03 ms median to the
+                        # POST when warm vs 1.23 ms median / 87.6 ms max after
+                        # invalidation, before any OAuth refresh.
+                        pass
+                    elif advisory:
                         self._legs = None
                         self._routing_trace = None
                     elif guardrail:
@@ -1196,6 +1258,24 @@ class ClassificationService:
             attempts=len(attempts),
         )
 
+    async def _any_leg_usable(self, legs: tuple[DecisionVendor, ...]) -> bool:
+        """Whether any of ``legs`` has a usable credential. Only called at a guardrail leg cap.
+
+        Uses the real ``credential`` lookup, not the no-network ``has_local_fallback``
+        lookahead. That lookahead exists to budget a call BEFORE it is placed, so it
+        must not refresh or borrow. This check runs while an overdue request is
+        still in flight, so a refresh or mesh borrow adds nothing to a healthy call.
+        It also warms the memo the next leg resolves anyway. Missing a borrowed or
+        OAuth credential here would keep the hang this cap exists to cut.
+        """
+        for leg in legs:
+            try:
+                if await leg.credential(self._config_dir):
+                    return True
+            except Exception:  # noqa: BLE001 — an unresolvable leg is just not usable
+                logger.debug("classification: %s credential probe failed at leg cap", leg.name)
+        return False
+
     async def _google_deadlines(
         self, later: tuple[DecisionVendor, ...], deadline: float
     ) -> dict[str, float]:
@@ -1234,8 +1314,17 @@ class ClassificationService:
         deadline: float | None = None,
         check_radient: Callable[[], Awaitable[None]] | None = None,
         leg_deadline: float | None = None,
+        leg_cutover: Callable[[], Awaitable[bool]] | None = None,
     ) -> DecisionResponse:
         """One leg attempt, with exactly one channel-ledger row for the request(s) it placed.
+
+        ``leg_deadline`` is a per-leg cutoff this service imposes on top of the
+        caller's ``deadline``. Without ``leg_cutover`` it is HARD (the Google share):
+        the leg's own request timeout shrinks to it too. With ``leg_cutover`` it is
+        SOFT (the guardrail native cap): the leg keeps its full ``timeout_s``, and at
+        ``leg_deadline`` it is abandoned only if ``leg_cutover()`` says a later leg
+        can answer. Either way only OUR cutoff becomes a leg failure. A caller's
+        cancel or the outer deadline still propagates unchanged.
 
         THE ONE ACCOUNTING POINT. Every vendor request this layer places — whichever of
         the five call sites asked — is made by a leg inside this method, so the row is
@@ -1262,35 +1351,67 @@ class ClassificationService:
         and would skip a plain ``except Exception``.
         """
 
-        async def send() -> DecisionResponse:
-            if leg_deadline is not None and isinstance(vendor, GeminiDecisionVendor):
-                available = leg_deadline - asyncio.get_running_loop().time()
-                if available <= 0:
-                    raise DecisionVendorError("Google budget exhausted", kind="unavailable")
-                budget = asyncio.timeout_at(leg_deadline)
-                try:
-                    async with budget:
-                        return await vendor.decide(
-                            request, timeout_s=available, check_radient=check_radient
-                        )
-                except TimeoutError:
-                    if not budget.expired():
-                        raise
-                    # Only our own cutoff is a leg miss. Outer and caller
-                    # cancellations still propagate through the meter below.
-                    if not meter.posts:
-                        raise DecisionVendorError(
-                            "Google preflight deadline", kind="unavailable", attempts=0
-                        ) from None
-                    raise DecisionVendorError(
-                        "Google fallback deadline", kind="transport", outcome_lost=True
-                    ) from None
+        async def call(seconds: float) -> DecisionResponse:
             if check_radient is not None:
                 if isinstance(vendor, (AdvisoryVendor, GeminiDecisionVendor, _HttpDecisionVendor)):
                     return await vendor.decide(
-                        request, timeout_s=timeout_s, check_radient=check_radient
+                        request, timeout_s=seconds, check_radient=check_radient
                     )
-            return await vendor.decide(request, timeout_s=timeout_s)
+            return await vendor.decide(request, timeout_s=seconds)
+
+        async def send() -> DecisionResponse:
+            if leg_deadline is None:
+                return await call(timeout_s)
+            cutoff = leg_deadline
+            loop = asyncio.get_running_loop()
+            # The existing Google messages are kept verbatim; other legs name themselves.
+            label = "Google" if isinstance(vendor, GeminiDecisionVendor) else vendor.name
+            available = cutoff - loop.time()
+            if available <= 0:
+                raise _LegDeadlineMiss(f"{label} budget exhausted", kind="unavailable")
+            soft = leg_cutover is not None
+            # A soft cutoff starts unarmed; the watchdog arms it only once a later
+            # leg is known to be usable.
+            budget = asyncio.timeout(None) if soft else asyncio.timeout_at(cutoff)
+
+            async def watchdog() -> None:
+                assert leg_cutover is not None
+                await asyncio.sleep(max(0.0, cutoff - loop.time()))
+                if await leg_cutover():
+                    logger.info(
+                        "classification: %s passed its %.1fs guardrail leg cap with a "
+                        "later leg usable; abandoning it",
+                        vendor.name,
+                        GUARDRAIL_LEG_CAP_S,
+                    )
+                    # Expire on the next loop cycle. Still inside ``budget`` because
+                    # this task is cancelled before the leg leaves it (below).
+                    budget.reschedule(loop.time())
+
+            try:
+                async with budget:
+                    guard = loop.create_task(watchdog()) if soft else None
+                    try:
+                        # Soft: the leg may outlive the cap, so it keeps the full
+                        # remaining timeout. Hard: its own timeout is the cutoff.
+                        return await call(timeout_s if soft else available)
+                    finally:
+                        if guard is not None:
+                            guard.cancel()
+            except TimeoutError:
+                if not budget.expired():
+                    raise
+                # Only our own cutoff is a leg miss. Outer and caller
+                # cancellations still propagate through the meter below.
+                if not meter.posts:
+                    raise _LegDeadlineMiss(
+                        f"{label} preflight deadline", kind="unavailable", attempts=0
+                    ) from None
+                raise _LegDeadlineMiss(
+                    f"{label} fallback deadline" if not soft else f"{label} leg cap",
+                    kind="transport",
+                    outcome_lost=True,
+                ) from None
 
         # An unpinned Radient suggestion requests no particular model. Prefer
         # the receipt, then the actual answer, not the leg's legacy default.

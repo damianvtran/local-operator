@@ -5,5 +5,10 @@
   "cli.login.local_setup_failed_cta": "Thiết lập cục bộ cho {label} thất bại: {error}\nThử lại với: lop login {provider}",
   "cli.login.unavailable_build": "Lỗi: bản dựng này không hỗ trợ đăng nhập nhà cung cấp. Cài lại bằng `lop-update` hoặc `pip install -e '.[all]'` rồi thử lại.",
   "cli.login.non_chat_unchanged": "Không có gì thay đổi — kết nối một nhà cung cấp trò chuyện bằng `lop login <provider>` hoặc `lop config edit hosting <provider>`.",
-  "cli.login.not_chat_hint": "Chạy `lop login radient` để kết nối nhà cung cấp trò chuyện, hoặc `lop config edit hosting <provider>`."
+  "cli.login.not_chat_hint": "Chạy `lop login radient` để kết nối nhà cung cấp trò chuyện, hoặc `lop config edit hosting <provider>`.",
+  "cli.login.denied": "Đăng nhập đã bị hủy trong trình duyệt của bạn. Hãy bắt đầu lại khi bạn sẵn sàng.",
+  "cli.login.org_mfa_enrollment_required": "{org_name} yêu cầu xác minh hai bước trước khi bạn có thể truy cập. Chạy lop login radient để thiết lập ứng dụng xác thực và đăng nhập lại.",
+  "cli.login.org_mfa_enrollment_required_generic": "Tổ chức của bạn yêu cầu xác minh hai bước trước khi bạn có thể truy cập. Chạy lop login radient để thiết lập ứng dụng xác thực và đăng nhập lại.",
+  "cli.login.org_mfa_reauth_required": "{org_name} yêu cầu phiên đăng nhập Radient đã được xác minh hai bước. Chạy lop login radient để đăng nhập lại bằng mã xác thực của bạn.",
+  "cli.login.org_mfa_reauth_required_generic": "Tổ chức của bạn yêu cầu phiên đăng nhập Radient đã được xác minh hai bước. Chạy lop login radient để đăng nhập lại bằng mã xác thực của bạn."
 }

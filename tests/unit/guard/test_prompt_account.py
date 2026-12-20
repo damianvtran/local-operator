@@ -35,9 +35,17 @@ def member(root: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(desktop_approval, "assurance", lambda: FILE_ONLY)
     monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
     monkeypatch.setenv("RADIENT_API_BASE_URL", "http://127.0.0.1:1/v1")
-    store = AuthStore(db_path=root / "auth.db", config_dir=root)
+    try:
+        _login(root, "a")
+        yield lambda account: _login(root, account)
+    finally:
+        el.reset_memo()
 
-    def switch(account: str | None):
+
+def _login(root: Path, account: str | None) -> None:
+    """Install a disposable OAuth generation and its verified Team snapshot."""
+    store = AuthStore(db_path=root / "auth.db", config_dir=root)
+    try:
         store.delete_credentials_for_provider("radient")
         if account is None:
             return
@@ -52,13 +60,8 @@ def member(root: Path, monkeypatch: pytest.MonkeyPatch):
             },
         )
         _refresh(root, account)
-
-    try:
-        switch("a")
-        yield switch
     finally:
         store.close()
-        el.reset_memo()
 
 
 def _refresh(root: Path, account: str, *, active: bool = True) -> None:
@@ -379,7 +382,9 @@ def test_optional_recovery_cannot_rebind_or_reset_after_switch(
     # No keys or ingest endpoint: isolate the real flush/recovery loop after
     # preparation, substituting a pre-built inert trace and a stale reply.
     monkeypatch.setattr(work_runtime.GuardV2Queue, "exists", lambda _: True)
-    monkeypatch.setattr(work_runtime, "read_observability_enrichment", lambda *_: False)
+    monkeypatch.setattr(
+        work_runtime, "read_observability_enrichment", lambda *_, on_status=None: False
+    )
     monkeypatch.setattr(uploader, "_prepare_event_chunk", lambda **kw: {"status": "empty"})
     trace = {"work_safety_v1": {"grant_gen": "original"}}
     chunk = {

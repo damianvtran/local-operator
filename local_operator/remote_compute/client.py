@@ -348,11 +348,24 @@ def _failed(response: httpx.Response) -> RemoteComputeError | LoginRequired:
     """
     status = response.status_code
     body = _refusal_body(response)
+    code = refusal_code(body)
+    mfa_org: str | None = None
+    if (
+        status == 403
+        and isinstance(body, dict)
+        and code in ("org_mfa_enrollment_required", "org_mfa_reauth_required")
+    ):
+        from local_operator.providers.oauth.callback_server import (
+            extract_org_mfa_org_name,
+        )
+
+        mfa_org = extract_org_mfa_org_name(body)
     return refusal_for(
         status,
-        code=refusal_code(body),
+        code=code,
         message=refusal_message(body),
         retry_after=retry_after_seconds(response.headers.get("Retry-After")),
+        org_name=mfa_org,
     )
 
 

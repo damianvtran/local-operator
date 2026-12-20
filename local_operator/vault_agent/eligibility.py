@@ -1109,6 +1109,13 @@ def _refresh(
             return Observation(state="unavailable", tenant_id=tenant) if entitled else fallback_obs
         if status in (401, 403):
             code = getattr(exc, "code", None)
+            if status == 403 and code in ("org_mfa_enrollment_required", "org_mfa_reauth_required"):
+                # Hybrid org-MFA 403 on an unexpired access token: treat like a
+                # re-login-required signed_out state (never ``not_eligible`` and
+                # never write ``closed_by``) so Vault re-activates as soon as the
+                # user completes MFA sign-in.
+                cache.closed(tenant_id=tenant, endpoint_id=endpoint_id)
+                return Observation(state="signed_out", tenant_id=tenant, endpoint_id=endpoint_id)
             closed_extra = {"closed_by": "team_trial_ended"} if code == "team_trial_ended" else {}
             cache.closed(tenant_id=tenant, endpoint_id=endpoint_id, **closed_extra)
             if status == 401:

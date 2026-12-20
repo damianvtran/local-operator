@@ -13,12 +13,15 @@ import asyncio
 import gc
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
+import time
 import venv
 import warnings
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +37,15 @@ from local_operator.install_health import (
 )
 from local_operator.server import app as server_app_mod
 from local_operator.update import InstallKind, UpdateError
+
+
+def _write_stub_interpreter(root: Path, script: str) -> Path:
+    """Create a POSIX shell stub as the venv's ``bin/python3`` interpreter."""
+    py = root / "bin" / "python3"
+    py.parent.mkdir(parents=True)
+    py.write_text(script, encoding="utf-8")
+    py.chmod(0o755)
+    return root
 
 
 def _write_dist_info(
@@ -54,6 +66,24 @@ def _write_dist_info(
         lines.append(f"Requires-Dist: {req}")
     (dist / "METADATA").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return dist
+
+
+def _write_probe_app(root: Path, source: str) -> Path:
+    """Install a synthetic app for the real isolated subprocess, without pip."""
+    import packaging
+
+    venv.EnvBuilder(symlinks=os.name != "nt", with_pip=False).create(root)
+    site = next(root.glob("lib/python*/site-packages"), root / "Lib" / "site-packages")
+    (site / "packaging.pth").write_text(
+        f"{Path(packaging.__file__).resolve().parent.parent}\n", encoding="utf-8"
+    )
+    _write_dist_info(site, "local-operator", "0.117.14")
+    server = site / "local_operator" / "server"
+    server.mkdir(parents=True)
+    (server.parent / "__init__.py").touch()
+    (server / "__init__.py").touch()
+    (server / "app.py").write_text(source, encoding="utf-8")
+    return server
 
 
 def _make_generation(
@@ -438,6 +468,93 @@ class TestVerifyInstallRootSubprocess:
         resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
         assert resource_warnings == [], [str(w.message) for w in resource_warnings]
 
+    def test_app_import_progress_keeps_verification_alive_past_stall_window(
+        self, tmp_path: Path
+    ) -> None:
+        # Model a slow import graph, not just a stub printing progress. Space
+        # out fresh imports so the stage exceeds the stall window on its own.
+        root = tmp_path / "healthy-venv"
+        server = _write_probe_app(
+            root,
+            "import time\n"
+            "for i in range(10):\n"
+            "    time.sleep(0.9)\n"
+            "    __import__(f'local_operator.server.part{i}')\n"
+            "async def app(scope, receive, send):\n"
+            "    assert scope['method'] == 'GET' and scope['path'] == '/health'\n"
+            "    await send({'type': 'http.response.start', 'status': 200})\n"
+            "    await send({'type': 'http.response.body', 'body': b'ok'})\n",
+        )
+        for i in range(10):
+            (server / f"part{i}.py").touch()
+        report = verify_install_root(root, timeout_s=8.0)
+        assert report.ok, report.detail_lines()
+        assert report.version == "0.117.14"
+        assert report.dependency_issues == ()
+        assert report.runtime_error == ""
+        assert report.checks[-1] == "server /health: ok (HTTP 200)"
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX shell stub interpreter")
+    def test_inherited_output_handles_do_not_delay_probe_exit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Keep a bounded helper holding both outputs past leader exit. Defer
+        # group cleanup to simulate a descendant outside the reaper's reach,
+        # without actually detaching anything from our own group.
+        expired = tmp_path / "expired"
+        root = _write_stub_interpreter(
+            tmp_path / "inherited-venv",
+            "#!/bin/sh\n"
+            f"(sleep 10; touch {shlex.quote(str(expired))}) &\n"
+            "echo '__LOP_INSTALL_HEALTH_JSON__:{\"ok\":true}'\n",
+        )
+        reap = install_health._reap_process_group
+        groups: list[subprocess.Popen[bytes]] = []
+        monkeypatch.setattr(install_health, "_reap_process_group", groups.append)
+        try:
+            report = verify_install_root(root)
+            assert report.ok, report.detail_lines()
+            assert not expired.exists(), "waited for EOF from the inherited handles"
+        finally:
+            for process in groups:
+                reap(process)
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX shell stub interpreter")
+    def test_probe_that_stalls_after_progress_times_out_by_stall_window(
+        self, tmp_path: Path
+    ) -> None:
+        root = _write_stub_interpreter(
+            tmp_path / "stall-venv",
+            "#!/bin/sh\n" 'printf . >> "$LOP_HEALTH_PROGRESS"\n' "sleep 30\n",
+        )
+        started = time.monotonic()
+        report = verify_install_root(root, timeout_s=0.4)
+        elapsed = time.monotonic() - started
+        assert not report.ok
+        assert "timed out" in report.runtime_error
+        assert "without progress" in report.runtime_error
+        assert report.checks == ("probe: timed out (0.4s without progress)",)
+        assert elapsed < 10.0, elapsed
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX shell stub interpreter")
+    def test_probe_reporting_progress_forever_times_out_at_ceiling(self, tmp_path: Path) -> None:
+        root = _write_stub_interpreter(
+            tmp_path / "forever-venv",
+            "#!/bin/sh\n"
+            "while true; do\n"
+            '  printf . >> "$LOP_HEALTH_PROGRESS"\n'
+            "  sleep 0.05\n"
+            "done\n",
+        )
+        started = time.monotonic()
+        report = verify_install_root(root, timeout_s=1.0, ceiling_s=0.6)
+        elapsed = time.monotonic() - started
+        assert not report.ok
+        assert "timed out" in report.runtime_error
+        assert "absolute ceiling" in report.runtime_error
+        assert report.checks == ("probe: timed out (0.6s ceiling)",)
+        assert elapsed < 10.0, elapsed
+
 
 class TestGenerationPrePromotionAndRescueRetry:
     def test_unpatched_verify_blocks_promotion_of_broken_generation(
@@ -468,6 +585,42 @@ class TestGenerationPrePromotionAndRescueRetry:
         assert "lop install repair" in msg
         assert update_mod.current_generation() == good.resolve()
         assert [p.name for p in update_mod.generations_dir().iterdir()] == [good.name]
+
+    @pytest.mark.parametrize(
+        ("body", "failure"),
+        [
+            ("import os; os._exit(17)", "health probe exited 17"),
+            ("import time; time.sleep(60)", "8s without progress"),
+        ],
+    )
+    def test_crashed_or_stalled_app_never_replaces_current(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch, body: str, failure: str
+    ) -> None:
+        good = _make_generation("20261204T000001Z-good", "0.117.13")
+        update_mod.flip_pointer(good)
+        started = isolated_home / "started"
+
+        def build(argv: list[str], env: dict[str, str]) -> int:
+            assert update_mod.current_generation() == good.resolve()
+            _write_probe_app(
+                Path(env["UV_TOOL_DIR"]) / "local-operator",
+                f"with open({str(started)!r}, 'a') as f: f.write('.')\n" + body,
+            )
+            return 0
+
+        # Scale only the bounds. An unconditional 2 s heartbeat would mask the
+        # stalled app and force both attempts to hit the ceiling instead.
+        monkeypatch.setattr(
+            install_health,
+            "verify_install_root",
+            partial(verify_install_root, timeout_s=8, ceiling_s=24),
+        )
+        with pytest.raises(UpdateError, match="candidate runtime verification failed") as exc:
+            update_mod.install_into_generation(runner=build, version="0.117.14")
+        assert failure in str(exc.value)
+        assert started.read_text() == ".."
+        assert update_mod.current_generation() == good.resolve()
+        assert list(update_mod.generations_dir().iterdir()) == [good]
 
     def test_retries_once_with_rescue_flags_after_exit_failure(
         self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch

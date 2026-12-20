@@ -3,5 +3,9 @@
   "tui.provider_state.env_key": "clave del entorno",
   "tui.provider_state.needs_login": "requiere iniciar sesión",
   "tui.provider_state.local_ready": "servidor configurado",
-  "tui.provider_state.local_unconfigured": "configurar servidor"
+  "tui.provider_state.local_unconfigured": "configurar servidor",
+  "tui.provider_state.mfa_enrollment_required": "{org_name} exige verificación en dos pasos. Ejecuta /login radient para configurarla e iniciar sesión.",
+  "tui.provider_state.mfa_enrollment_required_generic": "Tu organización exige verificación en dos pasos. Ejecuta /login radient para configurarla e iniciar sesión.",
+  "tui.provider_state.mfa_reauth_required": "{org_name} exige un inicio de sesión verificado. Ejecuta /login radient para iniciar sesión con un código.",
+  "tui.provider_state.mfa_reauth_required_generic": "Tu organización exige un inicio de sesión verificado. Ejecuta /login radient para iniciar sesión con un código."
 }

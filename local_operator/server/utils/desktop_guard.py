@@ -38,6 +38,7 @@ read for ``share_again`` and ``revoke``); the routes run it with
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -57,6 +58,12 @@ SURFACE = "desktop"
 #: is already said on the screen that made it) -- the same filter ``guard_view.receipt_text``
 #: applies.
 RECEIPT_KINDS = frozenset({"grant", "widen"})
+
+#: One standalone safety stop at a time in this server (routes run on worker
+#: threads). Unserialized, a double click loses the claim race to its twin and
+#: reports a failure for a stop that succeeded; serialized, the second request
+#: reads the first one's settled state and is refused as "not active".
+_SAFETY_STOP = threading.Lock()
 
 
 class GuardRefusal(Exception):
@@ -83,7 +90,22 @@ def _require_available(root: Path) -> None:
 
 
 def _engine(error: Exception) -> GuardRefusal:
-    return GuardRefusal(409, getattr(error, "code", "") or "guard_refused", str(error))
+    code = getattr(error, "code", "") or "guard_refused"
+    if code in ("org_mfa_enrollment_required", "org_mfa_reauth_required"):
+        from local_operator.providers.failover import org_mfa_guidance
+
+        # Desktop Guard surface: instruct ``Sign in to Radient`` (never terminal
+        # or slash commands) and preserve HTTP 403 + code.
+        return GuardRefusal(
+            403,
+            code,
+            org_mfa_guidance(
+                code,
+                org_name=getattr(error, "org_name", None),
+                surface="desktop",
+            ),
+        )
+    return GuardRefusal(409, code, str(error))
 
 
 def _scopes(values: Any) -> list[str]:
@@ -124,10 +146,7 @@ def _org(state: surface.OrgState, host: Any, can_answer: bool) -> dict[str, Any]
         "can_share_again": surface.is_stopped(state) and can_answer,
         "work_safety_offered": state.safety_offer is not None,
         "work_safety_active": bool(state.safety_active),
-        "can_withdraw_work_safety": bool(
-            not state.safety_withdraw_pending
-            and (state.safety_active or state.safety_withdrawal is not None)
-        ),
+        "can_withdraw_work_safety": state.can_withdraw_safety,
     }
 
 
@@ -315,6 +334,11 @@ def revoke(root: Path, tenant: str, *, can_answer: bool) -> dict[str, Any]:
 
 def withdraw_work_safety(root: Path, tenant: str, *, can_answer: bool) -> dict[str, Any]:
     """``POST .../orgs/{tenant}/withdraw-safety``: standalone remove-only safety withdrawal."""
+    with _SAFETY_STOP:
+        return _withdraw_work_safety(root, tenant, can_answer=can_answer)
+
+
+def _withdraw_work_safety(root: Path, tenant: str, *, can_answer: bool) -> dict[str, Any]:
 
     from local_operator.guard.consent import (
         SCOPE_WORK_SAFETY,
@@ -322,12 +346,11 @@ def withdraw_work_safety(root: Path, tenant: str, *, can_answer: bool) -> dict[s
         GuardConsentRefused,
         default_transport,
     )
+    from local_operator.guard.optional_consent import Choice, OptionalConsent
 
     _require_available(root)
     state = _find(root, tenant)
-    if not (
-        state.safety_active or state.safety_withdrawal is not None or state.safety_withdraw_pending
-    ):
+    if not (state.can_withdraw_safety or state.safety_withdraw_pending):
         raise GuardRefusal(
             409,
             "guard_work_safety_not_active",
@@ -335,10 +358,24 @@ def withdraw_work_safety(root: Path, tenant: str, *, can_answer: bool) -> dict[s
         )
     host = GuardConsentHost(root, transport=lambda: default_transport(root))
     try:
-        outcome = host.withdraw_optional(tenant, SCOPE_WORK_SAFETY)
+        if isinstance(state.safety_withdrawal, Choice):
+            outcome = OptionalConsent(host).answer(
+                state.safety_withdrawal, yes=True, capability=can_answer, source="desktop"
+            )
+        else:
+            outcome = host.withdraw_optional(tenant, SCOPE_WORK_SAFETY)
     except GuardConsentRefused as error:
         raise _engine(error) from None
     done = outcome.status == "revoked"
+    # Only a durable compatibility stop can promise a retry. An unconfirmed
+    # typed write must not look like a local stop or a queued withdrawal.
+    if not done and (state.typed_choices is not None or not host.optional_withdraw_pending(tenant)):
+        from local_operator.i18n.keys import tui_guard
+        from local_operator.i18n.text import tr
+
+        raise GuardRefusal(
+            409, "guard_withdraw_failed", tr("tui.guard")(tui_guard.optional_failed())
+        )
     return {
         "tenant": tenant,
         "status": "revoked" if done else "withdraw_pending",

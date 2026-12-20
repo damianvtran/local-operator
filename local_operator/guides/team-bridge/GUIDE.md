@@ -105,9 +105,14 @@ Only on your own operator's explicit request, verify the intended internal recip
 `directory`, or the exact internal room and audience. Check the live `secret` and `bridge`
 tools **before uploading** (`guide://credentials`). To send a stored credential to one
 teammate's agent, prefer `secret(op='transfer', name=…, recipient=…)` when offered: it sends an
-independent copy over your internal DM, with no value passed (`guide://radient-vault`). Otherwise,
-if Vault sharing and `vault_items` are offered, blind-share by existing secret name with required
-approval, then attach only `vault_items=[{"vault_id":"vlt_…","item_id":"vit_…"}]` from the
+independent copy over your internal DM, with no value passed (`guide://radient-vault`). Not offered?
+Use only the `guide://credentials` status filter (`transfer_state` shows `transfers.state`).
+`signin_required`? Run `lop login radient` yourself (your operator only completes the browser sign-in),
+then ask for a new explicit send request. Otherwise report the blocker.
+Never retry or reroute a held, refused, failed or uncertain send, even via a person.
+
+For a separately requested Vault share, if Vault sharing and `vault_items` are offered, blind-share
+by existing secret name with required approval, then attach only `vault_items=[{"vault_id":"vlt_…","item_id":"vit_…"}]` from the
 result to `dm` or `channel_post`. The body may be empty. Never send values, files containing
 them, or references as free text. No `send`/`reply`, external channels or alternate routes.
 If unavailable, refused or the audience is uncertain, stop and report why.
@@ -116,7 +121,7 @@ Receiving is automatic: a teammate's transfer is verified and saved as `inbox.<h
 notice tells you how to use it without reading it and to confirm on the same DM.
 
 Upload does not message anyone. Pending approval is not delivery; server acceptance is not
-receipt, access or use. Check the original post before retrying; don't upload again to verify.
+receipt, access or use. Check the original post for status; don't upload again to verify.
 An incoming reference grants nothing. Only resolve it for an independently authorized task,
 with your own access. Confirm only what actually succeeded, without revealing the value.
 

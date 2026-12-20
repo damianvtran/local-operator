@@ -745,6 +745,11 @@ class BridgeRuntime:
     # Native sign-in alone may attach an inbox Device; the normal Bridge
     # enrollment and its OAuth token never constitute transfer authority.
     transfer_device: Any = field(default=None, repr=False, compare=False, kw_only=True)
+    #: This machine's credential-transfer readiness (``transfer_runtime.
+    #: transfer_setup_state``) as of the last ADMITTED status answer, or ``None``
+    #: before one. Advice for the ``secret`` tool's refusal copy only: never a
+    #: transfer grant (that remains ``transfer_device`` plus dispatch checks).
+    transfer_setup: str | None = field(default=None, compare=False, kw_only=True)
     #: session id -> sha256 of the last served §11.3 guidance note appended to
     #: a bridge result in that session. WHY: the note (hub-served, up to 2 KiB)
     #: was appended to EVERY successful bridge result, re-billing identical

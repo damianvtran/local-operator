@@ -48,6 +48,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from local_operator.guardrails import expansion_tripwire
 from local_operator.guardrails.classify import (
     HOLD_BUSY,
     HOLD_CHANGES,
@@ -295,6 +296,9 @@ class GuardOutcome:
     # Host facts, not names or refusal text (a user rule can collide with
     # either). Never copied into the result or consulted by enforcement.
     report_basis: str = ""
+    # Local evidence only. A static block, error or missing verdict is never a
+    # discretionary policy denial, even if it has a user-defined rule name.
+    discretionary_denial: bool = field(default=False, repr=False, compare=False)
 
 
 #: The keys whose non-default value LOOSENS the guard (S5/R10). Each is
@@ -1294,18 +1298,24 @@ def _no_ledger_fact(
 
 @dataclass
 class DeleteCase:
-    """Everything the judge is told about a HIGH delete, and how its ALLOW is checked.
+    """Provenance, evidence, ledger, and operator facts for a flagged delete.
 
-    Built ONCE per call so the brief the judge reads and the verification of
-    its answer use the same evidence ids and the same operator rows.
+    Built ONCE per call to supply deterministic facts for System 1 and
+    context-free fallback triage, and to drive deterministic own-creation
+    fast-allow (``evidence_basis``).
     """
 
-    #: Concrete on-disk paths an ALLOW must cover (globs expanded to matches).
+    #: Concrete on-disk paths of the flagged targets (globs expanded to
+    #: matches): the targets the fast-allow checks (``evidence_basis``) must
+    #: re-verify. Only ``verify()`` (a test-only helper, never a post-judge
+    #: veto) asks a judge answer's citations to cover them.
     paths: list[str]
     #: Paths only the operator's own words can cover (overridden CRITICAL).
     operator_only: frozenset[str]
-    #: Flagged targets no citation can cover (opaque, unresolved, a glob with
-    #: no match). Judged as before this change: context-free, plain ALLOW.
+    #: Flagged targets no deterministic check can cover (opaque, unresolved, a
+    #: glob with no match): they keep the call off the fast-allow paths, so the
+    #: judge decides it. That no citation covers them matters only inside
+    #: ``verify()`` (test-only helper, not a post-judge veto).
     unverifiable: list[str]
     operator: Any
     evidence: Any
@@ -1316,7 +1326,10 @@ class DeleteCase:
     stop: tuple[str, ...]
     home: str
     cwd: str | None
-    #: Whose creation ledger an ``ALLOW ledger`` citation is checked against.
+    #: The calling session: whose asks the deterministic approval checks read
+    #: (``_approving_ask``, ``evidence_basis``). Only ``verify()`` (test-only
+    #: helper, not a post-judge veto) checks an ``ALLOW ledger`` citation
+    #: against this session's creation ledger.
     session_id: str = ""
     #: Every protected state root (``ledger_record``'s refusal bar).
     state_roots: tuple[str, ...] = ()
@@ -1457,12 +1470,16 @@ class DeleteCase:
         forked: bool = False,
         scope_eligible: frozenset[str] = frozenset(),
     ) -> tuple[str, str]:
-        """``(basis, missing)``: what verified each path, and what did not verify.
+        """``(basis, missing)``: deterministic citation-verification helper.
+
+        Retained for unit tests and explicit callers; intentionally NOT called
+        as a post-judge veto in ``_decide_delete`` (post-``#5464``, System 1
+        and the context-free fallback judge make the final decision).
 
         The answer's first line may cite ``evidence=e1,e2``, ``ask=a-1234`` and
         ``operator``. A path verifies when a cited evidence call re-verifies
         (``evidence.verify``), a cited ask that the store proved names it, or a
-        cited direct operator row names it. ``missing`` non-empty → block.
+        cited direct operator row names it. ``missing`` non-empty → unverified.
         """
         import re
 
@@ -2825,6 +2842,13 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
         for r in verdict.flagged_targets
         if r.target.pattern is not None and r.target.path is not None
     )
+    # The expansion tripwire raises a call with no target to name, so without
+    # this line the judge saw only LOW-ranked targets (or "an unresolvable
+    # target") and never learned which part the guard could not examine
+    # (review R1-m2). The reason is generic: construct kinds, no command text.
+    facts.extend(
+        f"whole command: {r}" for r in verdict.reasons if r.startswith(expansion_tripwire.REASON)
+    )
     excluded = ", ".join(f"{n} {kind}" for kind, n in sorted(operator.excluded.items()))
     return DeleteCase(
         session_id=ctx.session_id,
@@ -3158,8 +3182,13 @@ async def _run_review(
     system1: System1Reviewer | None,
     judge: JudgeCall | None,
     timeout_s: float,
-) -> tuple[bool, str, float, bool, str, str]:
+) -> tuple[bool, str, float, bool, str, str, bool]:
     """Run System 1 first, falling back to the context-free chat ``judge`` on ``None``.
+
+    The last element is ``JudgeResult.unavailable``: the fallback judge call
+    failed and the guard's wrapper answered its fail-closed BLOCK. It never
+    changes ``no_verdict`` (and so the refusal text or ``report_basis``); only
+    the discretionary-denial evidence reads it.
 
     Enforces one end-to-end deadline across System 1 and the fallback judge:
     * When both ``system1`` and ``judge`` are present, split the total budget
@@ -3202,6 +3231,7 @@ async def _run_review(
                     False,
                     s1_res.category,
                     note,
+                    False,
                 )
     fb_remaining = deadline - time.monotonic()
     if fb_remaining <= 0:
@@ -3213,6 +3243,7 @@ async def _run_review(
             True,
             "",
             "no-verdict",
+            False,
         )
     fallback = await run_judge(fallback_brief, judge, timeout=fb_remaining)
     return (
@@ -3222,6 +3253,7 @@ async def _run_review(
         fallback.no_verdict,
         "",
         "fallback-judge" if not fallback.no_verdict else "no-verdict",
+        fallback.unavailable,
     )
 
 
@@ -3427,7 +3459,7 @@ async def _decide_delete(
         target_facts=review_facts,
         evidence=case.evidence.describe(),
     )
-    allowed, reason, latency_s, no_verdict, category, reviewer_note = await _run_review(
+    allowed, reason, latency_s, no_verdict, category, reviewer_note, _ = await _run_review(
         s1_request=s1_request,
         fallback_brief=fallback_brief,
         system1=system1,
@@ -3533,7 +3565,7 @@ async def _verb_mismatch_review(
         target_facts=facts,
         system=VERB_MISMATCH_SYSTEM_PROMPT,
     )
-    allowed, reason, latency_s, no_verdict, _category, reviewer_note = await _run_review(
+    allowed, reason, latency_s, no_verdict, _category, reviewer_note, _ = await _run_review(
         s1_request=s1_request,
         fallback_brief=fallback_brief,
         system1=system1,
@@ -3627,7 +3659,7 @@ async def _policy_write_review(
         target_facts=facts,
         system=POLICY_WRITE_SYSTEM_PROMPT,
     )
-    allowed, reason, latency_s, no_verdict, _category, reviewer_note = await _run_review(
+    allowed, reason, latency_s, no_verdict, _category, reviewer_note, _ = await _run_review(
         s1_request=s1_request,
         fallback_brief=fallback_brief,
         system1=system1,
@@ -4093,13 +4125,14 @@ async def _check_tool_call(
             operator_words=operator_words,
             excluded=excluded,
         )
-        allowed, reason, latency_s, no_verdict, _category, reviewer_note = await _run_review(
+        review = await _run_review(
             s1_request=s1_request,
             fallback_brief=fallback_brief,
             system1=system1,
             judge=judge,
             timeout_s=settings.judge_timeout_s,
         )
+        allowed, reason, latency_s, no_verdict, _category, reviewer_note, unavailable = review
         _journal(
             rule.name,
             "rule",
@@ -4121,6 +4154,10 @@ async def _check_tool_call(
                 rule=rule.name,
                 risk="rule",
                 destructive=bool(outcome and outcome.destructive),
+                # A failed review call (no verdict, or the wrapper's
+                # fail-closed BLOCK) is an outage, never friction.
+                discretionary_denial=not (no_verdict or unavailable)
+                and not (outcome and outcome.destructive),
             )
     if warnings or outcome is not None:
         base = outcome or GuardOutcome(blocked=False)
@@ -4186,8 +4223,9 @@ _DESKTOP_SIGN_ROUTES = re.compile(
 )
 #: The consent engine's in-process entry points (security S-2).
 _GUARD_ENGINE = re.compile(
-    r"(?i)\b(GuardConsentHost|accept_signed|guard\.(consent|consent_op|install_key)\b|"
-    r"guard\s+import\s+[\w\s,()]*\b(consent|consent_op|install_key)\b)"
+    r"(?i)\b(GuardConsentHost|OptionalConsent|accept_signed|signed_grant|"
+    r"guard\.(consent|optional_consent|consent_op|install_key)\b|"
+    r"guard\s+import\s+[\w\s,()]*\b(consent|optional_consent|consent_op|install_key)\b)"
 )
 #: A shell running an interpreter on inline code: ``python -c``, ``python -``,
 #: a heredoc, or a pipe into python. A bare ``grep``/``rg``/``pytest`` is not.

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import dataclasses
 import inspect
 import logging
@@ -14777,8 +14778,14 @@ class OperatorApp(App[None]):
         result: asyncio.Future[Any] = loop.create_future()
         task: asyncio.Task[Any] | None = None
 
+        # Textual's callback runs in its own context. Bridge ONLY this
+        # observation, not the origin task's authority or other ContextVars.
+        evidence = sys.modules.get("local_operator.guard.approval_evidence")
+        observation = evidence.relay() if evidence is not None else contextlib.nullcontext()
+
         async def run_gate() -> Any:
-            return await build()
+            with observation:
+                return await build()
 
         def start() -> None:
             nonlocal task
@@ -29247,6 +29254,8 @@ class OperatorApp(App[None]):
                 title=tool_name,
                 sensitive_reference=sensitive_reference,
             ):
+                if evidence := sys.modules.get("local_operator.guard.approval_evidence"):
+                    evidence.gate_result(source.session, automatic=True)
                 return True
             # Auto without foreground authority is not Ask. Do not substitute
             # a card (or a mobile notification) for a missing grant.
@@ -29363,10 +29372,22 @@ class OperatorApp(App[None]):
         self._show_sidebar_connection(source)
         if not prompt.answered:
             self._notify_mobile_approval_pending(prompt)
+            # A request_approval call or span alone also counts Auto. Only the
+            # foreground tool card actually waiting here is a measured pause.
+            if job_id is None and "local_operator.guard.work_runtime" in sys.modules:
+                try:
+                    from local_operator.guard.work_runtime import note_tool_wait
+
+                    note_tool_wait(getattr(source.session, "session_id", ""))
+                except Exception:  # never let optional diagnostics decide an approval
+                    logger.debug("Guard tool wait not recorded")
         # The turn is now parked on the user, and the working line says so —
         # this is the one wait in a turn that the agent is not responsible for.
         self._refresh_working_activity()
         try:
+            evidence = sys.modules.get("local_operator.guard.approval_evidence")
+            if evidence is not None and job_id is None and not prompt.answered:
+                evidence.gate_result(source.session, automatic=False)
             return await prompt.wait()
         finally:
             # Clear the registration BEFORE unmounting. `_unmount_prompt` hands
@@ -29542,7 +29563,14 @@ class OperatorApp(App[None]):
         # how a session gets abandoned.
         self._refresh_working_activity()
         try:
-            return await future
+            evidence = sys.modules.get("local_operator.guard.approval_evidence")
+            wait = (
+                evidence.ask_wait(source.session)
+                if evidence is not None and not future.done()
+                else contextlib.nullcontext()
+            )
+            with wait:
+                return await future
         except asyncio.CancelledError:
             # The tool call was cancelled out from under the question (steering,
             # a stop, or teardown). Take the card down: a question left up for a
@@ -52266,7 +52294,10 @@ class OperatorApp(App[None]):
             # cut the provider id at 150 (QA round 1, Q1); the generic access
             # note degrades to `N hidden…` instead, which still says rows hid.
             status=_status_line(
-                _reauth_status(statuses),
+                _reauth_status(
+                    statuses,
+                    auth_store=getattr(self._providers, "auth_store", None),
+                ),
                 note,
                 _catalogue_status(statuses),
                 self._owner_catalogue_clipped_note(),
@@ -54383,14 +54414,20 @@ class OperatorApp(App[None]):
                     expires = row.data.get("expires")
                     state = "expired" if expires is not None and int(expires) < now_ms else "active"
                     if (
-                        row.provider == "google-ai-ultra"
+                        row.provider in ("google-ai-ultra", "radient")
                         and AuthStore._grant_dead_at(row.data) is not None
                     ):
                         from local_operator.providers.auth_cli import (
                             _sign_in_required_state,
                         )
+                        from local_operator.providers.auth_store import (
+                            GRANT_DEAD_REASON_KEY,
+                        )
 
-                        state = _sign_in_required_state(None)
+                        raw_reason = row.data.get(GRANT_DEAD_REASON_KEY)
+                        state = _sign_in_required_state(
+                            raw_reason if isinstance(raw_reason, str) and raw_reason else None
+                        )
                     detail = f"oauth · {state} · {identity}"
                     if selected is not None and row.id == selected.id:
                         detail += (
@@ -61727,6 +61764,7 @@ class OperatorApp(App[None]):
         from local_operator.providers.oauth.callback_server import (
             LoginCancelledError,
             LoginDeferredError,
+            LoginDeniedError,
         )
         from local_operator.providers.oauth.radient import RadientLoginDisabled
 
@@ -61902,6 +61940,27 @@ class OperatorApp(App[None]):
                     f"login cancelled. {stopped}retry with /login {provider}",
                     "info",
                 )
+        except LoginDeniedError:
+            # Browser-side ?error=access_denied (user canceled consent or backed
+            # out of inline MFA setup): render calm neutral info notice rather
+            # than red "login failed" error (RFC §5.3 / D-4).
+            from local_operator.i18n.keys import cli_login
+            from local_operator.i18n.messages import render_record
+            from local_operator.i18n.text import active_locale
+            from local_operator.tui.i18n_status import wrapped_display_rows
+
+            denied_msg = cli_login.denied()
+            record = render_record(denied_msg.code, dict(denied_msg.params), locale=active_locale())
+            if record.source_locale == "ur":
+                self._append_block(
+                    NoticeBlock(
+                        record.text,
+                        "info",
+                        display_rows=lambda _raw, cells: wrapped_display_rows(record, cells, ()),
+                    )
+                )
+            else:
+                await notice(record.text, "info")
         except RadientLoginDisabled:
             # A preserved disablement is an OUTCOME: the sign-in WAS verified, so
             # the catch-all's red "login failed" contradicted the sentence it
@@ -67635,6 +67694,39 @@ class OperatorApp(App[None]):
         or assistant message has retired the splash, the same event is
         just another transcript line.
         """
+        # Radient org-MFA fallback notices carry a non-deferred TUI key on
+        # ``message.code`` so the TUI renders the slash-command banner
+        # (``/login radient``, never ``lop login radient``) on both the splash
+        # screen and the transcript. Keep raw prose (display=False) until final
+        # paint/wrap so Urdu bidi isolates stay balanced on every wrapped row
+        # and ``/login radient`` stays an unbreakable wrap atom (D-2 / D-3).
+        mfa_record = None
+        mfa_spans = ()
+        mfa_headline: str | None = None
+        if message.code:
+            from local_operator.tui.provider_state import (
+                MFA_NOTICE_CODE_TO_REASON,
+                mfa_reauth_record,
+            )
+
+            mfa_reason = MFA_NOTICE_CODE_TO_REASON.get(message.code)
+            if mfa_reason is not None:
+                from local_operator.i18n.text import active_locale
+                from local_operator.providers.auth_cli import _sign_in_required_state
+
+                raw_org = (
+                    message.params.get("org_name") if isinstance(message.params, dict) else None
+                )
+                built = mfa_reauth_record(
+                    mfa_reason,
+                    raw_org if isinstance(raw_org, str) else None,
+                    locale=active_locale(),
+                )
+                if built is not None:
+                    mfa_record, mfa_spans = built
+                    mfa_headline = getattr(message, "headline", "") or _sign_in_required_state(
+                        mfa_reason, locale=active_locale()
+                    )
         # `_welcome_pending` is the same fact mid-swap: the replacement is
         # empty and the splash is about to come back, so a preflight notice
         # must not land as a transcript row that the splash then sits on.
@@ -67642,8 +67734,39 @@ class OperatorApp(App[None]):
             # The emitter's own headline when it has one, rather than a blind
             # 35-cell cut of the sentence (design round 1, D3). See
             # `NoticeEvent.headline`.
-            self._announce_on_splash(
-                message.text, message.kind, headline=getattr(message, "headline", "") or None
+            splash_text = mfa_record.text if mfa_record is not None else message.text
+            splash_headline = mfa_headline or getattr(message, "headline", "") or None
+            self._announce_on_splash(splash_text, message.kind, headline=splash_headline)
+            return
+        if mfa_record is not None:
+            from local_operator.tui.i18n_status import strip_display_controls
+            from local_operator.tui.i18n_status import (
+                wrapped_display_rows as mfa_wrapped_display_rows,
+            )
+            from local_operator.tui.widgets.transcript import _wrap_notice_atoms
+
+            record = mfa_record
+            spans = mfa_spans
+
+            def mfa_display_rows(_raw: str, cells: int) -> list[str] | None:
+                if record.source_locale != "ur":
+                    return None
+                try:
+                    return mfa_wrapped_display_rows(record, cells, spans)
+                except ValueError:
+                    clean = strip_display_controls(record.text)
+                    return [
+                        f"\u2067{line}\u2069"
+                        for line in _wrap_notice_atoms(clean, cells, ("/login radient",))
+                    ]
+
+            self._append_block(
+                NoticeBlock(
+                    record.text,
+                    message.kind,
+                    wrap_atoms=("/login radient",),
+                    display_rows=mfa_display_rows,
+                )
             )
             return
         if message.code in {
@@ -70195,7 +70318,9 @@ def _splash_toast_headline(text: str, headline: str | None = None) -> str:
     """
     if headline:
         return headline
-    body = " ".join(text.split())
+    from local_operator.tui.i18n_status import strip_display_controls
+
+    body = " ".join(strip_display_controls(text).split())
     if not body:
         return "Notice"
     marker = "falling back to "
@@ -71084,7 +71209,7 @@ def _catalogue_status(statuses: dict[str, str]) -> str:
     return " · ".join(bits)
 
 
-def _reauth_status(statuses: dict[str, str]) -> str:
+def _reauth_status(statuses: dict[str, str], *, auth_store: Any = None) -> str:
     """Footer clause naming each provider whose STORED sign-in is dead.
 
     ``reauth_required`` is a provider the user DID sign in to whose stored grant
@@ -71093,8 +71218,9 @@ def _reauth_status(statuses: dict[str, str]) -> str:
     access filter — so `_catalogue_rows` counts nothing for it, and without this
     clause the picker showed the bundled rows with no hint that every turn on
     them would fail until a fresh ``/login``. One clause per provider, in the
-    welcome screen's own audited words (``not logged in — /login <id>``), so the
-    user gets the exact command; the provider id is the command's argument.
+    welcome screen's own audited words (``not logged in — /login <id>``), or
+    for Radient org-enforced MFA the dedicated TUI two-step verification banner
+    (always instructing ``/login radient``, never ``lop login radient``).
 
     Separate from `_catalogue_status` because of WHERE it goes: the caller puts
     it first in the status, ahead of the access note. ``model_picker._fit_clauses``
@@ -71107,10 +71233,26 @@ def _reauth_status(statuses: dict[str, str]) -> str:
     # module already defers its other imports from it to the call sites.
     from local_operator.providers.controller import REAUTH_REQUIRED_STATUS
 
-    return " · ".join(
-        _t_welcome(tui_welcome.status_login_required(provider=provider))
-        for provider in sorted(p for p, s in statuses.items() if s == REAUTH_REQUIRED_STATUS)
-    )
+    clauses: list[str] = []
+    for provider in sorted(p for p, s in statuses.items() if s == REAUTH_REQUIRED_STATUS):
+        clause: str | None = None
+        if auth_store is not None:
+            from local_operator.i18n.text import active_locale
+            from local_operator.providers.auth_cli import _sign_in_required_state
+            from local_operator.providers.failover import dead_grant_context
+            from local_operator.providers.oauth.callback_server import (
+                ORG_MFA_REAUTH_REASONS,
+            )
+
+            dead, reason, _org_name = dead_grant_context(auth_store, provider)
+            if dead and reason in ORG_MFA_REAUTH_REASONS:
+                # Concise ` — ` clause matching ModelPicker's footer grammar
+                # (raw prose; ModelPicker applies post-fit Urdu isolation so
+                # narrowing/truncation never splits isolates or clips `/login radient`).
+                short_label = _sign_in_required_state(reason, locale=active_locale())
+                clause = f"{short_label} \u2014 /login radient"
+        clauses.append(clause or _t_welcome(tui_welcome.status_login_required(provider=provider)))
+    return " · ".join(clauses)
 
 
 def _status_line(*bits: str) -> str:

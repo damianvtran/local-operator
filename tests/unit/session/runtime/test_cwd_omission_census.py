@@ -19,7 +19,10 @@ import pytest
 # Function identities, not line numbers: source formatting cannot waive the
 # guard. Reasons make every retained default reviewable in the producer census.
 SAFE_DEFAULTS = {
-    ("guardrails/classify.py", "classify_bash"): (
+    # PR 5076 moved the resolver's body (and this fallback) out of
+    # ``classify_bash`` into ``_classify_bash_text`` so a final raise-only
+    # pass can wrap it; the same line, re-keyed to its new function.
+    ("guardrails/classify.py", "_classify_bash_text"): (
         "HOME is a protected-path expansion root for static classification, not a spawn cwd"
     ),
     # Guardrail provenance (PR 3565): pure path resolution for a ranking or

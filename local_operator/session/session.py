@@ -21491,6 +21491,9 @@ class Session:
             # Boot admission may have learned the hub capability AFTER the
             # factory built the session. Never change a published turn's prefix.
             self._reconcile_bridge_tool()
+            # A `lop login radient` in ANOTHER process may have published this
+            # machine's transfer device since construction: offer `transfer` now.
+            self._reconcile_transfer_device()
             self._published_tools = self._publishable(self._tools)
         return self._published_tools
 
@@ -27258,6 +27261,86 @@ class Session:
         if owner:
             self._merge_capability_tools(("bridge",))
 
+    def _reconcile_transfer_device(self) -> None:
+        """Pick up a transfer device published after this session was built.
+
+        The device is resolved once at construction, and the only producer is a
+        fresh Radient sign-in -- usually ``lop login radient`` in another
+        process, run because this very session told the operator to. Without
+        this the agent kept lacking ``secret(op='transfer')`` until the session
+        was reopened. Runs at the per-turn inventory boundary, so the verb
+        enters the NEXT published array and never changes a published prefix.
+
+        Same audience as the construction-time extension plus the Bridge
+        binding guards: owner-prompted, UI-hosted, top-level sessions only --
+        never a subagent, job, side conversation or agent-opened session. It
+        only extends a ``secret`` tool the session already holds. Cheap when
+        nothing changed: a zero-DB ``has_transfer_state`` stat first, and a
+        device file whose stat signature already failed to load is not re-read.
+        """
+        runtime = getattr(self, "bridge_runtime", None)
+        if (
+            runtime is None
+            or getattr(runtime, "transfer_device", None) is not None
+            or not self._owner_prompt_consent
+            or not self._has_ui
+            or self._origin_parent_session_id
+            or self._parent_session_ref is not None
+            or self._parent_session_id
+            or self._job_id is not None
+            or self._side_conversation
+            or getattr(runtime, "session_id", None) != self._session_id
+        ):
+            return
+        held = next((tool for tool in self._tools if tool.name == "secret"), None)
+        if held is None:
+            return
+        try:
+            from local_operator.vault_agent.transfer_runtime import (
+                has_transfer_state,
+                load_transfer_device,
+                sync_setup_notice,
+                transfer_devices_path,
+            )
+
+            config_dir = Path(runtime.config_dir)
+            if not has_transfer_state(config_dir):
+                return
+            try:
+                stat = transfer_devices_path(config_dir).lstat()
+                # The writer replaces the file atomically (new inode); ctime and
+                # mtime also cover an in-place rewrite within one size.
+                signature: tuple[int, int, int, int] | None = (
+                    stat.st_ino,
+                    stat.st_mtime_ns,
+                    stat.st_ctime_ns,
+                    stat.st_size,
+                )
+            except OSError:
+                signature = None  # live in-process device only: always load
+            if signature is not None and signature == getattr(
+                self, "_transfer_probe_signature", None
+            ):
+                return
+            device = load_transfer_device(config_dir, runtime.owner)
+            if device is None:
+                self._transfer_probe_signature = signature
+                return
+            from local_operator.tools.secret_tool import with_transfer_schema
+
+            runtime.transfer_device = device
+            runtime.transfer_setup = "ready"
+            extended = with_transfer_schema(held, self._build_tool_context())
+            if extended is not held:
+                self.refresh_tools(
+                    [extended if tool is held else tool for tool in self._tools],
+                    republish=False,
+                )
+            # Retire the "sign in once more" notice this machine no longer needs.
+            sync_setup_notice(config_dir, self._session_id, "ready")
+        except Exception:  # noqa: BLE001 - a missing verb is the safe direction
+            logger.debug("transfer device reconcile failed code=reconcile_failed")
+
     def _reconcile_notify_tool(self) -> None:
         """Apply external authority changes at the next turn's inventory boundary.
 
@@ -28893,9 +28976,21 @@ class Session:
         self,
         text: str,
         kind: Literal["info", "warning", "error"] = "warning",
+        *,
+        code: str = "",
+        params: dict[str, Any] | None = None,
+        headline: str = "",
     ) -> None:
         """Bridge provider-routing diagnostics onto the session event stream."""
-        await self._emit(NoticeEvent(text=text, kind=kind))
+        await self._emit(
+            NoticeEvent(
+                text=text,
+                kind=kind,
+                code=code,
+                params=dict(params or {}),
+                headline=headline,
+            )
+        )
 
     async def _on_fast_refused(self, selector: str, message: str) -> None:
         """A provider refused fast mode; take the session's own dial off.

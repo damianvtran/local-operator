@@ -918,11 +918,16 @@ def test_status_read_carries_the_install_id_once_one_exists(root: Path, fx: _Fix
     store = MemoryKeyStore()
     host = _grant(root, fx, store, ["decisions"])
     client.guard_status(TENANT, install_id=host.install_id())
+    client.guard_status(TENANT, install_id=host.install_id(), offers=C.TYPED_OPTIONAL_OFFERS)
     with fx.lock:
         paths = [r["path"] for r in fx.requests if r["path"].startswith("/v1/guard/status")]
+    # Neither an account read nor an install ID advertises processor support.
+    # Pin the raw queries for an untyped client and the typed host separately.
     assert paths == [
         f"/v1/guard/status?tenant={TENANT}",
         f"/v1/guard/status?tenant={TENANT}&install_id={host.install_id()}",
+        f"/v1/guard/status?tenant={TENANT}&install_id={host.install_id()}"
+        "&offers=guard_work_safety_v1%2Cadvisory_processor%2Cguard_ai_review_v1",
     ]
 
 

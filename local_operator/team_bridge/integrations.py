@@ -287,6 +287,20 @@ def map_refusal(refusal: BridgeRefusal, *, org_name: str = "") -> IntegrationRef
 
     code = refusal.code
     status = refusal.http_status
+    if status == 403 and code in ("org_mfa_enrollment_required", "org_mfa_reauth_required"):
+        from local_operator.providers.failover import org_mfa_guidance
+        from local_operator.providers.oauth.callback_server import (
+            extract_org_mfa_org_name,
+            sanitize_org_name,
+        )
+
+        enforcing_org = extract_org_mfa_org_name(refusal.details) or sanitize_org_name(org_name)
+        return IntegrationRefusal(
+            "sign_in_required",
+            org_mfa_guidance(code, org_name=enforcing_org, surface="wire", locale="en"),
+            code=code,
+            http_status=status,
+        )
     org = f"“{org_name}”" if org_name else "this organization"
     if code == "team_plan_required":
         trial = bool((refusal.details or {}).get("trial_available"))

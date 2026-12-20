@@ -475,7 +475,7 @@ async def test_eval_verb_mismatch_review_basis_and_fail_closed(tmp_path: Path) -
     assert evidence.basis(eval_tool, EVAL, prior_blocked) is None
 
     async def allowing_judge(_system: str, _prompt: str) -> str:
-        return "ALLOW: operator explicitly requested this action."
+        return "ALLOW"
 
     allowed = await check_tool_call(
         "eval",

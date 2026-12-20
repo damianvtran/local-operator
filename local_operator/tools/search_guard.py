@@ -342,6 +342,15 @@ class Lexed:
     #: must still prove they recursively walk that substitution before omitting
     #: the duplicate; split/unclosed substitutions deliberately remain False.
     nested_bodies: list[list[bool]] = field(default_factory=list)
+    #: ``(start, end, owner)`` for every body whose opener's delimiter was
+    #: QUOTED (``<<'EOF'``, ``<<"EOF"``, ``<<E'O'F``): offsets into the command,
+    #: and the index in ``segments`` of the segment holding the opener. Bash
+    #: expands nothing in such a body; it is data unless the program reading
+    #: it is a shell, which is why the owner is recorded. Only bodies this pass
+    #: closed are listed (an unterminated one stays text, fail closed). Read by
+    #: the delete guard's expansion tripwire, which must not mistake a script
+    #: written to a file for code this command runs.
+    quoted_body_spans: list[tuple[int, int, int]] = field(default_factory=list)
 
 
 #: Frames of :func:`lex`'s context stack. A QUOTE frame suppresses operators,
@@ -445,6 +454,9 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
     # (delimiter, owning segment index, inside substitution, retain ownership)
     # for openers awaiting the next newline.
     pending: list[tuple[str, int, bool, bool, tuple[int, int] | None]] = []
+    # Parallel to ``pending``: was the opener's delimiter word quoted?
+    pending_quoted: list[bool] = []
+    quoted_spans: list[tuple[int, int, int]] = []
     piped = False
     word_start = True
     unterminated_heredoc = False
@@ -612,6 +624,10 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
                 delim, end = opener
                 sub_owner = stack.sub_owners[0] if stack.sub_owners else None
                 pending.append((delim, len(segments), stack.subs > 0, not quoted(), sub_owner))
+                # Any quote in the word disables expansion in the body
+                # (``heredoc_opener`` refuses ``$``/``\``, so only quotes).
+                word = command[i:end]
+                pending_quoted.append("'" in word or '"' in word)
                 buf.append(command[i:end])
                 i = end
                 word_start = False
@@ -622,13 +638,19 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
             resume = i
             captured: list[tuple[str, int, bool, bool, tuple[int, int] | None]] = []
             ok = True
-            for delim, owner, in_sub, retain_owned, sub_owner in pending:
+            spans: list[tuple[int, int, int]] = []
+            for (delim, owner, in_sub, retain_owned, sub_owner), is_quoted in zip(
+                pending, pending_quoted, strict=True
+            ):
                 lines: list[str] = []
                 found = False
+                body_start = pos
                 while pos <= n:
                     end = command.find("\n", pos)
                     line = command[pos : end if end != -1 else n]
                     if line.strip() == delim:
+                        if is_quoted:
+                            spans.append((body_start, pos, owner))
                         resume = end if end != -1 else n
                         pos = resume + 1
                         found = True
@@ -642,7 +664,9 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
                     break
                 captured.append(("\n".join(lines), owner, in_sub, retain_owned, sub_owner))
             pending = []
+            pending_quoted = []
             if ok:
+                quoted_spans.extend(spans)
                 if any(in_sub for _b, _o, in_sub, _r, _s in captured):
                     # R9-1: an opener inside ``$(…)``/backticks belongs to the
                     # command INSIDE the substitution (``x="$(bash <<EOF …)"``),
@@ -711,6 +735,7 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
         segments=segments,
         bodies=[owned.get(k, []) for k in range(len(segments))],
         open=bool(stack) or bool(pending) or unterminated_heredoc or arith_heredoc,
+        quoted_body_spans=quoted_spans,
         nested_bodies=[
             [
                 sub is not None and sub[1] == k and stack.closed_subs.get(sub[0]) == k

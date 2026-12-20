@@ -341,6 +341,41 @@ async def _admission_fetch(runtime: BridgeRuntime) -> None:
     state, note = _admission_from_payload(payload, runtime.owner)
     runtime.admission = state
     runtime.admission_note = note
+    if state == "admitted":
+        await _note_transfer_setup(runtime, payload)
+
+
+async def _note_transfer_setup(runtime: BridgeRuntime, payload: Any) -> None:
+    """Record credential-transfer readiness from this admitted answer.
+
+    Existing Team members who signed in before transfers went live have no
+    transfer device, and only a fresh browser sign-in can make one (the
+    approved trust boundary). This status answer is the one place a session
+    already learns whether the hub advertises transfers, so readiness is read
+    here: a one-time inbox notice tells the operator, and the ``secret`` tool's
+    refusal copy can point the agent at ``lop login radient``. Advice only --
+    admission is already settled above and never depends on this.
+    """
+
+    features = payload.get("features") if isinstance(payload, Mapping) else None
+    config_dir = Path(runtime.config_dir)
+    session_id = str(runtime.session_id or "")
+
+    def read_and_notify() -> str:
+        from local_operator.vault_agent.transfer_runtime import (
+            sync_setup_notice,
+            transfer_setup_state,
+        )
+
+        setup = transfer_setup_state(config_dir, features=features)
+        sync_setup_notice(config_dir, session_id, setup)
+        return setup
+
+    try:
+        # Off the loop: the store, the device file and the inbox are disk reads.
+        runtime.transfer_setup = await asyncio.to_thread(read_and_notify)
+    except Exception:  # noqa: BLE001 - advice cannot cost an admission
+        logger.debug("bridge: transfer setup unread code=setup_failed")
 
 
 async def _channels_admission_fetch(

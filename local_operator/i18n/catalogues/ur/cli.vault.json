@@ -55,5 +55,8 @@
   "cli.vault.sync_received": "رسائی Local Operator کو بھیج دی گئی ہے۔ نتیجہ جانچنے کے لیے ٹرمینل پر واپس جائیں۔",
   "cli.vault.sync_receiver_failed": "رسائی Local Operator کو نہیں بھیجی جا سکی۔ دوبارہ کوشش کے لیے {command} چلائیں۔",
   "cli.vault.transfer_sent_title": "کریڈینشل بھیج دی گئی",
-  "cli.vault.transfer_sent_body": "کریڈینشل `{name}`، {recipient} کے ایجنٹ کو بھیج دی گئی۔"
+  "cli.vault.transfer_sent_body": "کریڈینشل `{name}`، {recipient} کے ایجنٹ کو بھیج دی گئی۔",
+  "cli.vault.transfer_setup_title": "کریڈینشلز بھیجنے کے لیے دوبارہ سائن اِن کریں",
+  "cli.vault.transfer_setup_body": "اس کمپیوٹر پر اپنی ٹیم کے ساتھ کریڈینشلز بھیجنے اور وصول کرنے کے لیے ایک بار پھر سائن اِن کریں: `{command}`۔ آپ کا ایجنٹ یہ کمانڈ آپ کے لیے چلا سکتا ہے؛ آپ کو بس اپنے براؤزر میں سائن اِن مکمل کرنا ہے۔",
+  "cli.vault.status_transfers_signin": "کریڈینشلز کی منتقلی کے لیے ایک بار پھر سائن اِن کریں: {command}"
 }

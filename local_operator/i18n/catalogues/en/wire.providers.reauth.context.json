@@ -9,6 +9,26 @@
     "tone": "plain, calm, actionable",
     "note": "As sign_in_expired, but the cause is the user's Google Workspace admin policy 'Google Cloud session control', which forces a fresh sign-in every few hours. Use the product's own localized name for that admin setting when Google has one; otherwise keep it in English. Google Workspace is a product name. Commands stay verbatim."
   },
+  "wire.providers.reauth.mfa_enrollment_required": {
+    "role": "warning sentence",
+    "tone": "plain, calm, actionable",
+    "note": "Shown when a pure organization-managed Radient OAuth refresh is refused because the organization now requires two-step verification and the user has not set up an authenticator app yet. {org_name} is the sanitized organization display name (single-brace placeholder; keep verbatim). Keep 'Radient', '/login radient', and 'lop login radient' verbatim."
+  },
+  "wire.providers.reauth.mfa_enrollment_required_generic": {
+    "role": "warning sentence",
+    "tone": "plain, calm, actionable",
+    "note": "Generic fallback for wire.providers.reauth.mfa_enrollment_required when no organization name was provided or multiple credentials disagree. Keep 'Radient', '/login radient', and 'lop login radient' verbatim."
+  },
+  "wire.providers.reauth.mfa_reauth_required": {
+    "role": "warning sentence",
+    "tone": "plain, calm, actionable",
+    "note": "Shown when a pure organization-managed Radient OAuth refresh is refused because the session was created before the user enrolled in two-step verification and must now sign in again with an authenticator code. {org_name} is the sanitized organization display name (single-brace placeholder; keep verbatim). Keep 'Radient', '/login radient', and 'lop login radient' verbatim."
+  },
+  "wire.providers.reauth.mfa_reauth_required_generic": {
+    "role": "warning sentence",
+    "tone": "plain, calm, actionable",
+    "note": "Generic fallback for wire.providers.reauth.mfa_reauth_required when no organization name was provided or multiple credentials disagree. Keep 'Radient', '/login radient', and 'lop login radient' verbatim."
+  },
   "wire.providers.reauth.status_sign_in_required": {
     "role": "status word in a table column",
     "tone": "terse",
@@ -19,9 +39,59 @@
     "tone": "terse",
     "note": "As status_sign_in_required, caused by a Google Workspace session-length policy. 'Workspace' is the product name Google Workspace."
   },
+  "wire.providers.reauth.status_mfa_enrollment_required": {
+    "role": "status word in a table column",
+    "tone": "terse",
+    "note": "State of a stored Radient OAuth credential in `lop login-status` and `/login status`, after 'oauth, ', when the user's organization requires two-step verification and they must set up an authenticator app during sign-in."
+  },
+  "wire.providers.reauth.status_mfa_reauth_required": {
+    "role": "status word in a table column",
+    "tone": "terse",
+    "note": "State of a stored Radient OAuth credential in `lop login-status` and `/login status`, after 'oauth, ', when the user already has two-step verification enrolled but this session must re-verify with an authenticator code."
+  },
   "wire.providers.reauth.partial_sign_out": {
     "role": "warning sentence",
     "tone": "plain, calm, actionable",
     "note": "Shown once per signed-out account when a provider has several stored sign-ins and one of them was refused for good while another still works. {total} is the number of stored sign-ins for that provider (always 2 or more); {label} is the provider's product name (e.g. 'Anthropic'); {identity} is a masked account label such as 'd***@example.com' and stays verbatim; {provider} is the provider id used in commands. '/login {provider}' and 'lop login {provider}' are commands: keep them verbatim."
+  },
+  "wire.providers.reauth.org_mfa_enrollment_required": {
+    "role": "actionable refusal guidance",
+    "tone": "plain, calm, actionable",
+    "note": "Shown when a hybrid/multi-org Radient API call (Bridge, Guard, Vault, billing) returns HTTP 403 org_mfa_enrollment_required because the organization requires two-step verification. The user's personal sign-in is still active; only organization access is blocked until they sign in again to set up an authenticator app. {org_name} is the sanitized organization name. Keep 'Radient', '/login radient', and 'lop login radient' verbatim."
+  },
+  "wire.providers.reauth.org_mfa_enrollment_required_generic": {
+    "role": "actionable refusal guidance",
+    "tone": "plain, calm, actionable",
+    "note": "Generic fallback for wire.providers.reauth.org_mfa_enrollment_required when no organization name is present. Keep 'Radient', '/login radient', and 'lop login radient' verbatim."
+  },
+  "wire.providers.reauth.org_mfa_reauth_required": {
+    "role": "actionable refusal guidance",
+    "tone": "plain, calm, actionable",
+    "note": "Shown when a hybrid/multi-org Radient API call (Bridge, Guard, Vault, billing) returns HTTP 403 org_mfa_reauth_required because the current session predates two-step verification. {org_name} is the sanitized organization name. Keep 'Radient', '/login radient', and 'lop login radient' verbatim."
+  },
+  "wire.providers.reauth.org_mfa_reauth_required_generic": {
+    "role": "actionable refusal guidance",
+    "tone": "plain, calm, actionable",
+    "note": "Generic fallback for wire.providers.reauth.org_mfa_reauth_required when no organization name is present. Keep 'Radient', '/login radient', and 'lop login radient' verbatim."
+  },
+  "wire.providers.reauth.desktop_org_mfa_enrollment_required": {
+    "role": "desktop refusal guidance",
+    "tone": "plain, calm, actionable",
+    "note": "Desktop API refusal message when an organization-scoped Radient call returns HTTP 403 org_mfa_enrollment_required. Directs the user to the Desktop CTA 'Sign in to Radient' rather than terminal slash commands. {org_name} is the sanitized organization name. Keep 'Radient' verbatim; match the localized 'Sign in to Radient' CTA label."
+  },
+  "wire.providers.reauth.desktop_org_mfa_enrollment_required_generic": {
+    "role": "desktop refusal guidance",
+    "tone": "plain, calm, actionable",
+    "note": "Generic fallback for wire.providers.reauth.desktop_org_mfa_enrollment_required when no organization name is present. Keep 'Radient' verbatim; match the localized 'Sign in to Radient' CTA label."
+  },
+  "wire.providers.reauth.desktop_org_mfa_reauth_required": {
+    "role": "desktop refusal guidance",
+    "tone": "plain, calm, actionable",
+    "note": "Desktop API refusal message when an organization-scoped Radient call returns HTTP 403 org_mfa_reauth_required. Directs the user to the Desktop CTA 'Sign in to Radient' rather than terminal slash commands. {org_name} is the sanitized organization name. Keep 'Radient' verbatim; match the localized 'Sign in to Radient' CTA label."
+  },
+  "wire.providers.reauth.desktop_org_mfa_reauth_required_generic": {
+    "role": "desktop refusal guidance",
+    "tone": "plain, calm, actionable",
+    "note": "Generic fallback for wire.providers.reauth.desktop_org_mfa_reauth_required when no organization name is present. Keep 'Radient' verbatim; match the localized 'Sign in to Radient' CTA label."
   }
 }

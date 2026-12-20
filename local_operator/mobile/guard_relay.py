@@ -107,6 +107,10 @@ def _consent_record(root: Path, approval_id: str) -> dict[str, Any]:
         raise _not_found() from None
     if record.get("kind") != consent_op.OP:
         raise _not_found()
+    # The phone understands only the original disclosure. Never let a same-revision
+    # optional card reach the legacy decline or signature paths.
+    if (record.get("what") or {}).get(consent_op.OP, {}).get("version") != 1:
+        raise _not_found()
     return record
 
 

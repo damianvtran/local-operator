@@ -599,9 +599,29 @@ def _iso(seconds: float | None) -> str | None:
 
 
 def _refusal_detail(refusal: "BridgeRefusal") -> dict[str, Any]:
-    detail: dict[str, Any] = {"code": refusal.code, "message": refusal.message}
-    if refusal.details:
-        detail["details"] = refusal.details
+    message = refusal.message
+    details = dict(refusal.details) if isinstance(refusal.details, dict) else None
+    if refusal.http_status == 403 and refusal.code in (
+        "org_mfa_enrollment_required",
+        "org_mfa_reauth_required",
+    ):
+        from local_operator.providers.failover import org_mfa_guidance
+        from local_operator.providers.oauth.callback_server import (
+            extract_org_mfa_org_name,
+        )
+
+        # Desktop surface: instruct ``Sign in to Radient`` (never terminal or
+        # slash commands) and sanitize any org_name passed through details.
+        clean_org = extract_org_mfa_org_name(details)
+        if details is not None:
+            if clean_org:
+                details["org_name"] = clean_org
+            else:
+                details.pop("org_name", None)
+        message = org_mfa_guidance(refusal.code, org_name=clean_org, surface="desktop")
+    detail: dict[str, Any] = {"code": refusal.code, "message": message}
+    if details:
+        detail["details"] = details
     if refusal.retry_after_seconds is not None:
         detail["retry_after_seconds"] = refusal.retry_after_seconds
     return detail
@@ -938,6 +958,26 @@ def _apply_screening_choice(config_dir: Path, value: str | None) -> str | None:
     return _screening_selector(read_screening_model(config_dir))
 
 
+def _transfer_setup_for_status(config_dir: Path, discipline: Any) -> str:
+    """The status route's transfer readiness, from the discipline's own receipt.
+
+    ``cached_conversation_features`` forwards the allow-listed hub flags only
+    for the CURRENT owner's fresh READY answer (the check just above primed
+    it), so a signed-out, stale or failed status never prompts a sign-in.
+    """
+
+    from local_operator.team_bridge.client import BridgeRefusal, BridgeSignInRequired
+    from local_operator.vault_agent.transfer_runtime import transfer_setup_state
+
+    def features(_owner: Any) -> Mapping[str, int] | None:
+        try:
+            return discipline.cached_conversation_features()
+        except (BridgeRefusal, BridgeSignInRequired):
+            return None
+
+    return transfer_setup_state(Path(config_dir), features=features)
+
+
 @router.get("/v1/desktop/team-bridge/status", response_model=CRUDResponse[Any])
 async def status(
     request: Request,
@@ -1047,6 +1087,9 @@ async def status(
     #: The COMPOSED switch, computed ONCE so ``can_receive`` below and
     #: ``local.enabled`` cannot disagree about the same machine (review R2-2).
     composed_enabled = local.enabled_given(in_force)
+    transfer_state = await asyncio.to_thread(
+        _transfer_setup_for_status, config_manager.config_dir, discipline
+    )
     result = {
         # The capability THIS route family advertises (a renderer reads the
         # same number off ``GET /v1/capabilities``; it rides here so one
@@ -1110,6 +1153,12 @@ async def status(
             "in_force": in_force,
             "notice_pending": local.onboarding != "seen",
         },
+        # Credential-transfer readiness on THIS machine (``ready`` |
+        # ``signin_required`` | ``unavailable``): the renderer's "sign in once"
+        # banner shows only for ``signin_required``, and its button reuses the
+        # ordinary Radient sign-in, the only thing that makes a transfer device.
+        # An older core omits the block and the renderer shows nothing.
+        "transfer": {"state": transfer_state},
         # The admission-gate receipt (§8, §13.9): screening is an INVARIANT of
         # this client, not a setting — no registered key can turn it off (a
         # test pins the registry against it) — and the receipt lets a surface

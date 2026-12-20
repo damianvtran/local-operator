@@ -25,5 +25,21 @@ def logged_in() -> Msg:
     return Msg("tui.provider_state.logged_in", {})
 
 
+def mfa_enrollment_required(*, org_name: str) -> Msg:
+    return Msg("tui.provider_state.mfa_enrollment_required", {"org_name": org_name})
+
+
+def mfa_enrollment_required_generic() -> Msg:
+    return Msg("tui.provider_state.mfa_enrollment_required_generic", {})
+
+
+def mfa_reauth_required(*, org_name: str) -> Msg:
+    return Msg("tui.provider_state.mfa_reauth_required", {"org_name": org_name})
+
+
+def mfa_reauth_required_generic() -> Msg:
+    return Msg("tui.provider_state.mfa_reauth_required_generic", {})
+
+
 def needs_login() -> Msg:
     return Msg("tui.provider_state.needs_login", {})

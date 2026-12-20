@@ -316,6 +316,20 @@ def report_from_dict(data: Any) -> UsageReport | None:
         # resolution, never the numbers.
         raw_ref = data.get("credential_ref")
         credential_ref = raw_ref.strip() if isinstance(raw_ref, str) and raw_ref.strip() else None
+        raw_dead_reason = data.get("grant_dead_reason")
+        grant_dead_reason = (
+            raw_dead_reason.strip()
+            if isinstance(raw_dead_reason, str) and raw_dead_reason.strip()
+            else None
+        )
+        raw_dead_org = data.get("grant_dead_org_name")
+        if isinstance(raw_dead_org, str) and raw_dead_org.strip():
+            from local_operator.providers.oauth.callback_server import sanitize_org_name
+
+            grant_dead_org_name = sanitize_org_name(raw_dead_org)
+        else:
+            grant_dead_org_name = None
+        credential_invalid = bool(data.get("credential_invalid", False))
         return UsageReport(
             provider=str(data["provider"]),
             fetched_at=int(data.get("fetched_at", 0)),
@@ -325,9 +339,11 @@ def report_from_dict(data: Any) -> UsageReport | None:
             consecutive_failures=max(0, consecutive_failures),
             usage_unavailable=bool(data.get("usage_unavailable", False)),
             next_probe_at_ms=next_probe_at_ms,
-            credential_invalid=bool(data.get("credential_invalid", False)),
+            credential_invalid=credential_invalid,
             resets_available=_resets_available(data.get("resets_available")),
             credential_ref=credential_ref,
+            grant_dead_reason=grant_dead_reason if credential_invalid else None,
+            grant_dead_org_name=grant_dead_org_name if credential_invalid else None,
         )
     except Exception:  # noqa: BLE001 — a bad row is a miss, not a failure
         logger.debug("usage cache: unparseable report row dropped", exc_info=True)

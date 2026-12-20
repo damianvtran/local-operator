@@ -468,6 +468,17 @@ class UsageReport:
     #: ``cred:<row id>`` (see ``ProviderController._credential_ref``). Carried on
     #: the report because the panel only has reports: it never sees the store.
     credential_ref: str | None = None
+    #: Policy cause recorded alongside ``credential_invalid`` when the IdP told
+    #: us why the grant died (e.g. ``mfa_enrollment_required`` /
+    #: ``mfa_reauth_required`` / ``session_policy``). Carried on the report so
+    #: ``/usage`` can render the specific two-step verification copy without
+    #: reopening the credential store. Cleared whenever ``credential_invalid``
+    #: clears.
+    grant_dead_reason: str | None = None
+    #: Sanitized organization name recorded alongside ``grant_dead_reason``,
+    #: when the enforcing org was named by the IdP. Cleared whenever
+    #: ``credential_invalid`` clears.
+    grant_dead_org_name: str | None = None
 
 
 def usage_report_state(report: UsageReport) -> str:

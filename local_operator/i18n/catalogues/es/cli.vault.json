@@ -55,5 +55,8 @@
   "cli.vault.sync_received": "El acceso se envió a Local Operator. Vuelve a tu terminal para comprobar el resultado.",
   "cli.vault.sync_receiver_failed": "El acceso no se envió a Local Operator. Ejecuta {command} para volver a intentarlo.",
   "cli.vault.transfer_sent_title": "Credencial enviada",
-  "cli.vault.transfer_sent_body": "Se envió `{name}` al agente de {recipient}."
+  "cli.vault.transfer_sent_body": "Se envió `{name}` al agente de {recipient}.",
+  "cli.vault.transfer_setup_title": "Inicia sesión de nuevo para enviar credenciales",
+  "cli.vault.transfer_setup_body": "Para intercambiar credenciales con tu equipo desde esta máquina, inicia sesión una vez más: `{command}`. Tu agente puede ejecutar el comando por ti; solo tienes que completar el inicio de sesión en tu navegador.",
+  "cli.vault.status_transfers_signin": "Inicia sesión una vez más para transferir credenciales: {command}"
 }

@@ -57,6 +57,7 @@ SHAPES: Final = frozenset(
         "empty",
         "refusal",
         "question",
+        "verdict_with_text",
         "verdict_punctuated",
         "verdict_later_line",
         "verdict_in_prose",
