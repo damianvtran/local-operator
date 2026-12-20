@@ -351,6 +351,9 @@ class _ChoiceButton(Button):
 
     def render(self) -> Content:
         assert isinstance(self.label, Content)
+        if not self.compact:
+            # A horizontal action already has a focused border.
+            return self.label
         text = Content("> " if self.has_focus else "  ") + self.label
         if self.has_class("paging"):
             # Physical key names, not prose. Render outside the localized RTL span.
@@ -390,6 +393,8 @@ class GuardScreen(ModalScreen[str]):
         self._revoke: surface.OrgState | None = None
         self._safety_offer_state: surface.OrgState | None = None
         self._withdraw_safety: surface.OrgState | None = None
+        #: Like base sharing, stopping one choice needs a separate confirmation.
+        self._stop_choice: Choice | None = None
         self._safety_details_open = False
         self._safety_stop_open = False
         self._restore_focus_id: str | None = None
@@ -402,7 +407,7 @@ class GuardScreen(ModalScreen[str]):
         self._actions: dict[str, Choice | surface.OrgState] = {}
         self._disclosure: guard_choices.Card | None = None
         self._expanded = False
-        self._receipts: list[str] = []
+        self._answered_choices: dict[tuple[str, str], Choice] = {}
         self._message = ""
         self._busy = False
         self._load()
@@ -450,13 +455,20 @@ class GuardScreen(ModalScreen[str]):
                 if not surface.is_sharing(state) or choices is None:
                     continue
                 self._optional[state.tenant] = choices
-                if choices.prompt and not self._row:
+                if choices.prompt and not self._row and self._stop_choice is None:
                     card = guard_choices.disclosure(choices.prompt, _device_name())
                     if card:
                         self._row = choices.prompt
                         self._disclosure = card
+        if self._stop_choice is not None and self._stop_choice not in (
+            self._optional.get(self._stop_choice.tenant, Settings()).stops
+        ):
+            # Stopped elsewhere, or the card changed: a stale stop never commits.
+            self._stop_choice = None
         if self._revoke is not None:
             self._mode = "revoke"
+        elif self._stop_choice is not None:
+            self._mode = "optional_stop"
         elif self._disclosure:
             self._mode = "optional"
         elif self._withdraw_safety is not None:
@@ -533,8 +545,6 @@ class GuardScreen(ModalScreen[str]):
                         )
                         row.styles.padding = (0, 0, 0, depth)
                         yield row
-                if self._mode == "overview" and self._capable:
-                    yield from self._settings_actions()
             with Horizontal(id="guard-buttons", classes="gap-above") as footer:
                 footer.set_class(self._mode == "optional", "guard-buttons-narrow")
                 yield from self._buttons()
@@ -608,24 +618,60 @@ class GuardScreen(ModalScreen[str]):
             )
 
     def _settings_actions(self) -> ComposeResult:
+        """Pin per-computer actions beside the base stop, outside the scrolling body."""
+
         self._actions.clear()
+        if not self._capable:
+            return
         for i, state in enumerate(self._states):
             view = self._optional.get(state.tenant)
-            if not view or not (view.stops or view.reviewable):
+            if not view:
                 continue
-            labels = guard_choices.names(state.org, _device_name())
-            yield Static(_t(_keys.optional_device(**labels)), markup=False, classes="guard-line")
+            # In a shared footer, repeated actions still need their tenant label.
+            prefix = ""
+            if len(self._optional) > 1:
+                prefix = guard_choices.names(state.org, _device_name())["org"] + " · "
             for choice in view.stops:
                 key = f"guard-withdraw-{i}-{choice.item}"
                 self._actions[key] = choice
                 text = (
                     _keys.optional_ai_stop() if choice.item == AI else _keys.optional_safety_stop()
                 )
-                yield Button(_t(text), id=key, classes="guard-work-team")
+                yield _ChoiceButton(Content(prefix + _t(text)), id=key, classes="guard-danger")
             if view.reviewable:
                 key = f"guard-review-{i}"
                 self._actions[key] = state
-                yield Button(_t(_keys.optional_review()), id=key, classes="guard-work-team")
+                yield _ChoiceButton(Content(prefix + _t(_keys.optional_review())), id=key)
+
+    @property
+    def _receipts(self) -> list[str]:
+        """Show the latest answer only if the refreshed settings still support it.
+
+        A saved AI choice alone does not run AI review. Check both prerequisites
+        on every paint, including after stopping safety on the same screen.
+        """
+        lines = []
+        for (tenant, item), choice in self._answered_choices.items():
+            settings = self._optional.get(tenant)
+            if not settings:
+                continue
+            if choice.removing:
+                if any(stop.item == item for stop in settings.stops):
+                    continue
+                receipt = _keys.optional_ai_off if item == AI else _keys.optional_safety_off
+            else:
+                auth = settings.authority
+                if not auth or (item == AI and not auth.processor):
+                    continue
+                receipt = _keys.optional_ai_on if item == AI else _keys.optional_safety_on
+            labels = guard_choices.names(choice.org_display_name, _device_name())
+            lines.append(_t(receipt(**labels)))
+        return lines
+
+    def _stop_names(self) -> dict[str, str]:
+        choice = self._stop_choice
+        assert choice is not None
+        return guard_choices.names(choice.org_display_name, _device_name())
 
     def _title(self) -> str:
         if self._disclosure:
@@ -636,6 +682,11 @@ class GuardScreen(ModalScreen[str]):
             return _t(_keys.safety_offer_title())
         if self._mode == "withdraw_safety" and self._withdraw_safety is not None:
             return _t(_keys.safety_withdraw_title(org=self._withdraw_safety.org))
+        if self._mode == "optional_stop" and self._stop_choice is not None:
+            # The AI stop has no question-form copy; title it by the action.
+            if self._stop_choice.item == AI:
+                return _t(_keys.optional_ai_stop())
+            return _t(_keys.safety_withdraw_title(org=self._stop_names()["org"]))
         if self._mode == "report":
             return _t(_keys.report_title(org=self._org_name(self._draft.tenant)))
         if self._mode == "revoke" and self._revoke is not None:
@@ -664,9 +715,14 @@ class GuardScreen(ModalScreen[str]):
             # The prior receipt belongs on the overview; splitting it across
             # this disclosure's fold can hide the device it refers to.
             return lines
-        lines.extend(self._receipts)
-        if self._receipts:
-            lines.append(_t(_keys.optional_stop_help()))
+        if self._mode == "optional_stop" and self._stop_choice is not None:
+            # A typed stop narrows future sharing; earlier uploads remain.
+            return lines + [
+                _t(_keys.optional_device(**self._stop_names())),
+                "",
+                _t(_keys.optional_stop_help()),
+            ]
+
         if self._mode == "unavailable":
             return lines + [_t(_keys.screen_unavailable())]
         if self._mode == "prompt":
@@ -725,7 +781,16 @@ class GuardScreen(ModalScreen[str]):
                 )
             elif state.safety_offer is not None:
                 lines.append(f"  {_t(_keys.safety_indicator_waiting(org=state.org))}")
-        return lines
+        # Keep the status above receipts. Full stop help is in Details and on
+        # the confirmation cards; repeating it here pushes status off screen.
+        receipts = self._receipts
+        if self._capable and not receipts:
+            for state in self._states:
+                view = self._optional.get(state.tenant)
+                if view and (view.stops or view.reviewable):
+                    labels = guard_choices.names(state.org, _device_name())
+                    lines.append(_t(_keys.optional_device(**labels)))
+        return lines + receipts
 
     def _buttons(self) -> ComposeResult:
         # EQUAL WEIGHT (design round 1, D2): no answer carries a fill or a
@@ -772,18 +837,17 @@ class GuardScreen(ModalScreen[str]):
                     disabled=busy,
                 )
             return
-        if self._mode == "withdraw_safety":
-            yield Button(
-                _t(_keys.button_keep_current_settings()),
-                id="guard-no",
-                disabled=busy,
-            )
-            yield Button(
-                _t(_keys.button_stop_safety_signals()),
-                id="guard-yes",
-                classes="guard-danger",
-                disabled=busy,
-            )
+        if self._mode in ("withdraw_safety", "optional_stop"):
+            stop = _keys.button_stop_safety_signals()
+            if self._mode == "optional_stop" and self._stop_choice is not None:
+                stop = (
+                    _keys.optional_ai_stop()
+                    if self._stop_choice.item == AI
+                    else _keys.optional_safety_stop()
+                )
+            action = _ChoiceButton if self._mode == "optional_stop" else Button
+            yield action(_t(_keys.button_keep_current_settings()), id="guard-no", disabled=busy)
+            yield action(_t(stop), id="guard-yes", classes="guard-danger", disabled=busy)
             return
         if self._mode == "report":
             yield Button(_t(_keys.button_discard()), id="guard-no", disabled=busy)
@@ -813,19 +877,21 @@ class GuardScreen(ModalScreen[str]):
                 label = _t(_keys.card_cta_see())
             yield Button(label, id="guard-cta", classes="guard-cta", disabled=self._card_loading)
             return
-        yield Button(_t(_keys.screen_close()), id="guard-close")
+        action = _ChoiceButton if self._capable and self._optional else Button
+        yield action(_t(_keys.screen_close()), id="guard-close")
         if self._mode == "unavailable":
             return
         if self._sharing() is not None:
-            yield Button(_t(_keys.button_stop_sharing()), id="guard-stop", classes="guard-danger")
+            yield action(_t(_keys.button_stop_sharing()), id="guard-stop", classes="guard-danger")
         elif self._stopped() is not None and self._capable:
-            yield Button(_t(_keys.button_share_again()), id="guard-again")
+            yield action(_t(_keys.button_share_again()), id="guard-again")
         if self._safety_stoppable() is not None:
-            yield Button(
+            yield action(
                 _t(_keys.button_stop_safety_signals()),
                 id="guard-stop-safety",
                 classes="guard-danger",
             )
+        yield from self._settings_actions()
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -865,6 +931,11 @@ class GuardScreen(ModalScreen[str]):
         est_row_width = sum(max(16, cell_len(str(btn.label)) + 4) for btn in button_widgets) + (
             max(0, button_count - 1) * 2
         )
+        typed_actions = self._mode == "optional_stop" or (
+            self._mode == "overview" and bool(self._actions)
+        )
+        if typed_actions:
+            est_row_width += 2  # The first horizontal button also has a left margin.
         narrow = self._disclosure is not None or button_count > 1 and est_row_width > inner
         buttons_bar = self.query("#guard-buttons")
         if buttons_bar:
@@ -917,9 +988,54 @@ class GuardScreen(ModalScreen[str]):
             budget = max(
                 1, int(height * _CARD_SHARE) - rows + 2 * compact + int(bool(yes) and clipped)
             )
+        elif typed_actions:
+            budget = self._fit_actions(height, inner, button_widgets, narrow)
         found = self.query("#guard-body")
         if found:
             found.first().styles.max_height = budget
+
+    def _fit_actions(self, height: int, inner: int, buttons: list[Button], narrow: bool) -> int:
+        """Keep every overview / stop-card action whole and reachable (design D1).
+
+        The typed stops sit in the pinned footer, so the footer may hold five
+        actions. A stacked label wraps instead of clipping (ru/fr/es stop
+        labels exceed a 40-column card). When the card is short, the hints,
+        gaps and vertical padding go first; if the actions still do not fit,
+        the footer scrolls, and Tab scrolls each focused action into view.
+        Returns the body's row budget (at least one row).
+        """
+
+        card_rows = int(height * _CARD_SHARE)
+        title_rows = len(Content(self._title()).wrap(inner))
+        # A scrollbar may take one more cell from the label.
+        label_width = max(1, inner - 3)
+        for button in buttons:
+            # Trade the two cells of Textual line padding for a visible cursor:
+            # adjacent borderless danger actions have the same background.
+            button.compact = narrow
+            button.styles.text_align = "left" if narrow else "center"
+            button.styles.line_pad = 0 if narrow else 1
+            button.styles.height = "auto"
+        if narrow:
+            footer_rows = sum(len(Content(f"> {b.label}").wrap(label_width)) for b in buttons)
+        else:
+            footer_rows = 3
+        # Pads, two gaps, the hints row and its gap, and three body rows.
+        compact = card_rows < _CARD_PAD_Y + 4 + title_rows + footer_rows + 3
+        hints = self.query("#guard-hints")
+        if hints:
+            hints.first().display = not compact
+        self.query_one("#guard-body").set_class(not compact, "gap-above")
+        footer = self.query_one("#guard-buttons")
+        footer.set_class(not compact, "gap-above")
+        self.query_one(".guard-card").styles.padding = (0, 2) if compact else (1, 2)
+        fixed = title_rows + (0 if compact else _CARD_PAD_Y + 4)
+        room = max(1, card_rows - fixed - 1)
+        scroll = footer_rows > room
+        footer.styles.max_height = room if scroll else None
+        footer.styles.overflow_y = "auto" if scroll else "hidden"
+        footer.styles.scrollbar_size_vertical = 1
+        return max(1, card_rows - fixed - min(footer_rows, room))
 
     def _arm(self) -> None:
         """Start the debounce and put focus on the non-sharing choice.
@@ -1063,7 +1179,22 @@ class GuardScreen(ModalScreen[str]):
                 self.call_after_refresh(self._scroll_widget_into_view, "guard-detail-start")
             return
         if self._mode == "overview" and self._capable and button in self._actions:
-            await self._optional_action(self._actions[button], yes=True)
+            action = self._actions[button]
+            if isinstance(action, Choice):
+                # Enter on the overview only opens the card; nothing is sent yet.
+                self._stop_choice = action
+                self._message = ""
+                await self._rerender()
+            else:
+                await self._optional_action(action, yes=True)
+            return
+        if self._mode == "optional_stop":
+            choice, self._stop_choice = self._stop_choice, None
+            if button == "guard-yes" and self._capable and choice is not None:
+                await self._optional_action(choice, yes=True)
+            else:
+                self._message = ""
+                await self._rerender()
             return
         if self._disclosure:
             if not self._capable and button == "guard-no":
@@ -1127,17 +1258,7 @@ class GuardScreen(ModalScreen[str]):
                     opt.answer, choice, yes=yes, capability=self._capable
                 )
                 if outcome.status in ("granted", "revoked"):
-                    if choice.item == AI:
-                        receipt = _keys.optional_ai_off if choice.removing else _keys.optional_ai_on
-                    else:
-                        receipt = (
-                            _keys.optional_safety_off
-                            if choice.removing
-                            else _keys.optional_safety_on
-                        )
-                    self._receipts.append(
-                        _t(receipt(**guard_choices.names(choice.org_display_name, _device_name())))
-                    )
+                    self._answered_choices[choice.tenant, choice.item] = choice
                 elif outcome.status != "skipped":
                     self._message = _t(_keys.optional_failed())
         except Exception:
@@ -1193,9 +1314,10 @@ class GuardScreen(ModalScreen[str]):
             # its outcome, and a share pressed in regret would still land.
             # "Working…" stays until the result shows.
             return
-        if self._mode == "withdraw_safety":
+        if self._mode in ("withdraw_safety", "optional_stop"):
             # Step back cleanly to the /guard overview rather than dismissing the screen (T-6).
             self._withdraw_safety = None
+            self._stop_choice = None
             self._message = ""
             self.run_worker(self._rerender(), exclusive=True, group="guard-rerender")
             return

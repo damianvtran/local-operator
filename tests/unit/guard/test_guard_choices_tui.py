@@ -135,6 +135,11 @@ async def test_keyboard_native_card_flow(rig, locale, monkeypatch):
             stop.focus()
             await pilot.press("enter")
             await pilot.pause()
+            # The stop opens its confirmation card first (design round 3, D2).
+            assert app.guard._mode == "optional_stop" and opt.AI in srv.held
+            app.clock += 1
+            await pilot.press("tab", "enter")
+            await pilot.pause()
             assert opt.AI not in srv.held and opt.SAFETY in srv.held
     finally:
         set_active_locale(old)
@@ -264,3 +269,151 @@ async def test_typeahead_escape_and_non_human_no_grant(rig):
         await pilot.press("enter")
         await pilot.pause()
         assert app.guard._row.item == opt.SAFETY and getattr(app.focused, "id", None) == "guard-no"
+
+
+def _shown(app, key):
+    """A control painted on screen with its complete label, not just mounted."""
+    button = app.screen.query_one(f"#{key}", Button)
+    rows = app.screen._compositor.render_strips()
+    r = button.region
+    assert r.height >= 1 and 0 <= r.y and r.bottom <= len(rows), (key, r)
+    assert r.right <= app.size.width, (key, r)
+    # A narrow button may legitimately wrap onto a second row. Check the
+    # whole label in its painted rows, including text below the first line.
+    painted = "".join(rows[y].text for y in range(r.y, r.bottom))
+    assert "".join(str(button.label).split()) in "".join(painted.split()), (key, painted)
+    if button.compact and button.has_focus:
+        assert painted.strip().startswith("> "), (key, painted)
+
+
+async def _open(app, pilot, key):
+    app.clock += 1
+    app.screen.query_one(f"#{key}", Button).focus()
+    await pilot.press("enter")
+    await pilot.pause()
+
+
+SAFETY_STOP, AI_STOP = "guard-withdraw-0-work_safety_signals", "guard-withdraw-0-advisory_processor"
+
+
+@pytest.mark.parametrize("locale", LOCALES)
+@pytest.mark.asyncio
+async def test_overview_pins_typed_stops_and_confirms_them(rig, locale, monkeypatch):
+    """Design round 3: D1 (stops and status on first paint) and D2 (confirmed stops)."""
+    optin, srv = rig
+    old = active_locale()
+    set_active_locale(locale)
+    monkeypatch.setattr(view, "_device_name", lambda: "Design-Laptop")
+    try:
+        app = Host(optin.root)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            for item in (opt.SAFETY, opt.AI):
+                await _open(app, pilot, "guard-yes")
+                assert item in srv.held
+            assert app.guard._mode == "overview"
+            for key in ("guard-close", "guard-stop", SAFETY_STOP, AI_STOP):
+                _shown(app, key)
+            paint = "".join(s.text for s in app.screen._compositor.render_strips())
+            (state,) = app.guard._states
+            assert "".join(view.indicator_text(state).split()) in "".join(paint.split())
+            for receipt in app.guard._receipts:
+                assert "".join(receipt.split()) in "".join(paint.split())
+            _capture(app, locale, "overview", "80x24")
+            held, grants = dict(srv.held), len(srv.grants)
+            # One Enter opens the card with focus on Keep; Escape and Keep grant
+            # and remove nothing, for both typed stops.
+            for key, cancel in ((SAFETY_STOP, "escape"), (AI_STOP, "enter")):
+                await _open(app, pilot, key)
+                assert app.guard._mode == "optional_stop" and srv.held == held
+                assert "Acme Team" in app.guard._title() + "".join(app.guard._body())
+                assert getattr(app.focused, "id", None) == "guard-no"
+                for control in ("guard-no", "guard-yes"):
+                    _shown(app, control)
+                assert app.screen.query_one("#guard-yes").has_class("guard-danger")
+                _capture(app, locale, key, "confirm")
+                app.clock += 1
+                await pilot.press(cancel)
+                await pilot.pause()
+                assert app.guard._mode == "overview" and srv.held == held
+                assert len(srv.grants) == grants
+            await pilot.resize_terminal(40, 12)
+            await pilot.pause()
+            for key in ("guard-close", "guard-stop", SAFETY_STOP, AI_STOP):
+                _shown(app, key)
+            await _open(app, pilot, AI_STOP)
+            _shown(app, "guard-no")
+            await pilot.press("tab")
+            _shown(app, "guard-yes")
+            assert getattr(app.focused, "id", None) == "guard-yes"
+            app.clock += 1
+            await pilot.press("enter")
+            await pilot.pause()
+            assert set(srv.held) == {opt.SAFETY} and len(srv.grants) == grants + 1
+            assert app.guard._mode == "overview" and not app.screen.query(f"#{AI_STOP}")
+            _shown(app, "guard-review-0")
+            # Tab through one focus cycle (including the scrollable body).
+            footer = {b.id for b in app.screen.query("#guard-buttons Button")}
+            assert {"guard-review-0", SAFETY_STOP} <= footer
+            seen = set()
+            for _ in range(len(footer) + 1):
+                focused = app.focused
+                if isinstance(focused, Button):
+                    _shown(app, focused.id)
+                    seen.add(focused.id)
+                await pilot.press("tab")
+            assert seen == footer
+            _capture(app, locale, "overview", "40x12")
+            await _open(app, pilot, SAFETY_STOP)
+            assert getattr(app.focused, "id", None) == "guard-no"
+            for control in ("guard-no", "guard-yes"):
+                _shown(app, control)
+            _capture(app, locale, SAFETY_STOP, "40x12")
+            await pilot.press("escape")
+            await pilot.resize_terminal(80, 24)
+            await pilot.pause()
+            _shown(app, "guard-review-0")
+    finally:
+        set_active_locale(old)
+
+
+@pytest.mark.asyncio
+async def test_ai_allowed_without_safety_claims_no_running_review(rig, monkeypatch):
+    """D4: AI needs both choices; skipping safety must not yield "AI review is on"."""
+    optin, srv = rig
+    monkeypatch.setattr(view, "_device_name", lambda: "Design-Laptop")
+    app = Host(optin.root)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        await _open(app, pilot, "guard-no")
+        assert app.guard._row.item == opt.AI
+        await _open(app, pilot, "guard-yes")
+        assert set(srv.held) == {opt.AI} and app.guard._mode == "overview"
+        assert optin.settings(choices.TENANT).authority is None
+        on = view._t(view._keys.optional_ai_on(org="Acme Team", device="Design-Laptop"))
+        assert on not in app.guard._body() and not app.guard._receipts
+        assert not app.guard._message  # Saved, not failed.
+
+
+@pytest.mark.asyncio
+async def test_confirming_safety_stop_clears_stale_ai_receipt(rig, monkeypatch):
+    optin, srv = rig
+    monkeypatch.setattr(view, "_device_name", lambda: "Design-Laptop")
+    app = Host(optin.root)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        await _open(app, pilot, "guard-yes")
+        await _open(app, pilot, "guard-yes")
+        assert len(app.guard._receipts) == 2
+        await pilot.resize_terminal(40, 12)
+        await pilot.pause()
+        for key in ("guard-close", "guard-stop", SAFETY_STOP, AI_STOP):
+            _shown(app, key)
+        await _open(app, pilot, SAFETY_STOP)
+        assert set(srv.held) == {opt.AI, opt.SAFETY}
+        await _open(app, pilot, "guard-yes")
+        assert set(srv.held) == {opt.AI} and optin.settings(choices.TENANT).authority is None
+        off = view._t(view._keys.optional_safety_off(org="Acme Team", device="Design-Laptop"))
+        assert app.guard._receipts == [off]
+        _shown(app, AI_STOP)
+        _shown(app, "guard-review-0")

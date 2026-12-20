@@ -458,16 +458,18 @@ async def test_desktop_stops_only_the_typed_safety_choice(selected, monkeypatch,
             raise ConnectionError("private fixture details")
 
         grants = len(server.grants)
-        if mode in ("failed", "offline"):
-            method = "guard_grant" if mode == "failed" else "guard_status"
-            original = getattr(server, method)
-            monkeypatch.setattr(server, method, unavailable)
-        response = await client.post(path)
-        assert org["work_safety_active"] and org["can_withdraw_work_safety"], (
-            response.status_code,
-            response.text,
-        )
-        (after,) = routes._body(await client.get(routes.BASE))["orgs"]
+        # Keep the failure in force through the status read, then go back
+        # online for the retry without restoring a conditionally bound method.
+        with monkeypatch.context() as outage:
+            if mode in ("failed", "offline"):
+                method = "guard_grant" if mode == "failed" else "guard_status"
+                outage.setattr(server, method, unavailable)
+            response = await client.post(path)
+            assert org["work_safety_active"] and org["can_withdraw_work_safety"], (
+                response.status_code,
+                response.text,
+            )
+            (after,) = routes._body(await client.get(routes.BASE))["orgs"]
         assert optin.host.consent(TENANT) == base and after["state"] == "sharing"
         assert not optin.host.optional_withdraw_pending(TENANT)
         if mode in ("failed", "offline"):
@@ -477,7 +479,6 @@ async def test_desktop_stops_only_the_typed_safety_choice(selected, monkeypatch,
             # R6/M1: an unconfirmed stop, even offline, still reads as active
             # with its Stop offered; nothing resumes behind a false "off".
             assert after["work_safety_active"] and after["can_withdraw_work_safety"]
-            monkeypatch.setattr(server, method, original)  # back online: one retry
             retry = await client.post(path)
             assert retry.status_code == 200 and routes._body(retry)["status"] == "revoked"
             assert opt.SAFETY not in server.held and len(server.grants) == grants + 1
