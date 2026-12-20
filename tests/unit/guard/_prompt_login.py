@@ -10,7 +10,7 @@ def synthetic_guard_login(monkeypatch: pytest.MonkeyPatch) -> None:
     from local_operator.guard import consent
     from local_operator.hub_org import eligibility
 
-    def account(root: Path, tenant: str) -> str:
+    def account(root: Path, tenant: str, *, account_id: str | None = None) -> str:
         # Keep the boundary rigs' membership identity changes observable. Tests
         # of the real login/verdict join do not import this fixture.
         record = eligibility.read_record(root) or {}

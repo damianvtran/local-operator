@@ -161,6 +161,28 @@ def mirror_state(root: Path, approval_id: str) -> str:
         return "missing"
 
 
+def recorded_denial(root: Path, row: PromptRow) -> bool:
+    """Read a completed decision, never authorize a new one on an old card.
+
+    A migrated prompt may have no login witness. Its original digest, mirror
+    sequence and envelope must still agree with the *persisted* denial.
+    """
+    from local_operator.network import approvals as A
+
+    if not row.approval_id:
+        return False
+    try:
+        record = A.load_record(row.approval_id, root=root)
+        return (
+            record.get("state") == A.STATE_DENIED
+            and record.get("approval_id") == row.approval_id
+            and record.get("request_id") == _request_id(row)
+            and _intent(record) == _payload(row)
+        )
+    except (MeshRefusal, OSError, ValueError):
+        return False
+
+
 def require_current(record: Mapping[str, Any], root: Path | None) -> PromptRow:
     """Require the exact account-bound mirror for display, signing and decision.
 

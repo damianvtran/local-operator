@@ -172,7 +172,8 @@ async def test_a_failure_is_not_cached_as_success_and_retries_after_its_floor(
     assert first.state == STATE_UNAVAILABLE
     assert first.error is not None and first.error.code == "messaging_unavailable"
 
-    # Inside the error floor the failure answers from cache...
+    # Even verified Team activation cannot override a server refusal floor.
+    discipline.team_activated("acc_1")
     assert (await discipline.check(Boundary.SURFACE_OPEN)).from_cache is True
     assert len(counter.requests) == 1
 

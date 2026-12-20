@@ -40,6 +40,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from local_operator.hub_org import eligibility as el
 from local_operator.hub_org.catalogue import KINDS, CatalogueItem, Kind
@@ -160,6 +161,21 @@ def run_boundary(
         logger.debug("org hub enrol failed (%s)", boundary, exc_info=True)
 
 
+# Process-local like the Bridge status cache. A renderer needs one new read
+# after the worker, not a user/tenant identifier or a fresh token on every poll.
+_setup_lock = threading.Lock()
+_completed_setup: dict[Path, tuple[el.TeamIdentity, str]] = {}
+
+
+def team_setup_revision(config_dir: Path) -> str | None:
+    """An opaque completion edge for this login's exact active memberships."""
+    with _setup_lock:
+        completed = _completed_setup.get(config_dir.resolve())
+    if completed is not None and completed[0] == el.team_identity(config_dir):
+        return completed[1]
+    return None
+
+
 def refresh_team_tools(
     config_dir: Path,
     boundary: str,
@@ -176,9 +192,23 @@ def refresh_team_tools(
         return  # Never fall back to anonymous rotation on a desktop pass.
     if read is not None and not read.current():
         return
+    identity = el.team_identity(config_dir)
     _refresh_vault_gate(config_dir, boundary, force=force, read=read)
     if read is None or read.current():
         _guard_check_point(config_dir, boundary, read=read)
+        # Only a completed pass for a verified membership, even if Guard is
+        # off, may wake the renderer. A failed GET can retain an older record.
+        if (
+            identity is not None
+            and (read is None or read.current())
+            and not (el.read_record(config_dir) or {}).get("last_error_at")
+            and identity == el.team_identity(config_dir)
+        ):
+            root = config_dir.resolve()
+            with _setup_lock:
+                previous = _completed_setup.get(root)
+                if previous is None or previous[0] != identity:
+                    _completed_setup[root] = (identity, uuid4().hex)
 
 
 def _guard_check_point(config_dir: Path, boundary: str, *, read: el.TeamRead | None = None) -> None:
@@ -548,18 +578,6 @@ def on_desktop_team_change(
                     )
                     and read.current()
                 ):
-                    # Only a verified transition, never the proxy hint itself,
-                    # can supersede a five-minute no-Team status. No POST here.
-                    try:
-                        from local_operator.team_bridge.client import (
-                            get_status_discipline,
-                        )
-
-                        bridge = get_status_discipline(config_dir, base_url=base)
-                        if read.current():
-                            bridge.team_activated(account)
-                    except Exception:  # noqa: BLE001 - never delay Vault/Guard on Bridge failure
-                        logger.warning("Team Bridge activation cache refresh failed")
                     refresh_team_tools(config_dir, pending.boundary, read=read)
                     if current():
                         sync_new_teams(config_dir)

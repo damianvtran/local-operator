@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from collections.abc import Mapping
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
+from typing import Any, Never
 from unittest.mock import Mock
 
 import pytest
 
-from local_operator.guard import consent, install_key
+from local_operator.guard import consent, consent_op, install_key, work_runtime
 from local_operator.hub_org import eligibility as el
 from local_operator.network import approvals
 from local_operator.network.credentials import desktop_approval
@@ -32,10 +35,6 @@ def member(root: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("RADIENT_API_BASE_URL", "http://127.0.0.1:1/v1")
     store = AuthStore(db_path=root / "auth.db", config_dir=root)
 
-    class Client:
-        def list_memberships(self):
-            return [_membership("active")]
-
     def switch(account: str | None):
         store.delete_credentials_for_provider("radient")
         if account is None:
@@ -50,11 +49,7 @@ def member(root: Path, monkeypatch: pytest.MonkeyPatch):
                 "expires": int(time.time() * 1000) + 3_600_000,
             },
         )
-        with el.refresh_lock(root) as held:
-            assert held
-            assert el.refresh_memberships_locked(
-                root, boundary="test", selected=(Client(), account), admit=lambda: True
-            )
+        _refresh(root, account)
 
     try:
         switch("a")
@@ -64,8 +59,30 @@ def member(root: Path, monkeypatch: pytest.MonkeyPatch):
         el.reset_memo()
 
 
+def _refresh(root: Path, account: str, *, active: bool = True) -> None:
+    class Client:
+        def list_memberships(self):
+            return [_membership("active")] if active else []
+
+    with el.refresh_lock(root) as held:
+        assert held
+        assert el.refresh_memberships_locked(
+            root, boundary="test", selected=(Client(), account), admit=lambda: True
+        )
+
+
+class _ReadOnly:
+    """Status discovery must never make a consent decision for the user."""
+
+    def guard_grant(self, envelope: Mapping[str, Any]) -> Never:
+        pytest.fail("unexpected grant during discovery")
+
+    def guard_revoke(self, tenant_id: str, *, namespace_epoch: int | None = None) -> Never:
+        pytest.fail("unexpected revoke during discovery")
+
+
 def _queue(root: Path):
-    class Status:
+    class Status(_ReadOnly):
         def guard_status(self, *args, **kwargs):
             return {"status": "consent_required", "namespace_epoch": 2, "prompt": _offer()}
 
@@ -142,7 +159,7 @@ def test_identity_changes_during_claim_prevent_key_creation(root, member):
 
 
 def test_org_off_withdraws_only_the_pending_offer(root, member):
-    class Disabled:
+    class Disabled(_ReadOnly):
         def guard_status(self, *args, **kwargs):
             return {"status": "org_off", "namespace_epoch": 2}
 
@@ -154,10 +171,145 @@ def test_org_off_withdraws_only_the_pending_offer(root, member):
 
 
 def test_switch_during_status_cannot_reassign_offer(root, member):
-    class RacingStatus:
+    class RacingStatus(_ReadOnly):
         def guard_status(self, *args, **kwargs):
             member("b")
             return {"status": "consent_required", "namespace_epoch": 2, "prompt": _offer()}
 
     assert consent.check_point(root, boundary="test", transport_factory=RacingStatus) == []
     assert not consent.guard_consent_path(root).exists()
+
+
+def test_membership_gap_requires_new_offer_but_refresh_keeps_card(root, member, monkeypatch):
+    monkeypatch.setattr(consent_op, "file_mirror", lambda _, row, **kw: f"card-{row.mirror_seq}")
+    monkeypatch.setattr(consent_op, "mirror_state", lambda *_: "requested")
+    monkeypatch.setattr(consent_op, "settle_mirror", lambda *_: None)
+    first = _queue(root)
+    _refresh(root, "a")
+    assert _queue(root) == first and first.approval_id
+    _refresh(root, "a", active=False)
+    assert not consent.GuardConsentHost(root).pending()
+    _refresh(root, "a")
+    # Even if the next status GET fails, the prior offer cannot come back.
+    assert not desktop_guard.status(root, can_answer=True, listed=set()).get("prompt_account_bound")
+    assert not consent.GuardConsentHost(root).pending()
+    new = _queue(root)
+    assert new.approval_id != first.approval_id and new.digest != first.digest
+
+
+@pytest.mark.parametrize("transition", ["upgrade", "relogin", "quarantine"])
+@pytest.mark.parametrize("widened", [True, False])
+def test_persisted_refusal_survives_replacement(root, member, monkeypatch, transition, widened):
+    legacy = transition == "upgrade"
+    host = consent.GuardConsentHost(root, mirror=False)
+    wire = _offer(reason="widened", added_scopes=["task_time"]) if widened else _offer()
+    offer = consent.ConsentOffer.from_wire(wire)
+    row = host.offer(offer).row
+    assert row is not None
+    # A pre-existing synthetic mirror, no signing, key or decision path.
+    row = replace(
+        row, approval_id="old-card", account_binding=None if legacy else row.account_binding
+    )
+    with closing(host.store.connect()) as conn:
+        conn.execute("UPDATE prompts SET approval_id = ?", (row.approval_id,))
+        if legacy:
+            conn.execute("ALTER TABLE prompts DROP COLUMN account_binding")
+    mirror = {
+        "kind": consent_op.OP,
+        "approval_id": row.approval_id,
+        "request_id": consent_op._request_id(row),
+        "state": approvals.STATE_DENIED,
+        "requested_by": {"surface": "guard-host"},
+        "machine": {"key_id": "fixture", "spki_fp": "fixture"},
+        "what": {
+            "anchor": {"key_id": "fixture", "spki_fp": "fixture"},
+            consent_op.OP: consent_op._payload(row),
+        },
+    }
+    if transition == "relogin":
+        member("a")
+    if transition != "quarantine":
+        assert not host.pending()
+    monkeypatch.setattr(approvals, "load_record", lambda *a, **kw: mirror)
+    for field, wrong in (
+        ("approval_id", "another-card"),
+        ("request_id", "another-request"),
+        ("state", approvals.STATE_REQUESTED),
+        ("what", {**mirror["what"], consent_op.OP: consent_op._payload(replace(row, reason="x"))}),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setitem(mirror, field, wrong)
+            host.fold_desktop_answers()
+            assert host.sticky(TENANT) is None and not host.declined_scopes(TENANT)
+    if transition == "quarantine":
+        assert row.account_binding
+        host._quarantine_prompt(TENANT, row.account_binding)
+    outcome = host.offer(offer)
+    assert outcome.status == ("suppressed_declined_scopes" if widened else "suppressed_sticky")
+    assert host.sticky(TENANT) == (None if widened else "declined")
+    assert host.declined_scopes(TENANT) == ({"task_time"} if widened else set())
+    assert not host.pending()
+
+
+@pytest.mark.parametrize("switch_at", ["trace", "optional_get"])
+@pytest.mark.parametrize("next_login", ["a", "b"])
+def test_optional_recovery_cannot_rebind_or_reset_after_switch(
+    root, member, monkeypatch, switch_at, next_login
+):
+    _queue(root)
+    host = consent.GuardConsentHost(root)
+    with closing(host.store.connect()) as conn:
+        conn.execute("INSERT INTO consents VALUES (?, 1, '[]', 1, 'live')", (TENANT,))
+        conn.execute(
+            "INSERT INTO guard_active_grants VALUES (?, 2, ?, 'original', 1)",
+            (TENANT, consent.OFFER_WORK_SAFETY_V1),
+        )
+        conn.execute(
+            "INSERT INTO guard_optional_declined (tenant, namespace_epoch, card_key, state, at)"
+            " VALUES (?, 2, ?, 'withdraw_pending', 1)",
+            (TENANT, consent.OFFER_WORK_SAFETY_V1),
+        )
+
+    class Stale(Exception):
+        code = "guard_binding_stale"
+        status_code = 409
+
+    class Client(_ReadOnly):
+        reads = 0
+        sends = 0
+
+        def guard_ingest_traces(self, envelope):
+            self.sends += 1
+            if switch_at == "trace":
+                member(next_login)
+            raise Stale()
+
+        def guard_status(self, *args, **kwargs):
+            self.reads += 1
+            member(next_login)
+            return {"status": "sharing", "namespace_epoch": 3}
+
+    client = Client()
+    uploader = work_runtime.WorkV2Uploader(root, transport_factory=lambda: (client, "a"))
+    # No keys or ingest endpoint: isolate the real flush/recovery loop after
+    # preparation, substituting a pre-built inert trace and a stale reply.
+    monkeypatch.setattr(work_runtime.GuardV2Queue, "exists", lambda _: True)
+    monkeypatch.setattr(work_runtime, "read_observability_enrichment", lambda *_: False)
+    monkeypatch.setattr(uploader, "_prepare_event_chunk", lambda **kw: {"status": "empty"})
+    trace = {"work_safety_v1": {"grant_gen": "original"}}
+    chunk = {
+        "status": "ready",
+        "namespace_epoch": 2,
+        "rows": [],
+        "envelope": {"payload": {"traces": [trace]}},
+    }
+    monkeypatch.setattr(uploader, "_prepare_trace_chunk", lambda **kw: chunk)
+    report = uploader.flush_destination("a", TENANT, "fixture")
+    assert report.skipped == "account_mismatch" and client.sends == 1
+    assert client.reads == (1 if switch_at == "optional_get" else 0)
+    assert host.observed_namespace_epoch() == 2
+    with closing(host.store.connect()) as conn:
+        assert conn.execute("SELECT state FROM consents").fetchone()[0] == "live"
+        assert conn.execute("SELECT grant_gen FROM guard_active_grants").fetchone()[0] == "original"
+        state = conn.execute("SELECT state FROM guard_optional_declined").fetchone()
+        assert state[0] == "withdraw_pending"
