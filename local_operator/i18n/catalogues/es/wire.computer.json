@@ -1,0 +1,7 @@
+{
+  "wire.computer.opening": "Abriendo la app…",
+  "wire.computer.opened": "La app está en primer plano.",
+  "wire.computer.blocked": "Computer no puede abrir esta app.",
+  "wire.computer.unverified": "No pude confirmar si la app pasó a primer plano.",
+  "wire.computer.interrupted": "Detenido."
+}

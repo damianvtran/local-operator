@@ -741,6 +741,11 @@ export type MessageParams = {
   "wire.community.post_card_label": undefined;
   "wire.community.post_card_tainted": undefined;
   "wire.community.post_card_title": { "channel": string; "community": string };
+  "wire.computer.blocked": undefined;
+  "wire.computer.interrupted": undefined;
+  "wire.computer.opened": undefined;
+  "wire.computer.opening": undefined;
+  "wire.computer.unverified": undefined;
   "wire.console.description": undefined;
   "wire.console.max_live.help": undefined;
   "wire.console.max_live.label": undefined;

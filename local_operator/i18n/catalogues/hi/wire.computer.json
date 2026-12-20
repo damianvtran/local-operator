@@ -1,0 +1,7 @@
+{
+  "wire.computer.opening": "ऐप खुल रहा है…",
+  "wire.computer.opened": "ऐप अब सामने है।",
+  "wire.computer.blocked": "Computer यह ऐप नहीं खोल सकता।",
+  "wire.computer.unverified": "पुष्टि नहीं हो सकी कि ऐप सामने आया या नहीं।",
+  "wire.computer.interrupted": "रोक दिया गया।"
+}

@@ -57,6 +57,7 @@ from local_operator.harness.types import (
     ChatRequest,
     Message,
     StreamTextDelta,
+    ToolResult,
 )
 from local_operator.providers.model_tiers import TierTarget
 
@@ -285,6 +286,8 @@ class ReflexActionReceipt:
     worker_id: str | None = None
     hud_text: str | None = None
     error: str | None = None
+    route: str | None = None
+    elapsed_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -476,6 +479,10 @@ async def evaluate_reflex_safety(
             reason_code = getattr(getattr(fm_verdict, "error_code", None), "value", "policy_denied")
             return SafetyVerdict(False, f"frontmost_app_blocked:{reason_code}:{frontmost_norm}")
 
+    # App activation has no implicit target: a missing ID must never reopen
+    # whichever unrelated app happened to be in front.
+    if decision.action_kind in ("focus_app", "open_app") and not decision.target_app_id:
+        return SafetyVerdict(False, "missing_target_app_id")
     raw_app_id = decision.target_app_id or snapshot.app_id
     normalized_app: str | None = None
     if decision.action_kind in ("focus_app", "open_app", "worker_start"):
@@ -1407,9 +1414,8 @@ async def execute_safe_reflex_action(
     decision: ReflexDecision,
     *,
     normalized_app_id: str | None,
-    session_id: str,
-    turn_id: str,
     controller: Any,
+    dispatch: Callable[[dict[str, Any]], Awaitable[ToolResult]],
     mid_tier: TierTarget | None = None,
 ) -> tuple[bool, str | None, str | None]:
     """Execute one already-vetted reversible Lane 1 action via ``controller``.
@@ -1417,7 +1423,6 @@ async def execute_safe_reflex_action(
     Returns ``(ok, worker_id, error)``. Must ONLY be called after
     :func:`evaluate_reflex_safety` returned ``allowed=True``.
     """
-    client = getattr(controller, "client", None)
     if decision.action_kind == "worker_start":
         assert normalized_app_id is not None and decision.worker_goal is not None
         record = await controller.start(
@@ -1428,73 +1433,59 @@ async def execute_safe_reflex_action(
         )
         return True, record.worker_id, None
 
-    if client is None:
-        return False, None, "computer_host_client_unavailable"
-
-    target = Target(app_id=normalized_app_id) if normalized_app_id else None
-
-    if decision.action_kind == "focus_app":
-        assert target is not None
-        await client.apps(
-            operation="focus",
-            session_id=session_id,
-            target=target,
-            turn_id=turn_id,
-            auto_start=False,
-            timeout_s=2.0,
+    # Use the same scoped tool as System 2. A raw client.apps/act call misses
+    # the guard, cursor label, and mandatory foreground input lease. Policy
+    # compares normalized IDs; NSRunningApplication requires the original case.
+    app_id = decision.target_app_id or normalized_app_id
+    if not app_id or normalize_app_id(app_id) != normalized_app_id:
+        return False, None, "missing_target_app_id"
+    args: dict[str, Any] = {"op": "act", "app_id": app_id, "cursor_scope": "app"}
+    if decision.action_kind in ("focus_app", "open_app"):
+        args.update(
+            op="apps", operation="focus" if decision.action_kind == "focus_app" else "launch"
         )
-        return True, None, None
-
-    if decision.action_kind == "open_app":
-        assert target is not None
-        await client.apps(
-            operation="launch",
-            session_id=session_id,
-            target=target,
-            turn_id=turn_id,
-            auto_start=False,
-            timeout_s=2.0,
-        )
-        return True, None, None
-
-    if decision.action_kind == "scroll":
-        await client.act(
-            action=ScrollAction(
-                observation_id=decision.observation_id or "obs_reflex",
-                frame_id="frame_reflex",
-                x=0,
-                y=0,
-                delta_x=decision.scroll_dx,
-                delta_y=decision.scroll_dy,
-            ),
-            session_id=session_id,
-            target=target,
-            settle="none",
-            turn_id=turn_id,
-            auto_start=False,
-            timeout_s=2.0,
-        )
-        return True, None, None
-
-    if decision.action_kind == "click_ax":
+    elif decision.action_kind == "scroll":
+        args["action"] = ScrollAction(
+            observation_id=decision.observation_id or "obs_reflex",
+            frame_id="frame_reflex",
+            x=0,
+            y=0,
+            delta_x=decision.scroll_dx,
+            delta_y=decision.scroll_dy,
+        ).model_dump(mode="json", exclude_none=True)
+        args["settle"] = "none"
+    elif decision.action_kind == "click_ax":
         if not decision.observation_id or not decision.ax_ref:
             return False, None, "missing_ax_observation_ref"
-        await client.act(
-            action=AxAction(
-                observation_id=decision.observation_id,
-                ref=decision.ax_ref,
-                ax_op="press",
-            ),
-            session_id=session_id,
-            target=target,
-            settle="change",
-            turn_id=turn_id,
-            auto_start=False,
-            timeout_s=2.0,
-        )
-        return True, None, None
+        args["action"] = AxAction(
+            observation_id=decision.observation_id, ref=decision.ax_ref, ax_op="press"
+        ).model_dump(mode="json", exclude_none=True)
+        args["settle"] = "change"
+    else:
+        return False, None, "unsupported_reflex_action"
 
-    return False, None, f"unsupported_reflex_action:{decision.action_kind}"
+    result = await dispatch(args)
+    details = result.details or {}
+    if result.is_error:
+        # Never copy arbitrary host messages or diagnostics into the ledger.
+        try:
+            code = ErrorCode(details.get("code")).value
+        except ValueError:
+            code = "tool_refused"
+        return False, None, code
+    if args["op"] == "apps":
+        # A successful launch/activation RPC isn't proof of the visible outcome.
+        # A newly launched app may have no window, so verify the app, not a title.
+        front = [
+            row.get("app_id")
+            for row in details.get("apps", ())
+            if isinstance(row, Mapping) and row.get("frontmost") is True
+        ]
+        if front != [app_id]:
+            return False, None, "frontmost_unverified"
+    elif details.get("ok") is not True:
+        return False, None, "action_failed"
+    return True, None, None
 
 
 def mint_receipt_id() -> str:

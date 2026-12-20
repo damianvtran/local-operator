@@ -6095,6 +6095,17 @@ class ServingSessionHandle(SessionHandle):
         """
         from local_operator.session import naming
 
+        # This hidden copilot can complete a direct app request entirely on
+        # device. Don't race the turn with a title-generation provider call
+        # (or publish the utterance as a provisional conversation title).
+        if (
+            getattr(getattr(self._session, "_goal_state", None), "run_brief_tag", None)
+            == "computer-copilot"
+        ):
+            from local_operator.computer_use.app_intent import parse_app_request
+
+            if parse_app_request(text) is not None:
+                return
         text = user_row_text(text)
         if self._name_requested or naming.is_low_signal(text):
             return
