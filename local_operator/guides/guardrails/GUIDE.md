@@ -117,6 +117,16 @@ preserves the retryable `(busy hold)` marker.
   script, `make` target or other program is not, so its later cleanup is not
   counted as your own. A script that needs a worktree takes the path as an
   argument after you create it in your own command.
+- **Separate merge and cleanup.** Guard checks the whole call before it runs:
+  even after `&&`, removal is judged against the still-open PR/MR. If there is
+  a PR/MR, first verify on the forge that it merged or closed. Closure alone
+  does not authorize removal or lift a refusal. Only for an otherwise authorized,
+  finished, clean, idle checkout, run `git worktree remove <path>` in a separate
+  call, never bundled with the merge.
+- **Allow large removals time to finish.** A short timeout can leave a partial
+  checkout. If interrupted, inspect Git registration, status and remaining files
+  read-only. Preserve any changes. Interruption does not authorize a retry or
+  `--force`; the refusal rules above still apply.
 - **When tracked deletions remain:** plain Git refuses a dirty
   checkout even with approval. Status does not prove what caused the deletions.
   Do not ask, reissue the refused call, add force to it, or switch tools. After

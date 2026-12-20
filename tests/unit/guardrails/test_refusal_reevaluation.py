@@ -212,6 +212,29 @@ def test_system_prompt_names_both_exceptions_and_the_untrusted_list() -> None:
     assert "timeout; critical stays refused" in prompt
 
 
+def test_worktree_cleanup_follows_verified_closure_without_reopening_refusals() -> None:
+    from local_operator.guides.discovery import discover_guides, make_guide_resolver
+    from local_operator.prompts_api import render_template
+
+    prompt = _flat(render_template("system.md", {}))
+    # Guard sees the pre-call PR state, even when shell commands are chained with &&.
+    assert (
+        "finished clean idle worktrees (verify any PR/MR merged/closed first; "
+        "separate call, allow time)"
+    ) in prompt
+    assert "Only three exceptions allow ONE identical re-issue" in prompt
+    assert "timeout; critical stays refused" in prompt
+
+    resolve = make_guide_resolver({guide.name: guide for guide in discover_guides()})
+    guide = _flat(resolve("guide://guardrails") or "")
+    assert "If there is a PR/MR, first verify" in guide
+    assert "Closure alone does not authorize removal or lift a refusal" in guide
+    assert "separate call, never bundled with the merge" in guide
+    assert "A short timeout can leave a partial checkout" in guide
+    assert "If interrupted, inspect Git registration, status and remaining files" in guide
+    assert "Preserve any changes. Interruption does not authorize a retry or `--force`" in guide
+
+
 def test_guide_names_both_exceptions_and_the_untrusted_list() -> None:
     import local_operator
 
