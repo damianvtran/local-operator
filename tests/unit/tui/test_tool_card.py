@@ -2945,7 +2945,12 @@ def test_sessions_file_rows_name_the_direction_device_file_and_session() -> None
         ("pull", "attachment:" + "a" * 32, "attachment:" + "a" * 32),
         ("push", "/private/work/design.png", "design.png"),
     ):
-        args = {"op": op, "peer": "laptop", "path": path, "session": "abcdef123456"}
+        args: dict[str, object] = {
+            "op": op,
+            "peer": "laptop",
+            "path": path,
+            "session": "abcdef123456",
+        }
         row = ToolCard("t", "sessions", args)._build_row(120).plain
         assert f"{op} · laptop · {shown} · abcdef123456" in row
         assert "/private/" not in row and "shots/" not in row

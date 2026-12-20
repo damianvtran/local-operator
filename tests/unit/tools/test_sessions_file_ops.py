@@ -370,7 +370,7 @@ async def test_a_lost_or_changed_store_is_not_a_success_even_with_a_matching_pad
     else:
         receipt["bytes"] += 1
     result = await builtin._sessions_pull_result(
-        "t", SessionsParams(**PULL), receipt, ToolContext(scratchpad_dir=str(pad))
+        "t", SessionsParams.model_validate(PULL), receipt, ToolContext(scratchpad_dir=str(pad))
     )
     assert result.is_error and "verified" not in result.text and "kept" not in result.text
     assert "attachment:" not in result.text and str(store.parent) not in result.text
