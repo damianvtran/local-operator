@@ -355,6 +355,32 @@ def test_pull_obeys_pad_budget_and_confinement(
 
 
 @pytest.mark.asyncio
+async def test_store_only_pull_explains_the_local_pad_refusal_not_the_peer_reason(
+    pull_files: tuple[Path, Path, dict[str, Any]],
+) -> None:
+    pad, store, receipt = pull_files
+    saved = pad / "pulled" / "laptop" / "run.log"
+    saved.parent.mkdir(parents=True)
+    saved.write_bytes(b"my annotations")
+    foreign_reason = "FOREIGN_REASON_SENTINEL"
+    receipt["reason"] = foreign_reason
+    # An existing pad is not the caller's unless the context supplies it.
+    # This refusal precedes the platform-specific checks on safe writes.
+    params = SessionsParams.model_validate({**PULL, "path": "scratchpad://run.log"})
+    result = await builtin._sessions_pull_result("t", params, receipt, ToolContext())
+
+    assert not result.is_error
+    assert result.details and result.details["ok"] is True and result.details["verified"] is True
+    attachment = f"attachment:{receipt['attachment']}"
+    assert result.details["landed"] == {"store": attachment, "scratchpad": None}
+    assert "(this session has no scratchpad)" in result.text
+    assert attachment in result.text
+    assert foreign_reason not in result.model_dump_json()
+    assert store.read_bytes() == b"from the peer"
+    assert saved.read_bytes() == b"my annotations"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("problem", ["missing", "changed", "size"])
 async def test_a_lost_or_changed_store_is_not_a_success_even_with_a_matching_pad_file(
     pull_files: tuple[Path, Path, dict[str, Any]], problem: str
