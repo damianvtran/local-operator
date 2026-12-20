@@ -437,6 +437,121 @@ def test_ordinary_method_names_are_not_api_deletes(command: str) -> None:
     assert not expansion_tripwire.scan(command).delete_word
 
 
+# -- exec counts only when a later read can use the descriptor ------------------
+#
+# Merge-gate failure on #5076: main's ``exec 2>/dev/null; rm -rf …`` cwd row
+# (test_resolver_pwd_tracking ``exec-fd-only``) went to review because any
+# ``exec`` redirect counted. Output-only re-pointing parks nothing a later
+# read can run, so it does not count; an input-capable redirect still does,
+# wherever it sits in the exec's simple command.
+
+
+def _base_risk(root: Path, command: str) -> Risk:
+    """The tier before the tripwire pass (main's ``classify_bash`` body)."""
+    pad = root / ".local-operator" / "sessions" / "own" / "scratchpad"
+    env = {
+        "HOME": str(root),
+        "LOCAL_OPERATOR_CONFIG_DIR": str(root / ".local-operator"),
+        "LOCAL_OPERATOR_SCRATCHPAD": str(pad),
+    }
+    return classify_mod._classify_bash_text(
+        command, cwd=str(root / "repo"), env=env, scratchpad=str(pad), session_id="own"
+    ).risk
+
+
+#: The three spellings the gate-failure fix names; each is LOW before the pass.
+EXEC_OUTPUT_ONLY_LOW = {
+    "stderr_to_null": "exec 2>/dev/null; rm -rf build",
+    "stdout_log_stderr_dup": "exec >log 2>&1; rm -rf build",
+    "close_fd": "exec 3>&-; rm -rf build",
+}
+
+
+@pytest.mark.parametrize(
+    "command", list(EXEC_OUTPUT_ONLY_LOW.values()), ids=list(EXEC_OUTPUT_ONLY_LOW)
+)
+def test_exec_output_only_redirect_stays_low(tw_home: Path, command: str) -> None:
+    assert _base_risk(tw_home, command) is Risk.LOW
+    assert _rank(tw_home, command) is Risk.LOW
+
+
+EXEC_OUTPUT_ONLY = {
+    **EXEC_OUTPUT_ONLY_LOW,
+    "close_input_fd": "exec 3<&-; rm -rf build",
+    "append_both": "exec &>>log; rm -rf build",
+    "clobber_and_append": "exec 3>|out 4>>more; rm -rf build",
+    "named_fd_output_and_close": "exec {fd}>log {fd}>&-; rm -rf build",
+    "save_and_restore_stdout": "exec 3>&1; exec 1>&3 3>&-; rm -rf build",
+    "quoted_target": 'exec 2>"$LOG"; rm -rf build',
+    "arithmetic_target": "exec 2>$((n+1)).log; rm -rf build",
+    "subshell": "( exec 2>/dev/null ); rm -rf build",
+    # A later line's redirect is its own (null) command, not exec's.
+    "input_on_a_later_line": "exec 2>/dev/null\n3<in; rm -rf build",
+}
+
+
+@pytest.mark.parametrize("command", list(EXEC_OUTPUT_ONLY.values()), ids=list(EXEC_OUTPUT_ONLY))
+def test_exec_output_only_redirect_is_not_counted(tw_home: Path, command: str) -> None:
+    """Not counted, so the pass leaves the tier where the resolver put it
+    (some targets, ``"$LOG"`` or ``$((n+1)).log``, are HIGH there already)."""
+    assert "exec_redirect" not in expansion_tripwire.scan(command).constructs
+    verdict = _verdict(tw_home, command)
+    assert not _tripwire_reasons(verdict)
+    assert verdict.risk is _base_risk(tw_home, command)
+
+
+#: Harmless payloads (an ``echo``'d delete word), as in :data:`CLASS_ROWS`.
+EXEC_INPUT = {
+    "stdin": "exec <in; echo rm",
+    "stdin_no_blank": "exec<in; echo rm",
+    "fd0": "exec 0<in; echo rm",
+    "fd_then_shell": "exec 3<in; bash <&3; echo shred",
+    "read_write": "exec 3<>in; echo rm",
+    "here_string": "exec 3<<<'touch marker'; echo rm",
+    "heredoc": "exec 3<<E\ntouch marker\nE\necho rm",
+    "dup_input": "exec 3<&0; echo rm",
+    "move_input": "exec 0<&3-; echo rm",
+    "named_fd": "exec {fd}<in; echo rm",
+    "named_fd_read_write": "exec {fd}<>in; echo rm",
+    # Mixed with output redirects: every redirect of the exec is read.
+    "after_output": "exec 2>/dev/null 3<in; echo rm",
+    "after_output_dup": "exec >log 2>&1 0<in; echo rm",
+    "after_end_of_options": "exec 2>/dev/null -- 3<in; echo rm",
+    "after_empty_expansion": "exec 2>/dev/null $EMPTY 3<in; echo rm",
+    # A separator inside a target word does not end the exec early.
+    "after_quoted_separator": 'exec 2>"a;b" 3<in; echo rm',
+    "after_brace_separator": "exec 2>${x:-a;b} 3<in; echo rm",
+    "after_escaped_separator": "exec 2>a\\;b 3<in; echo rm",
+    "after_arithmetic": "exec 2>$((1)) 3<in; echo rm",
+    # Unreadable output targets fail closed.
+    "process_substitution_target": "exec 3>(cat); echo rm",
+    "unclosed_quote_target": "exec 2>'a 3<in; echo rm",
+}
+
+
+@pytest.mark.parametrize("command", list(EXEC_INPUT.values()), ids=list(EXEC_INPUT))
+def test_exec_input_redirect_still_counts(tw_home: Path, command: str) -> None:
+    """Counted and at least HIGH; where the resolver left it LOW, the exec
+    kind in the tripwire's reason is what raised it."""
+    scanned = expansion_tripwire.scan(command)
+    assert "exec_redirect" in scanned.constructs and scanned.fires
+    verdict = _verdict(tw_home, command)
+    assert verdict.risk >= Risk.HIGH
+    if _base_risk(tw_home, command) is Risk.LOW:
+        assert any(
+            expansion_tripwire.KINDS["exec_redirect"] in r for r in _tripwire_reasons(verdict)
+        )
+
+
+def test_exec_reason_names_the_kind_and_no_command_text(tw_home: Path) -> None:
+    reasons = _tripwire_reasons(_verdict(tw_home, "exec 2>/dev/null 3<in; echo rm"))
+    assert reasons == [
+        f"{expansion_tripwire.REASON} ({expansion_tripwire.KINDS['exec_redirect']}) "
+        "and a delete-capable command; review the whole command"
+    ]
+    assert "/dev/null" not in reasons[0] and "in;" not in reasons[0]
+
+
 # -- the judge is told why (review R1-m2) --------------------------------------
 
 _RAISED = "cat < $(touch marker; echo rm)"
@@ -591,6 +706,13 @@ def test_long_input_classifies_in_under_twice_the_base(tw_home: Path, command: s
         # Walked redirect bodies (#5070 seam), plain and read from backticks.
         "ls > >(grep x) `y`; ",
         "x=`ls < <(grep x)`; ",
+        # The exec reader: one long exec command, many short ones, and
+        # unclosed target words it has to give up on.
+        "exec 2>a ",
+        "exec 2>a; ",
+        "exec exec ",
+        'exec 2>"',
+        "exec 2>${a ",
     ],
 )
 def test_scan_grows_linearly(unit: str) -> None:

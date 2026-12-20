@@ -87,7 +87,7 @@ KINDS: dict[str, str] = {
     "backtick": "a backtick command substitution",
     "arithmetic": "a command substitution inside arithmetic",
     "redirect_word": "a substitution in a redirect target word",
-    "exec_redirect": "exec re-pointing a file descriptor",
+    "exec_redirect": "exec re-pointing a descriptor for reading",
     "shell_fed": "a shell, eval, source or . fed generated text",
     "subscript": "a substitution inside an array subscript",
     "case_in_substitution": "a case arm inside a substitution",
@@ -146,8 +146,49 @@ _REDIRECT_SUB_RE = re.compile(
     + r"(?:\$\(|`))",
     re.S,
 )
-#: ``exec`` re-pointing a descriptor or stdin that a later command reads.
-_EXEC_REDIRECT_RE = re.compile(r"\bexec\s+(?:\d+|\{\w+\})?[<>]")
+#: ``exec`` followed by a redirect (``exec<f`` included): the redirects it
+#: carries persist in the shell. Only an INPUT-capable one can hand a later
+#: read generated text (:func:`_exec_feeds_a_read`), so this regex only
+#: finds the candidates. Possessive blanks: a failed lookahead never re-scans.
+_EXEC_REDIRECT_RE = re.compile(r"\bexec\s*+(?=(?:\d+|\{\w+\})?[<>]|&>)")
+#: A word in the exec's simple command, quoted spans and ``${…}`` whole, so
+#: a separator inside one (``2>"a;b"``, ``2>${x:-a;b}``, ``2>a\;b``) never
+#: ends the command early (that would hide a later ``3<f``). ``(`` is no word
+#: piece: bash reads ``>(``/``<(`` inside a word as a process substitution,
+#: so a word holding one is unreadable here and fails closed, as are
+#: ``$(``, backticks and unclosed quotes. ``)`` is a piece, so a subshell's
+#: close (``( exec 2>x )``) is read over, and ``$(( … ))`` reads whole.
+_EXEC_WORD = (
+    r"(?:[^\s;|&<>('\"\\$`]|\$(?![({])|\$\(\(|"
+    + _BRACE_BODY
+    + r"\}|\\.|'[^']*+'|"
+    + _DQ_PLAIN
+    + r")++"
+)
+#: An optional fd prefix: ``N`` or a named ``{var}``.
+_EXEC_FD = r"(?:\d++|\{[A-Za-z_]\w*+\})?"
+#: The rest of an exec's simple command when it only re-points descriptors
+#: for OUTPUT: words, output redirects with a readable target (``>``,
+#: ``>>``, ``>|``, ``>&``, ``&>``, ``&>>``, so ``N>&M`` and ``>&-`` too) and
+#: the input close ``<&-``, up to an unquoted ``;``, ``|``, ``&`` (not ``&>``),
+#: newline or the end. Whatever else stops it (an input redirect, an
+#: unreadable word or target) makes the match fail: :func:`_exec_feeds_a_read`
+#: counts that, so only a fully classified output-only command passes.
+#: Linear: one possessive pass; an iteration that tries the redirect
+#: alternatives first re-reads at most its own fd digits as a word.
+_EXEC_OUTPUT_ONLY_RE = re.compile(
+    r"(?:[ \t]*+(?:"
+    + _EXEC_FD
+    + r"(?:>>|>\||>&|>)[ \t]*+"
+    + _EXEC_WORD
+    + r"|&>>?[ \t]*+"
+    + _EXEC_WORD
+    + r"|"
+    + _EXEC_FD
+    + r"<&[ \t]*+-(?=[\s;|&<>)]|\Z)|"
+    + _EXEC_WORD
+    + r"))*+[ \t]*+(?=[;|\n]|&(?!>)|\Z)"
+)
 #: A shell, ``eval``/``source``, or ``.`` in command position ...
 _SHELL_WORD_RE = re.compile(r"\b(?:bash|sh|zsh|dash|ksh|mksh|eval|source)\b")
 _DOT_CMD_RE = re.compile(r"(?m)(?:^|[;&|({!]|\b(?:then|do|else|time)[ \t])[ \t]*\.[ \t]")
@@ -435,6 +476,41 @@ def _delete_word(text: str) -> bool:
     return False
 
 
+def _exec_feeds_a_read(text: str) -> bool:
+    """Does an ``exec`` re-point a descriptor that a later read can use?
+
+    The class is ``exec 3<<<'…'; bash <&3``: generated text parked on a
+    descriptor a later command (a shell) reads. Only an input-capable
+    redirect parks text there: ``<``, ``<>``, ``<&`` (``N<&M``, ``<&M-``),
+    ``<<``/``<<-`` and ``<<<``, for any fd, ``exec <f`` and ``{var}<f``
+    included. Output-only re-pointing cannot: ``>``, ``>>``, ``>|``, ``&>``,
+    ``&>>``, ``N>&M`` and the closes ``>&-``/``<&-`` leave nothing a read
+    sees, so the ubiquitous ``exec 2>/dev/null`` / ``exec >log 2>&1`` /
+    ``exec 3>&-`` no longer send a delete to review (merge-gate failure on
+    #5076: main's ``exec 2>/dev/null; rm …`` cwd row).
+
+    Every redirect up to the end of the exec's simple command is read, words
+    between them skipped, so an input redirect cannot ride behind an output
+    one (``exec 2>/dev/null 3<f``, ``exec 2>/dev/null -- 3<f``,
+    ``exec 2>/dev/null $EMPTY 3<f``: bash applies all of them). The command
+    ends at an unquoted ``;``, ``|``, ``&`` (not ``&>``) or newline. Fail
+    closed: a word or redirect target the reader cannot classify (a
+    substitution, a process substitution, an unclosed quote, a missing
+    target) counts.
+
+    Linear (review S5): each exec's command is read by one possessive match
+    that ends where the command ends, and the next search resumes there, so
+    no text is read twice.
+    """
+    pos = 0
+    while (m := _EXEC_REDIRECT_RE.search(text, pos)) is not None:
+        rest = _EXEC_OUTPUT_ONLY_RE.match(text, m.end())
+        if rest is None:
+            return True  # an input redirect, or a word/target not classified
+        pos = max(rest.end(), m.end() + 1)
+    return False
+
+
 def _last_start(rx: re.Pattern[str], text: str) -> int:
     """Start offset of ``rx``'s last match in ``text`` (-1: none). One pass."""
     last = -1
@@ -505,7 +581,7 @@ def _scan_text(text: str) -> Scan:
         found.append("arithmetic")
     if _REDIRECT_SUB_RE.search(text):
         found.append("redirect_word")
-    if _EXEC_REDIRECT_RE.search(text):
+    if _exec_feeds_a_read(text):
         found.append("exec_redirect")
     ends = [m.end() for m in (_SHELL_WORD_RE.search(text), _DOT_CMD_RE.search(text)) if m]
     if ends and _last_start(_GENERATED_RE, text) >= min(ends):
