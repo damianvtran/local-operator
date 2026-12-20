@@ -19,7 +19,11 @@ from local_operator import settings_control, settings_io
 from local_operator.config import ConfigManager
 from local_operator.web_search.models import SearchProviderId
 from local_operator.web_search.providers import KEENABLE_SELECTION_NOTICE
-from local_operator.web_search.service import load_search_settings, save_search_settings
+from local_operator.web_search.service import (
+    WebSearchService,
+    load_search_settings,
+    save_search_settings,
+)
 
 PROVIDERS = "web_search.providers"
 EXCLUDED = "web_search.excluded_providers"
@@ -389,6 +393,106 @@ async def _client(tmp_path, monkeypatch):
         headers={"Authorization": "Bearer test-token"},
     )
     return client, manager
+
+
+def _keenable_eligible(tmp_path) -> bool:
+    # Check the chain a new search would use, without dispatching a query.
+    settings = load_search_settings(ConfigManager(tmp_path))
+    return "keenable" in WebSearchService(settings, tmp_path).candidates()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["patch", "agent"])
+@pytest.mark.parametrize(
+    "stored, needs_consent",
+    [
+        pytest.param(
+            {"providers": ["duckduckgo"], "excluded_providers": ["keenable "]},
+            True,
+            id="padded-exclusion",
+        ),
+        pytest.param({"providers": "duckduckgo,keenable"}, True, id="scalar-order"),
+        pytest.param({"providers": ["duckduckgo", "keenable "]}, True, id="padded-order"),
+        pytest.param(
+            {"providers": ["duckduckgo"], "excluded_providers": "keenable"},
+            True,
+            id="scalar-exclusion",
+        ),
+        pytest.param(
+            {"providers": ["duckduckgo"], "excluded_providers": ["keenable"]},
+            False,
+            id="exact-exclusion",
+        ),
+    ],
+)
+async def test_stored_yaml_repair_requires_consent_only_on_activation(
+    tmp_path, monkeypatch, surface, stored, needs_consent
+) -> None:
+    from local_operator.tools import builtin
+
+    manager = ConfigManager(tmp_path)
+    manager.set_config_value("web_search", stored)
+    before = manager.config_file.read_bytes()
+    assert not _keenable_eligible(tmp_path)
+    wanted = ["duckduckgo", "keenable"]
+    if surface == "agent":
+        monkeypatch.setattr(builtin, "config_dir", lambda: tmp_path)
+        result = await builtin.execute_setting(
+            "call-1", {"op": "set", "key": PROVIDERS, "value": wanted}
+        )
+        assert result.is_error is needs_consent
+        if needs_consent:
+            assert result.details == {
+                "key": PROVIDERS,
+                "code": settings_io.KEENABLE_CONFIRMATION_CODE,
+            }
+    else:
+        ui, _ = await _client(tmp_path, monkeypatch)
+        async with ui:
+            response = await ui.patch(f"/v1/settings/{PROVIDERS}", json={"value": wanted})
+            assert response.status_code == (409 if needs_consent else 200), response.text
+            if needs_consent:
+                detail = response.json()["detail"]
+                assert detail["code"] == settings_io.KEENABLE_CONFIRMATION_CODE
+                assert detail["text"] == KEENABLE_SELECTION_NOTICE
+    assert not _keenable_eligible(tmp_path)
+    if needs_consent:
+        assert manager.config_file.read_bytes() == before
+    else:
+        saved = _stored(manager)
+        assert saved["providers"] == wanted
+        assert saved["excluded_providers"] == ["keenable"]
+
+
+@pytest.mark.asyncio
+async def test_stored_yaml_repair_invalidates_confirmation_when_effective_exclusions_change(
+    tmp_path, monkeypatch
+) -> None:
+    ui, manager = await _client(tmp_path, monkeypatch)
+    _seed(manager, providers=["duckduckgo"], excluded=["brave "])
+    path = f"/v1/settings/{PROVIDERS}"
+    wanted = ["duckduckgo", "keenable"]
+    async with ui:
+        first = await ui.patch(path, json={"value": wanted})
+        assert first.status_code == 409, first.text
+        shown = first.json()["detail"]["confirmation"]
+        # Trimming the stored ID would conflate an ignored typo and a real exclusion.
+        assert load_search_settings(ConfigManager(tmp_path)).excluded_providers == []
+        _seed(ConfigManager(tmp_path), providers=["duckduckgo"], excluded=["brave"])
+        before = manager.config_file.read_bytes()
+        stale = await ui.patch(path, json={"value": wanted, "keenable_confirmation": shown})
+        assert stale.status_code == 409, stale.text
+        detail = stale.json()["detail"]
+        assert detail["stale"] is True
+        assert detail["confirmation"] != shown
+        assert manager.config_file.read_bytes() == before
+        assert not _keenable_eligible(tmp_path)
+        confirmed = await ui.patch(
+            path, json={"value": wanted, "keenable_confirmation": detail["confirmation"]}
+        )
+        assert confirmed.status_code == 200, confirmed.text
+        assert _keenable_eligible(tmp_path)
+        assert load_search_settings(ConfigManager(tmp_path)).excluded_providers == ["brave"]
 
 
 @pytest.mark.asyncio
@@ -768,7 +872,6 @@ def test_search_test_json_does_not_ask_the_catalogue_for_a_language(
 @pytest.mark.asyncio
 async def test_the_model_facing_refusal_stays_english_with_a_stable_code(tmp_path) -> None:
     from local_operator.web_search.providers import ProviderRefusedError
-    from local_operator.web_search.service import WebSearchService
 
     service = WebSearchService(load_search_settings(ConfigManager(tmp_path)), tmp_path)
     with pytest.raises(ProviderRefusedError) as refused:
