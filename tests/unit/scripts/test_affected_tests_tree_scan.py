@@ -778,7 +778,12 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: `tests.unit.pipx_disk.make_pipx_tree` builds under `tmp_path / "venv"`, to
 #: empty it before `rmdir()` (a missing dist-info is no answer), never scanning
 #: product code.
-_UNSEEN_WALKS = 479
+#: 479 -> 480 after #5544 (04a4b2c5800, 2026-12-20):
+#: tests/unit/test_install_health_and_rescue.py:623 calls `iterdir()` on
+#: `update_mod.generations_dir()` to check that only the good generation remains.
+#: `isolated_home` sets HOME to `tmp_path`, so `stable_root()` expands `~` there,
+#: never scanning product code.
+_UNSEEN_WALKS = 480
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:
