@@ -506,11 +506,15 @@ def test_preview_shows_the_tripwire_reason(guard_env: Path) -> None:
     )
     assert report.builtin_risk.upper() == "HIGH"
     facts = [f for f in report.builtin_facts if expansion_tripwire.REASON in f]
-    assert facts == [
-        f"whole command: {expansion_tripwire.REASON} ({_KIND}) and a delete-capable "
-        "command; review the whole command"
-    ]
-    assert facts[0] in report.render()
+    reason = (
+        f"{expansion_tripwire.REASON} ({_KIND}) and a delete-capable command; "
+        "review the whole command"
+    )
+    # Since #5162 main also names a call-level review cause on the targets
+    # line (``check._targets_text``), so the reason reaches the reviewer
+    # there too; this PR's ``whole command:`` fact stays the explicit row.
+    assert facts == [f"Flagged targets: call-level review: {reason}", f"whole command: {reason}"]
+    assert all(fact in report.render() for fact in facts)
 
 
 # -- linear time (review S5) ---------------------------------------------------
