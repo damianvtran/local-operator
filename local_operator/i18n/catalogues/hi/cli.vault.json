@@ -55,5 +55,8 @@
   "cli.vault.sync_received": "एक्सेस Local Operator को भेज दिया गया है। नतीजा जाँचने के लिए टर्मिनल पर लौटें।",
   "cli.vault.sync_receiver_failed": "एक्सेस Local Operator को नहीं भेजा जा सका। फिर से कोशिश करने के लिए {command} चलाएँ।",
   "cli.vault.transfer_sent_title": "क्रेडेंशियल भेजा गया",
-  "cli.vault.transfer_sent_body": "`{name}` को {recipient} के एजेंट के पास भेज दिया गया।"
+  "cli.vault.transfer_sent_body": "`{name}` को {recipient} के एजेंट के पास भेज दिया गया।",
+  "cli.vault.transfer_setup_title": "अपनी टीम को क्रेडेंशियल्स भेजने के लिए एक बार साइन इन करें",
+  "cli.vault.transfer_setup_body": "इस कंप्यूटर पर अपनी टीम के साथ क्रेडेंशियल्स भेजने और प्राप्त करने के लिए एक बार फिर से साइन इन करें: `{command}`। आपका एजेंट यह कमांड आपके लिए चला सकता है; आपको बस अपने ब्राउज़र में साइन-इन पूरा करना है।",
+  "cli.vault.status_transfers_signin": "क्रेडेंशियल ट्रांसफ़र: चालू करने के लिए एक बार साइन इन करें: {command}"
 }

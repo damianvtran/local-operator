@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "es",
   "namespace": "cli.vault",
-  "history_sha256": "a7d167c6914a0a854bec9d52fe73e8661f184a551e019f131579e854cf236c4f",
+  "history_sha256": "82235e179fa08777a067930dd2899f3e55f6adba27a16d511059d354a5944b90",
   "entries": [
     {
       "locale": "es",
@@ -252,6 +252,27 @@
       },
       "status": "passed",
       "note": "Independent audit PR #5531 @3df0983d82a: 2 new keys (transfer_sent_title/body), 55 carried. 0 blocker/major/minor/nit. Says sent to {recipient}'s agent, never received/saved; placeholders+backticks intact; render ok. se-passive; neutral es."
+    },
+    {
+      "locale": "es",
+      "namespace": "cli.vault",
+      "source_sha256": "ff8a22b72eab50199af0f35601dac6c9dedba91dc63e80cb662f82c71d09d001",
+      "context_sha256": "c207c6eed837ff1a124f1eb964fbbe73fd16b141de9858d96ff3d42fce4bc8d2",
+      "target_sha256": "d63130a22e07cf3ef2e3f2e75545d911d274b9e547f311df20cf8f8c6de67eba",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5541 translator-only pass; independent of the English author)",
+        "session": "27c73b5d39fc",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-20"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt, PR #5541 (feat/transfer-signin-readiness) at English head b7fb19131c2. New keys translated: transfer_setup_title, transfer_setup_body, status_transfers_signin (one-time Radient sign-in prompt for credential transfers with teammates). The other 57 cli.vault keys are byte-identical to this locale's last passed row (git diff of the locale file only appends these three keys). {command} (= lop login radient) preserved byte-for-byte, kept inside backticks in the body and at the very end of the status line (argument parity checked with local_operator.i18n.runtime.message_arguments; rendered with runtime.render_message). Per the en context the copy names only the Radient sign-in, says the agent may run the command and the person only finishes the sign-in in the browser, and mentions no other product. tú register; 'inicia sesión' per shipped Radient sign-in copy; 'equipo' only for team, and 'esta máquina' for 'this computer' (neutral-Spanish rendering already used for it in mobile.doctor.tunnel.*; avoids 'equipo' = computer and Spain-marked 'ordenador'); 'intercambiar credenciales' renders send-and-receive; 'completar el inicio de sesión' per shipped copy. Status line 88 cells (en 69): no maxCells declared; flagged. Independent audit NOT completed: this locale must not be treated as carrying an audited cli.vault until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and the locale style guide. Hashes are of this checkout's file bytes (throwaway worktree .worktrees/i18n-transfer-signin). No rendered-frame, pseudo, RTL-visual or native-speaker audit claimed."
     }
   ]
 }

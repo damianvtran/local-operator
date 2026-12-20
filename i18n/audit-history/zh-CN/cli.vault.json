@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "cli.vault",
-  "history_sha256": "b34a58fcef64f05cb9e8c2e8ab66127da1fb3bacf8e9865e01a9f3f7c4ba57f6",
+  "history_sha256": "11365a4f42d47123db2ce54f05cc84616835d0331e23ed5e1d3eec2e61b359a2",
   "entries": [
     {
       "locale": "zh-CN",
@@ -252,6 +252,27 @@
       },
       "status": "passed",
       "note": "Independent audit PR #5531 @3df0983d82a: 2 new keys (transfer_sent_title/body), 55 carried. 0 blocker/major/minor/nit. Says sent to {recipient}'s agent, never received/saved; placeholders+backticks intact; render ok. No CJK/Latin spaces."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "cli.vault",
+      "source_sha256": "ff8a22b72eab50199af0f35601dac6c9dedba91dc63e80cb662f82c71d09d001",
+      "context_sha256": "c207c6eed837ff1a124f1eb964fbbe73fd16b141de9858d96ff3d42fce4bc8d2",
+      "target_sha256": "e6c347353fedb868702b14689ebda13a8fac77c85341d20f78189dda784326e7",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5541 translator-only pass; independent of the English author)",
+        "session": "27c73b5d39fc",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-20"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt, PR #5541 (feat/transfer-signin-readiness) at English head b7fb19131c2. New keys translated: transfer_setup_title, transfer_setup_body, status_transfers_signin (one-time Radient sign-in prompt for credential transfers with teammates). The other 57 cli.vault keys are byte-identical to this locale's last passed row (git diff of the locale file only appends these three keys). {command} (= lop login radient) preserved byte-for-byte, kept inside backticks in the body and at the very end of the status line (argument parity checked with local_operator.i18n.runtime.message_arguments; rendered with runtime.render_message). Per the en context the copy names only the Radient sign-in, says the agent may run the command and the person only finishes the sign-in in the browser, and mentions no other product. 你 register, 凭据 as in cli.vault/tui.bridge_card; 登录/重新登录 per shipped Radient copy; 这台电脑 for 'this computer'; 收发凭据 = send and receive. Title is a single-sentence heading (no 请, no 。); body and status line carry a next step so take one 请 at the head of the directive clause per the zh-CN guide. No spaces between Han and the Latin/backtick run; full-width punctuation outside code. Independent audit NOT completed: this locale must not be treated as carrying an audited cli.vault until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and the locale style guide. Hashes are of this checkout's file bytes (throwaway worktree .worktrees/i18n-transfer-signin). No rendered-frame, pseudo, RTL-visual or native-speaker audit claimed."
     }
   ]
 }

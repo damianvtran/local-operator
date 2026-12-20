@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "cli.vault",
-  "history_sha256": "7d432bc9f1b0693d5812ea33d916d9de29101545160183c128ea62b05ee1543a",
+  "history_sha256": "130086d3e32c7bc788482d30a5b3513c4e36b1c6169ddf0ab7773f046024b01c",
   "entries": [
     {
       "locale": "hi",
@@ -252,6 +252,27 @@
       },
       "status": "passed",
       "note": "Independent audit PR #5531 @3df0983d82a: 2 new keys (transfer_sent_title/body), 55 carried. 0 blocker/major/minor/nit. Says sent to {recipient}'s agent, never received/saved; placeholders+backticks intact; render ok. Masc. agreement; के पास avoids double को."
+    },
+    {
+      "locale": "hi",
+      "namespace": "cli.vault",
+      "source_sha256": "ff8a22b72eab50199af0f35601dac6c9dedba91dc63e80cb662f82c71d09d001",
+      "context_sha256": "c207c6eed837ff1a124f1eb964fbbe73fd16b141de9858d96ff3d42fce4bc8d2",
+      "target_sha256": "b9f80749dbcb1417817309d330782818c9ed34ca0b2a8ae7d398f36ee5694df6",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5541 translator-only pass; independent of the English author)",
+        "session": "27c73b5d39fc",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-20"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt, PR #5541 (feat/transfer-signin-readiness) at English head b7fb19131c2. New keys translated: transfer_setup_title, transfer_setup_body, status_transfers_signin (one-time Radient sign-in prompt for credential transfers with teammates). The other 57 cli.vault keys are byte-identical to this locale's last passed row (git diff of the locale file only appends these three keys). {command} (= lop login radient) preserved byte-for-byte, kept inside backticks in the body and at the very end of the status line (argument parity checked with local_operator.i18n.runtime.message_arguments; rendered with runtime.render_message). Per the en context the copy names only the Radient sign-in, says the agent may run the command and the person only finishes the sign-in in the browser, and mentions no other product. आप register; क्रेडेंशियल/क्रेडेंशियल्स per hi guide; 'साइन इन करें' (verb) and 'साइन-इन' (noun), 'फिर से साइन इन' per shipped copy; ट्रांसफ़र per shipped transfer rendering; nukta kept (ट्रांसफ़र, ब्राउज़र). Danda after the code span. Independent audit NOT completed: this locale must not be treated as carrying an audited cli.vault until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and the locale style guide. Hashes are of this checkout's file bytes (throwaway worktree .worktrees/i18n-transfer-signin). No rendered-frame, pseudo, RTL-visual or native-speaker audit claimed."
     }
   ]
 }

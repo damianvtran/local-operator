@@ -55,5 +55,8 @@
   "cli.vault.sync_received": "Đã gửi quyền truy cập đến Local Operator. Quay lại cửa sổ dòng lệnh để kiểm tra kết quả.",
   "cli.vault.sync_receiver_failed": "Chưa gửi được quyền truy cập đến Local Operator. Chạy {command} để thử lại.",
   "cli.vault.transfer_sent_title": "Đã gửi thông tin xác thực",
-  "cli.vault.transfer_sent_body": "Đã gửi `{name}` đến tác nhân của {recipient}."
+  "cli.vault.transfer_sent_body": "Đã gửi `{name}` đến tác nhân của {recipient}.",
+  "cli.vault.transfer_setup_title": "Đăng nhập một lần để gửi thông tin xác thực cho nhóm",
+  "cli.vault.transfer_setup_body": "Để dùng máy tính này trao đổi thông tin xác thực với nhóm, hãy đăng nhập lại một lần: `{command}`. Tác nhân của bạn có thể tự chạy lệnh này; bạn chỉ cần hoàn tất đăng nhập trong trình duyệt.",
+  "cli.vault.status_transfers_signin": "Chuyển thông tin xác thực: đăng nhập một lần để bật: {command}"
 }

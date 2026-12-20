@@ -55,5 +55,8 @@
   "cli.vault.sync_received": "访问权限已发送到Local Operator。请返回终端查看结果。",
   "cli.vault.sync_receiver_failed": "访问权限未能发送到Local Operator。请运行{command}重试。",
   "cli.vault.transfer_sent_title": "凭据已发送",
-  "cli.vault.transfer_sent_body": "已将`{name}`发送给{recipient}的智能体。"
+  "cli.vault.transfer_sent_body": "已将`{name}`发送给{recipient}的智能体。",
+  "cli.vault.transfer_setup_title": "登录一次即可向团队发送凭据",
+  "cli.vault.transfer_setup_body": "要在这台电脑上与团队收发凭据，请重新登录一次：`{command}`。你的智能体可以代为运行该命令，你只需在浏览器中完成登录。",
+  "cli.vault.status_transfers_signin": "凭据传输：请登录一次以开启此功能：{command}"
 }

@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "cli.vault",
-  "history_sha256": "e95cf6f5924118eb16db1d661886536ed1107f84bafaefdb193a731b0e383130",
+  "history_sha256": "2afff25d48f59de93c8b47212b0991e73c1a6d6840ae6f72919509e3adf73094",
   "entries": [
     {
       "locale": "fr",
@@ -252,6 +252,27 @@
       },
       "status": "passed",
       "note": "Independent audit PR #5531 @3df0983d82a: 2 new keys (transfer_sent_title/body), 55 carried. 0 blocker/major/minor/nit. Says sent to {recipient}'s agent, never received/saved; placeholders+backticks intact; render ok. 'de {recipient}' accepted (cli.failures precedent)."
+    },
+    {
+      "locale": "fr",
+      "namespace": "cli.vault",
+      "source_sha256": "ff8a22b72eab50199af0f35601dac6c9dedba91dc63e80cb662f82c71d09d001",
+      "context_sha256": "c207c6eed837ff1a124f1eb964fbbe73fd16b141de9858d96ff3d42fce4bc8d2",
+      "target_sha256": "da9466c949514194525ad45e0ca1daf02204f2b66e4f934f02cc015027e383bd",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5541 translator-only pass; independent of the English author)",
+        "session": "27c73b5d39fc",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-20"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt, PR #5541 (feat/transfer-signin-readiness) at English head b7fb19131c2. New keys translated: transfer_setup_title, transfer_setup_body, status_transfers_signin (one-time Radient sign-in prompt for credential transfers with teammates). The other 57 cli.vault keys are byte-identical to this locale's last passed row (git diff of the locale file only appends these three keys). {command} (= lop login radient) preserved byte-for-byte, kept inside backticks in the body and at the very end of the status line (argument parity checked with local_operator.i18n.runtime.message_arguments; rendered with runtime.render_message). Per the en context the copy names only the Radient sign-in, says the agent may run the command and the person only finishes the sign-in in the browser, and mentions no other product. Title imperative 'Connectez-vous une fois…' (vous, fr guide); body uses 'reconnectez-vous une fois' (precedent: reconnectez-vous) and 'cet ordinateur' (the fr rendering of 'this computer' in mobile.doctor.tunnel.*); 'échanger des identifiants' renders send-and-receive; 'terminer la connexion dans votre navigateur' follows the shipped AWS sign-in copy. U+202F before : and ; ; U+2019 apostrophe. Status line 88 cells (en 69): no maxCells is declared; flagged, not truncated. Independent audit NOT completed: this locale must not be treated as carrying an audited cli.vault until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and the locale style guide. Hashes are of this checkout's file bytes (throwaway worktree .worktrees/i18n-transfer-signin). No rendered-frame, pseudo, RTL-visual or native-speaker audit claimed."
     }
   ]
 }
