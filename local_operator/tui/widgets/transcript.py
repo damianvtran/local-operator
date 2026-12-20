@@ -1051,6 +1051,18 @@ class TranscriptBlock(Static):
         The open itself is delegated to the app, which owns the scheme guard
         and the browser boundary; the block's whole job is to say which URL
         the pointer was over.
+
+        SUBCLASSES MUST NOT CALL ``super().on_click``. Textual already runs
+        EVERY ``on_click`` defined along the MRO, most-derived first
+        (``MessagePump._get_dispatch_methods``), and only
+        ``event.prevent_default()`` ends that walk — ``event.stop()`` ends the
+        bubble to the parent, not the walk. An explicit ``super()`` call
+        therefore runs the inherited handler a second time per level: the
+        bridge card's console link opened three tabs per click and its header
+        toggled twice (a visible no-op) before this was written down. A
+        subclass that claims a click calls ``prevent_default()`` so the
+        handlers below it never see it; one that does not claim it simply
+        returns and lets the walk reach them.
         """
         url = self.link_at(event.x, event.y)
         # Textual dispatches inherited handlers on the SAME widget even after
@@ -1477,9 +1489,12 @@ class ExpandableActionBlock(TranscriptBlock):
         URL is reachable only on the handful of cells it was painted on. The
         specific target beats the general one, and neither becomes
         unreachable.
+
+        On a link this only RETURNS: Textual's MRO walk delivers the same
+        click to :meth:`TranscriptBlock.on_click` next, which opens it. A
+        ``super()`` call here opened the URL twice (see that method).
         """
         if self.link_at(event.x, event.y) is not None:
-            super().on_click(event)
             return
         if self.activate():
             event.stop()
@@ -4184,6 +4199,16 @@ class TeamBridgeBlock(PeerMessageBlock):
         super().on_key(event)
 
     def on_click(self, event) -> None:  # type: ignore[no-untyped-def]
+        """The show-more row toggles the clamp; every other click falls through.
+
+        A claimed click calls ``prevent_default()`` as well as ``stop()``:
+        Textual walks the MRO after this returns, and without it
+        :meth:`ExpandableActionBlock.on_click` activated the same click and
+        collapsed the card the user had just asked to see more of. Anything
+        else returns without ``super()`` — the walk itself delivers it to the
+        row's expand/collapse and the link opener exactly once each (see
+        :meth:`TranscriptBlock.on_click`).
+        """
         if (
             self._show_more_row >= 0
             and self._expanded
@@ -4192,8 +4217,8 @@ class TeamBridgeBlock(PeerMessageBlock):
         ):
             self.toggle_show_more()
             event.stop()
+            event.prevent_default()
             return
-        super().on_click(event)
 
     def _state_line(self, item: dict[str, Any], *, header: bool = False) -> str:
         """One item's state sentence; ``header`` picks the collapsed-row form."""
