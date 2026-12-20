@@ -31,7 +31,7 @@ async def test_search_command_shows_status_and_applies_provider_toggle(
         assert "excluded" in first
         assert "/search enable|disable <provider>" in first
         assert "/search balance round_robin|ordered" in first
-        assert "search setup tavily --oauth|--api-key" in first
+        assert "search setup <provider> --oauth" in first
         assert "search setup searxng --endpoint <url>" in first
 
         app._run_slash_command("/search setup tavily")
@@ -109,15 +109,27 @@ async def test_search_setup_names_the_route_for_every_provider_that_has_one(
 
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.pause()
-        app._run_slash_command("/search setup perplexity")
-        app._run_slash_command("/search setup keenable")
-        app._run_slash_command("/search setup deepseek")
-        app._run_slash_command("/search setup exa")
+        for provider in (
+            "perplexity",
+            "deepseek",
+            "exa",
+            "parallel",
+            "tavily",
+            "keenable",
+            "brave",
+            "serpapi",
+        ):
+            app._run_slash_command(f"/search setup {provider}")
         await pilot.pause()
         text = _transcript_text(app)
 
-    assert "local-operator search setup perplexity --api-key" in text
-    assert "local-operator search setup keenable --api-key" in text
+    for provider in ("tavily", "exa", "parallel", "perplexity", "keenable"):
+        # The OAuth and API-key alternatives must both be present, even
+        # when a narrow frame wraps the last flag onto a second line.
+        assert f"search setup {provider} --oauth (or --api-key)" in " ".join(text.split())
+    for provider in ("brave", "serpapi"):
+        assert f"search setup {provider} --api-key" in text
+        assert f"search setup {provider} --oauth" not in text
     assert "login deepseek" in text
     assert "exa works keyless (free MCP tier)" in text
     assert "DuckDuckGo needs no setup" not in text
