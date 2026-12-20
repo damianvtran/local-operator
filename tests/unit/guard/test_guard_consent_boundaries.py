@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -10,6 +11,7 @@ import pytest
 from local_operator.guard import consent_op
 from local_operator.guard import optional_consent as opt
 from local_operator.guard import work_runtime as rt
+from local_operator.hub_org.eligibility import REFRESH_TTL_SECONDS
 from tests.unit.guard import test_approval_evidence as calls
 from tests.unit.guard import test_guard_consent_desktop as desktop
 from tests.unit.guard import test_guard_desktop_routes as routes
@@ -324,7 +326,8 @@ def test_stale_completion_cannot_renew_an_identical_snapshot(selected):
     _next_turn(optin, server, opt.witness(server.status(), signed.choices.EPOCH))
 
 
-def test_stale_member_claim_cannot_replace_a_narrowed_stop(selected, monkeypatch):
+@pytest.mark.parametrize("during", ["narrow", "renew"])
+def test_stale_member_claim_cannot_replace_a_newer_lease(selected, monkeypatch, during):
     optin, server, _, _ = selected
     signed._grant(optin)
     signed._grant(optin)
@@ -336,8 +339,14 @@ def test_stale_member_claim_cannot_replace_a_narrowed_stop(selected, monkeypatch
     def race(tenant):
         old = read(tenant)
         monkeypatch.setattr(optin, "_read", read)
-        del server.held[opt.AI]
-        peer.narrow_collection(tenant, old["stamp"], server.status())
+        if during == "renew":
+            peer.observe(tenant, stop.org_display_name, server.status())
+            renewed = peer._read(tenant)
+            assert renewed and renewed["stamp"] == old["stamp"]
+            assert renewed["snapshot"] == old["snapshot"] and renewed["changed"] > old["changed"]
+        else:
+            del server.held[opt.AI]
+            peer.narrow_collection(tenant, old["stamp"], server.status())
         winner.append(peer._read(tenant))
         return old
 
@@ -493,6 +502,55 @@ async def test_desktop_stops_only_the_typed_safety_choice(selected, monkeypatch,
         assert {x.item for x in optin.settings(TENANT).stops} == set(before)
         assert (await client.post(path)).status_code == 409
     _next_turn(optin, server, None)
+
+
+@pytest.mark.asyncio
+async def test_offline_stop_does_not_renew_expired_collection(selected, monkeypatch):
+    optin, server, _, _ = selected
+    signed._grant(optin)
+    signed._grant(optin)
+    observed = time.time() - REFRESH_TTL_SECONDS - 15
+    older = opt.OptionalConsent(
+        rt.GuardConsentHost(optin.root, mirror=False, clock=lambda: observed)
+    )
+    older.observe(TENANT, "Acme", server.status())
+    prior = optin._read(TENANT)
+    account = signed.work.ACCOUNT
+    assert optin.collection_witness(account, TENANT, server.install) is None
+    grants = len(server.grants)
+    path = f"{routes.BASE}/orgs/{TENANT}/withdraw-safety"
+
+    def offline(*args, **kwargs):
+        raise ConnectionError("offline")
+
+    async with routes._http(optin.root, monkeypatch) as client:
+        with monkeypatch.context() as outage:
+            outage.setattr(server, "guard_status", offline)
+            failed = await client.post(path)
+            assert failed.status_code == 409 and routes._code(failed) == "guard_withdraw_failed"
+            (org,) = routes._body(await client.get(routes.BASE))["orgs"]
+            assert org["work_safety_active"] and org["can_withdraw_work_safety"]
+            assert len(server.grants) == grants
+            reopened = opt.OptionalConsent(rt.GuardConsentHost(optin.root, mirror=False))
+            pending = reopened._read(TENANT)
+            assert pending and pending["stamp"] != prior["stamp"]
+            assert pending["snapshot"] == prior["snapshot"]
+            assert pending["changed"] == prior["changed"] == observed
+            assert reopened.collection_witness(account, TENANT, server.install) is None
+            builder = rt.begin_active_trace()
+            assert builder and builder.safety is None
+            signed._measure()
+
+        # Reconnection at settlement must not add the optional partition retroactively.
+        assert rt.settle_auto_work_turn(
+            optin.root, SID, background_flush=False, transport_factory=lambda: (server, account)
+        )
+        (batch,) = server.traces
+        (trace,) = batch["traces"]
+        assert "work_safety_v1" not in trace
+        retry = await client.post(path)
+        assert retry.status_code == 200 and routes._body(retry)["status"] == "revoked"
+        assert len(server.grants) == grants + 1 and set(server.held) == {opt.AI}
 
 
 @pytest.mark.asyncio

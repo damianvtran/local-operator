@@ -635,17 +635,21 @@ class OptionalConsent:
         if shown not in (view.stops if shown.removing else (view.prompt,)):
             return changed
         stamp = secrets.token_hex(16)
+        claimed_at = self.host._clock()
         with closing(self.host.store.connect()) as conn:
+            # A status renewal can advance changed without moving the stamp or
+            # snapshot. Only claim the lease whose age we can safely restore.
             if not conn.execute(
                 "UPDATE guard_optional SET state=?, stamp=?, changed=? WHERE tenant=? "
-                "AND stamp=? AND state='pending' AND snapshot=?",
+                "AND stamp=? AND state='pending' AND snapshot=? AND changed=?",
                 (
                     c.PROMPT_COMMITTING,
                     stamp,
-                    self.host._clock(),
+                    claimed_at,
                     tenant,
                     saved["stamp"],
                     saved["snapshot"],
+                    saved["changed"],
                 ),
             ).rowcount:
                 return changed
@@ -715,8 +719,12 @@ class OptionalConsent:
                 settled = c.PROMPT_SUPERSEDED
             else:
                 settled = c.PROMPT_PENDING
+            # Claim time bounds a crashed writer, not collection. Restore the
+            # last confirmed observation atomically with pending on failure.
+            changed_at = saved["changed"] if settled == c.PROMPT_PENDING else claimed_at
             self.host._exec(
-                "UPDATE guard_optional SET state=? WHERE tenant=? AND stamp=?",
-                (settled, tenant, stamp),
+                "UPDATE guard_optional SET state=?, changed=? "
+                "WHERE tenant=? AND stamp=? AND state='committing'",
+                (settled, changed_at, tenant, stamp),
             )
             self.refresh(tenant, shown.org_display_name, skipped=skip, stamp=stamp)
