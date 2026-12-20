@@ -1457,7 +1457,9 @@ def compose_trigger_message(instances: Sequence[Mapping[str, Any]], *, overflow:
     for entry in list(instances)[:_TRIGGER_MESSAGE_MAX_INSTANCES]:
         payload = entry.get("payload")
         payload = payload if isinstance(payload, Mapping) else {}
-        key = _clip(str(entry.get("key") or "unknown"), 60)
+        # The instance key is the canonical project id (up to 128 characters).
+        # Enriched names can collide, including with an already settled row.
+        key = _clip(str(entry.get("key") or "unknown"), 128)
         raw_name = str(payload.get("name") or "").strip()
         raw_display = str(payload.get("display_name") or "").strip()
         if raw_name:
@@ -1466,6 +1468,7 @@ def compose_trigger_message(instances: Sequence[Mapping[str, Any]], *, overflow:
                 heading = f"{clipped_name} ({_clip(raw_display, 80)})"
             else:
                 heading = clipped_name
+            heading = f"{key} — {heading}"
         elif raw_display:
             heading = f'{key} — "{_clip(raw_display, 80)}"'
         else:
@@ -1519,6 +1522,8 @@ def compose_trigger_message(instances: Sequence[Mapping[str, Any]], *, overflow:
     lines.extend(
         [
             "",
+            "Pass the exact project id at the start of each line to the linked session "
+            "as name= for project calls, not the display name.",
             "Triage in order (do not update the records yourself):",
             "1. Check close-out first (anti-scope-creep): if milestones (e.g. M N/N) "
             "or progress notes show agreed scope is already done, have the owning "

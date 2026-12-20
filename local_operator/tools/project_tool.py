@@ -43,6 +43,7 @@ from local_operator.projects import (
     PROJECT_LIVE_STATUSES,
     SESSIONS_MAX,
     UPDATES_MAX,
+    AmbiguousProjectNameError,
     MilestoneEdit,
     Project,
     ProjectEdit,
@@ -81,10 +82,11 @@ logger = logging.getLogger(__name__)
 class ProjectParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    op: Literal["list", "show", "create", "update", "refresh", "link", "unlink", "milestone"] = (
-        Field(description="The verb to run.")
+    op: Literal["list", "show", "create", "update", "refresh", "link", "unlink", "milestone"]
+    name: str | None = Field(
+        default=None,
+        description="Create: name. Existing: exact ID first, then unique case-insensitive name.",
     )
-    name: str | None = Field(default=None, description="Project name (all ops but list).")
     description: str | None = Field(
         default=None,
         # Resolution note (fold onto #1837): upstream's text WINS here. Issue
@@ -101,8 +103,8 @@ class ProjectParams(BaseModel):
             f"(<= {DESCRIPTION_MAX} chars)."
         ),
     )
-    owner: str | None = Field(default=None, description="create/update: owner.")
-    team: str | None = Field(default=None, description="create/update: managing team.")
+    owner: str | None = None
+    team: str | None = None
     title: str | None = Field(
         default=None,
         description="create/update: display name (`name` stays the key).",
@@ -181,12 +183,21 @@ class ProjectDeleteParams(BaseModel):
     """Separate schema so irreversible removal can carry a write-tier gate."""
 
     model_config = ConfigDict(extra="forbid")
-    name: str = Field(description="Existing project name to delete permanently.")
+    name: str = Field(description="Exact ID first, then unique case-insensitive name.")
 
 
 def _registry(context: ToolContext | None) -> ProjectRegistry | None:
     raw = getattr(context, "project_registry", None) if context else None
     return raw if isinstance(raw, ProjectRegistry) else None
+
+
+def _selector_error(context: ToolContext | None, exc: OSError | ValueError) -> str:
+    """Mark only validated candidate ids, never an entire store error, as identifiers."""
+    if isinstance(exc, AmbiguousProjectNameError):
+        return exc.describe(lambda pid: identifier_text(context, pid))
+    if isinstance(exc, OSError) and not isinstance(exc, ProjectRegistryLockTimeout):
+        return "could not read the project store to verify that selector."
+    return str(exc)
 
 
 def _calling_session_id(context: ToolContext | None) -> str | None:
@@ -297,12 +308,13 @@ def _field_lines(
 ) -> list[str]:
     """The ``show`` header block: every stored field, derived status where one exists.
 
-    Identifier fields: the display name on the first line and the ``key:`` line
-    are marked spans — both are names the caller quotes back, never credentials.
+    Mark the display name, id and key as identifier spans. The id remains
+    actionable even when two projects have the same name.
     """
     title = display_name(project)
     lines = [
         f"{identifier_text(context, title) if title else '(unnamed)'} [{project.status}]",
+        f"id: {identifier_text(context, project.id)}",
     ]
     if project.title:
         # The display title is the first line; the addressing key must stay
@@ -554,7 +566,7 @@ def _page_note(registry: ProjectRegistry) -> str:
     noun = "row is" if hidden == 1 else "rows are"
     return (
         f"showing the {counts.loaded} most recently active of {counts.total_rows} stored "
-        f"projects — {hidden} {noun} not listed here; op='show' name='<name>' "
+        f"projects — {hidden} {noun} not listed here; op='show' name='<id>' "
         "resolves any project the store can read."
     )
 
@@ -675,9 +687,9 @@ async def _op_show(
     if registry is None:
         return _error(tool_call_id, "project", "no project registry attached to this session.")
     try:
-        project = registry.get_project_by_name(name)
-    except ProjectRegistryLockTimeout as exc:
-        return _error(tool_call_id, "project", str(exc))
+        project = registry.resolve_project(name)
+    except (OSError, ValueError) as exc:
+        return _error(tool_call_id, "project", _selector_error(context, exc))
     if project is None:
         return _error(
             tool_call_id,
@@ -792,9 +804,9 @@ async def _op_update(
         return _error(tool_call_id, "project", "no project registry attached to this session.")
     name = (params.name or "").strip()
     try:
-        project = registry.get_project_by_name(name)
-    except ProjectRegistryLockTimeout as exc:
-        return _error(tool_call_id, "project", str(exc))
+        project = registry.resolve_project(name)
+    except (OSError, ValueError) as exc:
+        return _error(tool_call_id, "project", _selector_error(context, exc))
     if project is None:
         return _error(
             tool_call_id,
@@ -946,9 +958,9 @@ async def _op_refresh(
         return _error(tool_call_id, "project", "no project registry attached to this session.")
     name = (params.name or "").strip()
     try:
-        project = registry.get_project_by_name(name)
-    except ProjectRegistryLockTimeout as exc:
-        return _error(tool_call_id, "project", str(exc))
+        project = registry.resolve_project(name)
+    except (OSError, ValueError) as exc:
+        return _error(tool_call_id, "project", _selector_error(context, exc))
     if project is None:
         return _error(
             tool_call_id,
@@ -1013,9 +1025,9 @@ async def _op_link(
             "no session to link: this host has no session id and 'session_id' was not given.",
         )
     try:
-        project = registry.get_project_by_name(name)
-    except ProjectRegistryLockTimeout as exc:
-        return _error(tool_call_id, "project", str(exc))
+        project = registry.resolve_project(name)
+    except (OSError, ValueError) as exc:
+        return _error(tool_call_id, "project", _selector_error(context, exc))
     if project is None:
         return _error(
             tool_call_id,
@@ -1130,9 +1142,9 @@ async def _op_milestone(
             "history.",
         )
     try:
-        project = registry.get_project_by_name(name)
-    except ProjectRegistryLockTimeout as exc:
-        return _error(tool_call_id, "project", str(exc))
+        project = registry.resolve_project(name)
+    except (OSError, ValueError) as exc:
+        return _error(tool_call_id, "project", _selector_error(context, exc))
     if project is None:
         return _error(
             tool_call_id,
@@ -1309,9 +1321,9 @@ async def execute_project_delete(
             tool_call_id, "project_delete", "no project registry attached to this session."
         )
     try:
-        project = registry.get_project_by_name(name)
-    except ProjectRegistryLockTimeout as exc:
-        return _error(tool_call_id, "project_delete", str(exc))
+        project = registry.resolve_project(name)
+    except (OSError, ValueError) as exc:
+        return _error(tool_call_id, "project_delete", _selector_error(context, exc))
     if project is None:
         return _error(
             tool_call_id,
