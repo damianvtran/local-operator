@@ -670,7 +670,7 @@ async def test_plain_own_checkout_holds_unverified_payload(
     if payload == "ignored":
         # Operator directive 2026-11-23 (PR #4493): the owner sheds its own
         # ignored ``.env``; no hold, no judge. Foreign trees still hold it.
-        judge = _Judge("ALLOW: synthetic judge")
+        judge = _Judge("ALLOW")
         result = await _check(home, command, judge)
         assert ranked.risk is Risk.LOW and not ranked.targets[0].cleanup_hold, ranked.reasons
         assert result is None or not result.blocked, result and result.text

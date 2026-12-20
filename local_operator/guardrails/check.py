@@ -1295,18 +1295,24 @@ def _no_ledger_fact(
 
 @dataclass
 class DeleteCase:
-    """Everything the judge is told about a HIGH delete, and how its ALLOW is checked.
+    """Provenance, evidence, ledger, and operator facts for a flagged delete.
 
-    Built ONCE per call so the brief the judge reads and the verification of
-    its answer use the same evidence ids and the same operator rows.
+    Built ONCE per call to supply deterministic facts for System 1 and
+    context-free fallback triage, and to drive deterministic own-creation
+    fast-allow (``evidence_basis``).
     """
 
-    #: Concrete on-disk paths an ALLOW must cover (globs expanded to matches).
+    #: Concrete on-disk paths of the flagged targets (globs expanded to
+    #: matches): the targets the fast-allow checks (``evidence_basis``) must
+    #: re-verify. Only ``verify()`` (a test-only helper, never a post-judge
+    #: veto) asks a judge answer's citations to cover them.
     paths: list[str]
     #: Paths only the operator's own words can cover (overridden CRITICAL).
     operator_only: frozenset[str]
-    #: Flagged targets no citation can cover (opaque, unresolved, a glob with
-    #: no match). Judged as before this change: context-free, plain ALLOW.
+    #: Flagged targets no deterministic check can cover (opaque, unresolved, a
+    #: glob with no match): they keep the call off the fast-allow paths, so the
+    #: judge decides it. That no citation covers them matters only inside
+    #: ``verify()`` (test-only helper, not a post-judge veto).
     unverifiable: list[str]
     operator: Any
     evidence: Any
@@ -1317,7 +1323,10 @@ class DeleteCase:
     stop: tuple[str, ...]
     home: str
     cwd: str | None
-    #: Whose creation ledger an ``ALLOW ledger`` citation is checked against.
+    #: The calling session: whose asks the deterministic approval checks read
+    #: (``_approving_ask``, ``evidence_basis``). Only ``verify()`` (test-only
+    #: helper, not a post-judge veto) checks an ``ALLOW ledger`` citation
+    #: against this session's creation ledger.
     session_id: str = ""
     #: Every protected state root (``ledger_record``'s refusal bar).
     state_roots: tuple[str, ...] = ()
@@ -1458,12 +1467,16 @@ class DeleteCase:
         forked: bool = False,
         scope_eligible: frozenset[str] = frozenset(),
     ) -> tuple[str, str]:
-        """``(basis, missing)``: what verified each path, and what did not verify.
+        """``(basis, missing)``: deterministic citation-verification helper.
+
+        Retained for unit tests and explicit callers; intentionally NOT called
+        as a post-judge veto in ``_decide_delete`` (post-``#5464``, System 1
+        and the context-free fallback judge make the final decision).
 
         The answer's first line may cite ``evidence=e1,e2``, ``ask=a-1234`` and
         ``operator``. A path verifies when a cited evidence call re-verifies
         (``evidence.verify``), a cited ask that the store proved names it, or a
-        cited direct operator row names it. ``missing`` non-empty → block.
+        cited direct operator row names it. ``missing`` non-empty → unverified.
         """
         import re
 
