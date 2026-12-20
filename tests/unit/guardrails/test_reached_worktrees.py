@@ -279,12 +279,12 @@ def test_owner_rm_rf_of_locked_busy_or_unknown_own_worktree_is_high(
     assert v.risk is Risk.HIGH and "busy" in v.targets[0].reason
     monkeypatch.setattr(prov, "cwd_holders", lambda real, sid, **_kw: [])
 
-    real_git = prov._git
+    real_git = prov._git_quiet
 
     def status_times_out(args: Any, cwd: str, **kw: Any) -> Any:
         return None if args and args[0] == "status" else real_git(args, cwd, **kw)
 
-    monkeypatch.setattr(prov, "_git", status_times_out)
+    monkeypatch.setattr(prov, "_git_quiet", status_times_out)
     assert prov.worktree_state(str(wt), own=True, session_id=S) == "unknown"
     v = _rank(home, command, S)
     assert v.risk is Risk.HIGH and "unknown" in v.targets[0].reason

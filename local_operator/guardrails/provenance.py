@@ -3258,7 +3258,7 @@ def worktree_state(
     # hides ``??`` entries, the tree reads clean, and ``git worktree remove``
     # (which reads the same config) deletes them. ``normal`` overrides the
     # config and keeps the collapsed ``!! dir/`` shape the walk expects.
-    ignored = _git(
+    ignored = _git_quiet(
         ["status", "--porcelain", "--ignored", "--untracked-files=normal"],
         real,
         timeout=_WORKTREE_STATUS_TIMEOUT_S,
@@ -5247,7 +5247,7 @@ def own_detached_scratch(path: str) -> str | None:
     # With ``-z`` each record is ``XY <path>`` NUL-terminated, verbatim; a
     # rename's extra source record follows its ``R``/``C`` entry and is
     # skipped (only ``??``/``!!`` records are read, and they never have one).
-    status = _git(
+    status = _git_quiet(
         ["status", "--porcelain", "-z", "--ignored", "--untracked-files=normal"],
         real,
         timeout=_WORKTREE_STATUS_TIMEOUT_S,
@@ -5583,7 +5583,7 @@ def worktree_changes(path: str) -> list[str] | None:
     nothing to weigh). Ignored entries are left out on purpose: git's own
     ``worktree remove`` deletes those. ``None`` = git could not answer.
     """
-    out = _git(
+    out = _git_quiet(
         ["status", "--porcelain", "--untracked-files=normal"],
         os.path.realpath(path),
         timeout=_WORKTREE_STATUS_TIMEOUT_S,
@@ -5621,7 +5621,7 @@ def _hidden_work(path: str) -> list[str]:
     # ``-z``: paths verbatim, NUL-terminated. Without it git C-quotes a
     # non-ASCII name (``"\303\251…"``), which never resolved, so that entry
     # silently dropped out of the brief (R2-NIT-1, PR #3802).
-    out = _git(
+    out = _git_quiet(
         ["status", "--porcelain", "-z", "--ignored", "--untracked-files=normal"],
         real,
         timeout=_WORKTREE_STATUS_TIMEOUT_S,
@@ -7068,9 +7068,8 @@ def content_merged(real: str, tip: str, default_tip: str) -> bool:
 def _git_quiet(args: Sequence[str], real: str, *, timeout: float = _GIT_TIMEOUT_S) -> str | None:
     """:func:`_git` with repo-configured programs switched off (review m1, PR #4098).
 
-    ``core.fsmonitor`` and hooks are the configured executables a read-only
-    probe could otherwise start; the object-store reads that use this need
-    neither.
+    Even with optional index writes disabled, ``git status`` can run the
+    configured filesystem monitor. Guard's probes need neither it nor hooks.
     """
     quiet = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *args]
     return _git(quiet, real, timeout=timeout) if timeout != _GIT_TIMEOUT_S else _git(quiet, real)
@@ -7079,7 +7078,7 @@ def _git_quiet(args: Sequence[str], real: str, *, timeout: float = _GIT_TIMEOUT_
 def _ignored_unregenerable(real: str) -> bool:
     """An ignored entry outside :data:`_REGENERABLE`, or a nested repository
     in one (``None`` from git counts: fail closed)."""
-    ignored = _git(["status", "--porcelain", "--ignored"], real)
+    ignored = _git_quiet(["status", "--porcelain", "--ignored"], real)
     if ignored is None:
         return True
     for line in ignored.splitlines():
@@ -7233,7 +7232,7 @@ def clone_state(path: str) -> str:
     if not never_checked_out:
         # assume-unchanged (lowercase tag) and skip-worktree (``S``) entries
         # hide edits from ``git status`` (review M1).
-        flags = _git(["ls-files", "-v"], real)
+        flags = _git_quiet(["ls-files", "-v"], real)
         if flags is None:
             return "unknown"
         # A sparse checkout marks every path outside its cone ``S``: there is
@@ -7245,7 +7244,7 @@ def clone_state(path: str) -> str:
             (hidden_tags and ln[:1] == hidden_tags) or ln[:1].islower() for ln in flags.splitlines()
         ):
             return "dirty: files hidden from git status"
-        status = _git(["status", "--porcelain", "--untracked-files=all"], real)
+        status = _git_quiet(["status", "--porcelain", "--untracked-files=all"], real)
         if status is None:
             return "unknown"
         if status.strip():

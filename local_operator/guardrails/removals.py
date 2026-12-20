@@ -187,7 +187,7 @@ def is_linked_worktree(path: str) -> bool:
 
 def change_flags(path: str) -> tuple[bool | None, bool | None]:
     # Porcelain -z keeps a rename's extra filename out of the status parser.
-    status = prov._git(["status", "--porcelain=v1", "-z", "--untracked-files=normal"], path)
+    status = prov._git_quiet(["status", "--porcelain=v1", "-z", "--untracked-files=normal"], path)
     if status is None:
         return None, None
     dirty = untracked = False
