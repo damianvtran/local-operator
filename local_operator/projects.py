@@ -1932,6 +1932,16 @@ def _scrub_free_text(payload: dict[str, Any]) -> None:
             entry["text"] = scrub_secrets(entry["text"])
 
 
+def _stored_project_text(project: Project) -> str:
+    """Encode the scrubbed row without changing the live text used by output sinks."""
+    payload = project.model_dump(mode="json", by_alias=True)
+    _scrub_free_text(payload)
+    # Validate what readers will load: validating the instance would trust
+    # unchecked assignments and model_copy(update=...).
+    Project.model_validate(payload)
+    return json.dumps(payload, indent=2, sort_keys=False) + "\n"
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     """Publish one complete file without exposing a truncated target."""
     fd, raw_tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
@@ -2472,7 +2482,21 @@ class ProjectRegistry:
         """
         self._load()
 
-    def _read_row_from_disk(self, project_id: str) -> Project | None:
+    def _selector_projection(self, project: Project, text: str) -> Project:
+        # Only a just-saved row can still carry the original prose the model
+        # sink needs to attribute a mask. A fresh snapshot alone isn't proof:
+        # an in-place rewrite doesn't move the directory mtime. Compare the
+        # actual validated row text, never put live prose in the parse cache.
+        live = self._projects.get(project.id)
+        cached = self._row_cache.get(f"{project.id}.json")
+        if live is None or (cached is not None and cached[4] is live):
+            return project  # Absent or reloaded from disk, not a local save.
+        if project.read_degradation is None and self._is_snapshot_fresh():
+            if _stored_project_text(live) == text:
+                return live
+        return project
+
+    def _read_row_from_disk(self, project_id: str, *, selector: bool = False) -> Project | None:
         """One row read straight from its file, page or no page.
 
         Addressed reads are NEVER truncated: a caller that names a row has
@@ -2495,7 +2519,8 @@ class ProjectRegistry:
         if path.is_symlink() or not path.is_file():
             return None
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            text = path.read_text(encoding="utf-8")
+            data = json.loads(text)
         except (OSError, ValueError, RecursionError):
             return None
         if not isinstance(data, dict):
@@ -2505,7 +2530,9 @@ class ProjectRegistry:
         except Exception as exc:  # noqa: BLE001 — an addressed miss, not a crash
             logger.warning("could not read project row %s: %s", path.name, _row_error_summary(exc))
             return None
-        return project if project.id == project_id else None
+        if project.id != project_id:
+            return None
+        return self._selector_projection(project, text) if selector else project
 
     def _find_on_disk_by_name(self, name: str, *, exclude_id: str = "") -> Project | None:
         """Legacy first-match and conflict checks need only one valid row."""
@@ -2552,7 +2579,8 @@ class ProjectRegistry:
                         yield cached[4]
                     continue
             try:
-                data = json.loads(row.path.read_text(encoding="utf-8"))
+                text = row.path.read_text(encoding="utf-8")
+                data = json.loads(text)
             except OSError:
                 if strict:
                     raise
@@ -2573,7 +2601,7 @@ class ProjectRegistry:
                     raise ValueError("invalid project row matching that name") from exc
                 continue
             if project.id == row.path.stem:
-                yield project
+                yield self._selector_projection(project, text) if strict else project
             elif strict:
                 raise ValueError("matching project row id does not match filename")
 
@@ -2636,7 +2664,7 @@ class ProjectRegistry:
 
         Only an absent id permits lookup by name. The ordinary addressed reader
         treats damaged rows as misses, so distinguish absence first, then return
-        its fresh read (including any recoverable progress), never the snapshot.
+        the freshly validated revision (including any recoverable progress).
         """
         selector = validate_project_id(selector.strip())
         path = self.projects_dir / f"{selector}.json"
@@ -2646,7 +2674,7 @@ class ProjectRegistry:
             except FileNotFoundError:
                 pass
             else:
-                project = self._read_row_from_disk(selector)
+                project = self._read_row_from_disk(selector, selector=True)
                 if project is None:
                     raise ValueError("unsafe, unreadable or invalid project row for that id")
                 return project
@@ -2910,13 +2938,7 @@ class ProjectRegistry:
         target = self.projects_dir / f"{project_id}.json"
         if target.is_symlink():
             raise ValueError("refusing to save through a symlinked project row")
-        payload = project.model_dump(mode="json", by_alias=True)
-        _scrub_free_text(payload)
-        # Validate what readers will load: validating the instance would trust
-        # unchecked assignments and model_copy(update=...). Keep the live text
-        # so output sinks can still mask it and report what they found.
-        Project.model_validate(payload)
-        text = json.dumps(payload, indent=2, sort_keys=False) + "\n"
+        text = _stored_project_text(project)
         self.projects_dir.mkdir(parents=True, exist_ok=True)
         existed = target.exists()
         _atomic_write_text(target, text)

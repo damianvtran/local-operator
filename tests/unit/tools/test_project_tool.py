@@ -1475,6 +1475,39 @@ async def test_duplicate_candidate_ids_survive_model_redaction(duplicate_project
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("invalidate", ["refresh", "rewrite"])
+async def test_exact_id_redaction_reports_only_the_live_revision(tmp_path, invalidate):
+    from local_operator.projects import ProjectEdit
+    from local_operator.variables import VariableStore
+
+    registry = ProjectRegistry(tmp_path, refresh_interval=3600)
+    variables = VariableStore(cwd=".")
+    context = ToolContext(cwd=".", project_registry=registry, variables=variables)
+    sample = "abcdef0123456789" * 2
+    row = registry.create_project(ProjectEdit(name="probe", description="token: " + sample))
+    path = registry.projects_dir / f"{row.id}.json"
+    stored = path.read_text()
+    assert sample not in stored
+    shown = await call(context, op="show", name=row.id)
+    masked, report = variables.redact_with_report(shown)
+    assert sample not in masked
+    assert report.labels == ("credential-assignment",)
+    assert not report.reached_model
+
+    data = json.loads(stored)
+    if invalidate == "refresh":
+        registry.refresh()
+    else:
+        # In-place edits don't invalidate the directory snapshot.
+        data["description"] = "new revision"
+        path.write_text(json.dumps(data))
+    for selector in (row.id, "PROBE"):
+        shown = await call(context, op="show", name=selector)
+        assert sample not in shown
+        assert data["description"] in shown
+
+
+@pytest.mark.asyncio
 async def test_exact_id_keeps_reader_recovery_and_durable_write_guard(context, duplicate_projects):
     path = duplicate_projects.projects_dir / f"{OLD_PROJECT_ID}.json"
     data = json.loads(path.read_text())
