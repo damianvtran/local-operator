@@ -26,7 +26,6 @@ import httpx
 
 from local_operator.i18n.keys import web_search as web_search_copy
 from local_operator.i18n.messages import Msg
-from local_operator.i18n.text import register_refresh, tr
 from local_operator.web_search.cost import estimate_search_cost
 from local_operator.web_search.models import (
     PROVIDER_IDS,
@@ -97,15 +96,13 @@ class ProviderDefinition:
     search: ProviderSearch
 
 
-def _render_web_search_msg(message: Msg) -> str:
-    """Render a ``web_search`` catalogue message."""
-    return tr("web_search")(message)
-
-
 def provider_copy(value: str | Msg) -> str:
     """A provider row's access/detail text in the active locale."""
     if isinstance(value, Msg):
-        return _render_web_search_msg(value)
+        from local_operator.i18n.text import tr
+
+        # Every keyed provider row lives in the ``web_search`` namespace.
+        return tr("web_search")(value)
     return value
 
 
@@ -1264,8 +1261,9 @@ async def _search_brave(
 #: nothing.
 EXA_MCP_ENDPOINT = "https://mcp.exa.ai/mcp"
 PARALLEL_MCP_ENDPOINT = "https://search.parallel.ai/mcp"
+
+#: Keyed only: this is the sole destination for the API key and query.
 KEENABLE_MCP_ENDPOINT = "https://api.keenable.ai/mcp"
-KEENABLE_MCP_PUBLIC_ENDPOINT = "https://api.keenable.ai/mcp-public"
 
 #: Both media types are REQUIRED by Exa: a JSON-only ``Accept`` is refused with
 #: 406 "Client must accept both application/json and text/event-stream"
@@ -1544,72 +1542,6 @@ async def _search_parallel(
     )
 
 
-def keenable_will_become_active(
-    *,
-    was_listed: bool,
-    was_excluded: bool,
-    listed: bool,
-    excluded: bool,
-) -> bool:
-    """True when a write would first put Keenable in the active chain."""
-    return listed and not excluded and not (was_listed and not was_excluded)
-
-
-def keenable_enable_would_activate(settings: WebSearchSettings) -> bool:
-    """True when ``search enable``/``search setup`` would first activate Keenable.
-
-    Those verbs clear an exclusion and never list the provider, so this is only
-    true when Keenable is already listed and currently excluded.
-    """
-    return keenable_will_become_active(
-        was_listed="keenable" in settings.providers,
-        was_excluded="keenable" in settings.excluded_providers,
-        listed="keenable" in settings.providers,
-        excluded=False,
-    )
-
-
-def keenable_order_would_activate(
-    settings: WebSearchSettings, providers: list[SearchProviderId]
-) -> bool:
-    """True when ``search order`` would first activate Keenable."""
-    listed = "keenable" in providers
-    return keenable_will_become_active(
-        was_listed="keenable" in settings.providers,
-        was_excluded="keenable" in settings.excluded_providers,
-        listed=listed,
-        excluded=False if listed else "keenable" in settings.excluded_providers,
-    )
-
-
-KEENABLE_DATA_POLICY_URL = "https://docs.keenable.ai/data-privacy.md"
-KEENABLE_PRICING_URL = "https://docs.keenable.ai/credits"
-
-KEENABLE_SELECTION_NOTICE = ""
-KEENABLE_NOT_LISTED_LINE = ""
-
-
-def keenable_selection_message() -> Msg:
-    """The full pre-activation disclosure as a catalogue message (one source for every surface)."""
-    return web_search_copy.keenable_selection_notice(
-        privacy_url=KEENABLE_DATA_POLICY_URL,
-        pricing_url=KEENABLE_PRICING_URL,
-    )
-
-
-def _refresh_keenable_copy() -> None:
-    """Re-materialize Keenable user copy when the active locale changes."""
-    global KEENABLE_SELECTION_NOTICE, KEENABLE_NOT_LISTED_LINE
-    _t = tr("web_search")
-    KEENABLE_SELECTION_NOTICE = _t(keenable_selection_message())
-    KEENABLE_NOT_LISTED_LINE = _t(web_search_copy.keenable_not_listed())
-
-
-_refresh_keenable_copy()
-
-register_refresh(_refresh_keenable_copy)
-
-
 def parse_keenable_mcp_json(text: str, limit: int) -> list[SearchSource]:
     """Map Keenable's documented ``output_format=json`` payload onto sources.
 
@@ -1668,37 +1600,25 @@ async def _search_keenable(
     query: str,
     limit: int,
 ) -> SearchResponse:
-    """Keyless-first Keenable MCP search on the public, documented endpoints.
-
-    The free leg (``LEG_MODE`` is the keyless mode, or no key is stored) posts
-    to ``/mcp-public`` with no API key. The keyed leg posts to ``/mcp`` with
-    ``X-API-Key`` from ``KEENABLE_API_KEY``. Both call the ``search_web_pages``
-    tool. A stored key never rides the free leg, so naming the provider does
-    not spend until the paid band.
-    """
-    key = _keyed_leg(config_dir, "KEENABLE_API_KEY")
-    if key:
-        endpoint = KEENABLE_MCP_ENDPOINT
-        headers = {"X-API-Key": key}
-        auth_mode = "api-key"
-    else:
-        endpoint = KEENABLE_MCP_PUBLIC_ENDPOINT
-        headers = {"X-Keenable-Title": "Local Operator"}
-        auth_mode = "keyless-mcp"
+    # Recheck at dispatch: the key can disappear after the chain was resolved.
+    key = _credential(config_dir, "KEENABLE_API_KEY")
+    if not key:
+        raise RuntimeError("Keenable: KEENABLE_API_KEY is not configured")
     payload = await _mcp_call(
         client,
-        endpoint,
+        KEENABLE_MCP_ENDPOINT,
         "search_web_pages",
         {"query": query, "max_results": limit, "output_format": "json"},
         label="Keenable",
-        headers=headers,
+        headers={"X-API-Key": key},
+        # The shared search client follows redirects, including custom headers.
         follow_redirects=False,
     )
     return SearchResponse(
         provider="keenable",
-        auth_mode=auth_mode,
+        auth_mode="api-key",
         sources=parse_keenable_mcp_json(_mcp_text(payload), limit),
-        usage=SearchUsage(keyless=not key),
+        usage=SearchUsage(),
     )
 
 
@@ -1845,14 +1765,6 @@ PROVIDERS: dict[SearchProviderId, ProviderDefinition] = {
         ("PARALLEL_API_KEY",),
         _search_parallel,
     ),
-    "keenable": ProviderDefinition(
-        "keenable",
-        "Keenable",
-        "free keyless MCP / API key",
-        web_search_copy.keenable_detail(),
-        ("KEENABLE_API_KEY",),
-        _search_keenable,
-    ),
     "serpapi": ProviderDefinition(
         "serpapi",
         "SerpApi",
@@ -1860,6 +1772,14 @@ PROVIDERS: dict[SearchProviderId, ProviderDefinition] = {
         "Google-backed results; requires SERPAPI_API_KEY",
         ("SERPAPI_API_KEY", "SERP_API_KEY"),
         _search_serpapi,
+    ),
+    "keenable": ProviderDefinition(
+        "keenable",
+        "Keenable",
+        web_search_copy.native_access_key(),
+        web_search_copy.native_detail_search_api(vendor="Keenable"),
+        ("KEENABLE_API_KEY",),
+        _search_keenable,
     ),
     "searxng": ProviderDefinition(
         "searxng",
@@ -1900,6 +1820,7 @@ AUTO_PROVIDER_TIERS: dict[SearchProviderId, ProviderTier] = {
     "radient": "radient",
     "brave": "metered",
     "serpapi": "metered",
+    "keenable": "metered",
 }
 
 #: Auth modes that spend a credential -- money, or a model turn billed to one. A
@@ -1918,7 +1839,6 @@ DUAL_MODE_FREE_MODES: dict[SearchProviderId, str] = {
     "tavily": "keyless",
     "exa": "keyless-mcp",
     "parallel": "keyless-mcp",
-    "keenable": "keyless-mcp",
     "perplexity": "anonymous",
 }
 
@@ -2074,16 +1994,13 @@ def provider_legs(
         return []
     free_mode = DUAL_MODE_FREE_MODES.get(provider_id)
     if free_mode is not None:
-        # Explicit-only providers (absent from AUTO_PROVIDER_TIERS) still sit
-        # in the rotate band once the user names them; they never auto-join
-        # because the resolver only iterates that table.
-        free = _leg(provider_id, free_mode, AUTO_PROVIDER_TIERS.get(provider_id, "rotate"))
+        free = _leg(provider_id, free_mode, AUTO_PROVIDER_TIERS[provider_id])
         if mode in METERED_AUTH_MODES:
             return [free, _leg(provider_id, mode, "metered")]
         return [free]
-    if mode in METERED_AUTH_MODES and AUTO_PROVIDER_TIERS.get(provider_id) != "radient":
+    if mode in METERED_AUTH_MODES and AUTO_PROVIDER_TIERS[provider_id] != "radient":
         return [_leg(provider_id, mode, "metered")]
-    return [_leg(provider_id, mode, AUTO_PROVIDER_TIERS.get(provider_id, "rotate"))]
+    return [_leg(provider_id, mode, AUTO_PROVIDER_TIERS[provider_id])]
 
 
 class ProviderBands(NamedTuple):
@@ -2146,8 +2063,6 @@ def provider_auth_mode(
         return "api-key" if _credential(config_dir, "EXA_API_KEY") else "keyless-mcp"
     if provider_id == "parallel":
         return "api-key" if _credential(config_dir, "PARALLEL_API_KEY") else "keyless-mcp"
-    if provider_id == "keenable":
-        return "api-key" if _credential(config_dir, "KEENABLE_API_KEY") else "keyless-mcp"
     if provider_id == "deepseek":
         # The search key IS the model key, and ``login`` writes it to the auth
         # store rather than to ``credentials.env``. Both tiers are checked, or
@@ -2338,7 +2253,9 @@ def provider_state_label(status: ProviderStatus) -> str:
     keyed = _KEYED_STATE_WORDS.get(code)
     if keyed is None:
         return code
-    return _render_web_search_msg(keyed())
+    from local_operator.i18n.text import tr
+
+    return tr("web_search")(keyed())
 
 
 def provider_state_code(status: ProviderStatus) -> str:
@@ -2390,10 +2307,6 @@ def provider_state_code(status: ProviderStatus) -> str:
             # `auto free, then key` (PR #4553 design round 1, D1).
             return "enabled, then key"
         return "enabled (best-effort)" if status.tier == "fallback" else "enabled"
-    if not status.enabled:
-        # Available but not in this session's chain: an explicit-only provider
-        # the user has not named. "auto free" would be a lie.
-        return "opt-in"
     if status.tier == "radient":
         return "auto radient"
     if status.tier == "metered" and status.id in NATIVE_SEARCH_VENDORS:
@@ -2428,7 +2341,6 @@ _KEYED_STATE_WORDS: dict[str, Callable[[], Msg]] = {
     "auto free, then key": web_search_copy.state_auto_free_then_key,
     "enabled, then key": web_search_copy.state_enabled_then_key,
     "enabled (credits)": web_search_copy.state_enabled_credits,
-    "opt-in": web_search_copy.keenable_state_opt_in,
 }
 
 
@@ -2458,7 +2370,6 @@ STATE_MEANINGS: dict[str, str | Msg] = {
     # so the old wording was a claim the `chain:` line above it disproved
     # (round-1 N5, round-2 Q2-1/D2-2/U2-3).
     "needs setup": "cannot serve yet; a listed one is still tried and reports `not configured`",
-    "opt-in": web_search_copy.keenable_meaning_opt_in(),
     # Keyed meanings for the codes the leg split added (rendered by
     # ``state_meaning``; the older English entries predate the catalogue).
     "auto free, then key": web_search_copy.meaning_auto_free_then_key(),
@@ -2477,7 +2388,9 @@ def state_meaning(code: str) -> str:
     """What a state code means, in the active locale where it is keyed."""
     meaning = STATE_MEANINGS[code]
     if isinstance(meaning, Msg):
-        return _render_web_search_msg(meaning)
+        from local_operator.i18n.text import tr
+
+        return tr("web_search")(meaning)
     return meaning
 
 
@@ -2536,39 +2449,10 @@ def provider_setup_hint(provider_id: SearchProviderId) -> str:
     return f"`local-operator search setup {provider_id}`{suffix}"
 
 
-#: Stable code of the refusal for an opt-in provider that is not in the search order.
-PROVIDER_OPT_IN_REQUIRED = "provider_opt_in_required"
-
-
-class ProviderRefusedError(RuntimeError):
-    """A forced provider is not in this session's chain.
-
-    The text is MODEL-FACING (the web_search tool hands it to the model), so it
-    is English at the call site; ``code`` is the stable token machine consumers
-    and tests switch on instead of matching prose, which is translated for users.
-    """
-
-    def __init__(self, provider_id: SearchProviderId, code: str, message: str) -> None:
-        super().__init__(message)
-        self.provider_id = provider_id
-        self.code = code
-
-
-def provider_refusal_code(provider_id: SearchProviderId, settings: WebSearchSettings) -> str:
-    """The stable code for why ``provider_id`` is refused (see :func:`provider_refusal`)."""
-    if provider_id in settings.excluded_providers:
-        return "provider_excluded"
-    if provider_id == "keenable" and provider_id not in settings.providers:
-        return PROVIDER_OPT_IN_REQUIRED
-    return "provider_not_servable"
-
-
 def provider_refusal(
     provider_id: SearchProviderId,
     settings: WebSearchSettings,
     config_dir: Path | None,
-    *,
-    locale: str | None = None,
 ) -> str:
     """Why this session will not use ``provider_id``, and the command that fixes it.
 
@@ -2577,35 +2461,16 @@ def provider_refusal(
     the chain": a provider with no credential was answered with a command that
     could not help, twice (round-1 U3). The reason is already known here, so the
     copy branches on it instead of naming the wrong verb.
-
-    ``locale=None`` renders the catalogue sentence for the active user locale;
-    model-facing callers pass ``"en"``. The Keenable sentence is ONE catalogue
-    entry, complete with its own punctuation, so no caller joins fragments.
     """
     if provider_id in settings.excluded_providers:
         return (
             f"{provider_id!r} is excluded, so it will not be used by any search. "
             f"Run `local-operator search enable {provider_id}` to allow it again."
         )
-    if provider_id == "keenable" and provider_id not in settings.providers:
-        message = web_search_copy.keenable_refusal_unlisted()
-        if locale is not None:
-            return message.envelope(locale=locale)["text"]
-        return _render_web_search_msg(message)
     return (
         f"{provider_id!r} cannot serve yet on this install, so it is not in the "
         f"chain. Run {provider_setup_hint(provider_id)}."
     )
-
-
-def provider_landing_is_complete(provider_id: SearchProviderId, status: ProviderStatus) -> bool:
-    """True when :func:`provider_landing_line` already carries its own final punctuation.
-
-    Keenable's not-listed line is a whole catalogue sentence (its locale decides
-    the punctuation), so a surface must print it as-is rather than appending
-    ``.`` or ``; applies now``.
-    """
-    return provider_id == "keenable" and not status.listed
 
 
 def provider_landing_line(provider_id: SearchProviderId, status: ProviderStatus) -> str:
@@ -2615,10 +2480,6 @@ def provider_landing_line(provider_id: SearchProviderId, status: ProviderStatus)
     full stop, the TUI `; applies now`), and a second copy for the tail is how the
     two sentences drifted apart before (round-1 U6).
     """
-    if provider_id == "keenable" and not status.listed:
-        # Explicit-only: `enable` cleared an exclusion but did not list it, so
-        # "enabled" would claim an activation that did not happen.
-        return KEENABLE_NOT_LISTED_LINE
     code = provider_state_code(status)
     state = provider_state_label(status)
     if code == "needs setup":

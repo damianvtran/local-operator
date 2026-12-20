@@ -120,6 +120,28 @@ def test_setup_tavily_oauth_rejects_shadowed_non_oauth_entry(monkeypatch, tmp_pa
     assert "higher-priority entry" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("options", [(), ("--api-key",)])
+def test_keenable_setup_stores_the_key_without_changing_priority(
+    monkeypatch, tmp_path, capsys, options
+) -> None:
+    from local_operator.providers.registry import provider_secret_value
+    from local_operator.web_search.providers import resolve_provider_bands
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setattr("getpass.getpass", lambda prompt: "synthetic-key")
+    assert search_command(_args("disable", "keenable")) == 0
+    before = load_search_settings(ConfigManager(config_dir()))
+    assert search_command(_args("setup", "keenable", *options)) == 0
+    settings = load_search_settings(ConfigManager(config_dir()))
+
+    assert provider_secret_value("KEENABLE_API_KEY", base=config_dir()) == "synthetic-key"
+    assert "synthetic-key" not in capsys.readouterr().out
+    assert settings.providers == before.providers
+    assert "keenable" not in settings.excluded_providers
+    bands = resolve_provider_bands(settings, config_dir())
+    assert [leg.mode for leg in bands.metered if leg.provider == "keenable"] == ["api-key"]
+
+
 def test_setup_searxng_validates_and_stores_endpoint(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
 
@@ -280,114 +302,3 @@ def test_search_list_keeps_columns_aligned_for_a_wide_state_word(
     exa = next(line for line in table.splitlines() if line.startswith("exa "))
     radient = next(line for line in table.splitlines() if line.startswith("radient "))
     assert exa.index(" free keyless MCP") == radient.index(" Radient credits |")
-
-
-# -- Keenable: explicit-only provider, issue #4655 / PR #4832 review ----------------
-
-
-def test_keenable_enable_and_setup_do_not_claim_activation(monkeypatch, tmp_path, capsys) -> None:
-    """enable/setup only clear an exclusion; for an explicit-only provider they must
-    say it is not in the chain yet and name `search order`, not print "Enabled"."""
-    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
-    from local_operator.web_search.providers import resolve_providers
-
-    for parts in (("enable", "keenable"), ("setup", "keenable")):
-        assert search_command(_args(*parts)) == 0
-        out = capsys.readouterr().out
-        assert "Enabled" not in out
-        assert "NOT in the search chain yet" in out
-        assert "search order" in out
-        settings = load_search_settings(ConfigManager(config_dir()))
-        assert "keenable" not in settings.providers
-        assert "keenable" not in resolve_providers(settings, config_dir())
-
-
-def test_keenable_order_discloses_before_saving_and_activates(
-    monkeypatch, tmp_path, capsys
-) -> None:
-    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
-    from local_operator.web_search import service as service_module
-    from local_operator.web_search.providers import (
-        KEENABLE_SELECTION_NOTICE,
-        resolve_providers,
-    )
-
-    seen_at_save: list[str] = []
-    real_set_order = service_module.set_provider_order
-
-    def spy(manager, providers):
-        seen_at_save.append(capsys.readouterr().out)
-        return real_set_order(manager, providers)
-
-    monkeypatch.setattr(service_module, "set_provider_order", spy)
-
-    assert search_command(_args("order", "duckduckgo", "keenable")) == 0
-    after = capsys.readouterr().out
-    # The notice was printed BEFORE the order was written.
-    assert seen_at_save and KEENABLE_SELECTION_NOTICE in seen_at_save[0]
-    assert "Web search order: duckduckgo, keenable" in after
-    notice = KEENABLE_SELECTION_NOTICE
-    assert "logs it and the returned results" in notice
-    assert "https://docs.keenable.ai/data-privacy.md" in notice
-    assert "Searches made without a key are always on that policy" in notice
-    assert "To turn Keenable off again, run `local-operator search disable keenable`" in notice
-    assert "secrets or personal data" in notice
-    assert "billed" in notice
-
-    settings = load_search_settings(ConfigManager(config_dir()))
-    assert settings.providers == ["duckduckgo", "keenable"]
-    assert "keenable" in resolve_providers(settings, config_dir())
-
-    # Once listed and active, enable is a no-op and must not repeat the notice.
-    assert search_command(_args("enable", "keenable")) == 0
-    out = capsys.readouterr().out
-    assert "keenable enabled (in your priority order)" in out
-    assert KEENABLE_SELECTION_NOTICE not in out
-
-
-def test_order_without_keenable_prints_no_keenable_notice(monkeypatch, tmp_path, capsys) -> None:
-    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
-    assert search_command(_args("order", "duckduckgo", "tavily")) == 0
-    assert "Keenable" not in capsys.readouterr().out
-
-
-def test_keenable_enable_is_quiet_when_already_active(monkeypatch, tmp_path, capsys) -> None:
-    """Already-active `search enable keenable` is a no-op and must not print the notice."""
-    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
-    from local_operator.web_search.providers import KEENABLE_SELECTION_NOTICE
-
-    assert search_command(_args("order", "duckduckgo", "keenable")) == 0
-    capsys.readouterr()
-    assert search_command(_args("enable", "keenable")) == 0
-    assert KEENABLE_SELECTION_NOTICE not in capsys.readouterr().out
-
-
-def test_keenable_enable_discloses_once_before_clearing_an_exclusion(
-    monkeypatch, tmp_path, capsys
-) -> None:
-    """Listed-and-excluded enable must disclose once before the write, not twice."""
-    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
-    from local_operator.web_search import service as service_module
-    from local_operator.web_search.providers import KEENABLE_SELECTION_NOTICE
-    from local_operator.web_search.service import save_search_settings
-
-    assert search_command(_args("order", "duckduckgo", "keenable")) == 0
-    manager = ConfigManager(config_dir())
-    settings = load_search_settings(manager)
-    settings.excluded_providers = ["keenable"]
-    save_search_settings(manager, settings)
-    capsys.readouterr()
-
-    seen_at_save: list[str] = []
-    real = service_module.set_provider_enabled
-
-    def spy(manager, provider, enabled):
-        seen_at_save.append(capsys.readouterr().out)
-        return real(manager, provider, enabled)
-
-    monkeypatch.setattr(service_module, "set_provider_enabled", spy)
-    assert search_command(_args("enable", "keenable")) == 0
-    after = capsys.readouterr().out
-    assert seen_at_save and KEENABLE_SELECTION_NOTICE in seen_at_save[0]
-    assert after.count(KEENABLE_SELECTION_NOTICE) == 0
-    assert KEENABLE_SELECTION_NOTICE not in after

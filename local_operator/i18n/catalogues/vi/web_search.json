@@ -30,17 +30,5 @@
   "web_search.native.no_credential": "Tìm kiếm {vendor} không có thông tin xác thực dùng được cho bước này; hãy đăng nhập lại hoặc lưu khóa API {vendor}.",
   "web_search.native.access_plan": "đăng nhập gói / khóa gói",
   "web_search.native.detail_plan": "Tìm kiếm web tích hợp của {vendor}, đã bao gồm trong {plan} của bạn; không phát sinh phí",
-  "web_search.native.detail_search_api": "API tìm kiếm của {vendor} (không có lượt mô hình); tính một khoản phí nhỏ mỗi lần tìm kiếm vào khóa {vendor} của bạn",
-  "web_search.keenable.selection_notice": "Thay đổi này bật Keenable cho các lượt tìm kiếm web của bạn. Keenable nhận từng truy vấn tìm kiếm và ghi nhật ký truy vấn đó cùng kết quả trả về theo chính sách dữ liệu mặc định của Keenable ({privacy_url}). Các lượt tìm kiếm không dùng khóa luôn chịu chính sách đó, kể cả lần thử đầu tiên, ngay cả khi khóa đã lưu đủ điều kiện dùng chế độ không lưu giữ dữ liệu (zero data retention). Đừng đưa bí mật hoặc dữ liệu cá nhân vào nội dung tìm kiếm. Khi đã lưu KEENABLE_API_KEY, các lượt tìm kiếm dùng khóa này vượt hạn mức miễn phí hằng tháng sẽ bị tính phí ({pricing_url}). Để tắt lại Keenable, hãy chạy `local-operator search disable keenable` (trong TUI: `/search disable keenable`).",
-  "web_search.keenable.not_listed": "keenable không bị loại trừ, nhưng chỉ bật thủ công (opt-in) và CHƯA có trong chuỗi tìm kiếm; khóa đã lưu không tự thêm nó vào. Để dùng, hãy thêm nó vào `search order <providers...> keenable`.",
-  "web_search.keenable.detail": "Chỉ bật thủ công (opt-in): thêm nó vào `local-operator search order` (lệnh này ghi vào web_search.providers); chỉ chạy `search enable`/`search setup` thì không thêm nó. Tìm kiếm MCP không dùng khóa (miễn phí, giới hạn tốc độ); KEENABLE_API_KEY nâng giới hạn, và các lượt tìm kiếm dùng khóa vượt hạn mức miễn phí hằng tháng sẽ bị tính phí. Keenable ghi nhật ký từng truy vấn và kết quả theo chính sách dữ liệu mặc định của Keenable, luôn như vậy với lượt tìm kiếm không dùng khóa; đừng đưa bí mật hoặc dữ liệu cá nhân vào nội dung tìm kiếm.",
-  "web_search.keenable.setup": "keenable chỉ bật thủ công (opt-in) và hoạt động không cần khóa (gói MCP miễn phí). Dùng /search order … keenable để thêm nó vào chuỗi; để lưu khóa, chạy trong shell: local-operator search setup keenable --api-key",
-  "web_search.keenable.state_opt_in": "thủ công",
-  "web_search.keenable.meaning_opt_in": "không dùng cho đến khi bạn thêm nó vào `search order` (web_search.providers)",
-  "web_search.keenable.refusal_unlisted": "“keenable” chỉ bật thủ công (opt-in) và không có trong thứ tự tìm kiếm của bạn. Để dùng, hãy thêm nó vào `search order <providers...> keenable`.",
-  "web_search.keenable.stored_api_key": "Đã lưu KEENABLE_API_KEY.",
-  "web_search.keenable.confirm_title": "Bật tìm kiếm web Keenable?",
-  "web_search.keenable.confirm_button": "Bật Keenable",
-  "web_search.keenable.cancel_button": "Hủy",
-  "web_search.keenable.change_cancelled": "Đã hủy. Cài đặt không thay đổi."
+  "web_search.native.detail_search_api": "API tìm kiếm của {vendor} (không có lượt mô hình); tính một khoản phí nhỏ mỗi lần tìm kiếm vào khóa {vendor} của bạn"
 }

@@ -30,17 +30,5 @@
   "web_search.native.no_credential": "У поиска {vendor} нет пригодных учётных данных для этого звена; войдите снова или сохраните API-ключ {vendor}.",
   "web_search.native.access_plan": "вход / ключ подписки",
   "web_search.native.detail_plan": "Встроенный веб-поиск {vendor}, входит в ваш {plan}; без дополнительной оплаты",
-  "web_search.native.detail_search_api": "API поиска {vendor} (без хода модели); небольшая плата за каждый поиск списывается с вашего ключа {vendor}",
-  "web_search.keenable.selection_notice": "Это изменение включает Keenable для веб-поиска. Keenable получает каждый поисковый запрос и записывает его вместе с возвращёнными результатами в журнал по своей политике данных по умолчанию ({privacy_url}). Запросы без ключа всегда обрабатываются по этой политике, включая первую попытку, даже если сохранённый ключ подходит для нулевого хранения данных (zero data retention). Не указывайте в поисковых запросах секреты и персональные данные. Если ключ KEENABLE_API_KEY сохранён, запросы, выполненные с этим ключом сверх бесплатного месячного лимита, оплачиваются ({pricing_url}). Чтобы снова выключить Keenable, выполните `local-operator search disable keenable` (в TUI: `/search disable keenable`).",
-  "web_search.keenable.not_listed": "keenable не исключён, но включается только вручную (opt-in) и пока НЕ входит в цепочку поиска; сохранённый ключ его не добавляет. Чтобы им воспользоваться, укажите его в `search order <providers...> keenable`.",
-  "web_search.keenable.detail": "Только ручное включение (opt-in): укажите его в `local-operator search order` (команда записывает web_search.providers); одни `search enable`/`search setup` его не добавляют. MCP-поиск без ключа (бесплатно, с лимитом запросов); KEENABLE_API_KEY повышает лимиты, а запросы с ключом сверх бесплатного месячного лимита оплачиваются. Keenable записывает в журнал каждый запрос и его результаты по своей политике данных по умолчанию, запросы без ключа — всегда; не указывайте в поисковых запросах секреты и персональные данные.",
-  "web_search.keenable.setup": "keenable включается только вручную (opt-in) и работает без ключа (бесплатный тариф MCP). Чтобы добавить его в цепочку, укажите его в /search order … keenable; чтобы сохранить ключ, выполните в shell: local-operator search setup keenable --api-key",
-  "web_search.keenable.state_opt_in": "вручную",
-  "web_search.keenable.meaning_opt_in": "не используется, пока вы не укажете его в `search order` (web_search.providers)",
-  "web_search.keenable.refusal_unlisted": "«keenable» включается только вручную (opt-in) и не входит в ваш порядок поиска. Чтобы им воспользоваться, укажите его в `search order <providers...> keenable`.",
-  "web_search.keenable.stored_api_key": "Ключ KEENABLE_API_KEY сохранён.",
-  "web_search.keenable.confirm_title": "Включить веб-поиск Keenable?",
-  "web_search.keenable.confirm_button": "Включить Keenable",
-  "web_search.keenable.cancel_button": "Отмена",
-  "web_search.keenable.change_cancelled": "Отменено. Настройки не изменены."
+  "web_search.native.detail_search_api": "API поиска {vendor} (без хода модели); небольшая плата за каждый поиск списывается с вашего ключа {vendor}"
 }

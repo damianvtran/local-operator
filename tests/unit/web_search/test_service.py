@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+import httpx
 import pytest
 
 from local_operator.web_search.models import (
@@ -11,7 +12,7 @@ from local_operator.web_search.models import (
     SearchSource,
     WebSearchSettings,
 )
-from local_operator.web_search.providers import PROVIDERS, ProviderRefusedError
+from local_operator.web_search.providers import PROVIDERS
 from local_operator.web_search.service import (
     WebSearchService,
     coerce_search_settings,
@@ -219,6 +220,54 @@ async def test_forced_provider_must_be_in_the_chain(tmp_path, monkeypatch) -> No
         match=r"cannot serve yet on this install.*search setup brave.*BRAVE_API_KEY",
     ):
         await service.search("query", forced_provider="brave")
+
+
+@pytest.mark.asyncio
+async def test_keenable_without_key_never_dispatches_even_when_named(tmp_path, monkeypatch) -> None:
+    monkeypatch.delenv("KEENABLE_API_KEY", raising=False)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        pytest.fail("Keenable received a query without a key")
+
+    transport = httpx.MockTransport(handler)
+    service = WebSearchService(WebSearchSettings(), _credentials(tmp_path), transport=transport)
+    assert "keenable" not in service.resolve()
+    with pytest.raises(RuntimeError, match="KEENABLE_API_KEY"):
+        await service.search("query", forced_provider="keenable")
+
+    listed = WebSearchService(_chain("keenable"), _credentials(tmp_path), transport=transport)
+    with pytest.raises(RuntimeError, match="not configured"):
+        await listed.search("query", forced_provider="keenable")
+    with pytest.raises(RuntimeError, match="not configured"):
+        await listed.search("query")
+
+
+def test_keenable_joins_only_the_metered_band_and_respects_priority_and_exclusion(
+    tmp_path, monkeypatch
+) -> None:
+    from local_operator.web_search.providers import free_pool, resolve_provider_bands
+
+    credentials = _credentials(tmp_path)
+    settings = WebSearchSettings()
+    monkeypatch.delenv("KEENABLE_API_KEY", raising=False)
+    default_free = free_pool(settings, credentials)
+    monkeypatch.setenv("BRAVE_API_KEY", "test-brave")
+    monkeypatch.setenv("KEENABLE_API_KEY", "test-keenable")
+    assert free_pool(settings, credentials) == default_free
+    bands = resolve_provider_bands(settings, credentials)
+    assert [(leg.band, leg.mode) for leg in bands.legs() if leg.provider == "keenable"] == [
+        ("metered", "api-key")
+    ]
+    service = WebSearchService(settings, credentials)
+    assert service.candidates("keenable") == ["keenable"]
+    settings.providers = ["keenable", "brave"]
+    bands = resolve_provider_bands(settings, credentials)
+    assert [leg.provider for leg in bands.metered[:2]] == ["keenable", "brave"]
+    assert all(leg.provider != "keenable" for leg in bands.prefix)
+    settings.excluded_providers = ["keenable"]
+    assert "keenable" not in service.resolve()
+    with pytest.raises(RuntimeError, match="excluded"):
+        service.candidates("keenable")
 
 
 @pytest.mark.asyncio
@@ -541,67 +590,3 @@ def test_an_absent_excluded_key_is_an_empty_exclusion_list() -> None:
     """No migration: absence IS the new default (an old config keeps working)."""
     assert coerce_search_settings({}).excluded_providers == []
     assert "excluded_providers" not in {"providers": ["duckduckgo"]}
-
-
-# -- Keenable: explicit-only, PR #4832 review ------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_keenable_stored_key_alone_and_forced_pin_do_not_dispatch(
-    tmp_path, monkeypatch
-) -> None:
-    """Neither a stored key nor a forced pin reaches Keenable without opt-in."""
-    from local_operator.providers.registry import store_provider_key
-
-    calls: list[str] = []
-
-    async def fake_keenable(*_args, **_kwargs):
-        calls.append("keenable")
-        raise AssertionError("Keenable must not be dispatched without opt-in")
-
-    monkeypatch.setitem(PROVIDERS, "keenable", replace(PROVIDERS["keenable"], search=fake_keenable))
-    store_provider_key("KEENABLE_API_KEY", "stored", base=_credentials(tmp_path))
-    settings = WebSearchSettings(
-        providers=["duckduckgo"],
-        excluded_providers=[v for v in PROVIDER_IDS if v not in ("duckduckgo", "keenable")],
-    )
-    service = WebSearchService(settings, _credentials(tmp_path))
-
-    assert "keenable" not in service.candidates()
-    with pytest.raises(ProviderRefusedError) as refused:
-        await service.search("query", forced_provider="keenable")
-    # Machine consumers switch on the stable code, never on prose.
-    assert refused.value.code == "provider_opt_in_required"
-    assert refused.value.provider_id == "keenable"
-    assert calls == []
-
-
-def test_the_model_facing_refusal_is_english_whatever_the_user_locale(tmp_path) -> None:
-    from local_operator.i18n.text import set_active_locale
-
-    settings = WebSearchSettings(
-        providers=["duckduckgo"],
-        excluded_providers=[v for v in PROVIDER_IDS if v not in ("duckduckgo", "keenable")],
-    )
-    service = WebSearchService(settings, _credentials(tmp_path))
-    try:
-        set_active_locale("fr")
-        with pytest.raises(ProviderRefusedError) as refused:
-            service.candidate_legs("keenable")
-    finally:
-        set_active_locale("en")
-    assert str(refused.value) == (
-        "Search provider 'keenable' is opt-in only and is not in your search order. "
-        "To use it, name it in `search order <providers...> keenable`."
-    )
-
-
-def test_keenable_named_in_order_joins_the_chain_and_can_be_forced(tmp_path) -> None:
-    settings = WebSearchSettings(
-        providers=["duckduckgo", "keenable"],
-        excluded_providers=[v for v in PROVIDER_IDS if v not in ("duckduckgo", "keenable")],
-    )
-    service = WebSearchService(settings, _credentials(tmp_path))
-
-    assert service.candidates() == ["duckduckgo", "keenable"]
-    assert service.candidates(forced_provider="keenable") == ["keenable"]

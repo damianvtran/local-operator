@@ -30,17 +30,5 @@
   "web_search.native.no_credential": "La recherche {vendor} n’a aucun identifiant utilisable pour cette étape ; reconnectez-vous ou enregistrez une clé API {vendor}.",
   "web_search.native.access_plan": "connexion/clé du forfait",
   "web_search.native.detail_plan": "Recherche web intégrée à {vendor}, incluse dans votre {plan} ; sans frais supplémentaires",
-  "web_search.native.detail_search_api": "API de recherche {vendor} (sans tour de modèle) ; facture de petits frais par recherche sur votre clé {vendor}",
-  "web_search.keenable.selection_notice": "Cette modification active Keenable pour vos recherches web. Keenable reçoit chaque requête de recherche et la journalise avec les résultats renvoyés, selon sa politique de données par défaut ({privacy_url}). Les recherches effectuées sans clé relèvent toujours de cette politique, y compris la première tentative lorsqu’une clé enregistrée est éligible à la rétention nulle (zero data retention). N’incluez ni secrets ni données personnelles dans vos recherches. Si KEENABLE_API_KEY est enregistrée, les recherches effectuées avec cette clé au-delà de l’allocation mensuelle gratuite sont facturées ({pricing_url}). Pour désactiver de nouveau Keenable, exécutez `local-operator search disable keenable` (dans la TUI : `/search disable keenable`).",
-  "web_search.keenable.not_listed": "keenable n’est pas exclu, mais il ne s’active que manuellement (opt-in) et n’est PAS encore dans la chaîne de recherche ; une clé enregistrée ne l’y ajoute pas. Pour l’utiliser, indiquez-le dans `search order <providers...> keenable`.",
-  "web_search.keenable.detail": "Activation manuelle uniquement (opt-in) : indiquez-le dans `local-operator search order` (qui écrit web_search.providers) ; `search enable`/`search setup` seuls ne l’ajoutent pas. Recherche MCP sans clé (gratuite, débit limité) ; KEENABLE_API_KEY relève les limites, et les recherches avec clé sont facturées au-delà de l’allocation mensuelle gratuite. Keenable journalise chaque requête et ses résultats selon sa politique de données par défaut, toujours pour les recherches sans clé ; n’incluez ni secrets ni données personnelles dans vos recherches.",
-  "web_search.keenable.setup": "keenable ne s’active que manuellement (opt-in) et fonctionne sans clé (niveau MCP gratuit). Indiquez-le avec /search order … keenable pour l’ajouter à la chaîne ; pour enregistrer une clé, exécutez dans un shell : local-operator search setup keenable --api-key",
-  "web_search.keenable.state_opt_in": "manuel",
-  "web_search.keenable.meaning_opt_in": "non utilisé tant que vous ne l’indiquez pas dans `search order` (web_search.providers)",
-  "web_search.keenable.refusal_unlisted": "« keenable » ne s’active que manuellement (opt-in) et ne figure pas dans votre ordre de recherche. Pour l’utiliser, indiquez-le dans `search order <providers...> keenable`.",
-  "web_search.keenable.stored_api_key": "KEENABLE_API_KEY enregistrée.",
-  "web_search.keenable.confirm_title": "Activer la recherche web Keenable ?",
-  "web_search.keenable.confirm_button": "Activer Keenable",
-  "web_search.keenable.cancel_button": "Annuler",
-  "web_search.keenable.change_cancelled": "Annulé. Aucun paramètre n’a été modifié."
+  "web_search.native.detail_search_api": "API de recherche {vendor} (sans tour de modèle) ; facture de petits frais par recherche sur votre clé {vendor}"
 }

@@ -54067,7 +54067,6 @@ class OperatorApp(App[None]):
             SearchStrategy,
         )
         from local_operator.web_search.providers import (
-            provider_landing_is_complete,
             provider_landing_line,
             provider_order_note,
             provider_statuses,
@@ -54167,14 +54166,6 @@ class OperatorApp(App[None]):
                 if provider not in PROVIDER_IDS:
                     notice(f"unknown search provider: {provider}", "warning")
                     return
-                if command == "enable" and provider == "keenable":
-                    from local_operator.web_search.providers import (
-                        KEENABLE_SELECTION_NOTICE,
-                        keenable_enable_would_activate,
-                    )
-
-                    if keenable_enable_would_activate(load_search_settings(manager)):
-                        notice(KEENABLE_SELECTION_NOTICE)
                 settings = set_provider_enabled(
                     manager,
                     cast(SearchProviderId, provider),
@@ -54210,11 +54201,6 @@ class OperatorApp(App[None]):
                     # become usable, so the tail was reading as "your search is
                     # about to use this" (round-2 D2-5).
                     tail = "" if row is not None and not row.available else "; applies now"
-                    if row is not None and provider_landing_is_complete(provider, row):
-                        # Explicit-only Keenable: enable did not add it to the chain,
-                        # and its line is a whole catalogue sentence that owns its
-                        # own punctuation, so nothing is appended to it.
-                        tail = ""
                     notice(f"{landing}{tail}")
                 return
             if command == "balance" and len(words) == 2:
@@ -54234,15 +54220,6 @@ class OperatorApp(App[None]):
                 providers: list[SearchProviderId] = [
                     cast(SearchProviderId, word) for word in provider_words
                 ]
-                from local_operator.web_search.providers import (
-                    KEENABLE_SELECTION_NOTICE,
-                    keenable_order_would_activate,
-                )
-
-                if keenable_order_would_activate(load_search_settings(manager), providers):
-                    # Selection point for an explicit-only provider: disclose what
-                    # it does with the data before the order is saved.
-                    notice(KEENABLE_SELECTION_NOTICE)
                 settings = set_provider_order(manager, providers)
                 # The tail is DERIVED from the resolver, word-for-word what the CLI
                 # prints: "tried first" is true of the ids that land in a free band
@@ -54280,11 +54257,6 @@ class OperatorApp(App[None]):
                         "deepseek`; it joins the chain automatically in the paid "
                         "band, after every free provider"
                     )
-                elif provider == "keenable":
-                    from local_operator.i18n.keys import web_search as web_search_copy
-                    from local_operator.i18n.text import tr
-
-                    notice(tr("web_search")(web_search_copy.keenable_setup()))
                 elif provider in ("brave", "exa", "serpapi", "parallel", "perplexity"):
                     if provider in ("exa", "parallel"):
                         # Their keyless MCP tier is the default, so `--api-key` is an
@@ -70806,8 +70778,6 @@ _SEARCH_STATE_TOKENS: dict[str, str] = {
     # describing the provider beside them (round-2 D2-3).
     "excluded": "muted",
     "needs setup": "muted",
-    # An explicit-only provider (Keenable) that is not in the priority order yet.
-    "opt-in": "muted",
     # Codes added with the chain's leg split (`provider_state_code`): the two
     # that spend take `warning` like `auto paid`; the rest stay `muted`.
     "auto free, then key": "muted",

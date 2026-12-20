@@ -117,9 +117,7 @@ PROVIDER_PRICE_NOTES: dict[str, str] = {
         "≈$5 per 1,000 searches on the REST API; the keyless MCP tier is free within its rate limit"
     ),
     "parallel": ("keyless MCP tier is free; no published rate for the keyed Search API"),
-    "keenable": (
-        "keyless MCP tier is free; with a key, 100,000 free requests a month, then $4 per 1,000"
-    ),
+    "keenable": "$4 per 1,000 searches after the monthly allowance",
     "radient": "$0.01 per search from Radient credits (Tavily), billed by Radient",
     "serpapi": "subscription plans; ≈$15 per 1,000 searches",
     "searxng": "self-hosted; costs no money",
@@ -173,7 +171,7 @@ def deepseek_is_peak_hour(moment: datetime | None = None) -> bool:
 #: class: each documents anonymous access as its free tier (tavily's official
 #: keyless mode; Exa's "rate-limited free-tier access for users without a key";
 #: Parallel's "free to use -- no API key required").
-KEYLESS_FREE_PROVIDERS = frozenset({"tavily", "exa", "parallel", "keenable"})
+KEYLESS_FREE_PROVIDERS = frozenset({"tavily", "exa", "parallel"})
 
 
 def _deepseek_cost(usage: SearchUsage, moment: datetime | None) -> SearchCost:

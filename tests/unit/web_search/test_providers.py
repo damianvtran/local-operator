@@ -1380,10 +1380,10 @@ def test_the_legend_defines_the_painted_words_and_only_those(tmp_path) -> None:
     (round-3 measured 6 of 26 painted rows at 110x44, 8 of 15 at 80x24).
     """
     from local_operator.web_search.providers import (
+        STATE_MEANINGS,
         provider_state_label,
         provider_statuses,
         state_legend,
-        state_meaning,
     )
 
     credentials = _credentials(tmp_path)
@@ -1396,7 +1396,7 @@ def test_the_legend_defines_the_painted_words_and_only_those(tmp_path) -> None:
     painted = [provider_state_label(status) for status in statuses]
 
     for word in painted:
-        assert f"{word} = {state_meaning(word)}" in legend
+        assert f"{word} = {STATE_MEANINGS[word]}" in legend
     # Nothing on screen is undefined, and nothing undefined is on the line.
     assert "enabled (paid)" not in legend or "enabled (paid)" in painted
     assert "excluded = " in legend  # tavily is excluded in this fixture
@@ -2035,9 +2035,8 @@ def test_provider_auth_mode_truth_table_covers_the_whole_catalogue(tmp_path) -> 
     assert module.provider_auth_mode("perplexity", credentials, settings) == "anonymous"
     assert module.provider_auth_mode("exa", credentials, settings) == "keyless-mcp"
     assert module.provider_auth_mode("parallel", credentials, settings) == "keyless-mcp"
-    assert module.provider_auth_mode("keenable", credentials, settings) == "keyless-mcp"
     # Cannot serve without a credential, and none is stored.
-    for provider_id in ("deepseek", "brave", "serpapi"):
+    for provider_id in ("deepseek", "brave", "serpapi", "keenable"):
         assert module.provider_auth_mode(provider_id, credentials, settings) == ""
     # SearXNG needs an endpoint, not a key.
     assert module.provider_auth_mode("searxng", credentials, settings) == ""
@@ -2185,7 +2184,7 @@ def test_the_landing_line_reuses_the_status_vocabulary(tmp_path) -> None:
     # printed without one (and none is defined that is not printed).
     legend = state_legend(list(statuses.values()))
     for state in {provider_state_label(status) for status in statuses.values()}:
-        assert f"{state} = {state_meaning(state)}" in legend
+        assert f"{state} = {STATE_MEANINGS[state]}" in legend
     # Every word the vocabulary can emit has a meaning, and the two placements of a
     # listed leg are distinguished by the word itself (paid = hoisted to the paid
     # band; best-effort = stays in the pool where the user put it), so the legend
@@ -2268,7 +2267,7 @@ async def test_a_free_leg_never_sends_the_stored_key(provider_id, tmp_path, monk
     assert keyed.headers.get(header) == f"{prefix}{secret}"
 
 
-# -- Keenable: opt-in MCP provider, issue #4655 --------------------------------
+# -- Keenable: keyed MCP search ------------------------------------------------
 
 
 def _keenable_json() -> str:
@@ -2361,19 +2360,22 @@ def test_keenable_mcp_falls_back_when_the_snippet_is_whitespace() -> None:
             }
         ]
     }
-    sources = parse_keenable_mcp_json(__import__("json").dumps(payload), 3)
+    sources = parse_keenable_mcp_json(json.dumps(payload), 3)
     assert sources[0].snippet == "typed functional programming"
 
 
 @pytest.mark.parametrize("framing", _MCP_FRAMINGS)
 @pytest.mark.asyncio
-async def test_keenable_keyless_mcp_posts_to_the_public_endpoint(tmp_path, framing) -> None:
-    seen: dict[str, Any] = {}
+async def test_keenable_keyed_mcp_posts_the_api_key_to_the_keyed_endpoint(
+    tmp_path, monkeypatch, framing
+) -> None:
+    seen: list[httpx.Request] = []
+    credentials = _credentials(tmp_path)
+    monkeypatch.setenv("KEENABLE_API_KEY", "ambient")
+    _store_key(credentials, "KEENABLE_API_KEY", "test-key")
 
     def handler(request: httpx.Request) -> httpx.Response:
-        seen["url"] = str(request.url)
-        seen["headers"] = dict(request.headers)
-        seen["payload"] = json.loads(request.content)
+        seen.append(request)
         envelope = {
             "jsonrpc": "2.0",
             "id": 1,
@@ -2384,232 +2386,58 @@ async def test_keenable_keyless_mcp_posts_to_the_public_endpoint(tmp_path, frami
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         response = await PROVIDERS["keenable"].search(
-            client, _credentials(tmp_path), WebSearchSettings(), "effect ts", 4
+            client, credentials, WebSearchSettings(), "effect ts", 1
         )
 
-    assert seen["url"] == "https://api.keenable.ai/mcp-public"
-    assert seen["payload"]["params"]["name"] == "search_web_pages"
-    assert seen["payload"]["params"]["arguments"]["query"] == "effect ts"
-    assert seen["payload"]["params"]["arguments"]["output_format"] == "json"
-    assert "x-api-key" not in {k.lower() for k in seen["headers"]}
-    assert seen["headers"].get("x-keenable-title") == "Local Operator"
-    assert response.auth_mode == "keyless-mcp"
-    assert [source.url for source in response.sources] == [
-        "https://effect.website/",
-        "https://doc.rust-lang.org/book/",
-    ]
-    assert response.usage is not None and response.usage.keyless is True
-
-
-@pytest.mark.parametrize("framing", _MCP_FRAMINGS)
-@pytest.mark.asyncio
-async def test_keenable_keyed_mcp_posts_the_api_key_to_the_keyed_endpoint(
-    tmp_path, framing
-) -> None:
-    from local_operator.web_search.providers import LEG_MODE
-
-    seen: dict[str, Any] = {}
-    credentials = _credentials(tmp_path)
-    _store_key(credentials, "KEENABLE_API_KEY", "test-key")
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen["url"] = str(request.url)
-        seen["headers"] = dict(request.headers)
-        envelope = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "result": {"content": [{"type": "text", "text": _keenable_json()}], "isError": False},
-        }
-        body = _mcp_sse(envelope) if framing == "sse" else json.dumps(envelope)
-        return httpx.Response(200, text=body)
-
-    token = LEG_MODE.set("api-key")
-    try:
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            response = await PROVIDERS["keenable"].search(
-                client, credentials, WebSearchSettings(), "effect ts", 4
-            )
-    finally:
-        LEG_MODE.reset(token)
-
-    assert seen["url"] == "https://api.keenable.ai/mcp"
-    assert seen["headers"].get("x-api-key") == "test-key"
+    (request,) = seen
+    assert request.method == "POST"
+    assert str(request.url) == "https://api.keenable.ai/mcp"
+    assert request.headers["x-api-key"] == "test-key"
+    assert json.loads(request.content) == {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "search_web_pages",
+            "arguments": {"query": "effect ts", "max_results": 1, "output_format": "json"},
+        },
+    }
     assert response.auth_mode == "api-key"
+    assert [source.url for source in response.sources] == ["https://effect.website/"]
     assert response.usage is not None and response.usage.keyless is False
 
 
 @pytest.mark.asyncio
-async def test_keenable_free_leg_does_not_send_a_stored_key(tmp_path) -> None:
-    from local_operator.web_search.providers import LEG_MODE
-
-    seen: dict[str, Any] = {}
-    credentials = _credentials(tmp_path)
-    _store_key(credentials, "KEENABLE_API_KEY", "stored")
+async def test_keenable_requires_a_key_even_at_dispatch(tmp_path, monkeypatch) -> None:
+    # A credential that vanishes after resolution must never turn into an anonymous request.
+    monkeypatch.setenv("KEENABLE_API_KEY", "   ")
 
     def handler(request: httpx.Request) -> httpx.Response:
-        seen["url"] = str(request.url)
-        seen["headers"] = dict(request.headers)
-        envelope = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "result": {"content": [{"type": "text", "text": _keenable_json()}], "isError": False},
-        }
-        return httpx.Response(200, text=json.dumps(envelope))
+        pytest.fail("Keenable sent a request without a key")
 
-    token = LEG_MODE.set("keyless-mcp")
-    try:
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            response = await PROVIDERS["keenable"].search(
-                client, credentials, WebSearchSettings(), "effect ts", 4
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(RuntimeError, match="KEENABLE_API_KEY"):
+            await PROVIDERS["keenable"].search(
+                client, _credentials(tmp_path), WebSearchSettings(), "effect ts", 4
             )
-    finally:
-        LEG_MODE.reset(token)
-
-    assert seen["url"] == "https://api.keenable.ai/mcp-public"
-    assert "x-api-key" not in {k.lower() for k in seen["headers"]}
-    assert response.auth_mode == "keyless-mcp"
-    assert response.usage is not None and response.usage.keyless is True
 
 
-def test_keenable_is_absent_from_every_band_until_named(tmp_path) -> None:
-    """A stored key must not auto-join Keenable, and the default chain is unchanged."""
-    from local_operator.web_search.providers import (
-        provider_state_label,
-        provider_statuses,
-        resolve_provider_bands,
-        resolve_providers,
-    )
-
-    credentials = _credentials(tmp_path)
-    _store_key(credentials, "KEENABLE_API_KEY", "stored")
-    settings = WebSearchSettings()
-    bands = resolve_provider_bands(settings, credentials)
-    legs = bands.legs()
-    assert all(leg.provider != "keenable" for leg in legs)
-    assert "keenable" not in resolve_providers(settings, credentials)
-
-    statuses = {status.id: status for status in provider_statuses(settings, credentials)}
-    assert statuses["keenable"].enabled is False
-    assert statuses["keenable"].listed is False
-    assert statuses["keenable"].available is True
-    assert provider_state_label(statuses["keenable"]) == "opt-in"
-
-
-def test_named_keyless_keenable_joins_the_rotate_prefix(tmp_path) -> None:
-    from local_operator.web_search.providers import (
-        provider_state_label,
-        provider_statuses,
-        resolve_provider_bands,
-    )
-
-    credentials = _credentials(tmp_path)
-    settings = WebSearchSettings(providers=["keenable"])
-    bands = resolve_provider_bands(settings, credentials)
-    prefix_ids = [leg.provider for leg in bands.prefix]
-    assert "keenable" in prefix_ids
-    assert all(leg.provider != "keenable" for leg in bands.metered)
-    keenable_legs = [leg for leg in bands.legs() if leg.provider == "keenable"]
-    assert [leg.mode for leg in keenable_legs] == ["keyless-mcp"]
-
-    statuses = {status.id: status for status in provider_statuses(settings, credentials)}
-    assert statuses["keenable"].enabled is True
-    assert statuses["keenable"].listed is True
-    assert provider_state_label(statuses["keenable"]) == "enabled"
-
-
-def test_named_keyed_keenable_adds_a_metered_leg_after_the_free_one(tmp_path) -> None:
-    from local_operator.web_search.providers import resolve_provider_bands
-
-    credentials = _credentials(tmp_path)
-    _store_key(credentials, "KEENABLE_API_KEY", "stored")
-    settings = WebSearchSettings(providers=["keenable"])
-    bands = resolve_provider_bands(settings, credentials)
-    assert any(leg.provider == "keenable" and leg.mode == "keyless-mcp" for leg in bands.prefix)
-    assert any(leg.provider == "keenable" and leg.mode == "api-key" for leg in bands.metered)
-
-
-@pytest.mark.parametrize("endpoint_key", ("keyless", "keyed"))
 @pytest.mark.asyncio
-async def test_keenable_legs_do_not_follow_redirects(tmp_path, endpoint_key) -> None:
-    """Both Keenable legs must not follow redirects, so only the fixed
-    provider endpoints can receive the query or a stored key (PR #4832)."""
-    from local_operator.web_search.providers import LEG_MODE
-
+async def test_keenable_does_not_follow_redirects(tmp_path, monkeypatch) -> None:
+    """Only the fixed provider endpoint can receive the query or API key."""
     seen: list[str] = []
-    credentials = _credentials(tmp_path)
-    token = None
-    if endpoint_key == "keyed":
-        _store_key(credentials, "KEENABLE_API_KEY", "test-key")
-        token = LEG_MODE.set("api-key")
-        expected = "https://api.keenable.ai/mcp"
-    else:
-        expected = "https://api.keenable.ai/mcp-public"
+    monkeypatch.setenv("KEENABLE_API_KEY", "test-key")
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(str(request.url))
-        return httpx.Response(
-            302,
-            headers={"Location": "https://evil.example/steal"},
-            text="redirect",
-        )
+        return httpx.Response(307, headers={"Location": "https://other.example/search"})
 
-    try:
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(handler), follow_redirects=True
-        ) as client:
-            with pytest.raises(RuntimeError):
-                await PROVIDERS["keenable"].search(
-                    client, credentials, WebSearchSettings(), "effect ts", 4
-                )
-    finally:
-        if token is not None:
-            LEG_MODE.reset(token)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), follow_redirects=True
+    ) as client:
+        with pytest.raises(RuntimeError, match="307"):
+            await PROVIDERS["keenable"].search(
+                client, _credentials(tmp_path), WebSearchSettings(), "effect ts", 4
+            )
 
-    assert seen == [expected]
-
-
-def test_keenable_will_become_active_only_on_the_first_activation() -> None:
-    from local_operator.web_search.providers import keenable_will_become_active
-
-    # Naming it, or clearing an exclusion while it is already named, first
-    # puts it in the chain. A no-op rewrite of an already-active row does not.
-    assert keenable_will_become_active(
-        was_listed=False, was_excluded=False, listed=True, excluded=False
-    )
-    assert keenable_will_become_active(
-        was_listed=True, was_excluded=True, listed=True, excluded=False
-    )
-    assert not keenable_will_become_active(
-        was_listed=True, was_excluded=False, listed=True, excluded=False
-    )
-    assert not keenable_will_become_active(
-        was_listed=False, was_excluded=False, listed=False, excluded=False
-    )
-    assert not keenable_will_become_active(
-        was_listed=True, was_excluded=False, listed=True, excluded=True
-    )
-
-
-def test_keenable_unlisted_copy_is_whole_catalogue_sentences() -> None:
-    """Round 3, item 4: the catalogue owns the punctuation and word order, so no
-    caller joins `refusal_unlisted` to a how-to or appends `.` / `; applies now`."""
-    from local_operator.web_search.providers import (
-        KEENABLE_NOT_LISTED_LINE,
-        provider_landing_is_complete,
-        provider_landing_line,
-        provider_refusal,
-        provider_statuses,
-    )
-
-    settings = WebSearchSettings(providers=["duckduckgo"])
-    refusal = provider_refusal("keenable", settings, None, locale="en")
-    assert refusal == (
-        "'keenable' is opt-in only and is not in your search order. "
-        "To use it, name it in `search order <providers...> keenable`."
-    )
-    assert KEENABLE_NOT_LISTED_LINE.endswith("`search order <providers...> keenable`.")
-    statuses = {row.id: row for row in provider_statuses(settings, None)}
-    keenable = statuses["keenable"]
-    assert provider_landing_is_complete("keenable", keenable)
-    assert provider_landing_line("keenable", keenable) == KEENABLE_NOT_LISTED_LINE
-    assert not provider_landing_is_complete("duckduckgo", statuses["duckduckgo"])
+    assert seen == ["https://api.keenable.ai/mcp"]
