@@ -328,9 +328,49 @@ async def test_late_expiry_does_not_clear_replacement_lease(rig, monkeypatch, wo
             raise
 
     monkeypatch.setattr(controller.client, "observe", delayed_response)
-    await _call(tool, "observe", **WINDOW, error="lease_expired")
-    current = worker.lease_id if worker else controller.direct_lease_id
-    assert current == host.active_lease["lease_id"] != host.expired_id
+    if worker_mode:
+        await _call(tool, "observe", **WINDOW, error="lease_expired")
+        assert worker is not None
+        assert worker.lease_id == host.active_lease["lease_id"] != host.expired_id
+    else:
+        # Direct read-only observe without an explicit lease_id intentionally
+        # recovers once unleased on stale input-lease expiry, while preserving
+        # the sibling's fresh replacement lease instead of clearing it.
+        await _call(tool, "observe", **WINDOW)
+        assert host.requests[-1]["envelope"]["lease_id"] is None
+        assert controller.direct_lease_id == host.active_lease["lease_id"] != host.expired_id
+
+
+@pytest.mark.asyncio
+async def test_late_expiry_with_explicit_lease_id_does_not_clear_replacement_lease(
+    rig, monkeypatch
+):
+    host, controller, tool = rig
+    await _call(tool, "lease_acquire", **WINDOW)
+    host.expire()
+    expired_id = host.expired_id
+    assert expired_id is not None
+    observe = controller.client.observe
+
+    async def delayed_response(**kwargs):
+        try:
+            return await observe(**kwargs)
+        except ComputerHostError:
+            # A sibling releases the expired lease and acquires a fresh
+            # replacement before the explicit-lease_id observe sees the error.
+            released = await _call(tool, "lease_release")
+            assert released["released"] is True and released["already_expired"] is True
+            await _call(tool, "lease_acquire", **WINDOW)
+            raise
+
+    monkeypatch.setattr(controller.client, "observe", delayed_response)
+    before = len(host.requests)
+    # Explicit lease_id refuses unleased fallback and surfaces lease_expired,
+    # while leaving the replacement direct lease intact.
+    await _call(tool, "observe", **WINDOW, lease_id=expired_id, error="lease_expired")
+    assert [r["path"] for r in host.requests[before:]] == ["/observe", "/lease", "/lease"]
+    replacement_id = host.active_lease["lease_id"]
+    assert controller.direct_lease_id == replacement_id != expired_id
 
 
 @pytest.mark.asyncio
