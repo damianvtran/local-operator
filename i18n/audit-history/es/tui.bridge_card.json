@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "es",
   "namespace": "tui.bridge_card",
-  "history_sha256": "c5224f0b71a0f7d9f177a546aa67b0e0c0015e348847b04fb84cba3e04b2e070",
+  "history_sha256": "ad93020a6f35ac1433203b76616fb46242a7fc14b19e69d411784ac6daf073e8",
   "entries": [
     {
       "locale": "es",
@@ -136,6 +136,32 @@
       },
       "status": "translated",
       "note": "Translator-only receipt (direct LLM reasoning, no MT service), PR #5533 (feat/transfer-receiver-notice) at English head 626907db304. New keys translated: transfer.received, transfer.saved_as, vault.item; the other 23 keys are byte-identical to the last passed row's target (base en ce30b56df340…). Placeholder {name} preserved byte-for-byte and values NFC (checked by script). Credential = credencial (glossary; feminine, so 'Credencial recibida' / 'guardada como {name}', matching wire.team_integrations 'guardado … como {secret_name}'); lowercase after the row's ' · ' seam as in en. 'Elemento de Vault' follows cli.vault ('clave de Vault') and item = elemento. Independent audit NOT completed: es must not be treated as carrying an audited tui.bridge_card until an independent i18n-auditor appends a passed receipt against this source hash. context_sha256 is the en tui.bridge_card.context.json file bytes. Hashes are of this worktree's file bytes. Rendered-row preview only (TransferNoticeBlock/_vault_pill_lines under a patched shipped set at 60/80/160 cells); no native-speaker, RTL-visual or design audit claimed."
+    },
+    {
+      "locale": "es",
+      "namespace": "tui.bridge_card",
+      "source_sha256": "8b05f45991c279fd670fddf49fa13773e2224780f6470d933fdfa9d2f4c50ff3",
+      "context_sha256": "75c6272b41b2b6b1b8553c1448e8866df2d952abe3bf8b57a05eac403abbb7f5",
+      "target_sha256": "553f25758b6704f51ca0c710e9353073a2e040282f485475117be4a7ea40f815",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5533 translator-only pass; independent of the English author)",
+        "session": "8f28f27db12a",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-19"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team, independent consolidated pass; did not author the translator bytes)",
+        "session": "676d84a7c529",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-19",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent i18n-auditor pass, PR #5533 @ c4c118e7: 3 new keys. Meaning, {name} parity, glossary/cli.vault terms, TUI 60/80/160 checked. 23 other keys byte-identical to prior pass. 0 findings."
     }
   ]
 }
