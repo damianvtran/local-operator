@@ -7938,6 +7938,20 @@ def _proposed_ids(raw: Any) -> list[str]:
     return []
 
 
+def _keenable_lists(web: object) -> tuple[Sequence[str], Sequence[str]]:
+    """Read the two consent inputs using search's rules for persisted lists."""
+    from local_operator.web_search.service import coerce_search_settings
+
+    # An invalid sibling (e.g. strategy) makes search temporarily fall back to
+    # defaults for the entire mapping. It must not hide a saved opt-in that
+    # would take effect later when someone fixes that unrelated field.
+    raw = web if isinstance(web, Mapping) else {}
+    settings = coerce_search_settings(
+        {key: raw[key] for key in ("providers", "excluded_providers") if key in raw}
+    )
+    return settings.providers, settings.excluded_providers
+
+
 def keenable_settings_would_activate(
     current: dict[str, Any],
     setting: "Setting",
@@ -7949,7 +7963,6 @@ def keenable_settings_would_activate(
     if setting.key not in _KEENABLE_ACTIVATION_KEYS:
         return False
     from local_operator.web_search.providers import keenable_will_become_active
-    from local_operator.web_search.service import coerce_search_settings
 
     # Model the same single-leaf edit or deletion as the locked writer. Only
     # the proposal accepts comma text: search defaults malformed YAML scalars
@@ -7960,13 +7973,13 @@ def keenable_settings_would_activate(
         proposed.pop(setting.path[-1], None)
     else:
         proposed[setting.path[-1]] = _proposed_ids(value)
-    before = coerce_search_settings(web)
-    after = coerce_search_settings(proposed)
+    providers, excluded = _keenable_lists(web)
+    new_providers, new_excluded = _keenable_lists(proposed)
     return keenable_will_become_active(
-        was_listed="keenable" in before.providers,
-        was_excluded="keenable" in before.excluded_providers,
-        listed="keenable" in after.providers,
-        excluded="keenable" in after.excluded_providers,
+        was_listed="keenable" in providers,
+        was_excluded="keenable" in excluded,
+        listed="keenable" in new_providers,
+        excluded="keenable" in new_excluded,
     )
 
 
@@ -7997,18 +8010,16 @@ def keenable_confirmation_token(
     A keyed digest over: the operation (edit or reset), the setting, the
     NORMALIZED proposed value (the list of ids, so ``"a, keenable"`` and
     ``["a", "keenable"]`` are the same proposal) and the provider and exclusion
-    lists as search actually reads them. Any of those moving after the notice
-    was shown produces a different token, so a stale yes cannot save.
+    lists independent of unrelated search settings. Any of those moving after
+    the notice was shown produces a different token, so a stale yes cannot save.
     """
-    from local_operator.web_search.service import coerce_search_settings
-
-    before = coerce_search_settings(current.get("web_search"))
+    providers, excluded = _keenable_lists(current.get("web_search"))
     payload = {
         "op": "reset" if resetting else "edit",
         "key": setting.key,
         "value": None if resetting else _proposed_ids(value),
-        "providers": before.providers,
-        "excluded": before.excluded_providers,
+        "providers": providers,
+        "excluded": excluded,
     }
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hmac.new(_KEENABLE_CONFIRMATION_KEY, blob, hashlib.sha256).hexdigest()

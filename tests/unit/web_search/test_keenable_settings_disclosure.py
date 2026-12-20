@@ -465,11 +465,74 @@ async def test_stored_yaml_repair_requires_consent_only_on_activation(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["api", "agent"])
+@pytest.mark.parametrize(
+    "listed, excluded, key, value, needs_consent",
+    [
+        pytest.param(False, False, PROVIDERS, ["duckduckgo", "keenable"], True, id="list"),
+        pytest.param(True, True, EXCLUDED, "", True, id="reset-exclusion"),
+        pytest.param(True, True, EXCLUDED, ["brave"], True, id="edit-exclusion"),
+        pytest.param(False, True, PROVIDERS, ["duckduckgo", "keenable"], False, id="excluded"),
+        pytest.param(False, True, EXCLUDED, "", False, id="unlisted"),
+        pytest.param(True, False, PROVIDERS, ["duckduckgo"], False, id="withdraw"),
+    ],
+)
+async def test_invalid_strategy_cannot_hide_an_opt_in_until_repaired(
+    tmp_path, monkeypatch, surface, listed, excluded, key, value, needs_consent
+) -> None:
+    from local_operator.tools import builtin
+
+    manager = ConfigManager(tmp_path)
+    manager.set_config_value(
+        "web_search",
+        {
+            "strategy": "unrecognized",
+            "providers": ["duckduckgo", "keenable"] if listed else ["duckduckgo"],
+            "excluded_providers": ["keenable"] if excluded else [],
+        },
+    )
+    assert not _keenable_eligible(tmp_path)
+    before = manager.config_file.read_bytes()
+    # Repair the unrelated field through the same surface. A refused edit must
+    # not leave a dormant opt-in that takes effect on this second write.
+    if surface == "api":
+        ui, _ = await _client(tmp_path, monkeypatch)
+        async with ui:
+            path = f"/v1/settings/{key}"
+            if value == "":
+                edit = await ui.post(f"{path}/reset")
+            else:
+                edit = await ui.patch(path, json={"value": value})
+            after_edit = manager.config_file.read_bytes()
+            repair = await ui.patch("/v1/settings/web_search.strategy", json={"value": "ordered"})
+            assert repair.status_code == 200, repair.text
+            assert edit.status_code == (409 if needs_consent else 200), edit.text
+            if needs_consent:
+                assert edit.json()["detail"]["code"] == settings_io.KEENABLE_CONFIRMATION_CODE
+    else:
+        monkeypatch.setattr(builtin, "config_dir", lambda: tmp_path)
+        result = await builtin.execute_setting("edit", {"op": "set", "key": key, "value": value})
+        after_edit = manager.config_file.read_bytes()
+        repaired = await builtin.execute_setting(
+            "repair", {"op": "set", "key": "web_search.strategy", "value": "ordered"}
+        )
+        assert not repaired.is_error
+        assert result.is_error is needs_consent
+        if needs_consent:
+            assert result.details == {"key": key, "code": settings_io.KEENABLE_CONFIRMATION_CODE}
+    assert (after_edit == before) is needs_consent
+    assert load_search_settings(ConfigManager(tmp_path)).strategy == "ordered"
+    assert not _keenable_eligible(tmp_path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strategy", ["round_robin", "unrecognized"])
 async def test_stored_yaml_repair_invalidates_confirmation_when_effective_exclusions_change(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, strategy
 ) -> None:
     ui, manager = await _client(tmp_path, monkeypatch)
-    _seed(manager, providers=["duckduckgo"], excluded=["brave "])
+    stored = {"strategy": strategy, "providers": ["duckduckgo"]}
+    manager.set_config_value("web_search", {**stored, "excluded_providers": ["brave "]})
     path = f"/v1/settings/{PROVIDERS}"
     wanted = ["duckduckgo", "keenable"]
     async with ui:
@@ -478,7 +541,9 @@ async def test_stored_yaml_repair_invalidates_confirmation_when_effective_exclus
         shown = first.json()["detail"]["confirmation"]
         # Trimming the stored ID would conflate an ignored typo and a real exclusion.
         assert load_search_settings(ConfigManager(tmp_path)).excluded_providers == []
-        _seed(ConfigManager(tmp_path), providers=["duckduckgo"], excluded=["brave"])
+        ConfigManager(tmp_path).set_config_value(
+            "web_search", {**stored, "excluded_providers": ["brave"]}
+        )
         before = manager.config_file.read_bytes()
         stale = await ui.patch(path, json={"value": wanted, "keenable_confirmation": shown})
         assert stale.status_code == 409, stale.text
@@ -491,6 +556,10 @@ async def test_stored_yaml_repair_invalidates_confirmation_when_effective_exclus
             path, json={"value": wanted, "keenable_confirmation": detail["confirmation"]}
         )
         assert confirmed.status_code == 200, confirmed.text
+        if strategy == "unrecognized":
+            assert not _keenable_eligible(tmp_path)
+            repair = await ui.patch("/v1/settings/web_search.strategy", json={"value": "ordered"})
+            assert repair.status_code == 200, repair.text
         assert _keenable_eligible(tmp_path)
         assert load_search_settings(ConfigManager(tmp_path)).excluded_providers == ["brave"]
 
