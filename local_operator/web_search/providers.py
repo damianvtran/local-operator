@@ -18,6 +18,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal, NamedTuple, cast
 from urllib.parse import parse_qs, urlparse
@@ -43,6 +44,7 @@ from local_operator.web_search.native.anthropic_wire import (
     messages_usage,
     parse_messages_search,
 )
+from local_operator.web_search.oauth import OAUTH_ENDPOINTS, signed_in_endpoints
 from local_operator.web_search.pages import PAGE_CONTEXTS
 from local_operator.web_search.radient import (
     radient_credit_refusal_remaining,
@@ -1384,6 +1386,8 @@ def parse_exa_mcp_text(text: str, limit: int) -> list[SearchSource]:
                 value = stripped[len("Published:") :].strip()
                 published = None if value in ("", "N/A") else value
             elif stripped.startswith("Highlights:"):
+                # The first highlight can start on the heading's own line.
+                snippet_lines.append(stripped.removeprefix("Highlights:").strip())
                 in_highlights = True
         source = _source(
             title=title,
@@ -1733,7 +1737,7 @@ PROVIDERS: dict[SearchProviderId, ProviderDefinition] = {
     "perplexity": ProviderDefinition(
         "perplexity",
         "Perplexity",
-        "anonymous / key",
+        "anonymous / key / OAuth MCP",
         "Best-effort anonymous search; PERPLEXITY_API_KEY uses Sonar",
         ("PERPLEXITY_API_KEY",),
         _search_perplexity,
@@ -1749,7 +1753,7 @@ PROVIDERS: dict[SearchProviderId, ProviderDefinition] = {
     "exa": ProviderDefinition(
         "exa",
         "Exa",
-        "free keyless MCP / API key",
+        "free keyless MCP / API key / OAuth MCP",
         (
             "Keyless MCP search (free, rate-limited); EXA_API_KEY switches to the "
             "REST API with query summaries"
@@ -1760,7 +1764,7 @@ PROVIDERS: dict[SearchProviderId, ProviderDefinition] = {
     "parallel": ProviderDefinition(
         "parallel",
         "Parallel",
-        "free keyless MCP / API key",
+        "free keyless MCP / API key / OAuth MCP",
         "Keyless MCP search (free, rate-limited); PARALLEL_API_KEY raises the limits",
         ("PARALLEL_API_KEY",),
         _search_parallel,
@@ -1776,8 +1780,8 @@ PROVIDERS: dict[SearchProviderId, ProviderDefinition] = {
     "keenable": ProviderDefinition(
         "keenable",
         "Keenable",
-        web_search_copy.native_access_key(),
-        web_search_copy.native_detail_search_api(vendor="Keenable"),
+        web_search_copy.native_access_key_signin(),
+        "KEENABLE_API_KEY / OAuth MCP",
         ("KEENABLE_API_KEY",),
         _search_keenable,
     ),
@@ -1828,7 +1832,7 @@ AUTO_PROVIDER_TIERS: dict[SearchProviderId, ProviderTier] = {
 #: a keyed exa or tavily the user never listed must not be rotated into the free
 #: pool, because that would spend on their behalf. ``radient-credits`` spends the
 #: user's Radient balance.
-METERED_AUTH_MODES = frozenset({"api-key", "login", "radient-credits"})
+METERED_AUTH_MODES = frozenset({"api-key", "login", "radient-credits", "oauth-mcp"})
 
 #: The free mode each dual-mode provider serves WITHOUT a key. A stored key never
 #: removes this leg: "first use free providers where available" means the keyless
@@ -1949,6 +1953,8 @@ class ChainLeg:
         Only a dual-mode provider's KEYED leg is qualified, because only there
         can one id name two different attempts in one digest.
         """
+        if self.mode == "oauth-mcp":
+            return f"{self.provider} (OAuth)"
         if self.provider in DUAL_MODE_FREE_MODES and self.mode in METERED_AUTH_MODES:
             return f"{self.provider} (key)"
         return self.provider
@@ -1993,6 +1999,15 @@ def provider_legs(
     if not mode:
         return []
     free_mode = DUAL_MODE_FREE_MODES.get(provider_id)
+    if mode == "oauth-mcp":
+        # The login and an explicitly stored key can coexist. Neither is a
+        # substitute for the anonymous leg, even on a plan with free credits.
+        legs = [_leg(provider_id, mode, "metered")]
+        if free_mode:
+            legs.insert(0, _leg(provider_id, free_mode, AUTO_PROVIDER_TIERS[provider_id]))
+        if _credential(config_dir, *PROVIDERS[provider_id].credential_keys):
+            legs.append(_leg(provider_id, "api-key", "metered"))
+        return legs
     if free_mode is not None:
         free = _leg(provider_id, free_mode, AUTO_PROVIDER_TIERS[provider_id])
         if mode in METERED_AUTH_MODES:
@@ -2028,6 +2043,30 @@ class ProviderBands(NamedTuple):
         ]
 
 
+# The synchronous catalog walk asks for a provider's mode several times.
+# Take one local snapshot per walk, never a process cache: sign-out must take
+# effect on the very next search. Actual dispatch rechecks the URL-bound row.
+_OAUTH_ROWS: contextvars.ContextVar[frozenset[str] | None] = contextvars.ContextVar(
+    "web_search_oauth_rows", default=None
+)
+
+
+def _with_grants[T](
+    resolve: Callable[[WebSearchSettings, Path | None], T],
+) -> Callable[[WebSearchSettings, Path | None], T]:
+    @wraps(resolve)
+    def walk(settings: WebSearchSettings, config_dir: Path | None) -> T:
+        if _OAUTH_ROWS.get() is not None:
+            return resolve(settings, config_dir)
+        token = _OAUTH_ROWS.set(frozenset(signed_in_endpoints(config_dir)))
+        try:
+            return resolve(settings, config_dir)
+        finally:
+            _OAUTH_ROWS.reset(token)
+
+    return walk
+
+
 def provider_auth_mode(
     provider_id: SearchProviderId,
     config_dir: Path | None,
@@ -2041,16 +2080,13 @@ def provider_auth_mode(
     is not in play. For a dual-mode provider with a key this is ``api-key``; its
     free leg still exists (:func:`provider_legs` splits them).
 
-    N3 (round 1) asked whether Tavily's OAuth MCP transport belongs here. It does
-    not, deliberately: the delegate that serves it is injected by the harness
-    (``WebSearchService.tavily_oauth_search``) and the MCP server entry lives in
-    ``mcp.json``, so neither is visible to a function that reads config_dir and
-    search settings -- and reading ``mcp.json`` per call would put a filesystem
-    probe inside the status loop. It also cannot change the tier: Tavily's OAuth
-    MCP is the user's own free tier, so it classifies ``rotate`` either way. If a
-    future change makes an OAuth transport cost money, the mode has to be added
-    here and the mcp config read once per session, not per call.
+    Only a local grant for the fixed service URL counts. No session tool or
+    ambient plugin configuration is evidence of authentication.
     """
+    if provider_id in OAUTH_ENDPOINTS:
+        grants = _OAUTH_ROWS.get()
+        if provider_id in (grants if grants is not None else signed_in_endpoints(config_dir)):
+            return "oauth-mcp"
     if provider_id == "duckduckgo":
         return "credential-free"
     if provider_id == "tavily":
@@ -2129,6 +2165,7 @@ def _native_order(legs: list[ChainLeg]) -> list[ChainLeg]:
     return [*plan, *paid]
 
 
+@_with_grants
 def resolve_provider_bands(
     settings: WebSearchSettings,
     config_dir: Path | None,
@@ -2300,7 +2337,7 @@ def provider_state_code(status: ProviderStatus) -> str:
             leg.cost_class == "paid" and leg.band == "native" for leg in status.legs
         ):
             return "enabled (paid)"
-        if any(leg.band == "metered" for leg in status.legs):
+        if any(leg.mode == "api-key" for leg in status.legs):
             # A LISTED keyed dual-mode provider (Tavily is in the default order)
             # is tried free first and spends its key later in the API-key band;
             # plain `enabled` hid that second, paid leg. Listed twin of
@@ -2320,7 +2357,7 @@ def provider_state_code(status: ProviderStatus) -> str:
         if status.legs and all(leg.cost_class == "plan" for leg in status.legs):
             return "auto native plan"
         return "auto native paid"
-    if status.tier in ("rotate", "fallback") and any(leg.band == "metered" for leg in status.legs):
+    if status.tier in ("rotate", "fallback") and any(leg.mode == "api-key" for leg in status.legs):
         # A stored key no longer replaces the free tier: the provider is tried
         # free first and its key later, and the row has to say both.
         return "auto free, then key"
@@ -2558,7 +2595,7 @@ def chain_leg_entries(statuses: list[ProviderStatus]) -> list[tuple[str, str, st
     the marker in its token, so both surfaces read this one function.
     """
     legs = [
-        (leg.position, status.label, leg.cost_class)
+        (leg.position, status.label + (" OAuth" if leg.mode == "oauth-mcp" else ""), leg.cost_class)
         for status in statuses
         if status.enabled
         for leg in status.legs
@@ -2666,6 +2703,7 @@ def _provider_detail(
     return PROVIDERS[provider_id].detail
 
 
+@_with_grants
 def provider_statuses(
     settings: WebSearchSettings,
     config_dir: Path | None,

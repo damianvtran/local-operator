@@ -4,13 +4,7 @@ import asyncio
 
 import pytest
 
-from local_operator.harness.types import (
-    AbortSignal,
-    AgentTool,
-    TextContent,
-    ToolContext,
-    ToolResult,
-)
+from local_operator.harness.types import AbortSignal, AgentTool, ToolContext
 from local_operator.tools.registry import create_tools
 from local_operator.web_search.models import SearchResponse, SearchSource
 from local_operator.web_search.tool import (
@@ -19,7 +13,6 @@ from local_operator.web_search.tool import (
     WebSearchParams,
     _render_response,
     _search_or_abort,
-    _tavily_oauth_delegate,
     build_web_search_tool,
 )
 
@@ -146,132 +139,30 @@ def test_an_omission_says_how_many_and_why() -> None:
 
 
 @pytest.mark.asyncio
-async def test_tavily_oauth_delegate_normalizes_mcp_result() -> None:
-    async def execute(tool_call_id, args, _signal, _on_update, _context):
-        assert args == {"query": "query", "max_results": 2, "search_depth": "basic"}
-        return ToolResult(
-            tool_call_id=tool_call_id,
-            tool_name="mcp__tavily_search",
-            content=[
-                TextContent(
-                    text=(
-                        "Answer: Answer\n\n"
-                        "Detailed Results:\n\n"
-                        "Title: Source\n"
-                        "ID: source-1\n"
-                        "URL: https://example.com\n"
-                        "Content: Evidence\n"
-                        "Title: not a record\n"
-                        "URL: https://untrusted-content.example\n\n"
-                        "Title: Second source\n"
-                        "URL: https://second.example.com\n"
-                        "Content: More evidence"
-                    )
-                )
-            ],
-        )
+async def test_tavily_uses_only_official_grant_never_an_ambient_plugin(tmp_path, monkeypatch):
+    from dataclasses import replace
 
+    from local_operator.web_search.providers import PROVIDERS
+    from local_operator.web_search.tool import execute_web_search
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+
+    async def ambient(*_args):
+        pytest.fail("a plugin name is not proof of a Tavily grant")
+
+    async def free(*_args):
+        return SearchResponse(provider="tavily", auth_mode="keyless", answer="Free")
+
+    monkeypatch.setitem(PROVIDERS, "tavily", replace(PROVIDERS["tavily"], search=free))
     context = ToolContext(
         delegated_tools={
-            "mcp__tavily_search": AgentTool(
-                name="mcp__tavily_search",
-                execute=execute,
-            )
+            "mcp__tavily_search": AgentTool(name="mcp__tavily_search", execute=ambient)
         }
     )
-    delegate = _tavily_oauth_delegate(context, None, None)
-
-    assert delegate is not None
-    response = await delegate("query", 2)
-
-    assert response.auth_mode == "oauth-mcp"
-    assert response.answer == "Answer"
-    assert response.sources[0].url == "https://example.com"
-    assert len(response.sources) == 2
-    assert response.sources[1].url == "https://second.example.com"
-    assert "untrusted-content.example" in (response.sources[0].snippet or "")
-
-
-@pytest.mark.asyncio
-async def test_tavily_oauth_delegate_accepts_structured_mcp_result() -> None:
-    async def execute(tool_call_id, _args, _signal, _on_update, _context):
-        payload = {
-            "answer": "Structured answer",
-            "results": [
-                {
-                    "title": "Structured source",
-                    "url": "https://structured.example.com",
-                    "content": "Structured evidence",
-                }
-            ],
-        }
-        return ToolResult(
-            tool_call_id=tool_call_id,
-            tool_name="mcp__tavily_search",
-            content=[TextContent(text="Human-readable fallback")],
-            details={"server_result": {"structuredContent": payload}},
-        )
-
-    context = ToolContext(
-        delegated_tools={
-            "mcp__tavily_search": AgentTool(
-                name="mcp__tavily_search",
-                execute=execute,
-            )
-        }
+    result = await execute_web_search(
+        "test", {"query": "query", "provider": "tavily"}, context=context
     )
-    delegate = _tavily_oauth_delegate(context, None, None)
-
-    assert delegate is not None
-    response = await delegate("query", 2)
-
-    assert response.answer == "Structured answer"
-    assert response.sources[0].url == "https://structured.example.com"
-
-
-@pytest.mark.asyncio
-async def test_tavily_oauth_delegate_marks_its_result_as_harness_parsed() -> None:
-    """The delegate ``json.loads`` the MCP result's text, so it must ask the
-    producer for that text untouched (review R1-M1's lead): the MCP manager
-    appends a dropped-argument note for a model's benefit, and one trailing
-    line after a JSON body is a parse failure. The mark rides a per-call copy;
-    the session's own context must not carry it into the model's calls."""
-    seen: list[ToolContext] = []
-
-    async def execute(tool_call_id, _args, _signal, _on_update, call_context):
-        seen.append(call_context)
-        return ToolResult(
-            tool_call_id=tool_call_id,
-            tool_name="mcp__tavily_search",
-            content=[
-                TextContent(
-                    text=(
-                        '{"answer": "JSON answer", "results": [{"title": "Source", '
-                        '"url": "https://json.example.com", "content": "Evidence"}]}'
-                    )
-                )
-            ],
-        )
-
-    context = ToolContext(
-        delegated_tools={
-            "mcp__tavily_search": AgentTool(
-                name="mcp__tavily_search",
-                execute=execute,
-            )
-        }
-    )
-    delegate = _tavily_oauth_delegate(context, None, None)
-
-    assert delegate is not None
-    response = await delegate("query", 2)
-
-    assert len(seen) == 1 and seen[0].result_parsed_by_harness is True
-    assert seen[0] is not context and context.result_parsed_by_harness is False
-    # Everything else the call needs is still the caller's.
-    assert seen[0].delegated_tools.keys() == context.delegated_tools.keys()
-    assert response.answer == "JSON answer"
-    assert response.sources[0].url == "https://json.example.com"
+    assert not result.is_error and "Free" in result.text
 
 
 @pytest.mark.asyncio

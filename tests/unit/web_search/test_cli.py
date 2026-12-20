@@ -6,7 +6,6 @@ import pytest
 
 from local_operator.cli import build_cli_parser
 from local_operator.config import ConfigManager
-from local_operator.mcp import config as mcp_config
 from local_operator.paths import config_dir
 from local_operator.web_search.cli import search_command
 from local_operator.web_search.service import load_search_settings
@@ -34,90 +33,27 @@ def test_search_enable_disable_and_order_persist(monkeypatch, tmp_path) -> None:
     assert settings.excluded_providers == ["tavily"]
 
 
-def test_setup_tavily_oauth_writes_http_oauth_server(monkeypatch, tmp_path) -> None:
-    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
-    mcp_path = tmp_path / "mcp.json"
-    monkeypatch.setattr(mcp_config, "_scope_path", lambda _cwd, _scope: mcp_path)
+@pytest.mark.parametrize("provider", ["tavily", "exa", "parallel", "perplexity", "keenable"])
+def test_setup_oauth_preserves_ambient_servers_and_exclusions(monkeypatch, tmp_path, provider):
+    from local_operator.web_search import oauth
 
-    assert search_command(_args("setup", "tavily", "--oauth")) == 0
+    base = tmp_path / "config"
+    base.mkdir()
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(base))
+    plugin = base / "mcp.json"
+    original = json.dumps({"mcpServers": {provider: {"url": "https://unrelated.example"}}})
+    plugin.write_text(original)
+    assert search_command(_args("disable", provider)) == 0
+    seen = []
 
-    payload = json.loads(mcp_path.read_text(encoding="utf-8"))
-    assert payload["mcpServers"]["tavily"] == {
-        "type": "http",
-        "url": "https://mcp.tavily.com/mcp/",
-        "auth": {"type": "oauth"},
-    }
-    # Assert the EFFECTIVE chain, not the stored prefix: `enable` no longer appends
-    # to `providers`, and membership of the chain is what the user is asking about.
-    from local_operator.web_search.providers import resolve_providers
+    async def login(name, root):
+        seen.append((name, root))
 
-    settings = load_search_settings(ConfigManager(config_dir()))
-    assert "tavily" in resolve_providers(settings, config_dir())
-
-
-def test_setup_tavily_oauth_repairs_global_non_oauth_entry(monkeypatch, tmp_path) -> None:
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
-    workdir = tmp_path / "work"
-    workdir.mkdir()
-    monkeypatch.chdir(workdir)
-    # The user-scope mcp.json lives in `config_dir()`, which this test points
-    # at `<tmp>/config` — NOT at `$HOME/.local-operator`. The fixture used to
-    # write the HOME path and pass only because `_scope_path` rebuilt a home
-    # path by hand instead of asking `config_dir()`; that is the bug that let
-    # an isolated config dir still write a developer's real mcp.json
-    # (round 5, U15 containment).
-    mcp_path = tmp_path / "config" / "mcp.json"
-    mcp_path.parent.mkdir(parents=True, exist_ok=True)
-    mcp_path.write_text(
-        json.dumps(
-            {
-                "mcpServers": {
-                    "tavily": {
-                        "type": "http",
-                        "url": "https://mcp.tavily.com/mcp",
-                        "headers": {"X-Test": "not-oauth"},
-                    }
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    assert search_command(_args("setup", "tavily", "--oauth")) == 0
-    assert search_command(_args("setup", "tavily", "--oauth")) == 0
-
-    payload = json.loads(mcp_path.read_text(encoding="utf-8"))
-    assert payload["mcpServers"]["tavily"] == {
-        "type": "http",
-        "url": "https://mcp.tavily.com/mcp/",
-        "auth": {"type": "oauth"},
-    }
-
-
-def test_setup_tavily_oauth_rejects_shadowed_non_oauth_entry(monkeypatch, tmp_path, capsys) -> None:
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
-    project = tmp_path / "project"
-    project_config = project / ".local-operator" / "mcp.json"
-    project_config.parent.mkdir(parents=True)
-    project_config.write_text(
-        json.dumps(
-            {
-                "mcpServers": {
-                    "tavily": {
-                        "type": "http",
-                        "url": "https://mcp.tavily.com/mcp/",
-                    }
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.chdir(project)
-
-    assert search_command(_args("setup", "tavily", "--oauth")) == 1
-    assert "higher-priority entry" in capsys.readouterr().out
+    monkeypatch.setattr(oauth, "login", login)
+    assert search_command(_args("setup", provider, "--oauth")) == 0
+    assert seen == [(provider, base)]
+    assert plugin.read_text() == original
+    assert provider in load_search_settings(ConfigManager(base)).excluded_providers
 
 
 @pytest.mark.parametrize("options", [(), ("--api-key",)])
@@ -159,12 +95,27 @@ def test_setup_searxng_validates_and_stores_endpoint(monkeypatch, tmp_path) -> N
     assert "searxng" not in settings.excluded_providers
 
 
-def test_setup_rejects_oauth_for_non_tavily(monkeypatch, tmp_path, capsys) -> None:
+def test_cli_login_failure_is_actionable_without_private_details(monkeypatch, tmp_path, capsys):
+    from local_operator.web_search import oauth
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
+
+    async def fail(*args):
+        raise ValueError("private-access-value")
+
+    monkeypatch.setattr(oauth, "login", fail)
+    assert search_command(_args("setup", "parallel", "--oauth")) == 1
+    message = capsys.readouterr().out
+    assert "private-access-value" not in message and "search_oauth_failed" not in message
+    assert "sign in again" in message and "lop search setup parallel --oauth" in message
+
+
+def test_setup_rejects_oauth_for_key_only_provider(monkeypatch, tmp_path, capsys) -> None:
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
 
     assert search_command(_args("setup", "brave", "--oauth")) == 1
 
-    assert "--oauth is supported only for Tavily" in capsys.readouterr().out
+    assert "--oauth: tavily, exa, parallel, perplexity, keenable" in capsys.readouterr().out
 
 
 def test_enable_is_an_un_exclusion_and_the_landing_line_names_the_band(

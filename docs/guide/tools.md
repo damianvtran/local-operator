@@ -37,7 +37,7 @@ lop search enable perplexity          # clears an exclusion
 lop search disable brave             # excludes it from every search
 lop search order duckduckgo tavily   # the priority prefix: free legs first, paid ids run after them
 lop search setup brave --api-key
-lop search setup tavily --oauth      # official Tavily MCP server
+lop search setup tavily --oauth      # sign in through the browser
 lop search setup searxng --endpoint https://search.example.com
 ```
 
@@ -53,7 +53,16 @@ usable mid-session (a DeepSeek login, an Exa key) joins its band on the next
 search with no further configuration; `lop search list` states each provider's
 state, so the chain is never a guess.
 
-Listing a provider whose transport would **spend** — a key, or a model turn —
+Sign in from the desktop search provider settings or run
+`lop search setup <provider> --oauth` for Tavily, Exa, Parallel, Perplexity, or
+Keenable. This uses the provider's official MCP service without installing a
+plugin or changing search exclusions. A signed-in search can spend account
+credits. Free attempts still run first; in the paid band a sign-in is tried
+before that provider's API key. Grants refresh automatically while the provider
+allows it. Signing out also removes the grant for other MCP connections using
+the same service URL; it does not remove your API key.
+
+Listing a provider whose transport would **spend** — an account, key, or model turn —
 does not put it first. It moves it to the head of the **paid** band, so every
 free leg is still tried before it: a paid provider listed ahead of a free one is
 tried first *among the paid legs*, and `lop search list` names it as `paid` rather
@@ -68,14 +77,14 @@ spends can be rotated (or listed) ahead of a free leg.
 | Provider | Access | Default |
 | --- | --- | --- |
 | DuckDuckGo | Credential-free | Priority prefix |
-| Tavily | Keyless, `TAVILY_API_KEY`, or OAuth MCP | Priority prefix (keyed: paid band) |
-| Exa | Keyless MCP (no key needed), or `EXA_API_KEY` | Automatic (free; keyed: paid band) |
-| Parallel | Keyless MCP (no key needed), or `PARALLEL_API_KEY` | Automatic (free; keyed: paid band) |
-| Perplexity | Anonymous or `PERPLEXITY_API_KEY` | Automatic (best-effort; keyed: paid band) |
+| Tavily | Keyless, OAuth, or `TAVILY_API_KEY` | Priority prefix (authenticated: paid band) |
+| Exa | Keyless MCP, OAuth, or `EXA_API_KEY` | Automatic (free; authenticated: paid band) |
+| Parallel | Keyless MCP, OAuth, or `PARALLEL_API_KEY` | Automatic (free; authenticated: paid band) |
+| Perplexity | Anonymous, OAuth, or `PERPLEXITY_API_KEY` | Automatic (best-effort; authenticated: paid band) |
 | DeepSeek | Model login or `DEEPSEEK_API_KEY` | Automatic (paid) |
 | Brave | `BRAVE_API_KEY` | Automatic (paid) |
 | SerpApi | `SERPAPI_API_KEY` | Automatic (paid) |
-| Keenable | `KEENABLE_API_KEY` | Automatic (paid) |
+| Keenable | OAuth or `KEENABLE_API_KEY` | Automatic (paid) |
 | SearXNG | Self-hosted endpoint URL | Automatic (free, with an endpoint) |
 
 The same controls are available in-app via `/search`.

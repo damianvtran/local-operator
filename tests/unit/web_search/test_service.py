@@ -138,30 +138,32 @@ async def test_free_pool_rotates_across_the_prefix_and_the_auto_free_band(
 
 
 @pytest.mark.asyncio
-async def test_tavily_oauth_delegate_precedes_direct_transport(tmp_path, monkeypatch) -> None:
-    direct_called = False
+async def test_free_then_oauth_then_key_without_echoing_auth_errors(tmp_path, monkeypatch):
+    from local_operator.web_search import oauth, providers
+
+    calls = []
 
     async def direct(*_args):
-        nonlocal direct_called
-        direct_called = True
+        mode = providers.LEG_MODE.get()
+        calls.append(mode)
+        if mode == "keyless":
+            raise RuntimeError("rate limited")
         return _response("tavily")
 
-    async def oauth(_query: str, _limit: int) -> SearchResponse:
-        response = _response("tavily")
-        response.auth_mode = "oauth-mcp"
-        return response
+    async def login_search(*_args):
+        calls.append("oauth-mcp")
+        raise RuntimeError("private-auth-material")
 
+    monkeypatch.setenv("TAVILY_API_KEY", "synthetic")
+    monkeypatch.setattr(providers, "signed_in_endpoints", lambda base: {"tavily": True})
+    monkeypatch.setattr(oauth, "search", login_search)
     monkeypatch.setitem(PROVIDERS, "tavily", replace(PROVIDERS["tavily"], search=direct))
-    service = WebSearchService(
-        _chain("tavily"),
-        _credentials(tmp_path),
-        tavily_oauth_search=oauth,
-    )
-
-    response = await service.search("query")
-
-    assert response.auth_mode == "oauth-mcp"
-    assert direct_called is False
+    service = WebSearchService(_chain("tavily"), _credentials(tmp_path))
+    response = await service.search("query", forced_provider="tavily")
+    assert calls == ["keyless", "oauth-mcp", "api-key"]
+    assert "private-auth-material" not in response.model_dump_json()
+    assert "tavily (OAuth): " in response.failures[-1]
+    assert "sign in again" in response.failures[-1]
 
 
 @pytest.mark.asyncio

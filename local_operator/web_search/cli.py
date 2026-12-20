@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, TypeVar
 from local_operator.config import ConfigManager
 from local_operator.i18n.cli_help import help_text
 from local_operator.i18n.keys import cli_group_help as _gg
+from local_operator.i18n.keys import cli_mcp_help as _mh
 from local_operator.paths import config_dir
 from local_operator.web_defaults import WEB_SEARCH_PROVIDER_IDS as PROVIDER_IDS
 
@@ -27,7 +28,6 @@ _API_KEY_NAMES: dict[SearchProviderId, str] = {
     "serpapi": "SERPAPI_API_KEY",
     "keenable": "KEENABLE_API_KEY",
 }
-TAVILY_MCP_URL = "https://mcp.tavily.com/mcp/"
 
 
 # argparse subparser actions are invariant: preserve the caller's parser subtype
@@ -42,6 +42,8 @@ def add_search_subparser(
     help_locale: str | None = None,
 ) -> None:
     """Install ``search`` and its focused configuration subcommands."""
+    from local_operator.web_search.oauth import OAUTH_ENDPOINTS
+
     search_parser = subparsers.add_parser(
         "search",
         help=help_text(_gg.search(), help_locale),
@@ -75,7 +77,7 @@ def add_search_subparser(
     setup_mode.add_argument(
         "--oauth",
         action="store_true",
-        help="Configure Tavily's remote OAuth MCP server",
+        help=help_text(_mh.login(), help_locale) + f" ({', '.join(OAUTH_ENDPOINTS)})",
     )
     setup_mode.add_argument(
         "--api-key",
@@ -168,33 +170,6 @@ def _store_api_key(provider_id: SearchProviderId) -> None:
     store_provider_key(key_name, value, description=f"Web search API key for {provider_id}")
 
 
-def _setup_tavily_oauth() -> int:
-    from local_operator.mcp import config as mcp_config
-
-    current, sources = mcp_config.load_all_mcp_configs(Path.cwd())
-    existing = current.get("tavily")
-    if existing is not None:
-        existing_url = getattr(existing, "url", "").rstrip("/")
-        auth = getattr(existing, "auth", None)
-        if existing_url == TAVILY_MCP_URL.rstrip("/") and getattr(auth, "type", None) == "oauth":
-            print("Tavily OAuth MCP is already configured. It will reconnect on the next session.")
-            return 0
-
-        global_path = mcp_config._scope_path(None, "global")
-        source = Path(sources["tavily"])
-        if source != global_path:
-            print(
-                f"error: Tavily is configured by {source} without the required "
-                "OAuth URL/auth block; update or remove that higher-priority entry"
-            )
-            return 1
-
-    result = mcp_config.set_http_oauth_server("tavily", TAVILY_MCP_URL, scope="global")
-    if result == 0:
-        print("Tavily OAuth MCP configured. Start or reload a session to sign in.")
-    return result
-
-
 def _setup_provider(args: argparse.Namespace) -> int:
     from local_operator.web_search.service import (
         set_provider_enabled,
@@ -203,19 +178,34 @@ def _setup_provider(args: argparse.Namespace) -> int:
 
     manager, config_dir = _stack()
     provider_id: SearchProviderId = args.provider
-    if args.oauth and provider_id != "tavily":
-        print("error: --oauth is supported only for Tavily")
-        return 1
     if args.endpoint and provider_id != "searxng":
         print("error: --endpoint is supported only for SearXNG")
         return 1
 
+    if args.oauth:
+        import asyncio
+
+        from local_operator.web_search.oauth import OAUTH_ENDPOINTS, login
+
+        if provider_id not in OAUTH_ENDPOINTS:
+            print(f"--oauth: {', '.join(OAUTH_ENDPOINTS)}")
+            return 1
+        try:
+            asyncio.run(login(provider_id, config_dir))
+        except Exception:
+            from local_operator.i18n.keys import web_search as copy
+            from local_operator.i18n.text import tr
+            from local_operator.web_search.providers import PROVIDERS
+
+            print(tr("web_search")(copy.native_no_credential(vendor=PROVIDERS[provider_id].label)))
+            print(f"lop search setup {provider_id} --oauth")
+            return 1
+        # Authentication is not permission to change exclusions or install
+        # a plugin. The local grant is visible on the next search.
+        print(format_search_status(manager, config_dir))
+        return 0
     try:
-        if provider_id == "tavily" and args.oauth:
-            result = _setup_tavily_oauth()
-            if result != 0:
-                return result
-        elif provider_id == "tavily" and args.api_key:
+        if provider_id == "tavily" and args.api_key:
             _store_api_key(provider_id)
         elif provider_id == "perplexity" and args.api_key:
             _store_api_key(provider_id)
