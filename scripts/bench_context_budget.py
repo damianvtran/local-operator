@@ -1981,7 +1981,18 @@ CHARS_PER_BILLED_TOKEN = 2.78
 # prose lines trimmed:
 #   top head    89,812 chars = ~32,306 billed (keeps 16 tokens of headroom)
 #   child head  77,204 chars = ~27,771 billed (PASS under 27,815, 44 headroom)
-BUDGET_BILLED_TOKENS = 32_322
+# RAISED 32,322 -> 32,378 (+56 billed) for the `sessions` tool's `pull`/`push` ops (mesh
+# file transfer S3, docs/design/mesh-file-transfer.md): two `op` enum values, ONE optional
+# `path` string (description trimmed from 80 to 40 chars before raising; the forms it takes
+# live in `op='help'` and in the refusals) and the derived per-op summary's two entries.
+# Rung 1 of the footprint ladder (an existing tool, no new schema). Same script, isolated
+# HOME and config dir, one host, base from `git archive` of origin/main 40ce0d98d5d:
+#   base  89,833 chars = ~32,314 billed (8 of headroom)
+#   head  89,989 chars = ~32,370 billed
+#     = +156 chars = ~+56 billed; the ceiling moves by exactly that, keeping main's 8 of
+#     headroom. The child arm carries the same ops and stays under its own ceiling:
+#     77,066 -> 77,222 chars (~27,722 -> ~27,778 billed, 37 of headroom, unchanged ceiling).
+BUDGET_BILLED_TOKENS = 32_378
 
 #: The SUBAGENT ceiling (``--kind child``), in billed tokens. Same ratchet rules
 #: as ``BUDGET_BILLED_TOKENS`` above. It is a separate number because a child's

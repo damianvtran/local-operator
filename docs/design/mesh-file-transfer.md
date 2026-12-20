@@ -256,6 +256,31 @@ left open):
   `unsupported_platform`); no audit row for a landed push (the pull's audit covers bytes
   that leave a device).
 
+S3 as built (`tools/builtin.py`, `_sessions_file`; where it differs from, or fixes a point the
+text above left open):
+- **Same verbs, same child.** The tool runs `lop network files pull|push --json -- PEER SESSION
+  PATH` through `_mesh_op`, so the transfer, its caps, its sha256 and every refusal are S1's and
+  S2's. `--` ends option parsing before the operands, because `path` is model-written (an
+  operand `--out=…` would otherwise be an option of the child). The bound is derived from
+  `files.FILE_PULL_CLIENT_TIMEOUT_S` + 60 s.
+- **Params.** `pull` and `push` take exactly `peer`, `session` and `path`. `session` is the
+  EXACT id: the owner authorises by exact id (`authorizer._session_scope`), so `target`/`pid`
+  are refused before a dial. `path` is refused on every other op. Approval tier is `write` for
+  both, on top of the owner's member grant (pull = view, push = prompt), never instead of it.
+- **Pull landing.** The verified store file is copied to the caller's pad as
+  `scratchpad://pulled/<peer>/<name>` through the pad's own address parser, the session's
+  confinement and `check_scratchpad_write`; a re-pull of changed bytes replaces the earlier pull
+  (the point of pulling a log again). If the pad will not keep it, the receipt says so with the
+  finding only (the pad's agent-addressed `git worktree`/`mktemp` tail is dropped) and names
+  the store handle. An image is returned as an `AttachmentContent` block only when its header
+  sniffs as an image (the peer's mime is a label, not a fact).
+- **Push source.** A filesystem path, made absolute against the session's cwd and judged by the
+  read confinement before the child starts. A `scratchpad://` source is refused in the caller's
+  terms: the sender's credential check closes the whole data folder, and a carve-out for the
+  caller's own pad (`is_sensitive_for_supplements`) would change `stage_source` — deferred.
+- **Not in S3**: a video/audio block (needs `cache_media`'s peaks/duration step), the pad
+  carve-out above, and a richer transcript row (the card reads `sessions pull`).
+
 **S4 — viewer fetch-on-miss (fix, <2 h; backend + design round, since it is visible).**
 Changes: `server/utils/desktop_sessions.py:8355-8362`, `:8410`, `:8464` → replica store,
 then `session_file_pull`.
