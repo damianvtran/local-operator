@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "tui.bridge_card",
-  "history_sha256": "83c9000235b4252d23a5efb76df9aaa3e2232eaf9130323c3ad71b8b5d9a4503",
+  "history_sha256": "27a995931b647a9628f8f5792cc4ab72cacea304ac183a801934579034e2624c",
   "entries": [
     {
       "locale": "ur",
@@ -162,6 +162,27 @@
       },
       "status": "passed",
       "note": "Independent i18n-auditor pass, PR #5533 @ c4c118e7: 3 new keys. Meaning, {name} parity, glossary/cli.vault terms, TUI 60/80/160 checked; ur row paints, inbox.<hex8>… one LRI island. 23 other keys byte-identical to prior pass. 0 findings."
+    },
+    {
+      "locale": "ur",
+      "namespace": "tui.bridge_card",
+      "source_sha256": "29090e8c5afd041d47e2f8c68078379560c442f054db3fd69db93f89d19859e9",
+      "context_sha256": "15b8a6282b9fd449f32af1f20fccbb875e974bda8774aeea1e08992038346f92",
+      "target_sha256": "5e5e96744d979bcca93626fc81509924188f04e2caadddcedf993677a6d94654",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5533 round-2 translator-only pass; independent of the English author)",
+        "session": "deb3a984f34f",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-19"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt (direct LLM reasoning, no MT service), PR #5533 (feat/transfer-receiver-notice) at English head 1962bc9f055. New keys translated: transfer.account, transfer.detail_saved, transfer.detail_agent, vault.open_console; the other 26 keys are byte-identical to the last passed row's target (a1b676c64a1b…, en 8b05f45991c2…). Placeholders {account}/{name} preserved byte-for-byte, values NFC (checked by script). Terms: اکاؤنٹ (body.other_account), سیکرٹ اسٹور (wire.team_integrations/cli.vault), اس مشین (corpus 'this machine'), بھیجنے والا (wire.settings sender), ویلیو (cookie-value precedent, feminine: نہیں پڑھی); detail_saved parallels saved_as '{name} کے نام سے محفوظ'; masculine agreement with کریڈینشل. No manual bidi controls (checked by script); {name}/{account} are technical params isolated as LTR islands by the render layer (transcript _bt technical_params), Radient Console sits inside the RLI line. vault.open_console keeps the glossary §1 brand 'Radient Console' intact (capital C, as cli.vault/tunnel.status), not the en source's lowercase 'console'. detail_agent kept calm and short: reassurance, not a task. Independent audit NOT completed: this locale must not be treated as carrying an audited tui.bridge_card until an independent i18n-auditor appends a passed receipt against this source hash. context_sha256 is the en tui.bridge_card.context.json file bytes. Hashes are of this worktree's file bytes. Rendered preview only (TransferNoticeBlock open view at 40/60/80 cells, _vault_pill_lines at 40/80/160, shipped set patched): no row over width; no native-speaker, RTL-visual or design audit claimed."
     }
   ]
 }

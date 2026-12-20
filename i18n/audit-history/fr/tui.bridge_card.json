@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "tui.bridge_card",
-  "history_sha256": "f823470ff2d9addbf82d4e721e1f164c5ee8333b3acd3b99c78aec59c8c2f747",
+  "history_sha256": "8db4f9a9269c157846c897fef5bcecee1ef3f40636d830e6ddfe587c2ac20609",
   "entries": [
     {
       "locale": "fr",
@@ -162,6 +162,27 @@
       },
       "status": "passed",
       "note": "Independent i18n-auditor pass, PR #5533 @ c4c118e7: 3 new keys. Meaning, {name} parity, glossary/cli.vault terms, TUI 60/80/160 checked. 23 other keys byte-identical to prior pass. 0 findings."
+    },
+    {
+      "locale": "fr",
+      "namespace": "tui.bridge_card",
+      "source_sha256": "29090e8c5afd041d47e2f8c68078379560c442f054db3fd69db93f89d19859e9",
+      "context_sha256": "15b8a6282b9fd449f32af1f20fccbb875e974bda8774aeea1e08992038346f92",
+      "target_sha256": "9f26dadf2c4c1fb3f37879fd1977aae41839f4dc50f5be00194e8c2f7965315f",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5533 round-2 translator-only pass; independent of the English author)",
+        "session": "deb3a984f34f",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-19"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt (direct LLM reasoning, no MT service), PR #5533 (feat/transfer-receiver-notice) at English head 1962bc9f055. New keys translated: transfer.account, transfer.detail_saved, transfer.detail_agent, vault.open_console; the other 26 keys are byte-identical to the last passed row's target (1f7a97b14955…, en 8b05f45991c2…). Placeholders {account}/{name} preserved byte-for-byte, values NFC (checked by script). Terms: compte (bridge-card body.other_account), coffre de secrets (wire.team_integrations/cli.vault), cette machine (corpus 'this machine'), expéditeur (wire.settings sender); 'Vérifié et enregistré' agrees with masculine Identifiant (transfer.received/saved_as); 'en accusera réception' = confirm receipt; typographic apostrophe U+2019. vault.open_console keeps the glossary §1 brand 'Radient Console' intact (capital C, as cli.vault/tunnel.status), not the en source's lowercase 'console'. detail_agent kept calm and short: reassurance, not a task. Independent audit NOT completed: this locale must not be treated as carrying an audited tui.bridge_card until an independent i18n-auditor appends a passed receipt against this source hash. context_sha256 is the en tui.bridge_card.context.json file bytes. Hashes are of this worktree's file bytes. Rendered preview only (TransferNoticeBlock open view at 40/60/80 cells, _vault_pill_lines at 40/80/160, shipped set patched): no row over width; no native-speaker, RTL-visual or design audit claimed."
     }
   ]
 }

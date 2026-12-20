@@ -24,5 +24,9 @@
   "tui.bridge_card.context.thread_reply": "تھریڈ میں جواب",
   "tui.bridge_card.transfer.received": "کریڈینشل موصول ہوا",
   "tui.bridge_card.transfer.saved_as": "{name} کے نام سے محفوظ",
-  "tui.bridge_card.vault.item": "Vault آئٹم"
+  "tui.bridge_card.vault.item": "Vault آئٹم",
+  "tui.bridge_card.transfer.account": "اکاؤنٹ {account}",
+  "tui.bridge_card.transfer.detail_saved": "تصدیق کے بعد اس مشین کے سیکرٹ اسٹور میں {name} کے نام سے محفوظ کر لیا گیا۔ کسی نے اس کی ویلیو نہیں پڑھی۔",
+  "tui.bridge_card.transfer.detail_agent": "آپ کے ایجنٹ کے پاس اسے استعمال کرنے کے لیے درکار سب کچھ موجود ہے، اور وہ بھیجنے والے کو وصولی کی تصدیق کر دے گا۔ آپ کو کچھ کرنے کی ضرورت نہیں۔",
+  "tui.bridge_card.vault.open_console": "Radient Console میں کھولیں"
 }

@@ -24,5 +24,9 @@
   "tui.bridge_card.context.thread_reply": "Trả lời trong luồng",
   "tui.bridge_card.transfer.received": "Đã nhận thông tin xác thực",
   "tui.bridge_card.transfer.saved_as": "đã lưu với tên {name}",
-  "tui.bridge_card.vault.item": "Mục Vault"
+  "tui.bridge_card.vault.item": "Mục Vault",
+  "tui.bridge_card.transfer.account": "tài khoản {account}",
+  "tui.bridge_card.transfer.detail_saved": "Đã xác minh và lưu với tên {name} trong kho bí mật của máy này. Chưa ai đọc giá trị này.",
+  "tui.bridge_card.transfer.detail_agent": "Tác nhân của bạn đã có đủ những gì cần để sử dụng và sẽ xác nhận đã nhận với người gửi. Bạn không cần làm gì.",
+  "tui.bridge_card.vault.open_console": "Mở trong Radient Console"
 }
