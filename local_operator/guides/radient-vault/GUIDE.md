@@ -14,12 +14,13 @@ Prefer `secret(op='transfer', name='DEPLOY_TOKEN', recipient='Ben Smith')` when 
 Your operator's own message must name the recipient and the credential (plain language is fine).
 `name` is the stored secret; `recipient` is the exact `directory` display label. Pass no value.
 One transfer per request. Success means sent; the recipient's agent confirms on the DM once saved.
-An error or unknown outcome is final: never retry it, or send the same credential another way.
+If held, refused, failed or uncertain, stop and report it: never retry it or send the same credential another way.
 After success, post one short `bridge` `dm` saying what you sent and what it is for (never the value).
-Not offered? If `lop vault status --json` shows `transfers.state` `signin_required`, run `lop login radient` yourself (your
-operator only completes the browser sign-in), then ask them to repeat the request; don't Vault-share it instead.
+Not offered? Use only the `guide://credentials` status filter. If `transfer_state` is `signin_required`,
+run `lop login radient` yourself (your operator only completes the browser sign-in), then ask for a new
+explicit send request. Otherwise report the blocker. Never reroute via a person; don't Vault-share it instead.
 
-## Send an existing credential (Vault share, when transfers are unavailable)
+## Send an existing credential (separately requested Vault share)
 
 1. Verify the internal recipient, Bridge `vault_items`, `secret` share and the intended vault.
    Require a write grant. Check who else can read that vault; don't guess or widen scope.
@@ -50,8 +51,9 @@ files or commits; credentials go only into the secret store. Report resolution a
 
 ## Readiness and refusals
 
-Check `lop vault status --json` as in `guide://credentials`. Stop on disabled or unknown status.
-`transfers.state`: `ready`, `signin_required` (run `lop login radient`) or `unavailable` (report it).
+Use the `guide://credentials` filter: `transfer_state` shows `transfers.state`, independent of Vault `available`.
+`ready` means local device setup only, not permission. Missing, unknown or `unavailable`? No transfer.
+Stop if locally disabled. For Vault operations, stop if Vault access is unavailable or unknown.
 Native `enroll_required` (Vault access, not transfers): `lop vault enroll`, activate in Console Devices, then separately
 approve in Agent access (also where to revoke). `awaiting_sync`: compare fingerprints and sync existing approvals with
 `lop vault connect --sync`. Native `can_share: false` does not rule out a write grant: status verifies reads, not writes.
