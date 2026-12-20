@@ -492,3 +492,39 @@ def test_cli_completes_real_flow_only_after_final_cancel_check(
             store.list_credentials("radient")[0].data["api_endpoint"]
             == DEFAULT_RADIENT_API_BASE_URL
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["radient", "anthropic"])
+async def test_controller_hands_its_config_root_to_the_radient_signin(
+    store: AuthStore, monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    """The Radient sign-in publishes this machine's credential-transfer device
+    under a config root. A host on a non-default root (an isolated or embedded
+    server) must pass its own, or the device lands under the DEFAULT root and
+    its sessions never see it. Other providers keep their call shape."""
+    from local_operator.providers import controller
+    from local_operator.providers.oauth.callback_server import LoginCallbacks
+    from local_operator.providers.registry import get_provider_definition
+
+    _quiet_host(monkeypatch)
+    definition = get_provider_definition(provider)
+    assert definition is not None
+    seen: list[dict[str, Any]] = []
+
+    async def login(callbacks, *, signal, **kwargs):
+        seen.append(kwargs)
+        raise LoginCancelledError("captured the call shape only")
+
+    monkeypatch.setattr(
+        controller, "get_provider_definition", lambda _: replace(definition, login=login)
+    )
+    root = store.db_path.parent / "non-default-root"
+    host = controller.ProviderController(
+        store, config_dir=root, login_callbacks=lambda _: LoginCallbacks()
+    )
+    with pytest.raises(LoginCancelledError):
+        await host.login(provider, signal=AbortSignal())
+    assert seen and (seen[0].get("config_dir") == root) == (provider == "radient")
+    if provider != "radient":
+        assert "config_dir" not in seen[0]

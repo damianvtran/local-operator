@@ -607,3 +607,20 @@ async def test_failed_status_clears_message_lookup_capability(proxy):
     features = (await proxy.client.get("/v1/capabilities")).json()["result"]["features"]
     assert "team_bridge_message_lookup" not in features
     assert len(proxy.seen) == 1
+
+
+@pytest.mark.parametrize("version", [None, True, 0, "1", 2, 1])
+async def test_transfer_inbox_feature_propagates_only_as_exact_version_one(proxy, version):
+    """``team_bridge_transfer_inbox`` (transfers live on this hub) rides the same
+    allow-list as the other hub flags: only version 1, only from a fresh status
+    for the current owner. Absent means no client ever prompts a sign-in."""
+    key = "team_bridge_transfer_inbox"
+    proxy.hub["status"]["features"] = {} if version is None else {key: version}
+    await proxy.discipline.check("surface_open")
+    features = proxy.discipline.cached_conversation_features()
+    if type(version) is int and version == 1:
+        assert features[key] == 1
+    else:
+        assert key not in features
+    proxy.store.rows = []  # signed out: the receipt is withheld
+    assert key not in proxy.discipline.cached_conversation_features()

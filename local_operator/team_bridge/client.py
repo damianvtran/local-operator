@@ -9492,6 +9492,9 @@ class StatusDiscipline:
             "team_bridge_message_lookup",
             "team_bridge_endpoint_member_removal",
             "team_bridge_leave_withdraws_agent",
+            # Transfers-live advertisement: read by the desktop status route
+            # to decide whether a "sign in once" prompt may appear at all.
+            "team_bridge_transfer_inbox",
         ):
             version = features.get(key)
             if type(version) is int and (

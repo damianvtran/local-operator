@@ -172,7 +172,11 @@ class TransferClient:
             extra_headers={"Cache-Control": "no-store", "Content-Type": "application/json"},
         )
         if response.status_code != 200:
-            raise TransferError("transfer_unavailable")
+            refused = TransferError("transfer_unavailable")
+            # Closed local fact (an int), never the body: lets ``request`` tell
+            # an Authority denial (403) of one proof apart from other failures.
+            refused.http_status = response.status_code
+            raise refused
         # No proxy error, header diagnostic or refusal payload escapes to the tool.
         require(
             "no-store"
@@ -263,13 +267,23 @@ class TransferClient:
 
         guard()
         proof = domain("proof") + wire.y(digest(challenge)) + wire.y(request_hash)
-        return await self._post(
-            role + "/" + verb,
-            {**data, "challenge": challenge, "sig": self._sign("proof", proof)},
-            "@record @sealed" if verb == "claim" else "@record",
-            authority=True,
-            guard=guard,
-        )
+        try:
+            return await self._post(
+                role + "/" + verb,
+                {**data, "challenge": challenge, "sig": self._sign("proof", proof)},
+                "@record @sealed" if verb == "claim" else "@record",
+                authority=True,
+                guard=guard,
+            )
+        except TransferError as exc:
+            # The Authority denied THIS signed verb after accepting its
+            # challenge (the sender's own proof was good). For ``prepare`` that
+            # is the recipient check: a teammate with no transfer device is
+            # refused here, opaquely, before anything is posted. Record which
+            # verb, so the tool can suggest the one safe next step.
+            if getattr(exc, "http_status", None) == 403:
+                exc.refused_at = verb
+            raise
 
     async def directory(self) -> list[dict[str, Any]]:
         from local_operator.team_bridge.tool import DIRECTORY_MAX

@@ -1770,6 +1770,12 @@ class ProviderController:
             definition.callback_port is not None or provider_id == "meta-muse"
         ):
             options["open_browser"] = open_browser
+        if definition.id == "radient" and self.config_dir is not None:
+            # The sign-in builds this machine's credential-transfer device under
+            # a config root; without this a host on a non-default root (an
+            # isolated or embedded server) would publish it under the DEFAULT
+            # root, and its own sessions would never see a device.
+            options["config_dir"] = self.config_dir
         if getattr(definition.login, "__lo_api_key_login__", False):
             options["provider_id"] = definition.store_credentials_as or provider_id
             options["retry_provider"] = provider_id

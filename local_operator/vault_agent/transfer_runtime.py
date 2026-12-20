@@ -37,7 +37,7 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import httpx
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -126,6 +126,117 @@ def has_transfer_state(config_dir: Path) -> bool:
         return True
     except OSError:
         return False
+
+
+#: The hub's additive ``/v1/messaging/status`` ``features`` key that says
+#: Transfer Inbox v1 is live on this hub. Absent (an older hub, or the flag
+#: off) means no client may prompt anyone to set transfers up.
+TRANSFER_INBOX_FEATURE: Final[str] = "team_bridge_transfer_inbox"
+#: The notification key of the one-time "sign in once more" notice.
+SETUP_NOTICE_KEY: Final[str] = "vault-transfer:setup-required"
+
+TransferSetupState = Literal["ready", "signin_required", "unavailable"]
+FeatureSource = Mapping[str, Any] | Callable[[OwnerSnapshot], Mapping[str, Any] | None] | None
+
+
+def transfer_inbox_advertised(features: Any) -> bool:
+    """Whether a status ``features`` map advertises Transfer Inbox v1 exactly.
+
+    ``type(...) is int`` so a JSON ``true`` (a bool, an int subclass) is not
+    read as version 1, and an unknown version never prompts anybody.
+    """
+    version = features.get(TRANSFER_INBOX_FEATURE) if isinstance(features, Mapping) else None
+    return type(version) is int and version == 1
+
+
+def _signin_pin_valid() -> BridgePin | None:
+    # The same conditions ``build_transfer_signin`` requires: without them a
+    # fresh sign-in creates no device, so prompting for one would dead-end.
+    pin = transfer_wire.BRIDGE_PIN
+    if pin is None or trust.RELEASE_ROOT_PK is None:
+        return None
+    if not (pin.not_before <= time.time() < pin.valid_until):
+        return None
+    return pin
+
+
+def transfer_setup_state(config_dir: Path, *, features: FeatureSource = None) -> TransferSetupState:
+    """Is this machine set up to send and receive credential transfers?
+
+    * ``ready`` -- a verified transfer device for the active Team Bridge owner.
+    * ``signin_required`` -- Team Bridge is active here, this build can make a
+      device, the hub advertises transfers, but no device exists. Devices are
+      made ONLY by a fresh Radient browser sign-in (the approved trust
+      boundary), so the remedy is ``lop login radient``, never a silent bind.
+    * ``unavailable`` -- anything else (signed out, no Bridge owner, unpinned
+      build, a different hub, or a hub that does not advertise transfers).
+
+    Read-only apart from ``load_transfer_device``'s existing fail-closed wipe
+    of STALE state. ``features`` is the status ``features`` map, or a callable
+    given the owner that fetches it; the callable runs only when no device was
+    found, so a ``ready`` machine never pays a status read. Never raises.
+    """
+    try:
+        pin = _signin_pin_valid()
+        if pin is None:
+            return "unavailable"
+        root = _canonical_root(config_dir)
+        ok, owner = _read_bridge_active_owner(root)
+        if not ok or owner is None or owner.canonical_base_url != pin.api_base:
+            return "unavailable"
+        if has_transfer_state(root) and load_transfer_device(root, owner) is not None:
+            return "ready"
+        resolved = features(owner) if callable(features) else features
+        return "signin_required" if transfer_inbox_advertised(resolved) else "unavailable"
+    except Exception:  # noqa: BLE001 - readiness is advice; it never breaks a caller
+        logger.debug("transfer setup state unknown code=state_failed")
+        return "unavailable"
+
+
+#: ``via`` recorded when the setup notice is retired because a device now exists.
+SETUP_NOTICE_RETIRED_VIA: Final[str] = "vault_transfer_ready"
+
+
+def sync_setup_notice(config_dir: Path, session_id: str, state: TransferSetupState) -> str:
+    """Raise the one-time setup notice, or retire it once transfers are ready.
+
+    Once per inbox (``notify_once`` receipt): an operator who dismissed it is
+    not nagged again by every session that admits. A ``ready`` machine retires
+    a still-standing notice so the inbox never advises a sign-in already done.
+    Chrome: never raises, and the caller's admission never depends on it.
+    """
+    try:
+        from local_operator.notifications.store import NotificationStore
+
+        if state == "signin_required" and session_id:
+            from local_operator.i18n.keys import cli_vault as _k
+            from local_operator.i18n.text import tr
+
+            t = tr("cli.vault")
+            return NotificationStore(config_dir).notify_once(
+                session_id,
+                key=SETUP_NOTICE_KEY,
+                title=t(_k.transfer_setup_title()),
+                body_md=t(_k.transfer_setup_body(command="lop login radient")),
+                priority=lambda: "normal",
+                allow_create=True,
+            )
+        if state == "ready":
+            store = NotificationStore(config_dir)
+            if not store.has_notify_once_receipt(SETUP_NOTICE_KEY):
+                return "skipped"
+            live = [
+                (str(item["id"]), int(item["revision"]))
+                for item in store.find_by_key(SETUP_NOTICE_KEY)
+                if not item.get("dismissed")
+            ]
+            if live:
+                store.apply("dismiss", ids=live, via=SETUP_NOTICE_RETIRED_VIA)
+                return "retired"
+    except Exception:  # noqa: BLE001 - a notice is chrome
+        logger.info("vault transfer: setup notice unrecorded code=notify_failed")
+        return "refused"
+    return "skipped"
 
 
 def install_slot_for(deployment: str) -> str:

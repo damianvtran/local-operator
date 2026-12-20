@@ -283,5 +283,20 @@
     "role": "Notification inbox body (markdown)",
     "tone": "plain, factual, past tense; no alarm",
     "note": "{name} is the stored credential's identifier (for example OPENAI_API_KEY), kept verbatim inside the backticks; never translate it. {recipient} is the teammate's display name. The copy went to that person's AI agent, not to the person directly. Do not imply the teammate has saved it yet."
+  },
+  "cli.vault.transfer_setup_title": {
+    "role": "Notification inbox title (desktop, TUI, mobile)",
+    "tone": "plain, friendly, one short line; no alarm",
+    "note": "Shown once when Team Bridge is on but this computer cannot yet send or receive credentials with teammates. 'Sign in' means the Radient account sign-in. Credentials are passwords/API keys; keep the glossary term."
+  },
+  "cli.vault.transfer_setup_body": {
+    "role": "Notification inbox body (markdown)",
+    "tone": "plain, reassuring, instructional",
+    "note": "{command} is a terminal command (lop login radient) inside backticks; keep it verbatim, never translate it. 'Your agent' is the user's own AI agent, which may run the command for them; the person only completes the sign-in page that opens in their browser. Must not mention Guard or any other product."
+  },
+  "cli.vault.status_transfers_signin": {
+    "role": "CLI status line (lop vault status), one line",
+    "tone": "plain, terse, instructional",
+    "note": "Printed only when credential transfers with teammates need one more Radient sign-in on this computer. {command} is the literal terminal command (lop login radient); keep it verbatim at the end of the line so it can be copied."
   }
 }

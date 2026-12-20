@@ -46,6 +46,11 @@ from .transfer_wire import (
 
 logger = logging.getLogger(__name__)
 
+#: ``TransferError.refused_at`` (set by ``TransferClient.request``) when the
+#: Authority denied ``share/prepare`` with a 403: its recipient check, which a
+#: teammate without a transfer device fails. Nothing was posted by then.
+PREPARE_REFUSED = "prepare"
+
 
 def available(context: ToolContext | None) -> bool:
     """Local schema hint only. Dispatch independently checks the live proofs."""
