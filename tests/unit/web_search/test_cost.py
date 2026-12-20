@@ -77,6 +77,7 @@ def test_free_tiers_are_zero_and_paid_paths_use_published_rates() -> None:
     assert estimate_search_cost("perplexity", SearchUsage(keyless=True)).usd == 0.0
     assert estimate_search_cost("brave").usd == pytest.approx(0.004)
     assert estimate_search_cost("serpapi").usd == pytest.approx(0.015)
+    assert estimate_search_cost("keenable").usd == pytest.approx(0.004)
 
 
 def test_an_unknown_provider_is_unpriced_not_free() -> None:

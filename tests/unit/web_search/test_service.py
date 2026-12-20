@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+import httpx
 import pytest
 
 from local_operator.web_search.models import (
@@ -219,6 +220,54 @@ async def test_forced_provider_must_be_in_the_chain(tmp_path, monkeypatch) -> No
         match=r"cannot serve yet on this install.*search setup brave.*BRAVE_API_KEY",
     ):
         await service.search("query", forced_provider="brave")
+
+
+@pytest.mark.asyncio
+async def test_keenable_without_key_never_dispatches_even_when_named(tmp_path, monkeypatch) -> None:
+    monkeypatch.delenv("KEENABLE_API_KEY", raising=False)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        pytest.fail("Keenable received a query without a key")
+
+    transport = httpx.MockTransport(handler)
+    service = WebSearchService(WebSearchSettings(), _credentials(tmp_path), transport=transport)
+    assert "keenable" not in service.resolve()
+    with pytest.raises(RuntimeError, match="KEENABLE_API_KEY"):
+        await service.search("query", forced_provider="keenable")
+
+    listed = WebSearchService(_chain("keenable"), _credentials(tmp_path), transport=transport)
+    with pytest.raises(RuntimeError, match="not configured"):
+        await listed.search("query", forced_provider="keenable")
+    with pytest.raises(RuntimeError, match="not configured"):
+        await listed.search("query")
+
+
+def test_keenable_joins_only_the_metered_band_and_respects_priority_and_exclusion(
+    tmp_path, monkeypatch
+) -> None:
+    from local_operator.web_search.providers import free_pool, resolve_provider_bands
+
+    credentials = _credentials(tmp_path)
+    settings = WebSearchSettings()
+    monkeypatch.delenv("KEENABLE_API_KEY", raising=False)
+    default_free = free_pool(settings, credentials)
+    monkeypatch.setenv("BRAVE_API_KEY", "test-brave")
+    monkeypatch.setenv("KEENABLE_API_KEY", "test-keenable")
+    assert free_pool(settings, credentials) == default_free
+    bands = resolve_provider_bands(settings, credentials)
+    assert [(leg.band, leg.mode) for leg in bands.legs() if leg.provider == "keenable"] == [
+        ("metered", "api-key")
+    ]
+    service = WebSearchService(settings, credentials)
+    assert service.candidates("keenable") == ["keenable"]
+    settings.providers = ["keenable", "brave"]
+    bands = resolve_provider_bands(settings, credentials)
+    assert [leg.provider for leg in bands.metered[:2]] == ["keenable", "brave"]
+    assert all(leg.provider != "keenable" for leg in bands.prefix)
+    settings.excluded_providers = ["keenable"]
+    assert "keenable" not in service.resolve()
+    with pytest.raises(RuntimeError, match="excluded"):
+        service.candidates("keenable")
 
 
 @pytest.mark.asyncio

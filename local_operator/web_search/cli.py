@@ -25,6 +25,7 @@ _API_KEY_NAMES: dict[SearchProviderId, str] = {
     "exa": "EXA_API_KEY",
     "parallel": "PARALLEL_API_KEY",
     "serpapi": "SERPAPI_API_KEY",
+    "keenable": "KEENABLE_API_KEY",
 }
 TAVILY_MCP_URL = "https://mcp.tavily.com/mcp/"
 
@@ -247,7 +248,7 @@ def _setup_provider(args: argparse.Namespace) -> int:
                     f"{provider_id} works keyless (free MCP tier, no key needed). Pass "
                     f"--api-key to store a key and use the higher-limit keyed API."
                 )
-        elif provider_id in ("brave", "serpapi"):
+        elif provider_id in ("brave", "serpapi", "keenable"):
             _store_api_key(provider_id)
         elif provider_id == "searxng":
             endpoint = str(args.endpoint or input("SearXNG base URL: ")).strip().rstrip("/")
