@@ -168,7 +168,12 @@ def _parse_step_line(raw: bytes, line: int, seen: _Seen) -> _Step | None:
         or index < 0
         or not isinstance(kind, str)
         or kind not in _RECORD_SOURCE
-        or record.get("source") != _RECORD_SOURCE[kind]
+        # SDK notices share the native system step shape. Never accept
+        # SYSTEM_SDK as the author of a replayable role or a tool result.
+        or not (
+            record.get("source") == _RECORD_SOURCE[kind]
+            or (kind == "SYSTEM_MESSAGE" and record.get("source") == "SYSTEM_SDK")
+        )
     ):
         raise UnsupportedBody(f"antigravity_unsupported_record: line {line}")
     created, content, status, error, thinking = (
